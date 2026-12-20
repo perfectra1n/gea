@@ -220,10 +220,15 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // The certificate or the proxy configuration: neither changes between attempts, so a
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
-        Tls { .. } | Proxy { .. } => false,
+        Tls { .. } | TlsElsewhere { .. } | Proxy { .. } => false,
+        // As the failure it wraps: a storage host's outage can clear like the instance's.
+        RedirectTargetUnreachable { failure, .. } => transport_retryable(failure),
         // A refused redirect is refused again on every attempt; the warning is not a transport
         // failure at all.
-        InsecureRedirectRefused { .. } | RedirectRefused { .. } | TlsVerificationDisabled => false,
+        InsecureRedirectRefused { .. }
+        | RedirectRefused { .. }
+        | TlsVerificationDisabled { .. }
+        | ConnectionSetting { .. } => false,
 
         // HTTP answers. `on_status` decides these from the status code, before they are
         // classified; once classified, the server's answer is settled.
@@ -239,6 +244,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | Forbidden { .. }
         | ServerError { .. }
         | UnexpectedStatus { .. }
+        | RedirectedWrite { .. }
+        | RedirectTargetFailed { .. }
         | Decode { .. }
         | PaginationDidNotTerminate { .. } => false,
 
@@ -254,6 +261,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | TokenRejected { .. }
         | InsufficientScope { .. }
         | TwoFactorRequired { .. }
+        | BasicAuthRefused { .. }
+        | SshSigning { .. }
         | KeyringUnavailable { .. }
         | CredFilePermissions { .. }
         | Warning { .. }

@@ -29,6 +29,7 @@ pub mod create;
 pub mod edit;
 pub mod fork;
 pub mod list;
+pub mod protocol;
 pub mod set_default;
 pub mod sync;
 pub mod view;
@@ -168,7 +169,7 @@ pub async fn target(
 /// *repository the command is about* through git, and guessing `origin` is wrong in exactly the
 /// fork workflow those commands exist for.
 pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
-    remote_in(rt.git(), rt.host(), slug)
+    remote_in(rt.git(), rt.remote_target(), slug)
 }
 
 /// [`remote_for`] against an explicit git and host, so it can be tested without a runtime.
@@ -179,13 +180,13 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
 /// remote-tracking refs are what `pr create --fill` once measured "my commits" against.
 fn remote_in(
     git: &dyn GitCtx,
-    host: &gitea_core::config::HostKey,
+    host: gitea_core::context::remote_url::RemoteTarget<'_>,
     slug: &RepoSlug,
 ) -> Result<Option<String>> {
     use gitea_core::context::remote_url;
     // A one-host key set: we only care whether the *path* names this repository, and which host
     // the command is about was already settled by resolution.
-    let keys = [host.clone()];
+    let keys = [host];
     let wanted = slug.to_string();
     let names_it = |url: &str| {
         matches!(
@@ -217,6 +218,12 @@ mod tests {
         gitea_core::config::HostKey::parse("git.example.com").unwrap()
     }
 
+    fn target(
+        key: &gitea_core::config::HostKey,
+    ) -> gitea_core::context::remote_url::RemoteTarget<'_> {
+        gitea_core::context::remote_url::RemoteTarget { key, ssh_host: None }
+    }
+
     /// Bug this prevents (gea#2, fjo#30): two remotes on the same URL, and the alphabetically
     /// first one — fetched once, never again — chosen over the upstream the branch tracks.
     #[test]
@@ -228,7 +235,7 @@ mod tests {
             .with_remote("origin", url)
             .with_branch("topic")
             .with_config("branch.topic.remote", "origin");
-        assert_eq!(remote_in(&git, &host(), &slug).unwrap().as_deref(), Some("origin"));
+        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap().as_deref(), Some("origin"));
     }
 
     /// An upstream that is some *other* repository — the fork a topic branch is pushed to —
@@ -241,7 +248,7 @@ mod tests {
             .with_remote("upstream", "https://git.example.com/me/proj.git")
             .with_branch("topic")
             .with_config("branch.topic.remote", "fork");
-        assert_eq!(remote_in(&git, &host(), &slug).unwrap().as_deref(), Some("upstream"));
+        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap().as_deref(), Some("upstream"));
     }
 }
 

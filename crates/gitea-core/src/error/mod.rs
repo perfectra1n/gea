@@ -151,6 +151,8 @@ impl std::error::Error for Error {
             Dns { .. }
             | Connect { .. }
             | Tls { .. }
+            | TlsElsewhere { .. }
+            | RedirectTargetUnreachable { .. }
             | Timeout { .. }
             | Proxy { .. }
             | NoHostConfigured
@@ -163,10 +165,13 @@ impl std::error::Error for Error {
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | BasicAuthRefused { .. }
+            | SshSigning { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. }
             | Warning { .. }
-            | TlsVerificationDisabled
+            | TlsVerificationDisabled { .. }
+            | ConnectionSetting { .. }
             | InsecureRedirectRefused { .. }
             | RedirectRefused { .. }
             | OauthNotSupported { .. }
@@ -200,6 +205,8 @@ impl std::error::Error for Error {
             | Forbidden { .. }
             | ServerError { .. }
             | UnexpectedStatus { .. }
+            | RedirectedWrite { .. }
+            | RedirectTargetFailed { .. }
             | Decode { .. }
             | Usage(_)
             | UnknownJsonField { .. }
@@ -320,6 +327,8 @@ pub enum CredentialKind {
     Pat,
     /// An OAuth2 access token. A JWT, and expires within the hour.
     Oauth2,
+    /// No token at all: the request was signed with an SSH key.
+    SshSignature,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +368,8 @@ pub enum TlsProblem {
     /// The two ends could not agree on a handshake: no common protocol version or cipher, or a
     /// reply that is not TLS at all.
     Handshake,
+    /// The server asks for a client certificate, and none is configured for the host.
+    ClientCertificateRequired,
 }
 
 /// Why a redirect chain was not followed ([`ErrorKind::RedirectRefused`]).
@@ -369,6 +380,8 @@ pub enum RedirectRefusal {
     /// A redirect to a `scheme:` URL. gea follows only `http` and `https`: another scheme could
     /// read a local file or hand the request to another program.
     NotHttp { scheme: String },
+    /// A redirect from `https` down to plain `http`, off the instance: gea never follows one.
+    Downgrade,
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
@@ -378,6 +391,98 @@ pub enum Phase {
     Connect,
     Headers,
     Body,
+}
+
+/// Why a request could not be signed with an SSH key: a local problem, found before or while
+/// signing, each with its own way out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignFailure {
+    /// `$SSH_AUTH_SOCK` is unset, or nothing answers on it.
+    AgentUnavailable,
+    /// ssh-agent signing needs a Unix socket, which this platform has not.
+    AgentUnsupported,
+    /// The agent answered, but not with what was asked.
+    AgentRefused,
+    /// The agent took the request and gave no answer in time: a key added with `ssh-add -c`
+    /// whose confirmation nobody gave, or an agent that is wedged.
+    AgentNoAnswer,
+    /// The agent signed an RSA key with SHA-1 (`ssh-rsa`) rather than `rsa-sha2-512`: an
+    /// OpenSSH older than 7.2, or an agent that ignores the flag asking for SHA-512.
+    AgentNoRsaSha512,
+    /// The agent holds no usable key, or not the one named.
+    KeyNotInAgent,
+    /// The agent holds several usable keys and none was named; their fingerprints.
+    AgentKeyAmbiguous(Vec<String>),
+    /// The key file is encrypted and nobody can be asked for its passphrase.
+    EncryptedKeyNoPrompt,
+    /// A key type Gitea does not verify (ECDSA, DSA, a security key); its name.
+    UnsupportedKeyType(String),
+    /// An RSA key file: gea signs RSA only through ssh-agent.
+    RsaFile,
+    /// The key file cannot be read or parsed, or its passphrase is wrong; why.
+    Unreadable(String),
+}
+
+/// What a bare hop a redirect led to was, for [`ErrorKind::RedirectTargetFailed`]'s advice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopSite {
+    /// The configured instance itself, reached bare after a redirect elsewhere: without its
+    /// credential, which stays off a chain that left it.
+    Instance,
+    /// A Gitea API path, on another address than the one configured: the instance moved, or
+    /// its ROOT_URL names another. Its credential stays with the configured address.
+    Api,
+    /// Anything else: object storage, a CDN, a login page.
+    Elsewhere,
+}
+
+/// Why a write was not followed to where a redirect sent it: each says something different
+/// about whether it happened, and has its own way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStop {
+    /// A `301`/`302` off the instance's API: followed, it would have become a `GET`. Not done.
+    OffTheApi,
+    /// A `303` ("done, see there") to somewhere off the API: it may have been done.
+    AnsweredOffTheApi,
+    /// A redirect it would keep its method for, but whose body was streamed (an upload, or
+    /// stdin, which is gone): gea sends only a buffered body twice. Not done.
+    BodyNotResendable,
+    /// A `307`/`308` off the instance, or down to plain `http`: not sent there. Not done.
+    LeftTheInstance,
+    /// A `303` to its result, followed, after which that result could not be read (it led off
+    /// the instance, or failed): done, or maybe done.
+    ConfirmedAnswerUnread,
+}
+
+/// What a login authenticates with: a token, or an SSH key that signs its requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    Token,
+    SshKey,
+}
+
+impl Proof {
+    /// The credential, named in a sentence.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::SshKey => "SSH key",
+        }
+    }
+}
+
+/// Why the server refused a password, as opposed to rejecting it: each has its own way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasicRefusal {
+    /// The account has a security key enrolled, and Gitea then refuses HTTP Basic outright.
+    WebAuthnEnrolled,
+    /// Too many wrong two-factor codes; Gitea has locked the account's codes for a while.
+    TooManyOtpAttempts,
+    /// The two-factor code sent with the password was wrong or already used.
+    InvalidOtp,
+    /// The login (or email) and password were not accepted: either may be wrong. A 401 to a
+    /// password, never a token's rejection.
+    WrongPassword,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,9 +522,13 @@ pub enum WarningFix {
     ReplaceAlias { file: String },
     /// An imported alias was refused: correct `name` in `file`, then import it again.
     CorrectAlias { name: String, file: String },
-    /// `gea auth login --login asked` was given a token that authenticates as someone else:
-    /// a token filed under `asked` is one `asked` created, logged in with on `host`.
-    LogInAs { asked: String, host: String },
+    /// `gea auth login --login asked` was given a credential (`with`) that authenticates as
+    /// someone else: one filed under `asked` is a token `asked` created, or a key on `asked`'s
+    /// account, logged in with on `host`.
+    LogInAs { asked: String, host: String, with: Proof },
+    /// A login was saved under the account's own spelling of its name: `gea auth status` on
+    /// `host` shows it.
+    SavedAs { host: String },
     /// Environment variables gea reads that only the shell that set them can clear.
     Unset(Vec<String>),
     /// The environment variable `var` holds a value gea does not read: set it to one of
@@ -431,6 +540,18 @@ pub enum WarningFix {
     /// The instance is saved under `http://` and redirects to `https://`: logging in to `host`,
     /// its `https://` address, sends every request there directly.
     SaveAsHttps { host: String },
+    /// A configured header's value is `$var`, unset in this environment, so the header was not
+    /// sent to `host`: export `var`, or drop `header` from the host's settings.
+    SetOrDropHeader { var: String, header: String, host: String },
+    /// An instance setting `hosts.toml` holds in a form gea cannot use was dropped on load: set
+    /// `key` again for `host` if it is wanted.
+    SetAgain { key: crate::config::InstanceKey, host: String },
+    /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
+    /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
+    SetCertFirst { host: String },
+    /// A header no request may carry (gea sets it itself, or it is no header name) was dropped
+    /// on load. There is nothing to set again: it cannot be configured.
+    NotConfigurable { header: String },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -832,6 +953,26 @@ pub enum ErrorKind {
         /// Which TLS failure, for its remedy.
         problem: TlsProblem,
     },
+    /// A TLS failure on a host the instance redirected to (object storage, a CDN). gea reaches
+    /// such a host with the system's CAs alone and no client certificate, so the instance's
+    /// `ca_file` and `client_cert` are no remedy: its own certificate, or the system's trust
+    /// store, is.
+    TlsElsewhere {
+        /// `host[:port]` of the redirect's target.
+        host: String,
+        cause: String,
+        problem: TlsProblem,
+    },
+    /// A host the instance redirected to (object storage, a CDN) could not be reached:
+    /// `failure` is how (a [`Dns`](ErrorKind::Dns), [`Connect`](ErrorKind::Connect),
+    /// [`Timeout`](ErrorKind::Timeout) or [`Proxy`](ErrorKind::Proxy) failure naming that host).
+    /// Its remedy is this machine's network, never the instance's login or settings, which do
+    /// not reach that host.
+    RedirectTargetUnreachable {
+        /// Where the request was sent: masked, without its query (a presigned URL's signature).
+        url: String,
+        failure: Box<ErrorKind>,
+    },
     Timeout {
         host: String,
         after: Duration,
@@ -895,6 +1036,19 @@ pub enum ErrorKind {
     TwoFactorRequired {
         host: String,
     },
+    /// The server would not take a password for this account (`reason` says why), as opposed
+    /// to the password being wrong.
+    BasicAuthRefused {
+        host: String,
+        reason: BasicRefusal,
+    },
+    /// A request could not be signed with the login's SSH key (`key` is its path or
+    /// fingerprint); nothing was sent.
+    SshSigning {
+        host: String,
+        key: String,
+        failure: SignFailure,
+    },
     KeyringUnavailable {
         cause: KeyringCause,
     },
@@ -909,9 +1063,20 @@ pub enum ErrorKind {
         problem: String,
         fix: WarningFix,
     },
-    /// A warning, never a failure: `--insecure-skip-tls-verify` turned certificate verification
-    /// off for this invocation, so the token travels over a connection nothing authenticates.
-    TlsVerificationDisabled,
+    /// A warning, never a failure: `--insecure-skip-tls-verify` or the host's `insecure` setting
+    /// turned certificate verification off, so the token travels over a connection nothing
+    /// authenticates. `source` says which, so the advice names what to undo.
+    TlsVerificationDisabled {
+        source: crate::http::InsecureSource,
+    },
+    /// An instance setting in `hosts.toml` cannot be used: a PEM file that will not read or
+    /// parse, or a header the configuration may not carry. Raised before any request.
+    ConnectionSetting {
+        host: String,
+        key: crate::config::InstanceKey,
+        path: Option<PathBuf>,
+        reason: String,
+    },
     /// With certificate verification off, the server redirected to a different origin, and the
     /// redirect was not followed: the relaxation covers the instance, not wherever it points.
     InsecureRedirectRefused {
@@ -982,6 +1147,9 @@ pub enum ErrorKind {
     RemoteHostUnknown {
         remote: String,
         host: String,
+        /// The one configured host, when the remote is SSH and only one host is configured:
+        /// `host` is then likely an `~/.ssh/config` alias for it, which `ssh_host` can name.
+        ssh_alias_for: Option<String>,
     },
 
     // ------------------------------------------------------------ API semantics
@@ -1231,6 +1399,39 @@ pub enum ErrorKind {
         status: u16,
         body_excerpt: String,
     },
+    /// A write (`method`) was answered with a redirect (`status`) to `location` that gea does
+    /// not follow a write to. A `301` or `302` off the instance's API would make it a `GET`,
+    /// and whatever that page answered would stand in for a write that never happened: nothing
+    /// was written. A `303` off the API is the server's "done, see there" sent somewhere gea
+    /// will not go: it may have been done. A `307`/`308` off the instance, or one whose body
+    /// cannot be sent again, was not resent: nothing was written there.
+    RedirectedWrite {
+        method: String,
+        status: u16,
+        location: String,
+        why: WriteStop,
+        /// The words of a `gea` command that shows what is at `location` now, when gea knows
+        /// one (`api <path> --login <login>` for a result on the instance's API): rendered
+        /// through [`command`](crate::error::render::command), which adds the instance's
+        /// `--host`.
+        see: Option<String>,
+    },
+    /// A request a redirect led on, sent without the credential (an object store, a CDN, the
+    /// instance again on a bare hop), failed there with `status`. Not Gitea's API answering, so
+    /// none of the instance's login, scope or repository advice applies.
+    RedirectTargetFailed {
+        /// `host[:port]` of where it failed.
+        host: String,
+        /// The URL it was sent to, masked.
+        url: String,
+        status: u16,
+        body_excerpt: String,
+        /// What answered: an API path (the instance, moved or reached by another address) or
+        /// something else (storage, a CDN).
+        site: HopSite,
+        /// For a redirect gea did not follow from there (down to http, one too many): where.
+        next: Option<String>,
+    },
 
     // -------------------------------------------------------------------- data
     /// A response did not match the generated model. `pointer` is a JSON pointer to the
@@ -1426,12 +1627,18 @@ impl ErrorKind {
     pub fn exit_code(&self) -> i32 {
         use ErrorKind::*;
         match self {
-            Usage(_) | UnknownJsonField { .. } | JqCompile { .. } | Template { .. } => 2,
+            Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | ConnectionSetting { .. } => 2,
 
             NotAuthenticated { .. }
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }
+            | BasicAuthRefused { .. }
+            | SshSigning { .. }
             | NoHostConfigured
             | UnknownHost { .. }
             | OauthNotSupported { .. }
@@ -1444,9 +1651,19 @@ impl ErrorKind {
 
             RepoNotFound { .. } | ResourceNotFound { .. } | RouteNotFound { .. } => 5,
 
-            Dns { .. } | Connect { .. } | Tls { .. } | Timeout { .. } | Proxy { .. } => 6,
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | TlsElsewhere { .. }
+            | Timeout { .. }
+            | Proxy { .. } => 6,
+            RedirectTargetUnreachable { failure, .. } => failure.exit_code(),
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
+            // Classed as the instance's own status would be: busy (8), failing (7), refused (1).
+            RedirectTargetFailed { status: 429, .. } => 8,
+            RedirectTargetFailed { status: 500..=599, .. } => 7,
+            RedirectTargetFailed { .. } => 1,
 
             UpdateAvailable { .. } => 3,
 
@@ -1481,6 +1698,7 @@ impl ErrorKind {
             | StateConflict { .. }
             | Forbidden { .. }
             | UnexpectedStatus { .. }
+            | RedirectedWrite { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
             | CiFailed { .. }
@@ -1516,7 +1734,7 @@ impl ErrorKind {
             | Warning { .. } => 1,
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
-            TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
+            TlsVerificationDisabled { .. } | InsecureRedirectRefused { .. } => 1,
             // A redirect chain gea will not follow: the server's answer, not the network's.
             RedirectRefused { .. } => 1,
             // The repository context could not be settled from the checkout.
@@ -1575,6 +1793,8 @@ impl ErrorKind {
             | WebSessionExpired { .. }
             | WebLoginFailed { .. }
             | WebAuthnRequired { .. }
+            | BasicAuthRefused { .. }
+            | SshSigning { .. }
             | KeyringUnavailable { .. }
             | CredFilePermissions { .. } => true,
             // The instance not reached, or reached in a way gea refuses.
@@ -1583,7 +1803,12 @@ impl ErrorKind {
             | Tls { .. }
             | Timeout { .. }
             | Proxy { .. }
-            | TlsVerificationDisabled
+            | TlsVerificationDisabled { .. }
+            // A setting of the instance's that cannot be used fails every request to it.
+            | ConnectionSetting { .. }
+            | TlsElsewhere { .. }
+            | RedirectedWrite { .. }
+            | RedirectTargetUnreachable { .. }
             | InsecureRedirectRefused { .. }
             | RedirectRefused { .. }
             | RateLimited { .. } => true,
@@ -1605,6 +1830,7 @@ impl ErrorKind {
             | Archived { .. }
             | StateConflict { .. }
             | PaginationDidNotTerminate { .. }
+            | RedirectTargetFailed { .. }
             | Decode { .. }
             | Io(_)
             | ChecksPending { .. }
@@ -1640,8 +1866,13 @@ impl ErrorKind {
         use ErrorKind::*;
         matches!(
             self,
-            Dns { .. } | Connect { .. } | Timeout { .. } | RateLimited { .. } | ServerError { .. }
-        )
+            Dns { .. }
+                | Connect { .. }
+                | Timeout { .. }
+                | RateLimited { .. }
+                | ServerError { .. }
+                | RedirectTargetFailed { status: 429 | 500..=599, .. }
+        ) || matches!(self, RedirectTargetUnreachable { failure, .. } if failure.is_transient())
     }
 }
 
@@ -2062,6 +2293,13 @@ mod tests {
             ErrorKind::UnexpectedStatus { status: 502, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 503, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 504, body_excerpt: String::new() },
+            // The password refused for the account, not for one target.
+            ErrorKind::BasicAuthRefused { host: host(), reason: BasicRefusal::InvalidOtp },
+            // The network to where the instance sends its requests, met by the next one too.
+            ErrorKind::RedirectTargetUnreachable {
+                url: "https://storage.example.org/o".into(),
+                failure: Box::new(ErrorKind::Dns { host: "storage.example.org".into() }),
+            },
         ];
         for kind in stops {
             let name = format!("{kind:?}");
@@ -2080,6 +2318,15 @@ mod tests {
             ErrorKind::ServerError { status: 501, server_message: String::new() },
             ErrorKind::UnexpectedStatus { status: 500, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 505, body_excerpt: String::new() },
+            // A status from where a redirect led: about the one object it was sent for.
+            ErrorKind::RedirectTargetFailed {
+                host: "storage.example.org".into(),
+                url: "https://storage.example.org/o".into(),
+                status: 500,
+                body_excerpt: String::new(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
         ];
         for kind in goes_on {
             let name = format!("{kind:?}");

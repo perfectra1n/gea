@@ -20,8 +20,11 @@ use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 
+use std::sync::Arc;
+
 use crate::error::{Result, usage};
 use crate::http::base64;
+use crate::http::sign::{self, SignTarget, SshSigner};
 
 /// The `Authorization` scheme prefix Gitea requires for API tokens.
 ///
@@ -76,6 +79,10 @@ pub enum Auth {
     /// HTTP Basic. Gitea accepts it, and it is the only way to use a password + TOTP to
     /// *create* a token in the first place, which `gea auth login` needs.
     Basic { user: String, pass: SecretString },
+    /// Each request is signed with an SSH key (an HTTP signature), which Gitea checks against
+    /// the account's SSH keys. Nothing secret is sent: the signature covers one request and
+    /// expires in seconds. See [`crate::http::sign`].
+    Signed(Arc<dyn SshSigner>),
 }
 
 impl Auth {
@@ -95,6 +102,11 @@ impl Auth {
         matches!(self, Auth::None)
     }
 
+    /// Whether each request is signed rather than carrying a credential.
+    pub fn is_signed(&self) -> bool {
+        matches!(self, Auth::Signed(_))
+    }
+
     /// Whether a credential was actually presented. A `401` means "your token was rejected"
     /// when this is true and "you are not logged in" when it is false — two different errors
     /// with two different remedies.
@@ -109,6 +121,7 @@ impl Auth {
             Auth::None => None,
             Auth::Token(t) | Auth::Bearer(t) => Some(t.expose_secret()),
             Auth::Basic { pass, .. } => Some(pass.expose_secret()),
+            Auth::Signed(_) => None,
         }
     }
 }
@@ -126,6 +139,7 @@ impl fmt::Debug for Auth {
             Auth::Basic { user, .. } => {
                 f.debug_struct("Basic").field("user", user).field("pass", &"<redacted>").finish()
             }
+            Auth::Signed(signer) => write!(f, "Signed({})", signer.key_id()),
         }
     }
 }
@@ -178,6 +192,16 @@ impl From<Auth> for Credentials {
 }
 
 impl Credentials {
+    /// What a request with these credentials presents, as a refusal of it is read.
+    pub fn presented(&self) -> crate::error::classify::Presented {
+        use crate::error::classify::Presented;
+        match &self.auth {
+            Auth::None => Presented::Nothing,
+            Auth::Token(_) | Auth::Bearer(_) | Auth::Signed(_) => Presented::Token,
+            Auth::Basic { .. } => Presented::Password { with_otp: self.otp.is_some() },
+        }
+    }
+
     pub fn new(auth: Auth) -> Self {
         auth.into()
     }
@@ -229,6 +253,8 @@ impl Credentials {
                 let v = format!("Basic {encoded}");
                 headers.insert(http::header::AUTHORIZATION, sensitive(&v, "basic credentials")?);
             }
+            // Signed once the URL and body are final; see `Credentials::sign`.
+            Auth::Signed(_) => {}
         }
 
         if let Some(code) = &self.otp {
@@ -245,6 +271,19 @@ impl Credentials {
             }
         }
         Ok(query)
+    }
+}
+
+impl Credentials {
+    /// Sign the request, for [`Auth::Signed`]; nothing for any other credential. Called per
+    /// attempt, after the URL and body are final, so a retry is signed afresh.
+    pub fn sign(&self, headers: &mut HeaderMap, target: &SignTarget<'_>) -> Result<()> {
+        match &self.auth {
+            Auth::Signed(signer) => {
+                sign::sign_request(signer.as_ref(), target, jiff::Timestamp::now(), headers)
+            }
+            Auth::None | Auth::Token(_) | Auth::Bearer(_) | Auth::Basic { .. } => Ok(()),
+        }
     }
 }
 

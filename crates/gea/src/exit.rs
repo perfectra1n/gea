@@ -342,6 +342,12 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
         ErrorKind::Warning { problem, fix } => {
             ErrorKind::Warning { problem: problem.clone(), fix: fix.clone() }
         }
+        ErrorKind::ConnectionSetting { host, key, path, reason } => ErrorKind::ConnectionSetting {
+            host: host.clone(),
+            key: *key,
+            path: path.clone(),
+            reason: reason.clone(),
+        },
         ErrorKind::UnknownHost { given, known } => {
             ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
         }
@@ -350,7 +356,9 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
             login: login.clone(),
             reason: reason.clone(),
         },
-        ErrorKind::TlsVerificationDisabled => ErrorKind::TlsVerificationDisabled,
+        ErrorKind::TlsVerificationDisabled { source } => {
+            ErrorKind::TlsVerificationDisabled { source: source.clone() }
+        }
         _ => return None,
     };
     Some(Error::new(kind))
@@ -462,10 +470,21 @@ mod tests {
                 login: "alice".into(),
                 reason: None,
             },
-            ErrorKind::TlsVerificationDisabled,
+            ErrorKind::TlsVerificationDisabled { source: gitea_core::http::InsecureSource::Flag },
+            ErrorKind::ConnectionSetting {
+                host: "git.example.org".into(),
+                key: gitea_core::config::InstanceKey::CaFile,
+                path: Some("/h/ca.pem".into()),
+                reason: "the path is not text".into(),
+            },
             crate::cmd::alias::already_set("co", "aliases.toml"),
             crate::cmd::alias::refused("my co", &refused, "aliases.toml"),
-            crate::cmd::auth::login::login_ignored("alice", "bob", &host),
+            crate::cmd::auth::login::login_ignored(
+                "alice",
+                "bob",
+                &host,
+                gitea_core::error::Proof::Token,
+            ),
             crate::cmd::auth::logout::token_still_exported(vec!["GEA_TOKEN".into()]),
             crate::cmd::config::unknown_keys(std::path::Path::new("/h/config.toml"), &["x".into()]),
         ];
@@ -503,10 +522,15 @@ mod tests {
              correct my co in what was read from stdin, then gea alias import -\n"
         );
         assert_eq!(
-            text(crate::cmd::auth::login::login_ignored("alice", "bob", &host)),
-            "warning: --login alice was ignored: this token belongs to bob, and a token is \
+            text(crate::cmd::auth::login::login_ignored(
+                "alice",
+                "bob",
+                &host,
+                gitea_core::error::Proof::Token,
+            )),
+            "warning: --login alice was ignored: this token belongs to bob, and a login is \
              always filed under the account it actually authenticates as\n\nwhat to do:\n  \
-             to save a token as alice, log in with one alice created:\n  \
+             to log in as alice, use a token alice created:\n  \
              gea auth login --host git.example.org\n"
         );
         assert_eq!(

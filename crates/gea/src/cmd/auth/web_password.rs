@@ -18,7 +18,7 @@ use std::io::Write;
 
 use gitea_core::config::{Grant, HostKey, Slot};
 use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::TlsPolicy;
+use gitea_core::http::Connection;
 use gitea_core::web::{LoginStep, WebClient, WebCredential, login, session};
 
 use crate::cmd::auth::common::{Setup, warn};
@@ -33,13 +33,17 @@ pub struct Ctx<'a> {
     /// The global `--login`. Non-interactively this is the only way to name the account, which
     /// is the shape CI needs: `--login bot < password-file`.
     pub login: Option<&'a str>,
-    /// From `--insecure-skip-tls-verify`; see [`crate::runtime::tls_policy`].
-    pub tls: TlsPolicy,
+    /// How to reach the instance; see [`crate::runtime::connection`].
+    pub connection: Connection,
 }
 
 pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
-    let client = crate::runtime::web_client(&ctx.url, ctx.tls)?;
-    let user = ask_user(&ctx)?;
+    let client = crate::runtime::web_client(&ctx.url, &ctx.connection)?;
+    let user = ask_user(
+        ctx.login,
+        ctx.interactive,
+        " In CI, prefer setting GEA_WEB_SESSION from a session exported with `gea auth export --web`.",
+    )?;
 
     let cred = crate::runtime::block_on_value(sign_in(&client, &user, &ctx));
     let cred = cred?;
@@ -97,17 +101,16 @@ async fn sign_in(client: &WebClient, user: &str, ctx: &Ctx<'_>) -> Result<WebCre
     }
 }
 
-fn ask_user(ctx: &Ctx<'_>) -> Result<String> {
-    if let Some(named) = ctx.login {
+/// The account to sign in as: `--login`, else a prompt, else a usage error naming `--login`, with
+/// `ci_hint` appended (what a CI job should do instead).
+pub(crate) fn ask_user(login: Option<&str>, interactive: bool, ci_hint: &str) -> Result<String> {
+    if let Some(named) = login {
         return Ok(named.to_owned());
     }
-    if !ctx.interactive {
-        return Err(usage(
-            "no username to sign in as: pass --login <USER>, or run this on a terminal. In CI, \
-             prefer setting GEA_WEB_SESSION from a session exported with \
-             `gea auth export --web`."
-                .to_owned(),
-        ));
+    if !interactive {
+        return Err(usage(format!(
+            "no username to sign in as: pass --login <USER>, or run this on a terminal.{ci_hint}"
+        )));
     }
     crate::cmd::support::interact::ask(
         crate::cmd::support::interact::Needed::Flag("--login"),

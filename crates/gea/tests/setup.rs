@@ -895,6 +895,417 @@ fn setup_git_reads_a_saved_hosts_subpath_as_the_host_reads() {
     }
 }
 
+/// The TLS fixtures gitea-core's tests use: a test CA and a client certificate with its key.
+fn tls_fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../gitea-core/tests/fixtures/tls").join(name)
+}
+
+/// Bug this prevents: a CA path stored relative to wherever `config set` ran, so it stops
+/// resolving from any other directory, or hosts.toml left readable by other accounts.
+#[test]
+fn set_ca_file_stores_an_absolute_path_in_hosts_toml_at_0600() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let cwd = tmp();
+    std::fs::copy(tls_fixture("ca.pem"), cwd.path().join("ca.pem")).unwrap();
+    cmd(dir.path())
+        .current_dir(cwd.path())
+        .args(["config", "set", "ca_file", "ca.pem", "--host", "localhost:1"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    let want = cwd.path().join("ca.pem");
+    assert!(text.contains(&format!("ca_file = {:?}", want.display().to_string())), "{text}");
+    assert!(text.contains(PLANTED_TOKEN), "the login survives: {text}");
+    #[cfg(unix)]
+    assert_eq!(mode_of(&dir.path().join("hosts.toml")), 0o600);
+    let out = cmd(dir.path())
+        .args(["config", "get", "ca_file", "--host", "localhost:1", "--json", "value,source"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["source"], "instance");
+    assert_eq!(v["value"], want.display().to_string());
+}
+
+#[test]
+fn instance_settings_are_checked_when_set() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+    let junk = dir.path().join("junk.pem");
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", junk.to_str().unwrap(), "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("ca_file"));
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", "/x.pem"])
+        .assert()
+        .code(2)
+        .stderr(contains("--host"))
+        .stderr(contains("localhost:1"));
+    let key = tls_fixture("client.key");
+    cmd(dir.path())
+        .args(["config", "set", "client_key", key.to_str().unwrap(), "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("client_cert"));
+    cmd(dir.path())
+        .args(["config", "set", "headers", "Authorization: x", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("login"));
+}
+
+#[test]
+fn unsetting_client_cert_clears_client_key_and_headers_print_masked() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let set = |key: &str, value: &str| {
+        cmd(dir.path())
+            .args(["config", "set", key, value, "--host", "localhost:1"])
+            .assert()
+            .success();
+    };
+    set("client_cert", tls_fixture("client.pem").to_str().unwrap());
+    set("client_key", tls_fixture("client.key").to_str().unwrap());
+    set("headers", "X-Secret: hunter2");
+    set("headers", "X-Ref: $SOME_VAR");
+    let out = cmd(dir.path())
+        .args(["config", "get", "headers", "--host", "localhost:1"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(shown, "x-ref: $SOME_VAR\nx-secret: <set>\n");
+    let out = cmd(dir.path()).args(["config", "list", "--host", "localhost:1"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+    cmd(dir.path())
+        .args(["config", "unset", "client_cert", "--host", "localhost:1"])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!text.contains("client_key"), "{text}");
+}
+
+/// Bug this prevents: `config set ca_file` leaving the user to find out that git, unlike gea,
+/// trusts the file in place of the system's CAs rather than beside them.
+#[test]
+fn setting_ca_file_says_git_trusts_it_alone() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    cmd(dir.path())
+        .args(["config", "set", "ca_file", tls_fixture("ca.pem").to_str().unwrap()])
+        .args(["--host", "localhost:1"])
+        .assert()
+        .success()
+        .stderr(contains("git"))
+        .stderr(contains("alone"));
+}
+
+/// Bug this prevents: `config set client_cert` refusing another certificate as a mismatch with
+/// the old one's saved key, or clearing that key without a word.
+#[test]
+fn a_new_client_cert_replaces_the_pair_and_says_the_old_key_was_cleared() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let set = |key: &str, file: &str| {
+        cmd(dir.path())
+            .args(["config", "set", key, tls_fixture(file).to_str().unwrap()])
+            .args(["--host", "localhost:1"])
+            .assert()
+            .success()
+    };
+    set("client_cert", "client.pem");
+    set("client_key", "client.key");
+    set("client_cert", "server.pem").stderr(contains("client_key cleared"));
+    set("client_key", "server.key");
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(text.contains("server.key") && !text.contains("client.key"), "{text}");
+}
+
+/// A loopback instance answering every request with `GET /user`'s reply for `login`: enough
+/// for `auth login --with-token` to verify a token and save. Detached: every test is its own
+/// process under nextest, and the thread dies with it.
+fn user_stub(login: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = format!(r#"{{"id":1,"login":"{login}"}}"#);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+/// Bug this prevents: `auth login --client-cert` clearing the old certificate's `client_key`
+/// without a word, where `config set client_cert` says so; or clearing it when the certificate
+/// named is the one already stored, which the key still belongs to.
+#[test]
+fn a_login_with_a_new_client_cert_says_the_old_key_was_cleared() {
+    let dir = tmp();
+    let host = user_stub("tester");
+    let pem = |f: &str| tls_fixture(f).to_str().unwrap().to_owned();
+    let login = |cert: &str, key: Option<&str>| {
+        let mut c = cmd(dir.path());
+        c.args(["auth", "login", "--host", &host, "--with-token", "--client-cert", cert]);
+        if let Some(k) = key {
+            c.args(["--client-key", k]);
+        }
+        c.write_stdin("tok\n").assert().success()
+    };
+    login(&pem("client.pem"), Some(&pem("client.key")))
+        .stderr(contains("client_key cleared").not());
+    // The same certificate again: its key still belongs to it, and stays.
+    login(&pem("client.pem"), None).stderr(contains("client_key cleared").not());
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(text.contains("client.key"), "{text}");
+    // Another certificate, holding its own key: the old key goes, said as `config set` says it.
+    let both = dir.path().join("both.pem");
+    let read = |f: &str| std::fs::read_to_string(tls_fixture(f)).unwrap();
+    std::fs::write(&both, read("server.pem") + &read("server.key")).unwrap();
+    login(both.to_str().unwrap(), None).stderr(contains("client_key cleared"));
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!text.contains("client.key"), "{text}");
+}
+
+/// Bug this prevents: a client certificate renewed in place (the same path, a new key) refused
+/// by `config set client_cert` because the old key no longer fits it, and refused by
+/// `auth login --client-cert --client-key` because the certificate was checked against the old
+/// key before the new one was set.
+#[test]
+fn a_certificate_renewed_in_place_is_taken_by_config_set_and_by_login() {
+    let dir = tmp();
+    let host = user_stub("tester");
+    let copy = |from: &str, to: &str| {
+        std::fs::copy(tls_fixture(from), dir.path().join(to)).unwrap();
+    };
+    let at = |f: &str| dir.path().join(f).to_str().unwrap().to_owned();
+    let login = |cert: &str, key: &str| {
+        cmd(dir.path())
+            .args(["auth", "login", "--host", &host, "--with-token"])
+            .args(["--client-cert", cert, "--client-key", key])
+            .write_stdin("tok\n")
+            .assert()
+            .success()
+    };
+    copy("client.pem", "me.pem");
+    copy("client.key", "old.key");
+    login(&at("me.pem"), &at("old.key"));
+    // Renewed in place, its new key beside it: one login sets the pair, said as no clearing.
+    copy("server.pem", "me.pem");
+    copy("server.key", "new.key");
+    login(&at("me.pem"), &at("new.key")).stderr(contains("client_key cleared").not());
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(text.contains("new.key") && !text.contains("old.key"), "{text}");
+    // Renewed again, through config set: the key it no longer fits is cleared, and said.
+    copy("client.pem", "me.pem");
+    cmd(dir.path())
+        .args(["config", "set", "client_cert", &at("me.pem"), "--host", &host])
+        .assert()
+        .success()
+        .stderr(contains("client_key cleared"));
+}
+
+/// Bug this prevents: a login that failed leaving its connection flags behind in hosts.toml, or
+/// a bad file accepted and only failing the next command.
+#[test]
+fn login_flags_are_saved_only_on_success() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let before = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-token", "--header", "X-A: 1"])
+        .write_stdin("tok\n")
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap(), before);
+
+    std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+    let junk = dir.path().join("junk.pem");
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-token", "--ca-file"])
+        .arg(&junk)
+        .write_stdin("tok\n")
+        .assert()
+        .code(2)
+        .stderr(contains("ca_file"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-token", "--header", "Cookie: x"])
+        .write_stdin("tok\n")
+        .assert()
+        .code(2)
+        .stderr(contains("cannot be configured"));
+}
+
+/// `--create-token` needs a password to mint with; without `--with-password` it is a usage
+/// error, and without a terminal the account must be named with `--login`.
+#[test]
+fn create_token_is_refused_before_the_network_when_something_is_missing() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--create-token"])
+        .assert()
+        .code(2)
+        .stderr(contains("--with-password"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .write_stdin("pw\n")
+        .assert()
+        .code(2)
+        .stderr(contains("--login"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .args(["--login", "ada", "--token-name", " "])
+        .assert()
+        .code(2)
+        .stderr(contains("token name"));
+    // Nothing was written: no login happened.
+    assert!(!dir.path().join("hosts.toml").exists());
+}
+
+/// Bug this prevents: `--scope` (the spelling `user token create` uses) being rejected, or one of
+/// the two spellings silently dropping the other's values.
+#[test]
+fn scope_and_scopes_are_one_repeatable_flag() {
+    let dir = tmp();
+    // No network is reached: the default-scope note and the scope parsing happen first, and the
+    // password read fails on an empty pipe.
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .args(["--login", "ada", "--scope", "read:user", "--scopes", "read:issue,read:repository"])
+        .write_stdin("")
+        .assert()
+        .code(2)
+        .stderr(contains("no --scope given").not())
+        .stderr(contains("printf"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--with-password", "--create-token"])
+        .args(["--login", "ada"])
+        .write_stdin("")
+        .assert()
+        .code(2)
+        .stderr(contains("no --scope given; the token gets write:activitypub"));
+}
+
+#[test]
+fn setup_git_all_with_host_is_a_usage_error() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    cmd(dir.path())
+        .args(["auth", "setup-git", "--all", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("drop --host"));
+}
+
+/// Bug this prevents: `--local` outside a checkout writing to whatever repository git finds, or
+/// failing with git's own "not in a git directory".
+#[test]
+fn setup_git_local_outside_a_checkout_names_cwd() {
+    let dir = tmp();
+    with_file_token(dir.path());
+    let outside = tmp();
+    cmd(dir.path())
+        .current_dir(outside.path())
+        .env("GIT_CEILING_DIRECTORIES", outside.path().parent().unwrap())
+        .args(["auth", "setup-git", "--local", "--dry-run"])
+        .assert()
+        .code(2)
+        .stderr(contains("--cwd"));
+}
+
+/// A `hosts.toml` whose one login signs its requests: the file store holds the signer document
+/// where a token would be.
+fn with_signed_login(dir: &Path) {
+    std::fs::write(
+        dir.join("hosts.toml"),
+        "active = \"localhost:1\"\n\n[[hosts]]\nname = \"localhost:1\"\n\
+         url = \"http://localhost:1\"\nactive_login = \"perf3ct\"\ncredential_store = \"file\"\n\n\
+         [[hosts.logins]]\nuser = \"perf3ct\"\nkind = \"ssh-signature\"\n\
+         token = '{\"v\":1,\"kind\":\"ssh-signature\",\"key\":\"agent\",\"key_id\":\"SHA256:abc\"}'\n",
+    )
+    .expect("write hosts.toml");
+}
+
+#[test]
+fn auth_token_refuses_a_signed_login() {
+    let dir = tmp();
+    with_signed_login(dir.path());
+    cmd(dir.path())
+        .args(["auth", "token", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(contains("SSH key"));
+}
+
+/// git reads the helper's stdout as the protocol: a signing login answers nothing there, and
+/// says why on stderr, which git shows.
+#[test]
+fn git_credential_is_silent_for_a_signed_login() {
+    let dir = tmp();
+    with_signed_login(dir.path());
+    cmd(dir.path())
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=localhost:1\n\n")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(contains("SSH key"));
+    cmd(dir.path())
+        .args(["auth", "setup-git", "--host", "localhost:1"])
+        .assert()
+        .code(2)
+        .stderr(contains("git_protocol ssh"))
+        .stderr(contains("replaces the SSH-key login"));
+    // With every host skipped, `--all` says why, not that no host is configured.
+    cmd(dir.path())
+        .args(["auth", "setup-git", "--all"])
+        .assert()
+        .code(2)
+        .stderr(contains("every host's active login signs"));
+}
+
+/// The signer is built before anything is sent: no agent, or a key that is not there, is
+/// reported at once and names what to do.
+#[test]
+fn a_signed_login_without_a_usable_key_fails_before_the_network() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env_remove("SSH_AUTH_SOCK")
+        .args(["auth", "login", "--host", "localhost:1", "--ssh-agent-key"])
+        .assert()
+        .code(4)
+        .stderr(contains("ssh-agent"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--ssh-key", "/nonexistent/id_ed25519"])
+        .assert()
+        .code(4)
+        .stderr(contains("/nonexistent/id_ed25519"));
+    cmd(dir.path())
+        .args(["auth", "login", "--host", "localhost:1", "--ssh-agent-key", "id_rsa"])
+        .assert()
+        .code(2)
+        .stderr(contains("SHA256"));
+    assert!(!dir.path().join("hosts.toml").exists());
+}
+
 // ------------------------------------------------------------------------------------ alias
 
 /// The end-to-end claim this whole feature makes: `gea alias set X '<command>'` then `gea X`.
@@ -923,6 +1334,57 @@ fn an_alias_that_shadows_a_real_command_is_refused_by_name() {
         .stderr(contains("already a real gea command"))
         .stderr(contains("gea pr --help"));
     cmd(dir.path()).args(["alias", "set", "raw", "api version"]).assert().code(2);
+}
+
+/// Bug this prevents: `alias set` silently replacing an alias someone tuned by hand.
+#[test]
+fn alias_set_over_a_different_expansion_needs_clobber() {
+    let dir = tmp();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash"])
+        .assert()
+        .code(2)
+        .stderr(contains("already expands to \"completion fish\""))
+        .stderr(contains("--clobber"));
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c gea"));
+    cmd(dir.path())
+        .args(["alias", "set", "shell", "completion bash", "--clobber"])
+        .assert()
+        .success();
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c gea").not());
+}
+
+/// `alias delete` checks every name before deleting any, and `--all` needs `--yes` with no
+/// terminal to ask.
+#[test]
+fn alias_delete_takes_several_names_or_all() {
+    let dir = tmp();
+    for (name, expansion) in [("a", "pr list"), ("b", "issue list"), ("c", "repo view")] {
+        cmd(dir.path()).args(["alias", "set", name, expansion]).assert().success();
+    }
+    let names = || {
+        let out = cmd(dir.path()).args(["alias", "list", "--json", "name"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    cmd(dir.path())
+        .args(["alias", "delete", "a", "nope", "b"])
+        .assert()
+        .code(2)
+        .stderr(contains("\"nope\""))
+        .stderr(contains("nothing was deleted"));
+    assert_eq!(names(), r#"[{"name":"a"},{"name":"b"},{"name":"c"}]"#.to_owned() + "\n");
+
+    cmd(dir.path()).args(["alias", "delete", "a", "b"]).assert().success();
+    assert_eq!(names(), "[{\"name\":\"c\"}]\n");
+
+    cmd(dir.path()).args(["alias", "delete", "--all"]).assert().code(2).stderr(contains("--yes"));
+    cmd(dir.path()).args(["alias", "delete", "--all", "--yes"]).assert().success();
+    assert_eq!(names(), "[]\n");
+    // Nothing left is not an error.
+    cmd(dir.path()).args(["alias", "delete", "--all"]).assert().success();
+    cmd(dir.path()).args(["alias", "delete"]).assert().code(2);
 }
 
 /// The worst failure this file guards against: an alias loop hanging the process before it prints
@@ -1102,7 +1564,7 @@ fn local_leaves_in_every_output_mode() {
         &["config", "list", "--jq", ".[0].key"][..],
         &["config", "list", "--json"][..],
         &["config", "get", "editor"][..],
-        &["config", "get", "editor", "--json", "x"][..],
+        &["config", "get", "editor", "--json", "value,source"][..],
         &["auth", "status", "--json"][..],
         &["auth", "status", "--jq", ".[].login"][..],
         &["auth", "token", "--jq", "."][..],

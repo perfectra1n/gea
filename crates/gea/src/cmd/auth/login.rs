@@ -1,14 +1,23 @@
 //! `gea auth login` — the command every authentication error tells the user to run.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{Grant, HostEntry, HostKey};
-use gitea_core::error::{ErrorKind, Result, TokenSource, WarningFix};
+use gitea_core::config::{Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
+use gitea_core::error::render::command_with;
+use gitea_core::error::{ErrorKind, Proof, Result, TokenSource, WarningFix};
+use gitea_core::http::Connection;
 use gitea_core::types::Scope;
 
 use super::common::{self, Setup};
 use super::{web_login, web_password};
+use gitea_model::AccessToken;
+use secrecy::SecretString;
+
+use super::mint::{self, Chosen, MintScopes, PasswordAsk, Then, TokenName};
+use super::ssh_login::{self, AgentChoice};
+use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
@@ -39,9 +48,16 @@ pub struct Args {
     #[arg(long)]
     pub insecure_storage: bool,
 
-    /// Scopes the token was created with, recorded so a 403 can say what it has
-    #[arg(long, value_name = "SCOPES", value_delimiter = ',')]
-    pub scopes: Vec<String>,
+    /// Token scopes: recorded for a pasted token, so a 403 can say what it has; minted with
+    /// --create-token (default: write on everything but admin). Repeatable, or comma-separated
+    #[arg(
+        long,
+        visible_alias = "scope",
+        value_name = "SCOPES",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    pub scopes: Vec<Scope>,
 
     // Long-only on purpose, and not a doc comment because this is a note to the next person
     // editing this file rather than to a user reading --help. Every other `-w` in gea means
@@ -58,6 +74,34 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["with_token", "token", "web"])]
     pub with_password: bool,
 
+    /// With --with-password: create an API token from the password and store it, instead of a
+    /// web session
+    #[arg(long, requires = "with_password")]
+    pub create_token: bool,
+
+    /// Name for the token --create-token makes (default: gea-<hostname>-<timestamp>)
+    #[arg(long, value_name = "NAME", requires = "create_token")]
+    pub token_name: Option<TokenName>,
+
+    /// Sign API requests with this SSH private key (ed25519) instead of a token
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["with_token", "token", "web", "with_password", "ssh_agent_key"]
+    )]
+    pub ssh_key: Option<PathBuf>,
+
+    /// Sign API requests with a key held by ssh-agent (ed25519 or RSA); FINGERPRINT
+    /// (SHA256:…, as `ssh-add -l` prints it) picks one when the agent holds several
+    #[arg(
+        long,
+        value_name = "FINGERPRINT",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["with_token", "token", "web", "with_password"]
+    )]
+    pub ssh_agent_key: Option<AgentChoice>,
+
     /// Print the authorization URL instead of opening a browser, and paste the reply back
     #[arg(long, requires = "web")]
     pub no_browser: bool,
@@ -69,6 +113,29 @@ pub struct Args {
     /// Seconds to wait for the browser to come back
     #[arg(long, value_name = "SECONDS", requires = "web", default_value_t = 120)]
     pub timeout: u64,
+
+    /// PEM CA certificate(s) to trust for this instance beside the system's, kept for later
+    /// commands (git trusts it alone, so for git it must hold every CA needed)
+    #[arg(long, value_name = "FILE")]
+    pub ca_file: Option<PathBuf>,
+
+    /// PEM client certificate for an instance that requires one, kept for later commands
+    #[arg(long, value_name = "FILE")]
+    pub client_cert: Option<PathBuf>,
+
+    /// Unencrypted PEM key for --client-cert (default: the key inside --client-cert)
+    #[arg(long, value_name = "FILE", requires = "client_cert")]
+    pub client_key: Option<PathBuf>,
+
+    /// "Name: value" to send with every request to this instance; a value of $NAME is read from
+    /// the environment each time (repeatable)
+    #[arg(long = "header", value_name = "NAME: VALUE", value_parser = header_spec)]
+    pub headers: Vec<HeaderSpec>,
+}
+
+/// `--header`'s value parser: [`HeaderSpec`]'s refusal, reported as gea's usage error.
+fn header_spec(s: &str) -> std::result::Result<HeaderSpec, Refusal> {
+    s.parse().map_err(|e: gitea_core::Error| Refusal::new(e.to_string()))
 }
 
 const LONG_HELP: &str = "\
@@ -87,7 +154,32 @@ not expire, which is what CI should use.
   gea auth login --host codeberg.org --web
   gea auth login --host git.example.org --web --no-browser
   gea auth login --host git.example.org --with-token < token.txt
-  echo $TOKEN | gea auth login --host git.example.org --with-token";
+  echo $TOKEN | gea auth login --host git.example.org --with-token
+
+--with-password --create-token signs in with your password (and --otp code) and
+mints an API token instead of storing a web session. It is verified and stored
+like a pasted one; --scope picks its scopes (default: write on every area but
+admin) and --token-name its name.
+
+  printf '%s' \"$PASS\" | gea auth login --host git.example.org --with-password \\
+      --create-token --login bot --scope write:repository --scope read:user
+
+--ssh-key or --ssh-agent-key logs in without a token: every API request is
+signed with an SSH key already on your account (ed25519 from a file; ed25519 or
+RSA through ssh-agent). It carries the account's full rights, so --scope does
+not apply, and there is no token for `gea auth token` or git over HTTPS.
+
+  gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
+  gea auth login --host git.example.org --ssh-agent-key SHA256:…
+
+An instance behind a private CA, one that asks for a client certificate, or one
+behind an access proxy that wants headers: the settings are kept for the host
+and used by every later command (change them with `gea config set --host`).
+
+  gea auth login --host git.internal --ca-file ca.pem --with-token < token.txt
+  gea auth login --host git.internal --client-cert me.pem --client-key me.key
+  gea auth login --host git.example.org --header 'CF-Access-Client-Id: $CF_ID' \\
+      --header 'CF-Access-Client-Secret: $CF_SECRET'";
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
@@ -105,6 +197,59 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let entry = setup.hosts.add_host(&host_input)?;
         (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
+    // The connection flags apply to the verifying request too, so they are on the entry before
+    // any client is built; like everything else here, they reach disk only on success.
+    let cleared = apply_settings(&mut setup, &key, args)?;
+    let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
+    let target = Target { key: key.clone(), url, settings_url, interactive, connection };
+    let outcome = login_with(globals, args, setup, term, target);
+    if outcome.is_ok() {
+        // Said once the settings are saved, as `config set` says it.
+        crate::cmd::config::say_cleared(&key, InstanceKey::ClientCert, &cleared);
+    }
+    if outcome.is_ok() && globals.insecure_skip_tls_verify && args.ca_file.is_none() {
+        // Never persisted by the flag: a one-off relaxation must not become a permanent one.
+        support::note(
+            &term,
+            &format!(
+                "note: certificate checks were skipped for this login only; to keep skipping \
+                 them for this host: {} (better: --ca-file with the instance's CA)",
+                gitea_core::error::render::command(
+                    "config set insecure true",
+                    Some(key.as_str()),
+                    None
+                )
+            ),
+        );
+    }
+    outcome
+}
+
+/// The host a login is for, as `run` settled it.
+pub(super) struct Target {
+    pub(super) key: HostKey,
+    pub(super) url: String,
+    /// Where a token is created, for the paste prompt's hint.
+    pub(super) settings_url: String,
+    pub(super) interactive: bool,
+    pub(super) connection: Connection,
+}
+
+/// The login proper, by method, once the host and its connection are settled.
+fn login_with(
+    globals: &GlobalOpts,
+    args: &Args,
+    setup: Setup,
+    term: Term,
+    target: Target,
+) -> Result<()> {
+    if args.create_token {
+        return mint_and_store(globals, args, setup, &target);
+    }
+    if let Some(key) = ssh_login::KeyChoice::from_args(args) {
+        return ssh_login::run(globals, args, setup, &target, key);
+    }
+    let Target { key, url, settings_url, interactive, connection } = target;
 
     if args.with_password {
         if !args.scopes.is_empty() {
@@ -121,7 +266,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 interactive,
                 otp: globals.otp.as_deref(),
                 login: globals.login.as_deref(),
-                tls: crate::runtime::tls_policy(globals),
+                connection,
             },
         );
     }
@@ -148,12 +293,171 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 no_browser: args.no_browser,
                 timeout: std::time::Duration::from_secs(args.timeout),
                 insecure_storage: args.insecure_storage,
+                connection,
             },
         );
     }
 
     let token = read_token(args, &settings_url, interactive, &term)?;
-    store_token(globals, args, setup, &key, &url, &token)
+    let target = Target { key, url, settings_url, interactive, connection };
+    let verified = Verified { token: &token, scopes: args.scopes.clone(), created: None };
+    store_token(globals, args, setup, &target, verified)
+}
+
+/// `--with-password --create-token`: mint a token with the password, then store it as a pasted
+/// one would be — verified with `GET /user`, filed under the server's login, scopes recorded.
+fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Target) -> Result<()> {
+    let key = &target.key;
+    let user = web_password::ask_user(globals.login.as_deref(), target.interactive, "")?;
+    let scopes = MintScopes::or_default(&args.scopes);
+    // Said even without a terminal: a script should see what its token can do when that is not
+    // exactly what it named.
+    let shown = gitea_core::types::scope::join(scopes.as_slice());
+    match scopes.how() {
+        Chosen::Defaulted => {
+            support::warn(&format!("note: no --scope given; the token gets {shown}"));
+        }
+        Chosen::WithReadUser => support::warn(&format!(
+            "note: read:user added, which gea needs to check whose token it is; the token gets \
+             {shown}"
+        )),
+        Chosen::AsNamed => {}
+    }
+    let name =
+        args.token_name.clone().unwrap_or_else(|| TokenName::generated(jiff::Timestamp::now()));
+    let missing = format!(
+        "no password to create a token with: pipe one in (printf '%s' \"$PASS\" | {}), or run \
+         this on a terminal",
+        command_with("auth login --with-password --create-token", &[], Some(key.as_str()), None)
+            .flag_value("--login", &user)
+    );
+    let ask = PasswordAsk { user: &user, may_prompt: target.interactive, missing: &missing };
+    let password = mint::password(&ask, Then::Write)?;
+    // `user` is the name signed in with, which may be an email address; the token is minted,
+    // and named in what follows, under the account's own login.
+    let signed_in_as = user;
+    let (token, user) =
+        mint_once_or_with_a_code(globals, target, &signed_in_as, &password, &name, &scopes)?;
+
+    let verified = Verified {
+        token: &token.sha1,
+        scopes: scopes.as_slice().to_vec(),
+        created: Some(Minted { name: &name, signed_in_as: &signed_in_as }),
+    };
+    store_token(globals, args, setup, target, verified).map_err(|e| {
+        // The token exists on the server whatever happened here; say how to remove it.
+        e.with_hint(format!(
+            "a token named {name} now exists on {user}'s account; remove it with: {}",
+            command_with("user token delete", &[name.as_str()], Some(key.as_str()), None)
+                .flag_value("--username", &user)
+        ))
+    })
+}
+
+/// [`mint::mint`], asking once for a two-factor code when the account needs one and `--otp`
+/// gave none. With the token, the account's login: Gitea signs in by login or email, but mints
+/// only at `/users/{login}/tokens`, so the login is asked of `GET /user` first.
+fn mint_once_or_with_a_code(
+    globals: &GlobalOpts,
+    target: &Target,
+    user: &str,
+    password: &SecretString,
+    name: &TokenName,
+    scopes: &MintScopes,
+) -> Result<(AccessToken, String)> {
+    let attempt = |otp: Option<&str>| {
+        crate::runtime::block_on_value(async {
+            let client = mint::basic_client(&target.url, &target.connection, user, password, otp)?;
+            let login = mint::login_of(&client).await?;
+            let token = mint::mint(&client, &login, name, scopes.as_slice()).await?;
+            Ok::<_, gitea_core::Error>((token, login))
+        })
+    };
+    let minted = match attempt(globals.otp.as_deref()) {
+        Err(e)
+            if globals.otp.is_none() && matches!(e.kind(), ErrorKind::TwoFactorRequired { .. }) =>
+        {
+            if !target.interactive {
+                return Err(support::usage(
+                    "this account needs a two-factor code: pass it with --otp <CODE>",
+                ));
+            }
+            let code = support::interact::ask(
+                support::interact::Needed::Flag("--otp"),
+                "Two-factor code:",
+                None,
+            )?;
+            attempt(Some(code.trim()))
+        }
+        other => other,
+    };
+    minted.map_err(|e| {
+        if mint::name_in_use(&e) {
+            support::usage(format!(
+                "the account {user} signs in to already has a token named {name}; choose another \
+                 with --token-name"
+            ))
+        } else {
+            e
+        }
+    })
+}
+
+/// A token about to be checked and stored.
+struct Verified<'a> {
+    token: &'a str,
+    /// Recorded with the login, so a 403 can say what the token has.
+    scopes: Vec<Scope>,
+    /// When `--create-token` made it: its name, and the name signed in with to make it, from
+    /// `--login` or the prompt (a login in another case, or an email address).
+    created: Option<Minted<'a>>,
+}
+
+/// A token `--create-token` made.
+#[derive(Clone, Copy)]
+struct Minted<'a> {
+    name: &'a TokenName,
+    signed_in_as: &'a str,
+}
+
+/// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
+/// way `gea config set` validates them. A login without them keeps what the host has; a new
+/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate; with
+/// `--client-key` the two are checked and set as a pair. Returns the settings dropped, to be
+/// said.
+fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<InstanceKey>> {
+    let cwd = std::env::current_dir()?;
+    let text = |flag: &str, p: &Path| {
+        p.to_str().map(str::to_owned).ok_or_else(|| {
+            support::usage(format!("{flag} {}: the path is not valid UTF-8", p.display()))
+        })
+    };
+    let mut cleared = Vec::new();
+    if let Some(ca) = &args.ca_file {
+        setup.hosts.instance_set(key, InstanceKey::CaFile, &text("--ca-file", ca)?, &cwd)?;
+    }
+    if let Some(cert) = &args.client_cert {
+        let cert = text("--client-cert", cert)?;
+        match &args.client_key {
+            // Checked and set as a pair, whatever key was stored: a certificate renewed in
+            // place with its new key is one step.
+            Some(k) => {
+                let k = text("--client-key", k)?;
+                setup.hosts.instance_set_identity(key, &cert, &k, &cwd)?;
+            }
+            // A new certificate clears a stored key, which belonged to the old one; the
+            // certificate alone may lack the key, and the pair is checked when the key is set.
+            None => {
+                cleared = setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?
+            }
+        }
+    }
+    for header in &args.headers {
+        if let Some(entry) = setup.hosts.get_mut(key) {
+            entry.settings.headers.set(header.clone());
+        }
+    }
+    Ok(cleared)
 }
 
 /// `--host`, or the question when one may be asked.
@@ -168,36 +472,43 @@ fn host_input(globals: &GlobalOpts, interactive: bool) -> Result<String> {
     }
 }
 
-/// Verify `token` against the server, then file it under the account it authenticates as.
+/// Verify the token against the server, then file it under the account it authenticates as.
 fn store_token(
     globals: &GlobalOpts,
     args: &Args,
     mut setup: Setup,
-    key: &HostKey,
-    url: &str,
-    token: &str,
+    target: &Target,
+    verified: Verified<'_>,
 ) -> Result<()> {
-    let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.trim())).collect();
+    let Verified { token, scopes, created } = verified;
+    let key = &target.key;
     crate::runtime::block_on(async move {
-        let entry = HostEntry::from_input(url)?;
-        let client = common::client_for(
-            &entry,
-            token,
-            TokenSource::Flag,
-            crate::runtime::tls_policy(globals),
-        )?;
+        let entry = HostEntry::from_input(&target.url)?;
+        let client = common::client_for(&entry, token, TokenSource::Flag, &target.connection)?;
         // The one call that makes this command trustworthy.
         let me = common::whoami(&client).await?;
 
-        if let Some(asked) = globals.login.as_deref()
+        // Compared as the saved logins are looked up, exactly: `--login Alice` for alice is
+        // filed under `alice`, which a later `--login Alice` would not find, so it is said. A
+        // minted token is the account `--login` signed in as (by another case, or by email),
+        // so for one it is only how the login is saved.
+        let asked = match created {
+            Some(minted) => Some(minted.signed_in_as),
+            None => globals.login.as_deref(),
+        };
+        if let Some(asked) = asked
             && asked != me.login
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&gitea_core::Error::new(login_ignored(asked, &me.login, key)));
+            common::warn(&gitea_core::Error::new(match created {
+                Some(_) => saved_as(asked, &me.login, key),
+                None => login_ignored(asked, &me.login, key, Proof::Token),
+            }));
         }
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
+        let shown = gitea_core::types::scope::join(&scopes);
         let source =
             creds.store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))?;
 
@@ -213,6 +524,9 @@ fn store_token(
 
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", me.login))?;
+        if let Some(minted) = created {
+            out.line(&format!("Created token {} (scopes {shown})", minted.name))?;
+        }
         out.line(&format!("Token stored in {}", common::stored_in(&source)))
     })
 }
@@ -293,21 +607,54 @@ fn read_stdin_token() -> Result<String> {
     }
 }
 
-/// The warning for `--login asked` given a token that authenticates as `actual`: the token is
-/// filed under `actual`, and one filed under `asked` is a token `asked` created.
-pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
+/// The note for a login `--login asked` named that is saved as `actual`, the account's own
+/// login: the same account, by another case or by email, which later commands name as saved.
+fn saved_as(asked: &str, actual: &str, host: &HostKey) -> ErrorKind {
     ErrorKind::Warning {
         problem: format!(
-            "--login {asked} was ignored: this token belongs to {actual}, and a token is always \
+            "the login is saved as {actual}, the account's login, not {asked}: later commands \
+             name it --login {actual}"
+        ),
+        fix: WarningFix::SavedAs { host: host.to_string() },
+    }
+}
+
+/// The warning for `--login asked` given a credential that authenticates as `actual`: it is
+/// filed under `actual`, and one filed under `asked` is a token `asked` created. When the two
+/// differ only in case they are one account, and the warning says only how it is saved.
+pub(crate) fn login_ignored(asked: &str, actual: &str, host: &HostKey, proof: Proof) -> ErrorKind {
+    if asked.eq_ignore_ascii_case(actual) {
+        return saved_as(asked, actual, host);
+    }
+    let what = proof.noun();
+    ErrorKind::Warning {
+        problem: format!(
+            "--login {asked} was ignored: this {what} belongs to {actual}, and a login is always \
              filed under the account it actually authenticates as"
         ),
-        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string() },
+        fix: WarningFix::LogInAs { asked: asked.to_owned(), host: host.to_string(), with: proof },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--login Alice` for alice's credential told it was ignored, and sent
+    /// to make a token alice created, which is the one it already has.
+    #[test]
+    fn a_login_that_differs_only_in_case_is_told_how_it_is_saved() {
+        let host = HostKey::parse("git.example.org").unwrap();
+        let ErrorKind::Warning { problem, fix } =
+            login_ignored("Alice", "alice", &host, Proof::Token)
+        else {
+            panic!("a warning")
+        };
+        assert!(problem.contains("--login alice") && !problem.contains("ignored"), "{problem}");
+        assert_eq!(fix, WarningFix::SavedAs { host: "git.example.org".into() });
+        let other = login_ignored("bob", "alice", &host, Proof::Token);
+        assert!(matches!(other, ErrorKind::Warning { fix: WarningFix::LogInAs { .. }, .. }));
+    }
 
     /// Bug this prevents: a trailing newline surviving into the `Authorization` header, so
     /// `gea auth login --with-token < token.txt` fails with a 401 that blames the token rather
@@ -334,9 +681,17 @@ mod tests {
             scopes: Vec::new(),
             web: false,
             with_password: false,
+            create_token: false,
+            token_name: None,
+            ssh_key: None,
+            ssh_agent_key: None,
             no_browser: false,
             client_id: None,
             timeout: 120,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
+            headers: Vec::new(),
         };
         let e = read_token(&args, "https://h/user/settings/applications", false, &Term::piped())
             .unwrap_err();

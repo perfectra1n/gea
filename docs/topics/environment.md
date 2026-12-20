@@ -26,7 +26,7 @@ Every global flag works with every command, before or after the command name:
     --no-retry             send each request once
     --max-retries N        retry a retryable failure at most N times
     --insecure-skip-tls-verify
-                           do not verify the server's TLS certificate
+                           do not verify the server's TLS certificate, for this command
     --debug                print context and request details to stderr
     --force                allow binary output on a terminal
 
@@ -89,6 +89,31 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              the editor, in git's order; see "The editor" below
     PAGER                    the pager, when GEA_PAGER is unset; empty: no pager
     BROWSER                  the browser for --web, when config.toml names none
+    SSH_AUTH_SOCK            the ssh-agent a login made with --ssh-agent-key signs through
+
+## Instance settings
+
+How to reach an instance is kept on its entry in hosts.toml and used by every command
+that talks to it (the API, the web session, and git's clone, fetch and push of its
+repositories). Set them at login (`gea auth login --ca-file … --client-cert …
+--client-key … --header …`) or later with `gea config set KEY VALUE --host HOST`:
+
+    ca_file        PEM CA certificate(s) to trust, on top of the system's (git: alone)
+    client_cert    PEM client certificate, for an instance that requires one
+    client_key     its unencrypted PEM key, when not inside client_cert
+    headers        "Name: value" sent with every API and web request (never to git)
+    insecure       true: skip certificate checks for this instance (prefer ca_file)
+
+git takes `ca_file` differently from gea: as its whole CA bundle for the instance
+(`http.<root>.sslCAInfo`, for the git gea runs and in what `gea auth setup-git` writes),
+in place of the system's CAs rather than beside them. A file holding only a private CA is
+enough for gea's own requests, but for git it must hold every CA the instance's certificate
+chains to. `gea config set ca_file` and `gea auth setup-git` say so when they set it.
+
+A header value written `$NAME` (or `${NAME}`) is read from the environment variable
+NAME each time gea runs, so the secret need not be stored; an unset variable drops the
+header with a warning. `http_timeout` in config.toml (globally or per host) is how long
+a connection may stall before a request fails: `30s`, `2m`, or `0` for no limit.
 
 ## The editor
 

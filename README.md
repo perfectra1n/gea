@@ -208,7 +208,17 @@ Which server a command talks to is decided in this order: `--host` (or `$GEA_HOS
 
 Tokens are stored in the OS keyring when available. Without a keyring, use `GITEA_TOKEN` or explicitly choose file storage. Token files use `0600` permissions.
 
-`gea auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `gea` login.
+An instance behind a private CA, one that requires a client certificate, or one behind an access proxy that wants headers is set up once, and every later command (API, web and git) uses the settings:
+
+```bash
+gea auth login --host git.internal --ca-file corp-ca.pem --with-token < token.txt
+gea config set client_cert ~/me.pem --host git.internal
+gea config set headers 'CF-Access-Client-Secret: $CF_SECRET' --host git.example.org
+```
+
+Instead of a token, a login can sign every API request with an SSH key already on your account: `gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519`, or `--ssh-agent-key` to let ssh-agent sign (RSA keys included).
+
+`gea auth setup-git` registers a Git credential helper so Git can use your saved token. The helper ignores Git's credential-removal requests, so a rejected push does not remove your `gea` login. `--all` configures every host you have a login for, `--local` writes the current repository's `.git/config` instead of your global one, and `--keep-helpers` keeps other helpers for the host (a password manager's, say) and adds gea's after them.
 
 ## Gitea features
 
@@ -238,7 +248,7 @@ For repository-related 404 responses, `gea` checks whether the repository is acc
 
 ## Limitations
 
-- SSH `Host` aliases from `~/.ssh/config` are not resolved. Use `gea repo set-default` to select the repository instead.
+- `~/.ssh/config` is not read, so an SSH `Host` alias in a remote (`git@work-forge:o/r.git`) resolves only once the instance's `ssh_host` names it: `gea config set ssh_host work-forge --host git.example.org`. `gea repo set-default` also selects the repository without parsing the remote.
 - No third-party extension commands or TUI.
 - No translated messages.
 - No persistent cache of GET responses. Instance capabilities are cached for the current process.

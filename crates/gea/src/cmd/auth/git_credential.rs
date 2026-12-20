@@ -26,7 +26,6 @@ use clap::Args as ClapArgs;
 use gitea_core::ErrorKind;
 use gitea_core::Result;
 use gitea_core::error::TlsProblem;
-use gitea_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
@@ -58,6 +57,16 @@ fn run_with(
         return Ok(());
     }
     let Some((login, token)) = lookup(globals, &request) else { return Ok(()) };
+    // A signing login has no secret for git, which asks over HTTPS; git moves on to its next
+    // helper, or prompts. One line on stderr says why, since git shows it to the user.
+    let Some(secret) = token.secret() else {
+        crate::cmd::support::warn(&format!(
+            "gea: {login} signs API requests with an SSH key and has no token for git over \
+             HTTPS; use SSH remotes (gea config set git_protocol ssh), or {}",
+            common::token_instead(None)
+        ));
+        return Ok(());
+    };
 
     // Echoing protocol and host back is not required, but it lets git check that the helper
     // answered the question it was asked rather than a cached different one.
@@ -68,7 +77,7 @@ fn run_with(
         writeln!(out, "host={h}")?;
     }
     writeln!(out, "username={login}")?;
-    writeln!(out, "password={}", token.expose())?;
+    writeln!(out, "password={secret}")?;
     out.flush()?;
     Ok(())
 }
@@ -157,16 +166,37 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             if s.can_refresh()
                 && s.is_expiring(crate::oauth_refresh::SKEW, jiff::Timestamp::now()) =>
         {
-            // Always verified: see `CERTIFICATE_LIMIT`.
-            match crate::oauth_refresh::refresh_blocking(
-                s,
-                &mut setup.hosts,
-                &key,
-                &login,
-                &mut creds,
-                &url,
-                TlsPolicy::Verify,
-            ) {
+            // The host's own settings (its CA, client certificate, headers) apply; the global
+            // `--insecure-skip-tls-verify` cannot reach here: see `CERTIFICATE_LIMIT`.
+            let conn = crate::runtime::connection_unsaid(
+                &GlobalOpts { insecure_skip_tls_verify: false, ..globals.clone() },
+                &setup.config,
+                setup.hosts.get(&key),
+            )
+            .map(|(conn, warnings)| {
+                // One line each, like everything this helper says (see the module docs).
+                let insecure = conn.tls().accepts_invalid_certs().then(|| {
+                    ErrorKind::TlsVerificationDisabled {
+                        source: gitea_core::http::InsecureSource::Setting { host: key.clone() },
+                    }
+                });
+                for kind in warnings.into_iter().map(ErrorKind::from).chain(insecure) {
+                    crate::cmd::support::warn(&one_line(&kind));
+                }
+                conn
+            });
+            let refreshed = conn.and_then(|conn| {
+                crate::oauth_refresh::refresh_blocking(
+                    s,
+                    &mut setup.hosts,
+                    &key,
+                    &login,
+                    &mut creds,
+                    &url,
+                    &conn,
+                )
+            });
+            match refreshed {
                 Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
                 Err(e) => {
                     warn_refresh_failed(&e);
@@ -186,13 +216,14 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
 
 /// Said when the helper's OAuth refresh fails on the instance's certificate.
 ///
-/// The helper always verifies. git runs it, not gea, so `--insecure-skip-tls-verify` given to the
-/// gea command that ran git never reaches it, and there is no channel for that permission that
-/// the environment cannot forge. The old token is still handed to git.
+/// The helper uses the host's settings from `hosts.toml` — its `ca_file`, client certificate and
+/// `insecure` — but never the global flag. git runs it, not gea, so `--insecure-skip-tls-verify`
+/// given to the gea command that ran git never reaches it, and there is no channel for that
+/// permission that the environment cannot forge. The old token is still handed to git.
 const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the instance's TLS \
-     certificate is not trusted, and certificate verification cannot be relaxed for the git \
-     credential helper. Add the instance's CA certificate to the system trust store, or log in \
-     with a token instead of OAuth (gea auth login --with-token).";
+     certificate is not trusted, and --insecure-skip-tls-verify cannot reach the git credential \
+     helper. Trust the instance's CA (gea config set ca_file /path/to/ca.pem --host <host>), or \
+     log in with a token instead of OAuth (gea auth login --with-token).";
 
 /// Say once per helper process, on one line, why the session was not renewed. git reads the
 /// helper's stderr straight to the user, in the middle of its own output, so a multi-line
@@ -200,6 +231,11 @@ const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the
 fn warn_refresh_failed(e: &gitea_core::Error) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e)));
+}
+
+/// `kind` as the helper says a warning: its headline, on one line.
+fn one_line(kind: &ErrorKind) -> String {
+    format!("warning: {}", gitea_core::error::render::headline(kind))
 }
 
 fn refresh_failed_line(e: &gitea_core::Error) -> String {
@@ -221,7 +257,7 @@ mod tests {
     /// The limit is stated with both ways out, since the flag cannot help here.
     #[test]
     fn the_certificate_limit_names_both_remedies() {
-        assert!(CERTIFICATE_LIMIT.contains("trust store"));
+        assert!(CERTIFICATE_LIMIT.contains("config set ca_file"));
         assert!(CERTIFICATE_LIMIT.contains("--with-token"));
         let tls = ErrorKind::Tls {
             host: "git.example.org".into(),
@@ -237,6 +273,27 @@ mod tests {
         };
         assert!(!refresh_failed_line(&handshake.into()).contains("certificate"));
         assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
+    }
+
+    /// Bug this prevents: the helper printing a connection's multi-line warning blocks (checks
+    /// off, a header's unset variable) in the middle of git's progress output.
+    #[test]
+    fn connection_warnings_are_one_line_each() {
+        let host = gitea_core::config::HostKey::parse("git.example.org").unwrap();
+        let kinds = [
+            ErrorKind::TlsVerificationDisabled {
+                source: gitea_core::http::InsecureSource::Setting { host: host.clone() },
+            },
+            ErrorKind::from(gitea_core::http::ConnectionWarning::EnvHeaderUnset {
+                host: host.to_string(),
+                header: "x-proxy".into(),
+                var: "PROXY_TOKEN".into(),
+            }),
+        ];
+        for kind in &kinds {
+            let line = one_line(kind);
+            assert!(line.starts_with("warning: ") && !line.contains('\n'), "{line}");
+        }
     }
 
     /// Any other failure is one line too, naming the cause.

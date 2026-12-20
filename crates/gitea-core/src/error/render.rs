@@ -27,11 +27,12 @@ use anstyle::{AnsiColor, Style};
 
 use super::read_back::{ReadBack, read_back};
 use super::{
-    AgitRemedy, Attempt, CallbackFailure, CheckSubject, CredentialKind, Error, ErrorKind,
-    FailedCheck, FailedRun, FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal,
-    RemoteCandidate, RequestCtx, Resource, StepFailure, TargetsPhase, TlsProblem, TokenSource,
-    UpgradeProblem, WarningFix,
+    AgitRemedy, Attempt, BasicRefusal, CallbackFailure, CheckSubject, CredentialKind, Error,
+    ErrorKind, FailedCheck, FailedRun, FetchFailure, FieldError, HopSite, KeyringCause, Phase,
+    Proof, RedirectRefusal, RemoteCandidate, RequestCtx, Resource, SignFailure, StepFailure,
+    TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix, WriteStop,
 };
+use crate::http::InsecureSource;
 use crate::types::{RepoRef, RepoSlug};
 
 /// Whether to emit ANSI styling.
@@ -402,6 +403,12 @@ pub fn headline(kind: &ErrorKind) -> String {
         Dns { host } => format!("cannot resolve hostname {host}"),
         Connect { host, .. } => format!("cannot connect to {host}"),
         Tls { host, .. } => format!("TLS connection to {host} failed"),
+        TlsElsewhere { host, .. } => {
+            format!("TLS connection to {host}, where the instance redirected, failed")
+        }
+        RedirectTargetUnreachable { failure, .. } => {
+            format!("{}, where the instance redirected the request", headline(failure))
+        }
         Timeout { host, .. } => format!("timed out waiting for {host}"),
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
 
@@ -417,6 +424,43 @@ pub fn headline(kind: &ErrorKind) -> String {
         TokenRejected { host, .. } => format!("{host} refused your token (HTTP 401)"),
         InsufficientScope { .. } => "token is missing a required scope (HTTP 403)".to_owned(),
         TwoFactorRequired { host } => format!("{host} requires a two-factor code"),
+        SshSigning { failure, .. } => match failure {
+            SignFailure::AgentUnavailable => {
+                "ssh-agent is not running or cannot be reached".to_owned()
+            }
+            SignFailure::AgentUnsupported => {
+                "ssh-agent signing is not available on this system".to_owned()
+            }
+            SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
+            SignFailure::AgentNoAnswer => "ssh-agent did not answer in time".to_owned(),
+            SignFailure::AgentNoRsaSha512 => {
+                "ssh-agent signed with SHA-1, which Gitea does not accept".to_owned()
+            }
+            SignFailure::KeyNotInAgent => "ssh-agent does not hold that key".to_owned(),
+            SignFailure::AgentKeyAmbiguous(_) => {
+                "ssh-agent holds several keys; name one".to_owned()
+            }
+            SignFailure::EncryptedKeyNoPrompt => {
+                "the SSH key is encrypted and no passphrase can be asked for".to_owned()
+            }
+            SignFailure::UnsupportedKeyType(t) => {
+                format!("Gitea cannot verify a signature made with a {t} key")
+            }
+            SignFailure::RsaFile => "an RSA key signs requests only through ssh-agent".to_owned(),
+            SignFailure::Unreadable(_) => "the SSH key cannot be used".to_owned(),
+        },
+        BasicAuthRefused { host, reason } => match reason {
+            BasicRefusal::WebAuthnEnrolled => {
+                format!("{host} does not accept a password for an account with a security key")
+            }
+            BasicRefusal::TooManyOtpAttempts => {
+                format!("{host} has locked two-factor codes after too many failed attempts")
+            }
+            BasicRefusal::InvalidOtp => format!("{host} did not accept the two-factor code"),
+            BasicRefusal::WrongPassword => {
+                format!("{host} did not accept that login and password")
+            }
+        },
         KeyringUnavailable { .. } => "OS keyring is unavailable".to_owned(),
         CredFilePermissions { .. } => "your credentials file can be read by other users".to_owned(),
         Warning { problem, .. } => problem.clone(),
@@ -429,8 +473,17 @@ pub fn headline(kind: &ErrorKind) -> String {
         RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
             format!("refused to follow a redirect to a {scheme}: URL")
         }
-        TlsVerificationDisabled => {
+        RedirectRefused { reason: RedirectRefusal::Downgrade, .. } => {
+            "refused to follow a redirect from https down to plain http".to_owned()
+        }
+        TlsVerificationDisabled { source: InsecureSource::Flag } => {
             "TLS certificate verification is off for this command".to_owned()
+        }
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => {
+            format!("TLS certificate verification is off for {host} (its insecure setting)")
+        }
+        ConnectionSetting { host, key, .. } => {
+            format!("the {key} setting for {host} cannot be used")
         }
 
         OauthNotSupported { host, .. } => format!("{host} does not offer OAuth login"),
@@ -453,7 +506,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         NotAGitRepo => "not in a Git checkout; specify a repository with -R".to_owned(),
         RepoNotResolved { .. } => "could not determine the repository".to_owned(),
         AmbiguousRemote { .. } => "multiple Git remotes match; select a repository".to_owned(),
-        RemoteHostUnknown { remote, host } => {
+        RemoteHostUnknown { remote, host, .. } => {
             format!("remote {remote} uses unconfigured host {host}")
         }
 
@@ -523,6 +576,33 @@ pub fn headline(kind: &ErrorKind) -> String {
         RateLimited { host, .. } => format!("rate limit reached on {host} (HTTP 429)"),
         Forbidden { .. } => "permission denied (HTTP 403)".to_owned(),
         ServerError { status, .. } => format!("server error (HTTP {status})"),
+        // A 303 is the server's "done, see there", sent somewhere gea will not follow a write's
+        // answer to: the write may well have happened. The others are no such word.
+        RedirectedWrite { method, status, location, why: WriteStop::AnsweredOffTheApi, .. } => {
+            format!(
+                "the {method} was answered with a redirect ({status}) to {location}, which gea did \
+             not follow: it may have been done"
+            )
+        }
+        RedirectedWrite { method, location, why: WriteStop::ConfirmedAnswerUnread, .. } => format!(
+            "the {method} was answered (303) with its result at {location}, which gea could not \
+             read: it may have been done"
+        ),
+        RedirectedWrite {
+            method,
+            status,
+            location,
+            why: WriteStop::OffTheApi | WriteStop::BodyNotResendable | WriteStop::LeftTheInstance,
+            ..
+        } => {
+            format!("the {method} was redirected ({status}) to {location}; nothing was written")
+        }
+        RedirectTargetFailed { host, status: 200..=299, .. } => {
+            format!("{host}, where a redirect led, answered in place of the instance's API")
+        }
+        RedirectTargetFailed { host, status, .. } => {
+            format!("{host}, where a redirect led, answered HTTP {status}")
+        }
         UnexpectedStatus { status, .. } => {
             format!("unexpected HTTP status {status}")
         }
@@ -768,6 +848,15 @@ fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> Command {
         Some(m) => format!("api -X {m} {rel}"),
     };
     here_command(ctx, None, &words, None)
+}
+
+/// What a [`Phase`] of a timed-out request was doing, said as a fact.
+fn phase_label(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Connect => "opening the connection",
+        Phase::Headers => "waiting for a response",
+        Phase::Body => "reading the response body",
+    }
 }
 
 /// A best-effort web URL for this instance, for "do it in the UI" advice.
@@ -1353,6 +1442,47 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
 
+        RedirectTargetUnreachable { url, failure } => {
+            let a = a.fact("redirected to", url);
+            let a = match &**failure {
+                Connect { cause, .. } | Proxy { cause, .. } => a.fact("cause", cause),
+                Timeout { phase, .. } => a.fact("phase", phase_label(*phase)),
+                _ => a,
+            };
+            a.todo(Line::text(
+                "the instance sent this request on to another host (its storage, or a CDN), \
+                 which could not be reached from this machine. gea goes there without the \
+                 instance's login or settings, so logging in again does not help.",
+            ))
+            .todo(Line::text("1. check this machine's network, DNS and proxy for that host").hang(3))
+            .todo(Line::text("2. see whether it answers at all: ").and_cmd(format!(
+                "curl -sS -o /dev/null -D - {}",
+                crate::dry_run::shell_word(url)
+            )))
+            .todo(Line::note(
+                "if it never answers from anywhere, the instance's administrator can say where \
+                 it serves this content from.",
+            ))
+        }
+        TlsElsewhere { host, cause, problem } => {
+            let a = a.fact("host", host).fact("cause", cause).todo(Line::text(
+                "gea reaches a host the instance redirects to with the system's CAs alone and no \
+                 client certificate: the instance's ca_file and client_cert stay with the instance.",
+            ));
+            let a = match problem {
+                TlsProblem::UntrustedIssuer => a.todo(Line::text(
+                    "add the CA that signed its certificate to the system trust store, then retry",
+                )),
+                TlsProblem::ClientCertificate | TlsProblem::ClientCertificateRequired => a.todo(
+                    Line::text(
+                        "it asks for a client certificate; ask the instance's administrator to \
+                         serve this content without one",
+                    ),
+                ),
+                TlsProblem::Certificate | TlsProblem::Plaintext | TlsProblem::Handshake => a,
+            };
+            a.todo(Line::text("inspect what it serves: ").and_cmd(s_client_command(host)))
+        }
         Tls { host, cause, problem } => {
             let a = a.fact("host", host).fact("cause", cause);
             match problem {
@@ -1364,8 +1494,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "1. add the CA certificate to the system trust store, then retry",
                     ))
                     .todo(
-                        Line::text("2. or set the CA file for one command: ")
-                            .and_cmd("SSL_CERT_FILE=/path/to/ca.pem gea auth status")
+                        Line::text("2. or trust it for this instance only: ")
+                            .and_cmd(here(ctx, Some(host), "config set ca_file /path/to/ca.pem", None))
                             .hang(3),
                     )
                     .todo(Line::note(
@@ -1411,6 +1541,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::note(
                         "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
                     )),
+                TlsProblem::ClientCertificateRequired => a
+                    .todo(Line::text("the server asks for a client certificate, and none is set."))
+                    .todo(
+                        Line::step(1, here(ctx, Some(host), "config set client_cert /path/to/cert.pem", None))
+                            .hang(3),
+                    )
+                    .todo(Line::note(
+                        "the key may sit in the same file; else also set client_key to an unencrypted PEM key.",
+                    )),
                 TlsProblem::Handshake => a
                     .todo(Line::text(
                         "gea and the server could not agree on a TLS handshake (protocol version or cipher).",
@@ -1428,14 +1567,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         Timeout { host, after, phase } => a
             .fact("host", host)
-            .fact(
-                "phase",
-                match phase {
-                    Phase::Connect => "opening the connection",
-                    Phase::Headers => "waiting for a response",
-                    Phase::Body => "reading the response body",
-                },
-            )
+            .fact("phase", phase_label(*phase))
             .fact("waited", if after.is_zero() { String::new() } else { format!("{:.1?}", after) })
             .todo(Line::text("the request timed out during the phase shown above."))
             .todo(Line::step(1, here(ctx, Some(host), "api version", None)).and_text("  (check server availability)"))
@@ -1567,7 +1699,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::note(
                         "OAuth sessions lapse after about 30 days; a token made in the web UI does not.",
                     )),
-                _ => a
+                Some(CredentialKind::SshSignature) => a
+                    .todo(Line::text(
+                        "the server did not accept the request's SSH signature: the key is not on \
+                         this account, or this machine's clock is more than a few seconds off.",
+                    ))
+                    .todo(Line::step(1, "gea user key add ~/.ssh/id_ed25519.pub").and_text("  (with a working login)"))
+                    .todo(Line::step(2, command("auth status", Some(host), None))),
+                Some(CredentialKind::Pat) | None => a
                     .todo(Line::text(
                         "the token may be expired, revoked, or from another server.",
                     ))
@@ -1713,6 +1852,92 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, format!("gea auth login --host {host}")).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
+        SshSigning { host, key, failure } => {
+            let a = if host.is_empty() { a } else { a.fact("host", host) };
+            let a = a.fact("key", key);
+            let login = |extra: &str| command(&format!("auth login {extra}"), Some(host), None);
+            match failure {
+                SignFailure::AgentUnavailable => a
+                    .todo(Line::text("start ssh-agent and add the key, then retry:"))
+                    .todo(Line::step(1, "eval \"$(ssh-agent)\" && ssh-add ~/.ssh/id_ed25519")),
+                SignFailure::AgentUnsupported => a
+                    .todo(Line::text("sign with an ed25519 key file instead:"))
+                    .todo(Line::step(1, login("--ssh-key ~/.ssh/id_ed25519"))),
+                SignFailure::AgentRefused => a
+                    .todo(Line::text("check that the agent still holds the key:"))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoAnswer => a
+                    .todo(Line::text(
+                        "a key added with ssh-add -c waits for you to confirm each signature; \
+                         confirm it when asked, or check the agent answers at all:",
+                    ))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentNoRsaSha512 => a
+                    .todo(Line::text(
+                        "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
+                    ))
+                    .todo(Line::step(1, login("--ssh-agent-key SHA256:…")).and_text("  (an ed25519 key)")),
+                SignFailure::KeyNotInAgent => a
+                    .todo(Line::text("add the key to the agent, or name one it holds:"))
+                    .todo(Line::step(1, "ssh-add -l").and_text("  (the keys it holds)"))
+                    .todo(Line::step(2, "ssh-add <key file>")),
+                SignFailure::AgentKeyAmbiguous(ids) => {
+                    let mut a = a;
+                    for (i, id) in ids.iter().enumerate() {
+                        a = if i == 0 { a.fact("agent keys", id) } else { a.cont(id.clone()) };
+                    }
+                    a.todo(Line::text("name the key to sign with:"))
+                        .todo(Line::step(1, login("--ssh-agent-key SHA256:…")))
+                }
+                SignFailure::EncryptedKeyNoPrompt => a
+                    .todo(Line::text("let ssh-agent hold the decrypted key, and sign through it:"))
+                    .todo(Line::step(1, "ssh-add <key file>"))
+                    .todo(Line::step(2, login("--ssh-agent-key"))),
+                SignFailure::UnsupportedKeyType(_) => a
+                    .todo(Line::text(
+                        "Gitea verifies only ed25519 and RSA signatures; use an ed25519 key, or an RSA key through ssh-agent.",
+                    ))
+                    .todo(Line::step(1, "ssh-keygen -t ed25519")),
+                SignFailure::RsaFile => a
+                    .todo(Line::text("add the key to ssh-agent and sign through it:"))
+                    .todo(Line::step(1, "ssh-add <key file>"))
+                    .todo(Line::step(2, login("--ssh-agent-key"))),
+                SignFailure::Unreadable(reason) => a
+                    .fact("reason", reason)
+                    .todo(Line::text("check the file, or log in again with another key:"))
+                    .todo(Line::step(1, login("--ssh-key <key file>"))),
+            }
+        }
+
+        BasicAuthRefused { host, reason } => match reason {
+            BasicRefusal::WebAuthnEnrolled => a
+                .fact("host", host)
+                .todo(Line::text("sign in another way:"))
+                .todo(Line::step(1, command("auth login --web", Some(host), None)).and_text("  (in your browser)"))
+                .todo(
+                    Line::step(2, command("auth login --with-token", Some(host), None))
+                        .and_text("  (a token made in the web UI)"),
+                ),
+            BasicRefusal::TooManyOtpAttempts => a
+                .fact("host", host)
+                .todo(Line::text("wait a few minutes, then try again with a fresh code."))
+                .todo(Line::step(1, "gea --otp <CODE> <command>")),
+            BasicRefusal::InvalidOtp => a
+                .fact("host", host)
+                .todo(Line::text("codes change every 30 seconds and each works once; use the current one."))
+                .todo(Line::step(1, "gea --otp <CODE> <command>")),
+            BasicRefusal::WrongPassword => a
+                .fact("host", host)
+                .todo(Line::text(
+                    "check the login (or the account's email) and the password, then try again; or sign in another way:",
+                ))
+                .todo(Line::step(1, command("auth login --web", Some(host), None)).and_text("  (in your browser)"))
+                .todo(
+                    Line::step(2, command("auth login --with-token", Some(host), None))
+                        .and_text("  (a token made in the web UI)"),
+                ),
+        },
+
         KeyringUnavailable { cause } => a
             .fact(
                 "cause",
@@ -1800,12 +2025,27 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_cmd(again),
             )
         }
-        Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
-            .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
-            .todo(
-                Line::text("")
-                    .and_cmd(command("auth login", Some(host), None)),
-            ),
+        Warning { fix: WarningFix::LogInAs { asked, host, with }, .. } => {
+            let login = |extra: &str| command(&format!("auth login{extra}"), Some(host), None);
+            match with {
+                Proof::Token => a
+                    .todo(Line::text(format!("to log in as {asked}, use a token {asked} created:")))
+                    .todo(Line::text("").and_cmd(login(""))),
+                // The key to sign with is one on `asked`'s account: named by its fingerprint
+                // in ssh-agent, which lists them, or by its file.
+                Proof::SshKey => a
+                    .todo(Line::text(format!(
+                        "to log in as {asked}, sign with one of {asked}'s keys; list the agent's:"
+                    )))
+                    .todo(Line::text("").and_cmd("ssh-add -l"))
+                    .todo(Line::text("then: ").and_cmd(login(" --ssh-agent-key SHA256:…")))
+                    .todo(Line::text("or, for a key file: ").and_cmd(login(" --ssh-key FILE"))),
+            }
+        }
+        Warning { fix: WarningFix::SavedAs { host }, .. } => a.todo(
+            Line::text("see how it is saved: ")
+                .and_cmd(command("auth status", Some(host), None)),
+        ),
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
@@ -1823,6 +2063,22 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::text("")
                     .and_cmd(command("auth login", Some(host), None)),
             ),
+        Warning { fix: WarningFix::SetAgain { key, host }, .. } => a
+            .todo(Line::text("set it again, if you want it:"))
+            .todo(Line::text("").and_cmd(command(&format!("config set {key} VALUE"), Some(host), None))),
+        Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
+            .todo(Line::text("set the certificate first, then its key, if you want them:"))
+            .todo(Line::step(1, command("config set client_cert FILE", Some(host), None)))
+            .todo(Line::step(2, command("config set client_key FILE", Some(host), None))),
+        Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
+            "nothing to set again: {header} cannot be configured, and the next save leaves it out."
+        ))),
+        Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
+            .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
+            .todo(Line::text("").and_cmd(
+                command_with("config set headers", &[&format!("{header}:")], Some(host), None)
+                    .to_string(),
+            )),
 
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
@@ -1888,7 +2144,57 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  administrator can say why.",
             )),
 
-        TlsVerificationDisabled => a
+        RedirectRefused { reason: RedirectRefusal::Downgrade, location } => a
+            .fact("location", location)
+            .todo(Line::text(
+                "the server sent this request from https to a plain http address on another \
+                 host. gea does not follow it: anything on the network path could read or change \
+                 what came back.",
+            ))
+            .todo(
+                Line::step(1, here(ctx, None, "api version", None))
+                    .and_text("  (check the instance answers at all)"),
+            )
+            .todo(Line::note(
+                "the instance or a proxy in front of it sets a redirect like this (often a \
+                 storage or CDN address saved as http://); its administrator can change it to \
+                 https.",
+            )),
+
+        TlsVerificationDisabled { source: InsecureSource::Setting { host } } => a
+            .fact("host", host.to_string())
+            .fact("risk", "anything on the network path can read your token")
+            .todo(Line::text("trust the instance's CA certificate instead, then turn the setting off:"))
+            .todo(Line::step(1, command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None)))
+            .todo(Line::step(2, command("config unset insecure", Some(host.as_str()), None))),
+
+        ConnectionSetting { host, key, path, reason } => {
+            let a = a.fact("host", host).fact("setting", key.as_str());
+            let a = match path {
+                Some(p) => a.fact("file", p.display().to_string()),
+                None => a,
+            };
+            let a = a.fact("reason", reason);
+            match key {
+                // `unset headers` would take every header with it, the working ones too.
+                crate::config::InstanceKey::Headers => a
+                    .todo(Line::text("remove the header at fault, leaving the others:"))
+                    .todo(Line::step(1, command("config get headers", Some(host), None)))
+                    .todo(
+                        Line::step(2, command("config set headers 'NAME:'", Some(host), None))
+                            .and_text("   (NAME from step 1)"),
+                    ),
+                crate::config::InstanceKey::CaFile
+                | crate::config::InstanceKey::ClientCert
+                | crate::config::InstanceKey::ClientKey
+                | crate::config::InstanceKey::Insecure
+                | crate::config::InstanceKey::SshHost => a
+                    .todo(Line::text("fix the file, or remove the setting:"))
+                    .todo(Line::step(1, command(&format!("config unset {key}"), Some(host), None))),
+            }
+        }
+
+        TlsVerificationDisabled { source: InsecureSource::Flag } => a
             .fact("risk", "anything on the network path can read your token")
             .todo(Line::text(
                 "add the instance's CA certificate to your operating system's trust store, then \
@@ -1925,14 +2231,28 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (choose for one command)"))
         }
 
-        RemoteHostUnknown { remote, host } => a
+        RemoteHostUnknown { remote, host, ssh_alias_for: Some(configured) } => a
+            .fact("remote", remote)
+            .fact("host", host)
+            .todo(Line::text("name the SSH alias, log in to the remote host, or select another repository."))
+            .todo(
+                Line::step(
+                    1,
+                    command_with("config set ssh_host", &[host], Some(configured), None).to_string(),
+                )
+                .and_text(format!("  (if {host} is an SSH alias for {configured})")),
+            )
+            .todo(Line::step(2, command("auth login", Some(host), None)))
+            .todo(Line::step(3, "gea repo set-default").and_text("  (select a repository explicitly)"))
+            .todo(Line::note("~/.ssh/config is not read; ssh_host names an alias for gea.")),
+        RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
             .fact("remote", remote)
             .fact("host", host)
             .todo(Line::text("log in to the remote host, or select another repository."))
             .todo(Line::step(1, format!("gea auth login --host {host}")))
             .todo(Line::step(2, "gea repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note(
-                "SSH Host aliases are not supported. Use gea repo set-default instead.",
+                "An SSH Host alias resolves once named: gea config set ssh_host ALIAS --host HOST.",
             )),
 
         // --------------------------------------------------------------- API semantics
@@ -2417,6 +2737,108 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             ),
 
+        RedirectedWrite { method, location, why, see, .. } => {
+            let a = a.fact("method", method).fact("redirected to", location);
+            let a = match why {
+                WriteStop::ConfirmedAnswerUnread => a.todo(Line::text(
+                    "check whether it was done before running it again, or it may be done twice: \
+                     the address above is where its result was.",
+                )),
+                WriteStop::AnsweredOffTheApi => a.todo(Line::text(
+                    "check whether it was done before running it again, or it may be done twice; \
+                     an answer off the instance's API usually means its ROOT_URL names another \
+                     address.",
+                )),
+                WriteStop::OffTheApi => a.todo(Line::text(format!(
+                    "gea does not follow a {method} there: the instance's address has moved \
+                     (http now https, a new ROOT_URL), or a login page stands in front of it."
+                ))),
+                // Moved on the instance itself (a renamed repository): nothing to log in to.
+                WriteStop::BodyNotResendable => {
+                    return a
+                        .todo(Line::text(
+                            "its body was streamed (an upload, or stdin), and gea does not send a \
+                             streamed body twice: nothing was written there.",
+                        ))
+                        .todo(
+                            Line::text("if a repository was renamed, check the remote it is \
+                                        named by: ")
+                                .and_cmd("git remote -v"),
+                        );
+                }
+                WriteStop::LeftTheInstance => a.todo(Line::text(format!(
+                    "a {method} is not sent off the instance, nor down to plain http: the \
+                     instance's address has moved, or a proxy in front of it sends elsewhere."
+                ))),
+            };
+            let check = here(ctx, ctx.host.as_deref(), "auth status", None);
+            match why {
+                // Done on the instance, which has not moved: see that it was.
+                WriteStop::ConfirmedAnswerUnread => match see {
+                    Some(see) => a.todo(
+                        Line::text("see what is there now: ")
+                            .and_cmd(here(ctx, ctx.host.as_deref(), see, None)),
+                    ),
+                    None => a,
+                },
+                WriteStop::AnsweredOffTheApi
+                | WriteStop::OffTheApi
+                | WriteStop::BodyNotResendable
+                | WriteStop::LeftTheInstance => a.todo(
+                    Line::text("check the address gea uses, and log in again at the new one: ")
+                        .and_cmd(check),
+                ),
+            }
+        }
+        RedirectTargetFailed { host, url, status, body_excerpt, site, next } => {
+            let a = a
+                .fact("host", host)
+                .fact("status", status.to_string())
+                .fact("body", quoted(body_excerpt));
+            let a = match (next, site) {
+                (None, HopSite::Elsewhere) if (200..300).contains(status) => a.todo(Line::text(
+                    "an API request was sent on to it, and answered there: a login page or a \
+                     proxy in front of the instance answers its API, or its address has moved.",
+                )),
+                (Some(next), _) => a.todo(Line::text(format!(
+                    "it redirected on to {next}, which gea does not follow (down to plain http, \
+                     one redirect too many, or a kind it does not follow)."
+                ))),
+                (None, HopSite::Instance) if *status == 429 || *status >= 500 => a.todo(
+                    Line::text("the instance, reached again after a redirect elsewhere, is busy \
+                                or failing: run the command again shortly."),
+                ),
+                (None, HopSite::Api | HopSite::Elsewhere) if *status == 429 || *status >= 500 => {
+                    a.todo(Line::text(
+                        "the instance sent the request on to this host, which is busy or \
+                         failing: run the command again shortly.",
+                    ))
+                }
+                (None, HopSite::Instance) => a.todo(Line::text(
+                    "the redirect led off the instance and back, and gea does not send its \
+                     credential on a chain that left it: the instance's redirect setup sends \
+                     this request through another host.",
+                )),
+                (None, HopSite::Api) => a.todo(Line::text(
+                    "a Gitea API answered at an address other than the one configured, which \
+                     gea sends no credential to: if the instance moved, log in at its new \
+                     address.",
+                )),
+                (None, HopSite::Elsewhere) => a.todo(Line::text(
+                    "the instance sent the request on to this host (its storage, or a CDN), \
+                     which gea reaches without the instance's credential: ask the instance's \
+                     administrator about it.",
+                )),
+            };
+            a.todo(Line::text(
+                "see what the address answers; this leaves out its query, which may hold a \
+                 signature, so a presigned answer will differ: ",
+            )
+            .and_cmd(format!(
+                "curl -sS -o /dev/null -D - {}",
+                crate::dry_run::shell_word(url)
+            )))
+        }
         UnexpectedStatus { status, body_excerpt } => a
             .fact("status", status.to_string())
             .fact("body", quoted(body_excerpt))
@@ -2965,6 +3387,8 @@ mod tests {
             Dns { .. } => "Dns",
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
+            TlsElsewhere { .. } => "TlsElsewhere",
+            RedirectTargetUnreachable { .. } => "RedirectTargetUnreachable",
             Timeout { .. } => "Timeout",
             Proxy { .. } => "Proxy",
             NoHostConfigured => "NoHostConfigured",
@@ -2984,10 +3408,13 @@ mod tests {
             OauthEntropyUnavailable { .. } => "OauthEntropyUnavailable",
             InsufficientScope { .. } => "InsufficientScope",
             TwoFactorRequired { .. } => "TwoFactorRequired",
+            BasicAuthRefused { .. } => "BasicAuthRefused",
+            SshSigning { .. } => "SshSigning",
             KeyringUnavailable { .. } => "KeyringUnavailable",
             CredFilePermissions { .. } => "CredFilePermissions",
             Warning { .. } => "Warning",
-            TlsVerificationDisabled => "TlsVerificationDisabled",
+            TlsVerificationDisabled { .. } => "TlsVerificationDisabled",
+            ConnectionSetting { .. } => "ConnectionSetting",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
             RedirectRefused { .. } => "RedirectRefused",
             NotAGitRepo => "NotAGitRepo",
@@ -3014,6 +3441,8 @@ mod tests {
             Forbidden { .. } => "Forbidden",
             ServerError { .. } => "ServerError",
             UnexpectedStatus { .. } => "UnexpectedStatus",
+            RedirectedWrite { .. } => "RedirectedWrite",
+            RedirectTargetFailed { .. } => "RedirectTargetFailed",
             Decode { .. } => "Decode",
             Usage(_) => "Usage",
             UnknownJsonField { .. } => "UnknownJsonField",
@@ -3159,6 +3588,25 @@ mod tests {
                 cause: "received fatal alert: ProtocolVersion".into(),
                 problem: TlsProblem::Handshake,
             },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "invalid peer certificate: UnknownIssuer".into(),
+                problem: TlsProblem::UntrustedIssuer,
+            },
+            TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificateRequired,
+            },
+            RedirectTargetUnreachable {
+                url: "https://objects.example-cdn.net/bucket/asset.tar.gz".into(),
+                failure: Box::new(Connect {
+                    host: "objects.example-cdn.net".into(),
+                    port: 443,
+                    cause: "connection refused".into(),
+                    scheme: "https".into(),
+                }),
+            },
             Timeout {
                 host: "git.example.org".into(),
                 after: Duration::from_secs(30),
@@ -3241,13 +3689,38 @@ mod tests {
                 settings_url: "https://git.example.org/user/settings/applications".into(),
             },
             TwoFactorRequired { host: "git.example.org".into() },
+            BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::WebAuthnEnrolled,
+            },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "/home/u/.ssh/id_rsa".into(),
+                failure: SignFailure::RsaFile,
+            },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "/home/u/.ssh/id_rsa".into(),
+                failure: SignFailure::AgentNoAnswer,
+            },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
             CredFilePermissions {
                 path: PathBuf::from("/home/u/.config/gea/hosts.toml"),
                 mode: 0o644,
             },
-            TlsVerificationDisabled,
+            TlsVerificationDisabled { source: InsecureSource::Flag },
+            TlsVerificationDisabled {
+                source: InsecureSource::Setting {
+                    host: crate::config::HostKey::parse("git.example.org").unwrap(),
+                },
+            },
+            ConnectionSetting {
+                host: "git.example.org".into(),
+                key: crate::config::InstanceKey::CaFile,
+                path: Some(PathBuf::from("/etc/ca.pem")),
+                reason: "cannot read it: No such file or directory (os error 2)".into(),
+            },
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
@@ -3259,6 +3732,10 @@ mod tests {
             RedirectRefused {
                 reason: RedirectRefusal::NotHttp { scheme: "file".into() },
                 location: "file:///etc/gitea/app.ini".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Downgrade,
+                location: "http://objects.example.org/bucket/asset.tar.gz".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -3282,7 +3759,16 @@ mod tests {
                     },
                 ],
             },
-            RemoteHostUnknown { remote: "origin".into(), host: "work-forge".into() },
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: None,
+            },
+            RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
             RepoNotFound {
                 slug: "perf3ct/gea".into(),
                 host: "git.example.org".into(),
@@ -3471,6 +3957,81 @@ mod tests {
             },
             Forbidden { server_message: "user is not a collaborator on this repository".into() },
             ServerError { status: 502, server_message: "upstream connect error".into() },
+            RedirectedWrite {
+                method: "POST".into(),
+                status: 303,
+                location: "http://localhost:3000/api/v1/repos/o/r/issues/5".into(),
+                why: WriteStop::AnsweredOffTheApi,
+                see: None,
+            },
+            RedirectedWrite {
+                method: "POST".into(),
+                status: 303,
+                location: "https://git.example.org/api/v1/repos/o/r/issues/5".into(),
+                why: WriteStop::ConfirmedAnswerUnread,
+                see: Some("api repos/o/r/issues/5 --login alice".into()),
+            },
+            RedirectedWrite {
+                method: "POST".into(),
+                status: 301,
+                location: "https://git.example.org/api/v1/repos/o/new/issues".into(),
+                why: WriteStop::BodyNotResendable,
+                see: None,
+            },
+            RedirectedWrite {
+                method: "PUT".into(),
+                status: 308,
+                location: "https://other.example/api/v1/x".into(),
+                why: WriteStop::LeftTheInstance,
+                see: None,
+            },
+            RedirectTargetFailed {
+                host: "objects.example".into(),
+                url: "https://objects.example/blob".into(),
+                status: 403,
+                body_excerpt: "AccessDenied".into(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "objects.example".into(),
+                url: "https://objects.example/blob".into(),
+                status: 503,
+                body_excerpt: "SlowDown".into(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "gitea.example.org".into(),
+                url: "https://gitea.example.org/api/v1/repos/o/r".into(),
+                status: 404,
+                body_excerpt: "".into(),
+                site: HopSite::Api,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "sso.example".into(),
+                url: "https://sso.example/login".into(),
+                status: 200,
+                body_excerpt: "(not shown)".into(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
+            RedirectTargetFailed {
+                host: "cdn.example".into(),
+                url: "https://cdn.example/x".into(),
+                status: 302,
+                body_excerpt: "".into(),
+                site: HopSite::Elsewhere,
+                next: Some("http://cdn.example/x".into()),
+            },
+            RedirectedWrite {
+                method: "DELETE".into(),
+                status: 302,
+                location: "https://git.example.org/user/login".into(),
+                why: WriteStop::OffTheApi,
+                see: None,
+            },
             UnexpectedStatus { status: 418, body_excerpt: "I'm a teapot".into() },
             Decode {
                 pointer: "/items/3/head/repo/owner".into(),
@@ -3569,10 +4130,15 @@ mod tests {
             ReplaceAlias { .. } => "ReplaceAlias",
             CorrectAlias { .. } => "CorrectAlias",
             LogInAs { .. } => "LogInAs",
+            SavedAs { .. } => "SavedAs",
             Unset(_) => "Unset",
             SetOneOf { .. } => "SetOneOf",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
             SaveAsHttps { .. } => "SaveAsHttps",
+            SetOrDropHeader { .. } => "SetOrDropHeader",
+            SetAgain { .. } => "SetAgain",
+            SetCertFirst { .. } => "SetCertFirst",
+            NotConfigurable { .. } => "NotConfigurable",
         }
     }
 
@@ -3597,7 +4163,7 @@ mod tests {
             },
             ReplaceAlias { file: "my aliases.toml".into() },
             CorrectAlias { name: "co".into(), file: "-".into() },
-            LogInAs { asked: "alice".into(), host: "git.example.org".into() },
+            LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
             SetOneOf {
                 var: "GEA_CREDENTIAL_STORE".into(),
@@ -3605,6 +4171,15 @@ mod tests {
             },
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
+            SetAgain { key: crate::config::InstanceKey::CaFile, host: "git.example.org".into() },
+            SetCertFirst { host: "git.example.org".into() },
+            NotConfigurable { header: "authorization".into() },
+            SavedAs { host: "git.example.org".into() },
+            SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
         ]
     }
 
@@ -3614,7 +4189,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 10, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -3683,6 +4258,24 @@ mod tests {
         assert_eq!(installer_command(None, None, false), format!("curl -fsSL {INSTALL_SH} | sh"));
         let win = installer_command(Some("v0.3.4"), None, true);
         assert_eq!(win, format!("$env:GEA_VERSION='v0.3.4'; irm {INSTALL_PS1} | iex"));
+    }
+
+    /// With one host configured, an unknown SSH host is most likely an alias for it, and the
+    /// first remedy is the line that names it.
+    #[test]
+    fn remote_host_unknown_suggests_ssh_host_with_one_host() {
+        let text = snap(
+            ErrorKind::RemoteHostUnknown {
+                remote: "origin".into(),
+                host: "work-forge".into(),
+                ssh_alias_for: Some("git.example.org".into()),
+            },
+            RequestCtx::default(),
+        );
+        let ssh_host = text.find("gea config set ssh_host work-forge --host git.example.org");
+        let set_default = text.find("gea repo set-default");
+        assert!(ssh_host.is_some() && ssh_host < set_default, "{text}");
+        insta::assert_snapshot!(text);
     }
 
     #[test]
@@ -3764,6 +4357,39 @@ mod tests {
         insta::assert_snapshot!(table);
     }
 
+    /// Bug this prevents: one broken header answered with `config unset headers`, which takes
+    /// the working ones (an access proxy's id and secret) with it.
+    #[test]
+    fn a_broken_header_is_removed_alone() {
+        let kind = ErrorKind::ConnectionSetting {
+            host: "git.example.org".into(),
+            key: crate::config::InstanceKey::Headers,
+            path: None,
+            reason: "x-bad is not a valid header value".into(),
+        };
+        let err = Error { kind: Box::new(kind), ctx: Box::new(ctx()) };
+        let text = render(&err, Color::Never);
+        assert!(!text.contains("config unset headers"), "{text}");
+        assert!(text.contains("gea config set headers 'NAME:' --host git.example.org"), "{text}");
+    }
+
+    /// Bug this prevents: a TLS failure on the host a redirect led to (object storage) blaming
+    /// the instance and offering its `ca_file`/`client_cert`, which never reach that host.
+    #[test]
+    fn a_tls_failure_off_the_instance_names_that_host_and_not_the_instance_settings() {
+        for problem in [TlsProblem::UntrustedIssuer, TlsProblem::ClientCertificateRequired] {
+            let kind = ErrorKind::TlsElsewhere {
+                host: "objects.example.org".into(),
+                cause: "x".into(),
+                problem,
+            };
+            let err = Error { kind: Box::new(kind), ctx: Box::new(ctx()) };
+            let text = render(&err, Color::Never);
+            assert!(text.contains("objects.example.org"), "{text}");
+            assert!(!text.contains("gea config set"), "{text}");
+        }
+    }
+
     /// **The test that stops a variant shipping without a remedy.**
     ///
     /// Every `ErrorKind` must render a "what to do:" section containing at least one literal
@@ -3790,9 +4416,13 @@ mod tests {
             // user's own command with --limit.
             // And several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
+            // And a header dropped on load that cannot be configured: there is nothing to run,
+            // which is what its remedy says.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. } | ErrorKind::TargetsFailed { retry: None, .. }
+                ErrorKind::DryRunWithheld { .. }
+                    | ErrorKind::TargetsFailed { retry: None, .. }
+                    | ErrorKind::Warning { fix: WarningFix::NotConfigurable { .. }, .. }
             ) || (ctx.path.is_none()
                 && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
@@ -3902,14 +4532,31 @@ mod tests {
             "  correct co in what was read from stdin, then gea alias import -",
         );
         ends(
-            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org".into() },
-            "  to save a token as alice, log in with one alice created:\n  \
-             gea auth login --host git.example.org",
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::Token,
+            },
+            "  to log in as alice, use a token alice created:\n  gea auth login --host git.example.org",
+        );
+        ends(
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org".into(),
+                with: Proof::SshKey,
+            },
+            "  to log in as alice, sign with one of alice's keys; list the agent's:\n  \
+             ssh-add -l\n  then: gea auth login --ssh-agent-key SHA256:… --host git.example.org\n  \
+             or, for a key file: gea auth login --ssh-key FILE --host git.example.org",
         );
         // The host as one shell word, so the command pastes whatever the saved name is.
         ends(
-            WarningFix::LogInAs { asked: "alice".into(), host: "git.example.org/my gitea".into() },
-            "  to save a token as alice, log in with one alice created:\n  \
+            WarningFix::LogInAs {
+                asked: "alice".into(),
+                host: "git.example.org/my gitea".into(),
+                with: Proof::Token,
+            },
+            "  to log in as alice, use a token alice created:\n  \
              gea auth login --host 'git.example.org/my gitea'",
         );
         ends(
@@ -3926,6 +4573,26 @@ mod tests {
         ends(
             WarningFix::UpgradeOrDelete { path: PathBuf::from("/home/u/config.toml") },
             "  a newer gea applies them: gea upgrade\n  or delete them from /home/u/config.toml",
+        );
+        ends(
+            WarningFix::SetOrDropHeader {
+                var: "PROXY_TOKEN".into(),
+                header: "x-proxy".into(),
+                host: "git.example.org".into(),
+            },
+            "  export PROXY_TOKEN before running gea, or stop sending the header:\n  \
+             gea config set headers x-proxy: --host git.example.org",
+        );
+        ends(
+            WarningFix::SetCertFirst { host: "git.example.org".into() },
+            "  set the certificate first, then its key, if you want them:\n  \
+             1. gea config set client_cert FILE --host git.example.org\n  \
+             2. gea config set client_key FILE --host git.example.org",
+        );
+        ends(
+            WarningFix::NotConfigurable { header: "authorization".into() },
+            "  nothing to set again: authorization cannot be configured, and the next save\n  \
+             leaves it out.",
         );
     }
 
@@ -5150,6 +5817,34 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_redirect_target_unreachable() {
+        let kind = ErrorKind::RedirectTargetUnreachable {
+            url: "https://objects.example-cdn.net/bucket/asset.tar.gz".into(),
+            failure: Box::new(ErrorKind::Connect {
+                host: "objects.example-cdn.net".into(),
+                port: 443,
+                cause: "connection refused".into(),
+                scheme: "https".into(),
+            }),
+        };
+        let text = snap(kind, ctx());
+        // Auth and the instance's settings are for the instance: never at the storage host.
+        assert!(!text.contains("gea auth") && !text.contains("--host"), "{text}");
+        insta::assert_snapshot!(text);
+    }
+
+    #[test]
+    fn snapshot_redirect_refused_downgrade() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::RedirectRefused {
+                reason: RedirectRefusal::Downgrade,
+                location: "http://objects.example.org/bucket/asset.tar.gz".into(),
+            },
+            ctx()
+        ));
+    }
+
+    #[test]
     fn snapshot_redirect_refused_not_http() {
         insta::assert_snapshot!(snap(
             ErrorKind::RedirectRefused {
@@ -5162,7 +5857,85 @@ mod tests {
 
     #[test]
     fn snapshot_tls_verification_disabled() {
-        insta::assert_snapshot!(snap(ErrorKind::TlsVerificationDisabled, RequestCtx::default()));
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_ssh_signing_with_two_agent_keys() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::SshSigning {
+                host: "git.example.org".into(),
+                key: "ssh-agent".into(),
+                failure: SignFailure::AgentKeyAmbiguous(vec![
+                    "SHA256:aaaa".into(),
+                    "SHA256:bbbb".into(),
+                ]),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_basic_auth_refused_for_a_security_key() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::WebAuthnEnrolled,
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    /// Bug this prevents: a wrong password on `--with-password --create-token` reported as a
+    /// rejected token, whose advice (make a new token) is no way out for a password.
+    #[test]
+    fn snapshot_basic_auth_refused_for_a_wrong_password() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::BasicAuthRefused {
+                host: "git.example.org".into(),
+                reason: BasicRefusal::WrongPassword,
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_tls_verification_disabled_by_setting() {
+        let host = crate::config::HostKey::parse("git.example.org").unwrap();
+        insta::assert_snapshot!(snap(
+            ErrorKind::TlsVerificationDisabled { source: InsecureSource::Setting { host } },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_connection_setting() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::ConnectionSetting {
+                host: "git.example.org".into(),
+                key: crate::config::InstanceKey::ClientKey,
+                path: Some(PathBuf::from("/home/u/key.pem")),
+                reason: "the key is encrypted, and rustls needs an unencrypted PEM key; convert \
+                         it with: openssl pkey -in key.pem -out key-plain.pem"
+                    .into(),
+            },
+            RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_tls_client_certificate_required() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::Tls {
+                host: "git.internal.corp".into(),
+                cause: "received fatal alert: CertificateRequired".into(),
+                problem: TlsProblem::ClientCertificateRequired,
+            },
+            RequestCtx::default()
+        ));
     }
 
     #[test]

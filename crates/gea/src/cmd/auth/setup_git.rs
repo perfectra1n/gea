@@ -4,102 +4,429 @@
 //! `git push`, and the obvious "fix" is to paste the token into the remote URL — where it ends up
 //! in `.git/config`, in `git remote -v` output, and in every screenshot of the repository.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use gitea_core::dry_run::{Withheld, WithheldCommand};
-use gitea_core::error::Result;
+use gitea_core::config::{HostEntry, HostKey, Insecure};
+use gitea_core::context::git::{GitTls, InstanceRoot};
+use gitea_core::dry_run::{Withheld, WithheldCommand, shell_word};
+use gitea_core::error::{Error, ErrorKind, Result};
 
 use super::common::{self, Setup};
 use crate::cmd::support;
 use crate::cmd::support::Emit;
+use crate::cmd::support::targets::Plan;
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
-pub struct Args {}
+pub struct Args {
+    /// Configure every host gea has a login for, not just one
+    #[arg(long)]
+    pub all: bool,
+
+    /// Write to this repository's .git/config instead of your global git config
+    #[arg(long)]
+    pub local: bool,
+
+    /// Keep other credential helpers for the host; gea's is added after them instead of
+    /// replacing them
+    #[arg(long)]
+    pub keep_helpers: bool,
+}
 
 const LONG_HELP: &str = "\
 Configure Git to authenticate over HTTPS using your saved gea token.
 
-Writes a host-specific credential helper to your global Git configuration.
-Other hosts and helpers are unchanged. Avoid tokens in remote URLs: they can
-appear in .git/config and git remote -v output.
+Writes a host-specific credential helper to your global Git configuration, or
+with --local to the current repository's (the checkout --cwd names). Other
+hosts are unchanged. By default gea's helper replaces any other for the host;
+--keep-helpers adds it after them instead, and since git asks helpers in order,
+the others answer first. --all configures every host gea has a login for.
+
+A host's ca_file and client certificate are written for git too (http.<url>.
+sslCAInfo, sslCert, sslKey); one the host has no more is cleared there when the
+file it names is gone, and otherwise left, as it may be your own.
+git trusts that ca_file alone for the instance, where gea adds it to the
+system's CAs. Its insecure setting is not written: turning certificate checks
+off in git's own configuration would affect every program that uses it.
+
+Avoid tokens in remote URLs: they can appear in .git/config and git remote -v
+output.
 
   gea auth setup-git --host git.example.org
+  gea auth setup-git --all
+  gea auth setup-git --local --keep-helpers        # this repository only
   gea auth setup-git --host git.example.org --dry-run   # show the git config commands";
 
-pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
+/// Where git configuration is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigScope {
+    /// `~/.gitconfig`.
+    Global,
+    /// The `.git/config` of the checkout in this directory.
+    Local(PathBuf),
+}
+
+impl ConfigScope {
+    /// The `git config` flag that selects this file.
+    const fn flag(&self) -> &'static str {
+        match self {
+            Self::Global => "--global",
+            Self::Local(_) => "--local",
+        }
+    }
+}
+
+/// Whether gea's helper is the only one for the host, or added after the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperMode {
+    Sole,
+    AfterOthers,
+}
+
+/// One `git config` invocation, typed so the steps are built and tested without running git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// `--replace-all KEY VALUE`.
+    ReplaceAll { key: String, value: String },
+    /// `--add KEY VALUE`.
+    Add { key: String, value: String },
+    /// `KEY VALUE`.
+    Set { key: String, value: String },
+    /// `--unset-all KEY REGEX`; git's exit 5 (nothing matched) is not a failure.
+    UnsetMatching { key: String, value_regex: String },
+    /// `--unset-all KEY`, every value; git's exit 5 (none set) is not a failure.
+    UnsetAll { key: String },
+}
+
+/// An extended regular expression (what `git config --unset-all` takes) matching exactly
+/// `value`: so `--keep-helpers` removes gea's own helper entry and never another tool's, however
+/// similar (`gh auth git-credential`, `tea`, `glab`).
+fn exactly(value: &str) -> String {
+    let mut out = String::from("^");
+    for c in value.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('$');
+    out
+}
+
+/// An empty helper entry, which git reads as "forget every helper configured so far".
+const EMPTY: &str = "^$";
+
+/// Any gea's helper entry, as [`helper_command`] writes it, wherever that gea lived: an
+/// executable named `gea` (or `gea.exe`), bare or single-quoted, running `auth git-credential`.
+/// So `--keep-helpers` also removes one a gea since moved or upgraded wrote, which git would
+/// otherwise run first and fail on; and still no other tool's.
+/// The quoted form allows the `'\''` a quote inside the path is written as.
+const ANY_GEA: &str =
+    r"^!('([^']|'\\'')*[/\]gea(\.exe)?'|[^' ]*[/\]gea(\.exe)?) auth git-credential$";
+
+pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
+    if args.all && globals.host.is_some() {
+        return Err(support::usage("--all configures every host; drop --host"));
+    }
     let mut setup = Setup::load()?;
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
-    let entry = setup
-        .hosts
-        .get(&key)
-        .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
-
+    let scope =
+        if args.local { ConfigScope::Local(local_checkout()?) } else { ConfigScope::Global };
+    let mode = if args.keep_helpers { HelperMode::AfterOthers } else { HelperMode::Sole };
     let helper = helper_command()?;
-    let section = format!("credential.{}.helper", entry.url.trim_end_matches('/'));
 
-    // Two invocations, in this order, copying `gh`:
-    //
-    //   --replace-all <section> ""   resets the list to a single empty entry
-    //   --add        <section> <us>  appends ours
-    //
-    // The empty first entry is not noise: git treats an empty helper value as "discard every
-    // helper configured so far", so this makes ours authoritative for this host without
-    // disturbing helpers configured for any other. Running only `--add` would leave a stale
-    // entry from a previous `setup-git` behind, and git would ask the older one first.
-    let mut steps: Vec<Vec<String>> = vec![
-        vec![
-            "config".to_owned(),
-            "--global".to_owned(),
-            "--replace-all".to_owned(),
-            section.clone(),
-            String::new(),
+    let keys: Vec<HostKey> = if args.all {
+        let mut keys = Vec::new();
+        let mut skipped = 0usize;
+        for h in setup.hosts.hosts().iter().filter(|h| !h.logins.is_empty()) {
+            if active_login_signs(h) {
+                skipped += 1;
+                support::warn(&format!(
+                    "note: skipping {}: its active login signs requests with an SSH key, and git \
+                     over HTTPS needs a token",
+                    h.name
+                ));
+            } else {
+                keys.push(h.name.clone());
+            }
+        }
+        match (keys.is_empty(), skipped) {
+            (true, 0) => return Err(Error::new(ErrorKind::NoHostConfigured)),
+            // Hosts there are, every one skipped: say so, with the ways out, rather than
+            // send the user to log in to hosts they are logged in to.
+            (true, _) => {
+                return Err(support::usage(format!(
+                    "every host's active login signs requests with an SSH key, and git over \
+                     HTTPS needs a token: use SSH remotes (gea config set git_protocol ssh), or \
+                     {}",
+                    common::token_instead(None)
+                )));
+            }
+            (false, _) => {}
+        }
+        keys
+    } else {
+        let key =
+            crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+        if setup.hosts.get(&key).is_some_and(active_login_signs) {
+            return Err(support::usage(format!(
+                "the active login on {key} signs requests with an SSH key, and git over HTTPS \
+                 needs a token: use SSH remotes ({}), or {}",
+                gitea_core::error::render::command(
+                    "config set git_protocol ssh",
+                    Some(key.as_str()),
+                    None
+                ),
+                common::token_instead(Some(key.as_str()))
+            )));
+        }
+        vec![key]
+    };
+
+    let hosts = &setup.hosts;
+    let plan = crate::runtime::block_on_value(Plan::resolve(
+        &keys,
+        async |key: &HostKey| {
+            let entry = hosts
+                .get(key)
+                .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
+            let (steps, left) = stale_only(plan(entry, &helper, mode), |k| read_all(k, &scope));
+            let notes: Vec<String> = insecure_note(entry)
+                .into_iter()
+                .chain(ca_note(entry))
+                .chain(left.iter().map(|key| left_note(key, entry, &scope)))
+                .collect();
+            Ok((key.clone(), steps, notes))
+        },
+        |(key, _, _): &(HostKey, Vec<Step>, Vec<String>)| key.clone(),
+    ))?;
+
+    let mut out = Emit::plain(globals);
+    let dry_run = crate::session::dry_run();
+    crate::runtime::block_on_value(plan.run(
+        async |(key, steps, notes): (HostKey, Vec<Step>, Vec<String>)| {
+            for note in &notes {
+                support::warn(note);
+            }
+            match &dry_run {
+                // `git config` is run directly rather than through a checkout's `GitCtx`, so the
+                // dry run records the steps itself; the report prints them as pasteable lines.
+                Some(dry_run) => {
+                    let log = dry_run.log();
+                    for step in &steps {
+                        log.withhold(Withheld::Command(WithheldCommand {
+                            program: "git".to_owned(),
+                            dir: scope_dir(&scope).map(Path::to_path_buf),
+                            args: argv(step, &scope),
+                        }));
+                    }
+                    Ok(())
+                }
+                None => {
+                    for step in &steps {
+                        run_git(step, &scope)?;
+                    }
+                    out.line(&format!("git will now authenticate to {key} with your gea token"))
+                }
+            }
+        },
+    ))?;
+    if dry_run.is_some() {
+        return Ok(());
+    }
+    out.line(&format!("Helper: {helper}"))
+}
+
+/// Whether the login the helper answers with, the host's active one, signs its requests (by its
+/// advisory `kind`), so git has no token to ask the helper for.
+///
+/// Chosen as [`gitea_core::config::Hosts::resolve_login`] chooses it: the active login when it
+/// is there, else the only one.
+fn active_login_signs(entry: &HostEntry) -> bool {
+    let active = entry.active_login.as_deref().and_then(|user| entry.login(user));
+    let answering = match (active, entry.logins.as_slice()) {
+        (Some(login), _) | (None, [login]) => Some(login),
+        (None, _) => None,
+    };
+    answering.is_some_and(|l| l.kind.as_deref() == Some(common::SIGNED_KIND))
+}
+
+/// The checkout `--local` writes to: `--cwd`, or the current directory, which must be in a git
+/// work tree.
+fn local_checkout() -> Result<PathBuf> {
+    let refuse = || {
+        support::usage(
+            "--local writes this repository's .git/config; run it inside a checkout or pass --cwd",
+        )
+    };
+    crate::runtime::work_dir_git().git_dir()?.ok_or_else(refuse)?;
+    match crate::session::checkout_path(None) {
+        Some(dir) => Ok(dir.into_path_buf()),
+        None => Ok(std::env::current_dir()?),
+    }
+}
+
+/// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings.
+fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
+    let url = entry.url.trim_end_matches('/');
+    let section = format!("credential.{url}.helper");
+    let mut steps = match mode {
+        // Copying `gh`: `--replace-all <section> ""` resets the list to a single empty entry,
+        // then ours is added. The empty first entry is not noise: git treats an empty helper as
+        // "discard every helper configured so far", so this makes ours authoritative for this
+        // host without disturbing helpers for any other. Running only `--add` would leave a
+        // stale entry from a previous `setup-git` behind, asked first.
+        HelperMode::Sole => vec![
+            Step::ReplaceAll { key: section.clone(), value: String::new() },
+            Step::Add { key: section, value: helper.to_owned() },
         ],
-        vec![
-            "config".to_owned(),
-            "--global".to_owned(),
-            "--add".to_owned(),
-            section,
-            helper.clone(),
+        // Only gea's own earlier entry goes, and any empty one (left by a default run, it would
+        // discard the helpers this mode is meant to keep); the others stay, ahead of ours.
+        HelperMode::AfterOthers => vec![
+            Step::UnsetMatching { key: section.clone(), value_regex: exactly(helper) },
+            Step::UnsetMatching { key: section.clone(), value_regex: ANY_GEA.to_owned() },
+            Step::UnsetMatching { key: section.clone(), value_regex: EMPTY.to_owned() },
+            Step::Add { key: section, value: helper.to_owned() },
         ],
-    ];
+    };
 
     // A subpath install shares its authority with anything else behind the same proxy, and git
     // only sends the path to a helper when asked to. Without this, two Gitea instances at
     // example.org/a and example.org/b are indistinguishable to the helper. Of the saved name as
     // it reads as a host, as the helper matches it: `https://h.example/` has none.
-    if !key.as_read().subpath().is_empty() {
-        steps.push(vec![
-            "config".to_owned(),
-            "--global".to_owned(),
-            format!("credential.{}.useHttpPath", entry.url.trim_end_matches('/')),
-            "true".to_owned(),
-        ]);
+    if !entry.name.as_read().subpath().is_empty() {
+        steps.push(Step::Set {
+            key: format!("credential.{url}.useHttpPath"),
+            value: "true".to_owned(),
+        });
     }
 
-    // `git config --global` is run directly rather than through a checkout's `GitCtx`, so the
-    // dry run records the steps itself; the report prints them as pasteable `git` lines.
-    if let Some(dry_run) = crate::session::dry_run() {
-        let log = dry_run.log();
-        for step in &steps {
-            log.withhold(Withheld::Command(WithheldCommand {
-                program: "git".to_owned(),
-                dir: None,
-                args: step.clone(),
-            }));
+    // The CA and client certificate git needs to reach the instance at all. Certificate checks
+    // stay on: `insecure` is never written into git's configuration (see `insecure_note`). One
+    // the host no longer has is offered for clearing, so a CA or certificate since removed from
+    // the host is not left for git to keep using; `stale_only` keeps the offer only where the
+    // file it names is gone.
+    let tls = GitTls::for_settings(&entry.settings, Insecure::Verify);
+    if let Some(root) = InstanceRoot::from_instance_url(url) {
+        let set = tls.settings_for(&root, true);
+        steps.extend(
+            GitTls::home_keys(&root)
+                .filter(|key| !set.iter().any(|(k, _)| k == key))
+                .map(|key| Step::UnsetAll { key }),
+        );
+        steps.extend(set.into_iter().map(|(key, value)| Step::Set { key, value }));
+    }
+    steps
+}
+
+/// What to say about a host whose `ca_file` is written for git: git trusts it alone.
+fn ca_note(entry: &HostEntry) -> Option<String> {
+    entry.settings.ca_file.is_some().then(|| GitTls::ca_file_note(entry.name.as_str()))
+}
+
+/// What to say about a host whose certificate checks are off: git is not told to skip them.
+fn insecure_note(entry: &HostEntry) -> Option<String> {
+    (!entry.settings.insecure.is_verify()).then(|| {
+        format!(
+            "note: {host} skips certificate checks in gea (insecure), but git's configuration is \
+             not changed to: that would reach every program using it. Trust the CA instead: {}, \
+             then run this again",
+            gitea_core::error::render::command(
+                "config set ca_file /path/to/ca.pem",
+                Some(entry.name.as_str()),
+                None
+            ),
+            host = entry.name
+        )
+    })
+}
+
+/// `step` as `git` arguments for `scope`.
+fn argv(step: &Step, scope: &ConfigScope) -> Vec<String> {
+    let scope_flag = scope.flag();
+    let mut out = vec!["config".to_owned(), scope_flag.to_owned()];
+    match step {
+        Step::ReplaceAll { key, value } => {
+            out.extend(["--replace-all".to_owned(), key.clone(), value.clone()])
         }
-        return Ok(());
+        Step::Add { key, value } => out.extend(["--add".to_owned(), key.clone(), value.clone()]),
+        Step::Set { key, value } => out.extend([key.clone(), value.clone()]),
+        Step::UnsetMatching { key, value_regex } => {
+            out.extend(["--unset-all".to_owned(), key.clone(), value_regex.clone()]);
+        }
+        Step::UnsetAll { key } => out.extend(["--unset-all".to_owned(), key.clone()]),
     }
+    out
+}
 
-    for step in &steps {
-        run_git(step)?;
+/// `steps`, with each [`Step::UnsetAll`] kept only when every value `values` reads for its key
+/// is an absolute path to a file that is gone: what an earlier run wrote for a CA or certificate
+/// since removed. A value that still names a file, or one gea would not have written (relative,
+/// `~/`), may be the user's own setting for git, and stays.
+///
+/// Also returns the keys left set that way, so the user can be told: git trusts `sslCAInfo`
+/// alone for the instance, and an old one still in place keeps overriding the system's CAs.
+fn stale_only(steps: Vec<Step>, values: impl Fn(&str) -> Vec<String>) -> (Vec<Step>, Vec<String>) {
+    let mut left = Vec::new();
+    let kept = steps
+        .into_iter()
+        .filter(|step| match step {
+            Step::UnsetAll { key } => {
+                let found = values(key);
+                let gone = found.iter().map(Path::new).all(|p| p.is_absolute() && !p.exists());
+                if !found.is_empty() && !gone {
+                    left.push(key.clone());
+                }
+                !found.is_empty() && gone
+            }
+            Step::ReplaceAll { .. }
+            | Step::Add { .. }
+            | Step::Set { .. }
+            | Step::UnsetMatching { .. } => true,
+        })
+        .collect();
+    (kept, left)
+}
+
+/// What to say about `key`, which git still has for `entry`'s instance though gea no longer
+/// sets it: it is left, as it may be the user's own, with the command that removes it.
+fn left_note(key: &str, entry: &HostEntry, scope: &ConfigScope) -> String {
+    // The checkout `--local` means, named, so the line works from wherever it is pasted.
+    let at = scope_dir(scope)
+        .map(|dir| format!("-C {} ", shell_word(&dir.display().to_string())))
+        .unwrap_or_default();
+    format!(
+        "note: git still has {key}, which gea no longer sets for {}; if gea wrote it, remove it: \
+         git {at}config {} --unset-all {}",
+        entry.name,
+        scope.flag(),
+        shell_word(key)
+    )
+}
+
+/// Every value of `key` in `scope`'s git configuration; none when git cannot say.
+fn read_all(key: &str, scope: &ConfigScope) -> Vec<String> {
+    let scope_flag = scope.flag();
+    let mut cmd = Command::new("git");
+    if let Some(dir) = scope_dir(scope) {
+        cmd.arg("-C").arg(dir);
     }
-    let mut out = Emit::plain(globals);
-    out.line(&format!("git will now authenticate to {key} with your gea token"))?;
-    out.line(&format!("Helper: {helper}"))
+    match cmd.args(["config", scope_flag, "--get-all", key]).output() {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+        }
+        Ok(_) | Err(_) => Vec::new(),
+    }
+}
+
+/// The directory git runs in: the checkout for `--local`, nowhere in particular otherwise.
+fn scope_dir(scope: &ConfigScope) -> Option<&Path> {
+    match scope {
+        ConfigScope::Global => None,
+        ConfigScope::Local(dir) => Some(dir),
+    }
 }
 
 /// The value git stores, e.g. `!/usr/local/bin/gea auth git-credential`.
@@ -114,24 +441,34 @@ fn helper_command() -> Result<String> {
             "cannot find the gea executable path for the Git credential helper: {e}"
         ))
     })?;
-    let path = exe.display().to_string();
-    // git runs the value through a shell, so a path with a space in it needs quoting. Single
-    // quotes with the usual `'\''` escape, which is safe for every byte a path can hold.
-    if path.contains(['\'', ' ', '"', '$', '\\']) {
-        return Ok(format!("!'{}' auth git-credential", path.replace('\'', r"'\''")));
-    }
-    Ok(format!("!{path} auth git-credential"))
+    Ok(helper_for(&exe.display().to_string()))
 }
 
-/// `git config --global` has no equivalent on [`gitea_core::context::GitCtx`], which exposes
-/// the read paths plus a repository-*local* setter. Shelling out here is deliberate and narrow: it
-/// is a write to the user's own git configuration, not remote-URL parsing, which
-/// `docs/porcelain-conventions.md` reserves to `gitea_core::context`.
-fn run_git(args: &[String]) -> Result<()> {
-    let out = Command::new("git").args(args).output().map_err(|e| {
+/// The helper value for the gea at `path`. git runs it through a shell, so a path with anything
+/// a shell would split or expand (a space, `&`, `;`, `$`) is single-quoted, with the usual
+/// `'\''` escape, which is safe for every byte a path can hold.
+fn helper_for(path: &str) -> String {
+    format!("!{} auth git-credential", shell_word(path))
+}
+
+/// `git config` has no writer on [`gitea_core::context::GitCtx`] for the global file, which
+/// exposes the read paths plus a repository-*local* setter. Shelling out here is deliberate and
+/// narrow: it is a write to the user's own git configuration, not remote-URL parsing, which
+/// `docs/porcelain-conventions.md` reserves to `gitea_core::context`. `--local` runs it with
+/// `-C <checkout>`, so `--cwd` is honoured.
+fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
+    let args = argv(step, scope);
+    let mut cmd = Command::new("git");
+    if let Some(dir) = scope_dir(scope) {
+        cmd.arg("-C").arg(dir);
+    }
+    let out = cmd.args(&args).output().map_err(|e| {
         support::usage(format!("could not run git ({e}); it has to be installed for this to work"))
     })?;
-    if !out.status.success() {
+    // `--unset-all` exits 5 when nothing matched: there was nothing earlier to remove.
+    let nothing_to_unset = matches!(step, Step::UnsetMatching { .. } | Step::UnsetAll { .. })
+        && out.status.code() == Some(5);
+    if !out.status.success() && !nothing_to_unset {
         return Err(support::usage(format!(
             "`git {}` failed: {}",
             args.join(" "),
@@ -144,6 +481,31 @@ fn run_git(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `setup-git` writing the helper for a host whose active login signs
+    /// (the helper answers with that one, and has no token for git), because another, inactive
+    /// login has a token; or skipping a host whose active login has one.
+    #[test]
+    fn the_active_login_decides_whether_a_host_only_signs() {
+        let mut hosts = gitea_core::config::Hosts::empty_at(std::path::Path::new("/x/hosts.toml"));
+        let entry = hosts.add_host("git.example.org").unwrap();
+        let login = |user: &str, kind: &str| {
+            let mut l = gitea_core::config::Login::new(user);
+            l.kind = Some(kind.to_owned());
+            l
+        };
+        entry.logins = vec![login("bot", "pat"), login("alice", common::SIGNED_KIND)];
+        entry.active_login = Some("alice".to_owned());
+        assert!(active_login_signs(entry), "alice is active, and signs");
+        entry.active_login = Some("bot".to_owned());
+        assert!(!active_login_signs(entry), "bot is active, with a token");
+        entry.logins.truncate(1);
+        entry.logins[0] = login("alice", common::SIGNED_KIND);
+        entry.active_login = None;
+        assert!(active_login_signs(entry), "the only login answers");
+        entry.active_login = Some("gone".to_owned());
+        assert!(active_login_signs(entry), "a stale active login: the only one answers");
+    }
 
     /// Bug this prevents: a helper entry that names the bare word `gea`, so a developer testing
     /// `./target/debug/gea auth setup-git` silently configures git to use whatever other `gea`
@@ -162,17 +524,290 @@ mod tests {
     /// `/Users/a b/bin/gea`.
     #[test]
     fn a_path_with_a_space_is_quoted() {
-        // Exercised through the same expression the function uses, because `current_exe` cannot
-        // be made to contain a space from inside a test.
-        let quote = |path: &str| {
-            if path.contains(['\'', ' ', '"', '$', '\\']) {
-                format!("!'{}' auth git-credential", path.replace('\'', r"'\''"))
-            } else {
-                format!("!{path} auth git-credential")
-            }
+        assert_eq!(helper_for("/a b/gea"), "!'/a b/gea' auth git-credential");
+        assert_eq!(helper_for("/a/gea"), "!/a/gea auth git-credential");
+        // Anything sh would act on is quoted too, not just a space.
+        assert_eq!(helper_for("/opt/a&b/gea"), "!'/opt/a&b/gea' auth git-credential");
+        assert_eq!(helper_for("/o'neil/gea"), r"!'/o'\''neil/gea' auth git-credential");
+    }
+
+    fn entry(url: &str) -> HostEntry {
+        HostEntry::from_input(url).unwrap()
+    }
+
+    fn argvs(steps: &[Step], scope: &ConfigScope) -> Vec<String> {
+        steps.iter().map(|s| argv(s, scope).join(" ")).collect()
+    }
+
+    const H: &str = "!/bin/gea auth git-credential";
+
+    #[test]
+    fn sole_mode_resets_then_adds() {
+        let steps = plan(&entry("https://git.example.org"), H, HelperMode::Sole);
+        assert_eq!(
+            argvs(&steps, &ConfigScope::Global)[..2],
+            [
+                "config --global --replace-all credential.https://git.example.org.helper ",
+                "config --global --add credential.https://git.example.org.helper !/bin/gea auth git-credential",
+            ]
+        );
+        assert!(steps[2..].iter().all(|s| matches!(s, Step::UnsetAll { .. })), "{steps:?}");
+    }
+
+    /// Bug this prevents: `--keep-helpers` still wiping a password manager's helper, or leaving a
+    /// previous gea helper behind so git asks it twice.
+    #[test]
+    fn keep_helpers_removes_only_gea_then_adds() {
+        let steps = plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers);
+        assert_eq!(
+            steps[..4],
+            [
+                Step::UnsetMatching {
+                    key: "credential.https://git.example.org.helper".into(),
+                    value_regex: "^!/bin/gea auth git-credential$".into(),
+                },
+                Step::UnsetMatching {
+                    key: "credential.https://git.example.org.helper".into(),
+                    value_regex: ANY_GEA.into(),
+                },
+                Step::UnsetMatching {
+                    key: "credential.https://git.example.org.helper".into(),
+                    value_regex: "^$".into(),
+                },
+                Step::Add {
+                    key: "credential.https://git.example.org.helper".into(),
+                    value: H.into()
+                },
+            ]
+        );
+        assert!(!steps.iter().any(|s| matches!(s, Step::ReplaceAll { .. })));
+    }
+
+    /// Bug this prevents: `--keep-helpers` deleting `gh auth git-credential` (or any helper whose
+    /// value merely ends like gea's), because the pattern was not anchored to gea's own value.
+    #[test]
+    fn the_unset_pattern_matches_only_gea_s_own_helper() {
+        let pattern = exactly("!'/a b/gea.exe' auth git-credential");
+        assert_eq!(pattern, r"^!'/a b/gea\.exe' auth git-credential$");
+        let re_meta = exactly("!/x/(gea)+[1]? auth git-credential");
+        assert_eq!(re_meta, r"^!/x/\(gea\)\+\[1\]\? auth git-credential$");
+    }
+
+    /// Bug this prevents: clearing a TLS setting the user wrote for git themselves, which still
+    /// works, because the host has no such setting in gea.
+    #[test]
+    fn only_a_setting_naming_a_file_that_is_gone_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("ca.pem");
+        std::fs::write(&there, "x").unwrap();
+        let gone = dir.path().join("old.pem").display().to_string();
+        let steps = vec![
+            Step::UnsetAll { key: "a".into() },
+            Step::UnsetAll { key: "b".into() },
+            Step::UnsetAll { key: "c".into() },
+            Step::UnsetAll { key: "d".into() },
+        ];
+        let (kept, left) = stale_only(steps, |key| match key {
+            "a" => vec![gone.clone()],
+            "b" => vec![there.display().to_string()],
+            "c" => vec!["relative.pem".to_owned()],
+            _ => Vec::new(),
+        });
+        assert_eq!(kept, [Step::UnsetAll { key: "a".into() }]);
+        // What stays is said, so an old CA left overriding the system's is not a mystery.
+        assert_eq!(left, ["b", "c"]);
+    }
+
+    /// Bug this prevents: `--keep-helpers` leaving the helper a gea at another path wrote (an
+    /// upgrade, a move from `./target/debug`), which git runs first and fails on every push;
+    /// or removing another tool's helper while at it. Checked by git itself, whose regex
+    /// dialect is the one that matters.
+    #[test]
+    fn any_gea_helper_is_removed_and_no_other() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        let git = |args: &[&str]| {
+            Command::new("git").arg("config").arg("--file").arg(&file).args(args).output().unwrap()
         };
-        assert_eq!(quote("/a b/gea"), "!'/a b/gea' auth git-credential");
-        assert_eq!(quote("/a/gea"), "!/a/gea auth git-credential");
-        assert_eq!(quote("/it's/gea"), r"!'/it'\''s/gea' auth git-credential");
+        let key = "credential.https://h.example.helper";
+        let kept = [
+            "!gh auth git-credential",
+            "!/usr/bin/tea auth git-credential",
+            "!/x/geax auth git-credential",
+            "store",
+        ];
+        let gone = [
+            "!/home/u/.cargo/bin/gea auth git-credential",
+            "!'/a b/gea' auth git-credential",
+            r"!'C:\Program Files\gea\gea.exe' auth git-credential",
+            "!./target/debug/gea auth git-credential",
+            r"!'/home/o'\''neil/bin/gea' auth git-credential",
+        ];
+        for value in kept.iter().chain(&gone) {
+            assert!(git(&["--add", key, value]).status.success());
+        }
+        assert!(git(&["--unset-all", key, ANY_GEA]).status.success());
+        let left = String::from_utf8(git(&["--get-all", key]).stdout).unwrap();
+        assert_eq!(left.lines().collect::<Vec<_>>(), kept, "{left}");
+    }
+
+    /// The same, against git itself: gh's helper and another tool's stay, gea's earlier entry
+    /// and an empty reset entry go, and gea's is added last.
+    #[test]
+    fn keep_helpers_keeps_other_tools_helpers_in_a_real_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let key = "credential.https://git.example.org.helper";
+        for value in ["", "!/usr/bin/gh auth git-credential", "store", H] {
+            assert!(git(&["config", "--local", "--add", key, value]).status.success());
+        }
+        let scope = ConfigScope::Local(dir.path().to_owned());
+        for step in plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers) {
+            run_git(&step, &scope).unwrap();
+        }
+        let out = git(&["config", "--local", "--get-all", key]);
+        let values: Vec<String> =
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+        assert_eq!(values, ["!/usr/bin/gh auth git-credential", "store", H]);
+    }
+
+    #[test]
+    fn subpath_hosts_set_use_http_path() {
+        let steps = plan(&entry("https://example.org/gitea"), H, HelperMode::Sole);
+        assert!(steps.contains(&Step::Set {
+            key: "credential.https://example.org/gitea.useHttpPath".into(),
+            value: "true".into(),
+        }));
+    }
+
+    #[test]
+    fn local_scope_runs_in_the_checkout_with_dash_c() {
+        let scope = ConfigScope::Local(PathBuf::from("/work/proj"));
+        let steps = plan(&entry("https://git.example.org"), H, HelperMode::Sole);
+        assert!(argvs(&steps, &scope).iter().all(|a| a.starts_with("config --local ")));
+        assert_eq!(scope_dir(&scope), Some(Path::new("/work/proj")));
+        assert_eq!(scope_dir(&ConfigScope::Global), None);
+    }
+
+    #[test]
+    fn ca_and_client_cert_are_written_for_git() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["ca.pem", "c.pem"] {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        let mut e = entry("https://example.org/gitea");
+        e.settings.ca_file =
+            Some(gitea_core::config::PemPath::resolve(Path::new("ca.pem"), dir.path()).unwrap());
+        e.settings.client_cert =
+            Some(gitea_core::config::PemPath::resolve(Path::new("c.pem"), dir.path()).unwrap());
+        let steps = plan(&e, H, HelperMode::Sole);
+        let ca = dir.path().join("ca.pem").display().to_string();
+        let cert = dir.path().join("c.pem").display().to_string();
+        for (key, value) in [
+            ("http.https://example.org/gitea/.sslCAInfo", &ca),
+            ("http.https://example.org/gitea/.sslCert", &cert),
+            ("http.https://example.org/gitea/.sslKey", &cert),
+        ] {
+            assert!(
+                steps.contains(&Step::Set { key: key.into(), value: value.clone() }),
+                "{key}: {steps:?}"
+            );
+        }
+        assert!(!steps.iter().any(|s| matches!(s, Step::UnsetAll { .. })), "all set: {steps:?}");
+    }
+
+    /// Bug this prevents: a CA or client certificate removed from the host lingering in git's
+    /// configuration, so git keeps using a file that may be gone.
+    #[test]
+    fn tls_settings_the_host_no_longer_has_are_cleared() {
+        let steps = plan(&entry("https://example.org/gitea"), H, HelperMode::Sole);
+        let cleared: Vec<String> = ["sslCAInfo", "sslCert", "sslKey"]
+            .map(|k| format!("http.https://example.org/gitea/.{k}"))
+            .into();
+        for key in &cleared {
+            assert!(steps.contains(&Step::UnsetAll { key: key.clone() }), "{key}: {steps:?}");
+        }
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Set { key, .. } if key.contains(".ssl"))),
+            "nothing set for a host with no TLS settings: {steps:?}"
+        );
+        assert_eq!(
+            argv(&Step::UnsetAll { key: cleared[0].clone() }, &ConfigScope::Global),
+            ["config", "--global", "--unset-all", cleared[0].as_str()]
+        );
+    }
+
+    /// Bug this prevents: a ca_file holding only the private CA written as git's whole bundle
+    /// for the instance without a word, so a certificate chaining to a public CA, which gea
+    /// accepts, fails in git with nothing saying why.
+    #[test]
+    fn a_ca_file_written_for_git_says_git_trusts_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ca.pem"), "x").unwrap();
+        let mut e = entry("https://git.example.org");
+        assert!(ca_note(&e).is_none());
+        e.settings.ca_file =
+            Some(gitea_core::config::PemPath::resolve(Path::new("ca.pem"), dir.path()).unwrap());
+        let note = ca_note(&e).expect("a note for a ca_file");
+        assert!(note.contains("alone") && note.contains("system"), "{note}");
+    }
+
+    /// Bug this prevents: `insecure` on one host turning certificate checks off in
+    /// `~/.gitconfig`, for every program that reads it.
+    #[test]
+    fn insecure_host_writes_no_ssl_verify() {
+        let mut e = entry("https://git.example.org");
+        e.settings.insecure = Insecure::SkipVerification;
+        let steps = plan(&e, H, HelperMode::Sole);
+        assert!(!argvs(&steps, &ConfigScope::Global).iter().any(|a| a.contains("sslVerify")));
+        assert!(insecure_note(&e).is_some_and(|n| n.contains("config set ca_file")));
+        assert!(insecure_note(&entry("https://git.example.org")).is_none());
+    }
+
+    /// The dry run reports exactly what `--local --keep-helpers` would run: `git config --local`
+    /// in the checkout, removing only gea's earlier helper before adding it again.
+    #[test]
+    fn a_local_dry_run_withholds_local_git_config_in_the_checkout() {
+        use crate::runtime::testing::{self, Seam};
+        let fake = std::sync::Arc::new(gitea_core::http::FakeTransport::new());
+        testing::install(Seam { transport: fake, git: crate::cmd::support::testing::checkout });
+        let globals = GlobalOpts { dry_run: true, ..GlobalOpts::default() };
+        crate::session::begin(&globals);
+        let args = Args { all: false, local: true, keep_helpers: true };
+        let result = run(&globals, &args);
+        let withheld = crate::session::dry_run().map(|d| d.log().entries()).unwrap_or_default();
+        testing::clear();
+        crate::session::begin(&GlobalOpts::default());
+        result.unwrap();
+        let commands: Vec<(Option<PathBuf>, String)> = withheld
+            .into_iter()
+            .filter_map(|w| match w {
+                Withheld::Command(c) => Some((c.dir, c.args.join(" "))),
+                // `Withheld` is non-exhaustive; nothing but commands is expected here.
+                _ => None,
+            })
+            .collect();
+        // The helper's four; nothing stale to clear in a checkout that never had TLS settings.
+        assert_eq!(commands.len(), 4, "{commands:?}");
+        assert!(commands.iter().all(|(dir, _)| dir.is_some()), "{commands:?}");
+        assert!(
+            commands[0]
+                .1
+                .starts_with("config --local --unset-all credential.https://forge.test.helper "),
+            "{commands:?}"
+        );
+        assert!(commands[2].1.ends_with("credential.https://forge.test.helper ^$"), "{commands:?}");
+        assert!(
+            commands[3]
+                .1
+                .starts_with("config --local --add credential.https://forge.test.helper !"),
+            "{commands:?}"
+        );
     }
 }

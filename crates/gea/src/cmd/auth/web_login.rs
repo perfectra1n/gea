@@ -25,7 +25,7 @@ use std::time::Duration;
 use gitea_core::ErrorKind;
 use gitea_core::config::{Grant, HostEntry, HostKey};
 use gitea_core::error::{Error, Result, TokenSource};
-use gitea_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
+use gitea_core::http::{Auth, Client, Connection, Credentials as HttpCredentials};
 use gitea_core::oauth::{self, AuthorizeParams, Endpoints, Pkce, StoredOauth};
 
 use super::callback::{Callback, Params};
@@ -46,13 +46,14 @@ pub struct Ctx<'a> {
     pub no_browser: bool,
     pub timeout: Duration,
     pub insecure_storage: bool,
+    /// How to reach the instance; see [`crate::runtime::connection`].
+    pub connection: Connection,
 }
 
 pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     let client_id = client_id_for(&setup, &ctx);
     let entry = HostEntry::from_input(&ctx.url)?;
-    let tls = crate::runtime::tls_policy(ctx.globals);
-    let client = anonymous_client(&entry, tls)?;
+    let client = anonymous_client(&entry, &ctx.connection)?;
 
     // 1. Bind first: the port is part of the redirect URI, which is part of the authorize URL.
     let callback = Callback::bind(ctx.key.as_str())?;
@@ -124,7 +125,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let authed = crate::runtime::client_builder(
             &entry.url,
             HttpCredentials::new(Auth::Bearer(stored.access_token.clone())),
-            tls,
+            &ctx.connection,
         )
         .token_source(TokenSource::Flag)
         .build()?;
@@ -168,8 +169,8 @@ fn client_id_for(setup: &Setup, ctx: &Ctx<'_>) -> String {
 /// The exchange authenticates by the `client_id` in its body. Presenting a credential as well —
 /// and during `auth login` it would be the one being replaced — invites the server to
 /// authenticate the wrong one of the two.
-fn anonymous_client(entry: &HostEntry, tls: TlsPolicy) -> Result<Client> {
-    crate::runtime::client_builder(&entry.url, HttpCredentials::default(), tls).build()
+fn anonymous_client(entry: &HostEntry, conn: &Connection) -> Result<Client> {
+    crate::runtime::client_builder(&entry.url, HttpCredentials::default(), conn).build()
 }
 
 /// Open a browser and wait for it to come back to the loopback port.

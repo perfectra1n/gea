@@ -21,6 +21,7 @@ use gitea_model::{
     ObjectFormatName, Repository,
 };
 
+use super::protocol::{ProtocolArgs, remote_url};
 use crate::args::known_enum;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
@@ -73,6 +74,9 @@ pub struct Args {
     /// Name for the git remote that is added to --source
     #[arg(short = 'r', long, value_name = "NAME", default_value = "origin")]
     pub remote: String,
+
+    #[command(flatten)]
+    pub protocol: ProtocolArgs,
 
     /// Add a README, so the repository is not empty
     #[arg(long, conflicts_with_all = ["source", "mirror_from"])]
@@ -270,6 +274,7 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args) -> Result<RepoSlug> {
 /// `--source`, `--push` and `--clone`, in the only order that works.
 fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     rt.learn_instance_root(repo);
+    let url = remote_url(repo, args.protocol.resolve(rt), rt.remote_target().ssh_host);
     if let Some(source) = &args.source {
         let git = rt.git_in(source);
         // Refusing here rather than running `git init` ourselves: `git init` in the wrong
@@ -287,11 +292,8 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
                 &format!("remote {} already exists; leaving it alone", args.remote),
             );
         } else {
-            git.remote_add(&args.remote, &repo.clone_url)?;
-            support::note(
-                rt.term(),
-                &format!("added remote {} -> {}", args.remote, repo.clone_url),
-            );
+            git.remote_add(&args.remote, &url)?;
+            support::note(rt.term(), &format!("added remote {} -> {url}", args.remote));
         }
         if args.push {
             // `HEAD` rather than a branch name, so this works on a repository whose initial
@@ -307,7 +309,7 @@ fn after(rt: &Runtime, args: &Args, repo: &Repository) -> Result<()> {
     }
 
     if args.clone {
-        rt.git().clone_repo(&CloneSpec::new(&repo.clone_url).into_dir(&repo.name))?;
+        rt.git().clone_repo(&CloneSpec::new(&url).into_dir(&repo.name))?;
     }
     Ok(())
 }

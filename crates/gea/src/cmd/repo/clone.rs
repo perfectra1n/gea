@@ -19,6 +19,8 @@ use gitea_core::context::{RESOLVED_BASE, resolved_key};
 use gitea_core::{Result, types::RepoSlug};
 use gitea_model::Repository;
 
+use super::protocol::{ProtocolArgs, remote_url};
+
 use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
 use crate::runtime::Runtime;
@@ -47,9 +49,8 @@ pub struct Args {
     #[arg(long, value_name = "NAME", default_value = "upstream")]
     pub upstream_name: String,
 
-    /// Clone over SSH instead of HTTPS
-    #[arg(long)]
-    pub ssh: bool,
+    #[command(flatten)]
+    pub protocol: ProtocolArgs,
 
     /// Extra arguments for `git clone`
     #[arg(last = true, value_name = "GIT-ARGS")]
@@ -68,7 +69,9 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     // would have chosen anyway. That is what makes the work tree's location *known* rather than
     // guessed: `-- --bare` and `-- --separate-git-dir` move where a clone lands, and wiring
     // remotes into the wrong directory would be worse than not wiring them at all.
-    let url = clone_url(repo, args.ssh);
+    let protocol = args.protocol.resolve(rt);
+    let ssh_host = rt.remote_target().ssh_host;
+    let url = remote_url(repo, protocol, ssh_host);
     let spec = CloneSpec::new(&url)
         .into_dir(args.directory.clone().unwrap_or_else(|| PathBuf::from(&repo.name)))
         .with_extra(args.git_args.iter().cloned());
@@ -90,7 +93,7 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     if git.remote_exists(upstream)? {
         support::note(rt.term(), &format!("remote {upstream} already exists; leaving it alone"));
     } else {
-        git.remote_add(upstream, &clone_url(parent, args.ssh))?;
+        git.remote_add(upstream, &remote_url(parent, protocol, ssh_host))?;
         // `--filter=blob:none` style clones do not want a full upstream fetch, and a `git fetch`
         // that fails must not fail the clone: the remote is configured either way, and the next
         // `git fetch upstream` will report the problem in context. Captured rather than shown,
@@ -115,38 +118,9 @@ fn clone(rt: &Runtime, args: &Args, slug: &RepoSlug, repo: &Repository) -> Resul
     Ok(())
 }
 
-/// The URL to clone from.
-///
-/// Whatever this returns is still subject to the user's `url.<base>.insteadOf` rules, because we
-/// shell out to `git`; that is the whole reason `git2` is banned. So an instance whose API
-/// advertises an unreachable `https://` URL still works for anyone who has the rewrite rule their
-/// colleagues have.
-pub(crate) fn clone_url(repo: &Repository, ssh: bool) -> String {
-    if ssh && !repo.ssh_url.is_empty() { repo.ssh_url.clone() } else { repo.clone_url.clone() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn repo() -> Repository {
-        Repository {
-            name: "proj".to_owned(),
-            clone_url: "https://git.example.org/them/proj.git".to_owned(),
-            ssh_url: "git@git.example.org:them/proj.git".to_owned(),
-            ..Repository::default()
-        }
-    }
-
-    #[test]
-    fn ssh_is_opt_in_and_falls_back_when_the_instance_offers_no_ssh_url() {
-        assert_eq!(clone_url(&repo(), false), "https://git.example.org/them/proj.git");
-        assert_eq!(clone_url(&repo(), true), "git@git.example.org:them/proj.git");
-        // An instance with SSH disabled sends an empty `ssh_url`; cloning "" would fail with a
-        // baffling message instead of just using HTTPS.
-        let no_ssh = Repository { ssh_url: String::new(), ..repo() };
-        assert_eq!(clone_url(&no_ssh, true), "https://git.example.org/them/proj.git");
-    }
 
     /// Bug this prevents: `gea repo clone o/r -- --depth 1` treating `--depth` as one of our own
     /// flags and failing with "unexpected argument".
