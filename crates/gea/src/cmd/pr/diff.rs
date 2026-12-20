@@ -69,6 +69,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
     if args.name_only {
+        // Opened before the first name: a pull request that changes no file still replaces
+        // `--output`'s file with its empty list.
+        emit.nothing()?;
         let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
         let mut stream = api.repo().get_pull_request_files(
             &found.slug.owner,

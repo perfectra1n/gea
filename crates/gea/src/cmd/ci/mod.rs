@@ -433,7 +433,7 @@ async fn rerun(
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
         no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
-        return Ok(());
+        return emit.nothing();
     }
     let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;
     // The reruns that went through are worth watching even when another was refused, or the
@@ -442,6 +442,8 @@ async fn rerun(
         emit.line(&format!("next: {}", hint("watch", &resolved, globals)))?;
     }
     if reruns.into_result(&resolved, repo_flag(&resolved, globals, FollowUp::Ci))? == 0 {
+        // Nothing printed, but `--output`'s file must still hold this run's empty answer.
+        emit.nothing()?;
         support::warn(&format!(
             "no run failed for {} ({}); there is nothing to rerun",
             resolved.sha.short(),

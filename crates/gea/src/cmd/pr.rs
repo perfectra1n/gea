@@ -335,6 +335,14 @@ mod output_contract {
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }
 
+    /// Bug this prevents: `gea pr diff --name-only` for a pull request that changes no file
+    /// leaving an earlier run's names in `--output`'s file, read by a script as this one's.
+    #[test]
+    fn diff_name_only_with_no_files_replaces_an_old_output_file() {
+        let argv = ["pr", "diff", "6", "--name-only"];
+        assert_eq!(t::saved_over_stale(&argv, &fake(), t::checkout), "");
+    }
+
     /// Bug this prevents: `pr comment -e` (and `review -e`, `reply -e`) sending the editor buffer
     /// without its first line, which was split off as a title none of them has.
     #[test]

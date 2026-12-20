@@ -1315,3 +1315,29 @@ fn logs_with_no_run_replace_an_old_output_file() {
     let argv = ["ci", "logs", SHA, "--workflow", "nope.yml"];
     assert_eq!(testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout), "");
 }
+
+/// Bug this prevents: `gea ci logs` for a commit where nothing failed leaving an earlier run's
+/// logs in `--output`'s file, read by a script as this commit's.
+#[test]
+fn logs_with_nothing_failed_replace_an_old_output_file() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let argv = ["ci", "logs", SHA, "--workflow", "release.yml"];
+    assert_eq!(testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout), "");
+}
+
+/// Bug this prevents: `gea ci rerun` with no run to look at, or no run that failed, leaving an
+/// earlier rerun's `next:` line in `--output`'s file.
+#[test]
+fn rerun_with_nothing_to_rerun_replaces_an_old_output_file() {
+    for workflow in ["nope.yml", "release.yml"] {
+        let runs = runs_body(&logs_runs());
+        let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+        let argv = ["ci", "rerun", SHA, "--workflow", workflow];
+        assert_eq!(
+            testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout),
+            "",
+            "{workflow}"
+        );
+    }
+}

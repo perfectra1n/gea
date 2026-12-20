@@ -45,6 +45,7 @@ pub(super) async fn run(
         let repo = repo_flag(&resolved, globals, FollowUp::Run);
         support::warn(&nothing_to_print(&resolved, &selected, args.all, repo.as_ref()));
         let advice = repo_flag(&resolved, globals, FollowUp::Ci);
+        emit.nothing()?;
         return view::verdict(&resolved, &bare(&selected), advice);
     }
     let wanted: Vec<&ActionWorkflowJob> = picked.iter().map(|(_, j)| j).collect();
