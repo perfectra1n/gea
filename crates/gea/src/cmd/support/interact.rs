@@ -775,10 +775,10 @@ pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
 
 /// Read a secret that will be stored and can never be read back, entered twice and compared, so
 /// a typo is caught here rather than discovered when the receiver rejects it. Empty is returned
-/// as-is after one entry: what emptiness means is the caller's question to ask. Callers check
-/// the gate first.
+/// as-is after one entry: what emptiness means is the caller's question to ask (a webhook's
+/// header left empty is "it has none"). Callers check the gate first.
 pub fn secret_confirmed(needed: Needed<'_>, prompt: &str) -> Result<String> {
-    confirmed_by(prompt, &mut |p| secret(needed, p))
+    confirmed_by(prompt, &mut |p| hidden(needed, p, None))
 }
 
 /// [`secret_confirmed`], with the hidden prompt a parameter: the seam a test answers through.
@@ -792,13 +792,32 @@ fn confirmed_by(prompt: &str, secret: &mut dyn FnMut(&str) -> Result<String>) ->
     }
 }
 
-/// Read a secret from the terminal without echoing it.
+/// Read a secret from the terminal without echoing it, refusing an empty answer: Enter on an
+/// empty prompt is never a secret anyone meant to send or store.
 pub fn secret(needed: Needed<'_>, prompt: &str) -> Result<String> {
     secret_with_help(needed, prompt, None)
 }
 
 /// [`secret`], with a help line under the question.
 pub fn secret_with_help(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
+    secret_by(needed, || hidden(needed, prompt, help))
+}
+
+/// [`secret`], with the hidden prompt a parameter: the seam a test answers through.
+fn secret_by(needed: Needed<'_>, ask: impl FnOnce() -> Result<String>) -> Result<String> {
+    non_empty(needed, ask()?)
+}
+
+/// `value`, or the usage error that `needed` cannot be empty.
+fn non_empty(needed: Needed<'_>, value: String) -> Result<String> {
+    if value.is_empty() {
+        return Err(usage(format!("{needed} cannot be empty")));
+    }
+    Ok(value)
+}
+
+/// The hidden prompt itself, which takes any answer, empty included.
+fn hidden(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
     ensure_allowed(needed)?;
     let mut q = inquire::Password::new(prompt)
         // The value is being sent to a server, not chosen: a confirmation prompt would ask
@@ -893,7 +912,7 @@ pub fn read_secret(given: Option<SecretSource<'_>>, how: &SecretAsk<'_>) -> Resu
         return value_file::read_value(flag, file, shape);
     }
     if how.may_prompt && prompting(None).allowed() {
-        return asked(how, &mut |prompt| secret(how.needed, prompt));
+        return asked(how, &mut |prompt| hidden(how.needed, prompt, None));
     }
     value_file::read_piped(how.missing, how.piped)
 }
@@ -906,10 +925,7 @@ fn asked(how: &SecretAsk<'_>, secret: &mut dyn FnMut(&str) -> Result<String>) ->
         Ask::Once => secret(how.prompt)?,
         Ask::Confirmed => confirmed_by(how.prompt, secret)?,
     };
-    if value.is_empty() {
-        return Err(usage(format!("{} cannot be empty", how.needed)));
-    }
-    Ok(value)
+    non_empty(how.needed, value)
 }
 
 /// What is piped into stdin, as bytes: only the first line (with its line ending) for
@@ -1428,6 +1444,18 @@ mod tests {
             assert_eq!(e.to_string(), "--password cannot be empty", "{ask:?}");
             assert_eq!(asked(&how, &mut |_| Ok("hunter2".into())).unwrap(), "hunter2");
         }
+    }
+
+    /// Bug this prevents: Enter at `admin user create`'s password prompt, or at a mirror's
+    /// password prompt, sending an empty secret, because they ask through [`secret`] rather
+    /// than [`read_secret`]. Every hidden prompt that asks once refuses an empty answer itself.
+    #[test]
+    fn a_secret_asked_once_is_never_empty() {
+        let n = Needed::Flag("--password");
+        let e = secret_by(n, || Ok(String::new())).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(e.to_string(), "--password cannot be empty");
+        assert_eq!(secret_by(n, || Ok("hunter2".into())).unwrap(), "hunter2");
     }
 
     /// The order is the command line's value, then its file, and only then a prompt or a pipe;
