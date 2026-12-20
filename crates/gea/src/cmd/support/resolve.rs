@@ -13,6 +13,7 @@ use std::fmt;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::context::GitCtx;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{LabelId, MilestoneId};
@@ -148,33 +149,39 @@ impl<T> Miss<'_, T> {
                     if known.is_empty() { "none".to_owned() } else { known.join(", ") }
                 ))
             }
-            Miss::Ambiguous { hits } => usage(format!(
-                "{place} has {} {} {} {name:?} (ids {}); Gitea does not require {} to be \
-                 unique, and gea will not guess which you meant. {}",
-                hits.len(),
-                noun.many,
-                noun.called,
-                hits.iter().map(|hit| id_of(hit)).collect::<Vec<_>>().join(", "),
-                noun.keys,
-                by_id(noun, collection),
-            )),
+            Miss::Ambiguous { hits } => {
+                let ids: Vec<String> = hits.iter().map(|hit| id_of(hit)).collect();
+                usage(format!(
+                    "{place} has {} {} {} {name:?} (ids {}); Gitea does not require {} to be \
+                     unique, and gea will not guess which you meant. {}",
+                    hits.len(),
+                    noun.many,
+                    noun.called,
+                    ids.join(", "),
+                    noun.keys,
+                    by_id(noun, collection, ids.first().map_or("", String::as_str)),
+                ))
+            }
         }
     }
 }
 
-/// The way out of two items sharing a name: rename or delete one by its id, at `collection`.
+/// The way out of two items sharing a name: rename or delete one by its id, at `collection`,
+/// spelled out for `id`, the first of them, so each command pastes as it is.
 ///
 /// Not `label edit` or `milestone delete`, which look the item up by the same name and are
 /// refused the same way. The commands go to the instance this command runs against.
-fn by_id(noun: Noun, collection: &str) -> String {
+fn by_id(noun: Noun, collection: &str, id: &str) -> String {
     let api = |words: String| {
         gitea_core::error::render::command(&words, crate::session::instance().as_deref(), None)
     };
+    let item = shell_word(&format!("{collection}/{id}"));
     let field = noun.field;
+    let new = shell_word(&format!("NEW {}", field.to_uppercase()));
     format!(
-        "Rename or delete one by its id: `{}` or `{}`",
-        api(format!("api -X PATCH {collection}/<id> -f {field}=<new {field}>")),
-        api(format!("api -X DELETE {collection}/<id>")),
+        "Rename or delete one by its id, as in: `{}` or `{}`",
+        api(format!("api -X PATCH {item} -f {field}={new}")),
+        api(format!("api -X DELETE {item}")),
     )
 }
 
@@ -461,15 +468,19 @@ pub async fn milestone_id(
                         "{slug} has no milestone called {title:?}.\nit has: {}",
                         if known.is_empty() { "none at all".to_owned() } else { known.join(", ") }
                     )),
-                    // Naming the ids is the way out here: `-m <id>` picks one.
-                    Miss::Ambiguous { hits } => usage(format!(
-                        "{slug} has {} milestones titled {title:?} (ids {}); Gitea does not \
-                         require titles to be unique, and gea will not guess which you meant. \
-                         Pass one of the ids with -m <id>. {}",
-                        hits.len(),
-                        hits.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", "),
-                        by_id(MILESTONE, &milestones_route(slug)),
-                    )),
+                    // Naming the ids is the way out here: `-m` with one of them picks it.
+                    Miss::Ambiguous { hits } => {
+                        let ids: Vec<String> = hits.iter().map(|m| m.id.to_string()).collect();
+                        let first = ids.first().map_or("", String::as_str);
+                        usage(format!(
+                            "{slug} has {} milestones titled {title:?} (ids {}); Gitea does \
+                             not require titles to be unique, and gea will not guess which you \
+                             meant. Pass one of the ids with -m, as in `-m {first}`. {}",
+                            hits.len(),
+                            ids.join(", "),
+                            by_id(MILESTONE, &milestones_route(slug), first),
+                        ))
+                    }
                 }
             })
         }
@@ -832,22 +843,24 @@ mod tests {
         let dup = attached(&[(4, "bug"), (9, "Bug")]);
         let e = ids_among(&dup, &[], &slug, &["BUG".to_owned()]).unwrap_err().to_string();
         assert!(e.contains("(ids 4, 9)"), "{e}");
-        assert!(e.contains("`gea api -X PATCH repos/o/r/labels/<id> -f name=<new name>`"), "{e}");
-        assert!(e.contains("`gea api -X DELETE repos/o/r/labels/<id>`"), "{e}");
+        assert!(e.contains("`gea api -X PATCH repos/o/r/labels/4 -f name='NEW NAME'`"), "{e}");
+        assert!(e.contains("`gea api -X DELETE repos/o/r/labels/4`"), "{e}");
+        assert!(!e.contains('<'), "a shell reads <id> as a redirect: {e}");
         assert!(!e.contains("label edit") && !e.contains("label delete"), "{e}");
 
         let e = ids_among(&[], &dup, &slug, &["BUG".to_owned()]).unwrap_err().to_string();
-        assert!(e.contains("`gea api -X DELETE orgs/o/labels/<id>`"), "{e}");
+        assert!(e.contains("`gea api -X DELETE orgs/o/labels/4`"), "{e}");
 
         let api = two_milestones_titled_one_point_oh();
         let e = milestone(&api, &slug, "1.0").await.unwrap_err().to_string();
         assert!(
-            e.contains("`gea api -X PATCH repos/o/r/milestones/<id> -f title=<new title>`"),
+            e.contains("`gea api -X PATCH repos/o/r/milestones/7 -f title='NEW TITLE'`"),
             "{e}"
         );
         let e = milestone_id(&api, &slug, "1.0", IdFallback::Accept).await.unwrap_err().to_string();
-        assert!(e.contains("-m <id>"), "{e}");
-        assert!(e.contains("`gea api -X DELETE repos/o/r/milestones/<id>`"), "{e}");
+        assert!(e.contains("`-m 7`"), "{e}");
+        assert!(e.contains("`gea api -X DELETE repos/o/r/milestones/7`"), "{e}");
+        assert!(!e.contains('<'), "a shell reads <id> as a redirect: {e}");
     }
 
     /// Bug this prevents: an edit that re-resolved the labels already attached by name. An
