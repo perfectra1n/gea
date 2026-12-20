@@ -483,7 +483,18 @@ HELP_BUDGET_MS=40
 # (release::run +8.5 KiB, project::dispatch +8.8 KiB, the label and project
 # clap trees ~25 KiB each, Porcelain::run and from_arg_matches +2.7 KiB each).
 # Set to measured + 1 MiB, rounded up to 256 KiB.
-SIZE_BUDGET=15990784   # 15.25 MiB; measured 14763376 (2026-12-20), ~1.2 MiB of headroom
+# 2026-12-20: raised for the issue, pull request and milestone porcelain (issue
+# lock/unlock/timeline/attachment, comment edit and delete, due dates, refs, boards
+# and dependencies on create and edit, milestone view and issue add/remove).
+# budget-check measured 16193232 bytes against main's 15768464 (+424768, 414.8
+# KiB). cargo bloat's own builds: 22226552 against 21713856 (+512696); no new
+# crate; --crates puts ~300 KiB in `gea` (5.0 MiB from 4.7), ~100 KiB in
+# gitea_client (the timeline, lock, attachment, dependency and board operations
+# now bound) and 16 KiB in std; -n 60 shows no step change (issue create +30.2
+# KiB, pr create +28.4 KiB, the milestone clap tree +24.1 KiB, timeline decoding
+# +20.1 KiB, attachment::run +18.9 KiB, the pr clap tree +8.7 KiB).
+# Set to measured + 1 MiB, rounded up to 256 KiB.
+SIZE_BUDGET=17301504   # 16.5 MiB; measured 16193232 (2026-12-20), ~1.06 MiB of headroom
 
 BIN=target/release/gea
 CSV=$(mktemp)
