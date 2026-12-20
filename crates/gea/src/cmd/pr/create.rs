@@ -66,7 +66,7 @@ use super::common;
 use crate::args::{StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::resolve::IdFallback;
-use crate::cmd::support::{self, BodyOpts, usage};
+use crate::cmd::support::{self, BodyOpts, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -158,92 +158,80 @@ pub struct Args {
     pub remote: Option<String>,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let slug = rt.repo(globals)?.slug.clone();
+    // The base branch falls back to the repository's own default, which is one request and
+    // the difference between `gea pr create --fill` working and needing `-B main` every
+    // time. Asked for only when it is actually the answer: this used to be unconditional,
+    // and `--base` did not save the request, so `gea pr create --agit --dry-run --base main`
+    // — a command that changes nothing and was told the one thing the request would have
+    // told it — still needed the network and a working token, and exited 6 without one.
+    //
+    // It is `?`, and it is the FIRST thing the command does, which is why it is worth being
+    // careful about. For `--agit` the push is the whole protocol; a hard failure here means
+    // no push happened at all, so the visible result is a pull request that never appeared
+    // with nothing on stdout to say why. That is exactly how a scheme-guessing bug in the
+    // integration harness read as "AGit is broken" for a full CI round trip.
+    let base = match args.base.clone() {
+        Some(base) => base,
+        None => support::resolve::default_branch(&api, &slug).await?,
+    };
+    // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
+    // needs it to know where to push.
+    let remote = args.remote.clone().or(crate::cmd::repo::remote_for(rt, &slug)?);
+    // `--fill` measures "my commits" against the base *as the server has it*. A local
+    // remote-tracking ref can be any amount behind, and every commit it is missing used to
+    // end up in the title and body (gea#2). Asked for only when filling, for the same reason
+    // the default branch is only asked for when `--base` is missing.
+    let server_base = if args.fill || args.fill_first {
+        api.repo()
+            .get_branch(&slug.owner, &slug.name, &base)
+            .await?
+            .commit
+            .map(|commit| commit.id)
+            .filter(|id| !id.is_empty())
+    } else {
+        None
+    };
+
+    let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
+
+    if args.web {
+        return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = rt.repo(globals)?.slug.clone();
-        // The base branch falls back to the repository's own default, which is one request and
-        // the difference between `gea pr create --fill` working and needing `-B main` every
-        // time. Asked for only when it is actually the answer: this used to be unconditional,
-        // and `--base` did not save the request, so `gea pr create --agit --dry-run --base main`
-        // — a command that changes nothing and was told the one thing the request would have
-        // told it — still needed the network and a working token, and exited 6 without one.
-        //
-        // It is `?`, and it is the FIRST thing the command does, which is why it is worth being
-        // careful about. For `--agit` the push is the whole protocol; a hard failure here means
-        // no push happened at all, so the visible result is a pull request that never appeared
-        // with nothing on stdout to say why. That is exactly how a scheme-guessing bug in the
-        // integration harness read as "AGit is broken" for a full CI round trip.
-        let base = match args.base.clone() {
-            Some(base) => base,
-            None => support::resolve::default_branch(&api, &slug).await?,
-        };
-        // Resolved once: `--fill` needs it to find the base's remote-tracking ref, and `--agit`
-        // needs it to know where to push.
-        let remote = args.remote.clone().or(crate::cmd::repo::remote_for(&rt, &slug)?);
-        // `--fill` measures "my commits" against the base *as the server has it*. A local
-        // remote-tracking ref can be any amount behind, and every commit it is missing used to
-        // end up in the title and body (gea#2). Asked for only when filling, for the same reason
-        // the default branch is only asked for when `--base` is missing.
-        let server_base = if args.fill || args.fill_first {
-            api.repo()
-                .get_branch(&slug.owner, &slug.name, &base)
-                .await?
-                .commit
-                .map(|commit| commit.id)
-                .filter(|id| !id.is_empty())
-        } else {
-            None
-        };
 
-        let draft =
-            Draft::assemble(&rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
+    // Written before anything is sent, so a 422 five lines below cannot destroy an editor
+    // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
+    let recovery = match crate::session::dry_run() {
+        Some(_) => None,
+        None => draft.save(rt, &slug),
+    };
 
-        if args.web {
-            return open_compare(&rt, &slug, &base, &head_for(&rt, args)?);
-        }
+    let created = if args.agit {
+        agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
+    } else {
+        classic(rt, &api, args, &slug, &base, &draft).await
+    };
 
-        // Written before anything is sent, so a 422 five lines below cannot destroy an editor
-        // session. Removed again on success. A dry run sends nothing and so has nothing to lose.
-        let recovery = match crate::session::dry_run() {
-            Some(_) => None,
-            None => draft.save(&rt, &slug),
-        };
-
-        let created = if args.agit {
-            agit(&rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
-        } else {
-            classic(&rt, &api, args, &slug, &base, &draft).await
-        };
-
-        let pr = match created {
-            Ok(pr) => pr,
-            Err(e) => {
-                if let Some(path) = &recovery {
-                    eprintln!(
-                        "your title and body were saved; re-run with --recover to reuse them \
-                         ({})",
-                        path.display()
-                    );
-                }
-                return Err(e);
+    let pr = match created {
+        Ok(pr) => pr,
+        Err(e) => {
+            if let Some(path) = &recovery {
+                support::warn(&format!(
+                    "your title and body were saved; re-run with --recover to reuse them ({})",
+                    path.display()
+                ));
             }
-        };
-        if let Some(path) = recovery {
-            let _ = std::fs::remove_file(path);
+            return Err(e);
         }
+    };
+    if let Some(path) = recovery {
+        let _ = std::fs::remove_file(path);
+    }
 
-        request_reviews(&api, args, &slug, &pr).await?;
-        common::emit_or(&rt, globals, &wanted, &pr, || {
-            println!("{}", pr.html_url);
-            Ok(())
-        })
-    })
+    request_reviews(&api, args, &slug, &pr).await?;
+    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))
 }
 
 // -------------------------------------------------------------------------------- title and body
@@ -569,7 +557,8 @@ async fn agit(
     // too, but through the error `push_agit` returns rather than ahead of it, so that its text is
     // redacted first — see "Where a refusal is printed" in the module docs.
     if !outcome.stderr.trim().is_empty() {
-        eprint!("{}", outcome.stderr);
+        // Verbatim: `warn` supplies the newline git's own output already ends with.
+        support::warn(outcome.stderr.strip_suffix('\n').unwrap_or(&outcome.stderr));
     }
 
     // Everything past this point is a READ, and the write already succeeded. Nothing here may
@@ -683,14 +672,38 @@ async fn locate(
 // ------------------------------------------------------------------------------------------- misc
 
 fn open_compare(rt: &Runtime, slug: &RepoSlug, base: &str, head: &str) -> Result<()> {
-    let url =
-        format!("{}/{slug}/compare/{base}...{head}", rt.client().web_base().trim_end_matches('/'));
-    support::open_web(rt, &url)
+    let url = compare_url(support::WebUrl::root(rt), slug, base, head)?;
+    support::Interact::of(rt).open(&url)
+}
+
+/// The compare page of `base...head`. `path`, not `segment`: the page wants a branch's `/` as
+/// it is; encoded as a path, so a `..` in a branch typed on the command line cannot climb out
+/// of the page.
+fn compare_url(
+    root: support::WebUrl,
+    slug: &RepoSlug,
+    base: &str,
+    head: &str,
+) -> Result<support::WebUrl> {
+    let tail = format!("compare/{base}...{head}");
+    Ok(root.repo(slug)?.path(&gitea_core::http::encode::path_like(&tail)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A branch typed on the command line reaches the compare page as it is, `/` and all; one
+    /// with a `..` segment would climb out of the page and is refused.
+    #[test]
+    fn the_compare_page_keeps_a_branchs_slash_and_refuses_a_climb() {
+        let root = || support::WebUrl::from_server("https://h.example");
+        let slug = RepoSlug::new("o", "r");
+        let url = compare_url(root(), &slug, "main", "feat/x").unwrap();
+        assert_eq!(url.as_str(), "https://h.example/o/r/compare/main...feat/x");
+        let e = compare_url(root(), &slug, "main", "feat/../../../admin").unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+    }
     use gitea_core::context::git::{FakeGit, GitOutput, agit};
 
     /// `locate` asks for the number the *push* reported, and this is the behaviour it depends on:

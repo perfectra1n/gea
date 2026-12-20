@@ -39,6 +39,7 @@
 //! accepted, and an **ambiguous** name is refused with the candidates listed — never guessed,
 //! because a matrix build's `build (linux)` and `build (macos)` are both "build".
 
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use gitea_client::{Api, query};
@@ -283,23 +284,31 @@ async fn run_by_number(
     slug: &RepoSlug,
     n: RunNumber,
 ) -> Result<Option<ActionWorkflowRun>> {
-    let mut seen: i64 = 0;
-    for page in 1..=NUMBER_SCAN_PAGES {
-        let q = query::GetWorkflowRunsQuery {
-            page: Some(page),
-            limit: Some(NUMBER_SCAN_PAGE_SIZE),
-            ..Default::default()
-        };
-        let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
-        let got = resp.workflow_runs.len() as i64;
-        let oldest = resp.workflow_runs.iter().map(|r| r.run_number).min();
-        if let Some(run) = resp.workflow_runs.into_iter().find(|r| r.run_number == n.get()) {
-            return Ok(Some(run));
-        }
-        seen += got;
-        if got == 0 || oldest.is_some_and(|o| o < n.get()) || seen >= resp.total_count {
-            return Ok(None);
-        }
+    let mut found = None;
+    let walked = support::envelope(
+        Some(NUMBER_SCAN_PAGES),
+        async |page| {
+            let q = query::GetWorkflowRunsQuery {
+                page: Some(page),
+                limit: Some(NUMBER_SCAN_PAGE_SIZE),
+                ..Default::default()
+            };
+            let resp = api.run().list(&slug.owner, &slug.name, &q).await?;
+            Ok((resp.workflow_runs, resp.total_count))
+        },
+        |runs| {
+            let oldest = runs.iter().map(|r| r.run_number).min();
+            found = runs.into_iter().find(|r| r.run_number == n.get());
+            if found.is_some() || oldest.is_some_and(|o| o < n.get()) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await?;
+    if walked != support::Walked::Capped {
+        return Ok(found);
     }
     Err(support::usage(format!(
         "run #{n} is not among the newest {} runs of {slug}, and finding a run number means \
@@ -698,7 +707,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(run.run_number, 117);
-        assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"),
+            ["page=1 limit=50", "page=2 limit=50"],
+            "stops at the match"
+        );
 
         // Newer than any run: the very first page is already below it, so that page is the
         // whole scan.
@@ -710,6 +723,10 @@ mod tests {
         assert_eq!(err.exit_code(), 5, "{err}");
         assert!(err.to_string().contains("#1000"), "{err}");
         assert_eq!(fake.call_count() - before, 1, "stopped after the first page");
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs")[2..],
+            ["page=1 limit=50"]
+        );
     }
 
     /// The cap: a number older than twenty pages is a usage error pointing at the id, not a scan
@@ -741,7 +758,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("pass the run's id"), "{err}");
-        assert_eq!(fake.call_count(), NUMBER_SCAN_PAGES as usize);
+        let pages: Vec<String> =
+            (1..=NUMBER_SCAN_PAGES).map(|p| format!("page={p} limit=50")).collect();
+        assert_eq!(testing::page_requests(&fake, "/api/v1/repos/o/r/actions/runs"), pages);
     }
 
     #[tokio::test]

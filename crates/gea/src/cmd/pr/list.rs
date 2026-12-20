@@ -13,7 +13,7 @@
 //!   inventing field names.
 
 use clap::Args as ClapArgs;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::types::RepoSlug;
@@ -22,8 +22,8 @@ use gitea_model::PullRequest;
 
 use super::common;
 use crate::args::{PrState, PrStateFilter, UserArg};
-use crate::cmd::support;
 use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
@@ -86,45 +86,39 @@ pub struct Args {
     pub web: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let slug = rt.repo(globals)?.slug.clone();
+
+    if args.web {
+        // The web UI has no `merged` tab either; `closed` is where merged ones live.
+        let url = support::WebUrl::root(rt)
+            .repo(&slug)?
+            .segment("pulls")?
+            .query(&[("state", args.state.server_state().as_query())]);
+        return support::Interact::of(rt).open(&url);
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let slug = rt.repo(globals)?.slug.clone();
 
-        if args.web {
-            let url = format!(
-                "{}/{slug}/pulls?state={}",
-                rt.client().web_base().trim_end_matches('/'),
-                // The web UI has no `merged` tab either; `closed` is where merged ones live.
-                args.state.server_state().as_query()
-            );
-            return support::open_web(&rt, &url);
-        }
+    let window = support::Window::new(args.limit, globals);
+    let prs = fetch(&api, &slug, args, window).await?;
 
-        let limit = support::limit(args.limit, globals);
-        let prs = fetch(&api, &slug, args, limit).await?;
-
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&prs)?)
-            }
-            _ => {
-                if prs.is_empty() {
-                    support::empty_note(rt.term(), &format!("{} pull requests", args.state));
-                }
-                print!("{}", table(&prs, rt.term()));
-                Ok(())
-            }
-        }
-    })
+    if emit.machine() {
+        return emit.json(&prs);
+    }
+    if prs.is_empty() {
+        let otherwise = format!("no {} pull requests matched", args.state);
+        support::note(rt.term(), &window.empty_note(None, otherwise));
+    }
+    let drawn = *emit.term();
+    emit.text(&table(&prs, &drawn))
 }
 
-async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<Vec<PullRequest>> {
+async fn fetch(
+    api: &Api,
+    slug: &RepoSlug,
+    args: &Args,
+    window: support::Window,
+) -> Result<Vec<PullRequest>> {
     let mut query = gitea_client::query::RepoListPullRequestsQuery::default()
         .with_state(args.state.server_state().as_query());
     if let Some(base) = &args.base {
@@ -169,20 +163,18 @@ async fn fetch(api: &Api, slug: &RepoSlug, args: &Args, limit: usize) -> Result<
         || args.head.is_some()
         || args.search.is_some()
         || args.state.filters_locally();
-    let scan = if client_side { limit.saturating_mul(SCAN_FACTOR) } else { limit };
+    // The window counts *matching* pull requests, so the scan has to reach past the ones it
+    // skips as well as the ones it shows.
+    let reach = window.reach();
+    let scan = if client_side { reach.saturating_mul(SCAN_FACTOR) } else { reach };
 
-    let mut out = Vec::new();
-    let mut stream = api.repo().list_pull_requests(&slug.owner, &slug.name, &query).take(scan);
-    while let Some(item) = stream.next().await {
-        let pr = item?;
-        if keep(&pr, args, assignee.as_deref()) {
-            out.push(pr);
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(out)
+    let assignee = assignee.as_deref();
+    let matching = api
+        .repo()
+        .list_pull_requests(&slug.owner, &slug.name, &query)
+        .take(scan)
+        .try_filter(|pr| std::future::ready(keep(pr, args, assignee)));
+    window.drain(matching).await
 }
 
 /// The client-side half of the filter.
@@ -294,6 +286,57 @@ mod tests {
         report.push_str("== piped\n");
         report.push_str(&table(&prs, &Term::piped()));
         insta::assert_snapshot!(report);
+    }
+
+    /// A repository of 60 pull requests where the even-numbered ones carry `wip` in the title.
+    fn sixty_prs() -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |call| {
+            let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+            let prs: Vec<String> = (page * 50 - 49..=page * 50)
+                .filter(|n| *n <= 60)
+                .map(|n| {
+                    let wip = if n % 2 == 0 { "wip " } else { "" };
+                    format!(r#"{{"number":{n},"title":"{wip}change {n}","state":"open"}}"#)
+                })
+                .collect();
+            gitea_core::http::transport::Canned::json(200, format!("[{}]", prs.join(",")))
+        });
+        std::sync::Arc::new(fake)
+    }
+
+    async fn numbers(words: &[&str], globals: GlobalOpts) -> Vec<i64> {
+        let fake = sixty_prs();
+        let api = crate::cmd::support::testing::api(fake);
+        let args = args(words);
+        let window = support::Window::new(args.limit, &globals);
+        let prs = fetch(&api, &RepoSlug::new("o", "r"), &args, window).await.unwrap();
+        prs.iter().map(|p| p.number.get()).collect()
+    }
+
+    /// `--page` counts the rows that match, so page 1 is what the list shows without `--page`
+    /// and page 2 carries on from it, whatever the client-side filter skipped on the way.
+    #[tokio::test]
+    async fn page_two_is_the_next_slice_of_matching_pull_requests() {
+        let page = |n: &str| GlobalOpts { page: n.parse().ok(), ..GlobalOpts::default() };
+        assert_eq!(numbers(&["x", "-L", "5"], page("2")).await, [6, 7, 8, 9, 10]);
+        assert_eq!(
+            numbers(&["x", "-L", "5", "--search", "wip"], page("2")).await,
+            [12, 14, 16, 18, 20],
+            "the second five matches, not the matches among rows 6 to 10"
+        );
+        assert_eq!(
+            numbers(&["x", "-L", "5", "--search", "wip"], GlobalOpts::default()).await,
+            [2, 4, 6, 8, 10]
+        );
+        assert!(numbers(&["x", "-L", "5", "--search", "wip"], page("7")).await.is_empty());
+    }
+
+    /// Bug this prevents: `pr list --paginate` stopping at 30.
+    #[tokio::test]
+    async fn paginate_lists_every_pull_request() {
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        assert_eq!(numbers(&["x"], all).await.len(), 60);
     }
 
     #[test]

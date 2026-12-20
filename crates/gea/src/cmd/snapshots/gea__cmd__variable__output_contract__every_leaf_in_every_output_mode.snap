@@ -1,0 +1,61 @@
+---
+source: crates/gea/src/cmd/variable.rs
+assertion_line: 525
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea variable list
+REGISTRY	ghcr.io
+DEPLOY_ENV	staging
+-> ok
+
+$ gea variable list --json name,data
+[{"name":"REGISTRY","data":"ghcr.io"},{"name":"DEPLOY_ENV","data":"staging"}]
+-> ok
+
+$ gea variable list --jq .[].name
+REGISTRY
+DEPLOY_ENV
+-> ok
+
+$ gea variable list --json
+data
+description
+name
+owner_id
+repo_id
+-> ok
+
+$ gea variable list --org acme
+-> ok
+
+$ gea variable list --org acme --json name
+[]
+-> ok
+
+$ gea variable get REGISTRY
+name	REGISTRY
+value	ghcr.io
+-> ok
+
+$ gea variable get REGISTRY --json data
+{"data":"ghcr.io"}
+-> ok
+
+$ gea variable get REGISTRY --jq .data
+ghcr.io
+-> ok
+
+$ gea variable set REGISTRY quay.io
+-> ok
+
+$ gea variable set REGISTRY quay.io --json
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ gea variable set REGISTRY quay.io --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+
+$ gea variable delete REGISTRY --yes
+-> ok
+
+$ gea variable delete REGISTRY --yes --json name
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it

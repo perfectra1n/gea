@@ -16,10 +16,9 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::User;
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 
 use crate::args::UserArg;
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -70,20 +69,17 @@ pub struct Block {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let fields = match &args.command {
-        Cmd::List(_) => match Json::resolve(globals, OP_LIST)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        },
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
         // Blocking and unblocking answer 204.
-        _ => None,
+        Cmd::Add(_) | Cmd::Remove(_) => FieldTable::Ignored,
     };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
-        let mut stdout = std::io::stdout().lock();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, &mut emit).await,
@@ -125,42 +121,29 @@ async fn block(api: &Api, user: &str, scope: &Scope, note: Option<&str>) -> Resu
     }
 }
 
-async fn list(
-    api: &Api,
-    org: Option<&str>,
-    globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
-    let cap = support::item_cap(globals);
-    let paging = Paging { limit: cap, per_page: None };
-    let (blocked, total): (Vec<User>, Option<u64>) = match (org, globals.paginate) {
-        (Some(org), true) => {
+async fn list(api: &Api, org: Option<&str>, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
+    let blocked = match org {
+        Some(org) => {
             let q = gitea_client::query::OrganizationListBlocksQuery::default();
-            let v = support::drain(api.org().organization_list_blocks(org, &q), cap).await?;
-            let n = v.len() as u64;
-            (v, Some(n))
+            let ops = api.org();
+            support::fetch(globals, None, ops.organization_list_blocks(org, &q), |p| {
+                ops.organization_list_blocks_page(org, &q, p)
+            })
+            .await?
         }
-        (Some(org), false) => {
-            let q = gitea_client::query::OrganizationListBlocksQuery::default();
-            let (v, info) = api.org().organization_list_blocks_page(org, &q, paging).await?;
-            (v, info.total_count)
-        }
-        (None, true) => {
+        None => {
             let q = gitea_client::query::UserListBlocksQuery::default();
-            let v = support::drain(api.user().list_blocks(&q), cap).await?;
-            let n = v.len() as u64;
-            (v, Some(n))
-        }
-        (None, false) => {
-            let q = gitea_client::query::UserListBlocksQuery::default();
-            let (v, info) = api.user().list_blocks_page(&q, paging).await?;
-            (v, info.total_count)
+            let ops = api.user();
+            support::fetch(globals, None, ops.list_blocks(&q), |p| ops.list_blocks_page(&q, p))
+                .await?
         }
     };
 
-    emit.many(&blocked, total, "blocked accounts", |table, users| {
+    let shown = blocked.counted("blocked accounts");
+    let blocked: Vec<User> = blocked.items;
+    emit.list(&blocked, shown, |table| {
         table.headers(["USER", "NAME"]);
-        for u in users {
+        for u in &blocked {
             table.row([u.login.clone(), u.full_name.clone()]);
         }
     })
@@ -178,7 +161,6 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::FakeTransport;
-    use gitea_core::http::transport::Canned;
     use std::sync::Arc;
 
     /// Bug this prevents: `--org` and the bare form sharing a path, so blocking somebody for an
@@ -228,21 +210,55 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/user/blocks",
-            Canned::json(
-                200,
+            testing::one_page(
                 r#"[{"id":4,"login":"spammer","full_name":"Spam Bot"},
                     {"id":9,"login":"troll","full_name":""}]"#,
             ),
         ));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
-            list(&api, None, &globals, &mut emit).await.unwrap();
-        }
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
-        assert_eq!(fake.call_count(), 1);
+        let (mut emit, buf) =
+            testing::buffered(&globals, FieldTable::Op(OP_LIST), &crate::output::Term::piped());
+        list(&api, None, &globals, &mut emit).await.unwrap();
+        insta::assert_snapshot!(buf.text());
+        assert_eq!(testing::requests(&fake), ["GET /api/v1/user/blocks"]);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    const BLOCKED: &str = r#"[{"id":7,"login":"mallory","full_name":"Mallory M"}]"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(t::transport(), "GET", "/api/v1/user/blocks", t::one_page(BLOCKED));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/blocks", t::one_page("[]"));
+        let fake = t::on(fake, "PUT", "/api/v1/user/blocks/mallory", t::empty());
+        let fake = t::on(fake, "DELETE", "/api/v1/user/blocks/mallory", t::empty());
+
+        let runs: [&[&str]; 10] = [
+            &["block", "list"],
+            &["block", "list", "--json", "login"],
+            &["block", "list", "--jq", ".[].login"],
+            &["block", "list", "--json"],
+            &["block", "list", "--org", "acme"],
+            &["block", "list", "--org", "acme", "--json", "login"],
+            &["block", "add", "mallory"],
+            &["block", "add", "mallory", "--json", "login"],
+            &["block", "remove", "mallory"],
+            &["block", "remove", "mallory", "--jq", "."],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["block", "list"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

@@ -12,11 +12,11 @@
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_client::gitea_model::ActionRunner;
 use gitea_core::error::Result;
 
-use crate::args::{RunnerStatus, YesArg, open_enum};
-use crate::cmd::support::{self, Emit};
+use crate::args::{OwnerScope, RunnerStatus, YesArg, open_enum};
+use crate::cmd::support::render::YesNo;
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 
 /// The item, not `getAdminRunners`'s `{total_count, runners}` envelope: the items are what print.
@@ -55,10 +55,10 @@ pub struct Delete {
     pub yes: YesArg,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => OP_RUNNER,
-        Cmd::Delete(_) => "",
+        Cmd::List(_) => FieldTable::Op(OP_RUNNER),
+        Cmd::Delete(_) => FieldTable::Ignored,
     }
 }
 
@@ -66,37 +66,34 @@ pub fn writes(cmd: &Cmd) -> bool {
     matches!(cmd, Cmd::Delete(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
-            let mut q = gitea_client::query::GetAdminRunnersQuery::default();
-            if a.disabled {
-                q = q.with_disabled(true);
-            }
-            let response = api.admin().get_admin_runners(&q).await?;
-            let total = u64::try_from(response.total_count).ok();
-            let mut runners = response.runners;
-            if let Some(cap) = support::item_cap(globals) {
-                runners.truncate(cap);
-            }
-            // Filtered here because the endpoint has no status parameter.
-            let runners: Vec<ActionRunner> = match &a.status {
-                Some(want) => runners
-                    .into_iter()
-                    .filter(|r| r.status.eq_ignore_ascii_case(want.as_str()))
-                    .collect(),
-                None => runners,
-            };
-            let total = if a.status.is_some() { None } else { total };
-            emit.many(&runners, total, "runners", |table, runners| {
+            // `--status` is filtered here, because the route has no such parameter, and before
+            // `-L` cuts the list: `--status online -L 2` is two online runners.
+            let (runners, total) = crate::cmd::run::list_runners(
+                api,
+                globals,
+                &OwnerScope::Global,
+                a.disabled.then_some(true),
+                |r| {
+                    a.status
+                        .as_ref()
+                        .is_none_or(|want| r.status.eq_ignore_ascii_case(want.as_str()))
+                },
+            )
+            .await?;
+            let total =
+                if a.status.is_some() { None } else { total.and_then(|t| u64::try_from(t).ok()) };
+            emit.list(&runners, Shown::counted("runners").total(total), |table| {
                 table.headers(["ID", "NAME", "STATUS", "BUSY", "DISABLED", "LABELS"]);
-                for r in runners {
+                for r in &runners {
                     table.row([
                         r.id.to_string(),
                         r.name.clone(),
                         r.status.clone(),
-                        yes(r.busy),
-                        yes(r.disabled),
+                        support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
+                        support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
                         r.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(","),
                     ]);
                 }
@@ -104,10 +101,12 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
         }
 
         Cmd::Delete(a) => {
-            support::confirm_term(
-                emit.term(),
-                a.yes.given(),
-                &format!("unregister runner {} from this instance", a.id),
+            support::confirm(
+                a.yes,
+                support::Action::Fragment(&format!(
+                    "unregister runner {} from this instance",
+                    a.id
+                )),
             )?;
             api.admin().delete_admin_runner(&a.id).await?;
             emit.done(&format!(
@@ -118,10 +117,6 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             Ok(())
         }
     }
-}
-
-fn yes(b: bool) -> String {
-    if b { "yes".to_owned() } else { String::new() }
 }
 
 #[cfg(test)]
@@ -149,15 +144,19 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let args = List { disabled: false, status: None };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::tty(100), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::tty(100),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
         // No filter unless one was asked for.
         assert_eq!(fake.calls()[0].query_param("disabled"), None);
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        insta::assert_snapshot!(buf.text());
     }
 
     /// Bug this prevents: `--disabled` parsing and then never reaching the wire, so the operator
@@ -173,13 +172,64 @@ mod tests {
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
         let args = List { disabled: true, status: None };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
         assert_eq!(fake.calls()[0].query_param("disabled"), Some("true"));
+    }
+
+    /// Bug this prevents: one request, cut to `-L` and only then filtered by `--status`, so
+    /// `--paginate` showed Gitea's first page alone and `--status online -L 2` could show no
+    /// runner at all when the first two were offline.
+    #[tokio::test]
+    async fn the_list_walks_every_page_and_filters_before_the_limit() {
+        let fake = Arc::new(testing::on_fn(
+            FakeTransport::new(),
+            "GET",
+            "/api/v1/admin/actions/runners",
+            |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let runners = match page {
+                    1 => {
+                        r#"{"id":1,"name":"a","status":"offline"},{"id":2,"name":"b","status":"offline"}"#
+                    }
+                    2 => {
+                        r#"{"id":3,"name":"c","status":"online"},{"id":4,"name":"d","status":"online"}"#
+                    }
+                    _ => "",
+                };
+                Canned::json(200, format!(r#"{{"total_count":4,"runners":[{runners}]}}"#))
+            },
+        ));
+        let api = testing::api(fake.clone());
+        async fn listed(api: &Api, globals: GlobalOpts, status: Option<&str>) -> Vec<String> {
+            let args = List { disabled: false, status: status.map(Into::into) };
+            let buf = crate::output::capture::Buffer::default();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
+            run(api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
+            buf.text().lines().filter_map(|l| l.split('\t').nth(1).map(str::to_owned)).collect()
+        }
+
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        assert_eq!(listed(&api, all, None).await, ["a", "b", "c", "d"]);
+        let two = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
+        assert_eq!(listed(&api, two, Some("online")).await, ["c", "d"]);
+        assert_eq!(
+            testing::page_requests(&fake, "/api/v1/admin/actions/runners")[..2],
+            ["page=1 limit=50", "page=2 limit=50"]
+        );
     }
 
     #[tokio::test]
@@ -193,13 +243,17 @@ mod tests {
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
         let args = List { disabled: false, status: Some("OFFLINE".into()) };
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
-        let out = String::from_utf8(buf).unwrap();
+        let out = buf.text();
         assert!(out.contains("repo-local"), "{out}");
         assert!(!out.contains("builder"), "{out}");
     }

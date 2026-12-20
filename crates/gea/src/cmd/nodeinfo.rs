@@ -46,13 +46,13 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::{Auth, Client};
 use gitea_model::{GeneralApiSettings, ServerVersion};
 
-use crate::cmd::times::porcelain::{self, Fields, Machine};
+use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::output::Term;
+use crate::output::{Table, Term};
 
-const VERSION_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_SERVER_VERSION);
-const SETTINGS_FIELDS: Fields =
-    Fields::Generated(gitea_client::fields::FIELDS_GENERAL_API_SETTINGS);
+const VERSION_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_SERVER_VERSION);
+const SETTINGS_FIELDS: FieldTable =
+    FieldTable::Model(gitea_client::fields::FIELDS_GENERAL_API_SETTINGS);
 
 const LONG_ABOUT: &str = "\
 Show the server's software, version, and API limits.
@@ -80,7 +80,7 @@ pub enum Cmd {
 }
 
 impl Args {
-    fn fields(&self) -> Fields {
+    fn fields(&self) -> FieldTable {
         match self.command {
             Some(Cmd::Limits) => SETTINGS_FIELDS,
             None => VERSION_FIELDS,
@@ -89,15 +89,18 @@ impl Args {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if porcelain::discovery(globals, args.fields())? {
+    // Also compiles `--jq`, so `gea nodeinfo --jq '.bad['` is reported as the typo it is before
+    // a round trip to a server that was never at fault.
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.fields())? else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let (client, term, host) = connect(globals)?;
         let api = Api::new(client);
+        let mut emit = emit.bind(&term);
         match args.command {
-            Some(Cmd::Limits) => limits(&api, globals, &term).await,
-            None => overview(&api, globals, &term, &host).await,
+            Some(Cmd::Limits) => limits(&api, &mut emit).await,
+            None => overview(&api, &mut emit, &host).await,
         }
     })
 }
@@ -139,18 +142,13 @@ fn connect(globals: &GlobalOpts) -> Result<(Client, Term, String)> {
 
 // ---------------------------------------------------------------------------------- overview
 
-async fn overview(api: &Api, globals: &GlobalOpts, term: &Term, host: &str) -> Result<()> {
-    // Compiled before anything is sent, which `cmd::support::machine` states is the point rather
-    // than an optimisation: `gea nodeinfo --jq '.bad['` is a typo in an argument, and it must be
-    // reported as one instead of after a round trip to a server that was never at fault.
-    let machine = Machine::compile(globals, VERSION_FIELDS)?;
-
+async fn overview(api: &Api, emit: &mut Emit, host: &str) -> Result<()> {
     // The machine view is decided *before* any request, so it still costs exactly one: the
     // `/settings/api` half exists to fill in the human table, and `--json`/`--jq` select out of
     // the `/version` document alone.
-    if let Some(m) = machine {
+    if emit.machine() {
         let version = api.misc().get_version().await.map_err(explain)?;
-        return m.write(globals, term, porcelain::json_of(&version)?);
+        return emit.json(&version);
     }
 
     // Two independent documents, so two overlapped reads rather than two round trips in a row.
@@ -173,18 +171,16 @@ async fn overview(api: &Api, globals: &GlobalOpts, term: &Term, host: &str) -> R
     let settings = match settings {
         Ok(s) => Some(s),
         Err(e) => {
-            porcelain::note(
-                term,
-                &format!(
-                    "note: {host} did not answer /settings/api ({}), so the API limits below are \
+            emit.done(&format!(
+                "note: {host} did not answer /settings/api ({}), so the API limits below are \
                      unknown. Some instances require a token for it.",
-                    headline(&e)
-                ),
-            );
+                headline(&e)
+            ));
             None
         }
     };
-    porcelain::print(globals, &render_overview(term, host, &version, settings.as_ref()))
+    let text = render_overview(emit.term(), host, &version, settings.as_ref());
+    emit.text(&text)
 }
 
 /// The overview: what the instance is and the limits it enforces.
@@ -262,17 +258,13 @@ pub(crate) fn render_overview(
 
 // ------------------------------------------------------------------------------------ limits
 
-async fn limits(api: &Api, globals: &GlobalOpts, term: &Term) -> Result<()> {
+async fn limits(api: &Api, emit: &mut Emit) -> Result<()> {
     let settings = api.settings().get_general_api_settings().await.map_err(explain)?;
-    if let Some(m) = Machine::compile(globals, SETTINGS_FIELDS)? {
-        return m.write(globals, term, porcelain::json_of(&settings)?);
-    }
-    porcelain::print(globals, &render_limits(term, &settings))
+    emit.one(&settings, |t| fill_limits(t, &settings))
 }
 
 /// The `limits` table, with a column saying what each number does to a request.
-pub(crate) fn render_limits(term: &Term, settings: &GeneralApiSettings) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_limits(t: &mut Table, settings: &GeneralApiSettings) {
     t.headers(["SETTING", "VALUE", "MEANING"]);
     t.row([
         "max_response_items".to_owned(),
@@ -294,7 +286,8 @@ pub(crate) fn render_limits(term: &Term, settings: &GeneralApiSettings) -> Strin
         crate::cmd::support::size::human(settings.default_max_blob_size),
         "file contents above this are omitted from responses".to_owned(),
     ]);
-    porcelain::rendered_table(term, t, "settings", None)
+    // A terminal-only banner: a pipe's TSV has no room for one.
+    t.banner(crate::cmd::support::banner(t.len(), None, "settings"));
 }
 
 // ------------------------------------------------------------------------------------ shared
@@ -397,7 +390,7 @@ fn explain(e: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
@@ -454,6 +447,14 @@ mod tests {
         (GlobalOpts { output: Some(dir.path().join("out")), ..extra }, dir)
     }
 
+    /// `overview`'s output channel, as `run` prepares it, writing to `globals`' `--output`.
+    fn emit_for(globals: &GlobalOpts) -> Emit {
+        let Ok(Prepared::Ready(emit)) = Emit::prepare(globals, VERSION_FIELDS) else {
+            panic!("the output flags resolve")
+        };
+        emit.bind(&testing::term())
+    }
+
     fn both_documents() -> Arc<FakeTransport> {
         Arc::new(
             FakeTransport::new()
@@ -468,18 +469,10 @@ mod tests {
     /// is sent, or the user waits on a server that was never at fault to be told they mistyped.
     #[tokio::test]
     async fn a_bad_jq_expression_is_reported_before_any_request_is_sent() {
-        let fake = both_documents();
-        let api = testing::api(fake.clone());
         let (globals, _dir) =
             to_file(GlobalOpts { jq: Some(".bad[".into()), ..Default::default() });
-
-        assert!(overview(&api, &globals, &testing::term(), "git.example.org").await.is_err());
-        assert_eq!(
-            fake.call_count(),
-            0,
-            "nothing should have gone to the wire: {:?}",
-            fake.calls()
-        );
+        // `prepare` runs before the runtime exists, so failing there means nothing was sent.
+        assert!(Emit::prepare(&globals, VERSION_FIELDS).is_err());
     }
 
     /// Bug this prevents: `--json` paying for the human-only half of the view. `/settings/api`
@@ -492,7 +485,7 @@ mod tests {
         let (globals, _dir) =
             to_file(GlobalOpts { json: Some("version".into()), ..Default::default() });
 
-        overview(&api, &globals, &testing::term(), "git.example.org").await.unwrap();
+        overview(&api, &mut emit_for(&globals), "git.example.org").await.unwrap();
         assert_eq!(fake.calls_to(&testing::method("GET"), "/api/v1/settings/api").len(), 0);
         assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     }
@@ -505,7 +498,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let (globals, _dir) = to_file(GlobalOpts::default());
 
-        overview(&api, &globals, &testing::term(), "git.example.org").await.unwrap();
+        overview(&api, &mut emit_for(&globals), "git.example.org").await.unwrap();
         assert_eq!(fake.calls_to(&testing::method("GET"), "/api/v1/version").len(), 1);
         assert_eq!(fake.calls_to(&testing::method("GET"), "/api/v1/settings/api").len(), 1);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
@@ -528,9 +521,11 @@ mod tests {
         let api = testing::api(fake.clone());
         let (globals, dir) = to_file(GlobalOpts::default());
 
-        overview(&api, &globals, &testing::term(), "git.example.org").await.unwrap();
+        overview(&api, &mut emit_for(&globals), "git.example.org").await.unwrap();
+        // A file is drawn for as a pipe is, whatever terminal the command ran on: one
+        // tab-separated line, whose limit field is empty when the settings could not be read.
         let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
-        assert!(out.contains("api limits    unknown"), "{out}");
+        assert_eq!(out, "gitea\t1.27.3\t\n");
     }
 
     #[test]
@@ -549,15 +544,11 @@ mod tests {
     fn the_json_output_uses_the_documents_own_field_names() {
         insta::assert_snapshot!(
             "nodeinfo_json",
-            testing::as_json(VERSION_FIELDS, "version", porcelain::json_of(&version()).unwrap())
+            testing::as_json(VERSION_FIELDS, "version", &version())
         );
         insta::assert_snapshot!(
             "nodeinfo_limits_json",
-            testing::as_json(
-                SETTINGS_FIELDS,
-                "max_response_items,default_paging_num",
-                porcelain::json_of(&settings()).unwrap()
-            )
+            testing::as_json(SETTINGS_FIELDS, "max_response_items,default_paging_num", &settings())
         );
     }
 
@@ -565,7 +556,9 @@ mod tests {
     fn the_limits_table_explains_what_each_number_does() {
         insta::assert_snapshot!(
             "nodeinfo_limits_human",
-            render_limits(&testing::term(), &settings())
+            testing::emitted(&GlobalOpts::default(), SETTINGS_FIELDS, &testing::term(), |e| {
+                e.one(&settings(), |t| fill_limits(t, &settings()))
+            })
         );
     }
 
@@ -627,5 +620,49 @@ mod tests {
         assert!(LONG_ABOUT.contains("No authentication is required"), "{LONG_ABOUT}");
         assert!(LONG_ABOUT.contains("--host gitea.com nodeinfo"), "{LONG_ABOUT}");
         assert!(LONG_ABOUT.contains("max_response_items"), "{LONG_ABOUT}");
+    }
+}
+
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+    use gitea_core::http::transport::Canned;
+
+    /// Human (piped), `--json <fields>`, `--jq` and bare `--json`, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/version",
+            Canned::json(200, r#"{"version":"1.27.3"}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(
+                200,
+                r#"{"max_response_items":50,"default_paging_num":30,
+                    "default_git_trees_per_page":1000,"default_max_blob_size":10485760}"#,
+            ),
+        );
+        insta::assert_snapshot!(t::output_report(
+            &[
+                &["nodeinfo"],
+                &["nodeinfo", "--json", "version"],
+                &["nodeinfo", "--jq", ".version"],
+                &["nodeinfo", "--json"],
+                &["nodeinfo", "limits"],
+                &["nodeinfo", "limits", "--json", "max_response_items"],
+                &["nodeinfo", "limits", "--jq", ".default_paging_num"],
+                &["nodeinfo", "limits", "--json"],
+            ],
+            &Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo
+        ));
     }
 }

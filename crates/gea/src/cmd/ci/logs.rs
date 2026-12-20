@@ -19,8 +19,7 @@ use crate::args::actions::unreadable_reason;
 use crate::args::{ActionsOutcome, Verdict};
 use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, workflow_file};
 use crate::cmd::run_ref::{JobRef, pick_job};
-use crate::cmd::support;
-use crate::cmd::support::listing as emit;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -29,6 +28,7 @@ pub(crate) type Picked<'a> = (&'a ActionWorkflowRun, ActionWorkflowJob);
 
 pub(super) async fn run(
     rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &LogsArgs,
@@ -38,18 +38,19 @@ pub(super) async fn run(
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
         no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
-        return Ok(());
+        return emit.nothing();
     }
     let picked = pick(api, &resolved.slug, &selected, args.all, args.job.as_ref()).await?;
     if picked.is_empty() {
         let repo = repo_flag(&resolved, globals, FollowUp::Run);
         support::warn(&nothing_to_print(&resolved, &selected, args.all, repo.as_ref()));
         let advice = repo_flag(&resolved, globals, FollowUp::Ci);
+        emit.nothing()?;
         return view::verdict(&resolved, &bare(&selected), advice);
     }
     let wanted: Vec<&ActionWorkflowJob> = picked.iter().map(|(_, j)| j).collect();
     let logs = fetch_logs(api, &resolved.slug, &wanted).await?;
-    emit::text(rt, globals, &assemble(&picked, &logs))
+    emit.text(&assemble(&picked, &logs))
 }
 
 fn bare<'a>(selected: &[&'a ActionWorkflowRun]) -> Vec<RunView<'a>> {

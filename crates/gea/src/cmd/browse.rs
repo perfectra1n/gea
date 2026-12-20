@@ -19,11 +19,12 @@
 //!   issues and pull requests share one numbering sequence.
 
 use clap::Args as ClapArgs;
+use gitea_core::context::RepoSource;
 use gitea_core::error::Result;
 use gitea_core::http::encode;
 use gitea_core::types::RepoSlug;
 
-use crate::cmd::support::{self, listing as emit};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, WebUrl};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -66,9 +67,11 @@ pub struct Args {
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `--json` has nothing to select here, and saying so beats printing a URL the user then
     // cannot filter.
-    if emit::discover(globals, emit::Fields::None)? {
+    let Prepared::Ready(emit) =
+        Emit::prepare(globals, FieldTable::Prose("`browse` opens a page or prints its address"))?
+    else {
         return Ok(());
-    }
+    };
     if let Some(t) = &args.target
         && (args.settings
             || args.wiki
@@ -82,12 +85,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         )));
     }
 
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let slug = rt.repo(globals)?.slug.clone();
-        let root = format!("{}/{}/{}", rt.client().web_base(), slug.owner, slug.name);
-        let url = build_url(&root, args, &resolve_ref(&rt, args, &slug).await?)?;
-        open_or_print(&rt, &url, args.no_browser)
+    support::in_runtime(globals, emit, async |rt, emit| {
+        let repo = rt.repo(globals)?;
+        let slug = repo.slug.clone();
+        let cwd = working_dir(rt, &repo.source, args.target.as_deref())?;
+        let root = WebUrl::root(rt).repo(&slug)?;
+        let url = build_url(root, args, &resolve_ref(rt, args, &slug).await?, &cwd)?;
+        if args.no_browser {
+            // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
+            return emit.line(url.as_str());
+        }
+        support::Interact::of(rt).open(&url)
     })
 }
 
@@ -113,6 +121,27 @@ async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> 
     Ok(Ref::Branch(branch))
 }
 
+/// Where a path that starts at `.` or `..` starts: the working directory's place in the
+/// checkout (`docs/`), as `git rev-parse --show-prefix` says and as `gh browse` reads it. Empty
+/// — the repository root — for any other target, outside a checkout, and when the repository
+/// was named by `-R` or the environment rather than found from the checkout, where the working
+/// directory is no place in it.
+fn working_dir(rt: &Runtime, source: &RepoSource, target: Option<&str>) -> Result<String> {
+    let from_checkout = match source {
+        RepoSource::GitConfig { .. } | RepoSource::Remote { .. } => true,
+        RepoSource::Flag | RepoSource::Env { .. } => false,
+    };
+    if !from_checkout || !target.is_some_and(|t| starts_at_a_dot(split_line(t).0)) {
+        return Ok(String::new());
+    }
+    Ok(rt.git().show_prefix()?.unwrap_or_default())
+}
+
+/// Whether `path`'s first segment is `.` or `..`: a path from where the shell is.
+fn starts_at_a_dot(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("." | ".."))
+}
+
 /// What a file path is anchored to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ref {
@@ -122,52 +151,52 @@ pub(crate) enum Ref {
 }
 
 /// Build the URL. Pure, so every route below is covered by a test rather than by clicking.
-pub(crate) fn build_url(root: &str, args: &Args, at: &Ref) -> Result<String> {
+/// `cwd` is where a file path starting at `.` or `..` starts, from [`working_dir`].
+pub(crate) fn build_url(root: WebUrl, args: &Args, at: &Ref, cwd: &str) -> Result<WebUrl> {
     if args.settings {
-        return Ok(format!("{root}/settings"));
+        return root.segment("settings");
     }
     if args.wiki {
-        return Ok(format!("{root}/wiki"));
+        return root.segment("wiki");
     }
     if args.releases {
-        return Ok(format!("{root}/releases"));
+        return root.segment("releases");
     }
     if args.actions {
-        return Ok(format!("{root}/actions"));
+        return root.segment("actions");
     }
     if args.issues {
-        return Ok(format!("{root}/issues"));
+        return root.segment("issues");
     }
     if args.pulls {
-        return Ok(format!("{root}/pulls"));
+        return root.segment("pulls");
     }
 
     match args.target.as_deref() {
         // Issues and pull requests share one numbering sequence, and Gitea redirects
         // `/issues/{n}` to the pull request when that is what `n` is.
         Some(t) if t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty() => {
-            Ok(format!("{root}/issues/{t}"))
+            root.segment("issues")?.segment(t)
         }
         Some(t) => {
             let (path, line) = split_line(t);
-            let anchor = line.map(|l| format!("#L{l}")).unwrap_or_default();
-            let path = tree_path(path)?;
-            match at {
-                Ref::Commit(sha) => {
-                    Ok(format!("{root}/src/commit/{}/{path}{anchor}", encode::seg(sha)?))
-                }
-                Ref::Branch(b) => {
-                    Ok(format!("{root}/src/branch/{}/{path}{anchor}", encode::seg(b)?))
-                }
+            let tree = match at {
+                Ref::Commit(sha) => root.path("src/commit").segment(sha)?,
+                Ref::Branch(b) => root.path("src/branch").segment(b)?,
                 // Unreachable from `run`, which always resolves a ref for a path; a direct
                 // caller gets the branchless route rather than a panic.
-                Ref::None => Ok(format!("{root}/src/{path}{anchor}")),
-            }
+                Ref::None => root.segment("src")?,
+            };
+            let page = tree.path(&tree_path(path, cwd)?);
+            Ok(match line {
+                Some(l) => page.fragment(&format!("L{l}")),
+                None => page,
+            })
         }
         None => match at {
-            Ref::Commit(sha) => Ok(format!("{root}/commit/{}", encode::seg(sha)?)),
-            Ref::Branch(b) => Ok(format!("{root}/src/branch/{}", encode::seg(b)?)),
-            Ref::None => Ok(root.to_owned()),
+            Ref::Commit(sha) => root.segment("commit")?.segment(sha),
+            Ref::Branch(b) => root.path("src/branch").segment(b),
+            Ref::None => Ok(root),
         },
     }
 }
@@ -192,13 +221,17 @@ fn split_line(target: &str) -> (&str, Option<&str>) {
 /// as plainly as `README.md` and `docs/x` do, and `browse` sends no request that a dot segment
 /// could redirect, so they are resolved here rather than refused as a request path is.
 ///
+/// A path that starts at `.` or `..` is read from `cwd`, the working directory's place in the
+/// checkout ([`working_dir`]); any other path is from the repository root.
+///
 /// # Errors
 ///
 /// A usage error for a path whose `..` climbs above the repository root, where no file of the
 /// repository is.
-fn tree_path(path: &str) -> Result<String> {
+fn tree_path(path: &str, cwd: &str) -> Result<String> {
+    let base = if starts_at_a_dot(path) { cwd } else { "" };
     let mut kept: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for seg in base.split('/').chain(path.split('/')) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -224,33 +257,6 @@ fn looks_like_path(target: Option<&str>) -> bool {
     }
 }
 
-/// Open a URL, or print it.
-///
-/// Shared with `gea run view --web` (and anything else that grows a `-w/--web`) so that the
-/// browser preference — `browser` in the config file, then `$BROWSER`, then the platform's
-/// default handler — is consulted in exactly one place.
-pub(crate) fn open_or_print(rt: &Runtime, url: &str, no_browser: bool) -> Result<()> {
-    use std::io::Write;
-    if no_browser {
-        // stdout, with a newline: this is the command's *result*, meant for `$(…)`.
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "{url}")?;
-        out.flush()?;
-        return Ok(());
-    }
-    support::note(rt.term(), &format!("opening {url}"));
-    let browser = rt.config().resolved_browser(Some(rt.host().as_str()), &crate::env::PROCESS);
-    let result = match &browser {
-        Some(b) => open::with(url, b),
-        None => open::that(url),
-    };
-    result.map_err(|e| {
-        support::usage(format!(
-            "could not open a browser ({e}); pass -n to print the URL instead:\n  {url}"
-        ))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,7 +279,7 @@ mod tests {
     }
 
     fn url(a: &Args, at: &Ref) -> String {
-        build_url(ROOT, a, at).unwrap()
+        build_url(WebUrl::from_server(ROOT), a, at, "").unwrap().to_string()
     }
 
     /// Every documented target, in one table. Bug this prevents: a flag that parses and then
@@ -354,10 +360,15 @@ mod tests {
         assert_eq!(url(&args(Some("docs/./x")), &main), format!("{tree}/docs/x"));
         assert_eq!(url(&args(Some("docs//x/")), &main), format!("{tree}/docs/x"));
         assert_eq!(url(&args(Some("docs/a/../x.md:3")), &main), format!("{tree}/docs/x.md#L3"));
-        assert_eq!(url(&args(Some(".")), &main), format!("{tree}/"));
-        assert_eq!(tree_path("a/b/../../c").unwrap(), "c");
+        assert_eq!(url(&args(Some(".")), &main), tree);
+        assert_eq!(tree_path("a/b/../../c", "").unwrap(), "c");
+        // Only a path that starts at a dot is read from the working directory.
+        assert_eq!(tree_path("./x", "docs/").unwrap(), "docs/x");
+        assert_eq!(tree_path("..", "docs/a/").unwrap(), "docs");
+        assert_eq!(tree_path("x", "docs/").unwrap(), "x");
+        assert_eq!(tree_path("a/../x", "docs/").unwrap(), "x");
         for climbs in ["..", "../x", "a/../../x", "./.."] {
-            let e = tree_path(climbs).expect_err(climbs);
+            let e = tree_path(climbs, "").expect_err(climbs);
             assert_eq!(e.exit_code(), 2, "{climbs}");
             assert!(e.to_string().contains("repository root"), "{climbs}: {e}");
         }
@@ -379,5 +390,153 @@ mod tests {
     #[test]
     fn no_browser_is_the_default_for_these_tests() {
         assert!(args(None).no_browser);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+
+    /// What `-n` prints, and what the output flags do to it.
+    #[test]
+    fn the_address_in_every_output_mode() {
+        let runs: [&[&str]; 6] = [
+            &["browse", "-n"],
+            &["browse", "-n", "42"],
+            &["browse", "-n", "--releases"],
+            &["browse", "-n", "--json"],
+            &["browse", "-n", "--json", "url"],
+            &["browse", "-n", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(t::transport()), t::checkout));
+    }
+
+    /// Bug this prevents: `-n --output FILE` printing the address on stdout and leaving the file
+    /// alone, unlike every other command's result.
+    #[test]
+    fn the_address_honours_output() {
+        let (printed, saved) =
+            t::printed_and_saved(&["browse", "-n", "42"], &Arc::new(t::transport()), t::checkout);
+        assert_eq!(printed, "https://forge.test/o/r/issues/42\n");
+        assert_eq!(saved, printed);
+    }
+
+    /// Bug this prevents: `gea browse` in a pipe (or a script) launching a browser nobody sees
+    /// and blocking until it exits, where every other `--web` prints the address instead.
+    #[test]
+    fn without_a_terminal_the_address_is_printed_rather_than_opened() {
+        let (result, printed) =
+            t::run_captured(&["browse", "42"], Arc::new(t::transport()), t::checkout);
+        result.expect("nothing to open");
+        assert_eq!(printed, "https://forge.test/o/r/issues/42\n");
+        let (result, printed) = t::run_captured(
+            &["search", "code", "fn main", "--web"],
+            Arc::new(t::transport()),
+            t::checkout,
+        );
+        result.expect("nothing to open");
+        assert_eq!(printed, "https://forge.test/explore/code?q=fn%20main\n");
+    }
+
+    /// Bug this prevents: `browse` and `-w/--web` with no browser to open writing the address on
+    /// stdout when `--output` names a file, as if the flag were not there.
+    #[test]
+    fn without_a_terminal_the_address_honours_output() {
+        let pr = r#"{"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5"}"#;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            gitea_core::http::transport::Canned::json(200, pr),
+        ));
+        for (argv, url) in [
+            (&["browse", "42"][..], "https://forge.test/o/r/issues/42\n"),
+            (
+                &["search", "code", "fn main", "--web"][..],
+                "https://forge.test/explore/code?q=fn%20main\n",
+            ),
+            (&["pr", "view", "5", "--web"][..], "https://forge.test/o/r/pulls/5\n"),
+        ] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let path = dir.path().join("out");
+            let path_arg = path.display().to_string();
+            let mut with = argv.to_vec();
+            with.extend(["--output", path_arg.as_str()]);
+            let (result, printed) = t::run_captured(&with, Arc::clone(&fake), t::checkout);
+            result.expect("nothing to open");
+            assert_eq!(printed, "", "{argv:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), url, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: `gea browse .` run in `docs/` of a checkout opening the repository
+    /// root. A path that starts at `.` or `..` is where the shell is, as `gh browse` reads it;
+    /// any other path is from the repository root, as before.
+    #[test]
+    fn a_dot_path_is_read_from_the_working_directory_in_a_checkout() {
+        fn in_docs() -> gitea_core::context::git::FakeGit {
+            t::checkout().with_prefix("docs/")
+        }
+        let tree = "https://forge.test/o/r/src/branch/feature";
+        for (target, opened) in [
+            (".", format!("{tree}/docs\n")),
+            ("./x.md", format!("{tree}/docs/x.md\n")),
+            ("./x.md:3", format!("{tree}/docs/x.md#L3\n")),
+            ("..", format!("{tree}\n")),
+            ("../src/a.rs", format!("{tree}/src/a.rs\n")),
+            ("x.md", format!("{tree}/x.md\n")),
+        ] {
+            let (result, printed) =
+                t::run_captured(&["browse", "-n", target], Arc::new(t::transport()), in_docs);
+            result.unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert_eq!(printed, opened, "{target}");
+        }
+        let (result, _) =
+            t::run_captured(&["browse", "-n", "../.."], Arc::new(t::transport()), in_docs);
+        let e = result.expect_err("climbs above the root");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("repository root"), "{e}");
+
+        // At the root of the checkout, and with `-R` naming the repository rather than the
+        // checkout, `.` is the repository root.
+        let (result, printed) =
+            t::run_captured(&["browse", "-n", "."], Arc::new(t::transport()), t::checkout);
+        result.expect("at the root");
+        assert_eq!(printed, format!("{tree}\n"));
+        let (result, printed) = t::run_captured(
+            &["browse", "-n", "./x.md", "-R", "o/r", "--branch", "feature"],
+            Arc::new(t::transport()),
+            in_docs,
+        );
+        result.expect("-R");
+        assert_eq!(printed, format!("{tree}/x.md\n"));
+    }
+
+    /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.
+    #[test]
+    fn every_web_flag_prints_the_address_it_would_open() {
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/user",
+            gitea_core::http::transport::Canned::json(200, r#"{"login":"me"}"#),
+        ));
+        let runs: &[&[&str]] = &[
+            &["browse", "--settings"],
+            &["browse", "src/main.rs:12", "--branch", "feat/a b"],
+            &["browse", "src/a b#c.rs", "--commit", "abc123"],
+            &["issue", "create", "--web", "--title", "a title & more", "-b", "x#y"],
+            &["issue", "create", "--web"],
+            &["issue", "list", "--web", "-s", "closed"],
+            &["pr", "list", "--web", "-s", "merged"],
+            &["pr", "create", "--web", "-B", "main", "-H", "feat/x", "--title", "t", "-b", "b"],
+            &["repo", "view", "--web"],
+            &["repo", "list", "acme", "--web"],
+            &["repo", "list", "--web"],
+            &["search", "code", "c++ & go", "--web"],
+        ];
+        insta::assert_snapshot!(t::output_report(runs, &fake, t::checkout));
     }
 }

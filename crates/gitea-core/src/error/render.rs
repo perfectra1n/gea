@@ -102,11 +102,14 @@ enum Frag {
 /// or prose for a step no command performs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
+    /// A command written out as text, printed as written.
     Cmd(String),
+    /// A `gea` command built in parts, which a flag is added to through [`Command::flag`].
+    Gea(Command),
     /// A `gea api` command for the failed request, built by [`api_words`]. Its path carries the
     /// request's query with any secret in it masked, so a [`Line`] holding one shows
     /// [`masked_note`] under the remedy whenever the mask is in it.
-    Api(String),
+    Api(Command),
     Prose(String),
 }
 
@@ -122,13 +125,21 @@ impl From<&str> for Step {
     }
 }
 
+impl From<Command> for Step {
+    fn from(cmd: Command) -> Self {
+        Step::Gea(cmd)
+    }
+}
+
 impl Step {
-    /// The command with `flags` appended; prose as it is.
-    fn with_flags(self, flags: &str) -> Self {
+    /// A `gea api` read with `flags` added before any `--` that ends its flags; any other step as
+    /// it is. Only [`Step::Api`]: the flags given here (`-i`, `--paginate`) are `gea api`'s, and
+    /// another command, such as the `gea repo view` [`api_command`] falls back to, takes none
+    /// of them.
+    fn with_api_flags(self, flags: &str) -> Self {
         match self {
-            Step::Cmd(c) => Step::Cmd(format!("{c} {flags}")),
-            Step::Api(c) => Step::Api(format!("{c} {flags}")),
-            prose @ Step::Prose(_) => prose,
+            Step::Api(c) => Step::Api(c.flag(flags)),
+            other @ (Step::Gea(_) | Step::Cmd(_) | Step::Prose(_)) => other,
         }
     }
 }
@@ -163,7 +174,9 @@ impl Line {
     fn and_step(mut self, step: Step) -> Self {
         match step {
             Step::Cmd(c) => self.frags.push(Frag::Cmd(c)),
+            Step::Gea(c) => self.frags.push(Frag::Cmd(c.to_string())),
             Step::Api(c) => {
+                let c = c.to_string();
                 self.masked |= c.contains(crate::http::redact::MASK);
                 self.frags.push(Frag::Cmd(c));
             }
@@ -689,7 +702,7 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
 fn api_command(ctx: &RequestCtx) -> Step {
     if ctx.path.is_none() {
         return match ctx.repo.as_deref().and_then(|r| r.parse::<RepoSlug>().ok()) {
-            Some(slug) => Step::Cmd(here(ctx, None, "repo view", Some(&slug))),
+            Some(slug) => Step::Gea(here_command(ctx, None, "repo view", Some(&slug))),
             None => Step::Prose("check what the command acted on".to_owned()),
         };
     }
@@ -728,13 +741,13 @@ fn api_rel(ctx: &RequestCtx) -> Option<&str> {
 }
 
 /// `gea api [-X method] <rel>` on the instance the request ran against.
-fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> String {
+fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> Command {
     let rel = crate::dry_run::shell_word(rel);
     let words = match method {
         Some("GET") | None => format!("api {rel}"),
         Some(m) => format!("api -X {m} {rel}"),
     };
-    here(ctx, None, &words, None)
+    here_command(ctx, None, &words, None)
 }
 
 /// A best-effort web URL for this instance, for "do it in the UI" advice.
@@ -760,19 +773,197 @@ fn settings_hint(ctx: &RequestCtx) -> String {
 /// caller that knows the instance passes it.
 ///
 /// The one rendering of such a command, for every remedy in this module and every hint `gea`
-/// prints, so none can name a command without its host.
+/// prints, so none can name a command without its host. A command that names data the user
+/// gave (a branch, a milestone, a package) passes it to [`command_with`] instead.
 pub fn command(words: &str, host: Option<&str>, repo: Option<&RepoSlug>) -> String {
-    let word = crate::dry_run::shell_word;
-    let mut out = format!("gea {words}");
-    if let Some(h) = host.filter(|h| !h.is_empty()) {
-        out.push_str(" --host ");
-        out.push_str(&word(h));
+    command_with(words, &[], host, repo).to_string()
+}
+
+/// A `gea` command a hint or a remedy prints, kept in parts until it is printed so that adding
+/// to it cannot change what its parts mean.
+///
+/// It holds the words a caller writes (the verb and any flags, pasted as given), the instance as
+/// `--host`, the repository as `-R`, flags added afterwards, and the operands: data the user
+/// named, which are shell-quoted when printed. Printed, it reads
+/// `gea <words> [operands] [--host h] [-R o/r] [flags]`, or, when an operand starts with `-`
+/// and would be read as a flag, `gea <words> [--host h] [-R o/r] [flags] -- <operands>`. So a
+/// flag added with [`Command::flag`] or a host with [`Command::with_host`] always lands before
+/// the `--`, never among the operands, and an operand containing ` -- ` stays one quoted word.
+///
+/// [`command_with`] and [`ci_command`] build one; [`command`] prints one with no operands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    /// The verb and any flags the caller wrote, pasted as given.
+    words: String,
+    /// `--host <host>`'s value, already spelled ([`host_word`]) and quoted.
+    host: Option<String>,
+    /// `-R`'s value, quoted.
+    repo: Option<String>,
+    /// Flags added after the command was built, pasted as given.
+    flags: Vec<String>,
+    /// Operands, unquoted; quoted when printed.
+    operands: Vec<String>,
+}
+
+impl Command {
+    /// `gea <words>`: the verb and any flags, pasted as given, so the caller quotes any word it
+    /// builds from data. Data the user named goes in [`Command::operand`] instead.
+    pub fn new(words: &str) -> Self {
+        Self {
+            words: words.to_owned(),
+            host: None,
+            repo: None,
+            flags: Vec::new(),
+            operands: Vec::new(),
+        }
     }
-    if let Some(r) = repo {
-        out.push_str(" -R ");
-        out.push_str(&word(&r.to_string()));
+
+    /// One more operand: data the user named, quoted where a shell would split it, and put
+    /// behind `--` when any operand starts with `-`.
+    #[must_use]
+    pub fn operand(mut self, operand: &str) -> Self {
+        self.operands.push(operand.to_owned());
+        self
     }
-    out
+
+    /// One more flag, pasted as given (`--all`, `--appear-timeout 300`), after `--host` and `-R`
+    /// and before any `--` that ends the flags. A flag carrying a value someone else named goes
+    /// through [`Command::flag_value`], which quotes it.
+    #[must_use]
+    pub fn flag(mut self, words: &str) -> Self {
+        self.flags.push(words.to_owned());
+        self
+    }
+
+    /// A flag and its value: `name value`, the value quoted where a shell would split it, or
+    /// `name=value` when the value starts with `-`, which pasted as a word of its own would be
+    /// read as another flag (`--head -x`). For a value the user or the server named; a value
+    /// written into the hint itself can go through [`Command::flag`]. Like it, the flag lands
+    /// after `--host` and `-R` and before any `--` that ends the flags.
+    #[must_use]
+    pub fn flag_value(self, name: &str, value: &str) -> Self {
+        let quoted = crate::dry_run::shell_word(value);
+        let words = if value.starts_with('-') {
+            format!("{name}={quoted}")
+        } else {
+            format!("{name} {quoted}")
+        };
+        self.flag(&words)
+    }
+
+    /// [`Command::flag`] for each of `words`, in order.
+    #[must_use]
+    pub fn flags<'a>(self, words: impl IntoIterator<Item = &'a str>) -> Self {
+        words.into_iter().fold(self, Command::flag)
+    }
+
+    /// `--host <host>`, as saved, spelled by its address where [`spell_host_as`] says so and
+    /// quoted; it replaces any `--host` already set. An empty `host` names none and changes
+    /// nothing.
+    #[must_use]
+    pub fn with_host(mut self, host: &str) -> Self {
+        if !host.is_empty() {
+            self.host = Some(host_word(host));
+        }
+        self
+    }
+
+    /// `-R owner/name`; it replaces any `-R` already set.
+    #[must_use]
+    pub fn with_repo(mut self, repo: &RepoSlug) -> Self {
+        self.repo = Some(crate::dry_run::shell_word(&repo.to_string()));
+        self
+    }
+
+    /// Whether the command names its instance with `--host`.
+    pub fn has_host(&self) -> bool {
+        self.host.is_some()
+    }
+}
+
+impl std::fmt::Display for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let operands = |f: &mut std::fmt::Formatter<'_>| {
+            self.operands.iter().try_for_each(|o| write!(f, " {}", crate::dry_run::shell_word(o)))
+        };
+        let flag_like = self.operands.iter().any(|o| o.starts_with('-'));
+        write!(f, "gea {}", self.words)?;
+        if !flag_like {
+            operands(f)?;
+        }
+        if let Some(h) = &self.host {
+            write!(f, " --host {h}")?;
+        }
+        if let Some(r) = &self.repo {
+            write!(f, " -R {r}")?;
+        }
+        self.flags.iter().try_for_each(|w| write!(f, " {w}"))?;
+        if flag_like {
+            f.write_str(" --")?;
+            operands(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl From<Command> for String {
+    fn from(cmd: Command) -> Self {
+        cmd.to_string()
+    }
+}
+
+thread_local! {
+    /// Saved host names a printed `--host` spells as an address instead; see [`spell_host_as`].
+    static ADDRESSES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Spell the host saved as `name` as `address` in every `--host` this thread prints from now on.
+///
+/// For a host whose name alone a later run would read with another scheme
+/// ([`HostEntry::host_flag`](crate::config::HostEntry::host_flag)): `--host h:3000` for a
+/// plain-http host reconnects over https, `--host http://h:3000` does not. Called by whatever
+/// chooses the hosts a command runs against (`gea`'s runtime), so every hint, in this module or
+/// the command's own, names the host the same way without each carrying its scheme. A command
+/// runs on one thread, so this is as wide as the run and no wider.
+pub fn spell_host_as(name: &str, address: &str) {
+    ADDRESSES.with(|a| {
+        let mut a = a.borrow_mut();
+        a.retain(|(n, _)| n != name);
+        a.push((name.to_owned(), address.to_owned()));
+    });
+}
+
+/// How a printed `--host` names the host saved as `name`: its address when [`spell_host_as`] gave
+/// one, otherwise the name.
+fn host_word(name: &str) -> String {
+    let spelled =
+        ADDRESSES.with(|a| a.borrow().iter().find(|(n, _)| n == name).map(|(_, a)| a.clone()));
+    crate::dry_run::shell_word(spelled.as_deref().unwrap_or(name))
+}
+
+/// [`command`] for a command with operands: data the user named, which this quotes. `words` are
+/// the verb and any flags, as the caller writes them.
+///
+/// An operand that starts with `-` (a milestone `-rc1`) would be read as a flag when the command
+/// is pasted, so then `--host` and `-R` come first and `--` ends the flags before the operands:
+/// `gea milestone view --host h -R o/r -- -rc1`. Otherwise the operands keep their place after
+/// `words`. A flag to add goes through [`Command::flag`], which keeps it before that `--`.
+pub fn command_with(
+    words: &str,
+    operands: &[&str],
+    host: Option<&str>,
+    repo: Option<&RepoSlug>,
+) -> Command {
+    let cmd = operands.iter().fold(Command::new(words), |c, o| c.operand(o));
+    let cmd = match host {
+        Some(h) => cmd.with_host(h),
+        None => cmd,
+    };
+    match repo {
+        Some(r) => cmd.with_repo(r),
+        None => cmd,
+    }
 }
 
 /// `gea ci <verb> [target]` through [`command`]: the target when there was one (none means "the
@@ -790,24 +981,32 @@ pub fn ci_command(
     target: Option<&str>,
     host: Option<&str>,
     repo: Option<&RepoSlug>,
-) -> String {
-    let mut words = format!("ci {verb}");
-    if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
-        let t = if crate::types::written_as_url(t) {
+) -> Command {
+    let target = target.map(str::trim).filter(|t| !t.is_empty()).map(|t| {
+        if crate::types::written_as_url(t) {
             crate::http::redact::without_credentials(t)
         } else {
             t.to_owned()
-        };
-        words.push(' ');
-        words.push_str(&crate::dry_run::shell_word(&t));
-    }
-    command(&words, host, repo)
+        }
+    });
+    let operands: Vec<&str> = target.iter().map(String::as_str).collect();
+    command_with(&format!("ci {verb}"), &operands, host, repo)
 }
 
 /// [`command`] on the instance the command ran against ([`RequestCtx::instance`]), or on
 /// `fallback` — the host the error itself names — until that is known.
 fn here(ctx: &RequestCtx, fallback: Option<&str>, words: &str, repo: Option<&RepoSlug>) -> String {
-    command(words, ctx.instance.as_deref().or(fallback), repo)
+    here_command(ctx, fallback, words, repo).to_string()
+}
+
+/// [`here`] kept in parts, for a remedy that adds a flag to it.
+fn here_command(
+    ctx: &RequestCtx,
+    fallback: Option<&str>,
+    words: &str,
+    repo: Option<&RepoSlug>,
+) -> Command {
+    command_with(words, &[], ctx.instance.as_deref().or(fallback), repo)
 }
 
 /// The host and repository a variant that carries its own `-R` decision names: its repository's
@@ -899,7 +1098,7 @@ fn list_command(
         Resource::Team => {
             return match org {
                 Some(org) => {
-                    here(ctx, None, &format!("team list {}", crate::dry_run::shell_word(org)), None)
+                    command_with("team list", &[org], ctx.instance.as_deref(), None).to_string()
                 }
                 None => here(ctx, None, "org list", None),
             };
@@ -1499,13 +1698,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "specify a repository or run the command from a Git checkout.",
             ))
-            .todo(Line::step(1, format!("{} -R owner/name", here(ctx, None, "<command>", None))).and_text("  (name it explicitly)"))
+            .todo(Line::step(1, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (name it explicitly)"))
             .todo(Line::text("2. or cd into a clone and try again"))
             .todo(Line::note("GEA_REPO=owner/name works too, for a shell session or a CI job.")),
 
         RepoNotResolved { tried } => attempts(a, tried)
             .todo(Line::text("specify a repository or save a default for this checkout."))
-            .todo(Line::step(1, format!("{} -R owner/name", here(ctx, None, "<command>", None))))
+            .todo(Line::step(1, here_command(ctx, None, "<command>", None).flag("-R owner/name")))
             .todo(Line::step(2, "gea repo set-default").and_text("  (remember it for this checkout)"))
             .todo(Line::note("-R also accepts host/owner/name and a full URL.")),
 
@@ -1519,7 +1718,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "choose which remote repository to use.",
             ))
             .todo(Line::step(1, "gea repo set-default").and_text("  (save the choice in Git config)"))
-            .todo(Line::step(2, format!("{} -R owner/name", here(ctx, None, "<command>", None))).and_text("  (choose for one command)"))
+            .todo(Line::step(2, here_command(ctx, None, "<command>", None).flag("-R owner/name")).and_text("  (choose for one command)"))
         }
 
         RemoteHostUnknown { remote, host } => a
@@ -1708,11 +1907,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 named => a.todo(Line::text("reads still work: ").and_cmd(
                     match named.parse::<RepoSlug>() {
                         Ok(s) => here(ctx, host, "issue list", Some(&s)),
-                        Err(_) => format!(
-                            "{} -R {}",
-                            here(ctx, host, "issue list", None),
-                            crate::dry_run::shell_word(named)
-                        ),
+                        Err(_) => here_command(ctx, host, "issue list", None)
+                            .flag_value("-R", named)
+                            .to_string(),
                     },
                 )),
             }
@@ -1753,7 +1950,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, command(&format!("pr checks {pr}"), host, slug)).and_text("  (run it again in a minute)"))
             .todo(
                 Line::text("2. or enable automatic merge: ")
-                    .and_cmd(format!("{} --auto", command(&format!("pr merge {pr}"), host, slug)))
+                    .and_cmd(command_with(&format!("pr merge {pr}"), &[], host, slug).flag("--auto"))
                     .hang(3),
             )
             .todo(Line::note(
@@ -1794,7 +1991,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 )
             };
             a.todo(
-                Line::step(2, format!("{} --web", command(&format!("pr checks {pr}"), host, slug)))
+                Line::step(2, command_with(&format!("pr checks {pr}"), &[], host, slug).flag("--web"))
                     .and_text("  (the same checks in a browser)"),
             )
             .todo(Line::note(
@@ -1819,7 +2016,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "inspect the workflow logs to find the cause.",
             ))
             .todo(
-                Line::step(1, format!("{} --log-failed", command(&format!("run view {run}"), host, slug)))
+                Line::step(1, command_with(&format!("run view {run}"), &[], host, slug).flag("--log-failed"))
                     .and_text("  (only the steps that failed)"),
             )
             .todo(
@@ -1858,7 +2055,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     a = a.todo(Line::text(format!("{} (run {}) {why}.", run.workflow, run.id)));
                 }
                 a.todo(
-                    Line::step(1, format!("{} --all", ci("logs")))
+                    Line::step(1, ci("logs").flag("--all"))
                         .and_text("  (every job's log)"),
                 )
             } else {
@@ -1921,7 +2118,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ));
             }
             a.todo(
-                Line::step(1, format!("{} --appear-timeout 300", ci("watch")))
+                Line::step(1, ci("watch").flag("--appear-timeout 300"))
                     .and_text("  (wait longer for a run to appear)"),
             )
             .todo(Line::note(
@@ -1945,10 +2142,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             let report = "report unexpected pagination behavior to the server or proxy administrator";
             let a = match api_request(ctx) {
                 Some(cmd) => a
-                    .todo(Line::text("1. inspect the response headers: ").and_step(cmd.clone().with_flags("-i")).hang(3))
+                    .todo(Line::text("1. inspect the response headers: ").and_step(cmd.clone().with_api_flags("-i")).hang(3))
                     .todo(
                         Line::text("2. request a limited number of items: ")
-                            .and_step(cmd.with_flags("--paginate --limit 500"))
+                            .and_step(cmd.with_api_flags("--paginate --limit 500"))
                             .hang(3),
                     )
                     .todo(Line::text(format!("3. {report}"))),
@@ -2005,7 +2202,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("body", quoted(body_excerpt))
             .todo(Line::text("inspect the response for details."))
-            .todo(Line::step(1, api_command(ctx).with_flags("-i")).and_text("  (read it, headers included)"))
+            .todo(match api_command(ctx) {
+                // No request to read: the repository it was about, whose `repo view` shows no
+                // headers.
+                view @ Step::Gea(_) => Line::step(1, view),
+                read => Line::step(1, read.with_api_flags("-i")).and_text("  (read it, headers included)"),
+            })
             .todo(
                 Line::text(
                     "2. check the server and reverse proxy logs",
@@ -3808,6 +4010,20 @@ mod tests {
         assert!(text.contains("gea api repos/o/r -i"), "{text}");
     }
 
+    /// Bug this prevents: an unexpected status with no request to read back suggesting
+    /// `gea repo view o/r -i`, a flag `repo view` does not take. `-i` goes on a `gea api` read
+    /// alone.
+    #[test]
+    fn i_is_added_to_a_gea_api_read_and_never_to_repo_view() {
+        let unsent = RequestCtx { path: None, method: None, status: None, ..ctx() };
+        let kind = || ErrorKind::UnexpectedStatus { status: 418, body_excerpt: String::new() };
+        let text = render(&Error::new(kind()).with_ctx(unsent), Color::Never);
+        assert!(text.contains("repo view"), "{text}");
+        assert!(!text.contains(" -i"), "{text}");
+        let text = render(&Error::new(kind()).with_ctx(ctx()), Color::Never);
+        assert!(text.contains("gea api repos/perf3ct/gea/issues -i"), "{text}");
+    }
+
     /// The porcelain shape: the command already knew the state, so there is no server message and
     /// the headline says the state outright.
     #[test]
@@ -4038,6 +4254,77 @@ mod tests {
         assert!(!out.contains(" -R "), "{out}");
         assert!(!out.contains("--workflow names"), "{out}");
         insta::assert_snapshot!(out);
+    }
+
+    /// Bug this prevents: a flag the advice adds to `gea ci logs`/`gea ci watch` (`--all`,
+    /// `--appear-timeout 300`) printed after the `--` that ends the flags before a target that
+    /// starts with `-`, where it reads as one more operand. The flag stays before `--`.
+    #[test]
+    fn a_flag_the_ci_advice_adds_stays_before_the_double_dash() {
+        let sha: crate::types::CommitSha =
+            "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id");
+        let repo = Some(RepoRef { host: Some("h.example".into()), slug: RepoSlug::new("o", "r") });
+        let failed = snap(
+            ErrorKind::CiFailed {
+                repo: repo.clone(),
+                target: Some("-wip".into()),
+                sha: sha.clone(),
+                failed: vec![
+                    FailedRun::new(6446, "odd.yml", "stale", vec![], None)
+                        .unreadable("finished with the conclusion \"stale\", which is not a pass"),
+                ],
+            },
+            RequestCtx::default(),
+        );
+        assert!(failed.contains("gea ci logs --host h.example -R o/r --all -- -wip"), "{failed}");
+        let none = snap(
+            ErrorKind::CiNoRuns { repo, target: Some("-wip".into()), sha, workflow: None },
+            RequestCtx::default(),
+        );
+        assert!(
+            none.contains("gea ci watch --host h.example -R o/r --appear-timeout 300 -- -wip"),
+            "{none}"
+        );
+    }
+
+    /// A [`Command`] keeps its flags before the `--` that ends them and its operands after it, so
+    /// a flag or a host added later never lands among the operands, and an operand that itself
+    /// contains ` -- ` stays one quoted word.
+    #[test]
+    fn a_command_keeps_flags_before_its_operands() {
+        let slug = RepoSlug::new("o", "r");
+        let dashed = command_with("ci logs", &["-wip"], None, Some(&slug))
+            .flag("--all")
+            .with_host("h.example");
+        assert_eq!(dashed.to_string(), "gea ci logs --host h.example -R o/r --all -- -wip");
+        let quoted = command_with("release view", &["v1 -- beta"], None, None).with_host("h");
+        assert_eq!(quoted.to_string(), "gea release view 'v1 -- beta' --host h");
+        assert!(quoted.has_host());
+        assert_eq!(
+            quoted.clone().with_host("other").to_string(),
+            "gea release view 'v1 -- beta' --host other"
+        );
+        let flags = Command::new("run view 6442").flags(["--log-failed", "--verbose"]);
+        assert_eq!(flags.to_string(), "gea run view 6442 --log-failed --verbose");
+        assert!(!flags.has_host());
+    }
+
+    /// Bug this prevents: a hint carrying a value the user named as `--head -x`, which a pasted
+    /// command reads as `--head` with no value and a flag `-x`. A value that starts with `-` is
+    /// joined to its flag with `=`; any value is quoted where a shell would split it.
+    #[test]
+    fn a_flag_value_that_starts_with_a_dash_is_joined_to_its_flag() {
+        let at = |value: &str| {
+            command_with("pr list", &[], Some("h"), None).flag_value("--head", value).to_string()
+        };
+        assert_eq!(at("feature"), "gea pr list --host h --head feature");
+        assert_eq!(at("a b"), "gea pr list --host h --head 'a b'");
+        assert_eq!(at("-x"), "gea pr list --host h --head=-x");
+        assert_eq!(at("-x y"), "gea pr list --host h --head='-x y'");
+        assert_eq!(at(""), "gea pr list --host h --head ''");
+        // Before the `--` that ends the flags, like any flag.
+        let dashed = command_with("ci", &["-wip"], None, None).flag_value("-R", "-o/r");
+        assert_eq!(dashed.to_string(), "gea ci -R=-o/r -- -wip");
     }
 
     /// Every line of git's stderr survives, one physical line each.
@@ -4494,8 +4781,52 @@ mod tests {
                 "gea ci logs main --host 'bücher.example:3000' -R o/r",
             ),
         ] {
-            assert_eq!(ci_command("logs", Some("main"), host, repo), want, "{host:?} {repo:?}");
+            assert_eq!(
+                ci_command("logs", Some("main"), host, repo).to_string(),
+                want,
+                "{host:?} {repo:?}"
+            );
         }
+    }
+
+    /// Bug this prevents: an operand the user named that starts with `-` (a milestone `-rc1`, a
+    /// branch `-wip`) read as a flag when the printed command is pasted. `--host` and `-R` then
+    /// come first and `--` ends the flags; an ordinary operand keeps its place before them.
+    #[test]
+    fn an_operand_that_looks_like_a_flag_follows_a_double_dash() {
+        let slug = RepoSlug::new("o", "r");
+        let host = Some("h.example");
+        assert_eq!(
+            command_with("milestone view", &["-rc1"], host, Some(&slug)).to_string(),
+            "gea milestone view --host h.example -R o/r -- -rc1"
+        );
+        assert_eq!(
+            command_with("package view", &["web", "-rc 1"], None, None).to_string(),
+            "gea package view -- web '-rc 1'"
+        );
+        assert_eq!(
+            command_with("package view", &["web", "1.0"], host, None).to_string(),
+            "gea package view web 1.0 --host h.example"
+        );
+        assert_eq!(
+            command_with("repo view", &[], host, None).to_string(),
+            command("repo view", host, None)
+        );
+        assert_eq!(
+            ci_command("logs", Some("-wip"), host, Some(&slug)).to_string(),
+            "gea ci logs --host h.example -R o/r -- -wip"
+        );
+    }
+
+    /// A host spelled by its address is so spelled in every printed `--host`, and only that host.
+    #[test]
+    fn a_host_spelled_by_its_address_is_printed_so() {
+        spell_host_as("h.example:3000", "http://h.example:3000");
+        assert_eq!(
+            command("repo view", Some("h.example:3000"), None),
+            "gea repo view --host http://h.example:3000"
+        );
+        assert_eq!(command("repo view", Some("h.example"), None), "gea repo view --host h.example");
     }
 
     /// Commands that reach no instance, or name the one they mean themselves, and so carry no
@@ -4564,16 +4895,18 @@ mod tests {
             path: Some("/api/v1/repos/o/r/issues?state=all&page=2".into()),
             ..ctx
         };
+        let api = |ctx: &RequestCtx| match api_request(ctx) {
+            Some(Step::Api(c)) => Some(c.to_string()),
+            _ => None,
+        };
         assert_eq!(
-            api_request(&ctx),
-            Some(Step::Api(
-                "gea api 'repos/o/r/issues?state=all&page=2' --host 'bücher.example:3000'".into()
-            ))
+            api(&ctx).as_deref(),
+            Some("gea api 'repos/o/r/issues?state=all&page=2' --host 'bücher.example:3000'")
         );
         // Not known yet: as it was.
         assert_eq!(
-            api_request(&RequestCtx { instance: None, ..ctx }),
-            Some(Step::Api("gea api 'repos/o/r/issues?state=all&page=2'".into()))
+            api(&RequestCtx { instance: None, ..ctx }).as_deref(),
+            Some("gea api 'repos/o/r/issues?state=all&page=2'")
         );
     }
 
@@ -4733,7 +5066,7 @@ mod tests {
         };
         assert_eq!(api_rel(&api), Some("repos/api/v1/issues"));
         assert!(
-            matches!(api_request(&api), Some(Step::Api(ref s)) if s.contains("api repos/api/v1/issues")),
+            matches!(api_request(&api), Some(Step::Api(ref s)) if s.to_string().contains("api repos/api/v1/issues")),
             "{:?}",
             api_request(&api)
         );

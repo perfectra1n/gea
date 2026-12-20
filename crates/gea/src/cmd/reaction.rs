@@ -26,11 +26,10 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{EditReactionOption, Reaction};
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
 
-use crate::cmd::support::{self, Emit, Json};
+use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -109,20 +108,13 @@ impl On {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List(_) => OP_LIST,
-        Cmd::Add(_) => OP_ONE,
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
+        Cmd::Add(_) => FieldTable::Op(OP_ONE),
         // `remove` answers 200 with no body worth selecting.
-        Cmd::Remove(_) => "",
+        Cmd::Remove(_) => FieldTable::Ignored,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     let on = match &args.command {
         Cmd::List(t) => On::resolve(t)?,
@@ -133,19 +125,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
-        let mut stdout = std::io::stdout().lock();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(_) => {
-                let (items, total) = list(&api, &slug, on, globals).await?;
-                emit.many(&items, total, "reactions", |table, items| {
+                let listed = list(&api, &slug, on, globals).await?;
+                let shown = listed.counted("reactions");
+                let items = listed.items;
+                emit.list(&items, shown, |table| {
                     table.headers(["REACTION", "USER", "WHEN"]);
-                    for r in items {
+                    for r in &items {
                         table.row([
                             r.content.clone(),
                             r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                            r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                            support::render::rfc3339(r.created_at.as_ref()),
                         ]);
                     }
                 })
@@ -171,45 +164,31 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     })
 }
 
-/// `--paginate` only exists for the issue route: the comment route is not paginated in the API,
-/// which is why there is no `get_comment_reactions_page` to call.
+/// The comment route is not paginated in the API (there is no `get_comment_reactions_page`), so
+/// its one answer is the whole collection, narrowed to the window here.
 async fn list(
     api: &Api,
     slug: &RepoSlug,
     on: On,
     globals: &GlobalOpts,
-) -> Result<(Vec<Reaction>, Option<u64>)> {
+) -> Result<support::Fetched<Reaction>> {
     match on {
         On::Issue(index) => {
-            let cap = support::item_cap(globals);
             let q = gitea_client::query::IssueGetIssueReactionsQuery::default();
-            if globals.paginate {
-                let items = support::drain(
-                    api.issue().get_issue_reactions(&slug.owner, &slug.name, index.get(), &q),
-                    cap,
-                )
-                .await?;
-                let n = items.len() as u64;
-                Ok((items, Some(n)))
-            } else {
-                let (items, info) = api
-                    .issue()
-                    .get_issue_reactions_page(
-                        &slug.owner,
-                        &slug.name,
-                        index.get(),
-                        &q,
-                        Paging { limit: cap, per_page: None },
-                    )
-                    .await?;
-                Ok((items, info.total_count))
-            }
+            let ops = api.issue();
+            let (owner, name, index) = (&slug.owner, &slug.name, index.get());
+            support::fetch(globals, None, ops.get_issue_reactions(owner, name, index, &q), |p| {
+                ops.get_issue_reactions_page(owner, name, index, &q, p)
+            })
+            .await
         }
         On::Comment(id) => {
-            let items =
+            let mut items =
                 api.issue().get_comment_reactions(&slug.owner, &slug.name, id.get()).await?;
-            let n = items.len() as u64;
-            Ok((items, Some(n)))
+            let total = Some(items.len() as u64);
+            let window = support::Window::new(None, globals);
+            window.apply_vec(&mut items);
+            Ok(support::Fetched { items, total, window })
         }
     }
 }
@@ -291,7 +270,7 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/repos/acme/widget/issues/7/reactions",
-            Canned::json(200, "[]"),
+            testing::one_page("[]"),
         );
         let fake = testing::on(
             fake,
@@ -320,9 +299,7 @@ mod tests {
         remove(&api, &slug(), On::Issue(IssueIndex::new(7)), &body).await.unwrap();
         remove(&api, &slug(), On::Comment(CommentId::new(7)), &body).await.unwrap();
 
-        let seen: Vec<String> =
-            fake.calls().into_iter().map(|c| format!("{} {}", c.method.as_str(), c.path)).collect();
-        insta::assert_snapshot!(seen.join("\n"));
+        insta::assert_snapshot!(testing::requests(&fake).join("\n"));
     }
 
     /// Bug this prevents: a bare positional target, or defaulting to one of the two, which would
@@ -361,19 +338,77 @@ mod tests {
                 {"content":"rocket","user":{"login":"grace"},"created_at":"2024-05-02T11:30:00Z"}]"#,
         )
         .unwrap();
-        let out =
-            testing::captured(&GlobalOpts::default(), None, &crate::output::Term::tty(60), |e| {
-                e.many(&items, Some(2), "reactions", |table, items| {
-                    table.headers(["REACTION", "USER", "WHEN"]);
-                    for r in items {
-                        table.row([
-                            r.content.clone(),
-                            r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                            r.created_at.as_ref().map(ToString::to_string).unwrap_or_default(),
-                        ]);
-                    }
-                })
-            });
+        let out = testing::emitted(
+            &GlobalOpts::default(),
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::tty(60),
+            |e| {
+                e.list(
+                    &items,
+                    crate::cmd::support::Shown::counted("reactions").total(Some(2)),
+                    |table| {
+                        table.headers(["REACTION", "USER", "WHEN"]);
+                        for r in &items {
+                            table.row([
+                                r.content.clone(),
+                                r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                                support::render::rfc3339(r.created_at.as_ref()),
+                            ]);
+                        }
+                    },
+                )
+            },
+        );
         insta::assert_snapshot!(out);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const REACTIONS: &str = r#"[{"content":"+1","user":{"id":1,"login":"ada"}},{"content":"heart","user":{"id":2,"login":"bo"}}]"#;
+    const ONE: &str = r#"{"content":"+1","user":{"id":1,"login":"ada"}}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/4/reactions",
+            t::one_page(REACTIONS),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/issues/comments/9/reactions", t::one_page("[]"));
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/o/r/issues/4/reactions", Canned::json(201, ONE));
+        let fake =
+            t::on(fake, "DELETE", "/api/v1/repos/o/r/issues/4/reactions", Canned::json(200, "{}"));
+
+        let runs: [&[&str]; 10] = [
+            &["reaction", "list", "--issue", "4"],
+            &["reaction", "list", "--issue", "4", "--json", "content"],
+            &["reaction", "list", "--issue", "4", "--jq", ".[].content"],
+            &["reaction", "list", "--issue", "4", "--json"],
+            &["reaction", "list", "--comment", "9"],
+            &["reaction", "list", "--comment", "9", "--json", "content"],
+            &["reaction", "add", "+1", "--issue", "4"],
+            &["reaction", "add", "+1", "--issue", "4", "--json", "content"],
+            &["reaction", "remove", "+1", "--issue", "4"],
+            &["reaction", "remove", "+1", "--issue", "4", "--json", "content"],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) =
+            t::printed_and_saved(&["reaction", "list", "--issue", "4"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

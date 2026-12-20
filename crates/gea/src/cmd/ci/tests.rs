@@ -180,13 +180,13 @@ fn every_subcommand_describes_itself() {
 /// none, and say so before any request.
 #[test]
 fn json_fields_are_the_run_table_for_status_only() {
-    assert!(matches!(fields_for(None), Fields::Op("GetWorkflowRun")));
+    assert!(matches!(fields_for(None), FieldTable::Op("GetWorkflowRun")));
     let status = Cmd::Status(StatusArgs::default());
-    assert!(matches!(fields_for(Some(&status)), Fields::Op("GetWorkflowRun")));
+    assert!(matches!(fields_for(Some(&status)), FieldTable::Op("GetWorkflowRun")));
     for cmd in [Cmd::Logs(LogsArgs::default()), Cmd::Rerun(RerunArgs::default())] {
-        assert!(matches!(fields_for(Some(&cmd)), Fields::None));
-        let err = emit::discover(&testing::json_globals(""), fields_for(Some(&cmd))).unwrap_err();
-        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(fields_for(Some(&cmd)), FieldTable::None(_) | FieldTable::Prose(_)));
+        let err = Emit::prepare(&testing::json_globals(""), fields_for(Some(&cmd))).err();
+        assert_eq!(err.map(|e| e.exit_code()), Some(2));
     }
 }
 
@@ -508,16 +508,9 @@ fn status_human_output_for_a_commit_with_no_runs() {
 }
 
 fn json_of(selected: &[&ActionWorkflowRun], fields: &str) -> String {
-    let mut buf = Vec::new();
-    emit::list_to(
-        &mut buf,
-        &testing::term(),
-        &testing::json_globals(fields),
-        listing(selected).unwrap(),
-        |_| {},
-    )
-    .unwrap();
-    String::from_utf8(buf).unwrap()
+    testing::emitted(&testing::json_globals(fields), RUN_FIELDS, &testing::term(), |e| {
+        e.json(selected)
+    })
 }
 
 #[test]
@@ -1279,5 +1272,72 @@ fn logs_names_run_view_with_the_repository_it_was_given() {
         let repo = repo_flag(&resolved, globals, FollowUp::Run);
         let said = logs::nothing_to_print(&resolved, &selected, false, repo.as_ref());
         assert!(said.contains(want), "{target:?} {}: {said}", resolved.host);
+    }
+}
+
+// ------------------------------------------------------------------------- output contract
+
+/// Every leaf, run whole: human (piped), `--json <fields>`, `--jq`, bare `--json`, the log text,
+/// and the leaves that print no document.
+#[test]
+fn every_leaf_in_every_output_mode() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let fake =
+        on(fake, "GET", "/api/v1/repos/o/r/actions/jobs/11/logs", Canned::text(200, "boom\n"));
+    let fake = on(fake, "POST", &format!("{RUNS}/6442/rerun-failed-jobs"), testing::empty());
+    let fake = Arc::new(fake);
+
+    let argv: [&[&str]; 13] = [
+        &["ci", SHA],
+        &["ci", SHA, "--json", "id,conclusion"],
+        &["ci", "status", SHA, "--jq", ".[].id"],
+        &["ci", "--json"],
+        &["ci", SHA, "--workflow", "nope.yml", "--json", "id"],
+        &["ci", "logs", SHA],
+        &["ci", "logs", SHA, "--json"],
+        &["ci", "logs", SHA, "--jq", "."],
+        &["ci", "rerun", SHA],
+        &["ci", "rerun", SHA, "--json", "id"],
+        &["ci", "rerun", SHA, "--jq", "."],
+        &["ci", "watch", SHA],
+        &["ci", "watch", SHA, "--jq", ".[].id"],
+    ];
+    insta::assert_snapshot!(testing::output_report(&argv, &fake, testing::checkout));
+}
+
+/// Bug this prevents: `gea ci logs` for a commit with no matching run leaving an earlier run's
+/// logs in `--output`'s file, read by a script as this commit's.
+#[test]
+fn logs_with_no_run_replace_an_old_output_file() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let argv = ["ci", "logs", SHA, "--workflow", "nope.yml"];
+    assert_eq!(testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout), "");
+}
+
+/// Bug this prevents: `gea ci logs` for a commit where nothing failed leaving an earlier run's
+/// logs in `--output`'s file, read by a script as this commit's.
+#[test]
+fn logs_with_nothing_failed_replace_an_old_output_file() {
+    let runs = runs_body(&logs_runs());
+    let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+    let argv = ["ci", "logs", SHA, "--workflow", "release.yml"];
+    assert_eq!(testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout), "");
+}
+
+/// Bug this prevents: `gea ci rerun` with no run to look at, or no run that failed, leaving an
+/// earlier rerun's `next:` line in `--output`'s file.
+#[test]
+fn rerun_with_nothing_to_rerun_replaces_an_old_output_file() {
+    for workflow in ["nope.yml", "release.yml"] {
+        let runs = runs_body(&logs_runs());
+        let fake = on_fn(two_workflows(), "GET", RUNS, move |call| testing::paged(call, &runs));
+        let argv = ["ci", "rerun", SHA, "--workflow", workflow];
+        assert_eq!(
+            testing::saved_over_stale(&argv, &Arc::new(fake), testing::checkout),
+            "",
+            "{workflow}"
+        );
     }
 }

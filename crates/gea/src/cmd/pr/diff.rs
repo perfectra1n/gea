@@ -18,15 +18,13 @@
 //! name, which clap answers with a panic. So `gea pr diff --color never` works, and there is no
 //! per-command flag to keep in step with it.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
@@ -66,52 +64,48 @@ pub struct Args {
     pub allow_escape_sequences: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
-        if args.name_only {
-            let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
-            let mut stream = api.repo().get_pull_request_files(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                &query,
-            );
-            let mut out = std::io::stdout().lock();
-            while let Some(item) = stream.next().await {
-                let file = item?;
-                // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
-                // and this is the path that would otherwise print it raw.
-                writeln!(out, "{}", sanitize(&file.filename, args.allow_escape_sequences))?;
-            }
-            out.flush()?;
-            return Ok(());
+    if args.name_only {
+        // Opened before the first name: a pull request that changes no file still replaces
+        // `--output`'s file with its empty list.
+        emit.nothing()?;
+        let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
+        let mut stream = api.repo().get_pull_request_files(
+            &found.slug.owner,
+            &found.slug.name,
+            found.index(),
+            &query,
+        );
+        while let Some(item) = stream.next().await {
+            let file = item?;
+            // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
+            // and this is the path that would otherwise print it raw.
+            emit.line(&sanitize(&file.filename, args.allow_escape_sequences))?;
         }
+        return Ok(());
+    }
 
-        let mut query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
-        if args.binary {
-            query = query.with_binary(true);
-        }
-        let kind = if args.patch { "patch" } else { "diff" };
-        let text = api
-            .repo()
-            .download_pull_diff_or_patch(
-                &found.slug.owner,
-                &found.slug.name,
-                found.index(),
-                kind,
-                &query,
-            )
-            .await?;
+    let mut query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
+    if args.binary {
+        query = query.with_binary(true);
+    }
+    let kind = if args.patch { "patch" } else { "diff" };
+    let text = api
+        .repo()
+        .download_pull_diff_or_patch(
+            &found.slug.owner,
+            &found.slug.name,
+            found.index(),
+            kind,
+            &query,
+        )
+        .await?;
 
-        let mut out = std::io::stdout().lock();
-        out.write_all(render(&text, rt.term(), args.allow_escape_sequences).as_bytes())?;
-        out.flush()?;
-        Ok(())
-    })
+    let drawn = *emit.term();
+    emit.text(&render(&text, &drawn, args.allow_escape_sequences))
 }
 
 /// Sanitise, then colourise if colour is on.

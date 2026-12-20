@@ -64,12 +64,11 @@ use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateHookOption, CreateHookOptionType, EditHookOption, Hook};
 use gitea_core::error::Result;
-use gitea_core::http::Paging;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::HookId;
 
 use crate::args::{HookContentType, OwnerScope, YesArg, open_enum};
-use crate::cmd::support::{self, Compare, Emit, Json, SetEdit};
+use crate::cmd::support::{self, Compare, Emit, FieldTable, Prepared, SetEdit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -256,20 +255,13 @@ impl Scope {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let op = match &args.command {
-        Cmd::List(_) => OP_LIST,
-        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => OP_ONE,
+    let table = match &args.command {
+        Cmd::List(_) => FieldTable::Op(OP_LIST),
+        Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op(OP_ONE),
         // `delete` and `test` answer 204, so there is nothing to select.
-        Cmd::Delete(_) | Cmd::Test(_) => "",
+        Cmd::Delete(_) | Cmd::Test(_) => FieldTable::Ignored,
     };
-    let fields = if op.is_empty() {
-        None
-    } else {
-        match Json::resolve(globals, op)? {
-            Json::Listed => return Ok(()),
-            Json::Fields(f) => f,
-        }
-    };
+    let Prepared::Ready(emit) = Emit::prepare(globals, table)? else { return Ok(()) };
 
     // Parsed before the runtime exists, so `-f nonsense` or a contradictory `--add-event` /
     // `--remove-event` pair is a usage error rather than "no Gitea host is set up yet".
@@ -285,8 +277,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
-        let mut stdout = std::io::stdout().lock();
-        let mut emit = Emit::new(globals, fields, rt.term(), &mut stdout)?;
+        let mut emit = emit.bind(rt.term());
 
         match &args.command {
             Cmd::List(a) => {
@@ -321,10 +312,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Delete(a) => {
                 let target = a.scope.resolve(&rt, globals)?;
-                support::confirm_term(
-                    emit.term(),
-                    a.yes.given(),
-                    &format!("delete webhook {} on {}", a.id, target),
+                support::confirm(
+                    a.yes,
+                    support::Action::Fragment(&format!("delete webhook {} on {}", a.id, target)),
                 )?;
                 delete(&api, &target, a.id).await?;
                 emit.done(&format!("deleted webhook {}", a.id));
@@ -349,60 +339,43 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 // --------------------------------------------------------------------------------- the calls
 
-async fn list(
-    api: &Api,
-    target: &OwnerScope,
-    globals: &GlobalOpts,
-    emit: &mut Emit<'_>,
-) -> Result<()> {
-    let cap = support::item_cap(globals);
-    let (hooks, total) = if globals.paginate {
-        let hooks = match target {
-            OwnerScope::Repo(RepoSlug { owner, name }) => {
-                let q = gitea_client::query::RepoListHooksQuery::default();
-                support::drain(api.repo().list_hooks(owner, name, &q), cap).await?
-            }
-            OwnerScope::Org(org) => {
-                let q = gitea_client::query::OrgListHooksQuery::default();
-                support::drain(api.org().list_hooks(org, &q), cap).await?
-            }
-            OwnerScope::Me => {
-                let q = gitea_client::query::UserListHooksQuery::default();
-                support::drain(api.user().list_hooks(&q), cap).await?
-            }
-            OwnerScope::Global => {
-                let q = gitea_client::query::AdminListHooksQuery::default();
-                support::drain(api.admin().list_hooks(&q), cap).await?
-            }
-        };
-        let n = hooks.len() as u64;
-        (hooks, Some(n))
-    } else {
-        let paging = Paging { limit: cap, per_page: None };
-        let (hooks, info) = match target {
-            OwnerScope::Repo(RepoSlug { owner, name }) => {
-                let q = gitea_client::query::RepoListHooksQuery::default();
-                api.repo().list_hooks_page(owner, name, &q, paging).await?
-            }
-            OwnerScope::Org(org) => {
-                let q = gitea_client::query::OrgListHooksQuery::default();
-                api.org().list_hooks_page(org, &q, paging).await?
-            }
-            OwnerScope::Me => {
-                let q = gitea_client::query::UserListHooksQuery::default();
-                api.user().list_hooks_page(&q, paging).await?
-            }
-            OwnerScope::Global => {
-                let q = gitea_client::query::AdminListHooksQuery::default();
-                api.admin().list_hooks_page(&q, paging).await?
-            }
-        };
-        (hooks, info.total_count)
+async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut Emit) -> Result<()> {
+    let hooks = match target {
+        OwnerScope::Repo(RepoSlug { owner, name }) => {
+            let q = gitea_client::query::RepoListHooksQuery::default();
+            let ops = api.repo();
+            support::fetch(globals, None, ops.list_hooks(owner, name, &q), |p| {
+                ops.list_hooks_page(owner, name, &q, p)
+            })
+            .await?
+        }
+        OwnerScope::Org(org) => {
+            let q = gitea_client::query::OrgListHooksQuery::default();
+            let ops = api.org();
+            support::fetch(globals, None, ops.list_hooks(org, &q), |p| {
+                ops.list_hooks_page(org, &q, p)
+            })
+            .await?
+        }
+        OwnerScope::Me => {
+            let q = gitea_client::query::UserListHooksQuery::default();
+            let ops = api.user();
+            support::fetch(globals, None, ops.list_hooks(&q), |p| ops.list_hooks_page(&q, p))
+                .await?
+        }
+        OwnerScope::Global => {
+            let q = gitea_client::query::AdminListHooksQuery::default();
+            let ops = api.admin();
+            support::fetch(globals, None, ops.list_hooks(&q), |p| ops.list_hooks_page(&q, p))
+                .await?
+        }
     };
 
-    emit.many(&hooks, total, "webhooks", |table, hooks| {
+    let shown = hooks.counted("webhooks");
+    let hooks = hooks.items;
+    emit.list(&hooks, shown, |table| {
         table.headers(["ID", "TYPE", "URL", "EVENTS", "ACTIVE"]);
-        for h in hooks {
+        for h in &hooks {
             table.row([
                 h.id.to_string(),
                 h.r#type.clone(),
@@ -441,7 +414,7 @@ async fn create(
     target: &OwnerScope,
     args: &Create,
     mut config: BTreeMap<String, String>,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     // `-f url=…` loses to `--url`, and both are recorded in the same map, because the server
     // reads exactly one `url` key and silently ignoring the flag would be worse.
@@ -492,7 +465,7 @@ async fn edit(
     auth: AuthChoice,
     ask: impl FnOnce() -> Result<EditAuthorization>,
     config: BTreeMap<String, String>,
-    emit: &mut Emit<'_>,
+    emit: &mut Emit,
 ) -> Result<()> {
     let current = get(api, target, args.id).await?;
     let auth = match auth {
@@ -693,17 +666,21 @@ mod tests {
                 FakeTransport::new(),
                 "GET",
                 path,
-                Canned::json(200, ONE_HOOK),
+                testing::one_page(ONE_HOOK),
             ));
             let api = testing::api(fake.clone());
             let globals = GlobalOpts::default();
-            let mut buf: Vec<u8> = Vec::new();
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let buf = crate::output::capture::Buffer::default();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             list(&api, &target, &globals, &mut emit).await.unwrap();
-            assert_eq!(fake.calls()[0].path, path, "{target:?}");
+            assert_eq!(testing::requests(&fake), [format!("GET {path}")], "{target:?}");
             assert_eq!(
-                String::from_utf8(buf).unwrap(),
+                buf.text(),
                 "4\tgitea\thttps://ci.example/hook\tpush,pull_request\tactive\n"
             );
         }
@@ -732,8 +709,13 @@ mod tests {
             scope: scope(None, false, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         create(&api, &repo_target(), &args, BTreeMap::new(), &mut emit).await.unwrap();
 
         let body: serde_json::Value =
@@ -768,8 +750,13 @@ mod tests {
             scope: scope(None, true, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let config = config_from(&args.field).unwrap();
         create(&api, &OwnerScope::Me, &args, config, &mut emit).await.unwrap();
 
@@ -820,8 +807,13 @@ mod tests {
             scope: scope(None, false, false),
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let clear = AuthChoice::Decided(EditAuthorization::Clear);
         edit(&api, &repo_target(), &args, clear, never_asked, BTreeMap::new(), &mut emit)
             .await
@@ -894,8 +886,13 @@ mod tests {
         let api = testing::api(fake.clone());
         let auth = authorization_for_edit(args, false).expect("an auth choice was given");
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         edit(&api, &repo_target(), args, auth, never_asked, BTreeMap::new(), &mut emit)
             .await
             .unwrap();
@@ -996,8 +993,13 @@ mod tests {
         ));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut emit = Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+        let buf = crate::output::capture::Buffer::default();
+        let mut emit = testing::emit_into(
+            &globals,
+            crate::cmd::support::FieldTable::Ignored,
+            &crate::output::Term::piped(),
+            &buf,
+        );
         let args = url_only_edit(None, false);
         let err = edit(
             &api,
@@ -1026,5 +1028,54 @@ mod tests {
             "{err}"
         );
         assert_eq!(fake.call_count(), 0, "sent {:?}", fake.calls());
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const HOOK: &str = r#"{"id":4,"type":"gitea","config":{"url":"https://ci.test/hook","content_type":"json"},"events":["push"],"active":true}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty list, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let list = format!("[{HOOK}]");
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/hooks", t::one_page(&list));
+        let fake = t::on(fake, "GET", "/api/v1/orgs/acme/hooks", t::one_page("[]"));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK));
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/hooks", Canned::json(201, HOOK));
+        let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/hooks/4", Canned::json(200, HOOK));
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/hooks/4", t::empty());
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/hooks/4/tests", t::empty());
+
+        let runs: [&[&str]; 15] = [
+            &["webhook", "list"],
+            &["webhook", "list", "--json", "id,active"],
+            &["webhook", "list", "--jq", ".[].config.url"],
+            &["webhook", "list", "--json"],
+            &["webhook", "list", "--org", "acme"],
+            &["webhook", "list", "--org", "acme", "--json", "id"],
+            &["webhook", "view", "4"],
+            &["webhook", "view", "4", "--json", "events"],
+            &["webhook", "create", "--url", "https://ci.test/hook"],
+            &["webhook", "create", "--url", "https://ci.test/hook", "--jq", ".id"],
+            &["webhook", "edit", "4", "--url", "https://ci.test/hook", "--clear-authorization"],
+            &["webhook", "edit", "4", "--clear-authorization", "--json", "id"],
+            &["webhook", "delete", "4", "--yes"],
+            &["webhook", "delete", "4", "--yes", "--json", "id"],
+            &["webhook", "test", "4", "--jq", "."],
+        ];
+        let fake = Arc::new(fake);
+        insta::assert_snapshot!(t::output_report(&runs, &fake, t::checkout));
+
+        // `--output` gets what stdout would have, and stdout gets nothing.
+        let (printed, saved) = t::printed_and_saved(&["webhook", "view", "4"], &fake, t::checkout);
+        assert_eq!(printed, saved);
+        assert!(!saved.is_empty());
     }
 }

@@ -1,0 +1,96 @@
+---
+source: crates/gea/src/cmd/team.rs
+assertion_line: 840
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea team list acme
+3	core	write	repo.code		Maintainers
+-> ok
+
+$ gea team list acme --json id,name
+[{"id":3,"name":"core"}]
+-> ok
+
+$ gea team list acme --jq .[].name
+core
+-> ok
+
+$ gea team list acme --json
+can_create_org_repo
+description
+id
+includes_all_repositories
+name
+organization
+permission
+units
+units_map
+visibility
+-> ok
+
+$ gea team list empty
+-> ok
+
+$ gea team list empty --json id
+[]
+-> ok
+
+$ gea team view acme core
+name	core
+id	3
+description	Maintainers
+permission	write
+units	repo.code
+all repositories	no
+can create repos	yes
+unit repo.code	write
+unit repo.wiki	none
+-> ok
+
+$ gea team view acme core --json name,permission
+{"name":"core","permission":"write"}
+-> ok
+
+$ gea team create acme core --jq .id
+3
+-> ok
+
+$ gea team edit acme core -d Maintainers
+name	core
+id	3
+description	Maintainers
+permission	write
+units	repo.code
+all repositories	no
+can create repos	yes
+unit repo.code	write
+unit repo.wiki	none
+-> ok
+
+$ gea team delete acme core --yes
+-> ok
+
+$ gea team delete acme core --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ gea team member list acme core
+ada	Ada L	ada@acme.test
+-> ok
+
+$ gea team member list acme core --json login
+[{"login":"ada"}]
+-> ok
+
+$ gea team member add acme core ada
+-> ok
+
+$ gea team member add acme core ada --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+
+$ gea team repo list acme core
+acme/anvil	private	Heavy
+-> ok
+
+$ gea team repo list acme core --jq .[].full_name
+acme/anvil
+-> ok

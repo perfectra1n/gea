@@ -71,25 +71,22 @@ pub struct Args {
     pub merge: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        match &args.destination {
-            Some(dest) => {
-                if args.force {
-                    return Err(usage(
-                        "server-side sync has no force. Remove -f (use --merge to allow a merge \
-                         commit), or sync locally (omit the destination) and push."
-                            .to_owned(),
-                    ));
-                }
-                let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
-                remote_sync(&rt, &api, &slug, args.branch.as_deref(), args.merge).await
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
+    let api = support::api(rt);
+    match &args.destination {
+        Some(dest) => {
+            if args.force {
+                return Err(usage(
+                    "server-side sync has no force. Remove -f (use --merge to allow a merge \
+                     commit), or sync locally (omit the destination) and push."
+                        .to_owned(),
+                ));
             }
-            None => local_sync(&rt, globals, &api, args).await,
+            let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
+            remote_sync(rt, &api, &slug, args.branch.as_deref(), args.merge).await
         }
-    })
+        None => local_sync(rt, globals, &api, args).await,
+    }
 }
 
 // ------------------------------------------------------------------------------ server-side sync

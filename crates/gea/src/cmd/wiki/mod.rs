@@ -24,22 +24,23 @@ pub(crate) mod b64;
 pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
-use futures::StreamExt;
 use gitea_client::Api;
+use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::sha::abbreviate;
 use gitea_model::{CreateWikiPageOptions, WikiPage, WikiPageMetaData};
 
 use crate::args::YesArg;
-use crate::cmd::times::porcelain::{self, BodyOpts, Fields, Machine};
+use crate::cmd::support::BodyOpts;
+use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
-use crate::output::Term;
+use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
-const PAGE_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_WIKI_PAGE);
-const META_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_WIKI_PAGE_META_DATA);
-const COMMIT_FIELDS: Fields = Fields::Generated(gitea_client::fields::FIELDS_WIKI_COMMIT);
+const PAGE_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_WIKI_PAGE);
+const META_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_WIKI_PAGE_META_DATA);
+const COMMIT_FIELDS: FieldTable = FieldTable::Model(gitea_client::fields::FIELDS_WIKI_COMMIT);
 
 const LONG_ABOUT: &str = "\
 Manage wiki pages and revisions.
@@ -104,6 +105,11 @@ pub struct ViewArgs {
     pub meta: bool,
 }
 
+/// `-b`'s help on the wiki's leaves.
+const BODY_HELP: &str = "Body text, inline";
+/// `-e`'s help on the wiki's leaves.
+const EDITOR_HELP: &str = "Compose the body in the editor (see `gea help environment`)";
+
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
 Create a wiki page.
@@ -114,6 +120,13 @@ With -e and no title argument, the editor's first line becomes the title.
   gea wiki create Home -b 'Welcome.'
   gea wiki create 'Release Process' -F release.md
   cat notes.md | gea wiki create Notes -F -")]
+// The page is the whole editor buffer here, not a title and a body, so the shared flags keep the
+// wording this group has always shown.
+#[command(
+    mut_arg("body", |a| a.help(BODY_HELP)),
+    mut_arg("body_file", |a| a.value_name("PATH")),
+    mut_arg("editor", |a| a.help(EDITOR_HELP))
+)]
 pub struct CreateArgs {
     /// Page title
     #[arg(value_name = "TITLE")]
@@ -136,6 +149,13 @@ Renaming without a body option preserves the existing content.
   gea wiki edit Home -b 'Rewritten.'
   gea wiki edit Home -e
   gea wiki edit Home --title 'Start Here'")]
+// The page is the whole editor buffer here, not a title and a body, so the shared flags keep the
+// wording this group has always shown.
+#[command(
+    mut_arg("body", |a| a.help(BODY_HELP)),
+    mut_arg("body_file", |a| a.value_name("PATH")),
+    mut_arg("editor", |a| a.help(EDITOR_HELP))
+)]
 pub struct EditArgs {
     /// Page to change
     #[arg(value_name = "PAGE")]
@@ -179,77 +199,63 @@ pub struct RevisionsArgs {
 }
 
 impl Cmd {
-    fn fields(&self) -> Option<Fields> {
+    fn fields(&self) -> FieldTable {
         match self {
-            Self::List => Some(META_FIELDS),
-            Self::View(a) if a.meta => Some(PAGE_FIELDS),
-            // The point of `view` is the markdown; there is no document to select from, and
-            // saying so is more useful than listing WikiPage's fields for a command that will
-            // not print them.
+            Self::List => META_FIELDS,
+            Self::View(a) if a.meta => PAGE_FIELDS,
+            // The point of `view` is the markdown; there is no document to select from or filter,
+            // and saying so is more useful than listing WikiPage's fields for a command that will
+            // not print them, or than a `--jq` that silently does nothing.
             Self::View(_) => {
-                Some(Fields::None("`wiki view` prints the page's markdown, not a JSON document"))
+                FieldTable::Prose("`wiki view` prints the page's markdown, not a JSON document")
             }
-            Self::Create(_) | Self::Edit(_) => Some(PAGE_FIELDS),
-            Self::Revisions(_) => Some(COMMIT_FIELDS),
-            Self::Delete(_) => None,
+            Self::Create(_) | Self::Edit(_) => PAGE_FIELDS,
+            Self::Revisions(_) => COMMIT_FIELDS,
+            Self::Delete(_) => FieldTable::Ignored,
         }
     }
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if let Some(fields) = args.command.fields()
-        && porcelain::discovery(globals, fields)?
-    {
+    let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
-    }
+    };
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = Api::new(rt.client().clone());
         let slug = rt.repo(globals)?.slug.clone();
+        let mut emit = emit.bind(rt.term());
+        let emit = &mut emit;
         match &args.command {
-            Cmd::List => list(&rt, &api, globals, &slug).await,
-            Cmd::View(a) => view(&rt, &api, globals, &slug, a).await,
-            Cmd::Create(a) => create(&rt, &api, globals, &slug, a).await,
-            Cmd::Edit(a) => edit(&rt, &api, globals, &slug, a).await,
+            Cmd::List => list(&api, globals, &slug, emit).await,
+            Cmd::View(a) => view(&rt, &api, globals, &slug, a, emit).await,
+            Cmd::Create(a) => create(&rt, &api, &slug, a, emit).await,
+            Cmd::Edit(a) => edit(&rt, &api, &slug, a, emit).await,
             Cmd::Delete(a) => delete(&rt, &api, &slug, a).await,
-            Cmd::Revisions(a) => revisions(&rt, &api, globals, &slug, a).await,
+            Cmd::Revisions(a) => revisions(&api, globals, &slug, a, emit).await,
         }
     })
 }
 
 // -------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, api: &Api, globals: &GlobalOpts, slug: &RepoSlug) -> Result<()> {
+async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let query = gitea_client::query::RepoGetWikiPagesQuery::default();
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
-    let mut stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query).take(take);
-    let mut pages: Vec<WikiPageMetaData> = Vec::new();
-    while let Some(item) = stream.next().await {
-        pages.push(item.map_err(|e| explain(e, slug, None))?);
-    }
+    let stream = api.repo().get_wiki_pages(&slug.owner, &slug.name, &query);
+    let pages: Vec<WikiPageMetaData> = support::Window::new(None, globals)
+        .drain(stream)
+        .await
+        .map_err(|e| explain(e, slug, None))?;
 
-    let machine = Machine::compile(globals, META_FIELDS)?;
-    if pages.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            &format!(
-                "{slug} has no wiki pages. `gea wiki create <title> -b <text>` makes the first \
-                 one; if the wiki is switched off entirely, enable it in Settings ▸ Units."
-            ),
-        );
-    }
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&pages)?);
-    }
-
-    porcelain::print(globals, &render_list(rt.term(), &pages))
+    let shown = Shown::counted("wiki pages").when_empty(format!(
+        "{slug} has no wiki pages. `gea wiki create <title> -b <text>` makes the first \
+         one; if the wiki is switched off entirely, enable it in Settings ▸ Units."
+    ));
+    emit.list(&pages, shown, |t| fill_list(t, &pages))
 }
 
 /// The `list` table.
-pub(crate) fn render_list(term: &Term, pages: &[WikiPageMetaData]) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_list(t: &mut Table, pages: &[WikiPageMetaData]) {
     t.headers(["TITLE", "UPDATED", "AUTHOR", "MESSAGE"]);
     for p in pages {
         let (author, when, message) = match &p.last_commit {
@@ -262,12 +268,11 @@ pub(crate) fn render_list(term: &Term, pages: &[WikiPageMetaData]) -> String {
         };
         t.row([
             p.title.clone(),
-            porcelain::dash(&short_date(&when)),
-            porcelain::dash(&author),
-            porcelain::dash(&message),
+            support::render::dash(&short_date(&when)),
+            support::render::dash(&author),
+            support::render::dash(&message),
         ]);
     }
-    porcelain::rendered_table(term, t, "wiki pages", None)
 }
 
 // -------------------------------------------------------------------------------------- view
@@ -278,6 +283,7 @@ async fn view(
     globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &ViewArgs,
+    emit: &mut Emit,
 ) -> Result<()> {
     let page = fetch(api, slug, &args.page).await?;
 
@@ -285,10 +291,7 @@ async fn view(
         // The metadata view is the one place `--json` makes sense on `view`, and it deliberately
         // does *not* include the decoded content: a 400 KB page inside a table cell is not a
         // view, and `gea wiki view <page>` already prints it.
-        if let Some(m) = Machine::compile(globals, PAGE_FIELDS)? {
-            return m.write(globals, rt.term(), porcelain::json_of(&page)?);
-        }
-        return porcelain::print(globals, &render_meta(rt.term(), slug, &page));
+        return emit.one_text(&page, |term| render_meta(term, slug, &page));
     }
 
     let (what, raw) = match (args.sidebar, args.footer) {
@@ -298,18 +301,13 @@ async fn view(
     };
     let content = b64::decode(raw);
     if content.trim().is_empty() {
-        porcelain::note(rt.term(), &format!("{} has no {what} content", page.title));
-        return Ok(());
+        return emit.empty(&format!("{} has no {what} content", page.title));
     }
 
     // Piped: the committed bytes, verbatim, with nothing added. This is the contract that makes
     // `gea wiki view Home > Home.md` produce the file that is in the wiki's git history.
     if !rt.term().tty || globals.output.is_some() {
-        use std::io::Write;
-        let mut out = porcelain::writer(globals)?;
-        out.write_all(content.as_bytes())?;
-        out.flush()?;
-        return Ok(());
+        return emit.text(&content);
     }
 
     let body = render_page(
@@ -318,6 +316,7 @@ async fn view(
         &content,
         page.commit_count,
         !args.sidebar && !args.footer,
+        rt.repo(globals)?,
     );
 
     // A wiki page is the one thing in this wave long enough to want a pager.
@@ -331,13 +330,15 @@ async fn view(
 }
 
 /// The rendered page, for a terminal: an underlined title, the markdown, and a pointer at the
-/// history. Never used when output is piped — that path writes the committed bytes verbatim.
+/// history, which names the wiki of `here` on its instance. Never used when output is piped —
+/// that path writes the committed bytes verbatim.
 pub(crate) fn render_page(
     term: &Term,
     title: &str,
     content: &str,
     commit_count: i64,
     with_title: bool,
+    here: &RepoContext,
 ) -> String {
     let mut body = String::new();
     if with_title {
@@ -347,9 +348,9 @@ pub(crate) fn render_page(
     body.push_str(&markdown::render(content, term));
     if commit_count > 0 {
         body.push_str(&format!(
-            "\n{commit_count} revision{} — `gea wiki revisions {}`\n",
+            "\n{commit_count} revision{} — `{}`\n",
             if commit_count == 1 { "" } else { "s" },
-            shell_word(title)
+            here.command_with("wiki revisions", &[title])
         ));
     }
     body
@@ -367,10 +368,10 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
         let _ = writeln!(o, "title      {}", page.title);
         let _ = writeln!(o, "repository {slug}");
         let _ = writeln!(o, "revisions  {}", page.commit_count);
-        let _ = writeln!(o, "last       {}", porcelain::dash(&date));
-        let _ = writeln!(o, "author     {}", porcelain::dash(&name));
-        let _ = writeln!(o, "commit     {}", porcelain::dash(&sha));
-        let _ = writeln!(o, "url        {}", porcelain::dash(&page.html_url));
+        let _ = writeln!(o, "last       {}", support::render::dash(&date));
+        let _ = writeln!(o, "author     {}", support::render::dash(&name));
+        let _ = writeln!(o, "commit     {}", support::render::dash(&sha));
+        let _ = writeln!(o, "url        {}", support::render::dash(&page.html_url));
         // The decoded length, not the base64 one: `content_base64.len()` is a third larger and
         // would not match what `gea wiki view Home | wc -c` reports.
         let _ = writeln!(o, "bytes      {}", b64::decode(&page.content_base64).len());
@@ -385,9 +386,9 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
 async fn create(
     rt: &Runtime,
     api: &Api,
-    globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &CreateArgs,
+    emit: &mut Emit,
 ) -> Result<()> {
     // `-e` with no title: the first line is the title and the rest is the body, which is the
     // fixed meaning of `-e` in `docs/porcelain-conventions.md`. With a title argument the whole
@@ -395,12 +396,12 @@ async fn create(
     // silently delete a heading.
     let (title, content) = match (&args.title, args.body.editor) {
         (None, true) => {
-            let buffer = porcelain::edit(rt, "", "md")?;
+            let buffer = support::Interact::of(rt).edit("", support::Ext::Markdown)?;
             split_title(&buffer)?
         }
         (Some(t), _) => {
-            let content = args.body.read(rt, "", "md")?.ok_or_else(|| {
-                porcelain::usage(
+            let content = args.body.read(rt, "", support::Ext::Markdown)?.ok_or_else(|| {
+                support::usage(
                     "a new page needs content; pass -b <text>, -F <file> (or -F - for stdin), \
                      or -e to write it in your editor",
                 )
@@ -408,7 +409,7 @@ async fn create(
             (t.clone(), content)
         }
         (None, false) => {
-            return Err(porcelain::usage(
+            return Err(support::usage(
                 "name the page: `gea wiki create <TITLE>`, or use -e and make the first line of \
                  the buffer the title",
             ));
@@ -425,18 +426,18 @@ async fn create(
         .create_wiki_page(&slug.owner, &slug.name, &body)
         .await
         .map_err(|e| explain(e, slug, Some(&title)))?;
-    report(rt, globals, &page, &format!("Created {} in {slug}'s wiki", page.title))
+    report(emit, &page, &format!("Created {} in {slug}'s wiki", page.title))
 }
 
 async fn edit(
     rt: &Runtime,
     api: &Api,
-    globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &EditArgs,
+    emit: &mut Emit,
 ) -> Result<()> {
     if !args.body.given() && args.title.is_none() {
-        return Err(porcelain::usage(
+        return Err(support::usage(
             "nothing to change; pass -b/-F/-e for new content or --title to rename the page",
         ));
     }
@@ -445,7 +446,7 @@ async fn edit(
     // rename with no body would commit an empty one — and `-e` needs the current text to edit.
     let current = fetch(api, slug, &args.page).await?;
     let existing = b64::decode(&current.content_base64);
-    let content = args.body.read(rt, &existing, "md")?.unwrap_or(existing);
+    let content = args.body.read(rt, &existing, support::Ext::Markdown)?.unwrap_or(existing);
 
     let body = CreateWikiPageOptions {
         content_base64: Some(b64::encode(&content)),
@@ -467,31 +468,30 @@ async fn edit(
         Some(t) => format!("Renamed {} to {t}", current.title),
         None => format!("Updated {}", page.title),
     };
-    report(rt, globals, &page, &what)
+    report(emit, &page, &what)
 }
 
 async fn delete(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &DeleteArgs) -> Result<()> {
-    porcelain::confirm(
-        rt,
-        &format!("Delete the wiki page {:?} from {slug}?", args.page),
-        args.yes.given(),
+    support::confirm(
+        args.yes,
+        support::Action::Question(&format!("Delete the wiki page {:?} from {slug}?", args.page)),
     )?;
     api.repo()
         .delete_wiki_page(&slug.owner, &slug.name, &wire_name(&args.page))
         .await
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
-    porcelain::note(rt.term(), &format!("Deleted {}", args.page));
+    support::note(rt.term(), &format!("Deleted {}", args.page));
     Ok(())
 }
 
 // --------------------------------------------------------------------------------- revisions
 
 async fn revisions(
-    rt: &Runtime,
     api: &Api,
     globals: &GlobalOpts,
     slug: &RepoSlug,
     args: &RevisionsArgs,
+    emit: &mut Emit,
 ) -> Result<()> {
     let query =
         gitea_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(args.page_number);
@@ -501,48 +501,28 @@ async fn revisions(
         .await
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
 
-    let take = porcelain::item_limit(globals).unwrap_or(usize::MAX);
+    let take = support::Window::new(None, globals).cap();
     let commits: Vec<_> = list.commits.iter().take(take).cloned().collect();
-    let machine = Machine::compile(globals, COMMIT_FIELDS)?;
-    if commits.is_empty() {
-        return porcelain::empty(
-            globals,
-            rt.term(),
-            machine.as_ref(),
-            &format!("No revisions on page {} of {}'s history", args.page_number, args.page),
-        );
-    }
-    if let Some(m) = machine {
-        return m.write(globals, rt.term(), porcelain::json_of(&commits)?);
-    }
-
-    porcelain::print(
-        globals,
-        &render_revisions(rt.term(), &commits, u64::try_from(list.count).ok()),
-    )
+    // The wiki's own `count`, so this is one of the few tables that can honestly say "N of M"
+    // rather than only counting what it printed.
+    let shown = Shown::counted("revisions").total(u64::try_from(list.count).ok()).when_empty(
+        format!("No revisions on page {} of {}'s history", args.page_number, args.page),
+    );
+    emit.list(&commits, shown, |t| fill_revisions(t, &commits))
 }
 
 /// The `revisions` table.
-///
-/// `total` is the wiki's own `count`, so this is one of the few tables that can honestly say
-/// "N of M" rather than only counting what it printed.
-pub(crate) fn render_revisions(
-    term: &Term,
-    commits: &[gitea_model::WikiCommit],
-    total: Option<u64>,
-) -> String {
-    let mut t = porcelain::table(term);
+pub(crate) fn fill_revisions(t: &mut Table, commits: &[gitea_model::WikiCommit]) {
     t.headers(["SHA", "WHEN", "AUTHOR", "MESSAGE"]);
     for c in commits {
         let author = c.author.as_ref();
         t.row([
             abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned(),
-            porcelain::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
-            porcelain::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
-            porcelain::dash(&first_line(&c.message)),
+            support::render::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
+            support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
+            support::render::dash(&first_line(&c.message)),
         ]);
     }
-    porcelain::rendered_table(term, t, "revisions", total)
 }
 
 // ------------------------------------------------------------------------------------ shared
@@ -569,7 +549,7 @@ fn split_title(buffer: &str) -> Result<(String, String)> {
     let mut lines = buffer.lines();
     let title = lines.next().unwrap_or("").trim().to_owned();
     if title.is_empty() {
-        return Err(porcelain::usage(
+        return Err(support::usage(
             "the editor buffer's first line is the page title, and it was empty; nothing was sent",
         ));
     }
@@ -580,13 +560,13 @@ fn split_title(buffer: &str) -> Result<(String, String)> {
     Ok((title, body))
 }
 
-fn report(rt: &Runtime, globals: &GlobalOpts, page: &WikiPage, what: &str) -> Result<()> {
-    if let Some(m) = Machine::compile(globals, PAGE_FIELDS)? {
-        return m.write(globals, rt.term(), porcelain::json_of(page)?);
+fn report(emit: &mut Emit, page: &WikiPage, what: &str) -> Result<()> {
+    if emit.machine() {
+        return emit.json(page);
     }
-    porcelain::note(rt.term(), what);
+    emit.done(what);
     if !page.html_url.is_empty() {
-        porcelain::note(rt.term(), &page.html_url);
+        emit.done(&page.html_url);
     }
     Ok(())
 }
@@ -612,15 +592,6 @@ fn short_date(raw: &str) -> String {
             format!("{date} {hm}")
         }
         None => s.to_owned(),
-    }
-}
-
-/// Quote a title for the shell hint printed under `wiki view`.
-fn shell_word(title: &str) -> String {
-    if title.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')) {
-        title.to_owned()
-    } else {
-        format!("'{}'", title.replace('\'', "'\\''"))
     }
 }
 
@@ -652,7 +623,7 @@ fn explain(e: Error, slug: &RepoSlug, page: Option<&str>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::times::porcelain::testing;
+    use crate::cmd::support::testing::example as testing;
     use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
@@ -761,6 +732,10 @@ mod tests {
         );
     }
 
+    fn render_list(term: &Term, pages: &[WikiPageMetaData]) -> String {
+        testing::listed(term, pages, Shown::counted("wiki pages"), |t| fill_list(t, pages))
+    }
+
     #[test]
     fn the_list_table_renders_the_same_data_two_ways() {
         insta::assert_snapshot!("wiki_list_human", render_list(&testing::term(), &pages()));
@@ -771,11 +746,7 @@ mod tests {
     fn the_json_output_uses_the_apis_own_field_names() {
         insta::assert_snapshot!(
             "wiki_list_json",
-            testing::as_json(
-                META_FIELDS,
-                "title,sub_url,html_url",
-                porcelain::json_of(&pages()).unwrap()
-            )
+            testing::as_json(META_FIELDS, "title,sub_url,html_url", &pages())
         );
     }
 
@@ -784,9 +755,22 @@ mod tests {
     #[test]
     fn a_page_renders_with_its_title_and_a_pointer_at_its_history() {
         let markdown = "# Home\n\nWelcome.\n\n- one\n- two\n";
+        let here = crate::cmd::support::testing::here("o", "r");
         insta::assert_snapshot!(
             "wiki_view_human",
-            render_page(&testing::term(), "Home", markdown, 3, true)
+            render_page(&testing::term(), "Home", markdown, 3, true, &here)
+        );
+    }
+
+    /// Bug this prevents: the history pointer naming `gea wiki revisions <title>` with neither
+    /// `--host` nor `-R`, so pasted anywhere but the checkout it lists another wiki's history.
+    #[test]
+    fn the_history_pointer_names_this_wiki_on_this_instance() {
+        let here = crate::cmd::support::testing::here("o", "r");
+        let page = render_page(&testing::term(), "Release Process", "x", 2, false, &here);
+        assert!(
+            page.contains("`gea wiki revisions 'Release Process' --host git.example.org -R o/r`"),
+            "{page}"
         );
     }
 
@@ -802,7 +786,12 @@ mod tests {
         .unwrap();
         insta::assert_snapshot!(
             "wiki_revisions_human",
-            render_revisions(&testing::term(), &commits, Some(12))
+            testing::listed(
+                &testing::term(),
+                &commits,
+                Shown::counted("revisions").total(Some(12)),
+                |t| fill_revisions(t, &commits)
+            )
         );
     }
 
@@ -861,11 +850,115 @@ mod tests {
         assert!(msg.contains("no wiki page"), "{msg}");
         assert!(msg.contains("switched off"), "{msg}");
     }
+}
 
+/// The whole output contract of every leaf, as the binary runs it.
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use crate::cmd::support::testing as t;
+    use gitea_core::http::transport::Canned;
+
+    const PAGES: &str = r#"[
+      {"title":"Home","sub_url":"Home","html_url":"https://git.example.org/them/proj/wiki/Home",
+       "last_commit":{"sha":"0123456789abcdef","message":"Add a home page\n\nmore",
+                      "author":{"name":"alice","email":"a@example.invalid",
+                                "date":"2026-09-10T09:15:00+00:00"}}}
+    ]"#;
+    const REVISIONS: &str = r#"{"count":5,"commits":[
+      {"sha":"0123456789abcdef","message":"Add a home page\n\nmore",
+       "author":{"name":"alice","email":"a@example.invalid","date":"2026-09-10T09:15:00+00:00"}}]}"#;
+
+    fn page() -> String {
+        serde_json::json!({
+            "title": "Home",
+            "content_base64": super::b64::encode("# Wiki\n\n- one\n"),
+            "commit_count": 3,
+            "html_url": "https://git.example.org/them/proj/wiki/Home",
+            "sub_url": "Home",
+            "sidebar": "",
+            "footer": "",
+            "last_commit": {
+                "sha": "0123456789abcdef",
+                "message": "Add a home page",
+                "author": {"name": "alice", "email": "a@example.invalid",
+                           "date": "2026-09-10T09:15:00+00:00"}
+            }
+        })
+        .to_string()
+    }
+
+    /// Bug this prevents: a page with no sidebar leaving an earlier run's sidebar in
+    /// `--output`'s file, where a script would commit it back as this page's.
     #[test]
-    fn a_title_needing_quotes_is_quoted_in_the_hint() {
-        assert_eq!(shell_word("Home"), "Home");
-        assert_eq!(shell_word("Release Process"), "'Release Process'");
-        assert_eq!(shell_word("it's"), "'it'\\''s'");
+    fn an_empty_page_replaces_an_old_output_file() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/wiki/page/Home",
+            Canned::json(200, page()),
+        );
+        let argv = ["wiki", "view", "Home", "--sidebar", "-R", "them/proj"];
+        assert_eq!(t::saved_over_stale(&argv, &Arc::new(fake), t::checkout), "");
+    }
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, and the empty lists, per leaf.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/repos/them/proj/wiki/pages", t::one_page(PAGES));
+        let fake = t::on(fake, "GET", "/api/v1/repos/them/empty/wiki/pages", t::one_page("[]"));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/them/proj/wiki/page/Home", Canned::json(200, page()));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/them/proj/wiki/revisions/Home",
+            Canned::json(200, REVISIONS),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/them/proj/wiki/revisions/Empty",
+            Canned::json(200, r#"{"count":0,"commits":[]}"#),
+        );
+        let fake =
+            t::on(fake, "POST", "/api/v1/repos/them/proj/wiki/new", Canned::json(201, page()));
+        let r = ["-R", "them/proj"];
+        let line = |args: &[&'static str]| -> Vec<&'static str> {
+            args.iter().copied().chain(r.iter().copied()).collect()
+        };
+        let runs = [
+            line(&["wiki", "list"]),
+            line(&["wiki", "list", "--json", "title,sub_url"]),
+            line(&["wiki", "list", "--jq", ".[].title"]),
+            line(&["wiki", "list", "--json"]),
+            vec!["wiki", "list", "-R", "them/empty"],
+            vec!["wiki", "list", "-R", "them/empty", "--json", "title"],
+            line(&["wiki", "view", "Home"]),
+            line(&["wiki", "view", "Home", "--json"]),
+            line(&["wiki", "view", "Home", "--json", "title"]),
+            line(&["wiki", "view", "Home", "--jq", "."]),
+            line(&["wiki", "view", "Home", "--meta"]),
+            line(&["wiki", "view", "Home", "--meta", "--json", "title,commit_count"]),
+            line(&["wiki", "view", "Home", "--meta", "--jq", ".sub_url"]),
+            line(&["wiki", "view", "Home", "--meta", "--json"]),
+            line(&["wiki", "revisions", "Home"]),
+            line(&["wiki", "revisions", "Home", "--json", "sha"]),
+            line(&["wiki", "revisions", "Home", "--jq", ".[].message"]),
+            line(&["wiki", "revisions", "Home", "--json"]),
+            line(&["wiki", "revisions", "Empty"]),
+            line(&["wiki", "revisions", "Empty", "--json", "sha"]),
+            line(&["wiki", "create", "Home", "-b", "x"]),
+            line(&["wiki", "create", "Home", "-b", "x", "--json", "title"]),
+            line(&["wiki", "create", "Home", "-b", "x", "--jq", ".html_url"]),
+        ];
+        let runs: Vec<&[&str]> = runs.iter().map(Vec::as_slice).collect();
+        insta::assert_snapshot!(t::output_report(
+            &runs,
+            &Arc::new(fake),
+            gitea_core::context::git::FakeGit::not_a_repo
+        ));
     }
 }

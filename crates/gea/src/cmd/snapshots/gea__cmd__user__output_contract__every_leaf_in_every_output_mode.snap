@@ -1,0 +1,191 @@
+---
+source: crates/gea/src/cmd/user.rs
+assertion_line: 1101
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea user view
+login	ada
+name	Ada L
+id	1
+email	ada@forge.test
+bio	
+location	London
+website	
+followers	2
+following	3
+starred	4
+admin	
+visibility	public
+created	
+last login	
+url	https://forge.test/ada
+-> ok
+
+$ gea user view ada --json login,email
+{"login":"ada","email":"ada@forge.test"}
+-> ok
+
+$ gea user view --jq .location
+London
+-> ok
+
+$ gea user view --json
+active
+avatar_url
+created
+description
+email
+followers_count
+following_count
+full_name
+html_url
+id
+is_admin
+language
+last_login
+location
+login
+login_name
+prohibit_login
+restricted
+source_id
+starred_repos_count
+type
+visibility
+website
+-> ok
+
+$ gea user list ad
+ada	Ada L	ada@forge.test		
+-> ok
+
+$ gea user list ad --json login
+[{"login":"ada"}]
+-> ok
+
+$ gea user ssh-key list
+5	laptop	ssh-ed25519	SHA256:abc	
+-> ok
+
+$ gea user ssh-key list --json id,title
+[{"id":5,"title":"laptop"}]
+-> ok
+
+$ gea user ssh-key list bob
+-> ok
+
+$ gea user ssh-key list bob --json id
+[]
+-> ok
+
+$ gea user ssh-key delete 5 --yes
+-> ok
+
+$ gea user ssh-key delete 5 --yes --json id
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ gea user gpg-key list
+6	ABCDEF	ada@forge.test	yes	yes	
+-> ok
+
+$ gea user gpg-key list --jq .[].key_id
+ABCDEF
+-> ok
+
+$ gea user token list --username ada
+8	ci	read:repository	deadbeef	
+-> ok
+
+$ gea user token list --username ada --json name
+[{"name":"ci"}]
+-> ok
+
+$ gea user stars
+o/r	12	A repo	
+-> ok
+
+$ gea user stars --json full_name
+[{"full_name":"o/r"}]
+-> ok
+
+$ gea user follow bob
+-> ok
+
+$ gea user follow bob --json
+-> exit 2: this command reports what it changed on stderr and prints no document, so there are no --json fields to select; drop --json to see it
+
+$ gea user follow bob --jq .
+-> exit 2: this command reports what it changed on stderr and prints no document, so --jq has nothing to work on; drop it
+
+$ gea user stars --json
+allow_fast_forward_only_merge
+allow_manual_merge
+allow_merge_commits
+allow_merge_update
+allow_rebase
+allow_rebase_explicit
+allow_rebase_update
+allow_squash_merge
+archived
+archived_at
+autodetect_manual_merge
+avatar_url
+branch_count
+clone_url
+created_at
+default_allow_maintainer_edit
+default_branch
+default_delete_branch_after_merge
+default_merge_style
+default_target_branch
+default_update_style
+description
+empty
+external_tracker
+external_wiki
+fork
+forks_count
+full_name
+has_actions
+has_code
+has_issues
+has_packages
+has_projects
+has_pull_requests
+has_releases
+has_wiki
+html_url
+id
+ignore_whitespace_conflicts
+internal
+internal_tracker
+language
+languages_url
+licenses
+link
+mirror
+mirror_interval
+mirror_last_sync_at
+mirror_updated
+name
+object_format_name
+open_issues_count
+open_pr_counter
+original_url
+owner
+parent
+permissions
+private
+projects_mode
+release_counter
+repo_transfer
+size
+ssh_url
+stars_count
+template
+topics
+updated_at
+url
+watchers_count
+website
+-> ok

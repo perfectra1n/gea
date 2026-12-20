@@ -36,7 +36,6 @@ use std::collections::BTreeMap;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ContentsResponse;
@@ -44,7 +43,8 @@ use serde_json::Value;
 
 use crate::api::fields::{self, Typing};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::render::YesNo;
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
@@ -159,38 +159,47 @@ pub struct ToggleArgs {
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Run(a) => dispatch(&rt, globals, &api, a).await,
-            Cmd::Enable(a) => toggle(&rt, globals, &api, a, true).await,
-            Cmd::Disable(a) => toggle(&rt, globals, &api, a, false).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
+            Cmd::Run(a) => dispatch(rt, emit, globals, &api, a).await,
+            Cmd::Enable(a) => toggle(rt, globals, &api, a, true).await,
+            Cmd::Disable(a) => toggle(rt, globals, &api, a, false).await,
         }
     })
 }
 
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) => Fields::Custom(WORKFLOW_FIELDS),
-        Cmd::View(a) if a.yaml => Fields::None,
-        Cmd::View(_) => Fields::Custom(WORKFLOW_FIELDS),
-        Cmd::Run(_) => Fields::Op("ActionsDispatchWorkflow"),
-        Cmd::Enable(_) | Cmd::Disable(_) => Fields::None,
+        Cmd::List(_) => FieldTable::Local(WORKFLOW_FIELDS),
+        Cmd::View(a) if a.yaml => {
+            FieldTable::None("`--yaml` prints the workflow file, not a JSON document")
+        }
+        Cmd::View(_) => FieldTable::Local(WORKFLOW_FIELDS),
+        Cmd::Run(_) => FieldTable::Op("ActionsDispatchWorkflow"),
+        Cmd::Enable(_) | Cmd::Disable(_) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let files = discover(api, &slug, args.git_ref.as_deref()).await?;
-    let limit = support::limit(None, globals);
+    let limit = support::Window::new(None, globals).cap();
 
     // `take(limit)` before any fetching, so `--limit` still caps the number of requests rather
     // than only the number of rows printed.
@@ -213,21 +222,14 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let state_of = |e: &ContentsResponse| states.get(&e.name).cloned().unwrap_or_default();
     let value = Value::Array(rows.iter().map(|(e, p)| as_json(e, p, &state_of(e))).collect());
-    let listing = Listing {
-        fields: Fields::Custom(WORKFLOW_FIELDS),
-        value,
-        count: rows.len(),
-        total: None,
-        noun: "workflows",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(value, rows.len(), Shown::truncated("workflows"), |t| {
         t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
         for (entry, parsed) in &rows {
             t.row([
                 parsed.display_name(&entry.path),
                 entry.name.clone(),
                 state_of(entry),
-                if parsed.dispatchable() { "yes".to_owned() } else { String::new() },
+                support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
                 join(&parsed.runs_on),
                 join(&parsed.events),
                 join(&parsed.jobs),
@@ -245,13 +247,19 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
 // ------------------------------------------------------------------------------------- view
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ViewArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let entry = resolve_file(api, &slug, &args.file, args.git_ref.as_deref()).await?;
     let source = read_source(api, &slug, &entry.path, args.git_ref.as_deref()).await?;
 
     if args.yaml {
-        return emit::text(rt, globals, &source);
+        return emit.text(&source);
     }
 
     let parsed = yaml::parse(&source);
@@ -266,10 +274,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!(
-                    "yes: `{}`",
-                    rt.repo(globals)?.command(&format!("workflow run {}", shell_word(&entry.name)))
-                )
+                format!("yes: `{}`", rt.repo(globals)?.command_with("workflow run", &[&entry.name]))
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -292,18 +297,18 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     }
     rows.push(("url".to_owned(), entry.html_url.clone()));
 
-    emit::detail(
-        rt,
-        globals,
-        Fields::Custom(WORKFLOW_FIELDS),
-        as_json(&entry, &parsed, &state),
-        rows,
-    )
+    emit.detail(as_json(&entry, &parsed, &state), rows)
 }
 
 // --------------------------------------------------------------------------------- dispatch
 
-async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs) -> Result<()> {
+async fn dispatch(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RunArgs,
+) -> Result<()> {
     let slug = rt.repo(globals)?.slug.clone();
     let inputs = collect_inputs(args)?;
 
@@ -334,10 +339,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
     };
     let started = send_dispatch(api, &slug, &filename, &body).await?;
 
-    emit::detail(
-        rt,
-        globals,
-        Fields::Op("ActionsDispatchWorkflow"),
+    emit.detail(
         support::to_value(&started)?,
         vec![
             ("workflow".to_owned(), filename.clone()),
@@ -1118,29 +1120,132 @@ on: push
                 },
             ),
         ] {
-            let listing = Listing {
-                fields: Fields::Custom(WORKFLOW_FIELDS),
-                value: Value::Array(vec![as_json(&entry, &parsed, "active")]),
-                count: 1,
-                total: None,
-                noun: "workflows",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
-                t.row([
-                    parsed.display_name(&entry.path),
-                    entry.name.clone(),
-                    "active".to_owned(),
-                    "yes".to_owned(),
-                    join(&parsed.runs_on),
-                    join(&parsed.events),
-                    join(&parsed.jobs),
-                ]);
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(
+                &globals,
+                FieldTable::Local(WORKFLOW_FIELDS),
+                &term,
+                |e| {
+                    e.list_value(
+                        Value::Array(vec![as_json(&entry, &parsed, "active")]),
+                        1,
+                        Shown::truncated("workflows"),
+                        |t| {
+                            t.headers([
+                                "NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS",
+                            ]);
+                            t.row([
+                                parsed.display_name(&entry.path),
+                                entry.name.clone(),
+                                "active".to_owned(),
+                                "yes".to_owned(),
+                                join(&parsed.runs_on),
+                                join(&parsed.events),
+                                join(&parsed.jobs),
+                            ]);
+                        },
+                    )
+                },
+            );
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const DIR: &str = r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file","html_url":"https://forge.test/o/r/src/branch/main/.gitea/workflows/ci.yml"}]"#;
+    const CI: &str = "name: CI\non:\n  push:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        options: [staging, prod]\njobs:\n  build:\n    runs-on: ubuntu-latest\n";
+    const STATES: &str =
+        r#"{"total_count":1,"workflows":[{"id":"ci.yml","name":"CI","state":"active"}]}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the text view,
+    /// and the leaves that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/contents/.gitea/workflows",
+            Canned::json(200, DIR),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/contents/.github/workflows",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/raw/.gitea/workflows/ci.yml",
+            Canned::text(200, CI),
+        );
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/workflows", Canned::json(200, STATES));
+        let fake =
+            t::on(fake, "PUT", "/api/v1/repos/o/r/actions/workflows/ci.yml/disable", t::empty());
+        let fake = t::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/dispatches",
+            Canned::json(
+                200,
+                r#"{"workflow_run_id":77,"run_url":"https://forge.test/api/v1/repos/o/r/actions/runs/77","html_url":"https://forge.test/o/r/actions/runs/77"}"#,
+            ),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/none/contents/.gitea/workflows",
+            Canned::json(200, "[]"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/none/contents/.github/workflows",
+            Canned::json(200, "[]"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/none/actions/workflows",
+            Canned::json(200, r#"{"total_count":0,"workflows":[]}"#),
+        );
+
+        let runs: [&[&str]; 15] = [
+            &["workflow", "list"],
+            &["workflow", "list", "--json", "name,state"],
+            &["workflow", "list", "--jq", ".[].path"],
+            &["workflow", "list", "--json"],
+            &["workflow", "list", "-R", "o/none"],
+            &["workflow", "list", "-R", "o/none", "--json", "name"],
+            &["workflow", "view", "ci.yml"],
+            &["workflow", "view", "ci.yml", "--json", "name,dispatch"],
+            &["workflow", "view", "ci.yml", "--yaml"],
+            &["workflow", "view", "ci.yml", "--yaml", "--json"],
+            &["workflow", "view", "ci.yml", "--yaml", "--jq", "."],
+            &[
+                "workflow",
+                "run",
+                "ci.yml",
+                "--ref",
+                "main",
+                "-f",
+                "env=prod",
+                "--json",
+                "workflow_run_id",
+            ],
+            &["workflow", "disable", "ci.yml"],
+            &["workflow", "disable", "ci.yml", "--json"],
+            &["workflow", "disable", "ci.yml", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
     }
 }

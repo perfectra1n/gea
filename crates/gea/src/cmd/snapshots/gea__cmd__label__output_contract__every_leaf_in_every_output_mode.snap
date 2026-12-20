@@ -1,0 +1,144 @@
+---
+source: crates/gea/src/cmd/label.rs
+expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
+---
+$ gea label list
+bug	#e11d21	Something is broken
+docs	#0075ca	
+-> ok
+
+$ gea label list --json name,color
+[{"name":"bug","color":"e11d21"},{"name":"docs","color":"#0075ca"}]
+-> ok
+
+$ gea label list --jq .[].name
+bug
+docs
+-> ok
+
+$ gea label list --json
+color
+description
+exclusive
+id
+is_archived
+name
+url
+-> ok
+
+$ gea label list -R o/empty
+-> ok
+
+$ gea label list -R o/empty --json name
+[]
+-> ok
+
+$ gea label list --include-org
+repo	bug	#e11d21	Something is broken
+repo	docs	#0075ca	
+org	triage	#fbca04	Needs a look
+-> ok
+
+$ gea label list --include-org --json name
+[{"name":"bug"},{"name":"docs"},{"name":"triage"}]
+-> ok
+
+$ gea label list --org acme
+triage	#fbca04	Needs a look
+-> ok
+
+$ gea label list --org acme --jq .[].name
+triage
+-> ok
+
+$ gea label create bug -c e11d21
+Created label "bug" (#e11d21) in o/r
+-> ok
+
+$ gea label create bug --json id,name
+{"id":4,"name":"bug"}
+-> ok
+
+$ gea label create bug --jq .color
+e11d21
+-> ok
+
+$ gea label create bug --org acme
+Created label "bug" (#e11d21) in organization acme
+-> ok
+
+$ gea label edit bug -d Something is broken
+Updated label "bug" (#e11d21) in o/r
+-> ok
+
+$ gea label edit bug -d Something is broken --json description
+{"description":"Something is broken"}
+-> ok
+
+$ gea label edit bug -d Something is broken --jq .id
+4
+-> ok
+
+$ gea label delete bug --yes
+Deleted label "bug" from o/r
+-> ok
+
+$ gea label delete bug --yes --json name
+{"name":"bug"}
+-> ok
+
+$ gea label delete bug --yes --jq .id
+4
+-> ok
+
+$ gea label delete bug --json
+color
+description
+exclusive
+id
+is_archived
+name
+url
+-> ok
+
+$ gea label clone other/src
+Copied 1 label from other/src to o/r
+Left bug, docs alone because they already exist (pass --overwrite to replace them)
+-> ok
+
+$ gea label clone other/src --json name
+[{"name":"bug"}]
+-> ok
+
+$ gea label clone other/src --jq .[].name
+bug
+-> ok
+
+$ gea label clone other/src --json
+color
+description
+exclusive
+id
+is_archived
+name
+url
+-> ok
+
+$ gea label clone other/none
+-> ok
+
+$ gea label clone other/none --json name
+[]
+-> ok
+
+$ gea label clone other/src --overwrite
+Copied 3 labels from other/src to o/r
+-> ok
+
+$ gea label clone other/src --overwrite --json name
+[{"name":"bug"},{"name":"bug"},{"name":"bug"}]
+-> ok
+
+$ gea label list -L 1
+bug	#e11d21	Something is broken
+-> ok

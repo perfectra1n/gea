@@ -15,7 +15,7 @@ use gitea_core::error::Result;
 
 use crate::args::{RepoSort, UserArg, open_enum};
 use crate::cmd::support::resolve::same_name_ci;
-use crate::cmd::support::{self, Emit};
+use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
 
@@ -101,9 +101,9 @@ pub struct Create {
     pub template: bool,
 }
 
-pub fn op(cmd: &Cmd) -> &'static str {
+pub fn fields(cmd: &Cmd) -> FieldTable {
     match cmd {
-        Cmd::List(_) | Cmd::Create(_) => OP_REPO,
+        Cmd::List(_) | Cmd::Create(_) => FieldTable::Op(OP_REPO),
     }
 }
 
@@ -111,7 +111,7 @@ pub fn writes(cmd: &Cmd) -> bool {
     matches!(cmd, Cmd::Create(_))
 }
 
-pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
+pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
             let owner = UserArg::resolve_opt(a.owner.as_ref(), api).await?;
@@ -135,25 +135,25 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             if let Some(sort) = &a.sort {
                 q = q.with_sort(sort.as_str());
             }
-            // `--limit` reaches the server as the page size, because `/repos/search` is a
-            // single-shot search rather than a walked collection.
-            if let Some(cap) = support::item_cap(globals) {
-                q = q.with_limit(i32::try_from(cap).unwrap_or(i32::MAX));
-            }
-
-            let found = api.repo().search(&q).await?;
+            // `/repos/search` wraps its pages in `{data: [...]}`, which `support::pages` walks
+            // until `--limit` is met.
+            let (found, _) = support::pages(globals, async |page, size| {
+                let q = q.clone().with_page(page).with_limit(size);
+                Ok((api.repo().search(&q).await?.data, None))
+            })
+            .await?;
             let repos: Vec<Repository> = match &owner {
-                Some(owner) => found.data.into_iter().filter(|r| owned_by(r, owner)).collect(),
-                None => found.data,
+                Some(owner) => found.into_iter().filter(|r| owned_by(r, owner)).collect(),
+                None => found,
             };
-            emit.many(&repos, None, "repositories", |table, repos| {
+            emit.list(&repos, Shown::counted("repositories").total(None), |table| {
                 table.headers(["REPOSITORY", "VISIBILITY", "SIZE (KiB)", "UPDATED"]);
-                for r in repos {
+                for r in &repos {
                     table.row([
                         r.full_name.clone(),
                         visibility(r),
                         r.size.to_string(),
-                        r.updated_at.as_ref().map(ToString::to_string).unwrap_or_default(),
+                        support::render::rfc3339(r.updated_at.as_ref()),
                     ]);
                 }
             })
@@ -246,28 +246,31 @@ mod tests {
     /// public repositories and hides exactly the ones an operator is looking for.
     #[tokio::test]
     async fn list_asks_for_private_repositories_too() {
-        let fake = Arc::new(testing::on(
-            FakeTransport::new(),
-            "GET",
-            "/api/v1/repos/search",
-            Canned::json(
-                200,
-                r#"{"ok":true,"data":[
+        let fake =
+            Arc::new(testing::on_fn(FakeTransport::new(), "GET", "/api/v1/repos/search", |c| {
+                testing::numbered(
+                    c,
+                    r#"{"ok":true,"data":[
                     {"full_name":"ada/widget","private":true,"size":42},
                     {"full_name":"acme/public","size":7,"archived":true}]}"#,
-            ),
-        ));
+                    r#"{"ok":true,"data":[]}"#,
+                )
+            }));
         let api = testing::api(fake.clone());
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(list_args())).await.unwrap();
         }
         assert_eq!(fake.calls()[0].query_param("private"), Some("true"));
-        assert_eq!(fake.calls()[0].query_param("limit"), Some("30"));
-        insta::assert_snapshot!(String::from_utf8(buf).unwrap());
+        assert_eq!(fake.calls()[0].query_param("limit"), Some("50"), "the page size, not -L");
+        insta::assert_snapshot!(buf.text());
     }
 
     /// Bug this prevents: `--owner acme` returning every repository whose *name* contains "acme".
@@ -275,28 +278,31 @@ mod tests {
     /// silently returning the unfiltered list would be the worst of the three options.
     #[tokio::test]
     async fn the_owner_filter_is_applied_even_though_the_endpoint_has_none() {
-        let fake = Arc::new(testing::on(
-            FakeTransport::new(),
-            "GET",
-            "/api/v1/repos/search",
-            Canned::json(
-                200,
-                r#"{"ok":true,"data":[
+        let fake =
+            Arc::new(testing::on_fn(FakeTransport::new(), "GET", "/api/v1/repos/search", |c| {
+                testing::numbered(
+                    c,
+                    r#"{"ok":true,"data":[
                     {"full_name":"acme/widget","owner":{"login":"acme"}},
                     {"full_name":"ada/acme-tools","owner":{"login":"ada"}}]}"#,
-            ),
-        ));
+                    r#"{"ok":true,"data":[]}"#,
+                )
+            }));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
         let mut args = list_args();
         args.owner = Some(UserArg::from("acme".to_owned()));
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::List(args)).await.unwrap();
         }
-        let out = String::from_utf8(buf).unwrap();
+        let out = buf.text();
         assert!(out.contains("acme/widget"), "{out}");
         assert!(!out.contains("ada/acme-tools"), "{out}");
     }
@@ -324,10 +330,14 @@ mod tests {
             template: false,
         };
         let globals = GlobalOpts::default();
-        let mut buf: Vec<u8> = Vec::new();
+        let buf = crate::output::capture::Buffer::default();
         {
-            let mut emit =
-                Emit::new(&globals, None, &crate::output::Term::piped(), &mut buf).unwrap();
+            let mut emit = testing::emit_into(
+                &globals,
+                crate::cmd::support::FieldTable::Ignored,
+                &crate::output::Term::piped(),
+                &buf,
+            );
             run(&api, &globals, &mut emit, &Cmd::Create(args)).await.unwrap();
         }
         assert_eq!(fake.calls()[0].path, "/api/v1/admin/users/acme/repos");

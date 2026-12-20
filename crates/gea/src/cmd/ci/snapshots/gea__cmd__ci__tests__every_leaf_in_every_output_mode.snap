@@ -1,0 +1,94 @@
+---
+source: crates/gea/src/cmd/ci/tests.rs
+assertion_line: 1283
+expression: "testing::output_report(&argv, &fake, testing::checkout)"
+---
+$ gea ci f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+commit f36d1a7 at f36d1a7
+
+✗ failure  ci.yml       run 6442  #3623
+    ✗ build  job 11
+✓ success  release.yml  run 6450  #3631
+
+next: gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --host forge.test
+-> exit 1: 1 workflow run failed for commit f36d1a7
+
+$ gea ci f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json id,conclusion
+[{"id":6442,"conclusion":"failure"},{"id":6450,"conclusion":"success"}]
+-> exit 1: 1 workflow run failed for commit f36d1a7
+
+$ gea ci status f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .[].id
+6442
+6450
+-> exit 1: 1 workflow run failed for commit f36d1a7
+
+$ gea ci --json
+actor
+artifacts_url
+cancel_url
+completed_at
+conclusion
+created_at
+display_title
+event
+head_branch
+head_repository
+head_sha
+html_url
+id
+jobs_url
+logs_url
+path
+previous_attempt_url
+pull_requests
+repository
+repository_id
+rerun_url
+run_attempt
+run_number
+started_at
+status
+trigger_actor
+updated_at
+url
+-> ok
+
+$ gea ci f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --workflow nope.yml --json id
+[]
+-> ok
+
+$ gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+==> ci.yml / build (run 6442, job 11) <==
+boom
+-> ok
+
+$ gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json
+-> exit 2: job logs are text, not a JSON document, so there are no --json fields to select; drop --json to see it
+
+$ gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .
+-> exit 2: job logs are text, not a JSON document, so --jq has nothing to work on; drop it
+
+$ gea ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+next: gea ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --host forge.test
+-> ok
+
+$ gea ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --json id
+-> exit 2: `ci rerun` prints the next command, not a document, so there are no --json fields to select; drop --json to see it
+
+$ gea ci rerun f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .
+-> exit 2: `ci rerun` prints the next command, not a document, so --jq has nothing to work on; drop it
+
+$ gea ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed
+commit f36d1a7 at f36d1a7
+
+✗ failure  ci.yml       run 6442  #3623
+    ✗ build  job 11
+✓ success  release.yml  run 6450  #3631
+
+next: gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --host forge.test
+-> exit 1: 1 workflow run failed for commit f36d1a7
+
+$ gea ci watch f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed --jq .[].id
+6442
+6450
+-> exit 1: 1 workflow run failed for commit f36d1a7

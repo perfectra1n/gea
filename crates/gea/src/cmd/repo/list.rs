@@ -12,18 +12,17 @@
 //! rows we then discard.
 
 use clap::Args as ClapArgs;
-use futures::StreamExt;
+use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::{ErrorKind, Result};
 use gitea_model::Repository;
 
 use crate::args::UserArg;
-use crate::cmd::support;
+use crate::cmd::support::render::Blank;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
-use crate::output::color::autocolor;
 use crate::output::table::Table;
-use crate::output::template::funcs::timeago;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -79,100 +78,72 @@ pub struct Args {
     pub web: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_REPOSITORY)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
+
+    if args.web {
+        let who = match &owner {
+            Some(o) => o.clone(),
+            None => crate::args::user::me(&api).await?,
+        };
+        let url = support::WebUrl::root(rt).segment(&who)?.query(&[("tab", "repositories")]);
+        return support::Interact::of(rt).open(&url);
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let owner = UserArg::resolve_opt(args.owner.as_ref(), &api).await?;
 
-        if args.web {
-            let who = match &owner {
-                Some(o) => o.clone(),
-                None => crate::args::user::me(&api).await?,
-            };
-            let url =
-                format!("{}/{who}?tab=repositories", rt.client().web_base().trim_end_matches('/'));
-            return support::open_web(&rt, &url);
-        }
+    let window = support::Window::new(args.limit, globals);
+    let repos = fetch(&api, owner.as_deref(), args, window).await?;
 
-        let limit = support::limit(args.limit, globals);
-        let repos = fetch(&api, owner.as_deref(), args, limit).await?;
-
-        match &wanted {
-            support::machine::Wanted::Machine(m) => {
-                support::machine::emit(&rt, globals, m, support::to_value(&repos)?)
-            }
-            _ => {
-                if repos.is_empty() {
-                    support::empty_note(rt.term(), "repositories");
-                }
-                print!("{}", table(&repos, rt.term()));
-                Ok(())
-            }
-        }
-    })
+    if emit.machine() {
+        return emit.json(&repos);
+    }
+    if repos.is_empty() {
+        support::note(rt.term(), &window.empty_note(None, "no repositories matched".to_owned()));
+    }
+    let drawn = *emit.term();
+    emit.text(&table(&repos, &drawn))
 }
 
-/// Walk the right collection, filtering as we go, until `limit` rows are in hand.
+/// Walk the right collection, filtering as we go, until the window's rows are in hand.
 async fn fetch(
     api: &Api,
     owner: Option<&str>,
     args: &Args,
-    limit: usize,
+    window: support::Window,
 ) -> Result<Vec<Repository>> {
-    let mut out = Vec::new();
     match owner {
         None => {
             let query = gitea_client::query::UserCurrentListReposQuery::default();
-            let mut stream = api.user().current_list_repos(&query);
-            collect(&mut stream, args, limit, &mut out).await?;
+            collect(api.user().current_list_repos(&query), args, window).await
         }
         Some(owner) => {
             // `/users/{name}/repos` answers for organizations too on most instances, because an
             // organization *is* a user row. Where it does not, the fallback is the org endpoint —
             // tried only after a 404, so the ordinary case still costs one request.
             let query = gitea_client::query::UserListReposQuery::default();
-            let mut stream = api.user().list_repos(owner, &query);
-            match collect(&mut stream, args, limit, &mut out).await {
-                Ok(()) => {}
+            match collect(api.user().list_repos(owner, &query), args, window).await {
                 Err(e)
                     if matches!(
                         e.kind(),
                         ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { .. }
                     ) =>
                 {
-                    out.clear();
                     let query = gitea_client::query::OrgListReposQuery::default();
-                    let mut stream = api.org().list_repos(owner, &query);
-                    collect(&mut stream, args, limit, &mut out).await?;
+                    collect(api.org().list_repos(owner, &query), args, window).await
                 }
-                Err(e) => return Err(e),
+                found => found,
             }
         }
     }
-    Ok(out)
 }
 
+/// The repositories `keep` admits, through the window: it counts matching rows, not rows read.
 async fn collect(
-    stream: &mut gitea_core::http::ItemStream<Repository>,
+    stream: gitea_core::http::ItemStream<Repository>,
     args: &Args,
-    limit: usize,
-    out: &mut Vec<Repository>,
-) -> Result<()> {
-    while let Some(item) = stream.next().await {
-        let repo = item?;
-        if keep(&repo, args) {
-            out.push(repo);
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(())
+    window: support::Window,
+) -> Result<Vec<Repository>> {
+    window.drain(stream.try_filter(|repo| std::future::ready(keep(repo, args)))).await
 }
 
 /// The filter predicate, pure so the flag combinations can be tested without a server.
@@ -211,8 +182,8 @@ pub(crate) fn table(repos: &[Repository], term: &Term) -> String {
         t.row([
             repo.full_name.clone(),
             repo.description.clone(),
-            autocolor(term, visibility(repo)),
-            repo.updated_at.map(|ts| timeago(&ts.to_string())).unwrap_or_default(),
+            support::render::state_cell(term, visibility(repo)),
+            support::render::ago(repo.updated_at.as_ref(), Blank::Empty),
         ]);
     }
     t.render_to_string()
@@ -255,6 +226,34 @@ mod tests {
             topics: vec!["cli".to_owned()],
             ..Repository::default()
         }
+    }
+
+    /// `--page` counts the repositories that pass the filters: page 2 of `--fork -L 2` is the
+    /// third and fourth fork, wherever they sit in the listing.
+    #[tokio::test]
+    async fn a_page_is_a_slice_of_the_matching_repositories() {
+        use crate::cmd::support::testing;
+        // r1..r10; the even ones are forks.
+        let body: Vec<String> = (1..=10)
+            .map(|n| format!(r#"{{"full_name":"me/r{n}","fork":{}}}"#, n % 2 == 0))
+            .collect();
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/user/repos",
+            testing::one_page(&format!("[{}]", body.join(","))),
+        );
+        let api = testing::api(std::sync::Arc::new(fake));
+        let names = async |words: &[&str], page: &str| {
+            let args = args(words);
+            let g = GlobalOpts { page: page.parse().ok(), ..GlobalOpts::default() };
+            let window = support::Window::new(args.limit, &g);
+            let repos = fetch(&api, None, &args, window).await.unwrap();
+            repos.into_iter().map(|r| r.full_name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&["x", "--fork", "-L", "2"], "2").await, ["me/r6", "me/r8"]);
+        assert_eq!(names(&["x", "-L", "2"], "2").await, ["me/r3", "me/r4"]);
+        assert!(names(&["x", "--fork", "-L", "2"], "4").await.is_empty());
     }
 
     #[test]

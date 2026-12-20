@@ -24,12 +24,13 @@ use super::view::names;
 use super::{WatchArgs, no_runs_error, no_runs_message, report, select};
 use crate::args::ActionsOutcome;
 use crate::cmd::run::{outcome, warn_if_actions_disabled};
-use crate::cmd::support;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
 pub(super) async fn run(
     rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &WatchArgs,
@@ -55,7 +56,7 @@ pub(super) async fn run(
             return Err(e);
         }
     };
-    report(rt, globals, api, &resolved, &runs, &selected, poll.workflow).await
+    report(rt, emit, globals, api, &resolved, &runs, &selected, poll.workflow).await
 }
 
 /// What [`follow`]'s answer selects, or `CiNoRuns` (exit 8) when it selects nothing — the

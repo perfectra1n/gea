@@ -1,13 +1,12 @@
 //! `gea pr view` — one pull request, in words.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::support;
+use crate::cmd::support::render::Blank;
+use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
 use crate::runtime::Runtime;
@@ -37,46 +36,29 @@ pub struct Args {
     pub comments: bool,
 }
 
-pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
-    let wanted = support::machine::plan(globals, gitea_client::fields::FIELDS_PULL_REQUEST)?;
-    if matches!(wanted, support::machine::Wanted::Listed) {
-        return Ok(());
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+
+    if args.web {
+        return support::Interact::of(rt).open(&support::WebUrl::from_server(&found.pr.html_url));
     }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
-        let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
 
-        if args.web {
-            return support::open_web(&rt, &found.pr.html_url);
+    let comments = comments_for(&api, &found, args.comments && !emit.machine()).await?;
+
+    emit.one_text(&found.pr, |term| {
+        let mut view = common::detail(&found.pr, term, true);
+        if args.comments {
+            view.push_str(&render_comments(&comments, term));
         }
-
-        let comments = comments_for(&api, &found, args.comments && !is_machine(&wanted)).await?;
-
-        common::emit_or(&rt, globals, &wanted, &found.pr, || {
-            let mut out = std::io::stdout().lock();
-            out.write_all(common::detail(&found.pr, rt.term(), true).as_bytes())?;
-            if args.comments {
-                out.write_all(render_comments(&comments, rt.term()).as_bytes())?;
-            }
-            out.flush()?;
-            Ok(())
-        })
+        view
     })
-}
-
-/// Whether the machine path is what will be printed.
-///
-/// `Wanted::Listed` never reaches here — `run` returns on it — so the only question left is
-/// whether `emit_or` will render the pull request as JSON instead of calling the human closure.
-fn is_machine(wanted: &support::machine::Wanted) -> bool {
-    matches!(wanted, support::machine::Wanted::Machine(_))
 }
 
 /// The comments, but only when something is going to print them.
 ///
 /// Bug this prevents: `gea pr view 42 -c --json state` paying for a comments request whose answer
-/// is then discarded. `emit_or` renders the pull request alone on the machine path, so `-c` is a
+/// is then discarded. The machine path renders the pull request alone on the machine path, so `-c` is a
 /// display flag and nothing more — and `pr view --json` is the shape a script polls in a loop.
 /// `gea issue view` has always returned before its comments fetch; this is the same guard.
 ///
@@ -108,10 +90,7 @@ fn render_comments(comments: &[gitea_model::Comment], term: &crate::output::Term
     let mut out = String::new();
     for comment in comments {
         let who = comment.user.as_ref().map(|u| u.login.clone()).unwrap_or_default();
-        let when = comment
-            .created_at
-            .map(|ts| crate::output::template::funcs::timeago(&ts.to_string()))
-            .unwrap_or_default();
+        let when = support::render::ago(comment.created_at.as_ref(), Blank::Empty);
         out.push('\n');
         out.push_str(&paint(term, bold, &who));
         out.push_str(&paint(term, dim, &format!(" • {when}\n")));
@@ -184,7 +163,7 @@ mod tests {
     }
 
     /// Bug this prevents — the reported one. `gea pr view 42 -c --json state` fetched the
-    /// comments and then threw them away: `emit_or` prints the pull request alone on the machine
+    /// comments and then threw them away: the machine path prints the pull request alone on the machine
     /// path, so `-c` never reaches a renderer. Two requests for one answer, in the shape a script
     /// polls in a loop. `gea issue view` returns before its comments fetch; this is the same
     /// guard, and this test is what keeps it.
@@ -206,17 +185,6 @@ mod tests {
         comments_for(&api, &found(), true).await.unwrap();
         assert_eq!(fake.call_count(), 1);
         assert_eq!(fake.calls()[0].path, "/api/v1/repos/them/proj/issues/42/comments");
-    }
-
-    /// The gate `run` feeds `comments_for`, checked for polarity: reading it backwards would
-    /// swap the two paths and make the human `-c` the one that prints nothing.
-    #[test]
-    fn only_machine_output_suppresses_the_comments() {
-        assert!(!is_machine(&support::machine::Wanted::Human), "the human view prints comments");
-        let machine = support::machine::Wanted::Machine(
-            support::machine::Triad::compile(&GlobalOpts::default(), None).unwrap(),
-        );
-        assert!(is_machine(&machine), "--json/--jq/--template discard them");
     }
 
     #[test]

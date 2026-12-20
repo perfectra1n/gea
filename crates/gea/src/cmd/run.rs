@@ -62,17 +62,20 @@
 //! Gitea 1.27's API has no route that cancels a run; only the web UI can. The command is absent
 //! rather than present-and-failing, and `gea run view --web` opens the page that has the button.
 
+use std::ops::ControlFlow;
+
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
 use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::http::{Request, encode};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::{ActionRunner, ActionWorkflowJob, ActionWorkflowRun};
 
+use crate::cmd::support::render::{Blank, YesNo};
 use crate::global::GlobalOpts;
-use crate::output::color;
 use crate::runtime::Runtime;
 
 use crate::cmd::ci::target::Target;
@@ -80,7 +83,7 @@ use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
 use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, UserArg, YesArg};
 use crate::cmd::support;
-use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 
 /// How many job logs [`print_logs`] fetches at once.
 ///
@@ -91,10 +94,12 @@ pub(crate) const LOG_CONCURRENCY: usize = 6;
 
 /// The field tables `--json` validates against. Items, never the envelopes the list endpoints
 /// wrap them in, because what the commands print is the items.
-pub(crate) const RUN_FIELDS: Fields = Fields::Op("GetWorkflowRun");
-pub(crate) const JOB_FIELDS: Fields = Fields::Op("getWorkflowJob");
-const ARTIFACT_FIELDS: Fields = Fields::Op("getArtifact");
-const RUNNER_FIELDS: Fields = Fields::Op("getRepoRunner");
+pub(crate) const RUN_FIELDS: FieldTable = FieldTable::Op("GetWorkflowRun");
+pub(crate) const JOB_FIELDS: FieldTable = FieldTable::Op("getWorkflowJob");
+const ARTIFACT_FIELDS: FieldTable = FieldTable::Op("getArtifact");
+const RUNNER_FIELDS: FieldTable = FieldTable::Op("getRepoRunner");
+/// Why a log pump has no `--json` fields.
+pub(crate) const LOGS_ARE_TEXT: &str = "job logs are text, not a JSON document";
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
@@ -244,37 +249,40 @@ pub struct RunnersArgs {
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Before the runtime, so `gea run list --json` needs no host, no token and no network.
-    if emit::discover(globals, fields_for(&args.command))? {
+    let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
-    }
-    crate::runtime::block_on(async move {
-        let rt = Runtime::new(globals)?;
+    };
+    support::in_runtime(globals, emit, async |rt, emit| {
         let api = Api::new(rt.client().clone());
         match &args.command {
-            Cmd::List(a) => list(&rt, globals, &api, a).await,
-            Cmd::View(a) => view(&rt, globals, &api, a).await,
-            Cmd::Rerun(a) => rerun(&rt, globals, &api, a).await,
-            Cmd::Delete(a) => delete(&rt, globals, &api, a).await,
-            Cmd::Logs(a) => logs(&rt, globals, &api, a).await,
-            Cmd::Watch(a) => watch(&rt, globals, &api, a).await,
-            Cmd::Jobs(a) => jobs(&rt, globals, &api, a).await,
-            Cmd::Artifacts(a) => artifacts(&rt, globals, &api, a).await,
-            Cmd::Runners(a) => runners(&rt, globals, &api, a).await,
+            Cmd::List(a) => list(rt, emit, globals, &api, a).await,
+            Cmd::View(a) => view(rt, emit, globals, &api, a).await,
+            Cmd::Rerun(a) => rerun(rt, globals, &api, a).await,
+            Cmd::Delete(a) => delete(rt, globals, &api, a).await,
+            Cmd::Logs(a) => logs(rt, emit, globals, &api, a).await,
+            Cmd::Watch(a) => watch(rt, globals, &api, a).await,
+            Cmd::Jobs(a) => jobs(rt, emit, globals, &api, a).await,
+            Cmd::Artifacts(a) => artifacts(rt, emit, globals, &api, a).await,
+            Cmd::Runners(a) => runners(rt, emit, globals, &api, a).await,
         }
     })
 }
 
 /// Which generated field table `--json` validates against, per subcommand.
-fn fields_for(cmd: &Cmd) -> Fields {
+fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => RUN_FIELDS,
-        // `--log` turns the command into a text pump, and `--json` cannot apply to it.
-        Cmd::View(a) if a.log || a.log_failed => Fields::None,
+        // `--log` turns the command into a text pump, which no output flag can apply to: refused
+        // before the logs are downloaded rather than after.
+        Cmd::View(a) if a.log || a.log_failed => FieldTable::Prose(LOGS_ARE_TEXT),
         Cmd::View(_) => RUN_FIELDS,
         Cmd::Jobs(_) => JOB_FIELDS,
         Cmd::Artifacts(_) => ARTIFACT_FIELDS,
         Cmd::Runners(_) => RUNNER_FIELDS,
-        Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Logs(_) | Cmd::Watch(_) => Fields::None,
+        Cmd::Logs(_) => FieldTable::Prose(LOGS_ARE_TEXT),
+        Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
+            FieldTable::Prose("this command reports on stderr and prints no document")
+        }
     }
 }
 
@@ -297,11 +305,16 @@ pub(crate) fn int(id: i64) -> Result<i32> {
 
 // ------------------------------------------------------------------------------------- list
 
-async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) -> Result<()> {
+async fn list(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ListArgs,
+) -> Result<()> {
     let slug = slug(rt, globals)?;
-    let limit = support::limit(None, globals);
-    let response = fetch_runs(api, slug, args, limit).await?;
-    let runs = &response.workflow_runs;
+    let (runs, total) = fetch_runs(api, slug, args, globals).await?;
+    let runs = &runs;
 
     // A repository with Actions switched off answers with an empty list, which reads as "no runs
     // yet" and sends the user looking for a workflow bug that is not there.
@@ -319,28 +332,27 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
         );
     }
 
-    let listing = Listing {
-        fields: RUN_FIELDS,
-        value: support::to_value(&runs)?,
-        count: runs.len(),
-        total: Some(response.total_count),
-        noun: "runs",
-    };
-    emit::list(rt, globals, listing, |t| {
-        t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
-        for r in runs {
-            t.row([
-                color::autocolor(rt.term(), outcome(&r.status, &r.conclusion)),
-                r.display_title.clone(),
-                workflow_file(&r.path).to_owned(),
-                r.head_branch.clone(),
-                r.event.clone(),
-                r.id.to_string(),
-                r.run_number.to_string(),
-                support::ago(r.started_at.as_ref()),
-            ]);
-        }
-    })
+    let drawn = *emit.term();
+    emit.list_value(
+        support::to_value(&runs)?,
+        runs.len(),
+        Shown::truncated("runs").total(total.and_then(|t| u64::try_from(t).ok())),
+        |t| {
+            t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
+            for r in runs {
+                t.row([
+                    support::render::state_cell(&drawn, outcome(&r.status, &r.conclusion)),
+                    r.display_title.clone(),
+                    workflow_file(&r.path).to_owned(),
+                    r.head_branch.clone(),
+                    r.event.clone(),
+                    r.id.to_string(),
+                    r.run_number.to_string(),
+                    support::render::ago(r.started_at.as_ref(), Blank::Empty),
+                ]);
+            }
+        },
+    )
 }
 
 /// What to say when `--branch` matched nothing.
@@ -353,14 +365,11 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 fn empty_branch_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
     args.branch.as_ref().map(|b| match b.parse::<Target>() {
         Ok(Target::Branch(_)) => {
-            let ci = here.command(&format!("ci {}", gitea_core::dry_run::shell_word(b)));
+            let ci = here.command_with("ci", &[b]);
             format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
         }
         Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
-            let prs = here.command(&format!(
-                "pr list --head {} --state all",
-                gitea_core::dry_run::shell_word(b)
-            ));
+            let prs = here.command_with("pr list", &[]).flag_value("--head", b).flag("--state all");
             format!(
                 "pull_request runs carry no branch on Gitea; gea ci finds them by commit, given \
                  the branch's pull request number, which `{prs}` shows"
@@ -376,49 +385,58 @@ async fn fetch_runs(
     api: &Api,
     slug: &RepoSlug,
     args: &ListArgs,
-    limit: usize,
-) -> Result<gitea_model::ActionWorkflowRunsResponse> {
-    let page_size = Some(i32::try_from(limit).unwrap_or(i32::MAX));
+    globals: &GlobalOpts,
+) -> Result<(Vec<ActionWorkflowRun>, Option<i64>)> {
+    // The route wraps each page in `{total_count, workflow_runs}`, so `support::pages` walks it
+    // until the limit is met; `total_count` is the size of the collection, which the banner
+    // needs for `Showing 30 of 412`.
     let actor = match &args.user {
         Some(user) => Some(user.resolve(api).await?),
         None => None,
     };
-    let mut response = match &args.workflow {
-        Some(file) => {
-            let q = query::ActionsListWorkflowRunsQuery {
-                actor: actor.clone(),
-                branch: args.branch.clone(),
-                event: args.event.clone(),
-                head_sha: args.commit.clone(),
-                status: args.status.map(|s| s.as_query().to_owned()),
-                limit: page_size,
-                ..Default::default()
-            };
-            api.workflow().runs(&slug.owner, &slug.name, file, &q).await?
-        }
-        None => {
-            let q = query::GetWorkflowRunsQuery {
-                actor: actor.clone(),
-                branch: args.branch.clone(),
-                event: args.event.clone(),
-                head_sha: args.commit.clone(),
-                status: args.status.map(|s| s.as_query().to_owned()),
-                limit: page_size,
-                ..Default::default()
-            };
-            api.run().list(&slug.owner, &slug.name, &q).await?
-        }
-    };
-    // The server clamps `limit` to `max_response_items` but never *below* what we asked for, so
-    // this only trims. `total_count` is left alone: it is the size of the collection, and the
-    // banner needs it to say `Showing 30 of 412`.
-    response.workflow_runs.truncate(limit);
-    Ok(response)
+    support::pages(globals, async |page, size| {
+        let response = match &args.workflow {
+            Some(file) => {
+                let q = query::ActionsListWorkflowRunsQuery {
+                    actor: actor.clone(),
+                    branch: args.branch.clone(),
+                    event: args.event.clone(),
+                    head_sha: args.commit.clone(),
+                    status: args.status.map(|s| s.as_query().to_owned()),
+                    page: Some(page),
+                    limit: Some(size),
+                    ..Default::default()
+                };
+                api.workflow().runs(&slug.owner, &slug.name, file, &q).await?
+            }
+            None => {
+                let q = query::GetWorkflowRunsQuery {
+                    actor: actor.clone(),
+                    branch: args.branch.clone(),
+                    event: args.event.clone(),
+                    head_sha: args.commit.clone(),
+                    status: args.status.map(|s| s.as_query().to_owned()),
+                    page: Some(page),
+                    limit: Some(size),
+                    ..Default::default()
+                };
+                api.run().list(&slug.owner, &slug.name, &q).await?
+            }
+        };
+        Ok((response.workflow_runs, Some(response.total_count)))
+    })
+    .await
 }
 
 // ------------------------------------------------------------------------------------- view
 
-async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
+async fn view(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &ViewArgs,
+) -> Result<()> {
     let here = here(rt, globals)?;
     let slug = &here.slug;
 
@@ -427,7 +445,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
     // discipline `repo view` applies to its README.
     if args.web {
         let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
-        return open_url(rt, &run.html_url);
+        return support::Interact::of(rt).open(&support::WebUrl::from_server(&run.html_url));
     }
 
     // Every remaining path needs both.
@@ -435,13 +453,17 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
 
     if args.log || args.log_failed {
         let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-        print_logs(rt, globals, api, slug, run.id, &jobs, only, args.log_failed).await?;
+        print_logs(emit, api, slug, run.id, &jobs, only, args.log_failed).await?;
         return exit_status(args.exit_status, here, &run, &jobs);
     }
 
+    let drawn = *emit.term();
     let mut rows = vec![
         ("title".to_owned(), run.display_title.clone()),
-        ("status".to_owned(), color::autocolor(rt.term(), outcome(&run.status, &run.conclusion))),
+        (
+            "status".to_owned(),
+            support::render::state_cell(&drawn, outcome(&run.status, &run.conclusion)),
+        ),
         ("workflow".to_owned(), workflow_file(&run.path).to_owned()),
         ("event".to_owned(), run.event.clone()),
         ("branch".to_owned(), run.head_branch.clone()),
@@ -450,7 +472,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
             "triggered by".to_owned(),
             run.trigger_actor.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
         ),
-        ("started".to_owned(), support::ago(run.started_at.as_ref())),
+        ("started".to_owned(), support::render::ago(run.started_at.as_ref(), Blank::Empty)),
         ("duration".to_owned(), duration(run.started_at.as_ref(), run.completed_at.as_ref())),
         ("attempt".to_owned(), run.run_attempt.to_string()),
         ("id".to_owned(), run.id.to_string()),
@@ -469,7 +491,7 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         ));
     }
 
-    emit::detail(rt, globals, RUN_FIELDS, support::to_value(&run)?, rows)?;
+    emit.detail(support::to_value(&run)?, rows)?;
 
     // Only when something is actually stuck, because it costs requests.
     if jobs.iter().any(|j| j.run_status().is_queued()) {
@@ -499,10 +521,10 @@ fn exit_status(
         Verdict::Pending => {
             return Err(support::usage(format!(
                 "run {} has not finished yet (status {}); --exit-status reports a conclusion, \
-                 so either wait for it with `{} --exit-status` or drop the flag",
+                 so either wait for it with `{}` or drop the flag",
                 run.id,
                 run.status,
-                here.command(&format!("run watch {}", run.id))
+                here.command_with(&format!("run watch {}", run.id), &[]).flag("--exit-status")
             )));
         }
         Verdict::Unreadable => {
@@ -615,7 +637,7 @@ pub(crate) async fn request_rerun(
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
     let run = delete_run(api, here(rt, globals)?, &args.run, |prompt| {
-        support::confirm_runtime(rt, args.yes.given(), prompt)
+        support::confirm(args.yes, support::Action::Fragment(prompt))
     })
     .await?;
     support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
@@ -653,11 +675,18 @@ fn delete_prompt(run: &ActionWorkflowRun, slug: &RepoSlug) -> String {
 
 // ------------------------------------------------------------------------------------- logs
 
-async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) -> Result<()> {
+async fn logs(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &LogsArgs,
+) -> Result<()> {
     let here = here(rt, globals)?;
+    let slug = &here.slug;
     let (run, jobs) = fetch_view(api, here, &args.run).await?;
     let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
-    print_logs(rt, globals, api, &here.slug, run.id, &jobs, only, args.failed).await
+    print_logs(emit, api, slug, run.id, &jobs, only, args.failed).await
 }
 
 /// Concatenate the per-job plaintext logs.
@@ -665,10 +694,8 @@ async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) ->
 /// Gitea has no run-level log route at all, only one per job, so walking the jobs is the only way
 /// to get a run's logs — and it produces something you can pipe into `grep -n`, which is the whole
 /// reason a porcelain command exists here rather than `gea raw job logs` once per job.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn print_logs(
-    rt: &Runtime,
-    globals: &GlobalOpts,
+    emit: &mut Emit,
     api: &Api,
     slug: &RepoSlug,
     run: RunId,
@@ -686,7 +713,7 @@ pub(crate) async fn print_logs(
         };
         let list = gitea_core::error::render::command(
             &format!("run jobs {run}"),
-            Some(&rt.host().to_string()),
+            crate::session::instance().as_deref(),
             Some(slug),
         );
         return Err(support::usage(format!("{why}; `{list}` lists the jobs and their ids")));
@@ -701,7 +728,7 @@ pub(crate) async fn print_logs(
         .iter()
         .zip(&logs)
         .map(|(job, text)| (headed.then(|| job_header(job)), text.as_str()));
-    emit::text(rt, globals, &concat_logs(sections))
+    emit.text(&concat_logs(sections))
 }
 
 /// The jobs whose logs `run logs` prints: `only` that one, and with `failed_only` just the ones
@@ -759,19 +786,23 @@ pub(crate) async fn fetch_jobs(
     const PAGE: i32 = 50;
     let run = int(run.get())?;
     let mut jobs = Vec::new();
-    for page in 1.. {
-        let q = query::ListWorkflowRunJobsQuery {
-            page: Some(page),
-            limit: Some(PAGE),
-            ..Default::default()
-        };
-        let resp = api.run().jobs(&slug.owner, &slug.name, run, &q).await?;
-        let got = resp.jobs.len();
-        jobs.extend(resp.jobs);
-        if got == 0 || jobs.len() as i64 >= resp.total_count {
-            break;
-        }
-    }
+    support::envelope(
+        None,
+        async |page| {
+            let q = query::ListWorkflowRunJobsQuery {
+                page: Some(page),
+                limit: Some(PAGE),
+                ..Default::default()
+            };
+            let resp = api.run().jobs(&slug.owner, &slug.name, run, &q).await?;
+            Ok((resp.jobs, resp.total_count))
+        },
+        |page| {
+            jobs.extend(page);
+            ControlFlow::Continue(())
+        },
+    )
+    .await?;
     Ok(jobs)
 }
 
@@ -892,24 +923,24 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 
 // ------------------------------------------------------------------------------------- jobs
 
-async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
+async fn jobs(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &OneArgs,
+) -> Result<()> {
     let here = here(rt, globals)?;
     let slug = &here.slug;
     let (_, jobs) = fetch_view(api, here, &args.run).await?;
-    let listing = Listing {
-        fields: JOB_FIELDS,
-        value: support::to_value(&jobs)?,
-        count: jobs.len(),
-        total: None,
-        noun: "jobs",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let drawn = *emit.term();
+    emit.list_value(support::to_value(&jobs)?, jobs.len(), Shown::truncated("jobs"), |t| {
         t.headers(["ID", "NAME", "STATUS", "RUNS-ON", "ATTEMPT", "RUNNER"]);
         for j in &jobs {
             t.row([
                 j.id.to_string(),
                 j.name.clone(),
-                color::autocolor(rt.term(), outcome(&j.status, &j.conclusion)),
+                support::render::state_cell(&drawn, outcome(&j.status, &j.conclusion)),
                 labels(&j.labels),
                 j.run_attempt.to_string(),
                 j.runner_name.clone(),
@@ -928,34 +959,35 @@ async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> 
 
 async fn artifacts(
     rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &ArtifactsArgs,
 ) -> Result<()> {
     let here = here(rt, globals)?;
     let slug = &here.slug;
-    let limit = support::limit(None, globals);
-    let mut items: Vec<gitea_model::ActionArtifact> = match &args.run {
+    let (owner, name) = (encode::seg(&slug.owner)?, encode::seg(&slug.name)?);
+    let route = match &args.run {
         Some(r) => {
             let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
-            let q = query::GetArtifactsOfRunQuery { name: args.name.clone() };
-            api.run().artifacts(&slug.owner, &slug.name, int(run.id.get())?, &q).await?.artifacts
+            let path = format!("/repos/{owner}/{name}/actions/runs/{}/artifacts", run.id.get());
+            query::GetArtifactsOfRunQuery { name: args.name.clone() }
+                .apply(Request::get(path).scope("read:repository"))
         }
         None => {
-            let q = query::GetArtifactsQuery { name: args.name.clone() };
-            api.artifact().list(&slug.owner, &slug.name, &q).await?.artifacts
+            let path = format!("/repos/{owner}/{name}/actions/artifacts");
+            query::GetArtifactsQuery { name: args.name.clone() }
+                .apply(Request::get(path).scope("read:repository"))
         }
     };
-    items.truncate(limit);
+    let (items, _) = support::pages(globals, async |page, size| {
+        let response: gitea_model::ActionArtifactsResponse =
+            api.client().json(paged(route.clone(), page, size)).await?;
+        Ok((response.artifacts, Some(response.total_count)))
+    })
+    .await?;
 
-    let listing = Listing {
-        fields: ARTIFACT_FIELDS,
-        value: support::to_value(&items)?,
-        count: items.len(),
-        total: None,
-        noun: "artifacts",
-    };
-    emit::list(rt, globals, listing, |t| {
+    emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("artifacts"), |t| {
         t.headers(["ID", "NAME", "SIZE", "RUN", "EXPIRED", "AGE"]);
         for a in &items {
             t.row([
@@ -963,8 +995,8 @@ async fn artifacts(
                 a.name.clone(),
                 size(a.size_in_bytes),
                 a.workflow_run.as_ref().map(|r| r.id.to_string()).unwrap_or_default(),
-                if a.expired { "yes".to_owned() } else { String::new() },
-                support::ago(a.created_at.as_ref()),
+                support::render::yes_no(a.expired, YesNo::YesBlank).to_owned(),
+                support::render::ago(a.created_at.as_ref(), Blank::Empty),
             ]);
         }
     })
@@ -972,48 +1004,29 @@ async fn artifacts(
 
 // ---------------------------------------------------------------------------------- runners
 
-async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersArgs) -> Result<()> {
-    let limit = support::limit(None, globals);
+async fn runners(
+    rt: &Runtime,
+    emit: &mut Emit,
+    globals: &GlobalOpts,
+    api: &Api,
+    args: &RunnersArgs,
+) -> Result<()> {
     let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
         slug(rt, globals).cloned()
     })?;
-    let mut items: Vec<ActionRunner> = match &scope {
-        OwnerScope::Global => {
-            let q = query::GetAdminRunnersQuery::default();
-            api.admin().get_admin_runners(&q).await?.runners
-        }
-        OwnerScope::Me => {
-            let q = query::GetUserRunnersQuery::default();
-            api.user().get_user_runners(&q).await?.runners
-        }
-        OwnerScope::Org(org) => {
-            let q = query::GetOrgRunnersQuery::default();
-            api.org().get_org_runners(org, &q).await?.runners
-        }
-        OwnerScope::Repo(slug) => {
-            let q = query::GetRepoRunnersQuery::default();
-            api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?.runners
-        }
-    };
-    items.truncate(limit);
+    let (items, _) = list_runners(api, globals, &scope, None, |_| true).await?;
 
-    let listing = Listing {
-        fields: RUNNER_FIELDS,
-        value: support::to_value(&items)?,
-        count: items.len(),
-        total: None,
-        noun: "runners",
-    };
-    emit::list(rt, globals, listing, |t| {
+    let drawn = *emit.term();
+    emit.list_value(support::to_value(&items)?, items.len(), Shown::truncated("runners"), |t| {
         t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
         for r in &items {
             t.row([
                 r.id.to_string(),
                 r.name.clone(),
-                color::autocolor(rt.term(), &r.status),
+                support::render::state_cell(&drawn, &r.status),
                 labels(&runner_labels(r)),
-                yes(r.busy),
-                yes(r.disabled),
+                support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
+                support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
             ]);
         }
     })?;
@@ -1029,8 +1042,54 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
     Ok(())
 }
 
-fn yes(b: bool) -> String {
-    if b { "yes".to_owned() } else { String::new() }
+/// The runners `scope` can use, walked page by page under `-L`/`--paginate`, keeping those
+/// `keep` accepts before the window is cut; `disabled` is the route's own filter. Answers the
+/// runners and the size of the whole (unfiltered) collection.
+pub(crate) async fn list_runners(
+    api: &Api,
+    globals: &GlobalOpts,
+    scope: &OwnerScope,
+    disabled: Option<bool>,
+    keep: impl Fn(&ActionRunner) -> bool,
+) -> Result<(Vec<ActionRunner>, Option<i64>)> {
+    let route = match scope {
+        OwnerScope::Global => query::GetAdminRunnersQuery { disabled }
+            .apply(Request::get("/admin/actions/runners").scope("read:admin")),
+        OwnerScope::Me => query::GetUserRunnersQuery { disabled }
+            .apply(Request::get("/user/actions/runners").scope("read:user")),
+        OwnerScope::Org(org) => query::GetOrgRunnersQuery { disabled }.apply(
+            Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)?))
+                .scope("read:organization"),
+        ),
+        OwnerScope::Repo(slug) => {
+            let path = format!(
+                "/repos/{}/{}/actions/runners",
+                encode::seg(&slug.owner)?,
+                encode::seg(&slug.name)?
+            );
+            query::GetRepoRunnersQuery { disabled }
+                .apply(Request::get(path).scope("read:repository"))
+        }
+    };
+    support::pages_where(
+        globals,
+        async |page, size| {
+            let response: gitea_model::ActionRunnersResponse =
+                api.client().json(paged(route.clone(), page, size)).await?;
+            Ok((response.runners, Some(response.total_count)))
+        },
+        keep,
+    )
+    .await
+}
+
+/// Page `page` of `size` items of an Actions route that wraps its pages in `{total_count,
+/// <items>}` and whose API description declares no `page` or `limit` (the runner and artifact
+/// lists). Gitea reads both there as on every list, but the generated operation has no way to
+/// send them, so the request is built here: the route's path and token scope, its filters through
+/// the generated query struct, and the page on top.
+fn paged(route: Request, page: i32, size: i32) -> Request {
+    route.query("page", page).query("limit", size)
 }
 
 /// A runner's label names. Gitea sends them as objects (`{id, name, type}`), but only the name is
@@ -1246,10 +1305,6 @@ fn size(bytes: i64) -> String {
     if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
-fn open_url(rt: &Runtime, url: &str) -> Result<()> {
-    crate::cmd::browse::open_or_print(rt, url, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,9 +1382,15 @@ mod tests {
             user: Some(UserArg::from("alice".to_owned())),
             ..no_filters()
         };
-        let out =
-            fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
-        assert_eq!(out.workflow_runs.len(), 1);
+        let (runs, _) = fetch_runs(
+            &api_for(fake.clone()),
+            &RepoSlug::new("o", "r"),
+            &args,
+            &GlobalOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runs.len(), 1);
 
         let q = fake.calls()[0].query.clone();
         let has = |pair: &str| q.split('&').any(|p| p == pair);
@@ -1338,7 +1399,8 @@ mod tests {
         assert!(has("branch=main"), "{q}");
         assert!(has("head_sha=deadbeef"), "{q}");
         assert!(has("actor=alice"), "{q}");
-        assert!(has("limit=30"), "{q}");
+        // The page size, not the limit: `-L` only says when the walk stops.
+        assert!(has("limit=50") && has("page=1"), "{q}");
     }
 
     /// Bug this prevents: `run list -u @me` asking for runs by a user called `@me`.
@@ -1358,7 +1420,9 @@ mod tests {
                 ),
         );
         let args = ListArgs { user: Some(UserArg::Me), ..no_filters() };
-        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
+        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
+            .await
+            .unwrap();
         let q = fake.calls()[1].query.clone();
         assert!(q.split('&').any(|p| p == "actor=tester"), "{q}");
     }
@@ -1374,7 +1438,9 @@ mod tests {
             Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
         ));
         let args = ListArgs { workflow: Some("ci.yml".into()), ..no_filters() };
-        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
+        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, &GlobalOpts::default())
+            .await
+            .unwrap();
         assert_eq!(fake.call_count(), 1, "{:?}", fake.calls());
     }
 
@@ -1390,11 +1456,40 @@ mod tests {
                 r#"{"total_count":9,"workflow_runs":[{"id":1},{"id":2},{"id":3},{"id":4}]}"#,
             ),
         ));
-        let out =
-            fetch_runs(&api_for(fake), &RepoSlug::new("o", "r"), &no_filters(), 2).await.unwrap();
-        assert_eq!(out.workflow_runs.len(), 2);
+        let two = GlobalOpts { limit: Some(2), ..GlobalOpts::default() };
+        let (runs, total) =
+            fetch_runs(&api_for(fake), &RepoSlug::new("o", "r"), &no_filters(), &two)
+                .await
+                .unwrap();
+        assert_eq!(runs.len(), 2);
         // The banner still needs the real size of the collection.
-        assert_eq!(out.total_count, 9);
+        assert_eq!(total, Some(9));
+    }
+
+    /// Bug this prevents: `run list --paginate` showing one page of a repository's runs. The
+    /// wrapper object hides the list from the `Link`-following paginator, so the pages are walked
+    /// by number until `total_count` runs were seen.
+    #[tokio::test]
+    async fn paginate_walks_every_page_of_runs() {
+        let fake = Arc::new(FakeTransport::new().on_fn(
+            "GET".parse().unwrap(),
+            "/api/v1/repos/o/r/actions/runs",
+            |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let ids = [page * 2 - 1, page * 2].map(|id| format!(r#"{{"id":{id}}}"#)).join(",");
+                Canned::json(200, format!(r#"{{"total_count":5,"workflow_runs":[{ids}]}}"#))
+            },
+        ));
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let (runs, total) =
+            fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &no_filters(), &all)
+                .await
+                .unwrap();
+        assert_eq!(runs.iter().map(|r| r.id.get()).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(total, Some(5));
+        let pages: Vec<String> =
+            fake.calls().iter().filter_map(|c| c.query_param("page").map(str::to_owned)).collect();
+        assert_eq!(pages, ["1", "2", "3"], "stops once total_count runs were seen");
     }
 
     /// The whole point of the group. Bug this prevents: a run that waits forever because no
@@ -1827,10 +1922,24 @@ mod tests {
             assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
             assert!(!note.contains("ci '"), "{branch}: {note}");
             let pr_list = format!(
-                "`gea pr list --head {} --state all --host git.example.org -R o/r`",
+                "`gea pr list --host git.example.org -R o/r --head {} --state all`",
                 gitea_core::dry_run::shell_word(branch)
             );
             assert!(note.contains(&pr_list), "{branch}: {note}");
+        }
+    }
+
+    /// Bug this prevents: a hint whose flag value starts with `-` (`--head -x`) or holds a blank
+    /// pasting as something else. Built with `flag_value`, each pastes back to the value given.
+    #[test]
+    fn a_hints_flag_values_parse_back_as_given() {
+        use crate::cmd::support::testing::{leaf_values, parse_back};
+        for head in ["feature", "-x", "-x y", "a b", "it's", "--state"] {
+            let line =
+                here().command_with("pr list", &[]).flag_value("--head", head).flag("--state all");
+            let m = parse_back(&line.to_string()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(leaf_values(&m, &["pr", "list"], "head"), [head], "{line}");
+            assert_eq!(leaf_values(&m, &["pr", "list"], "state"), ["all"], "{line}");
         }
     }
 
@@ -1970,8 +2079,14 @@ mod tests {
         let jobs =
             fetch_jobs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), RunId::new(7)).await;
         let jobs = jobs.unwrap();
-        assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
-        assert!(fake.calls()[1].query.contains("page=2"), "{:?}", fake.calls());
+        assert_eq!(
+            crate::cmd::support::testing::page_requests(
+                &fake,
+                "/api/v1/repos/o/r/actions/runs/7/jobs"
+            ),
+            ["page=1 limit=50", "page=2 limit=50"],
+            "until total_count jobs were seen"
+        );
         assert_eq!(jobs.len(), 2);
     }
 
@@ -2120,34 +2235,174 @@ mod tests {
                 GlobalOpts { json: Some("id,status,conclusion".into()), ..Default::default() },
             ),
         ] {
-            let listing = Listing {
-                fields: RUN_FIELDS,
-                value: serde_json::to_value(&runs).unwrap(),
-                count: runs.len(),
-                total: Some(7),
-                noun: "runs",
-            };
-            let mut buf = Vec::new();
-            emit::list_to(&mut buf, &term, &globals, listing, |t| {
-                t.headers([
-                    "STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE",
-                ]);
-                for r in &runs {
-                    t.row([
-                        outcome(&r.status, &r.conclusion).to_owned(),
-                        r.display_title.clone(),
-                        workflow_file(&r.path).to_owned(),
-                        r.head_branch.clone(),
-                        r.event.clone(),
-                        r.id.to_string(),
-                        r.run_number.to_string(),
-                        String::new(),
-                    ]);
-                }
-            })
-            .unwrap();
-            report.push_str(&format!("== {label}\n{}", String::from_utf8(buf).unwrap()));
+            let out = crate::cmd::support::testing::emitted(&globals, RUN_FIELDS, &term, |e| {
+                e.list_value(
+                    serde_json::to_value(&runs).unwrap(),
+                    runs.len(),
+                    Shown::truncated("runs").total(Some(7)),
+                    |t| {
+                        t.headers([
+                            "STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE",
+                        ]);
+                        for r in &runs {
+                            t.row([
+                                outcome(&r.status, &r.conclusion).to_owned(),
+                                r.display_title.clone(),
+                                workflow_file(&r.path).to_owned(),
+                                r.head_branch.clone(),
+                                r.event.clone(),
+                                r.id.to_string(),
+                                r.run_number.to_string(),
+                                String::new(),
+                            ]);
+                        }
+                    },
+                )
+            });
+            report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+}
+
+#[cfg(test)]
+mod output_contract {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use crate::cmd::support::testing as t;
+
+    const RUN: &str = r#"{"id":7,"run_number":3,"display_title":"Add a thing","status":"completed","conclusion":"success","path":"ci.yml@refs/heads/main","event":"push","head_branch":"main","head_sha":"abc123","run_attempt":1,"html_url":"https://forge.test/o/r/actions/runs/3"}"#;
+    const JOBS: &str = r#"{"total_count":2,"jobs":[{"id":11,"name":"build","status":"completed","conclusion":"success","labels":["ubuntu-latest"],"run_attempt":1,"runner_name":"r1"},{"id":12,"name":"test","status":"completed","conclusion":"success","labels":["ubuntu-latest"],"run_attempt":1,"runner_name":"r1"}]}"#;
+    const ARTIFACTS: &str = r#"{"total_count":1,"artifacts":[{"id":5,"name":"dist","size_in_bytes":2048,"expired":false,"workflow_run":{"id":7}}]}"#;
+    const RUNNERS: &str = r#"{"total_count":1,"runners":[{"id":2,"name":"r1","status":"online","busy":false,"disabled":false,"labels":[{"id":1,"name":"ubuntu-latest","type":"custom"}]}]}"#;
+
+    /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, the log text,
+    /// and the leaves that print no document.
+    #[test]
+    fn every_leaf_in_every_output_mode() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/runs",
+            Canned::json(200, format!(r#"{{"total_count":1,"workflow_runs":[{RUN}]}}"#)),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty/actions/runs",
+            Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/empty",
+            Canned::json(200, r#"{"id":2,"full_name":"o/empty","has_actions":true}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7", Canned::json(200, RUN));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/runs/7/jobs", Canned::json(200, JOBS));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/11/logs",
+            Canned::text(200, "building\n"),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/actions/jobs/12/logs",
+            Canned::text(200, "testing\n"),
+        );
+        let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/actions/runs/7", t::empty());
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/artifacts", Canned::json(200, ARTIFACTS));
+        let fake =
+            t::on(fake, "GET", "/api/v1/repos/o/r/actions/runners", Canned::json(200, RUNNERS));
+
+        let runs: [&[&str]; 22] = [
+            &["run", "list"],
+            &["run", "list", "--json", "id,status"],
+            &["run", "list", "--jq", ".[].display_title"],
+            &["run", "list", "--json"],
+            &["run", "list", "-R", "o/empty"],
+            &["run", "list", "-R", "o/empty", "--json", "id"],
+            &["run", "view", "7"],
+            &["run", "view", "7", "--json", "id,conclusion"],
+            &["run", "view", "7", "--log"],
+            &["run", "view", "7", "--log", "--json", "id"],
+            &["run", "logs", "7"],
+            &["run", "logs", "7", "--job", "11"],
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--json"],
+            &["run", "jobs", "7"],
+            &["run", "jobs", "7", "--json", "id,name"],
+            &["run", "artifacts"],
+            &["run", "artifacts", "--jq", ".[].name"],
+            &["run", "runners"],
+            &["run", "runners", "--json", "name,status"],
+            &["run", "delete", "7", "--yes", "--json"],
+            &["run", "watch", "7", "--jq", "."],
+        ];
+        insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `run artifacts` and `run runners` making one request and cutting its
+    /// answer, so `--paginate` and a `--limit` past Gitea's first page showed that page alone.
+    #[test]
+    fn artifacts_and_runners_walk_every_page() {
+        fn two_pages(
+            key: &'static str,
+        ) -> impl Fn(&gitea_core::http::transport::RecordedCall) -> Canned {
+            move |call| {
+                let page: i64 = call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let items = match page {
+                    1 => r#"{"id":1,"name":"a"},{"id":2,"name":"b"}"#,
+                    2 => r#"{"id":3,"name":"c"},{"id":4,"name":"d"}"#,
+                    _ => "",
+                };
+                Canned::json(200, format!(r#"{{"total_count":4,"{key}":[{items}]}}"#))
+            }
+        }
+        for (argv, path, key) in [
+            (&["run", "artifacts"][..], "/api/v1/repos/o/r/actions/artifacts", "artifacts"),
+            (&["run", "runners"][..], "/api/v1/repos/o/r/actions/runners", "runners"),
+        ] {
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages(key)));
+            let mut all = argv.to_vec();
+            all.extend(["--paginate", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&all, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{all:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n4\n", "{all:?}");
+            assert_eq!(t::page_requests(&fake, path), ["page=1 limit=50", "page=2 limit=50"]);
+
+            let fake = Arc::new(t::on_fn(t::transport(), "GET", path, two_pages(key)));
+            let mut three = argv.to_vec();
+            three.extend(["--limit", "3", "--jq", ".[].id"]);
+            let (result, out) = t::run_captured(&three, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{three:?}: {e}"));
+            assert_eq!(out, "1\n2\n3\n", "{three:?}");
+        }
+    }
+
+    /// Bug this prevents: `run logs 7 --jq .` downloading every job's log and only then refusing a
+    /// filter that could never apply to text.
+    #[test]
+    fn the_log_leaves_refuse_machine_flags_before_any_request() {
+        let runs: [&[&str]; 6] = [
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--template", "{{.}}"],
+            &["run", "view", "7", "--log", "--jq", "."],
+            &["run", "view", "7", "--log-failed", "--template", "{{.}}"],
+            &["ci", "logs", "--jq", "."],
+            &["ci", "logs", "--template", "{{.}}"],
+        ];
+        for argv in runs {
+            let fake = Arc::new(t::transport());
+            let result = t::run_argv(argv, Arc::clone(&fake), t::checkout);
+            assert_eq!(result.err().map(|e| e.exit_code()), Some(2), "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?} sent {:?}", fake.calls());
+        }
     }
 }
