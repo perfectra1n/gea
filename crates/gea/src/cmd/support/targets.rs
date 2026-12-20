@@ -120,7 +120,12 @@ impl<T> Plan<T> {
                 // acting, and the checks that failed before it are said, since nothing else
                 // lists them now.
                 Err(e) if e.stops_a_batch() => {
-                    let rest: Vec<String> = raw[i + 1..].iter().map(ToString::to_string).collect();
+                    // A later name for a target already checked was not left untried.
+                    let rest: Vec<String> = raw[i + 1..]
+                        .iter()
+                        .map(ToString::to_string)
+                        .filter(|r| !targets.iter().any(|t| t.label == *r))
+                        .collect();
                     say_stopped(report, &failed, &rest, &label);
                     return Err(e);
                 }
@@ -211,6 +216,9 @@ impl<T> Plan<T> {
 /// What a batch stopped at `at` says beside that error: each failure before it (listed nowhere
 /// else now, since the stopping error is the answer), then the targets not tried. The one wording
 /// for the checks, the writes and `gea ci rerun`'s runs.
+///
+/// A target is not tried once, however often it was typed, and one that failed already or is
+/// `at` itself is not among them.
 pub(crate) fn say_stopped(
     report: &mut dyn FnMut(&str),
     failed: &[(String, StepFailure)],
@@ -220,8 +228,18 @@ pub(crate) fn say_stopped(
     for (before, why) in failed {
         report(&format!("failed: {before}: {}", why.reason));
     }
-    if !rest.is_empty() {
-        report(&format!("not tried: {}, which would fail the same way as {at}", rest.join(", ")));
+    let mut untried: Vec<&str> = Vec::with_capacity(rest.len());
+    for r in rest {
+        let seen = untried.contains(&r.as_str()) || failed.iter().any(|(f, _)| f == r);
+        if !seen && r != at {
+            untried.push(r);
+        }
+    }
+    if !untried.is_empty() {
+        report(&format!(
+            "not tried: {}, which would fail the same way as {at}",
+            untried.join(", ")
+        ));
     }
 }
 
@@ -710,6 +728,29 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.exit_code(), 4, "{e:?}");
         assert_eq!(testing::requests(&fake).len(), 2, "{:?}", testing::requests(&fake));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("failed: 9: "), "{lines:?}");
+        assert_eq!(lines[1], "not tried: 2, which would fail the same way as 1");
+    }
+
+    /// Bug this prevents: `issue delete 4 9 1 4 9 1 2 2`, stopped by a refused token at 1, saying
+    /// "not tried: 4, 9, 1, 2, 2": 4 was checked, 9 had already failed, 1 is what stopped it, and
+    /// 2 was typed twice. Only what was neither checked nor failed is not tried, once each.
+    #[tokio::test]
+    async fn not_tried_lists_each_unchecked_target_once() {
+        let missing = Canned::json(404, r#"{"message":"issue does not exist"}"#);
+        let fake = reading(&[(9, missing), (1, token_refused())]);
+        let api = testing::api(fake.clone());
+        let mut lines = Vec::new();
+        let e = Plan::resolve_reporting(
+            &numbers(&[4, 9, 1, 4, 9, 1, 2, 2]),
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |issue| issue.number,
+            &mut |l| lines.push(l.to_owned()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e:?}");
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].starts_with("failed: 9: "), "{lines:?}");
         assert_eq!(lines[1], "not tried: 2, which would fail the same way as 1");
