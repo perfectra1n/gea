@@ -1873,6 +1873,30 @@ mod tests {
         assert_eq!(found.version, "1.2.3");
     }
 
+    /// Bug this prevents: the uniqueness check reading only the first `-L` (30 by default)
+    /// packages, so a second version further down the collection went unseen and `package delete
+    /// mycrate` deleted the first one it saw instead of refusing as ambiguous.
+    #[tokio::test]
+    async fn resolution_reads_every_match_past_the_list_window() {
+        let item = |id: usize, name: &str, version: &str| {
+            format!(r#"{{"id":{id},"name":"{name}","version":"{version}","type":"cargo"}}"#)
+        };
+        let mut items = vec![item(1, "mycrate", "1.0.0")];
+        items.extend((2..=34).map(|id| item(id, "mycrate-macros", &format!("0.{id}.0"))));
+        items.push(item(35, "mycrate", "2.0.0"));
+        let fake = Arc::new(FakeTransport::new().on(
+            testing::method("GET"),
+            "/api/v1/packages/acme",
+            testing::one_page(&format!("[{}]", items.join(","))),
+        ));
+        let api = testing::api(fake);
+        let e = resolve(&api, Verb::Delete, nowhere(), "acme", "mycrate", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("matches 2 package versions"), "{e}");
+    }
+
     /// Fully specified: one request to the versioned path, and no listing at all. This is the
     /// scripted path and it must not pay for the interactive path's convenience.
     #[tokio::test]
