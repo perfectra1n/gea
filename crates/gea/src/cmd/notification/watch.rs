@@ -27,6 +27,12 @@ use crate::output::Term;
 /// How long a watch whose output is not a terminal runs when `--timeout` is not given.
 const PIPED_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The least time each request of a check is given; see [`request_bound`].
+const MIN_REQUEST_TIME: Duration = Duration::from_secs(30);
+
+/// How far past `--timeout` a check that has started may run before its requests give up.
+const DEADLINE_GRACE: Duration = Duration::from_secs(10);
+
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = WATCH_HELP)]
 pub struct WatchArgs {
@@ -54,7 +60,8 @@ When the output is not a terminal (a pipe, or --output's file) and --timeout is 
 watch stops after a minute, so a script that forgot --timeout does not hang a CI job.
 
 --timeout never cuts a check short: one that has started reads to its end and is printed, and no
-new check starts after the deadline. The watch then exits 0 if its last check answered. If the
+new check starts after the deadline. Each request a check sends gives up after twice --interval
+(at least 30s), and no later than 10s past --timeout; one that gives up fails its check. The watch then exits 0 if its last check answered. If the
 latest checks were failing (an outage still under way), it exits with that failure's code (6
 network, 7 server error, ...). If no check answered at all, it exits 8 (still pending) and names
 the same watch to start over.
@@ -72,6 +79,11 @@ pub(super) async fn watch(
 ) -> Result<()> {
     let timeout = args.timeout.unwrap_or_else(|| default_timeout(emit));
     let mut ticker = Ticker::start(args.interval, timeout)?;
+    // The transport has no whole-request timeout, so a server that never answers would hang the
+    // watch past any deadline. Each request is bounded instead; one that gives up fails its
+    // check, which the outage rules below then judge.
+    let until = ticker.deadline().and_then(|d| d.checked_add(DEADLINE_GRACE));
+    let _bounded = gitea_core::http::bound_requests(request_bound(args.interval), until);
     if !emit.machine() {
         emit.done("Watching notifications; press Ctrl-C to stop");
     }
@@ -106,7 +118,8 @@ pub(super) async fn watch(
         match ticker.next().await {
             Tick::Poll => {}
             Tick::TimedOut => {
-                at_deadline(first.is_some(), &mut outage, || unfinished(globals, args, timeout))?;
+                let waited = timeout.get().unwrap_or_default().max(ticker.waited());
+                at_deadline(first.is_some(), &mut outage, || unfinished(globals, args, waited))?;
                 // A watch that printed nothing still leaves `--output`'s file holding this run's
                 // (empty) answer.
                 return emit.nothing();
@@ -178,16 +191,22 @@ fn at_deadline(
     }
 }
 
-/// No check answered by `--timeout`: still pending, resumed by the same watch started over, with
-/// twice the time (or none, when there was no timeout to double).
-fn unfinished(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Error {
-    let waited = timeout.get().unwrap_or_default();
+/// No check answered by `--timeout`, after `waited` (the time the watch ran, which a check's
+/// last request can stretch past `--timeout`): still pending, resumed by the same watch started
+/// over, with twice that time.
+fn unfinished(globals: &GlobalOpts, args: &WatchArgs, waited: Duration) -> Error {
     let doubled = Timeout::after(waited.saturating_mul(2));
     Error::new(ErrorKind::StillPending {
         what: "a first look at the notifications".to_owned(),
         waited,
         resume: resume(globals, args, doubled),
     })
+}
+
+/// How long each request of a check may take: twice the interval, and at least
+/// [`MIN_REQUEST_TIME`], so a slow instance still answers a watch that polls often.
+fn request_bound(interval: Interval) -> Duration {
+    interval.get().saturating_mul(2).max(MIN_REQUEST_TIME)
 }
 
 /// The same watch, to run again with `timeout`: its instance and repository, filters, first-check
@@ -600,7 +619,7 @@ mod tests {
         a.filters.types = vec![crate::args::SubjectKind::Pull];
         a.limit = Some(5);
         let globals = GlobalOpts::default();
-        let pending = || unfinished(&globals, &a, a.timeout.expect("a timeout"));
+        let pending = || unfinished(&globals, &a, Duration::from_secs(3));
         let mut outage = Outage::default();
         let failed: Result<Option<()>> = outage.record(Err(Error::new(ErrorKind::ServerError {
             status: 502,
@@ -738,6 +757,72 @@ mod tests {
             .filter(|c| c.query_param("page").is_none_or(|p| p == "1"))
             .count();
         assert_eq!(checks, 2);
+    }
+
+    /// A transport whose notification requests never answer, except by giving up when their
+    /// timeout runs out, as the real transport does. One sent with no timeout fails the test
+    /// rather than hanging it.
+    struct Silent(Arc<FakeTransport>);
+
+    impl gitea_core::http::Transport for Silent {
+        fn execute(
+            &self,
+            req: gitea_core::http::HttpRequest,
+        ) -> futures::future::BoxFuture<'_, Result<gitea_core::http::Response>> {
+            if !req.url.contains("/notifications") {
+                return self.0.execute(req);
+            }
+            Box::pin(async move {
+                let Some(after) = req.timeout else {
+                    panic!("a watch request with no timeout would hang: {}", req.url)
+                };
+                tokio::time::sleep(after).await;
+                Err(Error::new(ErrorKind::Timeout {
+                    host: "h".into(),
+                    after,
+                    phase: gitea_core::error::Phase::Headers,
+                }))
+            })
+        }
+    }
+
+    /// Bug this prevents: a server that accepts the request and never answers hanging the watch
+    /// forever, the piped one-minute default included, because the transport has no
+    /// whole-request timeout. Each request is bounded, and the watch ends by the deadline plus
+    /// the grace, still pending since no check answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_cannot_hang_the_watch() {
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        ));
+        let client = gitea_core::http::Client::builder(t::BASE, gitea_core::http::Auth::token("t"))
+            .transport(Arc::new(Silent(fake)))
+            .retry(gitea_core::http::RetryPolicy::none())
+            .probe_404(false)
+            .build()
+            .expect("a client");
+        let globals = GlobalOpts::default();
+        let table = FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD);
+        let (mut emit, buf) = t::buffered(&globals, table, &Term::piped());
+        let started = Instant::now();
+        let result = watch(&mut emit, &globals, &Api::new(client), &args("8")).await;
+        let took = started.elapsed();
+        assert!(took <= Duration::from_secs(8) + DEADLINE_GRACE, "{took:?}");
+        let e = result.expect_err("no check answered");
+        assert_eq!(e.exit_code(), 8, "{e}");
+        let ErrorKind::StillPending { resume, waited, .. } = e.kind() else { panic!("{e:?}") };
+        // What the watch really waited, and twice that to resume.
+        assert_eq!(*waited, took);
+        assert_eq!(
+            resume.to_string(),
+            format!("gea notification watch -i 5s --timeout {}", Timeout::after(took * 2))
+        );
+        assert_eq!(buf.text(), "");
+        assert_eq!(request_bound("5".parse().expect("an interval")), MIN_REQUEST_TIME);
+        assert_eq!(request_bound("1m".parse().expect("an interval")), Duration::from_secs(120));
     }
 
     /// A check is due an interval after the last one, and none is started once that is past the

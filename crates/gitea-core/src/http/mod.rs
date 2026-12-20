@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod base64;
+mod bound;
 mod confine;
 pub mod encode;
 pub mod multipart;
@@ -67,6 +68,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use bound::{Bounded, bound_requests};
 pub use confine::{confine, confine_reference};
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
@@ -1053,7 +1055,8 @@ impl Client {
             }
         };
 
-        Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout: req.timeout })
+        let timeout = bound::timeout_for(req.timeout);
+        Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout })
     }
 
     fn url_for(&self, req: &Request, extra_query: &[(&'static str, String)]) -> String {

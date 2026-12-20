@@ -245,6 +245,12 @@ impl Ticker {
         }
     }
 
+    /// When the timeout runs out, if it does: for a loop that bounds the requests of a check
+    /// by it (see `gitea_core::http::bound_requests`).
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// How long since [`Ticker::start`]: what a "still pending after …" reports.
     pub fn waited(&self) -> Duration {
         self.started.elapsed()
