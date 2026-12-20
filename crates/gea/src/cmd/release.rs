@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
-use gitea_core::dry_run::{WithheldBody, shell_word};
+use gitea_core::dry_run::WithheldBody;
 use gitea_core::error::render::{Carried, Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
-use gitea_core::http::Method;
+use gitea_core::http::{Method, encode};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
 use gitea_core::types::{CommitSha, RepoSlug};
@@ -441,7 +441,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     for path in &a.assets {
         transfer::check_readable(path)?;
     }
-    let names = upload_names(&a.assets, None, &a.tag, &cx.repo_args()?, true)?;
+    let names = upload_names(cx, &a.assets, None, &a.tag, true)?;
 
     if a.verify_tag {
         // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
@@ -494,7 +494,11 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
                 support::preview_write(
                     &cx.api,
                     Method::POST,
-                    &format!("/repos/{}/{}/releases/<new release>/assets", cx.owner()?, cx.name()?),
+                    &format!(
+                        "/repos/{}/{}/releases/<new release>/assets",
+                        encode::seg(cx.owner()?)?,
+                        encode::seg(cx.name()?)?
+                    ),
                     WithheldBody::Described(format!("{name} ({size}) from {}", path.display())),
                 );
             }
@@ -897,13 +901,10 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .find(|other| other.id != asset.id && same_asset_name(&other.name, a.new_name.as_str()));
     if let Some(clash) = clash {
         return Err(support::usage(format!(
-            "{} already has an asset called {:?}; delete it first with `gea release \
-             delete-asset {} {}{}`",
+            "{} already has an asset called {:?}; delete it first with `{}`",
             release.tag_name,
             clash.name,
-            shell_word(&release.tag_name),
-            shell_word(&clash.name),
-            cx.repo_args()?
+            hint_command(cx, "release delete-asset", &[&release.tag_name, &clash.name])?
         )));
     }
     let body = gitea_model::EditAttachmentOptions { name: Some(a.new_name.to_string()) };
@@ -938,7 +939,7 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         transfer::check_readable(path)?;
     }
     let rename = a.name.as_ref().map(AttachmentName::as_str);
-    let names = upload_names(&a.assets, rename, &a.target.tag, &cx.repo_args()?, false)?;
+    let names = upload_names(cx, &a.assets, rename, &a.target.tag, false)?;
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     // Every name is checked against the release before the first upload, so a refusal (exit 2)
     // still means nothing was sent.
@@ -966,13 +967,13 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
 
 /// The asset name each file uploads as (`rename`, else its basename), refusing two files that
 /// would upload as one name: two assets of one name are served at random. Checked before
-/// anything is sent; the refusal's command uploads to release `tag` (`repo_args` its
-/// repository), which `creating` it does not exist yet.
+/// anything is sent; the refusal's command uploads to release `tag` of `cx`'s repository, which
+/// `creating` it does not exist yet.
 fn upload_names(
+    cx: &Cx,
     paths: &[PathBuf],
     rename: Option<&str>,
     tag: &str,
-    repo_args: &str,
     creating: bool,
 ) -> Result<Vec<String>> {
     let names =
@@ -981,12 +982,12 @@ fn upload_names(
         if let Some(j) = names[..i].iter().position(|earlier| same_asset_name(earlier, name)) {
             return Err(support::usage(format!(
                 "{} and {} would both be uploaded as {name:?}; {}upload one of them on its own \
-                 under another name with `gea release upload {} --name <NEW>{repo_args} -- {}`",
+                 under another name with `{}`",
                 paths[j].display(),
                 paths[i].display(),
                 if creating { "create the release without one of them, then " } else { "" },
-                shell_word(tag),
-                shell_word(&paths[i].display().to_string())
+                hint_command(cx, "release upload", &[tag, &paths[i].display().to_string()])?
+                    .flag("--name <NEW>"),
             )));
         }
     }
@@ -1166,36 +1167,32 @@ async fn replace(
     run: &[String],
 ) -> Result<Attachment> {
     let temp = temporary_name(name, existing, run);
-    let tag = shell_word(&release.tag_name);
-    let repo_args = cx.repo_args()?;
+    let tag = release.tag_name.as_str();
     let (owner, repo) = (cx.owner()?, cx.name()?);
+    // `gea raw` takes the repository as positional words, so only the host is added.
+    let delete_old = |old: &Attachment| {
+        let (release, asset) = (release.id.to_string(), old.id.to_string());
+        let operands = [owner, repo, release.as_str(), asset.as_str()];
+        command_with("raw repo delete-release-attachment", &operands, Some(cx.host()), None)
+    };
     // `Err` only for a dry run's withheld upload, which goes on to preview the rest.
     let new = match send(cx, release.id, path, &temp).await {
         Ok(new) => Ok(new),
         Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
         Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded { .. }) => {
-            let delete_by_id = |old: &&Attachment| {
-                format!(
-                    "`gea raw repo delete-release-attachment{} {} {} {} {}`",
-                    cx.host_args(),
-                    shell_word(owner),
-                    shell_word(repo),
-                    release.id,
-                    old.id
-                )
-            };
+            let delete_by_id = |old: &&Attachment| format!("`{}`", delete_old(old));
+            let file = path.display().to_string();
             let upload = format!(
-                "`gea release upload {tag} --name {}{repo_args} -- {}`",
-                shell_word(name),
-                shell_word(&path.display().to_string())
+                "`{}`",
+                hint_command(cx, "release upload", &[tag, &file])?.flag_value("--name", name)
             );
             let hint = quota_hint(&e, olds, delete_by_id, &upload);
             return Err(e.with_hint(hint));
         }
         Err(e) => return Err(e),
     };
-    let rename_command = hint_command(cx, "release edit-asset", &[&release.tag_name, &temp])?
-        .flag_value("--name", name);
+    let rename_command =
+        hint_command(cx, "release edit-asset", &[tag, &temp])?.flag_value("--name", name);
     let mut done = vec![format!("upload {} as {temp}", path.display())];
     for (i, old) in olds.iter().enumerate() {
         let deleted = cx
@@ -1218,12 +1215,7 @@ async fn replace(
                     // would find only one of them.
                     retry: olds[i..]
                         .iter()
-                        .map(|left| {
-                            let (release, asset) = (release.id.to_string(), left.id.to_string());
-                            let operands = [owner, repo, release.as_str(), asset.as_str()];
-                            let words = "raw repo delete-release-attachment";
-                            command_with(words, &operands, Some(cx.host()), None).into()
-                        })
+                        .map(|left| delete_old(left).into())
                         .chain([rename_command.into()])
                         .collect(),
                 }));
@@ -1241,8 +1233,8 @@ async fn replace(
                 Method::PATCH,
                 &format!(
                     "/repos/{}/{}/releases/{}/assets/<new asset>",
-                    cx.owner()?,
-                    cx.name()?,
+                    encode::seg(cx.owner()?)?,
+                    encode::seg(cx.name()?)?,
                     release.id
                 ),
                 body,
@@ -1712,12 +1704,12 @@ mod tests {
         // By id (twins share a name), then the upload under the asset's own name.
         assert!(
             hint.contains(
-                "`gea raw repo delete-release-attachment --host git.example.org perf3ct gea 3 12`"
+                "`gea raw repo delete-release-attachment perf3ct gea 3 12 --host git.example.org`"
             ),
             "{hint}"
         );
         assert!(
-            hint.contains("--name checksums.txt --host git.example.org -R perf3ct/gea -- "),
+            hint.contains("--host git.example.org -R perf3ct/gea --name checksums.txt`"),
             "{hint}"
         );
     }
@@ -2551,7 +2543,7 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("would both be uploaded as \"app.tgz\""), "{e}");
         assert!(
-            e.to_string().contains("--name <NEW> --host git.example.org -R perf3ct/gea -- "),
+            e.to_string().contains(" --host git.example.org -R perf3ct/gea --name <NEW>`"),
             "{e}"
         );
         assert!(fake.calls().is_empty(), "nothing was sent");

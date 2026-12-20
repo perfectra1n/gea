@@ -145,19 +145,6 @@ impl Cx {
         })
     }
 
-    /// ` --host <saved> -R owner/name`: what a command a hint suggests carries to reach this
-    /// repository wherever it is pasted.
-    pub fn repo_args(&self) -> Result<String> {
-        let word = gitea_core::dry_run::shell_word;
-        Ok(format!(" --host {} -R {}", word(&self.host), word(&self.repo()?.to_string())))
-    }
-
-    /// ` --host <saved>`: for a suggested `gea raw` command, which takes the repository as
-    /// positional words but still needs the host.
-    pub fn host_args(&self) -> String {
-        format!(" --host {}", gitea_core::dry_run::shell_word(&self.host))
-    }
-
     /// The host as `hosts.toml` saves it.
     pub fn host(&self) -> &str {
         &self.host
@@ -374,8 +361,9 @@ pub async fn latest_release(cx: &Cx) -> Result<Release> {
         let slug = cx.repo().ok();
         e.retarget_not_found(Resource::Release, "latest", slug).with_hint(format!(
             "{} has no published release (drafts and prereleases do not count); pass a tag, \
-             as `gea release list` shows them",
-            slug.map(ToString::to_string).unwrap_or_default()
+             as `{}` shows them",
+            slug.map(ToString::to_string).unwrap_or_default(),
+            gitea_core::error::render::command("release list", Some(&cx.host), slug),
         ))
     })
 }
