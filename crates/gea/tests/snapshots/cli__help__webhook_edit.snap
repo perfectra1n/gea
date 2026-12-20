@@ -34,6 +34,12 @@ Options:
           Remove the hook's Authorization header (Gitea clears it on every edit unless it is
           re-sent)
 
+      --authorization-header-file <FILE>
+          Read the Authorization header value from a file; '-' reads stdin
+
+      --name <NAME>
+          Rename the hook; "" removes its name. Left alone when omitted
+
   -f, --field <KEY=VALUE>
           Set a configuration key; repeatable
 

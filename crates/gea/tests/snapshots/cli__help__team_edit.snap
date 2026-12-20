@@ -25,14 +25,21 @@ Options:
           
           [possible values: read, write, admin]
 
-      --unit <UNIT>
-          Replace the team's units, e.g. `--unit repo.code --unit repo.issues`
+      --unit <UNIT[=LEVEL]>
+          Change one unit's level, e.g. `--unit repo.code=write` or `--unit repo.wiki=none`; the
+          units you do not name keep theirs. A bare `--unit repo.code` takes --permission's level
 
       --all-repositories
           Give the team every repository in the organization
 
       --no-all-repositories
           Stop giving the team every repository in the organization
+
+      --can-create-repos
+          Let members create repositories in the organization
+
+      --no-can-create-repos
+          Stop members creating repositories in the organization
 
   -h, --help
           Print help (see a summary with '-h')

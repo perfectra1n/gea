@@ -26,6 +26,8 @@
 //! storing it is `gea auth login`'s job, and doing it in two places would mean two places to leak
 //! from.
 
+mod keys;
+
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -41,6 +43,7 @@ use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -86,6 +89,8 @@ pub enum KeyCmd {
     List(KeyListArgs),
     /// Add an SSH key from a file, or from stdin with `-`
     Add(KeyAddArgs),
+    /// Show one of your SSH keys, by id or title
+    View(keys::KeyViewArgs),
     /// Delete an SSH key by id
     Delete(KeyDeleteArgs),
 }
@@ -96,6 +101,15 @@ pub enum GpgCmd {
     List(KeyListArgs),
     /// Add an armoured GPG public key from a file, or from stdin with `-`
     Add(GpgAddArgs),
+    /// Show one of your GPG keys, by id or key id
+    View(keys::GpgViewArgs),
+    /// Print the token to sign with your key, to prove it is yours
+    ///
+    /// Sign and verify in one pipe:
+    ///   gea user gpg-key token | gpg -a --default-key KEY-ID --detach-sig | gea user gpg-key verify KEY-ID -
+    Token,
+    /// Mark a GPG key verified, with a signature of the token
+    Verify(keys::GpgVerifyArgs),
     /// Delete a GPG key by id
     Delete(KeyDeleteArgs),
 }
@@ -225,10 +239,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
             Cmd::SshKey(KeyCmd::List(a)) => ssh_list(emit, globals, &api, a).await,
             Cmd::SshKey(KeyCmd::Add(a)) => ssh_add(rt, emit, &api, a).await,
+            Cmd::SshKey(KeyCmd::View(a)) => {
+                keys::ssh_view(emit, &api, a, support::Reach::of(globals)).await
+            }
             Cmd::SshKey(KeyCmd::Delete(a)) => ssh_delete(rt, &api, a).await,
 
             Cmd::GpgKey(GpgCmd::List(a)) => gpg_list(emit, globals, &api, a).await,
             Cmd::GpgKey(GpgCmd::Add(a)) => gpg_add(rt, emit, &api, a).await,
+            Cmd::GpgKey(GpgCmd::View(a)) => {
+                keys::gpg_view(emit, &api, a, support::Reach::of(globals)).await
+            }
+            Cmd::GpgKey(GpgCmd::Token) => keys::gpg_token(emit, &api).await,
+            Cmd::GpgKey(GpgCmd::Verify(a)) => {
+                keys::gpg_verify(emit, &api, a, support::Reach::of(globals)).await
+            }
             Cmd::GpgKey(GpgCmd::Delete(a)) => gpg_delete(rt, &api, a).await,
 
             Cmd::Token(TokenCmd::List(a)) => token_list(rt, emit, globals, &api, a).await,
@@ -251,11 +275,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::View(_) | Cmd::List(_) => FieldTable::Op("userGet"),
-        Cmd::SshKey(KeyCmd::List(_)) | Cmd::SshKey(KeyCmd::Add(_)) => {
+        Cmd::SshKey(KeyCmd::List(_) | KeyCmd::Add(_) | KeyCmd::View(_)) => {
             FieldTable::Op("userCurrentListKeys")
         }
-        Cmd::GpgKey(GpgCmd::List(_)) | Cmd::GpgKey(GpgCmd::Add(_)) => {
+        Cmd::GpgKey(GpgCmd::List(_) | GpgCmd::Add(_) | GpgCmd::View(_) | GpgCmd::Verify(_)) => {
             FieldTable::Op("userCurrentListGPGKeys")
+        }
+        Cmd::GpgKey(GpgCmd::Token) => {
+            FieldTable::Prose("this command prints the token alone, ready to pipe into gpg")
         }
         Cmd::Token(TokenCmd::List(_)) => FieldTable::Op("userGetTokens"),
         Cmd::Token(TokenCmd::Create(_)) => FieldTable::Op("userCreateToken"),
@@ -355,30 +382,38 @@ async fn ssh_list(
     };
 
     emit.list_value(support::to_value(&keys)?, keys.len(), Shown::truncated("SSH keys"), |t| {
-        t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
-        for k in &keys {
-            t.row([
-                k.id.to_string(),
-                k.title.clone(),
-                key_type(&k.key),
-                k.fingerprint.clone(),
-                support::render::ago(k.created_at.as_ref(), Blank::Empty),
-            ]);
-        }
+        ssh_key_table(t, &keys);
     })
+}
+
+/// The SSH key listing, shared with `admin user key list`.
+pub(crate) fn ssh_key_table(t: &mut crate::output::Table, keys: &[PublicKey]) {
+    t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
+    for k in keys {
+        t.text_row([
+            k.id.to_string(),
+            k.title.clone(),
+            key_type(&k.key),
+            k.fingerprint.clone(),
+            support::render::ago(k.created_at.as_ref(), Blank::Empty),
+        ]);
+    }
 }
 
 async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) -> Result<()> {
     let material = support::value_file::read_value("<FILE>", &args.file, support::Shape::Verbatim)?;
     let key = ssh_key_body(&material, args.title.as_deref())?;
     let created = api.user().current_post_key(&key).await?;
-    support::note(rt.term(), &format!("added SSH key {} ({})", created.id, created.title));
+    support::note(
+        rt.term(),
+        &format!("added SSH key {} ({})", created.id, defang_line(&created.title)),
+    );
     emit.detail(
         support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
-            ("title".to_owned(), created.title.clone()),
-            ("fingerprint".to_owned(), created.fingerprint.clone()),
+            ("title".to_owned(), defang_line(&created.title)),
+            ("fingerprint".to_owned(), defang_line(&created.fingerprint)),
         ],
     )
 }
@@ -388,7 +423,7 @@ async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) ->
 /// An OpenSSH public key is `<type> <base64> [comment]`, and the comment is almost always
 /// `user@host` — a better label than anything a tool could invent, and the one the web UI shows
 /// when you paste the same key. Only when there is no comment does this fall back.
-fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> {
+pub(crate) fn ssh_key_body(material: &str, title: Option<&str>) -> Result<CreateKeyOption> {
     let key = material.trim();
     if key.is_empty() {
         return Err(support::usage(
@@ -501,12 +536,15 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
             armored_signature: Some(signature),
         })
         .await?;
-    support::note(rt.term(), &format!("added GPG key {} ({})", created.id, created.key_id));
+    support::note(
+        rt.term(),
+        &format!("added GPG key {} ({})", created.id, defang_line(&created.key_id)),
+    );
     emit.detail(
         support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
-            ("key id".to_owned(), created.key_id.clone()),
+            ("key id".to_owned(), defang_line(&created.key_id)),
             (
                 "verified".to_owned(),
                 support::render::yes_no(created.verified, YesNo::YesBlank).to_owned(),
@@ -681,7 +719,9 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
     // wrong credential.
     let password = match (crate::session::dry_run(), then) {
         (Some(_), Then::Write) => String::new(),
-        (Some(_) | None, Then::Read) | (None, Then::Write) => read_password(rt, username)?,
+        (Some(_) | None, Then::Read) | (None, Then::Write) => {
+            read_password(rt, username, support::Reach::of(globals))?
+        }
     };
     let mut creds = Credentials::new(Auth::basic(username, password));
     if let Some(code) = &globals.otp {
@@ -698,8 +738,9 @@ fn basic_api(rt: &Runtime, globals: &GlobalOpts, username: &str, then: Then) -> 
 /// The password: a hidden prompt, or stdin when there is no terminal.
 ///
 /// Read even in a dry run ([`InDryRun::Read`]): the caller asks for it only when a request it
-/// authenticates is really sent.
-fn read_password(rt: &Runtime, username: &str) -> Result<String> {
+/// authenticates is really sent. `reach` is how the command the refusal names reaches this
+/// instance.
+fn read_password(rt: &Runtime, username: &str, reach: support::Reach<'_>) -> Result<String> {
     use support::interact::{Ask, InDryRun, Needed, SecretAsk};
     support::interact::read_secret(
         None,
@@ -709,8 +750,8 @@ fn read_password(rt: &Runtime, username: &str) -> Result<String> {
             prompt: &format!("Password for {username}"),
             missing: &format!(
                 "this endpoint needs {username}'s password (a token is refused there by design), \
-                 and gea cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | gea user \
-                 token …"
+                 and gea cannot ask for it here; pipe it in: printf '%s' \"$PASS\" | {}",
+                reach.command("user token …"),
             ),
             piped: support::Shape::FirstLine,
             ask: Ask::Once,

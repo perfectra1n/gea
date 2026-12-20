@@ -258,6 +258,108 @@ fn the_package_porcelain_infers_owner_type_and_version_from_the_registry() {
     let _ = inst.api("DELETE", &format!("packages/{}/generic/{pkg}/2.0.0", inst.user), None);
 }
 
+/// `package upload` is the generic registry's client, and `versions`, `link`, `unlink` and
+/// `delete --all` act on a package as a whole. Driven against a registry the test fills through
+/// `gea` itself, so the upload route (outside `/api/v1`), the immutability refusal and the link
+/// rule are the server's, not a mock's.
+#[test]
+fn a_generic_package_is_uploaded_versioned_linked_and_deleted_whole() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: [
+            "package upload",
+            "package versions",
+            "package link",
+            "package unlink",
+            "package delete",
+            "package files",
+        ],
+        hits: ["listPackageVersions", "linkPackage", "unlinkPackage", "listPackageFiles"],
+    );
+
+    let pkg = unique_package_name(inst, "uppkg");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let a = dir.path().join("a.bin");
+    let b = dir.path().join("b.bin");
+    std::fs::write(&a, "first file\n").expect("write a.bin");
+    std::fs::write(&b, "second file, longer\n").expect("write b.bin");
+    let (a, b) = (a.display().to_string(), b.display().to_string());
+    let owner = inst.user.as_str();
+
+    // A dry run reports each PUT by size and path, and uploads nothing.
+    let dry = inst.gea(["package", "upload", &pkg, "1.0", &a, "--owner", owner, "--dry-run"]);
+    dry.assert_ok("gea package upload --dry-run");
+    dry.assert_says("bytes from");
+    let (code, _) = inst.api("GET", &format!("packages/{owner}/generic/{pkg}/1.0"), None);
+    assert_eq!(code, 404, "a dry run created the version");
+
+    inst.gea(["package", "upload", &pkg, "1.0", &a, &b, "--owner", owner])
+        .assert_ok("gea package upload")
+        .assert_says(&format!("/{owner}/-/packages/generic/{pkg}/1.0"));
+
+    // The same file again is already there, byte for byte (the registry's SHA-256 is ours), so a
+    // re-run converges: it succeeds and sends nothing new.
+    inst.gea(["package", "upload", &pkg, "1.0", &a, "--owner", owner])
+        .assert_ok("uploading a file the version already holds, unchanged");
+
+    // Packages are immutable: other content under a name the version holds is refused before
+    // any PUT, naming the way out.
+    let changed = dir.path().join("changed").join("a.bin");
+    std::fs::create_dir_all(changed.parent().expect("a parent")).expect("a directory");
+    std::fs::write(&changed, "first file, edited\n").expect("write the changed a.bin");
+    inst.gea(["package", "upload", &pkg, "1.0", &changed.display().to_string(), "--owner", owner])
+        .assert_code(2, "uploading other content under a name the version holds")
+        .assert_says("immutable");
+
+    inst.gea(["package", "upload", &pkg, "1.1", &a, "--owner", owner])
+        .assert_ok("gea package upload of a second version");
+
+    let versions = inst.gea(["package", "versions", &pkg, "--owner", owner, "--json", "version"]);
+    versions.assert_ok("gea package versions");
+    let listed: BTreeSet<String> = versions
+        .json()
+        .as_array()
+        .expect("versions --json is an array")
+        .iter()
+        .filter_map(|v| v["version"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(listed, BTreeSet::from(["1.0".to_owned(), "1.1".to_owned()]), "{listed:?}");
+
+    let files = inst.gea([
+        "package", "files", &pkg, "1.0", "--owner", owner, "--type", "generic", "--json", "name",
+    ]);
+    files.assert_ok("gea package files");
+    let names: BTreeSet<String> = files
+        .json()
+        .as_array()
+        .expect("files --json is an array")
+        .iter()
+        .filter_map(|f| f["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(names, BTreeSet::from(["a.bin".to_owned(), "b.bin".to_owned()]), "{names:?}");
+
+    let repo = TestRepo::create(inst, "pkglink");
+    inst.gea(["package", "link", &pkg, &repo.name, "--owner", owner, "--type", "generic"])
+        .assert_ok("gea package link");
+    let (_, linked) = inst.api("GET", &format!("packages/{owner}/generic/{pkg}/1.0"), None);
+    let linked: serde_json::Value = serde_json::from_str(&linked).expect("a package");
+    assert_eq!(linked["repository"]["name"], repo.name.as_str(), "{linked}");
+    // Another owner's repository is refused before any request.
+    inst.gea(["package", "link", &pkg, "someone-else/thing", "--owner", owner])
+        .assert_code(2, "linking to another owner's repository")
+        .assert_says("its own owner");
+
+    inst.gea(["package", "unlink", &pkg, "--owner", owner]).assert_ok("gea package unlink");
+    let (_, unlinked) = inst.api("GET", &format!("packages/{owner}/generic/{pkg}/1.0"), None);
+    let unlinked: serde_json::Value = serde_json::from_str(&unlinked).expect("a package");
+    assert!(unlinked["repository"].is_null(), "still linked: {unlinked}");
+
+    inst.gea(["package", "delete", &pkg, "--all", "--yes", "--owner", owner])
+        .assert_ok("gea package delete --all");
+    inst.gea(["package", "versions", &pkg, "--owner", owner, "--type", "generic"])
+        .assert_code(5, "versions of a deleted package");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------------------------

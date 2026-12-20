@@ -31,6 +31,15 @@ Options:
       --authorization-header <HEADER>
           Value for the Authorization header the server will send
 
+      --authorization-header-file <FILE>
+          Read the Authorization header value from a file; '-' reads stdin
+
+      --secret-file <FILE>
+          Read the signing secret from a file; '-' reads stdin
+
+      --name <NAME>
+          A name for the hook, shown in the web UI (at most 255 characters)
+
   -f, --field <KEY=VALUE>
           Any other configuration key: -f secret=hunter2. Repeatable, and passed through unvalidated
           because the API models the config as an untyped object

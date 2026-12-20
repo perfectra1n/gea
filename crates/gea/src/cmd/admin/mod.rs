@@ -23,11 +23,6 @@
 //! No command in this group touches [`Runtime::repo`], so `gea admin user create` works from
 //! `/tmp`. That is not incidental — an operator is usually not standing in a clone of the
 //! repository they are fixing.
-//!
-//! # Not implemented yet
-//!
-//! User **badges** have three routes in Gitea's API and no porcelain here yet. They are reachable
-//! as `gea raw admin list-user-badges`, `add-user-badges` and `delete-user-badges`.
 
 pub mod adopt;
 pub mod cron;
@@ -117,6 +112,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, args.command.fields())? else {
         return Ok(());
     };
+    if let Cmd::User(c) = &args.command {
+        user::check(c)?;
+    }
 
     crate::runtime::block_on(async move {
         // Deliberately never `rt.repo(globals)`: administering an instance is not something you
@@ -128,7 +126,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let mut emit = emit.bind(rt.term());
 
         let outcome = match &args.command {
-            Cmd::User(c) => user::run(&api, globals, &mut emit, c).await,
+            Cmd::User(c) => user::run(&rt, &api, globals, &mut emit, c).await,
             Cmd::Org(c) => org::run(&api, globals, &mut emit, c).await,
             Cmd::Repo(c) => repo::run(&api, globals, &mut emit, c).await,
             Cmd::Cron(c) => cron::run(&api, globals, &mut emit, c).await,

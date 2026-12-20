@@ -182,6 +182,157 @@ fn creating_an_account_and_editing_it_changes_exactly_the_settings_named() {
     assert_eq!(code, 404, "the account should be gone after delete: HTTP {code}: {body}");
 }
 
+/// A password from a file, and the settings `CreateUserOption` cannot carry.
+///
+/// `--prohibit-login` is a second request after the create, so only reading the account back
+/// shows it landed; the allow-* toggles are each a key that a typo would make Gitea ignore while
+/// the command still exits 0. The password file's second line must not become part of the
+/// password, which only a successful sign-in with the first line proves.
+#[test]
+fn a_password_file_and_the_follow_up_settings_reach_the_account() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["admin user create", "admin user edit"], hits: ["adminCreateUser", "adminEditUser"]);
+
+    let name = inst.unique_repo_name("adm-pwfile");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let first = dir.path().join("first");
+    std::fs::write(&first, "gea-itest-pw-file-1\nnot part of it\n").expect("write the password");
+    let first = first.display().to_string();
+
+    inst.gea([
+        "admin",
+        "user",
+        "create",
+        &name,
+        "--email",
+        &format!("{name}@example.invalid"),
+        "--password-file",
+        &first,
+        "--no-must-change-password",
+        "--prohibit-login",
+    ])
+    .assert_ok("gea admin user create --password-file --prohibit-login");
+    let user = Cleanup { inst, name: name.clone() };
+
+    let (code, body) = inst.api("GET", &format!("users/{name}"), None);
+    assert_eq!(code, 200, "{body}");
+    let read: serde_json::Value = serde_json::from_str(&body).expect("a user");
+    assert_eq!(read["prohibit_login"], true, "--prohibit-login was not applied: {read}");
+
+    inst.gea(["admin", "user", "edit", &name, "--no-allow-create-organization", "--allow-login"])
+        .assert_ok("gea admin user edit --no-allow-create-organization");
+    let (_, body) = inst.api("GET", &format!("users/{name}"), None);
+    let read: serde_json::Value = serde_json::from_str(&body).expect("a user");
+    assert_eq!(read["prohibit_login"], false, "--allow-login was not applied: {read}");
+
+    // Gitea's `User` does not report the setting, so it is read from what it does: the account
+    // may no longer create an organization.
+    let org = format!("{name}-org");
+    let code = as_user(
+        inst,
+        &name,
+        "gea-itest-pw-file-1",
+        "POST",
+        "orgs",
+        &format!(r#"{{"username":"{org}"}}"#),
+    );
+    let _ = inst.api("DELETE", &format!("orgs/{org}"), None);
+    assert_eq!(code, 403, "--no-allow-create-organization did not stop the account making {org}");
+
+    // The first line, alone, is the password: Basic auth with it works.
+    let signed_in = signs_in(inst, &name, "gea-itest-pw-file-1");
+    assert!(signed_in, "the password from the file's first line does not sign in");
+
+    let second = dir.path().join("second");
+    std::fs::write(&second, "gea-itest-pw-file-2\n").expect("write the password");
+    inst.gea(["admin", "user", "edit", &name, "--password-file", &second.display().to_string()])
+        .assert_ok("gea admin user edit --password-file");
+    assert!(signs_in(inst, &name, "gea-itest-pw-file-2"), "the edited password does not sign in");
+    drop(user);
+}
+
+/// Whether `user`/`password` authenticates over HTTP Basic, without any token.
+fn signs_in(inst: &Instance, user: &str, password: &str) -> bool {
+    as_user(inst, user, password, "GET", "user", "") == 200
+}
+
+/// The HTTP status of one API call made as `user` over HTTP Basic, without any token.
+fn as_user(
+    inst: &Instance,
+    user: &str,
+    password: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> i32 {
+    let mut c = std::process::Command::new("curl");
+    c.args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, "-u"])
+        .arg(format!("{user}:{password}"))
+        .args(["-H", "Content-Type: application/json"]);
+    if !body.is_empty() {
+        c.args(["-d", body]);
+    }
+    let out = c.arg(format!("{}/{path}", inst.api_base())).output().expect("curl runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+/// An account this test made through `gea`, purged on drop like [`TempUser`].
+struct Cleanup<'a> {
+    inst: &'a Instance,
+    name: String,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let _ = self.inst.api("DELETE", &format!("admin/users/{}?purge=true", self.name), None);
+    }
+}
+
+/// `--query`, `view` and `rename`, each against the server's own idea of the account.
+///
+/// The rename is the one with a consequence a mock cannot show: afterwards the new login answers,
+/// and the old one redirects to it. The account is renamed back so its fixture can
+/// clean it up by its original name.
+#[test]
+fn an_account_is_found_by_query_viewed_and_renamed() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["admin user view", "admin user rename", "admin user list"],
+        hits: ["userGet", "adminRenameUser", "adminSearchUsers"],
+    );
+    let user = TempUser::create(inst, "renamed");
+
+    let listed = inst.gea(["admin", "user", "list", "--query", &user.name, "--json", "login"]);
+    listed.assert_ok("gea admin user list --query");
+    let logins: Vec<String> = listed
+        .json()
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|u| u["login"].as_str().map(str::to_owned))
+        .collect();
+    assert!(logins.contains(&user.name), "--query did not find {}: {logins:?}", user.name);
+
+    let viewed = inst.gea(["admin", "user", "view", &user.name, "--json", "login,is_admin,email"]);
+    viewed.assert_ok("gea admin user view");
+    assert_eq!(viewed.json()["login"], user.name.as_str());
+    assert_eq!(viewed.json()["email"], user.email().as_str());
+
+    let new_name = format!("{}-2", user.name);
+    inst.gea(["admin", "user", "rename", &user.name, &new_name, "--yes"])
+        .assert_ok("gea admin user rename");
+    inst.gea(["admin", "user", "view", &new_name]).assert_ok("the new login after rename");
+    // Gitea keeps a redirect from the old login until another account takes it, which is why
+    // the rename's help says links keep working only until then: the old name answers with the
+    // renamed account.
+    let old = inst.gea(["admin", "user", "view", &user.name, "--json", "login"]);
+    old.assert_ok("the old login after rename");
+    assert_eq!(old.json()["login"], new_name.as_str(), "the old login did not follow the rename");
+
+    inst.gea(["admin", "user", "rename", &new_name, &user.name, "--yes"])
+        .assert_ok("gea admin user rename back");
+}
+
 /// Gitea refuses to delete an account that still owns repositories, and that refusal is worth a
 /// live test for two reasons. It is enforced entirely server-side, so a mock decides the outcome
 /// itself; and the failing call is a `DELETE`, the one shape where "the command exited non-zero"
@@ -271,21 +422,29 @@ fn deleting_an_account_that_still_owns_a_repository_is_refused_until_purge() {
 #[test]
 fn an_admin_added_ssh_key_lands_on_the_named_account_and_disappears_with_it() {
     let inst = instance_or_skip!();
-    cover!(raw: ["adminCreatePublicKey", "adminDeleteUserPublicKey"]);
+    cover!(
+        porcelain: ["admin user key add", "admin user key list", "admin user key delete"],
+        hits: ["adminCreatePublicKey", "adminDeleteUserPublicKey", "userListKeys"],
+    );
 
     let user = TempUser::create(inst, "adm-key");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let key_file = dir.path().join("id_ed25519.pub");
+    std::fs::write(&key_file, format!("{SSH_KEY_ADMIN_CREATE}\n")).expect("write the key");
 
     let created = inst.gea([
-        "raw",
         "admin",
-        "create-public-key",
+        "user",
+        "key",
+        "add",
         &user.name,
+        &key_file.display().to_string(),
         "--title",
         "gea-itest-admin-key",
-        "--key",
-        SSH_KEY_ADMIN_CREATE,
+        "--json",
+        "id",
     ]);
-    created.assert_ok("gea raw admin create-public-key");
+    created.assert_ok("gea admin user key add");
     let key_id = created.json()["id"].as_i64().expect("the new key's id");
 
     let keys = keys_of(inst, &user.name);
@@ -297,14 +456,36 @@ fn an_admin_added_ssh_key_lands_on_the_named_account_and_disappears_with_it() {
         "the server stored different key material than we sent"
     );
 
-    inst.gea(["raw", "admin", "delete-user-public-key", &user.name, &key_id.to_string()])
-        .assert_ok("gea raw admin delete-user-public-key");
+    let shown = inst.gea(["admin", "user", "key", "list", &user.name, "--json", "id,title"]);
+    shown.assert_ok("gea admin user key list");
+    assert_eq!(
+        shown.json()[0]["id"],
+        key_id,
+        "the listing is not this account's: {}",
+        shown.json()
+    );
+
+    // An id that is not this account's is refused, and deletes nothing.
+    inst.gea([
+        "admin",
+        "user",
+        "key",
+        "delete",
+        &user.name,
+        &(key_id + 100_000).to_string(),
+        "--yes",
+    ])
+    .assert_code(5, "deleting another account's key id");
+    assert_eq!(keys_of(inst, &user.name).as_array().map(Vec::len), Some(1));
+
+    inst.gea(["admin", "user", "key", "delete", &user.name, &key_id.to_string(), "--yes"])
+        .assert_ok("gea admin user key delete");
 
     let keys = keys_of(inst, &user.name);
     assert_eq!(
         keys.as_array().map(Vec::len),
         Some(0),
-        "the key should be gone after delete-user-public-key: {keys}"
+        "the key should be gone after admin user key delete: {keys}"
     );
 }
 
@@ -895,24 +1076,60 @@ fn a_read_only_admin_token_may_list_but_may_not_create() {
 /// and not a 404; attaching a slug that does not exist is refused — with a **500** and the
 /// server's own "badge does not exist", which `gea` must relay rather than swallow; and
 /// detaching one is a quiet 204, because the server deletes by slug and deleting nothing is not
-/// an error. A mock would have answered all three however the fixture said.
+/// an error — which is why `remove` reads the account's badges first and reports only those it
+/// wore. A mock would have answered all three however the fixture said.
 #[test]
 fn badges_can_be_listed_and_detached_but_only_existing_ones_attached() {
     let inst = instance_or_skip!();
-    cover!(raw: ["adminListUserBadges", "adminAddUserBadges", "adminDeleteUserBadges"]);
+    cover!(
+        porcelain: ["admin user badge list", "admin user badge add", "admin user badge remove"],
+        hits: ["adminListUserBadges", "adminAddUserBadges", "adminDeleteUserBadges"],
+    );
     let user = TempUser::create(inst, "badged");
 
-    let listed = inst.gea(["raw", "admin", "list-user-badges", &user.name]);
-    listed.assert_ok("gea raw admin list-user-badges");
+    let listed = inst.gea(["admin", "user", "badge", "list", &user.name, "--json", "slug"]);
+    listed.assert_ok("gea admin user badge list");
     assert_eq!(listed.json(), serde_json::json!([]), "a new account has no badges");
 
-    let refused =
-        inst.gea(["raw", "admin", "add-user-badges", &user.name, "--badge-slugs", "no-such-badge"]);
+    let refused = inst.gea(["admin", "user", "badge", "add", &user.name, "no-such-badge"]);
     assert!(!refused.ok(), "attaching a badge that does not exist succeeded:\n{}", refused.stdout);
     refused.assert_says("badge does not exist");
+    refused.assert_says("/-/admin/badges");
 
+    // The account wears no badge, so `remove` sends nothing and says the slug was not worn,
+    // rather than reporting it detached as the server's 204 would suggest.
+    inst.gea(["admin", "user", "badge", "remove", &user.name, "no-such-badge", "--yes"])
+        .assert_ok("gea admin user badge remove")
+        .assert_says("does not wear no-such-badge");
+    // The route itself: a slug the account does not wear is a quiet 204, not an error.
     inst.gea(["raw", "admin", "delete-user-badges", &user.name, "--badge-slugs", "no-such-badge"])
         .assert_ok("gea raw admin delete-user-badges");
+
+    // With a badge defined (straight in the database: no route makes one), the round trip.
+    let slug = inst.unique_repo_name("gea-badge");
+    // Only an instance this harness started can be written to; one it attached to skips the
+    // round trip, and a failed write on its own container fails the test.
+    if !inst.started_here() {
+        eprintln!("skipping the attach round trip: the instance was not started by this harness");
+        return;
+    }
+    inst.define_badge(&slug).expect("defining a badge in the instance's database");
+    inst.gea(["admin", "user", "badge", "add", &user.name, &slug])
+        .assert_ok("gea admin user badge add");
+    // Gitea refuses a second attach with a 500 ("user badge already exists"); gea reads the
+    // account's badges first and sends nothing, whatever case the slug is typed in.
+    inst.gea(["admin", "user", "badge", "add", &user.name, &slug.to_uppercase()])
+        .assert_ok("gea admin user badge add, already worn")
+        .assert_says(&format!("already wears {}", slug.to_uppercase()));
+    // Gitea 28 sends a badge's fields under Go's names (`Slug`, not `slug`); the listing must
+    // still show the slug, once.
+    let listed = inst.gea(["admin", "user", "badge", "list", &user.name, "--json", "slug"]);
+    listed.assert_ok("gea admin user badge list, one badge");
+    assert_eq!(listed.json(), serde_json::json!([{ "slug": slug }]), "worn once, by its slug");
+    inst.gea(["admin", "user", "badge", "remove", &user.name, &slug, "--yes"])
+        .assert_ok("gea admin user badge remove, worn");
+    let listed = inst.gea(["admin", "user", "badge", "list", &user.name, "--json", "slug"]);
+    assert_eq!(listed.json(), serde_json::json!([]), "the badge was detached");
 }
 
 /// The instance-wide Actions listings answer with a count beside the list, never `null`.

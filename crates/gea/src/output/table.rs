@@ -62,6 +62,20 @@ impl Table {
         self
     }
 
+    /// A row of text the server sent (names, subjects, contexts), every cell [`defang_line`]d.
+    ///
+    /// The constructor for a row of untrusted text: anything a user other than the reader chose
+    /// reaches the terminal through here, so an escape sequence in a commit author's name cannot
+    /// retitle the window. A cell styled on purpose (a coloured state) needs [`Table::row`].
+    pub fn text_row<I, S>(&mut self, cells: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.rows.push(cells.into_iter().map(|c| defang_line(c.as_ref())).collect());
+        self
+    }
+
     pub fn row<I, S>(&mut self, cells: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
@@ -263,9 +277,75 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
     assigned.into_iter().map(|w| w.unwrap_or(1).max(1)).collect()
 }
 
+/// Text a user chose that is printed as **one line**, a table cell or a detail value (a name, a
+/// subject, a check's context): every control character, `\t`, `\n` and `\r` included, becomes
+/// caret notation. A newline in a cell would forge a row of its own, and a tab a column, in
+/// exactly the TSV a script splits. [`Table::text_row`] uses this; a plain [`Table::row`] (and so
+/// `Emit::detail`) does not, so its caller defangs any server text it passes.
+///
+/// Control characters become caret notation: C0 and DEL as `^X`, the C1 range as `\u{..}` —
+/// visible, harmless, and reversible by eye. The invisible format characters that reorder or
+/// hide text (bidi embeddings, overrides and isolates, zero-width spaces and joiners, the BOM)
+/// become `\u{..}` too: a reversed version name in a confirmation reads as another version.
+pub fn defang_line(text: &str) -> String {
+    let dangerous = |c: char| c.is_control() || is_invisible_format(c);
+    if !text.chars().any(dangerous) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if !dangerous(c) {
+            out.push(c);
+            continue;
+        }
+        match u32::from(c) {
+            // C0 and DEL have the classic caret spelling: ESC is `^[`, DEL is `^?`.
+            n @ 0..=0x1f => {
+                out.push('^');
+                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
+            }
+            0x7f => out.push_str("^?"),
+            // C1 and the format characters have no caret spelling; `\u{…}` is unambiguous and
+            // still obviously not text.
+            n => out.push_str(&format!("\\u{{{n:x}}}")),
+        }
+    }
+    out
+}
+
+/// The Unicode characters beyond the controls that change how surrounding text is laid out, hide
+/// it, or break a line: the bidi marks, embeddings, overrides and isolates (U+061C, U+200E–U+200F,
+/// U+202A–U+202E, U+2066–U+2069), the zero-width and invisible format characters (U+200B–U+200D,
+/// U+2060–U+2065, U+FEFF), and the line and paragraph separators (U+2028, U+2029), which a
+/// script's line splitting may honour.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    /// **Security.** A cell holding `alice\nfake\trow` must not become a second row (or a
+    /// second column) in the TSV a script splits, and an escape sequence must not reach the
+    /// terminal.
+    #[test]
+    fn a_text_row_cell_cannot_forge_a_row_or_reprogram_the_terminal() {
+        let mut t = Table::new(&Term::piped());
+        t.text_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
+        let out = t.render_to_string();
+        assert_eq!(out, "1\talice^Jforged^Irow^[]0;x^G\n");
+        assert_eq!(defang_line("1.0\u{202E}exe.\u{200B}"), "1.0\\u{202e}exe.\\u{200b}");
+        assert_eq!(defang_line("a\u{2028}b\u{061C}"), "a\\u{2028}b\\u{61c}");
+    }
 
     fn sample(term: &Term) -> Table {
         let mut t = Table::new(term);

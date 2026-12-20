@@ -3,8 +3,8 @@
 //! This is the corner of the API where a mock is least useful, because almost nothing about it
 //! is addressed the way a user thinks about it. Team routes take a **numeric id**
 //! (`PUT /teams/{id}/members/{u}`), organization membership *is* team membership, and the two
-//! routes that publicise a membership refuse the instance admin outright — Gitea answers
-//! `403 Cannot publicize another member`, so only the member's own token can drive them. A
+//! routes that publicise a membership let only the member, an owner of the organization or a
+//! site administrator change it (`checkCanChangeOrgUserStatus`), so an outsider is refused. A
 //! `FakeTransport` test cannot discover any of that: it returns whatever the test author
 //! believed, which is exactly the belief under examination.
 //!
@@ -99,6 +99,13 @@ impl Drop for TestOrg<'_> {
         }
         let _ = self.inst.api("DELETE", &format!("orgs/{}", self.name), None);
     }
+}
+
+/// A team as the server has it, by id.
+fn team_by_id(inst: &Instance, id: i64) -> serde_json::Value {
+    let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
+    assert_eq!(code, 200, "{body}");
+    serde_json::from_str(&body).expect("a team")
 }
 
 /// Create a team through `gea raw org create-team` and return the id the server assigned.
@@ -375,14 +382,11 @@ fn org_membership_is_reported_by_every_route_that_answers_for_it() {
 #[test]
 fn a_member_can_publicise_and_conceal_their_own_membership() {
     let inst = instance_or_skip!();
-    cover!(raw: [
-        "orgCreateTeam",
-        "orgAddTeamMember",
-        "orgPublicizeMember",
-        "orgIsPublicMember",
-        "orgListPublicMembers",
-        "orgConcealMember",
-    ]);
+    cover!(raw: ["orgCreateTeam", "orgAddTeamMember", "orgIsPublicMember", "orgListPublicMembers"]);
+    cover!(
+        porcelain: ["org member publicize", "org member conceal"],
+        hits: ["orgPublicizeMember", "orgConcealMember", "userGetCurrent"],
+    );
 
     let org = TestOrg::create(inst, "orgpublic");
     let member = inst.scoped_user("orgpub", MEMBER_SCOPES).expect("a second account");
@@ -395,21 +399,17 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
 
     // Somebody who is neither the member, an owner of the organization nor a site admin is
     // refused (Gitea's `checkCanChangeOrgUserStatus`; the harness admin is a site admin, so it
-    // would be let through). Asserted on the exit code and a stable substring, never on the
-    // server's whole sentence.
+    // would be let through), and told who can do it. Asserted on the exit code and stable
+    // substrings, never on the server's whole sentence.
     let outsider = inst.scoped_user("orgpubout", MEMBER_SCOPES).expect("a third account");
-    inst.gea_as(
-        &outsider.token,
-        ["raw", "org", "publicize-member", org.name(), member.name.as_str()],
-    )
-    .assert_code(1, "publicize-member as somebody other than the member")
-    .assert_says("403");
+    inst.gea_as(&outsider.token, ["org", "member", "publicize", org.name(), member.name.as_str()])
+        .assert_code(1, "org member publicize as somebody other than the member")
+        .assert_says("403")
+        .assert_says(&format!("only {}", member.name));
 
-    inst.gea_as(
-        &member.token,
-        ["raw", "org", "publicize-member", org.name(), member.name.as_str()],
-    )
-    .assert_ok("gea raw org publicize-member, as the member");
+    // No user: the member's own membership.
+    inst.gea_as(&member.token, ["org", "member", "publicize", org.name()])
+        .assert_ok("gea org member publicize, as the member");
     inst.gea(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_ok("gea raw org is-public-member, after publicising");
 
@@ -423,10 +423,35 @@ fn a_member_can_publicise_and_conceal_their_own_membership() {
         run.stdout
     );
 
-    inst.gea_as(&member.token, ["raw", "org", "conceal-member", org.name(), member.name.as_str()])
-        .assert_ok("gea raw org conceal-member, as the member");
+    inst.gea_as(&member.token, ["org", "member", "conceal", org.name(), "@me"])
+        .assert_ok("gea org member conceal @me, as the member");
     inst.gea(["raw", "org", "is-public-member", org.name(), member.name.as_str()])
         .assert_code(5, "is-public-member after concealing");
+}
+
+/// The team-access setting is a plain boolean in Gitea's option structs, so an edit that did
+/// not mention it would reset it unless the current value is sent back; and the create must send
+/// what the flag says rather than Gitea's default.
+#[test]
+fn the_repo_admin_team_access_setting_is_set_on_create_and_toggled_on_edit() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["org create", "org edit"], hits: ["orgCreate", "orgEdit", "orgGet"]);
+
+    let org = TestOrg::reserve(inst, "orgaccess");
+    inst.gea(["org", "create", org.name(), "--repo-admins-change-team-access"])
+        .assert_ok("gea org create --repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], true, "{}", org.get());
+
+    inst.gea(["org", "edit", org.name(), "-d", "unrelated"]).assert_ok("gea org edit -d");
+    assert_eq!(
+        org.get()["repo_admin_change_team_access"],
+        true,
+        "an edit that did not name the setting reset it"
+    );
+
+    inst.gea(["org", "edit", org.name(), "--no-repo-admins-change-team-access"])
+        .assert_ok("gea org edit --no-repo-admins-change-team-access");
+    assert_eq!(org.get()["repo_admin_change_team_access"], false, "{}", org.get());
 }
 
 /// `org member add` takes `--team` because there is no other way in, and the name has to be
@@ -647,15 +672,18 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
         "team edit cleared the unit list, hiding the team's repositories from its members: {after}"
     );
 
-    // `--unit` replaces the set, and goes out as `units_map` alone: Gitea 28 answers a body
-    // carrying both `units` and `units_map` with `400 only one of units or units_map can be
-    // set`, and a team read back always has a map.
-    inst.gea(["team", "edit", org.name(), "Dev", "--unit", "repo.code", "--permission", "read"])
-        .assert_ok("gea team edit --unit");
-    let (code, body) = inst.api("GET", &format!("teams/{id}"), None);
-    assert_eq!(code, 200, "{body}");
-    let after: serde_json::Value = serde_json::from_str(&body).expect("a team");
-    assert_eq!(after["units_map"]["repo.code"], "read", "the unit level did not stick: {after}");
+    // `--unit` changes the units it names and keeps the others, and goes out as `units_map`
+    // alone: Gitea 28 answers a body carrying both `units` and `units_map` with `400 only one of
+    // units or units_map can be set`, and a team read back always has a map.
+    inst.gea(["team", "edit", org.name(), "Dev", "--unit", "repo.issues=read"])
+        .assert_ok("gea team edit --unit repo.issues=read");
+    let after = team_by_id(inst, id);
+    assert_eq!(after["units_map"]["repo.issues"], "read", "the unit level did not stick: {after}");
+    assert_eq!(after["units_map"]["repo.code"], "write", "an unnamed unit changed: {after}");
+
+    inst.gea(["team", "edit", org.name(), "Dev", "--unit", "issues=none", "--no-can-create-repos"])
+        .assert_ok("gea team edit --unit issues=none --no-can-create-repos");
+    let after = team_by_id(inst, id);
     let reachable: BTreeSet<&str> = after["units_map"]
         .as_object()
         .expect("a units map")
@@ -663,7 +691,31 @@ fn editing_a_team_keeps_the_units_and_permission_it_was_not_asked_to_change() {
         .filter(|(_, level)| *level != "none")
         .map(|(unit, _)| unit.as_str())
         .collect();
-    assert_eq!(reachable, BTreeSet::from(["repo.code"]), "--unit did not replace the set: {after}");
+    assert_eq!(
+        reachable,
+        BTreeSet::from(["repo.code"]),
+        "none did not take the unit away: {after}"
+    );
+    assert_eq!(after["can_create_org_repo"], false, "--no-can-create-repos: {after}");
+
+    // The owners team: Gitea marks it, and only it, `owner`; narrowing, renaming or deleting it
+    // is refused before anything is sent.
+    let owners = teams
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "Owners"))
+        .unwrap_or_else(|| panic!("no Owners team in {teams}"))
+        .clone();
+    assert_eq!(owners["permission"], "owner", "{owners}");
+    assert!(
+        teams.as_array().into_iter().flatten().filter(|t| t["permission"] == "owner").count() == 1,
+        "more than one team reads as the owners team: {teams}"
+    );
+    inst.gea(["team", "edit", org.name(), "Owners", "--permission", "read"])
+        .assert_code(2, "narrowing the owners team")
+        .assert_says("owners team");
+    inst.gea(["team", "delete", org.name(), "Owners", "--yes"])
+        .assert_code(2, "deleting the owners team");
+    assert_eq!(team_by_id(inst, owners["id"].as_i64().expect("an id"))["permission"], "owner");
 
     // Bare list, then the filtered form — which is a different route (`teamSearch`) behind one
     // command, so both are driven.

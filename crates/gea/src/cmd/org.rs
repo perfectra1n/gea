@@ -29,12 +29,13 @@ use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_model::{CreateOrgOption, EditOrgOption, Organization, User, VisibilityMode};
 
-use crate::args::{UserArg, YesArg, known_enum};
+use crate::args::{Switch, UserArg, YesArg, known_enum};
 use crate::cmd::support;
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -68,6 +69,10 @@ pub enum MemberCmd {
     Add(MemberAddArgs),
     /// Remove a user from the organization and from every team in it
     Remove(MemberRemoveArgs),
+    /// Make a membership visible to people outside the organization
+    Publicize(VisibilityArgs),
+    /// Hide a membership from people outside the organization
+    Conceal(VisibilityArgs),
 }
 
 #[derive(Debug, ClapArgs)]
@@ -110,6 +115,9 @@ pub struct CreateArgs {
     /// Contact email
     #[arg(long, value_name = "EMAIL")]
     pub email: Option<String>,
+    /// Let repository admins add and remove teams' access to their repositories
+    #[arg(long)]
+    pub repo_admins_change_team_access: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -135,6 +143,12 @@ pub struct EditArgs {
     /// Contact email
     #[arg(long, value_name = "EMAIL")]
     pub email: Option<String>,
+    /// Let repository admins add and remove teams' access to their repositories
+    #[arg(long, overrides_with = "no_repo_admins_change_team_access")]
+    pub repo_admins_change_team_access: bool,
+    /// Only organization owners change teams' access to repositories
+    #[arg(long, overrides_with = "repo_admins_change_team_access")]
+    pub no_repo_admins_change_team_access: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -170,6 +184,17 @@ pub struct MemberAddArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+pub struct VisibilityArgs {
+    /// The organization's name
+    #[arg(value_name = "ORG")]
+    pub org: String,
+    /// Whose membership; you when omitted. Gitea lets the member, an owner of the organization
+    /// or a site administrator change it
+    #[arg(value_name = "USER")]
+    pub user: Option<UserArg>,
+}
+
+#[derive(Debug, ClapArgs)]
 pub struct MemberRemoveArgs {
     /// The organization's name
     #[arg(value_name = "ORG")]
@@ -196,6 +221,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Member(MemberCmd::List(a)) => member_list(emit, globals, &api, a).await,
             Cmd::Member(MemberCmd::Add(a)) => member_add(rt, &api, a).await,
             Cmd::Member(MemberCmd::Remove(a)) => member_remove(rt, &api, a).await,
+            Cmd::Member(MemberCmd::Publicize(a)) => {
+                member_visibility(rt, &api, a, true, support::Reach::of(globals)).await
+            }
+            Cmd::Member(MemberCmd::Conceal(a)) => {
+                member_visibility(rt, &api, a, false, support::Reach::of(globals)).await
+            }
         }
     })
 }
@@ -205,11 +236,15 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::List(_) => FieldTable::Op("orgGetAll"),
         Cmd::View(_) | Cmd::Create(_) | Cmd::Edit(_) => FieldTable::Op("orgGet"),
         Cmd::Member(MemberCmd::List(_)) => FieldTable::Op("orgListMembers"),
-        Cmd::Delete(_) | Cmd::Member(MemberCmd::Add(_) | MemberCmd::Remove(_)) => {
-            FieldTable::Prose(
-                "this command reports what it changed on stderr and prints no document",
-            )
-        }
+        Cmd::Delete(_)
+        | Cmd::Member(
+            MemberCmd::Add(_)
+            | MemberCmd::Remove(_)
+            | MemberCmd::Publicize(_)
+            | MemberCmd::Conceal(_),
+        ) => FieldTable::Prose(
+            "this command reports what it changed on stderr and prints no document",
+        ),
     }
 }
 
@@ -236,7 +271,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&orgs)?, orgs.len(), Shown::truncated("organizations"), |t| {
         t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
         for o in &orgs {
-            t.row([
+            t.text_row([
                 o.username.clone(),
                 o.full_name.clone(),
                 o.visibility.to_string(),
@@ -255,13 +290,13 @@ fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
     emit.detail(
         support::to_value(&org)?,
         vec![
-            ("name".to_owned(), org.username.clone()),
-            ("full name".to_owned(), org.full_name.clone()),
-            ("description".to_owned(), org.description.clone()),
+            ("name".to_owned(), defang_line(&org.username)),
+            ("full name".to_owned(), defang_line(&org.full_name)),
+            ("description".to_owned(), defang_line(&org.description)),
             ("visibility".to_owned(), org.visibility.to_string()),
-            ("website".to_owned(), org.website.clone()),
-            ("location".to_owned(), org.location.clone()),
-            ("email".to_owned(), org.email.clone()),
+            ("website".to_owned(), defang_line(&org.website)),
+            ("location".to_owned(), defang_line(&org.location)),
+            ("email".to_owned(), defang_line(&org.email)),
             ("id".to_owned(), org.id.to_string()),
         ],
     )
@@ -278,9 +313,9 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
         location: args.location.clone(),
         email: args.email.clone(),
         visibility: args.visibility.clone(),
-        // Gitea's own default. Sent explicitly because the field is not an `Option` in the
-        // generated model, so "not set" and "false" are the same bytes on the wire either way.
-        repo_admin_change_team_access: Some(false),
+        // Gitea's own default unless the flag says otherwise, sent either way so the body says
+        // what the organization will be.
+        repo_admin_change_team_access: Some(args.repo_admins_change_team_access),
     };
     let org = api.org().create(&body).await?;
     support::note(rt.term(), &format!("created {}", org.username));
@@ -312,7 +347,14 @@ fn merge_edit(args: &EditArgs, current: Organization) -> EditOrgOption {
                 .clone()
                 .unwrap_or_else(|| VisibilityMode::from(current.visibility.as_str())),
         ),
-        repo_admin_change_team_access: Some(current.repo_admin_change_team_access),
+        repo_admin_change_team_access: Some(
+            Switch::from_flags(
+                args.repo_admins_change_team_access,
+                args.no_repo_admins_change_team_access,
+            )
+            .get()
+            .unwrap_or(current.repo_admin_change_team_access),
+        ),
     }
 }
 
@@ -352,7 +394,7 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN"]);
         for u in &members {
-            t.row([
+            t.text_row([
                 u.login.clone(),
                 u.full_name.clone(),
                 u.email.clone(),
@@ -397,6 +439,95 @@ async fn member_remove(rt: &Runtime, api: &Api, args: &MemberRemoveArgs) -> Resu
     api.org().delete_member(&args.org, &user).await?;
     support::note(rt.term(), &format!("removed {user} from {}", args.org));
     Ok(())
+}
+
+/// Publicize or conceal a membership: whether people outside the organization can see it.
+///
+/// Gitea lets the member, an owner of the organization or a site administrator change a
+/// membership's visibility (`checkCanChangeOrgUserStatus`). A refusal keeps the server's words and
+/// says who can do it.
+async fn member_visibility(
+    rt: &Runtime,
+    api: &Api,
+    args: &VisibilityArgs,
+    public: bool,
+    reach: support::Reach<'_>,
+) -> Result<()> {
+    let user = UserArg::resolve_or_me(args.user.as_ref(), api).await?;
+    let sent = if public {
+        api.org().publicize_member(&args.org, &user).await
+    } else {
+        api.org().conceal_member(&args.org, &user).await
+    };
+    let verb = if public { "publicize" } else { "conceal" };
+    if let Err(e) = sent {
+        // Your own membership is always yours to change, so a 403 on it has another cause (not
+        // a member, say) and the server's words stand alone; so they do when gea cannot tell
+        // whose it is.
+        let forbidden = matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. });
+        let explain = forbidden
+            && !gitea_core::dry_run::withheld(&e)
+            && is_me(api, args, &user).await == Some(false);
+        return Err(if explain { who_can_change(e, reach, &args.org, &user, verb) } else { e });
+    }
+    let done = if public { "publicized" } else { "concealed" };
+    support::note(
+        rt.term(),
+        &format!("{done} {}'s membership of {}", defang_line(&user), args.org),
+    );
+    Ok(())
+}
+
+/// Whether `user` is the caller: no USER or `@me`, or a login that is the token's own (asked of
+/// the server only then). `None` when the server could not say who the caller is.
+async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> Option<bool> {
+    match args.user.as_ref().and_then(UserArg::login) {
+        None => Some(true),
+        Some(_) => api
+            .user()
+            .get_current()
+            .await
+            .ok()
+            .map(|me| crate::cmd::support::resolve::same_name_ci(&me.login, user)),
+    }
+}
+
+/// A 403 on someone else's membership, explained (never called for your own). Anything else,
+/// and a withheld dry-run write, passes through unchanged. An older Gitea lets only the member
+/// change it, and says so ("Cannot publicize another member"); a current one also lets an owner
+/// of the organization or a site administrator.
+///
+/// `reach` is how the command the hint names, for someone else to run, reaches this instance.
+fn who_can_change(
+    e: gitea_core::Error,
+    reach: support::Reach<'_>,
+    org: &str,
+    user: &str,
+    verb: &str,
+) -> gitea_core::Error {
+    if gitea_core::dry_run::withheld(&e) {
+        return e;
+    }
+    match e.kind() {
+        gitea_core::error::ErrorKind::Forbidden { server_message }
+            if server_message.contains("another member") =>
+        {
+            let hint = format!(
+                "only {who} can {verb} their own membership on this Gitea; ask them to run `{}`",
+                reach.for_another(&format!("org member {verb}")).operand(org),
+                who = defang_line(user),
+            );
+            e.with_hint(hint)
+        }
+        gitea_core::error::ErrorKind::Forbidden { .. } => e.with_hint(format!(
+            "only {who}, an owner of {org_shown} or a site administrator can {verb} {who}'s \
+             membership; ask one of them to run `{}`",
+            reach.for_another(&format!("org member {verb}")).operand(org).operand(user),
+            org_shown = defang_line(org),
+            who = defang_line(user),
+        )),
+        _ => e,
+    }
 }
 
 #[cfg(test)]
@@ -498,14 +629,167 @@ mod tests {
             website: None,
             location: None,
             email: None,
+            repo_admins_change_team_access: false,
+            no_repo_admins_change_team_access: false,
         };
-        let body = merge_edit(&args, current);
+        let body = merge_edit(&args, current.clone());
         assert_eq!(body.description.as_deref(), Some("new"));
         assert_eq!(body.website.as_deref(), Some("https://acme.example"));
         assert_eq!(body.full_name.as_deref(), Some("Acme Corp"));
         assert_eq!(body.email.as_deref(), Some("hi@acme.example"));
         assert_eq!(body.visibility, Some(VisibilityMode::Limited));
         assert_eq!(body.repo_admin_change_team_access, Some(true));
+
+        // A toggle overrides the current value; its absence (above) keeps it.
+        let args = EditArgs { no_repo_admins_change_team_access: true, ..args };
+        assert_eq!(merge_edit(&args, current).repo_admin_change_team_access, Some(false));
+    }
+
+    /// No user means you: one `GET /user`, then the membership route under your login.
+    #[test]
+    fn publicize_defaults_to_me() {
+        use crate::cmd::support::testing as t;
+        let fake =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"ada"}"#));
+        let fake = t::on(fake, "PUT", "/api/v1/orgs/acme/public_members/ada", t::empty());
+        let fake =
+            Arc::new(t::on(fake, "DELETE", "/api/v1/orgs/acme/public_members/bob", t::empty()));
+        let (result, _) = t::run_captured(
+            &["org", "member", "publicize", "acme"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "PUT", "/api/v1/orgs/acme/public_members/ada").len(), 1);
+        let (result, _) = t::run_captured(
+            &["org", "member", "conceal", "acme", "bob"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "DELETE", "/api/v1/orgs/acme/public_members/bob").len(), 1);
+    }
+
+    /// A transport that also answers `GET /user` as `ada`, so a refusal on `bob`'s membership is
+    /// known to be someone else's.
+    fn signed_in_as_ada(
+        fake: gitea_core::http::transport::FakeTransport,
+    ) -> Arc<gitea_core::http::transport::FakeTransport> {
+        use crate::cmd::support::testing as t;
+        Arc::new(t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"ada"}"#)))
+    }
+
+    /// Bug this prevents: a member trying to publicize someone else seeing a bare 403.
+    #[test]
+    fn another_members_visibility_is_refused_naming_who_can_change_it() {
+        use crate::cmd::support::testing as t;
+        let fake = signed_in_as_ada(t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/orgs/acme/public_members/bob",
+            Canned::json(403, r#"{"message":"Cannot publicize another member"}"#),
+        ));
+        let (result, _) =
+            t::run_captured(&["org", "member", "publicize", "acme", "bob"], fake, t::checkout);
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(
+            hint.contains("only bob can publicize their own membership")
+                && hint.contains("`gea org member publicize acme --host forge.test`"),
+            "{hint}"
+        );
+    }
+
+    /// Bug this prevents: a failed `GET /user` read as "you are someone else", so a refusal on
+    /// what may be your own membership was explained as another member's. When gea cannot tell
+    /// who you are, the server's error stands as it is.
+    #[test]
+    fn an_unknown_caller_leaves_the_refusal_alone() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/orgs/acme/public_members/bob",
+            Canned::json(403, r#"{"message":"Cannot publicize another member"}"#),
+        );
+        let fake = Arc::new(t::on(
+            fake,
+            "GET",
+            "/api/v1/user",
+            Canned::json(500, r#"{"message":"database is locked"}"#),
+        ));
+        let (result, _) =
+            t::run_captured(&["org", "member", "publicize", "acme", "bob"], fake, t::checkout);
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(!hint.contains("ask"), "{hint}");
+    }
+
+    /// The command the hint names reaches the instance this one ran against.
+    #[test]
+    fn the_who_can_change_hint_carries_the_host() {
+        use crate::cmd::support::testing as t;
+        let fake = signed_in_as_ada(t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/orgs/acme/public_members/bob",
+            Canned::json(403, r#"{"message":"permission denied"}"#),
+        ));
+        let (result, _) = t::run_captured(
+            &["org", "member", "publicize", "acme", "bob", "--host", "forge.test"],
+            fake,
+            t::checkout,
+        );
+        let e = result.unwrap_err();
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("`gea org member publicize acme bob --host forge.test`"), "{hint}");
+    }
+
+    /// A 403 on your own membership is not about who may change it: the server's words stand.
+    #[test]
+    fn a_refusal_of_your_own_membership_keeps_the_servers_words_alone() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/user",
+            Canned::json(200, r#"{"id":1,"login":"ada"}"#),
+        );
+        let refused = || Canned::json(403, r#"{"message":"Must be an organization member"}"#);
+        let fake = t::on(fake, "PUT", "/api/v1/orgs/acme/public_members/ada", refused());
+        let fake = Arc::new(t::on(fake, "PUT", "/api/v1/orgs/acme/public_members/ADA", refused()));
+        for argv in [
+            &["org", "member", "publicize", "acme"][..],
+            &["org", "member", "publicize", "acme", "ADA"][..],
+        ] {
+            let (result, _) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            let e = result.unwrap_err();
+            assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
+            assert!(
+                e.ctx.hint.as_deref().is_none_or(|h| !h.contains("ask one of them")),
+                "{argv:?}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_sends_the_team_access_flag() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "POST",
+            "/api/v1/orgs",
+            Canned::json(201, r#"{"username":"acme"}"#),
+        ));
+        let (result, _) = t::run_captured(
+            &["org", "create", "acme", "--repo-admins-change-team-access"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::body(&fake, "POST", "/api/v1/orgs")["repo_admin_change_team_access"], true);
     }
 
     /// `member add` without `--team` must explain the API's shape and list the teams, not guess.
@@ -565,7 +849,7 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
                             for o in &orgs {
-                                t.row([
+                                t.text_row([
                                     o.username.clone(),
                                     o.full_name.clone(),
                                     o.visibility.to_string(),

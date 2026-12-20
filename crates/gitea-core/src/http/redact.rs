@@ -266,7 +266,11 @@ fn is_right_delim(c: char) -> bool {
 ///
 /// Read off the value as [`url()`] leaves it, so the host it keeps is one the masking has already
 /// been through: whatever stood in front of the last `@` is masked before the host is looked for.
-fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
+///
+/// The one rule for "a URL elsewhere may carry its credential in its path" (a Slack or Discord
+/// webhook, an n8n trigger): request bodies are masked by it, and so is a webhook's delivery URL
+/// in human output. `instance` is the instance's `host[:port]`, as [`authority`] reads it.
+pub fn foreign_url_path_masked(instance: Option<&str>, value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     if !is_single_url(value) || !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
@@ -299,6 +303,11 @@ fn split_authority(value: &str) -> Option<(&str, &str, &str)> {
 /// `host[:port]`: an authority after its last `@`.
 fn host_part(authority: &str) -> &str {
     authority.rsplit('@').next().unwrap_or(authority)
+}
+
+/// The `host[:port]` of a `scheme://` URL, without any userinfo; `None` when it names no host.
+pub fn authority(u: &str) -> Option<&str> {
+    split_authority(u).map(|(_, authority, _)| host_part(authority)).filter(|h| !h.is_empty())
 }
 
 /// [`body_value`] over a body's `(key, value)` fields.
