@@ -54,6 +54,9 @@ pub const OTP_HEADER: &str = "x-gitea-otp";
 /// The `Sudo` header, for instance admins acting as another user.
 pub const SUDO_HEADER: &str = "sudo";
 
+/// The `sudo` query parameter, under [`SudoStyle::Query`].
+pub const SUDO_QUERY: &str = "sudo";
+
 /// How the caller authenticates.
 ///
 /// `Default` is [`Auth::None`]: unauthenticated requests are legitimate (`/version`, public
@@ -194,6 +197,16 @@ impl Credentials {
         self
     }
 
+    /// The names of the query parameters [`Credentials::apply`] adds: `sudo` under
+    /// [`SudoStyle::Query`], none otherwise. What a redirect off the instance strips from the
+    /// URL it is sent to; see [`InstanceScope`](crate::http::InstanceScope).
+    pub fn query_keys(&self) -> &'static [&'static str] {
+        match (&self.sudo, self.sudo_style) {
+            (Some(_), SudoStyle::Query) => &[SUDO_QUERY],
+            _ => &[],
+        }
+    }
+
     /// Inject every credential header for one request, and return the extra query parameters
     /// (only ever `sudo`, and only under [`SudoStyle::Query`]).
     ///
@@ -228,7 +241,7 @@ impl Credentials {
                 SudoStyle::Header => {
                     headers.insert(name(SUDO_HEADER), sensitive(user, "sudo user")?);
                 }
-                SudoStyle::Query => query.push(("sudo", user.clone())),
+                SudoStyle::Query => query.push((SUDO_QUERY, user.clone())),
             }
         }
         Ok(query)

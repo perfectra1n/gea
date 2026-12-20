@@ -1229,7 +1229,8 @@ impl ClientBuilder {
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
             None => {
-                let scope = InstanceScope::new(base_url(&web_base)?);
+                let scope = InstanceScope::new(base_url(&web_base)?)
+                    .with_credential_query(self.creds.query_keys().iter().copied());
                 Arc::new(ReqwestTransport::for_instance(&self.user_agent, self.tls, scope)?)
             }
         };

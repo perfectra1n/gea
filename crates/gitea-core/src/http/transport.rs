@@ -32,8 +32,11 @@
 //!   the origin each request starts on as its instance. Stripped: every header but the
 //!   content-negotiation and transport ones in `PORTABLE_HEADERS` — so the token,
 //!   `X-Gitea-OTP`, `Sudo`, configured `headers` entries and `-H` values all stay behind — and
-//!   every query parameter the original request carried, so a `sudo=` the instance echoed back
-//!   does too. It stays stripped for the rest of the chain. No `Referer` is sent. A redirect to
+//!   every pair of the credential's own query parameters
+//!   ([`InstanceScope::with_credential_query`], `sudo` under the query style), so a `sudo=` the
+//!   instance echoed back does too. Every other pair is kept byte for byte, since a signed CDN
+//!   URL is signed over them; a transport given no scope strips none. It stays stripped for the
+//!   rest of the chain. No `Referer` is sent. A redirect to
 //!   an S3 bucket or a CDN, which is how release and attachment downloads are often served, is
 //!   still followed: it just arrives without credentials it does not need.
 //! - **Method and body.** As reqwest treated them (see `redirected`), with one exception: a
@@ -291,6 +294,8 @@ pub enum TlsPolicy {
 pub struct InstanceScope {
     /// The instance's web root, `https://host[/subpath]`.
     base: reqwest::Url,
+    /// The query parameters the credential adds to a request, by name.
+    credential_query: Vec<&'static str>,
 }
 
 impl InstanceScope {
@@ -298,7 +303,18 @@ impl InstanceScope {
     /// a URL is on it when [`confine`](crate::http::confine()) would accept it under `base`, so
     /// on a subpath install another path of the same host is not.
     pub fn new(base: reqwest::Url) -> Self {
-        Self { base }
+        Self { base, credential_query: Vec::new() }
+    }
+
+    /// The query parameters, by name, that the credential adds to a request
+    /// ([`Credentials::query_keys`](crate::http::Credentials::query_keys)): `sudo` under
+    /// [`SudoStyle::Query`](crate::http::SudoStyle::Query). A redirect off the instance drops
+    /// every pair with one of these names and keeps the rest byte for byte, since a signed
+    /// download URL is signed over them.
+    #[must_use]
+    pub fn with_credential_query(mut self, keys: impl IntoIterator<Item = &'static str>) -> Self {
+        self.credential_query = keys.into_iter().collect();
+        self
     }
 
     /// The scope of a transport not given one: the origin `start` is on, every path of it.
@@ -307,7 +323,7 @@ impl InstanceScope {
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
-        Self { base }
+        Self { base, credential_query: Vec::new() }
     }
 
     /// Whether `url` is on the instance, as [`confine`](crate::http::confine()) judges it.
@@ -486,7 +502,7 @@ impl ReqwestTransport {
             followed += 1;
 
             let (next, headers) = if off_instance {
-                (without_pairs_of(next, &start), portable(headers))
+                (without_credential_query(next, &scope.credential_query), portable(headers))
             } else {
                 (next, headers)
             };
@@ -584,25 +600,15 @@ fn portable(mut headers: HeaderMap) -> HeaderMap {
     kept
 }
 
-/// `next` without any query parameter `start` carried, name and value alike, so a `sudo` the
-/// instance echoed into a redirect does not reach another origin. The others are kept byte for
-/// byte: a signed download URL is signed over them.
-fn without_pairs_of(mut next: reqwest::Url, start: &reqwest::Url) -> reqwest::Url {
-    let carried: Vec<(String, String)> =
-        start.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    let Some(query) = next.query().filter(|_| !carried.is_empty()) else {
+/// `next` without the pairs of the credential's query parameters
+/// ([`InstanceScope::with_credential_query`]), so a `sudo` the instance echoed into a redirect
+/// does not leave it. The others are kept byte for byte: a signed download URL is signed over
+/// them.
+fn without_credential_query(mut next: reqwest::Url, keys: &[&str]) -> reqwest::Url {
+    let Some(query) = next.query().filter(|_| !keys.is_empty()) else {
         return next;
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|segment| {
-            let mut pair = url::form_urlencoded::parse(segment.as_bytes());
-            !pair.next().is_some_and(|(k, v)| {
-                carried.iter().any(|(ck, cv)| ck.as_str() == k && cv.as_str() == v)
-            })
-        })
-        .collect();
-    let kept = kept.join("&");
+    let kept = super::encode::query_without(query, keys);
     next.set_query((!kept.is_empty()).then_some(kept.as_str()));
     next
 }
@@ -1507,7 +1513,8 @@ mod tests {
         let (port, seen) =
             recording_server(302, "http://localhost:{port}/next?sudo=bob&X-Amz-Signature=abc");
         let req = credentialed(Method::GET, port, OutBody::Empty);
-        let (resp, hop) = follow(TlsPolicy::Verify, req, &seen).await;
+        let (resp, seen) = send_in(scope(port, ""), req, &seen).await;
+        let hop = seen.last().expect("followed");
 
         assert_eq!(resp.status, 200);
         assert_eq!(&resp.bytes().await.expect("body")[..], b"payload");
@@ -1521,10 +1528,12 @@ mod tests {
         assert_eq!(hop.line, "GET /next?X-Amz-Signature=abc", "sudo= dropped, the CDN's kept");
     }
 
-    /// The instance at `base` on a [`recording_server`]'s port.
+    /// The instance at `base` on a [`recording_server`]'s port, whose credential puts `sudo` in
+    /// the query.
     fn scope(port: u16, base: &str) -> InstanceScope {
         let base = format!("http://127.0.0.1:{port}{base}");
         InstanceScope::new(reqwest::Url::parse(&base).expect("a base"))
+            .with_credential_query(["sudo"])
     }
 
     /// `req` sent through a transport for `scope`, and every request the server read.
@@ -1563,6 +1572,25 @@ mod tests {
             let sent = if kept { location } else { location.trim_end_matches("?sudo=bob") };
             assert_eq!(hop.line, format!("GET {sent}"), "{location}");
         }
+    }
+
+    /// Bug this prevents: every pair of the original URL stripped from a redirect off the
+    /// instance, so a signed CDN URL that happened to share one (`page=2`) arrived without it
+    /// and its signature no longer matched. Only the credential's own pairs are gea's to keep
+    /// back; a transport given no instance knows of none and strips no query.
+    #[tokio::test]
+    async fn off_the_instance_only_the_credential_query_is_stripped() {
+        let location = "http://localhost:{port}/next?page=2&sudo=bob&sudo=eve&X-Amz-Signature=abc";
+        let (port, seen) = recording_server(302, location);
+        let req = credentialed(Method::GET, port, OutBody::Empty);
+        let (_, seen) = send_in(scope(port, ""), req, &seen).await;
+        assert_eq!(seen[1].line, "GET /next?page=2&X-Amz-Signature=abc");
+
+        let (port, seen) = recording_server(302, location);
+        let req = credentialed(Method::GET, port, OutBody::Empty);
+        let (_, hop) = follow(TlsPolicy::Verify, req, &seen).await;
+        assert_eq!(hop.line, "GET /next?page=2&sudo=bob&sudo=eve&X-Amz-Signature=abc");
+        assert_eq!(hop.header("authorization"), None);
     }
 
     /// The same redirect within the instance keeps everything, under both TLS policies.

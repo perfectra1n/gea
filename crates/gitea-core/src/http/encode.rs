@@ -274,9 +274,35 @@ where
     out
 }
 
+/// `query` (without its `?`) less every pair whose name, decoded, is one of `keys`. The pairs
+/// kept are kept byte for byte and in order: a signed URL is signed over their exact spelling.
+pub(crate) fn query_without(query: &str, keys: &[&str]) -> String {
+    query
+        .split('&')
+        .filter(|pair| {
+            !pair.is_empty()
+                && !url::form_urlencoded::parse(pair.as_bytes())
+                    .next()
+                    .is_some_and(|(name, _)| keys.contains(&name.as_ref()))
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_without_drops_only_the_named_pairs_and_keeps_the_rest_verbatim() {
+        let q = "page=2&sudo=bob&X-Amz-Signature=a%2Fb&su%64o=eve&&flag&sudo";
+        assert_eq!(query_without(q, &["sudo"]), "page=2&X-Amz-Signature=a%2Fb&flag");
+        assert_eq!(
+            query_without(q, &[]),
+            "page=2&sudo=bob&X-Amz-Signature=a%2Fb&su%64o=eve&flag&sudo"
+        );
+        assert_eq!(query_without("", &["sudo"]), "");
+    }
 
     /// The `get-contents` 404: encoding `/` in a path-like parameter asks for a file named
     /// `src/main.rs` in the repository root instead of `main.rs` inside `src/`.
