@@ -379,7 +379,8 @@ async fn dispatch(
     api: &Api,
     args: &RunArgs,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let here = rt.repo(globals)?;
+    let slug = here.slug.clone();
     let mut inputs = collect_inputs(args)?;
 
     // The ref is settled first: the workflow is looked up, prompted for and checked as it is
@@ -403,7 +404,7 @@ async fn dispatch(
             "{} is {}; enable it with `{}`",
             defang_line(&filename),
             defang_line(&why),
-            rt.repo(globals)?.command_with("workflow enable", &[&defang_line(&filename)])
+            here.command_with("workflow enable", &[&defang_line(&filename)])
         )));
     }
 
@@ -433,7 +434,7 @@ async fn dispatch(
         fact("ref", &git_ref),
         ("run".to_owned(), started.workflow_run_id.to_string()),
         fact("url", &started.html_url),
-        ("next".to_owned(), format!("gea run watch {}", started.workflow_run_id)),
+        ("next".to_owned(), here.command(&format!("run watch {}", started.workflow_run_id))),
     ];
     if !args.follow {
         return emit.detail(support::to_value(&started)?, rows);
@@ -451,13 +452,11 @@ async fn dispatch(
             "warning: the workflow was started, but the server did not report its run, so it \
              cannot be followed{}; find it with `{}`",
             at.map(|u| format!(" ({u})")).unwrap_or_default(),
-            rt.repo(globals)?
-                .command_with("run list", &[])
-                .flag_value("--workflow", &defang_line(&filename))
+            here.command_with("run list", &[]).flag_value("--workflow", &defang_line(&filename))
         ));
         return Ok(());
     }
-    follow(rt, emit, api, rt.repo(globals)?, RunId::new(started.workflow_run_id), args).await
+    follow(rt, emit, api, here, RunId::new(started.workflow_run_id), args).await
 }
 
 /// `workflow run --follow`: wait for the run's jobs to appear, tail them through the same loop
