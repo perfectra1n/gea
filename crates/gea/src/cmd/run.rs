@@ -271,13 +271,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: &Cmd) -> FieldTable {
     match cmd {
         Cmd::List(_) => RUN_FIELDS,
-        // `--log` turns the command into a text pump, and `--json` cannot apply to it.
-        Cmd::View(a) if a.log || a.log_failed => FieldTable::None(LOGS_ARE_TEXT),
+        // `--log` turns the command into a text pump, which no output flag can apply to: refused
+        // before the logs are downloaded rather than after.
+        Cmd::View(a) if a.log || a.log_failed => FieldTable::Prose(LOGS_ARE_TEXT),
         Cmd::View(_) => RUN_FIELDS,
         Cmd::Jobs(_) => JOB_FIELDS,
         Cmd::Artifacts(_) => ARTIFACT_FIELDS,
         Cmd::Runners(_) => RUNNER_FIELDS,
-        Cmd::Logs(_) => FieldTable::None(LOGS_ARE_TEXT),
+        Cmd::Logs(_) => FieldTable::Prose(LOGS_ARE_TEXT),
         Cmd::Rerun(_) | Cmd::Delete(_) | Cmd::Watch(_) => {
             FieldTable::Prose("this command reports on stderr and prints no document")
         }
@@ -2291,5 +2292,25 @@ mod output_contract {
             &["run", "watch", "7", "--jq", "."],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    /// Bug this prevents: `run logs 7 --jq .` downloading every job's log and only then refusing a
+    /// filter that could never apply to text.
+    #[test]
+    fn the_log_leaves_refuse_machine_flags_before_any_request() {
+        let runs: [&[&str]; 6] = [
+            &["run", "logs", "7", "--jq", "."],
+            &["run", "logs", "7", "--template", "{{.}}"],
+            &["run", "view", "7", "--log", "--jq", "."],
+            &["run", "view", "7", "--log-failed", "--template", "{{.}}"],
+            &["ci", "logs", "--jq", "."],
+            &["ci", "logs", "--template", "{{.}}"],
+        ];
+        for argv in runs {
+            let fake = Arc::new(t::transport());
+            let result = t::run_argv(argv, Arc::clone(&fake), t::checkout);
+            assert_eq!(result.err().map(|e| e.exit_code()), Some(2), "{argv:?}");
+            assert!(fake.calls().is_empty(), "{argv:?} sent {:?}", fake.calls());
+        }
     }
 }

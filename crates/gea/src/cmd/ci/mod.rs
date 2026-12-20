@@ -225,7 +225,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 fn fields_for(cmd: Option<&Cmd>) -> FieldTable {
     match cmd {
         None | Some(Cmd::Status(_)) => RUN_FIELDS,
-        Some(Cmd::Logs(_)) => FieldTable::None(crate::cmd::run::LOGS_ARE_TEXT),
+        Some(Cmd::Logs(_)) => FieldTable::Prose(crate::cmd::run::LOGS_ARE_TEXT),
         // It ends in `status`'s view, whose document `--jq` can still reach.
         Some(Cmd::Watch(_)) => {
             FieldTable::None("`ci watch` takes no field list (`gea ci status --json` does)")
