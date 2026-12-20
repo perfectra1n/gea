@@ -73,12 +73,17 @@ fn why_not(name: &str) -> Option<&'static str> {
     if name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock")) {
         return Some("a component starts with '.' or ends with '.lock'");
     }
-    // Exactly git's set: ASCII space and control characters (DEL included). Other Unicode
-    // spaces and the C1 range are bytes git accepts in a ref name.
-    if name.chars().any(|c| c == ' ' || c.is_ascii_control() || FORBIDDEN.contains(&c)) {
+    if name.chars().any(|c| not_in_a_ref(c) || FORBIDDEN.contains(&c)) {
         return Some("it contains a space, a control character, or one of ~ ^ : ? * [ \\");
     }
     None
+}
+
+/// Whether git refuses `c` anywhere in a ref name for being a space or a control character:
+/// exactly git's set, ASCII space and ASCII control (DEL included). Other Unicode spaces and the
+/// C1 range are bytes git accepts, so a ref holding them can exist and must stay nameable.
+pub(super) fn not_in_a_ref(c: char) -> bool {
+    c == ' ' || c.is_ascii_control()
 }
 
 #[cfg(test)]

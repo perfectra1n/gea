@@ -11,8 +11,8 @@ use super::Refusal;
 /// Deliberately not classified locally: Gitea resolves branch, tag and commit alike, and a guess
 /// here (is `defaced` a commit or a branch?) would only be a second answer that can disagree
 /// with the server's. What is refused is what can never be a revision and would otherwise reach
-/// the server as a confusing 404 or be read as a flag: an empty value, whitespace or a control
-/// character, a leading `-`, a leading or trailing `.`, revision syntax Gitea does not resolve
+/// the server as a confusing 404 or be read as a flag: an empty value, an ASCII space or control
+/// character (the set git keeps out of a ref name), a leading `-`, a leading or trailing `.`, revision syntax Gitea does not resolve
 /// (`~ ^ : ? * [ \`, `..`, `@{`), and `HEAD`/`@` (the server's HEAD is its default branch, not
 /// the checkout's).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -71,9 +71,11 @@ impl FromStr for RevArg {
                 "{raw:?} starts or ends with '.', which no branch, tag or commit does"
             )));
         }
-        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        // The characters git keeps out of a ref name, and no more: a ref `gea branch create`
+        // can make must be one every command can name.
+        if raw.chars().any(super::refname::not_in_a_ref) {
             return Err(Refusal::new(format!(
-                "{raw:?} holds whitespace or a control character, which no branch, tag or \
+                "{raw:?} holds a space or a control character, which no branch, tag or \
                  commit does"
             )));
         }
@@ -96,6 +98,16 @@ mod tests {
         ] {
             let err = gitea_core::Error::from(bad.parse::<RevArg>().expect_err(bad));
             assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+    }
+
+    /// Bug this prevents: a branch `gea branch create` made (git accepts a no-break space and a
+    /// C1 character in a ref name) that no other command could then name.
+    #[test]
+    fn rev_arg_accepts_every_ref_name_gea_can_create() {
+        for name in ["a\u{a0}b", "a\u{85}b", "caf\u{e9}"] {
+            assert!(name.parse::<crate::args::RefName>().is_ok(), "{name:?}");
+            assert_eq!(name.parse::<RevArg>().map(|r| r.to_string()).ok().as_deref(), Some(name));
         }
     }
 }
