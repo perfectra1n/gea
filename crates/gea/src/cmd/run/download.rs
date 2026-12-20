@@ -96,15 +96,24 @@ pub(super) async fn download(
         planned.push((artifact, into, unpack));
     }
     for (artifact, into, unpack) in planned {
+        let skipped = unpack.skipped();
         let written = unpack.write()?;
-        if !emit.machine() {
-            emit.text(&format!(
-                "Downloaded {} into {} ({} files)\n",
-                defang_line(&artifact.name),
-                defang_line(&into.display().to_string()),
-                written.len()
-            ))?;
+        if emit.machine() {
+            continue;
         }
+        let name = defang_line(&artifact.name);
+        let into = defang_line(&into.display().to_string());
+        // Every file kept by --skip-existing is not an empty artifact: say there was nothing to do.
+        let line = match (written.len(), skipped) {
+            (0, 1) => {
+                format!("nothing to download for {name}: its one file already exists in {into}")
+            }
+            (0, n) if n > 1 => {
+                format!("nothing to download for {name}: all {n} files already exist in {into}")
+            }
+            (n, _) => format!("Downloaded {name} into {into} ({n} files)"),
+        };
+        emit.text(&format!("{line}\n"))?;
     }
     Ok(())
 }
@@ -422,6 +431,26 @@ mod tests {
         assert_eq!(result.unwrap_err().exit_code(), 2);
         assert!(!tmp.path().join("dist").exists(), "nothing was unpacked");
         assert_eq!(std::fs::read_to_string(tmp.path().join("docs/hello.txt")).unwrap(), "mine");
+    }
+
+    /// Bug this prevents: a second `--skip-existing` download, where every file was already
+    /// there, reporting `Downloaded dist into … (0 files)`, which reads as an empty artifact.
+    #[test]
+    fn skip_existing_with_every_file_there_says_there_was_nothing_to_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("dist")).unwrap();
+        std::fs::write(tmp.path().join("dist/hello.txt"), "mine").unwrap();
+        let dir = tmp.path().display().to_string();
+        let fake = fake_run(r#"{"total_count":1,"artifacts":[{"id":5,"name":"dist"}]}"#);
+        let (result, out) = testing::run_captured(
+            &["run", "download", "7", "--skip-existing", "-D", &dir, "-R", "o/r"],
+            fake,
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(!out.contains("Downloaded"), "{out}");
+        assert!(out.contains("nothing to download for dist: its one file already exists"), "{out}");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("dist/hello.txt")).unwrap(), "mine");
     }
 
     #[test]

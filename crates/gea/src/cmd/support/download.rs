@@ -250,6 +250,8 @@ pub struct Unpack<R> {
     dirs: Vec<PathBuf>,
     /// The entries to write (by index) and where; entries `--skip-existing` keeps are not here.
     files: Vec<(usize, PathBuf)>,
+    /// How many files `--skip-existing` kept as they were.
+    skipped: usize,
 }
 
 impl<R: Read + Seek> Unpack<R> {
@@ -290,18 +292,25 @@ impl<R: Read + Seek> Unpack<R> {
         }
         refuse_blocked_dirs(dir, &dirs, &placed)?;
         let mut files = Vec::with_capacity(placed.len());
+        let mut skipped = 0;
         for (i, path) in placed {
-            if existing.check(&path, term)? == Existing::Write {
-                files.push((i, path));
+            match existing.check(&path, term)? {
+                Existing::Write => files.push((i, path)),
+                Existing::Skip => skipped += 1,
             }
         }
-        Ok(Self { archive, dir: dir.to_owned(), dirs, files })
+        Ok(Self { archive, dir: dir.to_owned(), dirs, files, skipped })
     }
 
     /// The files [`Unpack::write`] will write, so a caller unpacking several archives can refuse
     /// two that write the same path.
     pub fn files(&self) -> impl Iterator<Item = &Path> {
         self.files.iter().map(|(_, path)| path.as_path())
+    }
+
+    /// How many of the archive's files `--skip-existing` left as they were.
+    pub fn skipped(&self) -> usize {
+        self.skipped
     }
 
     /// Write what [`Unpack::plan`] placed, each entry streamed to disk; the files written.
