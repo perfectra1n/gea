@@ -26,7 +26,9 @@ use gitea_core::error::{Error, Result};
 use gitea_core::types::{RepoSlug, same_name_ci};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
-use crate::args::{EndBound, RepoKindArgs, RepoSort, TimeBound, UserArg, open_enum};
+use crate::args::{
+    EndBound, RepoKindArgs, RepoSort, TimeBound, UserArg, VisibilityArgs, open_enum,
+};
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
@@ -90,9 +92,8 @@ pub struct ReposArgs {
     /// Include archived repositories, or only them
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     pub archived: Option<bool>,
-    /// Only private repositories you can see
-    #[arg(long)]
-    pub private: bool,
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
     #[command(flatten)]
     pub kind: RepoKindArgs,
     /// Sort by `alpha`, `created`, `updated`, `size`, `id`, or `stars`
@@ -285,7 +286,7 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
         q: terms(&args.query),
         topic: args.topic.then_some(true),
         archived: args.archived,
-        is_private: args.private.then_some(true),
+        is_private: args.visibility.private.then_some(true),
         mode: args.kind.search_mode().map(str::to_owned),
         sort: args.sort.as_ref().map(|s| s.as_str().to_owned()),
         order: args.order.map(|o| o.as_query().to_owned()),
@@ -298,14 +299,14 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
     }
     // `mode` narrows on the server where it can; the kind flags finish the job here (`--source`
     // keeps mirrors, which the route's `mode=source` would drop).
-    let kind = args.kind;
+    let (kind, visibility) = (args.kind, args.visibility);
     let (repos, _): (Vec<Repository>, _) = support::pages_where(
         globals,
         async |page, size| {
             let q = query::RepoSearchQuery { page: Some(page), limit: Some(size), ..q.clone() };
             Ok((api.repo().search(&q).await?.data, None))
         },
-        |repo| kind.matches(repo),
+        |repo| kind.matches(repo) && visibility.matches(repo),
     )
     .await?;
 
@@ -634,6 +635,48 @@ mod tests {
             r.unwrap_or_else(|e| panic!("{flags:?}: {e}"));
             let sent = fake.calls();
             assert_eq!(sent[before].query_param("mode"), mode, "{flags:?}");
+            let got: Vec<String> = serde_json::from_str::<serde_json::Value>(&out)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["full_name"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(got, want, "{flags:?}");
+        }
+    }
+
+    /// The visibility flags are `repo list`'s: `--public` is `gh`'s "not private", internal
+    /// included; `--visibility` keeps exactly one.
+    #[test]
+    fn search_repos_filters_by_visibility_like_repo_list() {
+        use crate::cmd::support::testing as t;
+        let fake = Arc::new(FakeTransport::new().on_fn(
+            "GET".parse().unwrap(),
+            "/api/v1/repos/search",
+            |call| {
+                let data = if call.query_param("page").unwrap_or("1") == "1" {
+                    r#"[{"full_name":"o/open"},{"full_name":"o/inside","internal":true},
+                        {"full_name":"o/closed","private":true}]"#
+                } else {
+                    "[]"
+                };
+                Canned::json(200, format!(r#"{{"ok":true,"data":{data}}}"#))
+            },
+        ));
+        for (flags, want) in [
+            (&["--public"][..], &["o/open", "o/inside"][..]),
+            (&["--visibility", "public"], &["o/open"]),
+            (&["--visibility", "internal"], &["o/inside"]),
+            (&["--private"], &["o/closed"]),
+        ] {
+            let argv: Vec<&str> = ["search", "repos"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["--json", "full_name"])
+                .collect();
+            let (r, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+            r.unwrap_or_else(|e| panic!("{flags:?}: {e}"));
             let got: Vec<String> = serde_json::from_str::<serde_json::Value>(&out)
                 .unwrap()
                 .as_array()

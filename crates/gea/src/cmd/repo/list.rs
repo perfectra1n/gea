@@ -17,7 +17,7 @@ use gitea_client::Api;
 use gitea_core::{ErrorKind, Result};
 use gitea_model::Repository;
 
-use crate::args::{RepoKindArgs, UserArg};
+use crate::args::{RepoKindArgs, UserArg, Visibility, VisibilityArgs};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::resolve::OwnerKind;
 use crate::cmd::support::{self, Emit};
@@ -41,7 +41,6 @@ Columns: name, description, visibility, and last update. Piped output is TSV.
   gea repo list --starred
   gea repo list | cut -f1")]
 // Named, not a struct-level `#[group]`: that would make every field of `Args` one of a kind.
-#[command(group(clap::ArgGroup::new("visibility").multiple(false)))]
 pub struct Args {
     /// User or organization. Defaults to you
     #[arg(value_name = "OWNER")]
@@ -58,18 +57,8 @@ pub struct Args {
     #[arg(long)]
     pub no_archived: bool,
 
-    /// Only private repositories
-    #[arg(long, group = "visibility")]
-    pub private: bool,
-
-    /// Only repositories that are not private (internal ones included, as in `gh`)
-    #[arg(long, group = "visibility")]
-    pub public: bool,
-
-    /// Only repositories of exactly this visibility (`internal`: visible to every signed-in
-    /// user)
-    #[arg(long = "visibility", value_name = "VISIBILITY", value_enum, group = "visibility")]
-    pub only: Option<Visibility>,
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
 
     /// Only repositories carrying this topic
     #[arg(long, value_name = "TOPIC")]
@@ -107,65 +96,12 @@ enum Source {
     Watched,
 }
 
-/// `--visibility`: one of the three a repository has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum Visibility {
-    /// Visible to anyone, signed in or not.
-    Public,
-    /// Visible to its owner and collaborators.
-    Private,
-    /// Visible to every signed-in user.
-    Internal,
-}
-
-impl Visibility {
-    fn matches(self, repo: &Repository) -> bool {
-        self == Self::of(repo)
-    }
-
-    /// The visibility `repo` has; private outranks internal, as the server does.
-    fn of(repo: &Repository) -> Self {
-        match (repo.private, repo.internal) {
-            (true, _) => Self::Private,
-            (false, true) => Self::Internal,
-            (false, false) => Self::Public,
-        }
-    }
-}
-
-/// What the `--public | --private | --visibility` group keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Keep {
-    /// `--public`: anything not private, as `gh` means it.
-    NotPrivate,
-    /// `--private`, or `--visibility`: exactly one visibility.
-    Only(Visibility),
-}
-
-impl Keep {
-    fn matches(self, repo: &Repository) -> bool {
-        match self {
-            Self::NotPrivate => !repo.private,
-            Self::Only(v) => v.matches(repo),
-        }
-    }
-}
-
 impl Args {
     fn source(&self) -> Source {
         match (self.starred, self.watched) {
             (true, _) => Source::Starred,
             (_, true) => Source::Watched,
             (false, false) => Source::Owned,
-        }
-    }
-
-    fn visibility(&self) -> Option<Keep> {
-        match (self.public, self.private, self.only) {
-            (true, _, _) => Some(Keep::NotPrivate),
-            (_, true, _) => Some(Keep::Only(Visibility::Private)),
-            (_, _, Some(v)) => Some(Keep::Only(v)),
-            (false, false, None) => None,
         }
     }
 }
@@ -187,7 +123,7 @@ pub fn check(args: &Args, globals: &GlobalOpts) -> Result<()> {
         (args.kind.given(), "--fork, --source, --mirror or --no-mirrors"),
         (args.archived, "--archived"),
         (args.no_archived, "--no-archived"),
-        (args.visibility().is_some(), "--public, --private or --visibility"),
+        (args.visibility.given(), "--public, --private or --visibility"),
         (args.topic.is_some(), "--topic"),
         (args.language.is_some(), "--language"),
         (args.limit.is_some() || globals.limit.is_some(), "-L/--limit"),
@@ -322,7 +258,7 @@ pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
     if args.no_archived && repo.archived {
         return false;
     }
-    if args.visibility().is_some_and(|v| !v.matches(repo)) {
+    if !args.visibility.matches(repo) {
         return false;
     }
     if let Some(topic) = &args.topic

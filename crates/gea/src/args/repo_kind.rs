@@ -1,5 +1,5 @@
 //! `--fork | --source | --mirror` and `--no-mirrors`: which kind of repository a listing or a
-//! search keeps.
+//! search keeps; and `--public | --private | --visibility`: which visibility.
 //!
 //! One set of flags, shared by `repo list` (which filters on the client) and `search repos`
 //! (which narrows with the server's `mode` where that is exact, and filters the rest on the
@@ -85,6 +85,65 @@ impl RepoKindArgs {
     }
 }
 
+/// `--visibility`: one of the three a repository has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Visibility {
+    /// Visible to anyone, signed in or not.
+    Public,
+    /// Visible to its owner and collaborators.
+    Private,
+    /// Visible to every signed-in user.
+    Internal,
+}
+
+impl Visibility {
+    /// The visibility `repo` has; private outranks internal, as the server does.
+    pub fn of(repo: &Repository) -> Self {
+        match (repo.private, repo.internal) {
+            (true, _) => Self::Private,
+            (false, true) => Self::Internal,
+            (false, false) => Self::Public,
+        }
+    }
+}
+
+/// `--public | --private | --visibility`, one of them, flattened into every command that
+/// filters by visibility. `--public` keeps `gh`'s meaning, "not private" (internal included);
+/// `--visibility` keeps exactly one.
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+#[group(id = "visibility_filter", multiple = false)]
+pub struct VisibilityArgs {
+    /// Only private repositories
+    #[arg(long)]
+    pub private: bool,
+
+    /// Only repositories that are not private (internal ones included, as in `gh`)
+    #[arg(long)]
+    pub public: bool,
+
+    /// Only repositories of exactly this visibility (`internal`: visible to every signed-in
+    /// user)
+    #[arg(long = "visibility", value_name = "VISIBILITY", value_enum)]
+    pub only: Option<Visibility>,
+}
+
+impl VisibilityArgs {
+    /// Whether any of the flags was given.
+    pub fn given(self) -> bool {
+        self.private || self.public || self.only.is_some()
+    }
+
+    /// Whether `repo` passes the flag given, if any.
+    pub fn matches(self, repo: &Repository) -> bool {
+        match (self.public, self.private, self.only) {
+            (true, _, _) => !repo.private,
+            (_, true, _) => repo.private,
+            (_, _, Some(v)) => Visibility::of(repo) == v,
+            (false, false, None) => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -100,6 +159,32 @@ mod tests {
     fn parsed(words: &[&str]) -> RepoKindArgs {
         let argv = std::iter::once("t").chain(words.iter().copied());
         Harness::try_parse_from(argv).unwrap_or_else(|e| panic!("{words:?}: {e}")).kind
+    }
+
+    #[derive(Parser)]
+    struct Shown {
+        #[command(flatten)]
+        visibility: VisibilityArgs,
+    }
+
+    /// `--public` is `gh`'s "not private"; `--visibility` keeps one; the three are one choice.
+    #[test]
+    fn visibility_flags_keep_gh_meaning_and_are_one_choice() {
+        let v = |words: &[&str]| {
+            let argv = std::iter::once("t").chain(words.iter().copied());
+            Shown::try_parse_from(argv).map(|s| s.visibility)
+        };
+        let internal = Repository { internal: true, ..Repository::default() };
+        let hidden = Repository { private: true, ..Repository::default() };
+        let open = Repository::default();
+        assert!(v(&["--public"]).unwrap().matches(&internal));
+        assert!(!v(&["--public"]).unwrap().matches(&hidden));
+        assert!(!v(&["--visibility", "public"]).unwrap().matches(&internal));
+        assert!(v(&["--visibility", "internal"]).unwrap().matches(&internal));
+        assert!(v(&["--private"]).unwrap().matches(&hidden));
+        assert!(v(&[]).unwrap().matches(&open) && !v(&[]).unwrap().given());
+        assert!(v(&["--public", "--private"]).is_err());
+        assert!(v(&["--private", "--visibility", "internal"]).is_err());
     }
 
     #[test]
