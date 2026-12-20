@@ -4,7 +4,8 @@
 //!
 //! 1. **Check every target before changing any** ([`Plan::resolve`]). A typo in the third of
 //!    three issue numbers must not leave the first two closed and the user working out which.
-//!    When any check fails, nothing is written and every failed check is reported together.
+//!    When any check fails, nothing is written and every failed check is reported together. A
+//!    check every later one would fail too stops the checks, as in step 3.
 //! 2. **Confirm once** ([`Plan::confirm`]), naming each target, rather than asking three times.
 //! 3. **Act on each in order** ([`Plan::run`]). A failure does not stop the rest, because they
 //!    were all checked and each is independent; it is listed once, with its reason, in the error
@@ -64,7 +65,10 @@ impl<T> Plan<T> {
     /// All of them are checked even after one fails, so the error lists every bad target at
     /// once. With one target its own error is returned unchanged; with several, the failures
     /// become [`ErrorKind::TargetsFailed`] ([`TargetsPhase::Check`]: nothing was changed), each
-    /// named by the raw target's `Display`.
+    /// named by the raw target's `Display`. A failure every later check would meet too
+    /// ([`Error::stops_a_batch`]) stops the checks there and is the answer, under its own exit
+    /// code, as it is while acting: the checks that failed before it and the targets not checked
+    /// are said on stderr.
     ///
     /// Two raw targets that resolve to one thing (`key` gives what a resolved target *is*: an
     /// id, not the text typed) are acted on once, in first-seen order, with a note on stderr.
@@ -77,7 +81,8 @@ impl<T> Plan<T> {
         Self::resolve_reporting(raw, resolve, key, &mut |line| super::warn(line)).await
     }
 
-    /// [`Plan::resolve`], with the note about a merged duplicate sent to `report`.
+    /// [`Plan::resolve`], with the note about a merged duplicate and the lines a stopped check
+    /// says sent to `report`.
     async fn resolve_reporting<R: Display, K: PartialEq>(
         raw: &[R],
         mut resolve: impl AsyncFnMut(&R) -> Result<T>,
@@ -86,8 +91,8 @@ impl<T> Plan<T> {
     ) -> Result<Self> {
         let single = raw.len() == 1;
         let mut targets: Vec<Target<T>> = Vec::with_capacity(raw.len());
-        let mut failed = Vec::new();
-        for r in raw {
+        let mut failed: Vec<(String, StepFailure)> = Vec::new();
+        for (i, r) in raw.iter().enumerate() {
             match resolve(r).await {
                 Ok(value) => {
                     let label = r.to_string();
@@ -101,6 +106,14 @@ impl<T> Plan<T> {
                     }
                 }
                 Err(e) if single => return Err(e),
+                // Every check after it would fail the same way: it is the answer, as it is while
+                // acting, and the checks that failed before it are said, since nothing else
+                // lists them now.
+                Err(e) if e.stops_a_batch() => {
+                    let rest: Vec<String> = raw[i + 1..].iter().map(ToString::to_string).collect();
+                    say_stopped(report, &failed, &rest, &r.to_string());
+                    return Err(e);
+                }
                 Err(e) => failed.push((r.to_string(), StepFailure::from(&e))),
             }
         }
@@ -167,16 +180,8 @@ impl<T> Plan<T> {
                 // the command's answer.
                 Err(e) if e.stops_a_batch() => {
                     settle(holding, withheld, report);
-                    for (before, why) in &failed {
-                        report(&format!("failed: {before}: {}", why.reason));
-                    }
                     let rest: Vec<String> = targets.map(|t| t.label).collect();
-                    if !rest.is_empty() {
-                        report(&format!(
-                            "not tried: {}, which would fail the same way as {label}",
-                            rest.join(", ")
-                        ));
-                    }
+                    say_stopped(report, &failed, &rest, &label);
                     return Err(e);
                 }
                 // Listed once, with its reason, in the error at the end.
@@ -190,6 +195,23 @@ impl<T> Plan<T> {
             let phase = TargetsPhase::Act;
             Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
         }
+    }
+}
+
+/// What a batch stopped at `at` says beside that error: each failure before it (listed nowhere
+/// else now, since the stopping error is the answer), then the targets not tried. The one wording
+/// for the checks, the writes and `gea ci rerun`'s runs.
+pub(crate) fn say_stopped(
+    report: &mut dyn FnMut(&str),
+    failed: &[(String, StepFailure)],
+    rest: &[String],
+    at: &str,
+) {
+    for (before, why) in failed {
+        report(&format!("failed: {before}: {}", why.reason));
+    }
+    if !rest.is_empty() {
+        report(&format!("not tried: {}, which would fail the same way as {at}", rest.join(", ")));
     }
 }
 
@@ -567,6 +589,75 @@ mod tests {
             assert_eq!(buf.text(), "", "{status}");
             assert_eq!(lines, ["not tried: 2, 3, which would fail the same way as 1"], "{status}");
         }
+    }
+
+    /// A repository where reading issue `n` answers `reads[n]`, and every other issue is there.
+    fn reading(reads: &[(i64, Canned)]) -> Arc<FakeTransport> {
+        let mut fake = testing::transport();
+        for n in 1..=9 {
+            let path = format!("{ISSUE}/{n}");
+            let read =
+                reads.iter().find(|(m, _)| *m == n).map_or_else(|| issue(n), |(_, c)| c.clone());
+            fake = testing::on(
+                testing::on(fake, "GET", &path, read),
+                "DELETE",
+                &path,
+                testing::empty(),
+            );
+        }
+        Arc::new(fake)
+    }
+
+    fn token_refused() -> Canned {
+        Canned::json(401, r#"{"message":"token is required"}"#)
+    }
+
+    /// Bug this prevents: a revoked token on the first check sending a check for every other
+    /// target, each refused the same way, and the command answering "3 of 3 targets failed"
+    /// (exit 1) with a generic retry instead of the 401's own advice to log in again (exit 4).
+    /// The check stops at it, as acting does, and it is the answer.
+    #[tokio::test]
+    async fn a_check_every_target_would_fail_stops_the_checks() {
+        let fake = reading(&[(1, token_refused()), (2, token_refused()), (3, token_refused())]);
+        let api = testing::api(fake.clone());
+        let mut lines = Vec::new();
+        let e = Plan::resolve_reporting(
+            &numbers(&[1, 2, 3]),
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |issue| issue.number,
+            &mut |l| lines.push(l.to_owned()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e:?}");
+        assert!(matches!(e.kind(), ErrorKind::TokenRejected { .. }), "{e:?}");
+        assert_eq!(testing::requests(&fake).len(), 1, "{:?}", testing::requests(&fake));
+        assert_eq!(lines, ["not tried: 2, 3, which would fail the same way as 1"]);
+    }
+
+    /// Bug this prevents: `issue delete 9 1 2` with 9 missing and the token refused at 1
+    /// answering with the missing 9 (exit 5) or a generic `TargetsFailed`, when the 401 is what
+    /// every target meets. The 401 is the answer (exit 4); the 9 that failed before it is said,
+    /// as acting says a failure before a stop.
+    #[tokio::test]
+    async fn a_stopping_check_after_a_failed_one_is_the_answer() {
+        let missing = Canned::json(404, r#"{"message":"issue does not exist"}"#);
+        let fake = reading(&[(9, missing), (1, token_refused())]);
+        let api = testing::api(fake.clone());
+        let mut lines = Vec::new();
+        let e = Plan::resolve_reporting(
+            &numbers(&[9, 1, 2]),
+            async |n: &IssueIndex| api.issue().get_issue("o", "r", n.get()).await,
+            |issue| issue.number,
+            &mut |l| lines.push(l.to_owned()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e:?}");
+        assert_eq!(testing::requests(&fake).len(), 2, "{:?}", testing::requests(&fake));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("failed: 9: "), "{lines:?}");
+        assert_eq!(lines[1], "not tried: 2, which would fail the same way as 1");
     }
 
     /// Bug this prevents: a dry run over three targets, two of whose writes are withheld,
