@@ -1,6 +1,7 @@
 //! `gea branch create`, `rename`, `delete`.
 
 use clap::Args as ClapArgs;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{ErrorKind, Resource, Result};
 use gitea_model::{Branch, CreateBranchRepoOption, RenameBranchRepoOption};
 
@@ -69,7 +70,8 @@ pub async fn create(
     a: &CreateArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     // The server answers a source it cannot find with a 500, so it is looked up first and a
     // missing one named as typed.
@@ -86,9 +88,9 @@ pub async fn create(
         api.repo().create_branch(&slug.owner, &slug.name, &option).await.map_err(|e| {
             if matches!(e.kind(), ErrorKind::Conflict { .. }) {
                 e.with_hint(format!(
-                    "{} already exists: `gea branch view {}`",
+                    "{} already exists: `{}`",
                     a.branch,
-                    support::shell_quote(a.branch.as_str())
+                    ctx.command(&format!("branch view {}", shell_word(a.branch.as_str())))
                 ))
             } else {
                 e
@@ -105,7 +107,8 @@ pub async fn rename(
     a: &RenameArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     let default = resolve::default_branch(&api, &slug).await?;
     let option = RenameBranchRepoOption { name: a.to.to_string() };
@@ -121,8 +124,8 @@ pub async fn rename(
         rt.term(),
         &format!(
             "in a checkout: git branch -m {} {} && git fetch -p",
-            support::shell_quote(a.from.as_str()),
-            support::shell_quote(a.to.as_str())
+            shell_word(a.from.as_str()),
+            shell_word(a.to.as_str())
         ),
     );
     Ok(())
@@ -134,7 +137,8 @@ pub async fn delete(
     a: &DeleteArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     let default = resolve::default_branch(&api, &slug).await?;
     let plan = Plan::resolve(
@@ -142,8 +146,8 @@ pub async fn delete(
         async |b: &RefName| {
             if b.as_str() == default {
                 return Err(usage(format!(
-                    "{b} is the default branch of {slug}; change it with `gea repo edit \
-                     --default-branch` first"
+                    "{b} is the default branch of {slug}; change it with `{}` first",
+                    ctx.command("repo edit --default-branch OTHER")
                 )));
             }
             api.repo()
@@ -157,7 +161,7 @@ pub async fn delete(
     plan.confirm(a.yes, |b| format!("delete branch {} of {slug}", b.name))?;
     plan.run(async |b| {
         api.repo().delete_branch(&slug.owner, &slug.name, &b.name).await.map_err(|e| {
-            match super::protection_hint(&b) {
+            match super::protection_hint(ctx, &b) {
                 Some(hint) if matches!(e.kind(), ErrorKind::Forbidden { .. }) => e.with_hint(hint),
                 Some(_) | None => e,
             }

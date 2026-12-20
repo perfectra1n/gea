@@ -17,6 +17,7 @@ mod tests;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::fields;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 
 use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
@@ -117,15 +118,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 }
 
-/// How to unprotect a protected branch, for an error about it: the branch's own rule by name, or,
-/// when a pattern rule covers it, that rule, saying it covers other branches too. `None` when the
-/// branch is not protected.
-pub(crate) fn protection_hint(b: &gitea_model::Branch) -> Option<String> {
+/// How to unprotect a protected branch of `ctx`'s repository, for an error about it: the
+/// branch's own rule by name, or, when a pattern rule covers it, that rule, saying it covers other
+/// branches too. `None` when the branch is not protected.
+pub(crate) fn protection_hint(
+    ctx: &gitea_core::context::RepoContext,
+    b: &gitea_model::Branch,
+) -> Option<String> {
     let rule = &b.effective_branch_protection_name;
     if !b.protected || rule.is_empty() {
         return None;
     }
-    let unprotect = format!("gea branch unprotect {}", crate::cmd::support::shell_quote(rule));
+    let unprotect = ctx.command(&format!("branch unprotect {}", shell_word(rule)));
     let hint = if crate::cmd::protection::RulePattern::is_exactly(rule, &b.name) {
         format!("{} is protected: `{unprotect}`", b.name)
     } else {

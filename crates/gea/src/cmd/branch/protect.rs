@@ -20,6 +20,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::context::RepoContext;
 use gitea_core::error::{Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{BranchProtection, CreateBranchProtectionOption, EditBranchProtectionOption};
@@ -293,7 +294,8 @@ pub async fn protect(
     change: &ProtectionChange<'_>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     let all = rules(&api, &slug).await?;
     // Every check that can refuse happens here, before the first write.
@@ -408,7 +410,8 @@ pub async fn unprotect(
     a: &UnprotectArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     let all = rules(&api, &slug).await?;
     let plan = Plan::resolve(
@@ -419,7 +422,7 @@ pub async fn unprotect(
             &slug,
         ) {
             Ok(rule) => Ok(rule.key()),
-            Err(e) => Err(match covered_by(&api, &slug, typed).await {
+            Err(e) => Err(match covered_by(&api, ctx, typed).await {
                 Some(hint) => e.with_hint(hint),
                 None => e,
             }),
@@ -437,11 +440,11 @@ pub async fn unprotect(
     .await
 }
 
-/// When `typed` is a branch that a rule protects, the hint naming that rule. Any failure to find
-/// out (no such branch, not a branch name) is no hint.
-async fn covered_by(api: &Api, slug: &RepoSlug, typed: &str) -> Option<String> {
-    let branch = api.repo().get_branch(&slug.owner, &slug.name, typed).await.ok()?;
-    super::protection_hint(&branch)
+/// When `typed` is a branch of `ctx`'s repository that a rule protects, the hint naming that
+/// rule. Any failure to find out (no such branch, not a branch name) is no hint.
+async fn covered_by(api: &Api, ctx: &RepoContext, typed: &str) -> Option<String> {
+    let branch = api.repo().get_branch(&ctx.slug.owner, &ctx.slug.name, typed).await.ok()?;
+    super::protection_hint(ctx, &branch)
 }
 
 #[cfg(test)]

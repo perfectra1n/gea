@@ -8,6 +8,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{CreateTagProtectionOption, EditTagProtectionOption, TagProtection};
@@ -85,7 +86,8 @@ pub async fn protect(
     allowed: SetEdit<'_, Principal>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     let all = rules(&api, &slug).await?;
     let principals: Vec<&Principal> = allowed.add.iter().chain(allowed.remove).collect();
@@ -124,8 +126,8 @@ pub async fn protect(
                     ),
                     Some(_) => format!(
                         "that would leave nobody allowed, which blocks every tag matching \
-                         {pattern}; `gea tag unprotect {}` removes the rule instead",
-                        support::shell_quote(pattern.as_str())
+                         {pattern}; `{}` removes the rule instead",
+                        ctx.command(&format!("tag unprotect {}", shell_word(pattern.as_str())))
                     ),
                 }));
             }
@@ -189,7 +191,8 @@ pub async fn unprotect(
     a: &UnprotectArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     let all = rules(&api, &slug).await?;
     let plan = Plan::resolve(

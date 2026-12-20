@@ -1,6 +1,7 @@
 //! `gea tag create` and `gea tag delete`.
 
 use clap::Args as ClapArgs;
+use gitea_core::dry_run::shell_word;
 use gitea_core::error::{ErrorKind, Resource, Result};
 use gitea_model::CreateTagOption;
 
@@ -66,7 +67,8 @@ pub async fn create(
     a: &CreateArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     // Looked up first, so a target nothing has is named as typed rather than as the server's
     // answer to the tag.
@@ -81,9 +83,9 @@ pub async fn create(
     let tag = api.repo().create_tag(&slug.owner, &slug.name, &option).await.map_err(|e| {
         if matches!(e.kind(), ErrorKind::Conflict { .. }) {
             e.with_hint(format!(
-                "{} already exists: `gea tag view {}`",
+                "{} already exists: `{}`",
                 a.tag,
-                support::shell_quote(a.tag.as_str())
+                ctx.command(&format!("tag view {}", shell_word(a.tag.as_str())))
             ))
         } else {
             e
@@ -100,7 +102,8 @@ pub async fn delete(
     a: &DeleteArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    let slug = ctx.slug.clone();
     let api = support::api(rt);
     let plan = Plan::resolve(
         &a.tags,
@@ -119,14 +122,17 @@ pub async fn delete(
             let kind = e.kind();
             if matches!(kind, ErrorKind::Conflict { .. }) {
                 let hint = format!(
-                    "a release uses {}: `gea release delete {} --cleanup-tag` deletes both",
+                    "a release uses {}: `{}` deletes both",
                     t.name,
-                    support::shell_quote(&t.name)
+                    ctx.command(&format!("release delete {} --cleanup-tag", shell_word(&t.name)))
                 );
                 e.with_hint(hint)
             } else if matches!(kind, ErrorKind::Validation { .. } | ErrorKind::StateConflict { .. })
             {
-                e.with_hint("a protection rule may cover this tag: `gea tag protection list`")
+                e.with_hint(format!(
+                    "a protection rule may cover this tag: `{}`",
+                    ctx.command("tag protection list")
+                ))
             } else {
                 e
             }
