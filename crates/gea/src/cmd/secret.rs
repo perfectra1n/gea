@@ -335,6 +335,15 @@ pub(crate) fn read_env_file(file: &support::FileArg) -> Result<Vec<(String, Stri
     let mut pairs: Vec<(String, String)> = Vec::with_capacity(entries.len());
     for entry in entries {
         let at = |why: String| usage(format!("--env-file {file}: line {}: {why}", entry.line));
+        // Not the name the line was read as: when its separator is not `=` (`KEY: value`,
+        // `export KEY value`), the text before the first `=` holds part of the value.
+        if !is_name(&entry.name) {
+            return Err(at(
+                "the text before the first `=` is not a valid name (letters, digits and _, not \
+                 starting with a digit); write each line as NAME=value"
+                    .to_owned(),
+            ));
+        }
         check_name(&entry.name).map_err(at)?;
         if entry.value.is_empty() {
             return Err(at(format!("{} has an empty value", entry.name)));
@@ -353,13 +362,18 @@ pub(crate) fn read_env_file(file: &support::FileArg) -> Result<Vec<(String, Stri
     Ok(pairs)
 }
 
+/// Whether `name` is shaped as a secret's or a variable's name: a letter or `_`, then letters,
+/// digits and `_`.
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// A name Gitea accepts for a secret or a variable: a letter or `_`, then letters, digits and
 /// `_`, and not one of the prefixes Gitea keeps for itself.
 pub(crate) fn check_name(name: &str) -> std::result::Result<(), String> {
-    let mut chars = name.chars();
-    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !valid {
+    if !is_name(name) {
         return Err(format!(
             "{name:?} is not a valid name: use letters, digits and _, not starting with a digit"
         ));
@@ -694,6 +708,29 @@ mod output_contract {
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("line 2: GITHUB_TOKEN"), "{err}");
         assert!(fake.calls().is_empty(), "{:?}", t::requests(&fake));
+    }
+
+    /// Bug this prevents: a line written `KEY: value` or `export KEY value` is split at its
+    /// first `=`, so the "name" holds part of the value, and refusing it by name printed that.
+    #[test]
+    fn an_env_file_line_whose_name_is_not_one_never_echoes_it() {
+        use crate::cmd::support::testing as t;
+        for line in ["DB_PASSWORD: s3cr=etX", "export DB_PASSWORD s3cr=etX"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bad.env");
+            std::fs::write(&path, format!("GOOD=1\n{line}\n")).unwrap();
+            let fake = Arc::new(t::transport());
+            let (result, _) = t::run_captured(
+                &["secret", "set", "--env-file", path.to_str().unwrap(), "-R", "o/r"],
+                Arc::clone(&fake),
+                t::checkout,
+            );
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{line}: {err}");
+            assert!(err.to_string().contains("line 2"), "{line}: {err}");
+            assert!(!err.to_string().contains("s3cr"), "{line}: {err}");
+            assert!(fake.calls().is_empty(), "{:?}", t::requests(&fake));
+        }
     }
 
     /// The values of an `--env-file` reach the request bodies and nothing else.
