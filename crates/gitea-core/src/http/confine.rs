@@ -92,27 +92,40 @@ fn refusal(url: &str, base: &Url, why: &str) -> crate::Error {
 
 /// `parsed` (the parse of `url`, which errors quote) when it is under `base`.
 fn within(url: &str, parsed: Url, base: &Url) -> Result<Url> {
-    let refused = |why: &str| refusal(url, base, why);
-    if parsed.scheme() != base.scheme()
-        || parsed.host() != base.host()
-        || parsed.port_or_known_default() != base.port_or_known_default()
-    {
-        return Err(refused("it is on another host"));
+    match outside(&parsed, base) {
+        None => Ok(parsed),
+        Some(why) => Err(refusal(url, base, why)),
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(refused("it carries credentials of its own"));
+}
+
+/// Whether `url` is on the instance at `base`, as [`confine`] judges a URL it has parsed: the
+/// same scheme, host and port, no userinfo, and a path at or under `base`'s at a `/` boundary
+/// with no segment a proxy reads as `.` or `..`. The one definition of "on the instance" for
+/// a URL gea did not build; a followed redirect is judged by it too.
+pub(crate) fn is_within(url: &Url, base: &Url) -> bool {
+    outside(url, base).is_none()
+}
+
+/// Why `url` is not under `base`, or `None` when it is.
+fn outside(url: &Url, base: &Url) -> Option<&'static str> {
+    if url.scheme() != base.scheme()
+        || url.host() != base.host()
+        || url.port_or_known_default() != base.port_or_known_default()
+    {
+        return Some("it is on another host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("it carries credentials of its own");
     }
     let root = base.path().trim_end_matches('/');
-    let below = match parsed.path().strip_prefix(root) {
+    let below = match url.path().strip_prefix(root) {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
-        _ => return Err(refused("it is on another path of the host")),
+        _ => return Some("it is on another path of the host"),
     };
     if below.split('/').any(crate::http::encode::is_dot_segment) {
-        return Err(refused(
-            "a `..` in it, escaped or followed by `;`, would climb out of the instance",
-        ));
+        return Some("a `..` in it, escaped or followed by `;`, would climb out of the instance");
     }
-    Ok(parsed)
+    None
 }
 
 #[cfg(test)]

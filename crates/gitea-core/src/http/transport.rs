@@ -24,14 +24,18 @@
 //! - **How far.** At most `MAX_REDIRECTS`, reqwest's default. With certificate checks off,
 //!   only within the instance (`may_follow`): `--insecure-skip-tls-verify` vouches for one
 //!   instance, not for wherever it points.
-//! - **What goes along.** The first redirect off the request's origin (scheme, host and port)
-//!   strips everything gea added for the instance: every header but the content-negotiation and
-//!   transport ones in `PORTABLE_HEADERS` — so the token, `X-Gitea-OTP`, `Sudo`, configured
-//!   `headers` entries and `-H` values all stay behind — and every query parameter the original
-//!   request carried, so a `sudo=` the instance echoed back does too. It stays stripped for the
-//!   rest of the chain. No `Referer` is sent. A redirect to an S3 bucket or a CDN, which is how
-//!   release and attachment downloads are often served, is still followed: it just arrives
-//!   without credentials it does not need.
+//! - **What goes along.** The first redirect off the instance strips everything gea added for
+//!   it. The instance is what [`confine`](crate::http::confine()) holds a URL to: the scheme,
+//!   host and port of its base, and a path at or under the base's at a `/` boundary, so on a
+//!   subpath install (`example.org/gitea`) another application on the same host
+//!   (`example.org/other-app`) is off it. A transport built without an [`InstanceScope`] takes
+//!   the origin each request starts on as its instance. Stripped: every header but the
+//!   content-negotiation and transport ones in `PORTABLE_HEADERS` — so the token,
+//!   `X-Gitea-OTP`, `Sudo`, configured `headers` entries and `-H` values all stay behind — and
+//!   every query parameter the original request carried, so a `sudo=` the instance echoed back
+//!   does too. It stays stripped for the rest of the chain. No `Referer` is sent. A redirect to
+//!   an S3 bucket or a CDN, which is how release and attachment downloads are often served, is
+//!   still followed: it just arrives without credentials it does not need.
 //! - **Method and body.** As reqwest treated them; see `redirected`.
 //!
 //! A new redirect rule belongs in that loop, not in a reqwest policy. A transport built with
@@ -276,6 +280,38 @@ pub enum TlsPolicy {
     AcceptInvalidCerts,
 }
 
+/// The instance a [`ReqwestTransport`] sends credentials to, which decides what a redirect it
+/// follows may carry: everything within the instance, nothing of gea's beyond it. See the
+/// module documentation.
+#[derive(Debug, Clone)]
+pub struct InstanceScope {
+    /// The instance's web root, `https://host[/subpath]`.
+    base: reqwest::Url,
+}
+
+impl InstanceScope {
+    /// The instance whose web root is `base` ([`Client::web_base`](crate::http::Client::web_base)):
+    /// a URL is on it when [`confine`](crate::http::confine()) would accept it under `base`, so
+    /// on a subpath install another path of the same host is not.
+    pub fn new(base: reqwest::Url) -> Self {
+        Self { base }
+    }
+
+    /// The scope of a transport not given one: the origin `start` is on, every path of it.
+    fn of_origin(start: &reqwest::Url) -> Self {
+        let mut base = start.clone();
+        base.set_path("/");
+        base.set_query(None);
+        base.set_fragment(None);
+        Self { base }
+    }
+
+    /// Whether `url` is on the instance, as [`confine`](crate::http::confine()) judges it.
+    fn holds(&self, url: &reqwest::Url) -> bool {
+        super::confine::is_within(url, &self.base)
+    }
+}
+
 /// Production transport.
 pub struct ReqwestTransport {
     inner: reqwest::Client,
@@ -283,11 +319,12 @@ pub struct ReqwestTransport {
 }
 
 /// Who follows a redirect.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Redirects {
     /// This transport, in [`ReqwestTransport::follow`], under the TLS policy the client was
-    /// built with; the inner client follows none.
-    Followed(TlsPolicy),
+    /// built with, for the instance it was built for (`None`: whichever origin a request starts
+    /// on); the inner client follows none.
+    Followed(TlsPolicy, Option<InstanceScope>),
     /// The inner client, under whatever policy its builder gave it
     /// ([`ReqwestTransport::from_client`]).
     ByClient,
@@ -315,7 +352,21 @@ impl ReqwestTransport {
     /// make the dangerous case the one that looks like a typo.
     ///
     /// Redirects are followed by this transport, not by reqwest; see the module documentation.
+    ///
+    /// Without an [`InstanceScope`], the instance is whatever origin a request starts on; a
+    /// client that knows its instance builds with [`ReqwestTransport::for_instance`].
     pub fn with_tls(user_agent: &str, tls: TlsPolicy) -> Result<Self> {
+        Self::build(user_agent, tls, None)
+    }
+
+    /// As [`ReqwestTransport::with_tls`], for the instance `scope` describes: a redirect that
+    /// leaves it carries nothing of gea's, and a request is followed off it only without a
+    /// body. What [`Client`](crate::http::Client) builds when it is not given a transport.
+    pub fn for_instance(user_agent: &str, tls: TlsPolicy, scope: InstanceScope) -> Result<Self> {
+        Self::build(user_agent, tls, Some(scope))
+    }
+
+    fn build(user_agent: &str, tls: TlsPolicy, scope: Option<InstanceScope>) -> Result<Self> {
         let inner = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(10))
@@ -324,7 +375,7 @@ impl ReqwestTransport {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
-        Ok(Self { inner, redirects: Redirects::Followed(tls) })
+        Ok(Self { inner, redirects: Redirects::Followed(tls, scope) })
     }
 
     /// A transport over a client built elsewhere. Redirects are that client's business: this
@@ -360,16 +411,29 @@ impl ReqwestTransport {
     }
 
     /// Send `req`, following redirects the way the module documentation describes.
-    async fn follow(&self, req: HttpRequest, tls: TlsPolicy) -> Result<Response> {
+    async fn follow(
+        &self,
+        req: HttpRequest,
+        tls: TlsPolicy,
+        scope: Option<&InstanceScope>,
+    ) -> Result<Response> {
         let Ok(start) = reqwest::Url::parse(&req.url) else {
             // Not a URL: reqwest refuses it, with the error every other caller sees.
             return self.send(req).await.map(into_response);
+        };
+        let origin;
+        let scope = match scope {
+            Some(scope) => scope,
+            None => {
+                origin = InstanceScope::of_origin(&start);
+                &origin
+            }
         };
         let deadline = req.timeout.map(|t| Instant::now() + t);
         let mut current = start.clone();
         let mut hop = req;
         let mut followed = 0;
-        let mut off_origin = false;
+        let mut off_instance = false;
         loop {
             // Kept for a `307`/`308`, which repeats the body. Only what reqwest could repeat:
             // a buffered body. A streamed one would be read again from its source, and its
@@ -409,10 +473,10 @@ impl ReqwestTransport {
             }
             followed += 1;
 
-            // Once off the origin, off for good: a host gea was sent to without credentials
+            // Once off the instance, off for good: a host gea was sent to without credentials
             // does not get to choose where they are spent on the way back.
-            off_origin = off_origin || origin_of(&next) != origin_of(&start);
-            let (next, headers) = if off_origin {
+            off_instance = off_instance || !scope.holds(&next);
+            let (next, headers) = if off_instance {
                 (without_pairs_of(next, &start), portable(headers))
             } else {
                 (next, headers)
@@ -552,7 +616,7 @@ fn redirect_failed(at: &reqwest::Url, cause: String) -> Error {
 /// the instance's base. A redirect sees only the URL the request started at, which is not the
 /// base, and this question is a different one: how far `--insecure-skip-tls-verify` reaches,
 /// which is an origin, upgrade included. What a followed redirect *carries* is decided
-/// separately, by origin alone; see the module documentation.
+/// separately, by [`InstanceScope`]; see the module documentation.
 fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
     let upgrade = start.scheme() == "http"
         && next.scheme() == "https"
@@ -587,8 +651,8 @@ fn into_response(resp: reqwest::Response) -> Response {
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            match self.redirects {
-                Redirects::Followed(tls) => self.follow(req, tls).await,
+            match &self.redirects {
+                Redirects::Followed(tls, scope) => self.follow(req, *tls, scope.as_ref()).await,
                 Redirects::ByClient => self.send(req).await.map(into_response),
             }
         })
@@ -1446,6 +1510,50 @@ mod tests {
         assert_eq!(hop.header("range"), Some("bytes=0-"));
         assert!(hop.header("referer").is_none(), "the instance URL named to another origin");
         assert_eq!(hop.line, "GET /next?X-Amz-Signature=abc", "sudo= dropped, the CDN's kept");
+    }
+
+    /// The instance at `base` on a [`recording_server`]'s port.
+    fn scope(port: u16, base: &str) -> InstanceScope {
+        let base = format!("http://127.0.0.1:{port}{base}");
+        InstanceScope::new(reqwest::Url::parse(&base).expect("a base"))
+    }
+
+    /// `req` sent through a transport for `scope`, and every request the server read.
+    async fn send_in(
+        scope: InstanceScope,
+        req: HttpRequest,
+        seen: &std::sync::Mutex<Vec<Seen>>,
+    ) -> (Response, Vec<Seen>) {
+        let t = ReqwestTransport::for_instance("gitea-core/test", TlsPolicy::Verify, scope)
+            .expect("transport");
+        let resp = t.execute(req).await.expect("answered");
+        (resp, seen.lock().expect("log").clone())
+    }
+
+    /// Bug this prevents: "off the instance" read as "off the origin", so on a subpath install
+    /// (`example.org/gitea`) a redirect to another application on the same host
+    /// (`example.org/other-app`) went with the token. The instance is its base path, as
+    /// [`confine`](crate::http::confine()) reads it; within it, everything goes along.
+    #[tokio::test]
+    async fn a_redirect_out_of_a_subpath_install_is_off_the_instance() {
+        for (location, kept) in [
+            ("/other-app/next?sudo=bob", false),
+            ("/gitea-admin/next?sudo=bob", false),
+            ("/gitea/next?sudo=bob", true),
+        ] {
+            let (port, seen) = recording_server(302, location);
+            let mut req = credentialed(Method::GET, port, OutBody::Empty);
+            req.url = format!("http://127.0.0.1:{port}/gitea/start?sudo=bob");
+            let (resp, seen) = send_in(scope(port, "/gitea"), req, &seen).await;
+            let hop = seen.last().expect("followed");
+
+            assert_eq!(resp.status, 200, "{location}");
+            for credential in ["authorization", "x-gitea-otp", "sudo", "x-configured"] {
+                assert_eq!(hop.header(credential).is_some(), kept, "{location}: {credential}");
+            }
+            let sent = if kept { location } else { location.trim_end_matches("?sudo=bob") };
+            assert_eq!(hop.line, format!("GET {sent}"), "{location}");
+        }
     }
 
     /// The same redirect within the instance keeps everything, under both TLS policies.

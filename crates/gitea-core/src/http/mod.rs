@@ -70,8 +70,8 @@ pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
 pub use transport::{
-    ByteStream, FakeTransport, HttpRequest, OutBody, ReqwestTransport, Response, TlsPolicy,
-    Transport,
+    ByteStream, FakeTransport, HttpRequest, InstanceScope, OutBody, ReqwestTransport, Response,
+    TlsPolicy, Transport,
 };
 
 /// A media type. A newtype rather than a `String` so that `essence()` — the type without its
@@ -1228,7 +1228,10 @@ impl ClientBuilder {
         let host = crate::types::typed_url::authority_of(&web_base);
         let transport: Arc<dyn Transport> = match self.transport {
             Some(t) => t,
-            None => Arc::new(ReqwestTransport::with_tls(&self.user_agent, self.tls)?),
+            None => {
+                let scope = InstanceScope::new(base_url(&web_base)?);
+                Arc::new(ReqwestTransport::for_instance(&self.user_agent, self.tls, scope)?)
+            }
         };
         let transport: Arc<dyn Transport> = match self.dry_run {
             Some(log) => Arc::new(crate::dry_run::DryRunTransport::new(transport, log)),
