@@ -1,5 +1,6 @@
 ---
 source: crates/gea/tests/cli.rs
+assertion_line: 802
 expression: help
 ---
 Remove a runner's registration, so it can no longer pick up jobs
@@ -11,7 +12,8 @@ Usage: gea admin runner delete [OPTIONS] <RUNNER-ID>
 
 Arguments:
   <RUNNER-ID>
-          The runner's numeric id, as shown by `gea admin runner list`
+          The runner's numeric id, as shown by `gea admin runner list`, or its name (`id:12` or
+          `name:12` when digits could be either)
 
 Options:
       --yes

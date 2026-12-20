@@ -26,6 +26,7 @@
 //! because "unrecognized subcommand" would leave a user wondering whether they typed it wrong.
 
 use clap::{Args as ClapArgs, Subcommand};
+use futures::TryStreamExt;
 use gitea_client::{Api, query};
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
@@ -119,8 +120,8 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct SetArgs {
     /// The secret's name, e.g. `REGISTRY_TOKEN`
-    #[arg(value_name = "NAME")]
-    pub name: String,
+    #[arg(value_name = "NAME", required_unless_present = "env_file")]
+    pub name: Option<String>,
     #[command(flatten)]
     pub scope: ScopeArgs,
     /// The value, inline. Note that this puts the secret in your shell history
@@ -129,6 +130,14 @@ pub struct SetArgs {
     /// Read the value from a file; `-` means stdin. Bytes are sent verbatim
     #[arg(short = 'F', long = "body-file", value_name = "FILE")]
     pub body_file: Option<support::FileArg>,
+    /// Set every NAME=value of a dotenv file; `-` reads stdin
+    #[arg(short = 'f', long = "env-file", value_name = "FILE",
+          conflicts_with_all = ["name", "body", "body_file"])]
+    pub env_file: Option<support::FileArg>,
+    /// A description shown next to the name. Left out, a repository or organization secret keeps
+    /// the one it has; a user secret's is cleared, as Gitea cannot list user secrets to read it
+    #[arg(short = 'd', long, value_name = "TEXT")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -225,20 +234,172 @@ async fn list(
 
 async fn set(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &SetArgs) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
-    let value = read_value(rt.term(), support::can_prompt(rt), args)?;
-    let body = CreateOrUpdateSecretOption { data: value, description: None };
-
-    match &scope {
-        Scope::Repo(slug) => {
-            api.repo().update_repo_secret(&slug.owner, &slug.name, &args.name, &body).await?
-        }
-        Scope::Org(org) => api.org().update_org_secret(org, &args.name, &body).await?,
-        Scope::User => api.user().update_user_secret(&args.name, &body).await?,
+    if let Some(file) = &args.env_file {
+        let pairs = read_env_file(file)?;
+        let known = match &args.description {
+            Some(_) => Vec::new(),
+            None => descriptions(api, &scope).await,
+        };
+        let described = |name: &str| args.description.clone().or_else(|| kept(&known, name));
+        return set_each(&pairs, async |name, value| {
+            put(api, &scope, name, value.to_owned(), described(name)).await?;
+            support::note(rt.term(), &format!("set {name} for {scope}"));
+            Ok(())
+        })
+        .await;
     }
+    let Some(name) = args.name.as_deref() else {
+        return Err(usage("pass the secret's NAME, or --env-file"));
+    };
+    let value = read_value(rt.term(), support::can_prompt(rt), name, args)?;
+    let description = match &args.description {
+        Some(d) => Some(d.clone()),
+        None => kept(&descriptions(api, &scope).await, name),
+    };
+    put(api, &scope, name, value, description).await?;
     // The name and the scope, never the value. `PUT` is an upsert here, so this deliberately does
     // not claim to have "created" anything.
-    support::note(rt.term(), &format!("set {} for {}", args.name, scope));
+    support::note(rt.term(), &format!("set {name} for {scope}"));
     Ok(())
+}
+
+/// Create or replace one secret.
+async fn put(
+    api: &Api,
+    scope: &Scope,
+    name: &str,
+    data: String,
+    description: Option<String>,
+) -> Result<()> {
+    let body = CreateOrUpdateSecretOption { data, description };
+    match scope {
+        Scope::Repo(slug) => {
+            api.repo().update_repo_secret(&slug.owner, &slug.name, name, &body).await
+        }
+        Scope::Org(org) => api.org().update_org_secret(org, name, &body).await,
+        Scope::User => api.user().update_user_secret(name, &body).await,
+    }
+}
+
+/// Each secret's description at `scope`, by name, so a `set` without `-d` keeps it: Gitea
+/// replaces a secret's description with whatever the request carries, nothing included.
+///
+/// Gitea cannot list user-level secrets, so there none is known and none is kept (as `-d`'s
+/// help says); and a listing that fails (a token that may write but not list) keeps none rather
+/// than refusing the write, warning that the descriptions will be cleared.
+async fn descriptions(api: &Api, scope: &Scope) -> Vec<(String, String)> {
+    let listed: Result<Vec<gitea_model::Secret>> = match scope {
+        Scope::Repo(slug) => {
+            let q = query::RepoListActionsSecretsQuery::default();
+            api.repo().list_actions_secrets(&slug.owner, &slug.name, &q).try_collect().await
+        }
+        Scope::Org(org) => {
+            let q = query::OrgListActionsSecretsQuery::default();
+            api.org().list_actions_secrets(org, &q).try_collect().await
+        }
+        Scope::User => Ok(Vec::new()),
+    };
+    match listed {
+        Ok(secrets) => secrets.into_iter().map(|s| (s.name, s.description)).collect(),
+        Err(e) => {
+            support::warn(&format!(
+                "warning: could not read the secrets' descriptions in {scope} ({e}), so an \
+                 existing secret set without -d loses its description"
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// The description `name` has in `known`, when it has one. Gitea stores secret names upper-cased.
+fn kept(known: &[(String, String)], name: &str) -> Option<String> {
+    known
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, d)| d.clone())
+        .filter(|d| !d.is_empty())
+}
+
+/// The `NAME=value` pairs of an `--env-file`, every one checked before anything is sent: a
+/// valid name, a value that is not empty (Gitea refuses one), named by its line when it is not.
+///
+/// A name given twice — Gitea's names are case-insensitive, so `token` and `TOKEN` are one —
+/// is set once, to its last value, as a shell sourcing the file would; a warning names it.
+pub(crate) fn read_env_file(file: &support::FileArg) -> Result<Vec<(String, String)>> {
+    let text = support::value_file::read_value("--env-file", file, support::Shape::Verbatim)?;
+    let crate::args::DotEnv(entries) =
+        crate::args::parse_dotenv(&text).map_err(|e| usage(format!("--env-file {file}: {e}")))?;
+    if entries.is_empty() {
+        return Err(usage(format!("--env-file {file} sets nothing")));
+    }
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let at = |why: String| usage(format!("--env-file {file}: line {}: {why}", entry.line));
+        // Not the name the line was read as: when its separator is not `=` (`KEY: value`,
+        // `export KEY value`), the text before the first `=` holds part of the value.
+        if !is_name(&entry.name) {
+            return Err(at(
+                "the text before the first `=` is not a valid name (letters, digits and _, not \
+                 starting with a digit); write each line as NAME=value"
+                    .to_owned(),
+            ));
+        }
+        check_name(&entry.name).map_err(at)?;
+        if entry.value.is_empty() {
+            return Err(at(format!("{} has an empty value", entry.name)));
+        }
+        match pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&entry.name)) {
+            Some(earlier) => {
+                support::warn(&format!(
+                    "warning: --env-file {file} sets {} more than once; line {} wins",
+                    entry.name, entry.line
+                ));
+                *earlier = (entry.name, entry.value);
+            }
+            None => pairs.push((entry.name, entry.value)),
+        }
+    }
+    Ok(pairs)
+}
+
+/// Whether `name` is shaped as a secret's or a variable's name: a letter or `_`, then letters,
+/// digits and `_`.
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A name Gitea accepts for a secret or a variable: a letter or `_`, then letters, digits and
+/// `_`, and not one of the prefixes Gitea keeps for itself.
+pub(crate) fn check_name(name: &str) -> std::result::Result<(), String> {
+    if !is_name(name) {
+        return Err(format!(
+            "{name:?} is not a valid name: use letters, digits and _, not starting with a digit"
+        ));
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(prefix) = ["GITHUB_", "GITEA_"].into_iter().find(|p| upper.starts_with(p)) {
+        return Err(format!("{name}: names starting with {prefix} are reserved by Gitea"));
+    }
+    Ok(())
+}
+
+/// Set every pair through `set`, one after another, reporting each failure and exiting 1 when
+/// any failed — the multi-target contract, with the values never named.
+pub(crate) async fn set_each(
+    pairs: &[(String, String)],
+    mut set: impl AsyncFnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
+    let plan =
+        Plan::resolve(&names, async |name: &&str| Ok(*name), |name| name.to_ascii_uppercase())
+            .await?;
+    plan.run(async |name| {
+        let value = pairs.iter().find(|(n, _)| n == name).map_or("", |(_, v)| v.as_str());
+        set(name, value).await
+    })
+    .await
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
@@ -279,7 +440,7 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
 ///
 /// Steps 2 to 4 are [`support::interact::read_secret`]'s: an empty value is refused, and a dry
 /// run reads none of them.
-fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
+fn read_value(term: &Term, may_prompt: bool, name: &str, args: &SetArgs) -> Result<String> {
     use support::interact::{Ask, InDryRun, Needed, SecretAsk, SecretSource};
     let given = if let Some(b) = &args.body {
         support::note(
@@ -301,10 +462,9 @@ fn read_value(term: &Term, may_prompt: bool, args: &SetArgs) -> Result<String> {
         &SecretAsk {
             may_prompt,
             needed: Needed::Flag("-b/--body"),
-            prompt: &format!("Value for {}", args.name),
+            prompt: &format!("Value for {name}"),
             missing: &format!(
-                "no value for {}: pass -b <value>, --body-file <path> (or -), or pipe it in",
-                args.name
+                "no value for {name}: pass -b <value>, --body-file <path> (or -), or pipe it in"
             ),
             piped: support::Shape::TrimNewline,
             ask: Ask::Once,
@@ -418,12 +578,14 @@ mod tests {
         let path = dir.path().join("key.pem");
         std::fs::write(&path, PEM).unwrap();
         let args = SetArgs {
-            name: "KEY".to_owned(),
+            name: Some("KEY".to_owned()),
             scope: ScopeArgs { org: None, user: false },
             body: None,
             body_file: Some(support::FileArg::Path(path)),
+            env_file: None,
+            description: None,
         };
-        assert_eq!(read_value(&Term::piped(), false, &args).unwrap(), PEM);
+        assert_eq!(read_value(&Term::piped(), false, "KEY", &args).unwrap(), PEM);
     }
 
     /// `-b` is honoured, and warns — the warning goes to stderr and only on a terminal, so it
@@ -431,12 +593,14 @@ mod tests {
     #[test]
     fn an_inline_body_is_used_as_given() {
         let args = SetArgs {
-            name: "K".to_owned(),
+            name: Some("K".to_owned()),
             scope: ScopeArgs { org: None, user: false },
             body: Some("  spaces kept  ".to_owned()),
             body_file: None,
+            env_file: None,
+            description: None,
         };
-        assert_eq!(read_value(&Term::piped(), false, &args).unwrap(), "  spaces kept  ");
+        assert_eq!(read_value(&Term::piped(), false, "K", &args).unwrap(), "  spaces kept  ");
     }
 
     /// `secret get` must explain rather than 404, and must point at the two things that do work.
@@ -485,6 +649,8 @@ mod output_contract {
 
     use gitea_core::http::transport::Canned;
 
+    use super::{check_name, read_env_file};
+    use crate::cmd::support;
     use crate::cmd::support::testing as t;
 
     const SECRETS: &str = r#"[{"name":"REGISTRY_TOKEN","created_at":"2020-01-01T00:00:00Z"}]"#;
@@ -519,5 +685,139 @@ mod output_contract {
             &["secret", "get", "TOKEN"],
         ];
         insta::assert_snapshot!(t::output_report(&runs, &Arc::new(fake), t::checkout));
+    }
+
+    const ENV_FILE: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/actions.env");
+
+    /// Bug this prevents: half of an `--env-file` set before a bad name further down stops the
+    /// rest, leaving the scope in a state nobody chose. Every name is checked first.
+    #[test]
+    fn env_file_validates_every_name_before_any_request() {
+        use crate::cmd::support::testing as t;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.env");
+        std::fs::write(&path, "GOOD=1\nGITHUB_TOKEN=2\n").unwrap();
+        let fake = Arc::new(t::transport());
+        let (result, _) = t::run_captured(
+            &["secret", "set", "--env-file", path.to_str().unwrap(), "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("line 2: GITHUB_TOKEN"), "{err}");
+        assert!(fake.calls().is_empty(), "{:?}", t::requests(&fake));
+    }
+
+    /// Bug this prevents: a line written `KEY: value` or `export KEY value` is split at its
+    /// first `=`, so the "name" holds part of the value, and refusing it by name printed that.
+    #[test]
+    fn an_env_file_line_whose_name_is_not_one_never_echoes_it() {
+        use crate::cmd::support::testing as t;
+        for line in ["DB_PASSWORD: s3cr=etX", "export DB_PASSWORD s3cr=etX"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bad.env");
+            std::fs::write(&path, format!("GOOD=1\n{line}\n")).unwrap();
+            let fake = Arc::new(t::transport());
+            let (result, _) = t::run_captured(
+                &["secret", "set", "--env-file", path.to_str().unwrap(), "-R", "o/r"],
+                Arc::clone(&fake),
+                t::checkout,
+            );
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{line}: {err}");
+            assert!(err.to_string().contains("line 2"), "{line}: {err}");
+            assert!(!err.to_string().contains("s3cr"), "{line}: {err}");
+            assert!(fake.calls().is_empty(), "{:?}", t::requests(&fake));
+        }
+    }
+
+    /// The values of an `--env-file` reach the request bodies and nothing else.
+    #[test]
+    fn env_file_values_never_reach_stdout_or_stderr() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/secrets",
+            t::one_page(r#"[{"name":"REGION","description":"where it runs"}]"#),
+        );
+        let fake = t::on(fake, "PUT", "/api/v1/repos/o/r/actions/secrets/REGION", Canned::new(204));
+        let fake = Arc::new(t::on(
+            fake,
+            "PUT",
+            "/api/v1/repos/o/r/actions/secrets/API_KEY",
+            Canned::new(204),
+        ));
+        let (result, out) = t::run_captured(
+            &["secret", "set", "--env-file", ENV_FILE, "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert!(!out.contains("eu-west") && !out.contains("hunter2"), "{out}");
+        let region = t::body(&fake, "PUT", "/api/v1/repos/o/r/actions/secrets/REGION");
+        assert_eq!(region["data"], "eu-west");
+        // `-d` was not given, so the description the secret had is sent back.
+        assert_eq!(region["description"], "where it runs");
+        let key = t::body(&fake, "PUT", "/api/v1/repos/o/r/actions/secrets/API_KEY");
+        assert_eq!(key["data"], "hunter2");
+        assert!(key.get("description").is_none_or(serde_json::Value::is_null), "{key}");
+    }
+
+    #[test]
+    fn description_is_sent_and_preserved_on_update() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/secrets",
+            t::one_page(r#"[{"name":"TOKEN","description":"old"}]"#),
+        );
+        let fake = Arc::new(t::on(
+            fake,
+            "PUT",
+            "/api/v1/repos/o/r/actions/secrets/TOKEN",
+            Canned::new(204),
+        ));
+        let (result, _) = t::run_captured(
+            &["secret", "set", "TOKEN", "-b", "x", "-d", "new", "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::body(&fake, "PUT", "/api/v1/repos/o/r/actions/secrets/TOKEN")["description"],
+            "new"
+        );
+    }
+
+    /// An empty value is refused by line before any request; a name given twice (in any case)
+    /// is set once, to its last value.
+    #[test]
+    fn env_file_refuses_empty_values_and_keeps_the_last_of_a_repeated_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.env");
+        std::fs::write(&empty, "A=1\nB=\n").unwrap();
+        let err = read_env_file(&support::FileArg::Path(empty)).unwrap_err();
+        assert!(err.to_string().contains("line 2: B has an empty value"), "{err}");
+
+        let twice = dir.path().join("twice.env");
+        std::fs::write(&twice, "TOKEN=first\nOTHER=x\ntoken=last\n").unwrap();
+        let pairs = read_env_file(&support::FileArg::Path(twice)).unwrap();
+        assert_eq!(
+            pairs,
+            [("token".to_owned(), "last".to_owned()), ("OTHER".to_owned(), "x".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_reserved_or_malformed_name_is_refused() {
+        assert!(check_name("REGISTRY_TOKEN").is_ok());
+        assert!(check_name("_x1").is_ok());
+        for bad in ["1ABC", "A-B", "", "gitea_x", "GITHUB_TOKEN"] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
     }
 }

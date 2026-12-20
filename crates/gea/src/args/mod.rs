@@ -11,6 +11,7 @@
 
 pub mod actions;
 pub mod color;
+pub mod dotenv;
 pub mod duration;
 pub mod merge_style;
 pub mod open_enum;
@@ -33,6 +34,7 @@ pub mod yes;
 
 pub use actions::{ActionsOutcome, Conclusion, RunStatus, RunStatusFilter, Verdict};
 pub use color::ColorEdit;
+pub use dotenv::{DotEnv, Entry, parse_dotenv};
 pub use duration::MirrorInterval;
 pub use merge_style::MergeStyleUnit;
 pub use open_enum::{OpenEnumParser, known_enum, open_enum};
@@ -41,7 +43,7 @@ pub use refname::RefName;
 pub use refusal::{Refusal, refusing};
 pub use repo::{DefaultOwner, RepoArg};
 pub use repo_kind::{RepoKind, RepoKindArgs, Visibility, VisibilityArgs};
-pub use rev::RevArg;
+pub use rev::{LocalRev, RevArg};
 pub use scope::OwnerScope;
 pub use select::{PrRef, PrSelector};
 pub use state::{

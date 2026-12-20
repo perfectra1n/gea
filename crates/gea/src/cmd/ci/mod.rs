@@ -118,7 +118,9 @@ When nothing failed: exit 8 if something is still running, else 0.
   gea ci logs
   gea ci logs 2626 --job \"Fast Checks\"
   gea ci logs main --all --workflow ci.yml")]
-    Logs(LogsArgs),
+    // Boxed: inline, its log-shaping flags make `ci` the largest command, and the CLI enum
+    // lopsided.
+    Logs(Box<LogsArgs>),
     /// Wait for a target's CI to finish, then show it
     #[command(long_about = "\
 Poll a target's runs until every one has finished, printing each status change to
@@ -173,6 +175,8 @@ pub struct LogsArgs {
     /// Only runs of this workflow file, e.g. `ci.yml`
     #[arg(short = 'W', long, value_name = "FILE")]
     pub workflow: Option<String>,
+    #[command(flatten)]
+    pub shape: crate::cmd::run::LogShape,
 }
 
 #[derive(Debug, Clone, ClapArgs)]

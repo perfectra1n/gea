@@ -1,10 +1,8 @@
 ---
 source: crates/gea/src/cmd/admin/runner.rs
-expression: "String::from_utf8(buf).unwrap()"
+expression: buf.text()
 ---
-Showing 3 runners
-
-ID  NAME        STATUS   BUSY  DISABLED  LABELS
-1   builder     online   yes             docker,ubuntu-latest
-2   repo-local  offline                  self-hosted
-3   org-wide    online         yes       arm64
+ID  NAME        STATUS   LABELS                 BUSY  DISABLED
+1   builder     online   docker, ubuntu-latest  yes
+2   repo-local  offline  self-hosted
+3   org-wide    online   arm64                        yes

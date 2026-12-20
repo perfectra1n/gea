@@ -196,6 +196,7 @@ impl std::error::Error for Error {
             | ChecksPending { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
+            | RunHeadMismatch { .. }
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
@@ -1293,6 +1294,19 @@ pub enum ErrorKind {
         /// The web URL of the run, when the API gave one.
         url: Option<String>,
     },
+    /// A run is not of the commit the caller expected (`gea run watch --expect-head`): watching
+    /// it would report on some other commit's CI, so the command refuses before it waits.
+    RunHeadMismatch {
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
+        /// The run id as the user would pass it back to `gea run view`.
+        run: String,
+        /// The commit the run is of, as the server reported it; `unknown` when it reported none.
+        run_sha: String,
+        /// The commit the caller expected.
+        expected: CommitSha,
+    },
     /// Gitea Actions, for one commit, finished and at least one workflow run failed.
     ///
     /// What `gea ci` reports, and deliberately not [`ErrorKind::RunFailed`] repeated once per
@@ -1701,6 +1715,7 @@ impl ErrorKind {
             | RedirectedWrite { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
+            | RunHeadMismatch { .. }
             | CiFailed { .. }
             | GitFailed { .. }
             | AgitRefused { .. } => 1,
@@ -1836,6 +1851,7 @@ impl ErrorKind {
             | ChecksPending { .. }
             | ChecksFailed { .. }
             | RunFailed { .. }
+            | RunHeadMismatch { .. }
             | CiFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }

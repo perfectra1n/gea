@@ -5,6 +5,16 @@ use super::{Case, checkout, no_checkout};
 /// Run 6442 of `o/r`: finished, failed, and so eligible for every kind of rerun.
 const RUN: &str = r#"{"id":6442,"run_number":12,"status":"completed","conclusion":"failure","path":"ci.yml@refs/heads/main","event":"push","head_sha":"f36d1a7c0ffee0000000000000000000000000aa"}"#;
 
+/// Run 6443, still going, for `run cancel`.
+const RUN_IN_PROGRESS: &str = r#"{"id":6443,"run_number":13,"status":"in_progress","path":"ci.yml@refs/heads/main","event":"push"}"#;
+
+/// `REGION=eu-west` and `API_KEY="hunter2"`, for `--env-file`.
+const ENV_FILE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/cmd/dry_run_tests/fixtures/actions.env");
+
+/// Two runners: `r1` enabled, `r2` disabled.
+const RUNNERS: &str = r#"{"total_count":2,"runners":[{"id":1,"name":"r1","status":"online"},{"id":2,"name":"r2","status":"offline","disabled":true}]}"#;
+
 /// The jobs of run 6442, for `--job`.
 const JOBS: &str = r#"{"total_count":1,"jobs":[{"id":901,"run_id":6442,"name":"build","status":"completed","conclusion":"failure"}]}"#;
 
@@ -50,10 +60,37 @@ pub const CASES: &[Case] = &[
         git: checkout,
     },
     Case {
+        argv: &["run", "cancel", "6443", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6443", RUN_IN_PROGRESS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["run", "cancel", "6443", "--hard", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runs/6443", RUN_IN_PROGRESS)],
+        git: checkout,
+    },
+    Case {
         argv: &["run", "delete", "6442", "--yes", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/actions/runs/6442", RUN)],
         git: checkout,
     },
+    // ------------------------------------------------------------------------------- runner
+    Case {
+        argv: &["runner", "disable", "r1", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runners", RUNNERS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["runner", "enable", "r2", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/actions/runners", RUNNERS)],
+        git: checkout,
+    },
+    Case {
+        argv: &["runner", "delete", "r1", "--yes", "--org", "acme"],
+        reads: &[("/api/v1/orgs/acme/actions/runners", RUNNERS)],
+        git: no_checkout,
+    },
+    Case { argv: &["runner", "token", "--user"], reads: &[], git: no_checkout },
     // ----------------------------------------------------------------------------------- ci
     Case {
         argv: &["ci", "rerun", SHA, "-R", "o/r"],
@@ -85,6 +122,16 @@ pub const CASES: &[Case] = &[
         git: no_checkout,
     },
     Case { argv: &["secret", "delete", "TOKEN", "--yes", "-R", "o/r"], reads: &[], git: checkout },
+    Case {
+        argv: &["secret", "set", "--env-file", ENV_FILE, "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
+    Case {
+        argv: &["variable", "set", "--env-file", ENV_FILE, "-d", "from a file", "-R", "o/r"],
+        reads: &[],
+        git: checkout,
+    },
     // ----------------------------------------------------------------------------- variable
     Case {
         argv: &["variable", "set", "REGION", "eu-west", "-R", "o/r"],

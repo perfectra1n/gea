@@ -39,6 +39,7 @@ use gitea_model::Attachment;
 use crate::args::Refusal;
 use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
 use crate::cmd::support::{self, Emit, size};
+use crate::output::table::defang_line;
 use crate::output::{self, Dest, Term};
 
 // ---------------------------------------------------------------------------------- upload
@@ -165,7 +166,7 @@ impl ProgressBar {
             )
             .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
         );
-        bar.set_message(name.to_owned());
+        bar.set_message(bar_label(name));
         Self(Some(bar))
     }
 
@@ -307,13 +308,13 @@ impl SaveArgs {
         match self.existing() {
             Existing::Clobber => Ok(true),
             Existing::Skip => {
-                support::note(term, &format!("{} exists; skipping", path.display()));
+                support::note(term, &skip_note(path));
                 Ok(false)
             }
             Existing::Refuse => Err(support::usage(format!(
                 "{} already exists; pass --clobber to overwrite it or --skip-existing to leave \
                  it alone",
-                path.display()
+                shown(path)
             ))),
         }
     }
@@ -619,16 +620,45 @@ impl Sink<'_> {
             // Nothing on stdout: the bytes *are* the output, and a "wrote N bytes" line would be
             // appended to the file the user is piping into.
             Dest::Stdout => {
-                support::note(self.term, &format!("wrote {size} of {name} to stdout"));
+                support::note(self.term, &stdout_note(&size, name));
                 Ok(())
             }
             // Under machine output there is no document to give, so nothing at all.
             Dest::File(_) if self.emit.machine() => Ok(()),
-            Dest::File(path) => {
-                self.emit.text(&format!("Downloaded {} ({size})\n", path.display()))
-            }
+            Dest::File(path) => self.emit.text(&downloaded_line(path, &size)),
         }
     }
+}
+
+// ---------------------------------------------------------------------------------- messages
+//
+// A downloaded file's name is the server's choice (an asset, an attachment, an artifact or an
+// archive entry), so every message that names it prints it defanged: an escape sequence in a
+// name must not reach the terminal. The path itself is untouched for the I/O.
+
+/// A path as a message shows it, one line and defanged.
+fn shown(path: &Path) -> String {
+    defang_line(&path.display().to_string())
+}
+
+/// What `--skip-existing` says about a file it leaves alone.
+fn skip_note(path: &Path) -> String {
+    format!("{} exists; skipping", shown(path))
+}
+
+/// The report of a file written: `Downloaded ./x.tgz (1.5 MiB)`.
+fn downloaded_line(path: &Path, size: &str) -> String {
+    format!("Downloaded {} ({size})\n", shown(path))
+}
+
+/// The note for bytes written to stdout, whose bytes are the output.
+fn stdout_note(size: &str, name: &str) -> String {
+    format!("wrote {size} of {} to stdout", defang_line(name))
+}
+
+/// The progress bar's label.
+fn bar_label(name: &str) -> String {
+    defang_line(name)
 }
 
 #[cfg(test)]
@@ -636,6 +666,33 @@ mod tests {
     use super::*;
     use gitea_core::http::{Auth, Client, FakeTransport};
     use std::sync::Arc;
+
+    /// A name the server chose, with an escape sequence and a bell in it.
+    const HOSTILE: &str = "evil\x1b]0;pwned\x07.zip";
+
+    fn no_controls(text: &str) {
+        assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
+    }
+
+    /// Bug this prevents: a downloaded file's server-chosen name reaching the terminal raw, so
+    /// an escape sequence in an asset or artifact name could retitle or reprogram it. Every
+    /// message that names the file prints it defanged.
+    #[test]
+    fn every_message_naming_a_download_defangs_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(HOSTILE);
+        std::fs::write(&path, "x").unwrap();
+        let dest = Dest::File(path.clone());
+
+        let refused = SaveArgs::default().proceed(&Term::piped(), &dest).unwrap_err();
+        no_controls(&refused.to_string());
+        no_controls(&skip_note(&path));
+        no_controls(&downloaded_line(&path, "1 B"));
+        no_controls(&stdout_note("1 B", HOSTILE));
+        no_controls(&bar_label(HOSTILE));
+        // The real path is still the one written to.
+        assert!(path.exists());
+    }
 
     fn attachment(name: &str) -> Attachment {
         serde_json::from_value(serde_json::json!({"id": 1, "name": name})).unwrap()

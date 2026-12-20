@@ -229,6 +229,77 @@ pub async fn envelope<T>(
     }
 }
 
+/// What [`scan`] does with one item it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scan {
+    /// A match: it counts towards the window.
+    Keep,
+    /// Not a match: read past it.
+    Skip,
+    /// Nothing from here on can match (a newest-first list now older than `--since`): stop.
+    Stop,
+}
+
+/// What [`scan`] found.
+#[derive(Debug)]
+pub struct Scanned<T> {
+    /// The kept items inside the window, in the server's order.
+    pub items: Vec<T>,
+    /// The collection's size as the route last reported it — the size of everything the server
+    /// matched, which is not the number a client-side filter keeps.
+    pub total: Option<i64>,
+    /// `max_scan` items were read and the collection went on, so a match may lie beyond them.
+    pub capped: bool,
+}
+
+/// Walk an Actions-style `{total_count, items}` route at [`PAGE_SIZE`] items a page, keep the
+/// items `judge` keeps, and narrow them to `window` (`--page`, `-L`/`--limit`, `--paginate`).
+///
+/// The walk ends when the window is full, at a [`Scan::Stop`], on an empty page, once the
+/// route's `total_count` items were read, or after `max_scan` items (then
+/// [`capped`](Scanned::capped), which a caller says out loud: a filter that read only the newest
+/// 5000 runs has not shown that nothing older matches). `fetch(page, size)` reads one page.
+pub async fn scan<T>(
+    window: Window,
+    max_scan: usize,
+    mut judge: impl FnMut(&T) -> Scan,
+    mut fetch: impl AsyncFnMut(i32, i32) -> Result<(Vec<T>, Option<i64>)>,
+) -> Result<Scanned<T>> {
+    let cap = window.cap();
+    let mut to_skip = window.skip;
+    let mut items = Vec::new();
+    let mut total = None;
+    let mut read: usize = 0;
+    let mut page: i32 = 1;
+    loop {
+        if read >= max_scan {
+            return Ok(Scanned { items, total, capped: true });
+        }
+        let (got, reported) = fetch(page, PAGE_SIZE).await?;
+        total = reported.or(total);
+        let ended = got.is_empty();
+        for item in got {
+            read = read.saturating_add(1);
+            match judge(&item) {
+                Scan::Skip => {}
+                Scan::Stop => return Ok(Scanned { items, total, capped: false }),
+                Scan::Keep if to_skip > 0 => to_skip -= 1,
+                Scan::Keep => {
+                    items.push(item);
+                    if items.len() >= cap {
+                        return Ok(Scanned { items, total, capped: false });
+                    }
+                }
+            }
+        }
+        let all_read = total.is_some_and(|t| i64::try_from(read).unwrap_or(i64::MAX) >= t);
+        if ended || all_read {
+            return Ok(Scanned { items, total, capped: false });
+        }
+        page = page.saturating_add(1);
+    }
+}
+
 /// The page size every list walked by page number asks for: Gitea's default
 /// `max_response_items`, the most a page holds on an instance nobody configured.
 ///
@@ -603,6 +674,75 @@ mod tests {
             (Walked::Ended, vec![1, 2, 3]),
             "the last allowed page ending the collection is not a cap"
         );
+    }
+
+    /// An envelope route of runs `1..=n`, newest first, as `scan` sees it: what it kept, and the
+    /// `(page, size)` of every request.
+    async fn scanned(
+        n: usize,
+        window: Window,
+        max_scan: usize,
+        judge: impl FnMut(&usize) -> Scan,
+    ) -> (Scanned<usize>, Vec<(i32, i32)>) {
+        let mut asked = Vec::new();
+        let found = scan(window, max_scan, judge, async |page: i32, size: i32| {
+            asked.push((page, size));
+            let per = usize::try_from(size).unwrap_or(50);
+            let first = usize::try_from(page - 1).unwrap_or(0) * per;
+            let items = (first + 1..=first + per).filter(|i| *i <= n).collect();
+            Ok((items, Some(i64::try_from(n).unwrap_or(i64::MAX))))
+        })
+        .await
+        .unwrap();
+        (found, asked)
+    }
+
+    /// The reported bug: `run list -L 5` asked the server for pages of 5, so `--page 2` and a
+    /// client-side filter paid a request per five runs. The page size is fixed; the window is
+    /// cut from the items.
+    #[tokio::test]
+    async fn scan_uses_a_fixed_page_size_and_skips_for_page_two() {
+        let g = GlobalOpts {
+            limit: Some(5),
+            page: Some(crate::global::Page::new(std::num::NonZeroU32::new(2).unwrap())),
+            ..GlobalOpts::default()
+        };
+        let (found, asked) = scanned(120, Window::new(None, &g), usize::MAX, |_| Scan::Keep).await;
+        assert_eq!(found.items, [6, 7, 8, 9, 10]);
+        assert_eq!(asked, [(1, PAGE_SIZE)]);
+        assert_eq!(found.total, Some(120));
+        assert!(!found.capped);
+
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let (found, asked) =
+            scanned(120, Window::new(None, &all), usize::MAX, |_| Scan::Keep).await;
+        assert_eq!(found.items.len(), 120);
+        assert_eq!(asked.len(), 3, "stops once total_count items were read");
+    }
+
+    #[tokio::test]
+    async fn scan_stops_at_stop_and_at_the_cap() {
+        let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
+        let window = Window::new(None, &all);
+        // Evens only, stopping at the first item past 60: page 3 is never read.
+        let judge = |i: &usize| match *i {
+            i if i > 60 => Scan::Stop,
+            i if i % 2 == 0 => Scan::Keep,
+            _ => Scan::Skip,
+        };
+        let (found, asked) = scanned(500, window, usize::MAX, judge).await;
+        assert_eq!(found.items, (2..=60).step_by(2).collect::<Vec<_>>());
+        assert_eq!(asked.len(), 2);
+        assert!(!found.capped);
+
+        // Nothing matches: the scan reads `max_scan` items and says so.
+        let (found, asked) = scanned(500, window, 100, |_| Scan::Skip).await;
+        assert!(found.items.is_empty());
+        assert_eq!(asked.len(), 2);
+        assert!(found.capped);
+        // Reading the whole collection is not a cap, even at exactly `max_scan`.
+        let (found, _) = scanned(100, window, 100, |_| Scan::Skip).await;
+        assert!(!found.capped);
     }
 
     /// A route of `n` items that serves at most `max` a page (a server's `max_response_items`)

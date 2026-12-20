@@ -501,6 +501,23 @@ fn run_view_and_logs_accept_numbers_urls_and_job_names() {
         by_job_url.stdout
     );
 
+    // Stamps are stripped unless kept, and --tail keeps the last lines.
+    let last =
+        inst.gea(["run", "logs", &id.to_string(), "--job", "bad", "--tail", "1", "-R", &slug]);
+    last.assert_ok("gea run logs --tail 1");
+    // The run has several jobs, so the one asked for is under its `==>` header.
+    let body: Vec<&str> = last.stdout.lines().filter(|l| !l.starts_with("==> ")).collect();
+    assert_eq!(body.len(), 1, "{}", last.stdout);
+    assert!(!is_stamped(body[0]), "{}", last.stdout);
+    let stamped =
+        inst.gea(["run", "logs", &id.to_string(), "--job", "bad", "--timestamps", "-R", &slug]);
+    stamped.assert_ok("gea run logs --timestamps");
+    assert!(
+        stamped.stdout.lines().filter(|l| !l.starts_with("==> ")).all(is_stamped),
+        "{}",
+        stamped.stdout
+    );
+
     let ambiguous = inst.gea(["run", "logs", &id.to_string(), "--job", "lint", "-R", &slug]);
     ambiguous.assert_code(2, "an ambiguous --job");
     for name in ["lint-a", "lint-b"] {
@@ -860,4 +877,296 @@ fn whole_run_controls_cancel_force_cancel_approve_and_download_logs() {
         let after = wait_run(&slow, id, runner, "was cancelled", |r| r["status"] == "completed");
         assert_eq!(after["conclusion"], "cancelled", "{command} left the run {after}");
     }
+}
+
+/// Bug this prevents: `gea run list --commit <short sha>` sending the seven digits as `head_sha`,
+/// which Gitea compares whole, so it silently listed nothing; and `-L N` used as the server's
+/// page size. Two commits: the first runs `ci.yml` (failing), the second adds `pass.yml`, so it
+/// has one failed and one passed run.
+#[test]
+fn run_list_finds_runs_by_short_commit_head_status_and_window() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(porcelain: ["run list"], hits: ["getWorkflowRuns", "repoGetSingleCommit"]);
+    let p = Pushed::new(inst, "run-list", "main", "[push]", &[("bad", "exit 1")]);
+    p.wait(1, runner);
+    commit_and_push(
+        &p.clone,
+        "main",
+        ".github/workflows/pass.yml",
+        &workflow_yaml("[push]", &[("ok", "true")]),
+        "Add a passing workflow",
+    );
+    let second = git(&p.clone, &["rev-parse", "HEAD"]).trim().to_owned();
+    p.repo
+        .wait_for_runs_completed(&second, 2, RUN_DEADLINE)
+        .unwrap_or_else(|e| panic!("{e}\nrunner logs:\n{}", runner.logs()));
+    let slug = p.slug();
+
+    let ids = |args: &[&str]| -> Vec<i64> {
+        let mut argv = vec!["run", "list", "--json", "id", "-R", &slug];
+        argv.extend_from_slice(args);
+        let run = inst.gea(argv);
+        run.assert_ok(&format!("gea run list {args:?}"));
+        run.json().as_array().expect("a list").iter().map(id_of).collect()
+    };
+    let short = &second[..7];
+    assert_eq!(ids(&["--commit", short]).len(), 2, "a short SHA is expanded first");
+    assert_eq!(ids(&["--commit", short, "-s", "success,failure"]).len(), 2);
+    assert_eq!(ids(&["--commit", short, "-s", "failure"]).len(), 1);
+    assert_eq!(ids(&["--since", "1h"]).len(), 3);
+    assert_eq!(ids(&["-L", "1"]).len(), 1);
+    assert_eq!(ids(&["-L", "1", "--page", "2"]).len(), 1);
+    assert!(ids(&["--until", "2000-01-01"]).is_empty(), "nothing that old, and exit 0");
+
+    let csv = inst.gea(["run", "list", "--csv", "id,status", "-R", &slug]);
+    csv.assert_ok("gea run list --csv");
+    assert_eq!(csv.stdout.lines().next(), Some("id,status"), "{}", csv.stdout);
+
+    // In the checkout, `HEAD` is the commit on screen.
+    let here = inst.gea_in(&p.clone, ["run", "list", "--commit", "HEAD", "--json", "id"]);
+    here.assert_ok("gea run list --commit HEAD in a checkout");
+    assert_eq!(here.json().as_array().map(Vec::len), Some(2), "{}", here.stdout);
+}
+
+/// Bug this prevents: `gea run cancel` reaching the wrong route, or posting a cancel for a run
+/// that already ended. One sleeping run is cancelled, a second one hard-cancelled, and a third
+/// cancel of the finished run is refused before anything is sent. With no RUN and no terminal,
+/// `run view` names what to pass and where to find it.
+#[test]
+fn run_cancel_stops_a_sleeping_run_and_hard_cancel_does_too() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["run cancel"],
+        hits: ["cancelWorkflowRun", "forceCancelWorkflowRun", "GetWorkflowRun"],
+    );
+    for (prefix, hard) in [("run-cancel-soft", false), ("run-cancel-hard", true)] {
+        let slow = Pushed::new(inst, prefix, "main", "[push]", &[("slow", "sleep 600")]);
+        let slug = slow.slug();
+        let id = first_run(&slow, runner);
+        let run = id.to_string();
+        let mut argv = vec!["run", "cancel", run.as_str(), "-R", &slug, "--json", "id"];
+        if hard {
+            argv.push("--hard");
+        }
+        let cancelled = inst.gea(argv);
+        cancelled.assert_ok("gea run cancel");
+        assert_eq!(cancelled.json()["id"], id, "{}", cancelled.stdout);
+        let after = wait_run(&slow, id, runner, "was cancelled", |r| r["status"] == "completed");
+        assert_eq!(after["conclusion"], "cancelled", "hard={hard}: {after}");
+
+        let again = inst.gea(["run", "cancel", &run, "-R", &slug]);
+        again.assert_code(2, "cancelling a finished run").assert_says("already finished");
+
+        let unpicked = inst.gea(["run", "view", "-R", &slug]);
+        unpicked.assert_code(2, "run view with no RUN off a terminal").assert_says("gea run list");
+    }
+}
+
+/// Bug this prevents: `run watch` waiting for ever in a script that set a deadline, and watching
+/// a run of some other commit than the one just pushed. `--no-jobs` reads the run alone.
+#[test]
+fn run_watch_times_out_on_a_sleeping_run_and_expect_head_guards_the_commit() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(porcelain: ["run watch", "run view"], hits: ["GetWorkflowRun"]);
+    let slow = Pushed::new(inst, "run-watch-timeout", "main", "[push]", &[("slow", "sleep 600")]);
+    let slug = slow.slug();
+    let id = first_run(&slow, runner);
+    let run = id.to_string();
+
+    let started = Instant::now();
+    let timed_out = inst.gea(["run", "watch", &run, "-i", "1", "--timeout", "3s", "-R", &slug]);
+    timed_out.assert_code(8, "run watch --timeout").assert_says("--timeout");
+    assert!(started.elapsed() >= Duration::from_secs(3), "it waited the timeout out");
+
+    let zeros = "0000000000000000000000000000000000000000";
+    let other = inst.gea(["run", "watch", &run, "--expect-head", zeros, "-R", &slug]);
+    other.assert_code(1, "run watch --expect-head of another commit");
+    let ours = inst.gea([
+        "run",
+        "watch",
+        &run,
+        "--expect-head",
+        &slow.sha[..7],
+        "--timeout",
+        "1s",
+        "-R",
+        &slug,
+    ]);
+    ours.assert_code(8, "run watch --expect-head of its own commit waits");
+
+    let alone = inst.gea(["run", "view", &run, "--no-jobs", "--json", "id", "-R", &slug]);
+    assert_eq!(alone.assert_ok("run view --no-jobs").json()["id"], id);
+
+    inst.gea(["run", "cancel", &run, "-R", &slug]).assert_ok("free the runner");
+    wait_run(&slow, id, runner, "was cancelled", |r| r["status"] == "completed");
+}
+
+/// Bug this prevents: `run logs --follow` printing a running job's log only once it ends (or
+/// never), and a follow with a deadline hanging a script. The job prints one marker, sleeps, and
+/// prints a second.
+#[test]
+fn run_logs_follow_prints_a_running_jobs_output_as_it_arrives() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["run logs"],
+        hits: ["getWorkflowJob", "downloadActionsRunJobLogs", "listWorkflowRunJobs"],
+    );
+    let (m1, m2) = (unique_marker("follow-1"), unique_marker("follow-2"));
+    let script = format!("{}\nsleep 4\n{}", echo_unseen(&m1), echo_unseen(&m2));
+    let p = Pushed::new(inst, "run-follow", "main", "[push]", &[("steady", &script)]);
+    let slug = p.slug();
+    let id = first_run(&p, runner).to_string();
+
+    let followed = inst.gea(["run", "logs", &id, "--follow", "-i", "1", "-R", &slug]);
+    followed.assert_ok("gea run logs --follow");
+    let (a, b) = (followed.stdout.find(&m1), followed.stdout.find(&m2));
+    assert!(
+        matches!((a, b), (Some(a), Some(b)) if a < b),
+        "both markers, in order:\n{}",
+        followed.stdout
+    );
+    let stamped = followed.stdout.lines().any(is_stamped);
+    assert!(!stamped, "stamps are stripped:\n{}", followed.stdout);
+
+    let refused = inst.gea(["run", "logs", &id, "--follow", "--dry-run", "-R", &slug]);
+    refused.assert_code(2, "--follow under --dry-run").assert_says("--follow");
+
+    let slow = Pushed::new(inst, "run-follow-slow", "main", "[push]", &[("slow", "sleep 600")]);
+    let slow_id = first_run(&slow, runner);
+    let run = slow_id.to_string();
+    let waited = inst.gea(["run", "logs", &run, "--follow", "--timeout", "2s", "-R", &slow.slug()]);
+    waited.assert_code(8, "run logs --follow --timeout");
+    inst.gea(["run", "cancel", &run, "-R", &slow.slug()]).assert_ok("free the runner");
+    wait_run(&slow, slow_id, runner, "was cancelled", |r| r["status"] == "completed");
+}
+
+/// A line that starts with the RFC 3339 stamp Gitea puts on every log line.
+fn is_stamped(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 11
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+}
+
+/// A step that uploads an artifact named `dist` holding `hello.txt` (`hi`), through the v4
+/// artifact protocol Gitea serves at `/twirp/github.actions.results.api.v1.ArtifactService`
+/// (`routers/api/actions/artifactsv4.go`): `CreateArtifact` answers a signed upload URL, the ZIP
+/// is `PUT` there (`comp=block`), and `FinalizeArtifact` confirms it with its size. Only a
+/// confirmed v4 artifact is listed by the REST API; v3 uploads are not.
+///
+/// The host-mode runner has no `node` (so no `actions/upload-artifact`) and no `curl`; busybox
+/// `wget` makes the two POSTs, and the PUT goes over bash's `/dev/tcp`. act_runner gives every
+/// step `ACTIONS_RESULTS_URL` (Gitea's own address on the Docker network) and
+/// `ACTIONS_RUNTIME_TOKEN`, and Gitea's `run_id` is the run's database id, which is the backend
+/// id these routes check. Any failure fails the step, and so the test.
+const UPLOAD_DIST: &str = r#"set -eu
+printf '%s' 'UEsDBBQAAAAAAAAAIVx6em/tAwAAAAMAAAAJAAAAaGVsbG8udHh0aGkKUEsBAhQDFAAAAAAAAAAhXHp6b+0DAAAAAwAAAAkAAAAAAAAAAAAAAIABAAAAAGhlbGxvLnR4dFBLBQYAAAAAAQABADcAAAAqAAAAAAA=' | base64 -d > dist.zip
+size=$(wc -c < dist.zip | tr -d ' ')
+svc="${ACTIONS_RESULTS_URL%/}/twirp/github.actions.results.api.v1.ArtifactService"
+ids="\"workflowRunBackendId\":\"${GITHUB_RUN_ID}\",\"workflowJobRunBackendId\":\"1\",\"name\":\"dist\""
+created=$(wget -qO- --header "Authorization: Bearer ${ACTIONS_RUNTIME_TOKEN}" --header 'Content-Type: application/json' --post-data "{${ids},\"version\":4}" "$svc/CreateArtifact")
+url=$(printf '%s' "$created" | sed -n 's/.*"signedUploadUrl":"\([^"]*\)".*/\1/p' | sed 's/\\u0026/\&/g')
+test -n "$url" || { echo "CreateArtifact answered: $created"; exit 1; }
+bash -c 'rest=${1#http://}; hostport=${rest%%/*}; path=/${rest#*/}
+exec 3<>"/dev/tcp/${hostport%:*}/${hostport##*:}"
+printf "PUT %s&comp=block HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %s\r\nConnection: close\r\n\r\n" "$path" "$hostport" "$2" >&3
+cat "$3" >&3
+read -r status <&3
+case "$status" in *" 200 "*|*" 201 "*) ;; *) echo "UploadArtifact answered: $status"; exit 1;; esac' upload "$url" "$size" dist.zip
+wget -qO- --header "Authorization: Bearer ${ACTIONS_RUNTIME_TOKEN}" --header 'Content-Type: application/json' --post-data "{${ids},\"size\":\"${size}\"}" "$svc/FinalizeArtifact""#;
+
+/// Bug this prevents: `run download` writing the wrong bytes, or nothing, for the run's log
+/// archive and its artifacts; and a name that matches nothing passing silently.
+#[test]
+fn run_download_writes_the_log_archive_and_extracts_artifacts() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["run download"],
+        hits: ["getArtifactsOfRun", "getWorkflowRunLogs", "downloadArtifact"],
+    );
+    let p = Pushed::new(inst, "run-download", "main", "[push]", &[("build", UPLOAD_DIST)]);
+    let slug = p.slug();
+    let run = p.wait(1, runner).remove(0);
+    let id = id_of(&run).to_string();
+    if run["conclusion"] != "success" {
+        let log = inst.gea(["run", "logs", &id, "-R", &slug]);
+        panic!("the upload step failed ({}):\n{}{}", run["conclusion"], log.stdout, log.stderr);
+    }
+    let out = tempfile::tempdir().expect("a scratch directory");
+    let dir = out.path().display().to_string();
+
+    inst.gea(["run", "download", &id, "--logs", "-D", &dir, "-R", &slug])
+        .assert_ok("gea run download --logs");
+    let archive = std::fs::read(out.path().join(format!("run-{id}-logs.zip"))).expect("written");
+    assert!(archive.starts_with(b"PK\x03\x04"), "not a zip archive: {} bytes", archive.len());
+    inst.gea(["run", "download", &id, "--logs", "-D", &dir, "-R", &slug])
+        .assert_code(2, "a second download onto the same file")
+        .assert_says("--clobber");
+
+    let nope = inst.gea(["run", "download", &id, "-n", "nope", "-D", &dir, "-R", &slug]);
+    nope.assert_code(2, "an artifact name the run does not have");
+
+    let (code, body) = p.repo.api("GET", &format!("actions/runs/{id}/artifacts"), None);
+    assert_eq!(code, 200, "{body}");
+    let listed: Value = serde_json::from_str(&body).expect("artifacts");
+    let names: Vec<&str> = listed["artifacts"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(names, ["dist"], "the run's artifacts: {body}");
+
+    // Every artifact, each into a directory of its name.
+    inst.gea(["run", "download", &id, "-D", &dir, "-R", &slug]).assert_ok("gea run download");
+    let hello = std::fs::read_to_string(out.path().join("dist/hello.txt")).expect("extracted");
+    assert_eq!(hello, "hi\n");
+    // One named artifact, straight into the directory.
+    let one = out.path().join("one");
+    let one_dir = one.display().to_string();
+    inst.gea(["run", "download", &id, "-n", "dist", "-D", &one_dir, "-R", &slug])
+        .assert_ok("gea run download -n dist");
+    assert_eq!(std::fs::read_to_string(one.join("hello.txt")).expect("extracted"), "hi\n");
+    inst.gea(["run", "download", &id, "-n", "dist", "--zip", "-D", &dir, "-R", &slug])
+        .assert_ok("gea run download --zip");
+    let zipped = std::fs::read(out.path().join("dist.zip")).expect("the archive");
+    assert!(zipped.starts_with(b"PK\x03\x04"));
+}
+
+/// Bug this prevents: `workflow run --follow` returning before the run ends, printing nothing,
+/// or exiting 0 for a run that failed; a disabled workflow answering a dispatch with an error
+/// that does not say it is disabled; and `workflow view` showing nothing of the runs it started.
+#[test]
+fn workflow_run_follow_prints_the_jobs_log_and_exits_1_on_failure() {
+    let inst = instance_or_skip!();
+    let runner = runner_or_skip!(inst);
+    cover!(
+        porcelain: ["workflow run", "workflow view"],
+        hits: ["ActionsDispatchWorkflow", "listWorkflowRunJobs", "downloadActionsRunJobLogs", "ActionsListWorkflowRuns"],
+    );
+    let marker = unique_marker("dispatched");
+    let script = format!("{}\nexit 1", echo_unseen(&marker));
+    let p = Pushed::new(inst, "wf-follow", "main", "[workflow_dispatch]", &[("bad", &script)]);
+    let slug = p.slug();
+
+    let followed = inst
+        .gea(["workflow", "run", "ci.yml", "--ref", "main", "--follow", "-i", "1", "-R", &slug]);
+    followed.assert_code(1, "workflow run --follow of a failing workflow");
+    assert!(followed.stdout.contains(&marker), "the job's log is printed:\n{}", followed.stdout);
+    let runs = p.wait(1, runner);
+    let id = id_of(&runs[0]);
+
+    let by_name = inst.gea(["workflow", "view", "CI", "-R", &slug]);
+    by_name.assert_ok("workflow view by display name").assert_says(&format!("run {id}"));
+    let web = inst.gea(["workflow", "view", "ci.yml", "--web", "-R", &slug]);
+    web.assert_ok("workflow view --web in a pipe").assert_says("/actions?workflow=ci.yml");
+
+    inst.gea(["workflow", "disable", "ci.yml", "-R", &slug]).assert_ok("workflow disable");
+    let refused = inst.gea(["workflow", "run", "ci.yml", "--ref", "main", "-R", &slug]);
+    refused.assert_code(2, "dispatching a disabled workflow").assert_says("workflow enable");
 }

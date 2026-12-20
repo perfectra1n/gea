@@ -42,6 +42,13 @@ sha2.workspace = true
 # A password read for HTTP Basic is held as a `SecretString` until it is sent, never a bare
 # `String`. Already linked through gitea-core.
 secrecy.workspace = true
+zip.workspace = true
+# `run download` spools each artifact to a temporary file before unpacking it. Already linked
+# through inquire, so this names an existing dependency rather than adding one.
+tempfile.workspace = true
+# Download name collisions compare NFC-normalised names on macOS. Already linked through url's
+# IDNA mapping, so this names an existing dependency rather than adding one.
+icu_normalizer.workspace = true
 
 jaq-core.workspace = true
 jaq-json.workspace = true
@@ -56,4 +63,3 @@ tokio = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
-tempfile.workspace = true

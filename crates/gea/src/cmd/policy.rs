@@ -64,6 +64,7 @@ pub const DRY_RUN_REFUSED: &[Refused] = &[
     Refused::always("issue attachment download", "it writes the attachments to disk"),
     Refused::always("pr attachment download", "it writes the attachments to disk"),
     Refused::always("release download", "it writes the assets to disk"),
+    Refused::always("run download", "it writes the artifacts or the log archive to disk"),
     // `--check` only asks GitHub for the newest release.
     Refused { leaf: "upgrade", unless: &["check"], why: "it replaces the gea executable" },
 ];
@@ -102,6 +103,14 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
     },
     EDITOR,
     SELECT,
+    Flag {
+        id: "follow",
+        spelled: "--follow",
+        // Refused on reads too (`run logs --follow`): a follow is a stream that lasts as long as
+        // the run, not a preview, and a dry run of `workflow run --follow` withholds the run.
+        why: "a follow streams for as long as the run lasts, which a preview does not",
+        elsewhere: &[],
+    },
 ];
 
 /// `--select`, refused by a dry run and by `--no-input` alike: it asks which row to act on.
@@ -238,6 +247,8 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("run runners"),
     Reads::only("run view"),
     Reads::only("run watch"),
+    Reads::only("runner list"),
+    Reads::only("runner view"),
     Reads::only("schema"),
     Reads::only("search code"),
     Reads::only("search issues"),
@@ -271,6 +282,7 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("user view"),
     Reads::only("variable get"),
     Reads::only("variable list"),
+    Reads::only("variable view"),
     Reads::only("webhook list"),
     Reads::only("webhook view"),
     Reads::only("wiki list"),
@@ -331,6 +343,7 @@ pub const PAGED: &[&str] = &[
     "admin cron list",
     "admin email search",
     "admin org list",
+    "admin runner list",
     "admin user key list",
     "admin user list",
     "block list",
@@ -355,6 +368,10 @@ pub const PAGED: &[&str] = &[
     "repo label-set list",
     "repo license list",
     "repo list",
+    "run artifacts",
+    "run list",
+    "run runners",
+    "runner list",
     "search issues",
     "search prs",
     "tag list",
@@ -479,6 +496,30 @@ mod tests {
             ("/api/v1/admin/cron", named("name")),
             ("/api/v1/admin/users", named("login")),
             ("/api/v1/admin/orgs", named("username")),
+            (
+                "/api/v1/repos/o/r/actions/runs",
+                t::one_page(
+                    r#"{"total_count":2,"workflow_runs":[{"id":1,"display_title":"one"},{"id":2,"display_title":"two"}]}"#,
+                ),
+            ),
+            (
+                "/api/v1/admin/actions/runners",
+                t::one_page(
+                    r#"{"total_count":2,"runners":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}"#,
+                ),
+            ),
+            (
+                "/api/v1/repos/o/r/actions/runners",
+                t::one_page(
+                    r#"{"total_count":2,"runners":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}"#,
+                ),
+            ),
+            (
+                "/api/v1/repos/o/r/actions/artifacts",
+                t::one_page(
+                    r#"{"total_count":2,"artifacts":[{"id":1,"name":"one"},{"id":2,"name":"two"}]}"#,
+                ),
+            ),
         ];
         let fake = routes
             .into_iter()
@@ -494,6 +535,11 @@ mod tests {
             &["admin", "cron", "list"],
             &["admin", "user", "list"],
             &["admin", "org", "list"],
+            &["run", "list"],
+            &["run", "runners"],
+            &["runner", "list"],
+            &["admin", "runner", "list"],
+            &["run", "artifacts"],
         ] {
             let mut argv = leaf.to_vec();
             argv.extend(["--limit", "1", "--page", "2", "--jq", ".[] | tostring"]);
@@ -530,6 +576,16 @@ mod tests {
         assert!(e.to_string().contains("--web"), "{e}");
 
         check_argv(&["gea", "issue", "close", "4", "--dry-run"]).expect("an API write is fine");
+
+        // Following is waiting, which a dry run cannot preview.
+        for argv in [
+            &["gea", "run", "logs", "1", "--follow", "--dry-run"][..],
+            &["gea", "workflow", "run", "ci.yml", "--follow", "--dry-run"],
+        ] {
+            let e = check_argv(argv).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}");
+            assert!(e.to_string().contains("--follow"), "{argv:?}: {e}");
+        }
         check_argv(&["gea", "pr", "view", "1", "--dry-run"]).expect("so is a read");
     }
 
@@ -541,8 +597,12 @@ mod tests {
         let mut leaves = Vec::new();
         collect_commands(&crate::cli::command(), String::new(), &mut leaves);
         // A word a leaf's help for each flag contains when it has the meaning refused.
-        const MEANINGS: &[(&str, &str)] =
-            &[("web", "browser"), ("editor", "the editor"), ("select", "Pick one")];
+        const MEANINGS: &[(&str, &str)] = &[
+            ("web", "browser"),
+            ("editor", "the editor"),
+            ("select", "Pick one"),
+            ("follow", "Follow"),
+        ];
         for flag in DRY_RUN_REFUSED_FLAGS {
             let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);
             let meaning = meaning.unwrap_or_else(|| panic!("no meaning recorded for {}", flag.id));

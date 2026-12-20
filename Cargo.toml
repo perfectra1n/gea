@@ -46,6 +46,9 @@ http = "1"
 # Already in the tree through reqwest, at this version; named so the host and URL parsers read a
 # URL by the WHATWG standard rather than by hand.
 url = "2.5"
+# Already in the tree through url's IDNA mapping, at this version; named so `run download` can
+# compare names as macOS file systems do, which ignore Unicode normalisation.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 
 # --- cli ---
 # `string` lets clap accept owned `String` for ids and long flags. Layer 2 computes both at
@@ -94,6 +97,12 @@ sha2 = "0.11"
 # `fill` is the whole of the API we use. `rand` would add rand_core, rand_chacha, ppv-lite86 and
 # zerocopy for a distribution layer we do not want.
 getrandom = "0.4"
+
+# --- archives ---
+# `gea run download` extracts Actions artifacts, which Gitea serves as ZIP archives. Reading
+# deflate only (no compression, no other codecs), through the zlib-rs backend flate2 already
+# links, so the cost is the zip crate itself.
+zip = { version = "9.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # --- errors ---
 thiserror = "2"
