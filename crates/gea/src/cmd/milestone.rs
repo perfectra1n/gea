@@ -368,8 +368,13 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         .map(OpenClosed::try_from)
         .transpose()
         .map_err(|_| support::usage("-s/--state on an edit takes open or closed, not all"))?;
+    // Trimmed, as Gitea trims it, and refused when blank, before anything is read.
+    let new_title = a.new_title.as_deref().map(str::trim);
+    if new_title == Some("") {
+        return Err(support::usage("--title needs a title that is not blank"));
+    }
     let mut patch = MilestonePatch {
-        title: a.new_title.clone(),
+        title: new_title.map(str::to_owned),
         description: a.description.clone(),
         state,
         ..MilestonePatch::default()
@@ -384,6 +389,18 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     }
 
     let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
+    // A title another milestone has exactly would make a second one, as create refuses to.
+    if let Some(title) = new_title
+        && let Some(other) =
+            support::resolve::milestone_titled_exactly(&cx.api, cx.repo()?, title).await?
+        && other.id != existing.id
+    {
+        let slug = cx.repo()?;
+        return Err(support::usage(format!(
+            "{slug} already has a milestone titled {:?} (id {}); pick another title",
+            other.title, other.id
+        )));
+    }
     let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
     emit(cx, &milestone, "Updated")
 }
@@ -1050,6 +1067,48 @@ mod output_contract {
             result.unwrap();
             let sent = t::body(&fake, "POST", "/api/v1/repos/o/r/milestones");
             assert_eq!(sent["title"], "Gamma", "{sent}");
+        }
+
+        /// Bug this prevents: `milestone edit Beta --title ' 1.0 '` making a second `1.0`, which
+        /// every later title lookup refuses as ambiguous, or `--title ' '` sending a blank one.
+        /// The new title is trimmed, a blank one refused, and one another milestone already
+        /// has refused, as create refuses it; nothing is sent.
+        #[test]
+        fn an_edited_title_is_trimmed_and_refused_when_blank_or_taken() {
+            let listing =
+                r#"[{"id":7,"title":"Beta","state":"open"},{"id":8,"title":"1.0","state":"open"}]"#;
+            let routes = || {
+                let fake = t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/repos/o/r/milestones",
+                    t::one_page(listing),
+                );
+                Arc::new(t::on(
+                    fake,
+                    "PATCH",
+                    "/api/v1/repos/o/r/milestones/7",
+                    Canned::json(200, r#"{"id":7,"title":"Gamma","state":"open"}"#),
+                ))
+            };
+            for title in [" 1.0 ", "  "] {
+                let fake = routes();
+                let argv = ["milestone", "edit", "Beta", "--title", title, "-R", "o/r"];
+                let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+                assert_eq!(result.unwrap_err().exit_code(), 2, "{title:?}");
+                assert!(t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7").is_empty());
+            }
+            let fake = routes();
+            let argv = ["milestone", "edit", "Beta", "--title", " Gamma ", "-R", "o/r"];
+            let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap();
+            let sent = t::body(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7");
+            assert_eq!(sent["title"], "Gamma", "{sent}");
+            // Only the case changes: the milestone keeps its own title, which is not another's.
+            let fake = routes();
+            let argv = ["milestone", "edit", "Beta", "--title", "BETA", "-R", "o/r"];
+            let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap();
         }
 
         /// A new title is created with its state and a description read from a file.
