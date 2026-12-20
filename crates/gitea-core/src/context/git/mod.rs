@@ -442,6 +442,17 @@ pub trait GitCtx {
         Ok(out.ok)
     }
 
+    /// Whether a cherry-pick is stopped in this work tree: one commit's (`CHERRY_PICK_HEAD`), or
+    /// a sequence's, which a pick that stopped before it began a commit (an untracked file in
+    /// the way) leaves with no `CHERRY_PICK_HEAD` at all, only the `sequencer` directory.
+    fn cherry_pick_in_progress(&self) -> Result<bool> {
+        if self.rev_exists("CHERRY_PICK_HEAD")? {
+            return Ok(true);
+        }
+        let dir = self.try_run(&["rev-parse", "--absolute-git-dir"])?;
+        Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
+    }
+
     /// `git reset --hard <target>`. Destroys uncommitted work — check [`GitCtx::is_clean`]
     /// first, because nobody who passes a `--force` flag about *branch history* means "and
     /// also delete the file I am editing".

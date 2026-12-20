@@ -328,6 +328,35 @@ mod tests {
         assert!(git.merge_ff_only("other").unwrap(), "a fast-forward");
     }
 
+    /// A cherry-pick of several commits that stops on an untracked file, before it began a
+    /// commit, leaves only the `sequencer` directory: no `CHERRY_PICK_HEAD`. It is still in
+    /// progress, and `cherry-pick --abort` ends it.
+    #[test]
+    fn a_sequence_stopped_before_its_commit_is_a_cherry_pick_in_progress() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a"), "a\n").expect("a");
+        git_ok(root, &["add", "a"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        git_ok(root, &["checkout", "-q", "-b", "src"]);
+        for name in ["one", "two"] {
+            std::fs::write(root.join(name), "x\n").expect("a file");
+            git_ok(root, &["add", name]);
+            git_ok(root, &["commit", "-q", "-m", name]);
+        }
+        git_ok(root, &["checkout", "-q", "main"]);
+        std::fs::write(root.join("two"), "mine\n").expect("untracked, in the way");
+        let git = GitCli::in_dir(root);
+        assert!(!git.cherry_pick_in_progress().unwrap());
+        let picked = git.try_run(&["cherry-pick", "src~1", "src"]).unwrap();
+        assert!(!picked.ok, "stopped on two");
+        assert!(!git.rev_exists("CHERRY_PICK_HEAD").unwrap(), "no CHERRY_PICK_HEAD");
+        assert!(git.cherry_pick_in_progress().unwrap(), "the sequence is in progress");
+        assert!(git.run(&["cherry-pick", "--abort"]).is_ok());
+        assert!(!git.cherry_pick_in_progress().unwrap());
+    }
+
     #[test]
     fn parses_remote_v_with_split_urls() {
         // The triangular-workflow case: pushurl differs from the fetch URL, and reading the

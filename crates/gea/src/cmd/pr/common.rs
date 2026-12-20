@@ -28,6 +28,7 @@ use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::types::RepoSlug;
+use gitea_core::types::ids::IssueIndex;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::PullRequest;
 
@@ -121,11 +122,22 @@ pub async fn find(
     api: &Api,
     selector: Option<&PrSelector>,
 ) -> Result<Found> {
-    let found = locate(rt, globals, api, selector).await?;
+    Ok(learned(rt, locate(rt, globals, api, selector).await?))
+}
+
+/// Pull request `index` of `slug`, read as [`find`] reads one: for a repository the command
+/// already knows, which no selector or context has to name.
+pub async fn find_in(rt: &Runtime, api: &Api, slug: RepoSlug, index: IssueIndex) -> Result<Found> {
+    let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
+    Ok(learned(rt, Found { slug, pr }))
+}
+
+/// `found`, once its base repository has told the runtime the instance's `ROOT_URL` root.
+fn learned(rt: &Runtime, found: Found) -> Found {
     if let Some(base) = found.pr.base.as_ref().and_then(|b| b.repo.as_ref()) {
         rt.learn_instance_root(base);
     }
-    Ok(found)
+    found
 }
 
 async fn locate(

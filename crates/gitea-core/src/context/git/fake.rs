@@ -327,6 +327,17 @@ impl GitCtx for FakeGit {
                 let pair = ((*a).to_owned(), (*b).to_owned());
                 return Ok(ok_or_no(self.ancestors.contains(&pair)));
             }
+            // A git directory no backport worktree has been made in yet.
+            ["rev-parse", "--show-toplevel"] => {
+                return Ok(GitOutput::success().with_stdout("/fake/repo\n".to_owned()));
+            }
+            ["-C", _, "rev-parse", "--git-common-dir"] => {
+                return Ok(GitOutput::success().with_stdout(".git\n".to_owned()));
+            }
+            // No `sequencer` directory to find: a stopped pick is `with_rev("CHERRY_PICK_HEAD")`.
+            ["rev-parse", "--absolute-git-dir"] => {
+                return Ok(GitOutput::failure(128, "fatal: not a real directory"));
+            }
             ["rev-parse", "--show-prefix"] => {
                 return Ok(match self.git_dir {
                     Some(_) => GitOutput::success().with_stdout(format!("{}\n", self.prefix)),

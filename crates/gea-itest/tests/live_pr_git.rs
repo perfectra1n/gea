@@ -350,6 +350,25 @@ fn backport_cherry_picks_onto_release_branches() {
     let commit: serde_json::Value = serde_json::from_str(&body).expect("a commit");
     let message = commit["commit"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("(cherry picked from commit"), "{message:?}");
+
+    // `--keep` leaves the conflict in a worktree of its own, named; resolved there,
+    // `--continue` from the clone pushes it, opens its pull request, and removes the worktree.
+    let kept = inst.gea_in(&clone, ["pr", "backport", &n, "--to", "release/2", "--keep", "--yes"]);
+    kept.assert_code(1, "the conflict is kept");
+    let marker = "kept in the worktree ";
+    let at = kept.stderr.find(marker).map(|i| i + marker.len()).expect("the worktree is named");
+    let worktree = kept.stderr[at..].split(':').next().expect("its path").trim().to_owned();
+    let tree = Path::new(&worktree);
+    assert!(tree.is_dir(), "{worktree}");
+    assert_eq!(git(&clone, &["branch", "--show-current"]).trim(), "feature", "untouched");
+    std::fs::write(tree.join("f.txt"), "resolved\n").expect("resolve");
+    git(tree, &["add", "f.txt"]);
+    git(tree, &["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    inst.gea_in(&clone, ["pr", "backport", "--continue", "--yes"])
+        .assert_ok("gea pr backport --continue");
+    assert!(!tree.exists(), "the worktree is removed");
+    let (_, body) = repo.api("GET", "pulls?state=open", None);
+    assert!(body.contains("to release/2)"), "a pull request into release/2: {body}");
 }
 
 /// `pr pin` and `pr unpin` go through the issue routes on the pull request's number; `pr delete`

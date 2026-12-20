@@ -248,7 +248,7 @@ fn a_migrate_dry_run_reads_no_secret_and_masks_it() {
 /// Bug this prevents: `pr backport --dry-run` stopping at a read it took for a write (the
 /// `rev-list --parents` that tells a merge commit from the others, or the `--format=` that
 /// matches a rebase's commits), so the preview never showed the branch it would create. The
-/// reads run; the first step withheld is the backport branch.
+/// reads run; the first step withheld is the backport branch, made in its own worktree.
 #[test]
 fn a_backport_dry_run_first_withholds_the_branch() {
     let backport = cases_pr_workflow::CASES
@@ -257,7 +257,11 @@ fn a_backport_dry_run_first_withholds_the_branch() {
         .expect("a backport case");
     let o = run(backport);
     let first = o.withheld.first().map(ToString::to_string).unwrap_or_default();
-    assert!(first.contains("branch backport-5-release r"), "first withheld: {first:?}");
+    assert!(
+        first.starts_with("git worktree add --quiet -b backport-5-release ")
+            && first.ends_with(" r"),
+        "first withheld: {first:?}"
+    );
 }
 
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.

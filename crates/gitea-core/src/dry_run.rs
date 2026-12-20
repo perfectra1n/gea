@@ -527,6 +527,8 @@ const READ_FORMS: &[ReadForm] = &[
         sub: "rev-parse",
         flags: &[
             "--git-dir",
+            "--absolute-git-dir",
+            "--git-common-dir",
             "--show-toplevel",
             "--is-inside-work-tree",
             "--verify",
@@ -1136,6 +1138,8 @@ mod tests {
             &["fetch", "https://h/o/r.git", "main"],
             &["worktree", "list"],
             &["status", "--porcelain"],
+            &["rev-parse", "--absolute-git-dir"],
+            &["-C", "/r", "rev-parse", "--git-common-dir"],
             &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
             &["merge-base", "--is-ancestor", "a", "b"],
             // What `pr backport` reads to find the commits a pull request landed.
