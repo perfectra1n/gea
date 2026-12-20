@@ -36,7 +36,11 @@
 //!   does too. It stays stripped for the rest of the chain. No `Referer` is sent. A redirect to
 //!   an S3 bucket or a CDN, which is how release and attachment downloads are often served, is
 //!   still followed: it just arrives without credentials it does not need.
-//! - **Method and body.** As reqwest treated them; see `redirected`.
+//! - **Method and body.** As reqwest treated them (see `redirected`), with one exception: a
+//!   body never leaves the instance. A redirect off it that would repeat the body (a `307` or
+//!   `308`, or a `301` or `302` of anything but a `POST`) is not followed, and the redirect
+//!   itself is the answer. A `303`, and a `POST` answered `301` or `302`, become a bodiless
+//!   `GET`, which is followed like any download.
 //!
 //! A new redirect rule belongs in that loop, not in a reqwest policy. A transport built with
 //! [`ReqwestTransport::from_client`] leaves redirects to the client it wraps.
@@ -465,6 +469,14 @@ impl ReqwestTransport {
                 let cause = format!("a redirect to a {} URL, which is not http", next.scheme());
                 return Err(redirect_failed(&current, cause));
             }
+            // Once off the instance, off for good: a host gea was sent to without credentials
+            // does not get to choose where they are spent on the way back.
+            off_instance = off_instance || !scope.holds(&next);
+            // A body is the request itself, a secret's value or an issue's text, and the
+            // instance is the only place it was meant for. The caller gets the redirect.
+            if off_instance && !matches!(body, OutBody::Empty) {
+                return Ok(into_response(resp));
+            }
             if tls == TlsPolicy::AcceptInvalidCerts && !may_follow(&start, &next) {
                 return Err(Error::new(ErrorKind::InsecureRedirectRefused {
                     from: origin_of(&start),
@@ -473,9 +485,6 @@ impl ReqwestTransport {
             }
             followed += 1;
 
-            // Once off the instance, off for good: a host gea was sent to without credentials
-            // does not get to choose where they are spent on the way back.
-            off_instance = off_instance || !scope.holds(&next);
             let (next, headers) = if off_instance {
                 (without_pairs_of(next, &start), portable(headers))
             } else {
@@ -1578,7 +1587,8 @@ mod tests {
     }
 
     /// Method and body across a redirect, as reqwest treated them: `303` becomes a `GET` without
-    /// the body, `307` repeats the method and the body, off the origin as on it.
+    /// the body, `307` repeats the method and the body, and a `POST` answered `301` or `302`
+    /// becomes a `GET` too, which off the instance is followed like any download.
     #[tokio::test]
     async fn a_redirect_keeps_or_drops_the_method_and_body_by_status() {
         let json = || OutBody::Bytes {
@@ -1588,7 +1598,8 @@ mod tests {
         for (status, location, line, body, content_type) in [
             (303, "/next", "GET /next", "", None),
             (307, "/next", "POST /next", r#"{"a":1}"#, Some("application/json")),
-            (307, "http://localhost:{port}/next", "POST /next", r#"{"a":1}"#, None),
+            (303, "http://localhost:{port}/next", "GET /next", "", None),
+            (301, "http://localhost:{port}/next", "GET /next", "", None),
         ] {
             let (port, seen) = recording_server(status, location);
             let req = credentialed(Method::POST, port, json());
@@ -1600,6 +1611,29 @@ mod tests {
             if let Some(mime) = content_type {
                 assert_eq!(hop.header("content-type"), Some(mime), "{status} {location}");
             }
+        }
+    }
+
+    /// Bug this prevents: a write answered with a redirect to another host repeating its body
+    /// there. The headers stayed behind, but the body is the request — `secret set` sends the
+    /// secret's value in it. A redirect that would carry a body off the instance is not
+    /// followed: the caller gets the redirect, and the other host gets nothing.
+    #[tokio::test]
+    async fn a_body_is_never_repeated_off_the_instance() {
+        let secret = || OutBody::Bytes {
+            mime: "application/json".to_owned(),
+            data: Bytes::from_static(br#"{"data":"hunter2"}"#),
+        };
+        for (status, method) in
+            [(307, Method::PUT), (308, Method::POST), (301, Method::PUT), (302, Method::DELETE)]
+        {
+            let (port, seen) = recording_server(status, "http://localhost:{port}/next");
+            let req = credentialed(method.clone(), port, secret());
+            let (resp, seen) = send_in(scope(port, ""), req, &seen).await;
+
+            assert_eq!(resp.status, status, "{status} {method}");
+            assert_eq!(seen.len(), 1, "{status} {method}: followed to {:?}", seen.last());
+            assert!(seen[0].body.contains("hunter2"), "the instance got the body");
         }
     }
 
