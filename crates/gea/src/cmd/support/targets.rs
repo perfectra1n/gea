@@ -22,7 +22,8 @@
 //!    report is the output.
 //! 5. **Fail if any failed**: [`ErrorKind::TargetsFailed`], listing each failure, after the
 //!    array of what succeeded. Its exit code is the one the failures share (three missing issues
-//!    exit 5, as one does), or 1 when they differ.
+//!    exit 5, as one does), or 1 when they differ. When the array cannot be written (a closed
+//!    pipe), that is said on stderr beside this error, never in its place.
 //!
 //! With exactly one target every step is what the command did before it took several: the
 //! confirmation is the same fragment, the output is the same (its document, not an array of
@@ -158,7 +159,7 @@ impl<T> Plan<T> {
                 // before it (listed nowhere else now) and what was not tried are said, and it is
                 // the command's answer.
                 Err(e) if e.stops_a_batch() => {
-                    settle(holding, withheld)?;
+                    settle(holding, withheld, report);
                     for (before, why) in &failed {
                         report(&format!("failed: {before}: {}", why.reason));
                     }
@@ -175,10 +176,10 @@ impl<T> Plan<T> {
                 Err(e) => failed.push((label, StepFailure::from(&e))),
             }
         }
-        settle(holding, withheld)?;
         if failed.is_empty() {
-            Ok(())
+            settle_or_fail(holding, withheld)
         } else {
+            settle(holding, withheld, report);
             let phase = TargetsPhase::Act;
             Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
         }
@@ -188,12 +189,21 @@ impl<T> Plan<T> {
 /// Print what the targets printed, as one array; or, when a dry run withheld any target's
 /// write, nothing: the dry-run report is the output, and an array of only the targets that had
 /// nothing to write would read as all that was acted on.
-fn settle(holding: held::Holding, withheld: bool) -> Result<()> {
+fn settle_or_fail(holding: held::Holding, withheld: bool) -> Result<()> {
     if withheld {
         drop(holding);
         return Ok(());
     }
     holding.print()
+}
+
+/// [`settle_or_fail`] when the command already fails with another error: a write error (a closed
+/// pipe) is said through `report` beside that error rather than in its place, so which targets
+/// failed is never hidden by it.
+fn settle(holding: held::Holding, withheld: bool, report: &mut dyn FnMut(&str)) {
+    if let Err(e) = settle_or_fail(holding, withheld) {
+        report(&format!("could not print what the other targets printed: {e}"));
+    }
 }
 
 #[cfg(test)]
@@ -208,7 +218,7 @@ mod tests {
 
     use super::*;
     use crate::cmd::support::testing::{self, BASE};
-    use crate::cmd::support::{Emit, FieldTable};
+    use crate::cmd::support::{Emit, FieldTable, Prepared, Sink};
     use crate::global::GlobalOpts;
     use crate::output::Term;
 
@@ -294,8 +304,8 @@ mod tests {
     }
 
     /// Bug this prevents: stopping at the first failed write, so the third target, checked and
-    /// independent, is never attempted. Each one is tried, each failure is listed in the error, and the
-    /// command still fails.
+    /// independent, is never attempted. Each one is tried, each failure is listed in the error,
+    /// and the command still fails.
     #[tokio::test]
     async fn a_failed_write_is_reported_and_the_rest_still_run() {
         let fake = forge(None, Some(2));
@@ -531,6 +541,39 @@ mod tests {
         .unwrap();
         assert_eq!(buf.text(), "", "the dry-run report is the output");
         assert_eq!(log.entries().len(), 2);
+    }
+
+    /// Bug this prevents: the held array failing to print (a closed pipe) and that write error
+    /// being the command's answer, hiding which targets failed. The targets' failure is the
+    /// answer, under its own exit code, and the write error is said beside it.
+    #[tokio::test]
+    async fn a_failed_print_does_not_hide_the_failed_targets() {
+        let fake = forge(None, Some(2));
+        let api = testing::api(fake.clone());
+        let Prepared::Ready(emit) =
+            Emit::prepare(&testing::json_globals("number"), ISSUES).expect("output flags")
+        else {
+            panic!("--json with fields prints documents")
+        };
+        let mut emit = emit.bind(&Term::piped()).to(Sink::ClosedPipe);
+        let plan = Plan::resolve(&numbers(&[1, 2, 3]), async |n: &IssueIndex| Ok(*n), |n| *n)
+            .await
+            .unwrap();
+        let mut lines = Vec::new();
+        let e = plan
+            .run_reporting(&mut |l| lines.push(l.to_owned()), async |n| {
+                api.issue().delete("o", "r", n.get()).await?;
+                emit.one_text(&serde_json::json!({ "number": n.get() }), |_| String::new())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::TargetsFailed { .. }), "{e:?}");
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("could not print what the other targets printed: "),
+            "{lines:?}"
+        );
     }
 
     /// Bug this prevents: `label delete bug Bug` or `issue delete 1 '#1'` deleting once and then
