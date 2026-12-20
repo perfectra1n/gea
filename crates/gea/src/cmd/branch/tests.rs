@@ -348,7 +348,9 @@ fn unprotect_pattern_covered_branch_names_the_covering_rule() {
     let (result, _, fake) = run(&["branch", "unprotect", "release/1", "--yes"]);
     let err = result.unwrap_err();
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-    assert!(text.contains("gea branch unprotect 'release/*'"), "{text}");
+    // The note wraps; the command in it is whole once the lines are joined.
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("gea branch unprotect 'release/*' --host forge.test -R o/r"), "{text}");
     assert!(writes(&fake).is_empty());
 }
 
@@ -505,7 +507,9 @@ fn a_refused_delete_names_the_covering_pattern_rule() {
         t::run_captured(&["branch", "delete", "release/1", "--yes"], fake, t::checkout);
     let err = result.unwrap_err();
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-    assert!(text.contains("gea branch unprotect 'release/*'"), "{text}");
+    // The note wraps; the command in it is whole once the lines are joined.
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("gea branch unprotect 'release/*' --host forge.test -R o/r"), "{text}");
     assert!(text.contains("not only this one"), "{text}");
 }
 

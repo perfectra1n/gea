@@ -378,7 +378,11 @@ fn commit_pr_404_keeps_not_found_and_adds_the_hint() {
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 5);
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-    assert!(text.contains("gea commit view"), "{text}");
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains(&format!("gea commit view {PARENT} --host forge.test -R o/r")),
+        "{text}"
+    );
     assert!(text.contains("pull request 0123456"), "names the pull request asked for: {text}");
 }
 

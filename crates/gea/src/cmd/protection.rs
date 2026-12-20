@@ -95,8 +95,9 @@ pub trait Rule {
     /// The rule in the words a refusal uses.
     const NOUN: Noun;
     /// The route segment under `repos/{owner}/{repo}` its rules live at, for the `gea api`
-    /// command an ambiguity names.
-    const ROUTE: &'static str;
+    /// command an ambiguity names: `None` when the key is the pattern itself, so two rules
+    /// for one pattern share it and no route can tell them apart.
+    const ROUTE: Option<&'static str>;
     /// The pattern the rule protects.
     fn pattern(&self) -> &str;
     /// What the edit and delete routes take.
@@ -112,7 +113,8 @@ impl Rule for BranchProtection {
         keys: "patterns",
         field: "rule_name",
     };
-    const ROUTE: &'static str = "branch_protections";
+    /// A branch rule is addressed by its name, which is the pattern: two of them are one key.
+    const ROUTE: Option<&'static str> = None;
 
     /// `rule_name`. The deprecated `branch_name` is not read: Gitea fills it with the same
     /// value, and rules made before rule names existed were migrated to one.
@@ -134,7 +136,7 @@ impl Rule for TagProtection {
         keys: "patterns",
         field: "name_pattern",
     };
-    const ROUTE: &'static str = "tag_protections";
+    const ROUTE: Option<&'static str> = Some("tag_protections");
 
     fn pattern(&self) -> &str {
         &self.name_pattern
@@ -183,11 +185,6 @@ impl fmt::Display for RuleLookup<'_> {
     }
 }
 
-/// `repos/{slug}/<route>`, where `slug`'s rules of kind `R` live.
-fn collection<R: Rule>(slug: &RepoSlug) -> String {
-    format!("repos/{slug}/{}", R::ROUTE)
-}
-
 /// The rule `lookup` means among `slug`'s `rules`, or `None`. Two rules with the same pattern are
 /// refused, listing their keys, rather than guessed between.
 pub fn find<'a, R: Rule>(
@@ -200,13 +197,25 @@ pub fn find<'a, R: Rule>(
             Ok(rule) => return Ok(Some(rule)),
             Err(Miss::None { .. }) => {}
             Err(miss @ Miss::Ambiguous { .. }) => {
-                return Err(miss.into_error(
-                    R::NOUN,
-                    &name,
-                    slug,
-                    &collection::<R>(slug),
-                    |r: &R| r.key().to_string(),
-                ));
+                return Err(match R::ROUTE {
+                    Some(route) => miss.into_error(
+                        R::NOUN,
+                        &name,
+                        slug,
+                        &format!("repos/{slug}/{route}"),
+                        |r: &R| r.key().to_string(),
+                    ),
+                    // Gitea keeps branch rule names unique, so this is a damaged database:
+                    // nothing gea or the API can send picks one of them.
+                    None => usage(format!(
+                        "{slug} has several {} {} {:?}, and the routes address them by that \
+                         pattern, so no command can tell them apart; ask the instance's \
+                         administrator to remove the duplicates",
+                        R::NOUN.many,
+                        R::NOUN.called,
+                        crate::output::table::defang_line(&name),
+                    )),
+                });
             }
         }
     }
@@ -224,7 +233,8 @@ pub fn require<'a, R: Rule>(
             R::NOUN,
             &lookup.to_string(),
             slug,
-            &collection::<R>(slug),
+            // A miss lists patterns, never a route.
+            "",
             |r: &R| r.key().to_string(),
         )
     })
@@ -442,6 +452,21 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let text = err.to_string();
         assert!(text.contains('3') && text.contains('9'), "{text}");
+        assert!(text.contains("repos/o/r/tag_protections/3"), "{text}");
+    }
+
+    /// Bug this prevents: two branch rules for one pattern answered with `gea api -X PATCH
+    /// repos/o/r/branch_protections/<pattern> -f rule_name=…`, which reaches both (or neither)
+    /// and renames nothing: a branch rule's key is its pattern.
+    #[test]
+    fn duplicate_branch_rules_are_refused_without_an_api_remedy() {
+        let rules = [branch_rule("release/*"), branch_rule("release/*")];
+        let p = RulePattern::glob("release/*").expect("a glob");
+        let err = find(&rules, RuleLookup::Pattern(&p), &slug()).expect_err("ambiguous");
+        assert_eq!(err.exit_code(), 2);
+        let text = err.to_string();
+        assert!(text.contains("no command can tell them apart"), "{text}");
+        assert!(!text.contains("gea api"), "{text}");
     }
 
     #[test]

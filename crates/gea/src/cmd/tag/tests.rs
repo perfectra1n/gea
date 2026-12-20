@@ -114,7 +114,11 @@ fn delete_with_a_release_hints_release_delete() {
     let (result, _, _) = run(&["tag", "delete", "v2", "--yes"]);
     let err = result.unwrap_err();
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
-    assert!(text.contains("gea release delete v2 --cleanup-tag"), "{text}");
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains("gea release delete v2 --cleanup-tag --host forge.test -R o/r"),
+        "{text}"
+    );
     assert!(text.contains("tag is used by a release"), "the server's words stay: {text}");
 }
 
@@ -137,7 +141,9 @@ fn protect_new_rule_without_allowed_is_refused_before_any_write() {
 
     // Emptying an existing rule is refused the same way.
     let (result, _, fake) = run(&["tag", "protect", "v*", "--remove-allowed", "alice"]);
-    assert!(result.unwrap_err().to_string().contains("gea tag unprotect"));
+    assert!(
+        result.unwrap_err().to_string().contains("gea tag unprotect 'v*' --host forge.test -R o/r")
+    );
     assert!(writes(&fake).is_empty());
 }
 
