@@ -37,7 +37,7 @@ use gitea_core::http::{ByteStream, Part, Progress};
 use gitea_model::Attachment;
 
 use crate::args::Refusal;
-use crate::cmd::support::resolve::{self, Matching, Miss};
+use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
 use crate::cmd::support::{self, Emit, size};
 use crate::output::{self, Dest, Term};
 
@@ -289,7 +289,7 @@ impl SaveArgs {
         if self.output.is_some() && count > 1 {
             return Err(support::usage(format!(
                 "-O writes one file, and {count} {}s matched; use -D/--dir, or narrow -p/--pattern",
-                holder.noun
+                holder.noun.one
             )));
         }
         Ok(())
@@ -324,21 +324,12 @@ impl SaveArgs {
 #[derive(Debug, Clone, Copy)]
 pub struct Holder<'a> {
     /// What one attachment is called here: `asset`, `attachment`.
-    pub noun: &'static str,
+    pub noun: Noun,
     /// What they are attached to, as the user named it.
     pub name: &'a str,
-}
-
-impl Holder<'_> {
-    /// "`v1.0.0` has no asset called `x`; it has: a, b", a usage error.
-    pub fn unknown(&self, items: &[Attachment], name: &str) -> gitea_core::Error {
-        support::usage(format!(
-            "{} has no {} called {name:?}; it has: {}",
-            self.name,
-            self.noun,
-            listing(items)
-        ))
-    }
+    /// The API route the attachments live at (`repos/o/r/releases/3/assets`), for the commands
+    /// that rename or delete one of two of the very same name by id.
+    pub collection: &'a str,
 }
 
 /// The attachments `patterns` pick: every one when there are none (possibly none), else what
@@ -372,7 +363,7 @@ pub fn select<'a>(
             return Err(support::usage(format!(
                 "{} has {}s called {:?} and {:?}, which would be saved to one file; rename one \
                  of them first",
-                holder.name, holder.noun, twin.name, a.name
+                holder.name, holder.noun.one, twin.name, a.name
             )));
         }
     }
@@ -395,16 +386,23 @@ fn pick<'a>(
     for name in names {
         match resolve::pick(items, name, |a| a.name.as_str(), Matching::IgnoreCase) {
             Ok(one) => named.push(one),
-            Err(Miss::None { .. }) => return Err(holder.unknown(items, name)),
-            Err(Miss::Ambiguous { hits }) => {
+            // Names that differ only in case, none as typed: typing one exactly picks it. When
+            // one is as typed, it has a twin of the very same name, which only an id tells apart.
+            Err(Miss::Ambiguous { hits }) if !hits.iter().any(|a| a.name == *name) => {
                 let called: Vec<String> = hits.iter().map(|a| format!("{:?}", a.name)).collect();
                 return Err(support::usage(format!(
                     "{} has {}s called {}, which all match {name:?} ignoring case; name one \
                      exactly as it is called",
                     holder.name,
-                    holder.noun,
+                    holder.noun.one,
                     called.join(" and ")
                 )));
+            }
+            // Nothing of that name, or several of the very same name, which no name tells
+            // apart: the convention's refusal, with the ids and the by-id commands.
+            Err(miss) => {
+                let (noun, place, at) = (holder.noun, &holder.name, holder.collection);
+                return Err(miss.into_error(noun, name, place, at, |a| a.id.to_string()));
             }
         }
     }
@@ -412,7 +410,7 @@ fn pick<'a>(
     if !patterns.is_empty() && !items.iter().any(|a| globbed(&a)) {
         return Err(support::usage(format!(
             "no {} of {} matches {}; it has: {}",
-            holder.noun,
+            holder.noun.one,
             holder.name,
             patterns.join(", "),
             listing(items)
@@ -604,7 +602,17 @@ mod tests {
         serde_json::from_value(serde_json::json!({"id": 1, "name": name})).unwrap()
     }
 
-    const RELEASE: Holder<'static> = Holder { noun: "asset", name: "v1.0.0" };
+    const RELEASE: Holder<'static> = Holder {
+        noun: crate::cmd::support::resolve::Noun {
+            one: "asset",
+            many: "assets",
+            called: "called",
+            keys: "names",
+            field: "name",
+        },
+        name: "v1.0.0",
+        collection: "repos/o/r/releases/3/assets",
+    };
 
     #[test]
     fn globs_match_the_way_a_shell_would() {
@@ -752,6 +760,22 @@ mod tests {
         let e = select(&RELEASE, &twins, &["A.TGZ".to_owned()]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("\"A.tgz\" and \"a.tgz\""), "{e}");
+    }
+
+    /// Bug this prevents: two assets of the very same name, which `name one exactly` cannot
+    /// help with, refused with that advice. Exact duplicates get the ids and the commands that
+    /// rename or delete one by id, as `delete-asset` and `edit-asset` give them.
+    #[test]
+    fn exact_duplicates_get_the_by_id_advice() {
+        let twin = |id: i64| -> Attachment {
+            serde_json::from_value(serde_json::json!({"id": id, "name": "a.tgz"})).unwrap()
+        };
+        let e = select(&RELEASE, &[twin(4), twin(5)], &["a.tgz".to_owned()]).unwrap_err();
+        let msg = e.to_string();
+        assert_eq!(e.exit_code(), 2);
+        assert!(msg.contains("(ids 4, 5)"), "{msg}");
+        assert!(msg.contains("repos/o/r/releases/3/assets/4"), "the by-id commands: {msg}");
+        assert!(!msg.contains("name one exactly"), "{msg}");
     }
 
     /// Bug this prevents: `download v1 -p CHECKSUMS.TXT` matching nothing while `delete-asset`

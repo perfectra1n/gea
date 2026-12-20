@@ -24,7 +24,7 @@ use crate::cmd::support::Ext;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
-use crate::cmd::support::resolve::{self, Matching, Miss};
+use crate::cmd::support::resolve::{self, Matching};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, AttachmentName, Holder, SaveArgs};
 use crate::global::GlobalOpts;
@@ -966,25 +966,16 @@ const ASSET: resolve::Noun =
 /// since a name cannot tell them apart.
 fn asset_named<'a>(release: &'a Release, repo: &RepoSlug, name: &str) -> Result<&'a Attachment> {
     resolve::pick(&release.assets, name, |a| a.name.as_str(), Matching::IgnoreCase).map_err(
-        |miss| match miss {
-            Miss::None { .. } => unknown_asset(release, name),
-            ambiguous @ Miss::Ambiguous { .. } => {
-                let collection =
-                    format!("repos/{}/{}/releases/{}/assets", repo.owner, repo.name, release.id);
-                ambiguous
-                    .into_error(ASSET, name, &release.tag_name, &collection, |a| a.id.to_string())
-            }
+        |miss| {
+            let collection = assets_route(repo, release);
+            miss.into_error(ASSET, name, &release.tag_name, &collection, |a| a.id.to_string())
         },
     )
 }
 
-fn unknown_asset(release: &Release, name: &str) -> Error {
-    assets_of(release).unknown(&release.assets, name)
-}
-
-/// A release's assets, as messages about them name them.
-fn assets_of(release: &Release) -> Holder<'_> {
-    Holder { noun: "asset", name: &release.tag_name }
+/// The API route `release`'s assets live at, for the commands that reach one by id.
+fn assets_route(repo: &RepoSlug, release: &Release) -> String {
+    format!("repos/{}/{}/releases/{}/assets", repo.owner, repo.name, release.id)
 }
 
 // -------------------------------------------------------------------------------- upload
@@ -1409,14 +1400,16 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
     }
 
     let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
-    let wanted = transfer::select(&assets_of(&release), &release.assets, &a.pattern)?;
+    let collection = assets_route(cx.repo()?, &release);
+    let assets = Holder { noun: ASSET, name: &release.tag_name, collection: &collection };
+    let wanted = transfer::select(&assets, &release.assets, &a.pattern)?;
     if wanted.is_empty() {
         // Not an error when the release simply has no assets; a pattern that matched nothing
         // already was one, inside `select`.
         support::note(&cx.term, &format!("{} has no assets", release.tag_name));
         return Ok(());
     }
-    a.save.check_count(&assets_of(&release), wanted.len())?;
+    a.save.check_count(&assets, wanted.len())?;
 
     // Every destination is checked before the first is written, so a refusal of one already on
     // disk (exit 2) means nothing was written.
