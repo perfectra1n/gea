@@ -778,9 +778,14 @@ pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
 /// as-is after one entry: what emptiness means is the caller's question to ask. Callers check
 /// the gate first.
 pub fn secret_confirmed(needed: Needed<'_>, prompt: &str) -> Result<String> {
+    confirmed_by(prompt, &mut |p| secret(needed, p))
+}
+
+/// [`secret_confirmed`], with the hidden prompt a parameter: the seam a test answers through.
+fn confirmed_by(prompt: &str, secret: &mut dyn FnMut(&str) -> Result<String>) -> Result<String> {
     loop {
-        let first = secret(needed, prompt)?;
-        if first.is_empty() || secret(needed, "Enter it again to confirm:")? == first {
+        let first = secret(prompt)?;
+        if first.is_empty() || secret("Enter it again to confirm:")? == first {
             return Ok(first);
         }
         super::warn("the two entries differ; enter it again");
@@ -865,8 +870,8 @@ pub struct SecretAsk<'a> {
 ///
 /// 1. the value given on the command line ([`SecretSource::Value`]);
 /// 2. a file flag, or `-` for stdin ([`SecretSource::File`], shaped by its own [`Shape`]);
-/// 3. a hidden prompt, when one may be shown: once, or confirmed by a second entry and refused
-///    when empty ([`Ask`]);
+/// 3. a hidden prompt, when one may be shown: once, or confirmed by a second entry ([`Ask`]),
+///    and refused when empty either way;
 /// 4. stdin, when something is piped into it, shaped by `how.piped`;
 /// 5. otherwise a usage error saying `how.missing`.
 ///
@@ -888,15 +893,23 @@ pub fn read_secret(given: Option<SecretSource<'_>>, how: &SecretAsk<'_>) -> Resu
         return value_file::read_value(flag, file, shape);
     }
     if how.may_prompt && prompting(None).allowed() {
-        return match how.ask {
-            Ask::Once => secret(how.needed, how.prompt),
-            Ask::Confirmed => match secret_confirmed(how.needed, how.prompt)? {
-                empty if empty.is_empty() => Err(usage(format!("{} cannot be empty", how.needed))),
-                value => Ok(value),
-            },
-        };
+        return asked(how, &mut |prompt| secret(how.needed, prompt));
     }
     value_file::read_piped(how.missing, how.piped)
+}
+
+/// The secret `how` asks for at a hidden prompt, `secret` being that prompt: once or confirmed,
+/// and refused when empty either way, since Enter on an empty prompt is never a secret anyone
+/// meant to send or store.
+fn asked(how: &SecretAsk<'_>, secret: &mut dyn FnMut(&str) -> Result<String>) -> Result<String> {
+    let value = match how.ask {
+        Ask::Once => secret(how.prompt)?,
+        Ask::Confirmed => confirmed_by(how.prompt, secret)?,
+    };
+    if value.is_empty() {
+        return Err(usage(format!("{} cannot be empty", how.needed)));
+    }
+    Ok(value)
 }
 
 /// What is piped into stdin, as bytes: only the first line (with its line ending) for
@@ -1400,6 +1413,20 @@ mod tests {
             piped: Shape::FirstLine,
             ask: Ask::Confirmed,
             in_dry_run: InDryRun::Mask,
+        }
+    }
+
+    /// Bug this prevents: Enter at a hidden prompt for a password or a secret's value sending
+    /// an empty one, which `Ask::Once` accepted although an empty answer is refused for every
+    /// secret asked for at a prompt. Both ways of asking refuse it; a typed value is kept.
+    #[test]
+    fn an_empty_answer_at_a_secret_prompt_is_refused() {
+        for ask in [Ask::Once, Ask::Confirmed] {
+            let how = SecretAsk { ask, ..ask_for_password() };
+            let e = asked(&how, &mut |_| Ok(String::new())).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{ask:?}");
+            assert_eq!(e.to_string(), "--password cannot be empty", "{ask:?}");
+            assert_eq!(asked(&how, &mut |_| Ok("hunter2".into())).unwrap(), "hunter2");
         }
     }
 
