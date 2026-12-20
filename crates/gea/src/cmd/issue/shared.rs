@@ -382,11 +382,6 @@ pub async fn release_for(cx: &Cx, tag: Option<&str>) -> Result<Release> {
     }
 }
 
-/// An asset of a release, by name.
-pub fn asset_by_name<'a>(release: &'a Release, name: &str) -> Option<&'a gitea_model::Attachment> {
-    release.assets.iter().find(|a| a.name == name)
-}
-
 pub fn attachment_id(asset: &gitea_model::Attachment) -> AttachmentId {
     asset.id
 }

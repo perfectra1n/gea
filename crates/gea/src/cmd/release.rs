@@ -24,6 +24,7 @@ use crate::cmd::support::Ext;
 use crate::cmd::support::editor::{BodyNames, BodySource};
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve::{self, Matching, Miss};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, AttachmentName, Holder, SaveArgs};
 use crate::global::GlobalOpts;
@@ -849,20 +850,16 @@ impl TagHome {
 
 async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
+    let repo = cx.repo()?.clone();
     let plan = Plan::resolve(
         &a.names,
-        async |name: &String| {
-            shared::asset_by_name(&release, name)
-                .cloned()
-                .ok_or_else(|| unknown_asset(&release, name))
-        },
+        async |name: &String| asset_named(&release, &repo, name).cloned(),
         |asset| asset.id,
     )
     .await?;
     plan.confirm(a.yes, |asset| {
         format!("Delete asset {:?} from {}", asset.name, release.tag_name)
     })?;
-    let repo = cx.repo()?.clone();
     let api = &cx.api;
     plan.run_emitting(
         &mut cx.emit,
@@ -886,8 +883,7 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
 
 async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
-    let asset =
-        shared::asset_by_name(&release, &a.name).ok_or_else(|| unknown_asset(&release, &a.name))?;
+    let asset = asset_named(&release, cx.repo()?, &a.name)?;
     if a.new_name.as_str() == a.name {
         return Err(support::usage(format!("the asset is already called {:?}", a.name)));
     }
@@ -916,6 +912,28 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     cx.emit.one_text(&renamed, |_| {
         format!("Renamed asset {:?} to {:?} on {}\n", a.name, renamed.name, release.tag_name)
     })
+}
+
+/// A release's asset, called by its name.
+const ASSET: resolve::Noun =
+    resolve::Noun { one: "asset", many: "assets", called: "called", keys: "names", field: "name" };
+
+/// The one asset of `release` (of `repo`) that `name` names, by the rule every lookup by name
+/// follows: ignoring case, as the upload and download checks compare names, an exact match
+/// winning. Several (Gitea accepts two assets of one name) are refused with the by-id commands,
+/// since a name cannot tell them apart.
+fn asset_named<'a>(release: &'a Release, repo: &RepoSlug, name: &str) -> Result<&'a Attachment> {
+    resolve::pick(&release.assets, name, |a| a.name.as_str(), Matching::IgnoreCase).map_err(
+        |miss| match miss {
+            Miss::None { .. } => unknown_asset(release, name),
+            ambiguous @ Miss::Ambiguous { .. } => {
+                let collection =
+                    format!("repos/{}/{}/releases/{}/assets", repo.owner, repo.name, release.id);
+                ambiguous
+                    .into_error(ASSET, name, &release.tag_name, &collection, |a| a.id.to_string())
+            }
+        },
+    )
 }
 
 fn unknown_asset(release: &Release, name: &str) -> Error {
@@ -1045,9 +1063,14 @@ async fn upload_all(
             }
             Err(e) => {
                 // Alone, the first file's failure is the command's own, unless the release was
-                // made for it, or it is a replace that stopped partway with files still to go.
+                // made for it, or it is a replace that stopped (partway, or on the quota) with
+                // files still to go, which the hint names.
                 let partly = matches!(e.kind(), ErrorKind::PartlyDone { .. });
-                if uploaded.is_empty() && !run.created && !(partly && i + 1 < paths.len()) {
+                let more = i + 1 < paths.len();
+                if uploaded.is_empty()
+                    && !run.created
+                    && !((partly || quota_replace(run, &e)) && more)
+                {
                     return Err(e);
                 }
                 return Err(stopped(cx, release, &uploaded, &paths[i..], run, e)?);
@@ -1058,6 +1081,11 @@ async fn upload_all(
         Some(e) => Err(e),
         None => Ok(uploaded),
     }
+}
+
+/// Whether `e` is a `--clobber` replace stopped by the quota: its own hint covers that file.
+fn quota_replace(run: Run, e: &Error) -> bool {
+    run.clobber && matches!(e.kind(), ErrorKind::QuotaExceeded { .. })
 }
 
 /// A run of uploads that stopped at `rest[0]` with `e`, after the release was made (`run`) or
@@ -1110,18 +1138,15 @@ fn stopped(
         };
         return Ok(Error::new(ErrorKind::PartlyDone { what, done, failed: failed.clone(), retry }));
     }
-    let mut note = so_far.unwrap_or_default();
     // A 413 on a `--clobber` replace carries its own advice for that file (the quota hint);
     // re-running it with the rest would only meet the same 413, so the rest starts after it.
-    let quota_replace = run.clobber && matches!(e.kind(), ErrorKind::QuotaExceeded { .. });
-    let (files, which) = if quota_replace {
+    let (files, which) = if quota_replace(run, &e) {
         (rest.get(1..).unwrap_or_default(), "the files after it")
     } else {
         (rest, "the rest")
     };
-    if let Some(command) = upload_rest(files)? {
-        note.push_str(&format!("; upload {which} with `{command}`"));
-    }
+    let rest_note = upload_rest(files)?.map(|command| format!("upload {which} with `{command}`"));
+    let note = so_far.into_iter().chain(rest_note).collect::<Vec<_>>().join("; ");
     let hint = match &e.ctx.hint {
         Some(hint) => format!("{note}\n{hint}"),
         None => note,
@@ -1712,6 +1737,45 @@ mod tests {
             hint.contains("--host git.example.org -R perf3ct/gea --name checksums.txt`"),
             "{hint}"
         );
+    }
+
+    /// Bug this prevents: `upload v1 a b --clobber` stopping on the quota at `a`, the first
+    /// file, with only `a`'s advice, so `b` was never named. The hint gives the command for the
+    /// files after it, which leaves `a` to its own advice.
+    #[tokio::test]
+    async fn a_quota_stop_on_the_first_replace_names_the_files_after_it() {
+        let fake = Arc::new(by_tag().on(
+            method!("POST"),
+            ASSETS,
+            Canned::json(413, r#"{"message":"quota exceeded"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["checksums.txt", "b.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(
+            hint.starts_with("upload the files after it with `gea release upload v1.0.0 ")
+                && hint.contains("b.bin --host git.example.org -R perf3ct/gea --clobber`"),
+            "{hint}"
+        );
+        assert!(hint.contains("both must fit"), "the file's own quota advice stays: {hint}");
     }
 
     /// Bug this prevents: a 413 that is a size limit (a proxy's, or Gitea's attachment size)
@@ -2673,6 +2737,58 @@ mod tests {
         );
         let deletes = fake.calls().iter().filter(|c| c.method.as_str() == "DELETE").count();
         assert_eq!(deletes, 2);
+    }
+
+    /// Bug this prevents: `delete-asset v1 a.tgz` with two assets of that name (Gitea accepts
+    /// them) deleting the first and reporting success, and `delete-asset v1 A.TGZ` failing
+    /// although upload, download and `--clobber` all take it for the same name. A name matches
+    /// ignoring case, and twins are refused with the commands that reach each by id.
+    #[tokio::test]
+    async fn an_asset_name_matches_ignoring_case_and_twins_are_refused() {
+        let twins = r#"{"id": 3, "tag_name": "v1.0.0", "name": "First", "draft": false,
+            "prerelease": false, "assets": [
+                {"id": 21, "name": "a.tgz", "size": 1, "download_count": 0,
+                 "browser_download_url": "https://git.example.org/perf3ct/gea/releases/download/v1.0.0/a.tgz"},
+                {"id": 22, "name": "a.tgz", "size": 1, "download_count": 0,
+                 "browser_download_url": "https://git.example.org/perf3ct/gea/releases/download/v1.0.0/a.tgz"}
+            ]}"#;
+        let fake = Arc::new(FakeTransport::new().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+            Canned::json(200, twins),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut twin_cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            names: Vec::from(["a.tgz".to_owned()]),
+            yes: YesArg { yes: true },
+        };
+        let e = delete_asset(&mut twin_cx, &args).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let msg = e.to_string();
+        assert!(msg.contains("(ids 21, 22)"), "{msg}");
+        assert!(msg.contains("gea api -X DELETE repos/perf3ct/gea/releases/3/assets/21"), "{msg}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing is deleted");
+
+        let fake = Arc::new(by_tag().on(
+            method!("DELETE"),
+            "/api/v1/repos/perf3ct/gea/releases/3/assets/12",
+            Canned::new(204),
+        ));
+        let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
+        let args = DeleteAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            names: Vec::from(["CHECKSUMS.TXT".to_owned()]),
+            yes: YesArg { yes: true },
+        };
+        delete_asset(&mut cx, &args).await.unwrap();
+        assert_eq!(
+            fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12")
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
