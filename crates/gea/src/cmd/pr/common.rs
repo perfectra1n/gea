@@ -123,14 +123,22 @@ async fn locate(
 /// fork: see [`resolve::pr_for_branch`].
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
     let how = PrForBranch { states: StateFilter::All, base_repo_only: false, scan: BRANCH_SCAN };
-    resolve::pr_for_branch(api, slug, branch, how)
-        .await?
-        .ok_or_else(|| no_pull_request_for(slug, branch))
+    let scan = resolve::scan_for_branch(api, slug, branch, how).await?;
+    scan.pr.ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
 }
 
 /// The id is the branch alone, a name the headline can show as one; what it is the head of is
-/// the hint.
-fn no_pull_request_for(slug: &RepoSlug, branch: &str) -> Error {
+/// the hint. The hint claims only what was checked: when the scan stopped at [`BRANCH_SCAN`]
+/// pull requests, an older one may still have the branch as its head.
+fn no_pull_request_for(slug: &RepoSlug, branch: &str, capped: bool) -> Error {
+    let hint = if capped {
+        format!(
+            "none of the {BRANCH_SCAN} most recent pull requests in {slug} has {branch} as its \
+             head branch; for an older one, pass its number or URL"
+        )
+    } else {
+        format!("no pull request in {slug}, open or closed, has {branch} as its head branch")
+    };
     Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::PullRequest,
         id: branch.to_owned(),
@@ -139,9 +147,7 @@ fn no_pull_request_for(slug: &RepoSlug, branch: &str) -> Error {
         // Discovered locally: the listing succeeded and nothing in it matched.
         server_message: None,
     })
-    .with_hint(format!(
-        "no pull request in {slug}, open or closed, has {branch} as its head branch"
-    ))
+    .with_hint(hint)
 }
 
 /// Whether the pull request arrived over AGit, with no branch in any repository.
@@ -306,12 +312,49 @@ mod tests {
     /// hint.
     #[test]
     fn a_branch_with_no_pull_request_is_named_as_the_branch() {
-        let e = super::no_pull_request_for(&gitea_core::types::RepoSlug::new("o", "r"), "feat");
+        let e =
+            super::no_pull_request_for(&gitea_core::types::RepoSlug::new("o", "r"), "feat", false);
         let gitea_core::ErrorKind::ResourceNotFound { id, .. } = e.kind() else { panic!("{e:?}") };
         assert_eq!(id, "feat");
         let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(!text.contains('"'), "{text}");
         assert!(e.ctx.hint.as_deref().is_some_and(|h| h.contains("has feat as its head branch")));
+    }
+
+    /// Bug this prevents: "no pull request, open or closed, has feat as its head branch" when
+    /// only the newest 100 were looked at. A scan that reached its cap says what it checked; one
+    /// that reached the end of the collection may say there is none.
+    #[test]
+    fn a_branch_lookup_claims_only_what_it_scanned() {
+        use std::sync::Arc;
+
+        use crate::cmd::support::testing;
+
+        let pulls = |n: usize| {
+            let items: Vec<String> = (1..=n)
+                .map(|i| format!(r#"{{"number":{i},"state":"open","head":{{"ref":"other-{i}","label":"other-{i}"}}}}"#))
+                .collect();
+            format!("[{}]", items.join(","))
+        };
+        let hint_for = |listing: String| {
+            let fake = testing::on_fn(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls",
+                move |call| testing::paged(call, &listing),
+            );
+            let e = testing::run_argv(&["pr", "view", "feat"], Arc::new(fake), testing::checkout)
+                .expect_err("no pull request has feat as its head");
+            assert_eq!(e.exit_code(), 5, "{e}");
+            e.ctx.hint.clone().unwrap_or_default()
+        };
+
+        let capped = hint_for(pulls(super::BRANCH_SCAN));
+        assert!(capped.contains("none of the 100 most recent pull requests in o/r"), "{capped}");
+        assert!(!capped.contains("open or closed"), "{capped}");
+
+        let all = hint_for(pulls(3));
+        assert!(all.contains("no pull request in o/r, open or closed, has feat"), "{all}");
     }
 
     /// Bug this prevents: a pull request URL on another instance read as the same `owner/name`
@@ -398,7 +441,7 @@ mod tests {
     use super::*;
     #[test]
     fn no_match_is_a_not_found_with_exit_code_five() {
-        let e = no_pull_request_for(&RepoSlug::new("o", "r"), "nope");
+        let e = no_pull_request_for(&RepoSlug::new("o", "r"), "nope", false);
         assert_eq!(e.exit_code(), 5);
         assert!(e.to_string().contains("nope"), "{e}");
     }

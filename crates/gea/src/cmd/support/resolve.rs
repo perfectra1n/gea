@@ -608,20 +608,46 @@ pub async fn pr_for_branch(
     branch: &str,
     how: PrForBranch,
 ) -> Result<Option<PullRequest>> {
+    Ok(scan_for_branch(api, slug, branch, how).await?.pr)
+}
+
+/// What [`scan_for_branch`] found, and how much it looked at.
+#[derive(Debug)]
+pub struct BranchScan {
+    /// The branch's pull request, chosen as [`pr_for_branch`] chooses.
+    pub pr: Option<PullRequest>,
+    /// Whether the scan stopped at [`PrForBranch::scan`] rather than at the end of the
+    /// collection, so that an older pull request may have the branch as its head.
+    pub capped: bool,
+}
+
+/// [`pr_for_branch`], saying also whether the scan reached its cap: what a "no pull request has
+/// this branch" message needs, to claim only what was checked.
+///
+/// A scan that took exactly [`PrForBranch::scan`] pull requests counts as capped even when the
+/// repository has no more; finding out would cost another page.
+pub async fn scan_for_branch(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    how: PrForBranch,
+) -> Result<BranchScan> {
     let q =
         gitea_client::query::RepoListPullRequestsQuery::default().with_state(how.states.as_query());
-    let candidates: Vec<PullRequest> = api
+    let scanned: Vec<PullRequest> = api
         .repo()
         .list_pull_requests(&slug.owner, &slug.name, &q)
         .take(how.scan)
-        .try_filter(|pr| {
-            futures::future::ready(
-                head_matches(pr, branch) && (!how.base_repo_only || head_is_base_repo(pr, slug)),
-            )
-        })
         .try_collect()
         .await?;
-    Ok(newest_open_first(candidates))
+    let capped = scanned.len() >= how.scan;
+    let candidates = scanned
+        .into_iter()
+        .filter(|pr| {
+            head_matches(pr, branch) && (!how.base_repo_only || head_is_base_repo(pr, slug))
+        })
+        .collect();
+    Ok(BranchScan { pr: newest_open_first(candidates), capped })
 }
 
 /// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
