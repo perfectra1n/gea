@@ -666,6 +666,40 @@ pub async fn run_edit(
     steps.finish()
 }
 
+/// The fields of `pr edit`'s `PATCH` that come from the command line alone: the title and body
+/// (from the flags, or the editor), the base, and the maintainer-edit switch.
+fn text_fields(rt: &Runtime, args: &EditArgs, pr: &PullRequest) -> Result<Map<String, Value>> {
+    // Seeded with the current title and body, so `-e` opens what is there rather than a blank
+    // buffer — an editor that discards the existing description is a trap, not a convenience —
+    // and its first line is the title, as `-e` promises and `issue edit -e` does.
+    let title = args.title.as_deref().unwrap_or(&pr.title);
+    let supplied = args.body.resolve(rt, &support::editor_seed(title, &pr.body))?;
+    // After an editor session the buffer is the title and the whole description: its first line
+    // is the title over `--title`, which only seeded it, and a body deleted there is cleared
+    // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
+    // it, before anything is sent.
+    let (title, text) = if args.body.editor {
+        let (title, text) = supplied.edited()?;
+        (Some(title), Some(text))
+    } else {
+        (args.title.clone(), supplied.body)
+    };
+    let mut body = Map::new();
+    if let Some(title) = title {
+        body.insert("title".to_owned(), Value::String(title));
+    }
+    if let Some(text) = text {
+        body.insert("body".to_owned(), Value::String(text));
+    }
+    if let Some(base) = &args.base {
+        body.insert("base".to_owned(), Value::String(base.clone()));
+    }
+    if let Some(allow) = Switch::from_flags(args.maintainer_edit, args.no_maintainer_edit).get() {
+        body.insert("allow_maintainer_edit".to_owned(), Value::Bool(allow));
+    }
+    Ok(body)
+}
+
 /// `pr edit`'s work: resolve every flag, send the one `PATCH` and the review requests, and
 /// answer the pull request as it now is with the notes about the edit (a `--remove-label` naming
 /// a label that is not attached) and the steps after the `PATCH` (boards and dependencies), each
@@ -690,34 +724,7 @@ async fn edit(
     let links = args.depends.links();
     meta::check_links(&api, &found.slug, &links).await?;
 
-    // Seeded with the current title and body, so `-e` opens what is there rather than a blank
-    // buffer — an editor that discards the existing description is a trap, not a convenience —
-    // and its first line is the title, as `-e` promises and `issue edit -e` does.
-    let title = args.title.as_deref().unwrap_or(&found.pr.title);
-    let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
-    // After an editor session the buffer is the title and the whole description: its first line
-    // is the title over `--title`, which only seeded it, and a body deleted there is cleared
-    // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
-    // it, before anything is sent.
-    let (title, text) = if args.body.editor {
-        let (title, text) = supplied.edited()?;
-        (Some(title), Some(text))
-    } else {
-        (args.title.clone(), supplied.body)
-    };
-    let mut body = Map::new();
-    if let Some(title) = title {
-        body.insert("title".to_owned(), Value::String(title));
-    }
-    if let Some(text) = text {
-        body.insert("body".to_owned(), Value::String(text));
-    }
-    if let Some(base) = &args.base {
-        body.insert("base".to_owned(), Value::String(base.clone()));
-    }
-    if let Some(allow) = Switch::from_flags(args.maintainer_edit, args.no_maintainer_edit).get() {
-        body.insert("allow_maintainer_edit".to_owned(), Value::Bool(allow));
-    }
+    let mut body = text_fields(rt, args, &found.pr)?;
     // The milestone title, the label names and the `@me` assignees are three independent
     // read-only lookups made before the patch is sent, so they run at the same time.
     //
