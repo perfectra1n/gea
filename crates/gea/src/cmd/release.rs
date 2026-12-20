@@ -1066,14 +1066,12 @@ async fn upload_all(
                 // made for it, or it is a replace that stopped (partway, or on the quota) with
                 // files still to go, which the hint names.
                 let partly = matches!(e.kind(), ErrorKind::PartlyDone { .. });
+                let advised = quota_replace(run, replaces(existing, name), &e);
                 let more = i + 1 < paths.len();
-                if uploaded.is_empty()
-                    && !run.created
-                    && !((partly || quota_replace(run, &e)) && more)
-                {
+                if uploaded.is_empty() && !run.created && !((partly || advised) && more) {
                     return Err(e);
                 }
-                return Err(stopped(cx, release, &uploaded, &paths[i..], run, e)?);
+                return Err(stopped(cx, release, &uploaded, &paths[i..], run, advised, e)?);
             }
         }
     }
@@ -1083,9 +1081,17 @@ async fn upload_all(
     }
 }
 
-/// Whether `e` is a `--clobber` replace stopped by the quota: its own hint covers that file.
-fn quota_replace(run: Run, e: &Error) -> bool {
-    run.clobber && matches!(e.kind(), ErrorKind::QuotaExceeded { .. })
+/// Whether the asset `name` would replace any of `existing`: under `--clobber`, its upload is a
+/// replace.
+fn replaces(existing: &[Attachment], name: &str) -> bool {
+    existing.iter().any(|a| same_asset_name(&a.name, name))
+}
+
+/// Whether `e` stopped a `--clobber` replace (`replacing`: the file had an asset of its name) on
+/// the quota: that replace's own hint covers the file. A new file in a `--clobber` run is an
+/// upload like any other, and gets no such hint.
+fn quota_replace(run: Run, replacing: bool, e: &Error) -> bool {
+    run.clobber && replacing && matches!(e.kind(), ErrorKind::QuotaExceeded { .. })
 }
 
 /// A run of uploads that stopped at `rest[0]` with `e`, after the release was made (`run`) or
@@ -1095,13 +1101,15 @@ fn quota_replace(run: Run, e: &Error) -> bool {
 /// remedy), with a hint saying what is done and the command that uploads the rest. When `e` is
 /// itself partly done (a `--clobber` replace that stopped after its upload), the two merge into
 /// one [`ErrorKind::PartlyDone`]: its steps and retries are kept, and the re-upload covers only
-/// the files after it.
+/// the files after it. `advised` says `rest[0]` was a replace the quota stopped, whose own hint
+/// already covers it ([`quota_replace`]), so the re-upload starts after it too.
 fn stopped(
     cx: &Cx,
     release: &Release,
     uploaded: &[Attachment],
     rest: &[PathBuf],
     run: Run,
+    advised: bool,
     e: Error,
 ) -> Result<Error> {
     let tag = &release.tag_name;
@@ -1140,7 +1148,7 @@ fn stopped(
     }
     // A 413 on a `--clobber` replace carries its own advice for that file (the quota hint);
     // re-running it with the rest would only meet the same 413, so the rest starts after it.
-    let (files, which) = if quota_replace(run, &e) {
+    let (files, which) = if advised {
         (rest.get(1..).unwrap_or_default(), "the files after it")
     } else {
         (rest, "the rest")
@@ -1785,6 +1793,46 @@ mod tests {
             "{hint}"
         );
         assert!(hint.contains("both must fit"), "the file's own quota advice stays: {hint}");
+    }
+
+    /// Bug this prevents: a `--clobber` run stopping on a 413 at a file that replaced nothing
+    /// leaving that file out of the command for the rest, as if a replace's own advice covered
+    /// it. Only a replace's file is skipped; a new file is in the retry.
+    #[tokio::test]
+    async fn a_quota_stop_on_a_new_file_in_a_clobber_run_retries_that_file() {
+        let fake = Arc::new(by_tag().on_sequence(
+            method!("POST"),
+            ASSETS,
+            Vec::from([
+                Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                Canned::json(413, r#"{"message":"quota exceeded"}"#),
+            ]),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin", "c.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: true,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::QuotaExceeded { .. }), "{:?}", e.kind());
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        let retry = hint.split('`').nth(1).unwrap_or_default();
+        assert!(hint.contains("upload the rest with `"), "{hint}");
+        assert!(retry.contains("b.bin") && retry.contains("c.bin"), "{hint}");
+        assert!(!retry.contains("a.bin"), "{hint}");
     }
 
     /// Bug this prevents: a 413 that is a size limit (a proxy's, or Gitea's attachment size)
