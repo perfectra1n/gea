@@ -892,21 +892,24 @@ impl Hosts {
             }
             InstanceKey::ClientCert => {
                 let path = pem()?;
-                // Checked alone: a saved `client_key` belonged to the old certificate, so it is
-                // cleared rather than tried against the new one. A file holding the key too
+                // The certificate already stored keeps its key, and is checked with it. Another
+                // is checked alone: a saved `client_key` belonged to the old certificate, so it
+                // is cleared rather than tried against the new one. A file holding the key too
                 // must hold a usable pair; one holding only the certificate waits for
                 // `client_key`, which checks the pair.
-                let with_key = std::fs::read(path.as_path()).is_ok_and(|b| holds_private_key(&b));
-                if with_key {
-                    load_identity(path.as_path(), None)
-                        .map_err(|(_, why)| refuse(k, &path, why))?;
-                } else {
-                    load_roots(path.as_path()).map_err(|why| refuse(k, &path, why))?;
-                }
-                settings.client_cert = Some(path);
-                if settings.client_key.take().is_some() {
+                let same = settings.client_cert.as_ref() == Some(&path);
+                if !same && settings.client_key.take().is_some() {
                     cleared.push(InstanceKey::ClientKey);
                 }
+                let with_key = std::fs::read(path.as_path()).is_ok_and(|b| holds_private_key(&b));
+                let key = settings.client_key.as_ref().map(PemPath::as_path);
+                let checked = if key.is_some() || with_key {
+                    load_identity(path.as_path(), key).map(drop).map_err(|(_, why)| why)
+                } else {
+                    load_roots(path.as_path()).map(drop)
+                };
+                checked.map_err(|why| refuse(k, &path, why))?;
+                settings.client_cert = Some(path);
             }
             InstanceKey::ClientKey => {
                 let Some(cert) = settings.client_cert.clone() else {
@@ -2358,6 +2361,12 @@ kind = "pat"
         let cleared =
             h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
         assert!(cleared.is_empty());
+        // The certificate already stored, named again: its key still belongs to it, and stays.
+        h.instance_set(&key, InstanceKey::ClientKey, "client.key", tls_fixtures()).unwrap();
+        let cleared =
+            h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        assert!(cleared.is_empty());
+        assert!(h.instance_get(&key, InstanceKey::ClientKey).is_some());
     }
 
     #[test]

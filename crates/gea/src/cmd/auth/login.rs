@@ -199,10 +199,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     // The connection flags apply to the verifying request too, so they are on the entry before
     // any client is built; like everything else here, they reach disk only on success.
-    apply_settings(&mut setup, &key, args)?;
+    let cleared = apply_settings(&mut setup, &key, args)?;
     let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
     let target = Target { key: key.clone(), url, settings_url, interactive, connection };
     let outcome = login_with(globals, args, setup, term, target);
+    if outcome.is_ok() {
+        // Said once the settings are saved, as `config set` says it.
+        crate::cmd::config::say_cleared(&key, InstanceKey::ClientCert, &cleared);
+    }
     if outcome.is_ok() && globals.insecure_skip_tls_verify && args.ca_file.is_none() {
         // Never persisted by the flag: a one-off relaxation must not become a permanent one.
         support::note(
@@ -418,14 +422,16 @@ struct Minted<'a> {
 
 /// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
 /// way `gea config set` validates them. A login without them keeps what the host has; a new
-/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate.
-fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<()> {
+/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate, unless
+/// `--client-key` names the new one's. Returns the settings dropped that way, to be said.
+fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<InstanceKey>> {
     let cwd = std::env::current_dir()?;
     let text = |flag: &str, p: &Path| {
         p.to_str().map(str::to_owned).ok_or_else(|| {
             support::usage(format!("{flag} {}: the path is not valid UTF-8", p.display()))
         })
     };
+    let mut cleared = Vec::new();
     if let Some(ca) = &args.ca_file {
         setup.hosts.instance_set(key, InstanceKey::CaFile, &text("--ca-file", ca)?, &cwd)?;
     }
@@ -433,10 +439,12 @@ fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<()> {
         // A new certificate clears a stored key, which belonged to the old one; the
         // certificate alone may lack the key, and the pair is checked when the key is set.
         let cert = text("--client-cert", cert)?;
-        setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
+        cleared = setup.hosts.instance_set(key, InstanceKey::ClientCert, &cert, &cwd)?;
         if let Some(k) = &args.client_key {
             let k = text("--client-key", k)?;
             setup.hosts.instance_set(key, InstanceKey::ClientKey, &k, &cwd)?;
+            // The old key was replaced, not left unset: nothing to say.
+            cleared.retain(|c| *c != InstanceKey::ClientKey);
         }
     }
     for header in &args.headers {
@@ -444,7 +452,7 @@ fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<()> {
             entry.settings.headers.set(header.clone());
         }
     }
-    Ok(())
+    Ok(cleared)
 }
 
 /// `--host`, or the question when one may be asked.

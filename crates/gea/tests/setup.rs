@@ -1024,6 +1024,66 @@ fn a_new_client_cert_replaces_the_pair_and_says_the_old_key_was_cleared() {
     assert!(text.contains("server.key") && !text.contains("client.key"), "{text}");
 }
 
+/// A loopback instance answering every request with `GET /user`'s reply for `login`: enough
+/// for `auth login --with-token` to verify a token and save. Detached: every test is its own
+/// process under nextest, and the thread dies with it.
+fn user_stub(login: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = format!(r#"{{"id":1,"login":"{login}"}}"#);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+/// Bug this prevents: `auth login --client-cert` clearing the old certificate's `client_key`
+/// without a word, where `config set client_cert` says so; or clearing it when the certificate
+/// named is the one already stored, which the key still belongs to.
+#[test]
+fn a_login_with_a_new_client_cert_says_the_old_key_was_cleared() {
+    let dir = tmp();
+    let host = user_stub("tester");
+    let pem = |f: &str| tls_fixture(f).to_str().unwrap().to_owned();
+    let login = |cert: &str, key: Option<&str>| {
+        let mut c = cmd(dir.path());
+        c.args(["auth", "login", "--host", &host, "--with-token", "--client-cert", cert]);
+        if let Some(k) = key {
+            c.args(["--client-key", k]);
+        }
+        c.write_stdin("tok\n").assert().success()
+    };
+    login(&pem("client.pem"), Some(&pem("client.key")))
+        .stderr(contains("client_key cleared").not());
+    // The same certificate again: its key still belongs to it, and stays.
+    login(&pem("client.pem"), None).stderr(contains("client_key cleared").not());
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(text.contains("client.key"), "{text}");
+    // Another certificate, holding its own key: the old key goes, said as `config set` says it.
+    let both = dir.path().join("both.pem");
+    let read = |f: &str| std::fs::read_to_string(tls_fixture(f)).unwrap();
+    std::fs::write(&both, read("server.pem") + &read("server.key")).unwrap();
+    login(both.to_str().unwrap(), None).stderr(contains("client_key cleared"));
+    let text = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!text.contains("client.key"), "{text}");
+}
+
 /// Bug this prevents: a login that failed leaving its connection flags behind in hosts.toml, or
 /// a bad file accepted and only failing the next command.
 #[test]

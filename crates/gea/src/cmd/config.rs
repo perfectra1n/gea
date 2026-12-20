@@ -384,17 +384,22 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
             if k == InstanceKey::CaFile {
                 support::warn(&gitea_core::context::git::GitTls::ca_file_note(host.as_str()));
             }
-            // A new `client_cert` takes the old one's `client_key` with it: said on stderr
-            // always, since a script that set the pair must learn half of it is gone.
-            for gone in cleared {
-                support::warn(&format!(
-                    "note: {gone} cleared for {host}: it belonged to the old {k}; set the new \
-                     one's if it is not inside {k}"
-                ));
-            }
+            say_cleared(&host, k, &cleared);
         }
     }
     Ok(())
+}
+
+/// Say each setting setting `k` cleared for `host`: a new `client_cert` takes the old one's
+/// `client_key` with it. On stderr always, since a script that set the pair must learn half of
+/// it is gone. The one wording, for `config set` and `auth login --client-cert`.
+pub(crate) fn say_cleared(host: &HostKey, k: InstanceKey, cleared: &[InstanceKey]) {
+    for gone in cleared {
+        support::warn(&format!(
+            "note: {gone} cleared for {host}: it belonged to the old {k}; set the new one's if \
+             it is not inside {k}"
+        ));
+    }
 }
 
 fn unset(globals: &GlobalOpts, args: &UnsetArgs) -> Result<()> {
