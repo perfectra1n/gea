@@ -122,6 +122,8 @@ both. The reply joins that comment's thread. With --resolve, the thread is resol
   gea pr reply --to 123 -b 'fixed in 4f2e1c9'
   gea pr reply 42 --to 123 --resolve -b 'renamed, as suggested'
   gea pr reply https://git.example.org/o/r/pulls/42#issuecomment-123 -F reply.md")]
+// No title here: the editor buffer is the body whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
 pub struct ReplyArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
     // As typed: a comment URL is read from the text itself, and only the masked form is kept.

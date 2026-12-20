@@ -191,6 +191,8 @@ Use -b for text, -F for a file (- for stdin), or -e to open an editor.
   gea pr comment -b 'rebased onto main'
   gea pr comment 42 -F notes.md
   gea pr comment 42 -e")]
+// No title here: the editor buffer is the body whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
 pub struct CommentArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]

@@ -65,7 +65,8 @@ pub mod size;
 pub mod testing;
 pub mod web;
 
-pub use editor::{BodyOpts, TitleBody, editor_seed, read_flagged, read_source, split_editor_text};
+pub use editor::{
+    BodyOpts, TitleBody, WHOLE_BUFFER_HELP, editor_seed, read_flagged, read_source, split_editor_text};
 pub use emit::{Emit, FieldTable, Prepared, Shown, Sink};
 pub use interact::{Action, Ext, Interact, can_prompt, confirm, may_prompt, open_url};
 pub use page::{

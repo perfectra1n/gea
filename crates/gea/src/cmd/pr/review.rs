@@ -48,6 +48,8 @@ Both can be repeated. With inline comments and no verdict, the review is a comme
   gea pr review --approve -F -
   gea pr review --line src/lex.rs:42='CRLF is dropped here' --line src/lex.rs:57='and here'
   gea pr review -r -b 'see inline' --old-line README.md:3='why remove this?'")]
+// No title here: the editor buffer is the body whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]

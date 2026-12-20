@@ -93,6 +93,10 @@ pub fn read_flagged(flag: &str, path: &str, stdin: &mut dyn Read) -> Result<Stri
     std::fs::read_to_string(path).map_err(|e| usage(format!("{flag} {path}: {e}")))
 }
 
+/// `-e`'s help on a command with no title, whose editor buffer is the body whole (a comment, a
+/// review, a reply): [`BodyOpts`]' own help says the first line becomes a title.
+pub const WHOLE_BUFFER_HELP: &str = "Open the editor; the whole buffer is the body";
+
 /// `-b/--body`, `-F/--body-file`, `-e/--editor` — the three ways to supply prose.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct BodyOpts {

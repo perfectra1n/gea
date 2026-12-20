@@ -204,6 +204,33 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 #[cfg(test)]
+mod editor_help {
+    use clap::CommandFactory;
+
+    use crate::cli::Cli;
+
+    fn editor_help(leaf: &str) -> String {
+        let root = Cli::command();
+        let pr = root.find_subcommand("pr").expect("pr");
+        let cmd = pr.find_subcommand(leaf).unwrap_or_else(|| panic!("pr {leaf}"));
+        let arg = cmd.get_arguments().find(|a| a.get_id() == "editor").expect("-e");
+        arg.get_help().map(ToString::to_string).unwrap_or_default()
+    }
+
+    /// Bug this prevents: `pr comment -e` (and `review -e`, `reply -e`) saying the editor's first
+    /// line becomes a title these commands do not have; the whole buffer is their body.
+    #[test]
+    fn e_says_what_the_buffer_becomes() {
+        for leaf in ["comment", "review", "reply"] {
+            assert_eq!(editor_help(leaf), crate::cmd::support::WHOLE_BUFFER_HELP, "pr {leaf}");
+        }
+        for leaf in ["create", "edit"] {
+            assert!(editor_help(leaf).contains("first line becomes the title"), "pr {leaf}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod output_contract {
     use std::sync::Arc;
 
