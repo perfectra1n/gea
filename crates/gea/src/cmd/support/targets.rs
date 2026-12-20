@@ -10,11 +10,11 @@
 //! 3. **Act on each in order** ([`Plan::run`]). A failure does not stop the rest, because they
 //!    were all checked and each is independent; it is listed once, with its reason, in the error
 //!    at the end (step 5), not on stderr as it happens as well. A failure every later target
-//!    would meet too ([`Error::stops_a_batch`]: the token refused, a 403, the instance not
-//!    reached or failing)
-//!    stops the batch instead: what was done is printed, the failures before it and the targets
-//!    not tried are said on stderr, and that error is the command's answer, under its own exit
-//!    code.
+//!    would meet too ([`Error::stops_a_batch`]: the token refused, the instance not reached, a
+//!    gateway before it failing, the rate limit) stops the batch instead. A 403 or a plain 500
+//!    does not: either can be about the one object a target named. When it stops, what was
+//!    done is printed, the failures before it and the targets not tried are said on stderr, and
+//!    that error is the command's answer, under its own exit code.
 //!    A write that a dry run withheld counts as done: it is what the preview asked for.
 //! 4. **Print one document**: under `--json`, `--jq`, `--template` or `--csv`, what each target
 //!    printed is printed once the last is done, as **one array**, in order, through the same
@@ -585,34 +585,63 @@ mod tests {
         assert_eq!(lines[1], "not tried: 4, which would fail the same way as 3");
     }
 
-    /// Bug this prevents: a 403 for the caller's role, or the server or a gateway failing, on
-    /// the first of three targets sending the other two to meet it too, and the command exiting
-    /// 1 instead of that error's own code. Each stops the batch, as a refused token does.
-    #[tokio::test]
-    async fn a_refusal_or_a_failing_server_stops_the_rest() {
-        for (status, body, exit) in [
-            (403, r#"{"message":"you are not allowed to delete issues"}"#, 1),
-            (500, "{}", 7),
-            (502, "bad gateway", 7),
-            (503, "{}", 7),
-        ] {
-            let mut fake = testing::transport();
-            for n in 1..=3 {
-                let path = format!("{ISSUE}/{n}");
-                let delete = if n == 1 { Canned::json(status, body) } else { testing::empty() };
-                fake =
-                    testing::on(testing::on(fake, "GET", &path, issue(n)), "DELETE", &path, delete);
-            }
-            let fake = Arc::new(fake);
-            let api = testing::api(fake.clone());
-            let (mut emit, buf) =
-                testing::buffered(&GlobalOpts::default(), FieldTable::Ignored, &testing::term());
-            let (result, lines) = delete(&api, &numbers(&[1, 2, 3]), &mut emit).await;
+    /// Deleting issue 1 answering `status` with `body`, and issues 2 and 3 deleted: what a
+    /// three-target `issue delete` sends, prints, says and answers.
+    async fn first_of_three_answers(
+        status: u16,
+        body: &str,
+    ) -> (Arc<FakeTransport>, Result<()>, String, Vec<String>) {
+        let mut fake = testing::transport();
+        for n in 1..=3 {
+            let path = format!("{ISSUE}/{n}");
+            let delete = if n == 1 { Canned::json(status, body) } else { testing::empty() };
+            fake = testing::on(testing::on(fake, "GET", &path, issue(n)), "DELETE", &path, delete);
+        }
+        let fake = Arc::new(fake);
+        let api = testing::api(fake.clone());
+        let (mut emit, buf) =
+            testing::buffered(&GlobalOpts::default(), FieldTable::Ignored, &testing::term());
+        let (result, lines) = delete(&api, &numbers(&[1, 2, 3]), &mut emit).await;
+        (fake, result, buf.text(), lines)
+    }
 
+    /// Bug this prevents: a 403 or a 500 on one of several targets leaving the rest undone.
+    /// Either can be about that one object (an issue the caller may not delete, one the server
+    /// cannot handle), so the next target is tried, and the failure is listed in the error at
+    /// the end, under its own exit code.
+    #[tokio::test]
+    async fn a_403_or_a_500_on_one_target_goes_on_to_the_rest() {
+        for (status, body, exit) in
+            [(403, r#"{"message":"you are not allowed to delete this issue"}"#, 1), (500, "{}", 7)]
+        {
+            let (fake, result, printed, lines) = first_of_three_answers(status, body).await;
             let e = result.unwrap_err();
             assert_eq!(e.exit_code(), exit, "{status}: {e:?}");
+            let ErrorKind::TargetsFailed { failed, total, .. } = e.kind() else {
+                panic!("{status}: {e:?}")
+            };
+            assert_eq!(*total, 3, "{status}");
+            assert_eq!(failed.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["1"]);
+            assert_eq!(deletes(&fake).len(), 3, "{status}: {:?}", deletes(&fake));
+            assert_eq!(
+                printed, "Deleted issue #2 (issue 2)\nDeleted issue #3 (issue 3)\n",
+                "{status}"
+            );
+            assert_eq!(lines, Vec::<String>::new(), "{status}");
+        }
+    }
+
+    /// Bug this prevents: a gateway failing before the instance (502, 503, 504) on the first of
+    /// three targets sending the other two to meet it too, and the command exiting 1 instead of
+    /// that error's own code. It stops the batch, as a refused token does.
+    #[tokio::test]
+    async fn a_gateway_failing_stops_the_rest() {
+        for (status, body) in [(502, "bad gateway"), (503, "{}"), (504, "gateway timeout")] {
+            let (fake, result, printed, lines) = first_of_three_answers(status, body).await;
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 7, "{status}: {e:?}");
             assert_eq!(deletes(&fake).len(), 1, "{status}: {:?}", deletes(&fake));
-            assert_eq!(buf.text(), "", "{status}");
+            assert_eq!(printed, "", "{status}");
             assert_eq!(lines, ["not tried: 2, 3, which would fail the same way as 1"], "{status}");
         }
     }

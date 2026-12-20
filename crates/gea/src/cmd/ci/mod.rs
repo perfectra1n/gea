@@ -481,7 +481,7 @@ pub(crate) struct Reruns {
     /// The runs whose failed jobs were rerun.
     pub reran: usize,
     /// What stopped the loop: a failure no other run would fare better against
-    /// ([`Error::stops_a_batch`]), after the reruns before it.
+    /// ([`stops_the_reruns`]), after the reruns before it.
     stopped: Option<Error>,
     /// How many failed runs were tried.
     tried: usize,
@@ -542,6 +542,24 @@ impl Reruns {
     }
 }
 
+/// Whether a failed rerun stops the reruns after it: what stops any batch
+/// ([`Error::stops_a_batch`]), and also a 403 and every 5xx.
+///
+/// Stricter than the target executor's rule on purpose. There a 403 or a 500 can be about the
+/// one object a target named, so the next target is tried. Here every request is the same
+/// rerun route on the same repository: the permission to rerun is the repository's, not one
+/// run's, so a 403 for one run is a 403 for all of them, and a server failing to rerun one run
+/// is failing on the route every other run would take.
+fn stops_the_reruns(e: &Error) -> bool {
+    e.stops_a_batch()
+        || matches!(
+            e.kind(),
+            ErrorKind::Forbidden { .. }
+                | ErrorKind::ServerError { .. }
+                | ErrorKind::UnexpectedStatus { status: 403 | 500..=599, .. }
+        )
+}
+
 /// Rerun the failed jobs of every failed run in `selected`, saying so for each as it goes.
 ///
 /// Only a [`Verdict::Failed`] run is rerun. A run that passed or
@@ -549,7 +567,7 @@ impl Reruns {
 /// Gitea refuses one that has not finished. Nor is one whose conclusion cannot be read: it
 /// counts as failed for the exit code, but there is no failed job in it to rerun, so it is
 /// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A failure that
-/// every run would meet alike ([`Error::stops_a_batch`]: a token refused or short of a scope,
+/// every run would meet alike ([`stops_the_reruns`]: a token refused or short of a scope,
 /// a 403, the connection gone, the server failing, the rate limit) stops the loop and is [`Reruns::into_result`]'s answer,
 /// with the reruns before it still counted, and the refusals before it and the runs not tried
 /// said through `say` as the target executor says them; any other refusal is about that run, so
@@ -592,7 +610,7 @@ pub(crate) async fn rerun_failed(
             Err(e) if gitea_core::dry_run::withheld(&e) => {
                 reruns.withheld = reruns.withheld.or(Some(e));
             }
-            Err(e) if e.stops_a_batch() => {
+            Err(e) if stops_the_reruns(&e) => {
                 let before: Vec<(String, StepFailure)> =
                     reruns.refused.iter().map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
                 let rest: Vec<String> = failing[i + 1..]

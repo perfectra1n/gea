@@ -1173,17 +1173,21 @@ fn ci_status_advice_explains_a_run_it_cannot_read_instead_of_a_rerun() {
 
 /// Bug this prevents: a refused token, a missing permission, a rate limit or a failing server
 /// on the first rerun reported once per failed run, each request sent anyway against a server
-/// that had already said no to all of them. What every run would meet alike
-/// (`Error::stops_a_batch`) is the command's answer at once; the server refusing that one run
-/// moves the loop on to the next.
+/// that had already said no to all of them. What every run would meet alike (`stops_the_reruns`,
+/// which unlike several targets counts a 403 and every 5xx) is the command's answer at once;
+/// the server refusing that one run moves the loop on to the next.
 #[tokio::test]
 async fn an_auth_failure_stops_the_reruns_at_once() {
     for (status, body) in [
         (401, r#"{"message":"token is required"}"#),
         (403, r#"{"message":"forbidden"}"#),
         (429, r#"{"message":"slow down"}"#),
+        // Unlike several targets, a 403 and every 5xx stop the reruns too: a rerun permission
+        // is the repository's, not one run's, and the next run would meet the same server.
         (500, "{}"),
+        (501, "{}"),
         (502, "bad gateway"),
+        (504, "gateway timeout"),
     ] {
         let fake = on(
             testing::transport(),
