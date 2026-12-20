@@ -565,6 +565,26 @@ mod tests {
         )
     }
 
+    /// `gea mirror delete .. --yes` sent `DELETE repos/o/r/push_mirrors/..`, which a URL parser
+    /// reads as `DELETE repos/o/r`: the repository itself. Every spelling of a dot segment is a
+    /// usage error, and nothing reaches the wire.
+    #[test]
+    fn deleting_a_mirror_named_dot_dot_sends_nothing() {
+        for name in ["..", ".", "%2e%2e", ".%2E"] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
+            let argv = ["mirror", "delete", name, "--yes", "-R", "them/proj"];
+            let e = crate::cmd::support::testing::run_argv(
+                &argv,
+                fake.clone(),
+                crate::cmd::support::testing::checkout,
+            )
+            .expect_err("a dot segment");
+            assert_eq!(e.exit_code(), 2, "{name}: {e}");
+            assert!(e.to_string().contains(&format!("{name:?}")), "{name}: {e}");
+            assert!(fake.calls().is_empty(), "{name}: {:?}", fake.calls());
+        }
+    }
+
     /// Bug this prevents: `sync` deciding which endpoints apply from two *serial* reads, and then
     /// — having overlapped them — a failing push-mirror listing aborting the whole command.
     /// A non-`Ok` first item is "no push mirrors", which is how an instance with push mirroring

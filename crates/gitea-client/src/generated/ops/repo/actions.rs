@@ -19,8 +19,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/approve",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("write:repository");
@@ -37,8 +37,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/cancel",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("write:repository");
@@ -56,9 +56,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -74,8 +74,8 @@ impl super::Repo<'_> {
     ) -> Result<::serde_json::Value> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runners/registration-token",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository");
         self.client.value(req).await
@@ -86,9 +86,9 @@ impl super::Repo<'_> {
     pub async fn delete_repo_runner(&self, owner: &str, repo: &str, runner_id: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/runners/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(runner_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(runner_id)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -104,9 +104,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/secrets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(secretname)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(secretname)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -122,9 +122,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -143,8 +143,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/force-cancel",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("write:repository");
@@ -161,9 +161,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ActionRunner> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runners/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(runner_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(runner_id)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -180,8 +180,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runners",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );
@@ -198,9 +198,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ActionVariable> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -222,18 +222,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::GetRepoVariablesListQuery,
     ) -> ItemStream<gitea_model::ActionVariable> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/variables",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get repo-level variables list
     ///
@@ -253,8 +251,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/variables",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -273,8 +271,8 @@ impl super::Repo<'_> {
     ) -> Result<(Mime, ByteStream)> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}/logs",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("read:repository")
@@ -298,18 +296,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListActionsSecretsQuery,
     ) -> ItemStream<gitea_model::Secret> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/secrets",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repo's actions secrets
     ///
@@ -329,8 +325,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/actions/secrets",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -350,9 +346,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ActionRunner> {
         let req = Request::patch(format!(
             "/repos/{}/{}/actions/runners/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(runner_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(runner_id)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -370,9 +366,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/secrets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(secretname)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(secretname)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -390,9 +386,9 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/variables/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(variablename)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(variablename)?
         ))
         .scope("write:repository")
         .json_body(body)?;

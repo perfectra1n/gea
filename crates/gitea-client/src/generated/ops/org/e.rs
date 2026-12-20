@@ -16,7 +16,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::EditOrgOption,
     ) -> Result<gitea_model::Organization> {
-        let req = Request::patch(format!("/orgs/{}", encode::seg(org)))
+        let req = Request::patch(format!("/orgs/{}", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -30,7 +30,7 @@ impl super::Org<'_> {
         id: i64,
         body: &gitea_model::EditHookOption,
     ) -> Result<gitea_model::Hook> {
-        let req = Request::patch(format!("/orgs/{}/hooks/{}", encode::seg(org), id))
+        let req = Request::patch(format!("/orgs/{}/hooks/{}", encode::seg(org)?, id))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -44,7 +44,7 @@ impl super::Org<'_> {
         id: i64,
         body: &gitea_model::EditLabelOption,
     ) -> Result<gitea_model::Label> {
-        let req = Request::patch(format!("/orgs/{}/labels/{}", encode::seg(org), id))
+        let req = Request::patch(format!("/orgs/{}/labels/{}", encode::seg(org)?, id))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await

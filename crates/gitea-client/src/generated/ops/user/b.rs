@@ -17,7 +17,7 @@ impl super::User<'_> {
         query: &crate::query::UserBlockUserQuery,
     ) -> Result<()> {
         let req = query.apply(
-            Request::put(format!("/user/blocks/{}", encode::seg(username))).scope("write:user"),
+            Request::put(format!("/user/blocks/{}", encode::seg(username)?)).scope("write:user"),
         );
         self.client.empty(req).await
     }

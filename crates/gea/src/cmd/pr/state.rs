@@ -430,8 +430,12 @@ async fn edit(
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.
 async fn patch(rt: &Runtime, slug: &RepoSlug, index: i64, body: Value) -> Result<PullRequest> {
-    let path =
-        format!("/repos/{}/{}/pulls/{}", encode::seg(&slug.owner), encode::seg(&slug.name), index);
+    let path = format!(
+        "/repos/{}/{}/pulls/{}",
+        encode::seg(&slug.owner)?,
+        encode::seg(&slug.name)?,
+        index
+    );
     rt.trace(&format!("PATCH {path} {body}"));
     rt.client().json(Request::patch(path).json_body(&body)?).await
 }

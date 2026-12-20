@@ -31,8 +31,8 @@ impl<'a> Job<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/jobs",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );
@@ -44,8 +44,8 @@ impl<'a> Job<'a> {
     pub async fn logs(&self, owner: &str, repo: &str, job_id: i32) -> Result<(Mime, ByteStream)> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/jobs/{}/logs",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             job_id
         ))
         .scope("read:repository")
@@ -63,9 +63,9 @@ impl<'a> Job<'a> {
     ) -> Result<gitea_model::ActionWorkflowJob> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/jobs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(job_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(job_id)?
         ))
         .scope("read:repository");
         self.client.json(req).await

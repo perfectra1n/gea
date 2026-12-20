@@ -981,6 +981,9 @@ async fn web_get(cx: &Cx, url: &str) -> Result<(String, gitea_core::http::ByteSt
             "{url} is outside {base}. Download this external attachment separately; gea will not send your token to another host."
         ))
     })?;
+    // The server wrote this URL. A dot segment in it would climb past the web root — on a
+    // subpath install, to another application on the host — with this instance's token.
+    gitea_core::http::encode::refuse_dots(rest.split(['?', '#']).next().unwrap_or_default())?;
     let rest = if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
     let req = Request::get(format!("/../..{rest}")).accept(Accept::Any);
     cx.trace(&format!("GET {base}{rest}"));

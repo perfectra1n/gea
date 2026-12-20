@@ -514,7 +514,7 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
                 )));
             }
         };
-        out.push_str(&encode::seg(&value));
+        out.push_str(&encode::seg(&value)?);
         rest = &rest[close + 1..];
     }
     out.push_str(rest);
@@ -622,6 +622,26 @@ mod tests {
         // A query may carry a URL as a value; the path is what must not be one.
         for path in ["user", "/user", "repos/o/r/issues?next=https://h/x"] {
             refuse_a_url(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+    }
+
+    /// A placeholder filled with a dot segment would climb out of the route the user wrote:
+    /// `repos/{owner}/{repo}` with a repository spelled `%2e%2e` is `repos/o/..`, which is
+    /// `repos`. It is refused before anything is sent, as a usage error.
+    #[test]
+    fn a_placeholder_filled_with_a_dot_segment_sends_nothing() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::{Canned, FakeTransport};
+        use std::sync::Arc;
+
+        for repo in ["o/%2e%2e", "o/%2E.", "%2e/r"] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
+            let argv = ["api", "-X", "DELETE", "repos/{owner}/{repo}", "-R", repo];
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout)
+                .expect_err("a dot segment");
+            assert_eq!(e.exit_code(), 2, "{repo}: {e}");
+            assert!(e.to_string().contains("request path"), "{repo}: {e}");
+            assert!(fake.calls().is_empty(), "{repo}: {:?}", fake.calls());
         }
     }
 

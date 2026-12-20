@@ -12,7 +12,7 @@ impl super::Org<'_> {
     ///
     /// `DELETE /teams/{id}/members/{username}` — needs the `write:organization` token scope.
     pub async fn remove_team_member(&self, id: i64, username: &str) -> Result<()> {
-        let req = Request::delete(format!("/teams/{}/members/{}", id, encode::seg(username)))
+        let req = Request::delete(format!("/teams/{}/members/{}", id, encode::seg(username)?))
             .scope("write:organization");
         self.client.empty(req).await
     }
@@ -24,8 +24,8 @@ impl super::Org<'_> {
         let req = Request::delete(format!(
             "/teams/{}/repos/{}/{}",
             id,
-            encode::seg(org),
-            encode::seg(repo)
+            encode::seg(org)?,
+            encode::seg(repo)?
         ))
         .scope("write:organization");
         self.client.empty(req).await
@@ -34,7 +34,7 @@ impl super::Org<'_> {
     ///
     /// `POST /orgs/{org}/rename` — needs the `write:organization` token scope.
     pub async fn rename_org(&self, org: &str, body: &gitea_model::RenameOrgOption) -> Result<()> {
-        let req = Request::post(format!("/orgs/{}/rename", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/rename", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.empty(req).await

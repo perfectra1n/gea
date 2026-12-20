@@ -25,9 +25,9 @@ impl<'a> Artifact<'a> {
     pub async fn delete(&self, owner: &str, repo: &str, artifact_id: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/artifacts/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(artifact_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(artifact_id)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -43,9 +43,9 @@ impl<'a> Artifact<'a> {
     ) -> Result<(Mime, ByteStream)> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/artifacts/{}/zip",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(artifact_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(artifact_id)?
         ))
         .scope("read:repository")
         .accept(Accept::Any);
@@ -63,8 +63,8 @@ impl<'a> Artifact<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/artifacts",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );
@@ -81,9 +81,9 @@ impl<'a> Artifact<'a> {
     ) -> Result<gitea_model::ActionArtifact> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/artifacts/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(artifact_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(artifact_id)?
         ))
         .scope("read:repository");
         self.client.json(req).await

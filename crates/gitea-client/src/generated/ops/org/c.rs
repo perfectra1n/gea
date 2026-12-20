@@ -14,8 +14,8 @@ impl super::Org<'_> {
     pub async fn conceal_member(&self, org: &str, username: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/orgs/{}/public_members/{}",
-            encode::seg(org),
-            encode::seg(username)
+            encode::seg(org)?,
+            encode::seg(username)?
         ))
         .scope("write:organization");
         self.client.empty(req).await
@@ -38,7 +38,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::CreateHookOption,
     ) -> Result<gitea_model::Hook> {
-        let req = Request::post(format!("/orgs/{}/hooks", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/hooks", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -51,7 +51,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::CreateLabelOption,
     ) -> Result<gitea_model::Label> {
-        let req = Request::post(format!("/orgs/{}/labels", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/labels", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -64,7 +64,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::CreateRepoOption,
     ) -> Result<gitea_model::Repository> {
-        let req = Request::post(format!("/orgs/{}/repos", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/repos", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -80,7 +80,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::CreateRepoOption,
     ) -> Result<gitea_model::Repository> {
-        let req = Request::post(format!("/org/{}/repos", encode::seg(org)))
+        let req = Request::post(format!("/org/{}/repos", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -96,8 +96,8 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/orgs/{}/actions/variables/{}",
-            encode::seg(org),
-            encode::seg(variablename)
+            encode::seg(org)?,
+            encode::seg(variablename)?
         ))
         .scope("write:organization")
         .json_body(body)?;
@@ -107,9 +107,11 @@ impl super::Org<'_> {
     ///
     /// `POST /orgs/{org}/actions/runners/registration-token` — needs the `write:organization` token scope.
     pub async fn create_runner_registration_token(&self, org: &str) -> Result<::serde_json::Value> {
-        let req =
-            Request::post(format!("/orgs/{}/actions/runners/registration-token", encode::seg(org)))
-                .scope("write:organization");
+        let req = Request::post(format!(
+            "/orgs/{}/actions/runners/registration-token",
+            encode::seg(org)?
+        ))
+        .scope("write:organization");
         self.client.value(req).await
     }
     /// Create a team
@@ -120,7 +122,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::CreateTeamOption,
     ) -> Result<gitea_model::Team> {
-        let req = Request::post(format!("/orgs/{}/teams", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/teams", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await

@@ -185,7 +185,8 @@ pub fn run_argv(
             crate::cli::start(&mut globals, &parsed.leaf_path(), parsed.leaf()).and_then(|()| {
                 match &parsed.cli.command {
                     Cmd::Porcelain(p) => p.run(&globals),
-                    Cmd::Api(_) | Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                    Cmd::Api(args) => crate::api::run(&globals, args, parsed.leaf()),
+                    Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
                 }
             })
         }

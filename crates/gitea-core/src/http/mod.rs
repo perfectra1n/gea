@@ -706,6 +706,9 @@ impl Client {
                 "{url} is outside {base}. gea will not send your token to this external URL. Download it separately with curl or a browser."
             ))));
         };
+        // A `..` would climb out of a subpath install's web root to another application on the
+        // same host, with this instance's token. The query and fragment are not path.
+        encode::refuse_dots(rest.split(['?', '#']).next().unwrap_or_default())?;
         let mut req = Request::new(method, if rest.is_empty() { "/" } else { rest });
         req.accept = Accept::Any;
         Ok(req)
@@ -791,7 +794,11 @@ impl Client {
     /// The one cheap probe that makes a 404 unambiguous. Public because layer 1 and porcelain
     /// commands sometimes want to ask directly.
     pub async fn probe_repo(&self, owner: &str, repo: &str) -> RepoProbe {
-        let path = format!("/repos/{}/{}", encode::seg(owner), encode::seg(repo));
+        // A slug that cannot be a path says nothing about whether the repository exists.
+        let (Ok(owner), Ok(repo)) = (encode::seg(owner), encode::seg(repo)) else {
+            return RepoProbe::NotAttempted;
+        };
+        let path = format!("/repos/{owner}/{repo}");
         match self.dispatch(&Request::get(path), None).await {
             Ok(r) if r.status.is_success() => RepoProbe::Exists,
             Ok(r) if r.status.as_u16() == 404 => RepoProbe::Missing,
@@ -1393,6 +1400,14 @@ impl<T: DeserializeOwned + Send + 'static> ItemStream<T> {
     }
 }
 
+impl<T: Send + 'static> ItemStream<T> {
+    /// A stream whose only item is `e`: the walk that could not start, because its request
+    /// could not be built (a path value refused by [`encode::seg`], say). Nothing is sent.
+    pub fn failed(e: Error) -> Self {
+        Self { inner: Box::pin(futures::stream::once(async move { Err(e) })) }
+    }
+}
+
 impl<T> Stream for ItemStream<T> {
     type Item = Result<T>;
 
@@ -1911,6 +1926,31 @@ mod tests {
             );
         }
         assert_eq!(t.call_count(), 0, "a refused URL must never reach the network");
+    }
+
+    /// On a subpath install, `https://example.org/gitea/../admin` starts with the web root and
+    /// is `https://example.org/admin` once parsed: another application, sent this instance's
+    /// token. A URL with a dot segment in its path is refused; one in its query is not path.
+    #[tokio::test]
+    async fn web_bytes_refuses_a_url_that_climbs_out_of_the_web_root() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::new(200)));
+        let c = Client::builder("https://example.org/gitea", Auth::token("tok"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        for url in
+            ["https://example.org/gitea/../admin", "https://example.org/gitea/a/%2e%2e/%2E%2E/x"]
+        {
+            let e = match c.web_bytes(url).await {
+                Ok(_) => panic!("{url} was fetched instead of refused"),
+                Err(e) => e,
+            };
+            assert!(matches!(e.kind(), ErrorKind::Usage(_)), "{url}: {e}");
+        }
+        assert_eq!(t.call_count(), 0, "a refused URL must never reach the network");
+        let (_, body) =
+            c.web_bytes("https://example.org/gitea/o/r/raw/x?next=../..").await.unwrap();
+        drop(body);
     }
 
     /// The `request:` line must name what was actually fetched. `wire_path` prefixes the API

@@ -34,11 +34,9 @@ impl<'a> Notify<'a> {
         &self,
         query: &crate::query::NotifyGetListQuery,
     ) -> ItemStream<gitea_model::NotificationThread> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/notifications").scope("read:notification")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/notifications").scope("read:notification")))
+        })
     }
     /// List users's notification threads
     ///
@@ -75,18 +73,16 @@ impl<'a> Notify<'a> {
         repo: &str,
         query: &crate::query::NotifyGetRepoListQuery,
     ) -> ItemStream<gitea_model::NotificationThread> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/notifications",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:notification"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List users's notification threads on a specific repo
     ///
@@ -106,8 +102,8 @@ impl<'a> Notify<'a> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/notifications",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:notification"),
             ),
@@ -119,7 +115,7 @@ impl<'a> Notify<'a> {
     ///
     /// `GET /notifications/threads/{id}` — needs the `read:notification` token scope.
     pub async fn get_thread(&self, id: &str) -> Result<gitea_model::NotificationThread> {
-        let req = Request::get(format!("/notifications/threads/{}", encode::seg(id)))
+        let req = Request::get(format!("/notifications/threads/{}", encode::seg(id)?))
             .scope("read:notification");
         self.client.json(req).await
     }
@@ -156,8 +152,8 @@ impl<'a> Notify<'a> {
         let req = query.apply(
             Request::put(format!(
                 "/repos/{}/{}/notifications",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("write:notification"),
         );
@@ -176,7 +172,7 @@ impl<'a> Notify<'a> {
         query: &crate::query::NotifyReadThreadQuery,
     ) -> Result<gitea_model::NotificationThread> {
         let req = query.apply(
-            Request::patch(format!("/notifications/threads/{}", encode::seg(id)))
+            Request::patch(format!("/notifications/threads/{}", encode::seg(id)?))
                 .scope("write:notification"),
         );
         self.client.json(req).await

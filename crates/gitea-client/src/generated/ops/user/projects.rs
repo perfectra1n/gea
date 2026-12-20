@@ -126,14 +126,12 @@ impl super::User<'_> {
         column_id: i64,
         query: &crate::query::UserCurrentListProjectColumnIssuesQuery,
     ) -> ItemStream<gitea_model::Issue> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!("/user/projects/{}/columns/{}/issues", id, column_id))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the issues in a project column
     ///
@@ -174,11 +172,10 @@ impl super::User<'_> {
         id: i64,
         query: &crate::query::UserCurrentListProjectColumnsQuery,
     ) -> ItemStream<gitea_model::ProjectColumn> {
-        let req = crate::stream_request(
-            query.apply(Request::get(format!("/user/projects/{}/columns", id)).scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query
+                .apply(Request::get(format!("/user/projects/{}/columns", id)).scope("read:user")))
+        })
     }
     /// List a project's columns
     ///
@@ -214,11 +211,9 @@ impl super::User<'_> {
         &self,
         query: &crate::query::UserCurrentListProjectsQuery,
     ) -> ItemStream<gitea_model::Project> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/projects").scope("read:user")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/projects").scope("read:user")))
+        })
     }
     /// List your projects
     ///
@@ -306,14 +301,12 @@ impl super::User<'_> {
         username: &str,
         query: &crate::query::UserListProjectsQuery,
     ) -> ItemStream<gitea_model::Project> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/projects", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/projects", encode::seg(username)?))
                     .scope("read:user"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a user's projects
     ///
@@ -330,7 +323,7 @@ impl super::User<'_> {
     ) -> Result<(Vec<gitea_model::Project>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/projects", encode::seg(username)))
+                Request::get(format!("/users/{}/projects", encode::seg(username)?))
                     .scope("read:user"),
             ),
             paging,

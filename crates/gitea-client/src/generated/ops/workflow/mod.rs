@@ -25,9 +25,9 @@ impl<'a> Workflow<'a> {
     pub async fn disable(&self, owner: &str, repo: &str, workflow_id: &str) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/workflows/{}/disable",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(workflow_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(workflow_id)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -46,9 +46,9 @@ impl<'a> Workflow<'a> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/actions/workflows/{}/dispatches",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(workflow_id)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(workflow_id)?
             ))
             .scope("write:repository")
             .json_body(body)?,
@@ -61,9 +61,9 @@ impl<'a> Workflow<'a> {
     pub async fn enable(&self, owner: &str, repo: &str, workflow_id: &str) -> Result<()> {
         let req = Request::put(format!(
             "/repos/{}/{}/actions/workflows/{}/enable",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(workflow_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(workflow_id)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -78,8 +78,8 @@ impl<'a> Workflow<'a> {
     ) -> Result<gitea_model::ActionWorkflowResponse> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/workflows",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -97,9 +97,9 @@ impl<'a> Workflow<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/workflows/{}/runs",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(workflow_id)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(workflow_id)?
             ))
             .scope("read:repository"),
         );
@@ -116,9 +116,9 @@ impl<'a> Workflow<'a> {
     ) -> Result<gitea_model::ActionWorkflow> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/workflows/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(workflow_id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(workflow_id)?
         ))
         .scope("read:repository");
         self.client.json(req).await

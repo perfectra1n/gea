@@ -13,7 +13,7 @@ impl super::User<'_> {
     /// `DELETE /user/blocks/{username}` — needs the `write:user` token scope.
     pub async fn unblock_user(&self, username: &str) -> Result<()> {
         let req =
-            Request::delete(format!("/user/blocks/{}", encode::seg(username))).scope("write:user");
+            Request::delete(format!("/user/blocks/{}", encode::seg(username)?)).scope("write:user");
         self.client.empty(req).await
     }
     /// Update Avatar
@@ -44,7 +44,7 @@ impl super::User<'_> {
         runner_id: &str,
         body: &gitea_model::EditActionRunnerOption,
     ) -> Result<gitea_model::ActionRunner> {
-        let req = Request::patch(format!("/user/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::patch(format!("/user/actions/runners/{}", encode::seg(runner_id)?))
             .scope("write:user")
             .json_body(body)?;
         self.client.json(req).await
@@ -57,7 +57,7 @@ impl super::User<'_> {
         secretname: &str,
         body: &gitea_model::CreateOrUpdateSecretOption,
     ) -> Result<()> {
-        let req = Request::put(format!("/user/actions/secrets/{}", encode::seg(secretname)))
+        let req = Request::put(format!("/user/actions/secrets/{}", encode::seg(secretname)?))
             .scope("write:user")
             .json_body(body)?;
         self.client.empty(req).await
@@ -80,7 +80,7 @@ impl super::User<'_> {
         variablename: &str,
         body: &gitea_model::UpdateVariableOption,
     ) -> Result<()> {
-        let req = Request::put(format!("/user/actions/variables/{}", encode::seg(variablename)))
+        let req = Request::put(format!("/user/actions/variables/{}", encode::seg(variablename)?))
             .scope("write:user")
             .json_body(body)?;
         self.client.empty(req).await

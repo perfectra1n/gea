@@ -563,8 +563,8 @@ pub async fn get_issue(cx: &Cx, index: IssueIndex) -> Result<Issue> {
 pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Result<Issue> {
     let path = format!(
         "/repos/{}/{}/issues/{}",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        gitea_core::http::encode::seg(cx.owner()?)?,
+        gitea_core::http::encode::seg(cx.name()?)?,
         index
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -577,8 +577,8 @@ pub async fn patch_issue(cx: &Cx, index: IssueIndex, patch: &IssuePatch) -> Resu
 pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<Vec<Label>> {
     let path = format!(
         "/repos/{}/{}/issues/{}/labels",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        gitea_core::http::encode::seg(cx.owner()?)?,
+        gitea_core::http::encode::seg(cx.name()?)?,
         index
     );
     let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
@@ -593,8 +593,8 @@ pub async fn patch_milestone(
 ) -> Result<Milestone> {
     let path = format!(
         "/repos/{}/{}/milestones/{}",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        gitea_core::http::encode::seg(cx.owner()?)?,
+        gitea_core::http::encode::seg(cx.name()?)?,
         id
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -603,8 +603,8 @@ pub async fn patch_milestone(
 pub async fn patch_release(cx: &Cx, id: ReleaseId, patch: &ReleasePatch) -> Result<Release> {
     let path = format!(
         "/repos/{}/{}/releases/{}",
-        gitea_core::http::encode::seg(cx.owner()?),
-        gitea_core::http::encode::seg(cx.name()?),
+        gitea_core::http::encode::seg(cx.owner()?)?,
+        gitea_core::http::encode::seg(cx.name()?)?,
         id
     );
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
@@ -619,12 +619,12 @@ pub async fn patch_label(
 ) -> Result<Label> {
     let path = match scope {
         LabelScope::Org(org) => {
-            format!("/orgs/{}/labels/{}", gitea_core::http::encode::seg(org), id)
+            format!("/orgs/{}/labels/{}", gitea_core::http::encode::seg(org)?, id)
         }
         LabelScope::Repo(slug) => format!(
             "/repos/{}/{}/labels/{}",
-            gitea_core::http::encode::seg(&slug.owner),
-            gitea_core::http::encode::seg(&slug.name),
+            gitea_core::http::encode::seg(&slug.owner)?,
+            gitea_core::http::encode::seg(&slug.name)?,
             id
         ),
     };

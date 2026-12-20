@@ -151,11 +151,13 @@ pub(crate) fn build_url(root: &str, args: &Args, at: &Ref) -> Result<String> {
         Some(t) => {
             let (path, line) = split_line(t);
             let anchor = line.map(|l| format!("#L{l}")).unwrap_or_default();
-            let path = encode::path_like(path);
+            let path = encode::path_like(path)?;
             match at {
-                Ref::Commit(sha) => Ok(format!("{root}/src/commit/{sha}/{path}{anchor}")),
+                Ref::Commit(sha) => {
+                    Ok(format!("{root}/src/commit/{}/{path}{anchor}", encode::seg(sha)?))
+                }
                 Ref::Branch(b) => {
-                    Ok(format!("{root}/src/branch/{}/{path}{anchor}", encode::seg(b)))
+                    Ok(format!("{root}/src/branch/{}/{path}{anchor}", encode::seg(b)?))
                 }
                 // Unreachable from `run`, which always resolves a ref for a path; a direct
                 // caller gets the branchless route rather than a panic.
@@ -163,8 +165,8 @@ pub(crate) fn build_url(root: &str, args: &Args, at: &Ref) -> Result<String> {
             }
         }
         None => match at {
-            Ref::Commit(sha) => Ok(format!("{root}/commit/{sha}")),
-            Ref::Branch(b) => Ok(format!("{root}/src/branch/{}", encode::seg(b))),
+            Ref::Commit(sha) => Ok(format!("{root}/commit/{}", encode::seg(sha)?)),
+            Ref::Branch(b) => Ok(format!("{root}/src/branch/{}", encode::seg(b)?)),
             Ref::None => Ok(root.to_owned()),
         },
     }

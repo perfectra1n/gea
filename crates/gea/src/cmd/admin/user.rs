@@ -420,12 +420,12 @@ fn patch_from(args: &Edit) -> Map<String, Value> {
 
 /// The path the generated `Admin::edit_user` builds. Pinned by a test against the real method, so
 /// a spec change that moves the route cannot leave this behind.
-fn edit_path(username: &str) -> String {
-    format!("/admin/users/{}", encode::seg(username))
+fn edit_path(username: &str) -> Result<String> {
+    Ok(format!("/admin/users/{}", encode::seg(username)?))
 }
 
 async fn send_patch(api: &Api, username: &str, patch: Map<String, Value>) -> Result<User> {
-    let req = Request::patch(edit_path(username)).json_body(&Value::Object(patch))?;
+    let req = Request::patch(edit_path(username)?).json_body(&Value::Object(patch))?;
     api.client().json(req).await
 }
 

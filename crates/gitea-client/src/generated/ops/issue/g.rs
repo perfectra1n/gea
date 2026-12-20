@@ -19,8 +19,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Comment> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:issue");
@@ -37,8 +37,8 @@ impl super::Issue<'_> {
     ) -> Result<Vec<gitea_model::Reaction>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}/reactions",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:issue");
@@ -57,8 +57,8 @@ impl super::Issue<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/issues/{}/comments",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 index
             ))
             .scope("read:issue"),
@@ -83,19 +83,17 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueGetCommentsAndTimelineQuery,
     ) -> ItemStream<gitea_model::TimelineComment> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/timeline",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List all comments and events on an issue
     ///
@@ -116,8 +114,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/timeline",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
@@ -137,8 +135,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Issue> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("read:issue");
@@ -156,8 +154,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Attachment> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             attachment_id
         ))
@@ -176,8 +174,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Attachment> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/comments/{}/assets/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             attachment_id
         ))
@@ -202,19 +200,17 @@ impl super::Issue<'_> {
         index: i64,
         query: &crate::query::IssueGetIssueReactionsQuery,
     ) -> ItemStream<gitea_model::Reaction> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/reactions",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get a list reactions of an issue
     ///
@@ -235,8 +231,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/{}/reactions",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     index
                 ))
                 .scope("read:issue"),
@@ -251,8 +247,8 @@ impl super::Issue<'_> {
     pub async fn get_label(&self, owner: &str, repo: &str, id: i64) -> Result<gitea_model::Label> {
         let req = Request::get(format!(
             "/repos/{}/{}/labels/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:issue");
@@ -269,8 +265,8 @@ impl super::Issue<'_> {
     ) -> Result<Vec<gitea_model::Label>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/labels",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("read:issue");
@@ -287,9 +283,9 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Milestone> {
         let req = Request::get(format!(
             "/repos/{}/{}/milestones/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(id)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(id)?
         ))
         .scope("read:issue");
         self.client.json(req).await
@@ -311,18 +307,16 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueGetMilestonesListQuery,
     ) -> ItemStream<gitea_model::Milestone> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/milestones",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get all of a repository's opened milestones
     ///
@@ -342,8 +336,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/milestones",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:issue"),
             ),
@@ -368,18 +362,16 @@ impl super::Issue<'_> {
         repo: &str,
         query: &crate::query::IssueGetRepoCommentsQuery,
     ) -> ItemStream<gitea_model::Comment> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/comments",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:issue"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List all comments in a repository
     ///
@@ -399,8 +391,8 @@ impl super::Issue<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/issues/comments",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:issue"),
             ),

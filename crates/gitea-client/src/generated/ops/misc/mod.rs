@@ -41,7 +41,7 @@ impl<'a> Misc<'a> {
         name: &str,
     ) -> Result<gitea_model::GitignoreTemplateInfo> {
         let req =
-            Request::get(format!("/gitignore/templates/{}", encode::seg(name))).scope("read:misc");
+            Request::get(format!("/gitignore/templates/{}", encode::seg(name)?)).scope("read:misc");
         self.client.json(req).await
     }
     /// Returns all labels in a template
@@ -52,7 +52,7 @@ impl<'a> Misc<'a> {
         name: &str,
     ) -> Result<Vec<gitea_model::LabelTemplate>> {
         let req =
-            Request::get(format!("/label/templates/{}", encode::seg(name))).scope("read:misc");
+            Request::get(format!("/label/templates/{}", encode::seg(name)?)).scope("read:misc");
         Ok(self
             .client
             .json::<Option<Vec<gitea_model::LabelTemplate>>>(req)
@@ -66,7 +66,7 @@ impl<'a> Misc<'a> {
         &self,
         name: &str,
     ) -> Result<gitea_model::LicenseTemplateInfo> {
-        let req = Request::get(format!("/licenses/{}", encode::seg(name))).scope("read:misc");
+        let req = Request::get(format!("/licenses/{}", encode::seg(name)?)).scope("read:misc");
         self.client.json(req).await
     }
     /// Get default signing-key.gpg
