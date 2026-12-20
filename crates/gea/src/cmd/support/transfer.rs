@@ -341,9 +341,10 @@ impl Holder<'_> {
     }
 }
 
-/// The attachments `names` and `patterns` pick: every one when both are empty (possibly none),
-/// else each name (ignoring case, an exact match winning) plus everything a glob matches, in the
-/// server's order.
+/// The attachments `patterns` pick: every one when there are none (possibly none), else what
+/// each picks, in the server's order. A pattern with a wildcard (`*` or `?`) is a glob, matched
+/// as written; one without is a name, picked as every lookup by name is: ignoring case, an exact
+/// match winning, so `-p CHECKSUMS.TXT` finds `checksums.txt` as `delete-asset` does.
 ///
 /// An exact name that is not there, or patterns that match nothing, are usage errors listing
 /// what exists, because the exit code is what a script checks. So are two picked attachments of
@@ -352,10 +353,11 @@ impl Holder<'_> {
 pub fn select<'a>(
     holder: &Holder<'_>,
     items: &'a [Attachment],
-    names: &[String],
     patterns: &[String],
 ) -> Result<Vec<&'a Attachment>> {
-    let picked = pick(holder, items, names, patterns)?;
+    let (globs, names): (Vec<String>, Vec<String>) =
+        patterns.iter().cloned().partition(|p| p.contains(['*', '?']));
+    let picked = pick(holder, items, &names, &globs)?;
     // Compared as the files they become: the last path segment (what `destination` keeps), and
     // ignoring case, since a case-insensitive disk (macOS, Windows) makes `A.tgz` and `a.tgz`
     // one file.
@@ -716,21 +718,21 @@ mod tests {
         let items = [attachment("a.tar.gz"), attachment("b.zip"), attachment("checksums.txt")];
         let names = |v: Vec<&Attachment>| v.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
 
-        assert_eq!(select(&RELEASE, &items, &[], &[]).unwrap().len(), 3);
-        let picked = select(&RELEASE, &items, &["b.zip".to_owned()], &["*.txt".to_owned()]);
+        assert_eq!(select(&RELEASE, &items, &[]).unwrap().len(), 3);
+        let picked = select(&RELEASE, &items, &["b.zip".to_owned(), "*.txt".to_owned()]);
         assert_eq!(names(picked.unwrap()), ["b.zip", "checksums.txt"]);
 
-        let e = select(&RELEASE, &items, &[], &["*.deb".to_owned()]).unwrap_err();
+        let e = select(&RELEASE, &items, &["*.deb".to_owned()]).unwrap_err();
         assert_eq!(
             e.to_string(),
             "no asset of v1.0.0 matches *.deb; it has: a.tar.gz, b.zip, checksums.txt"
         );
-        let e = select(&RELEASE, &items, &["c.zip".to_owned()], &[]).unwrap_err();
+        let e = select(&RELEASE, &items, &["c.zip".to_owned()]).unwrap_err();
         assert_eq!(
             e.to_string(),
             "v1.0.0 has no asset called \"c.zip\"; it has: a.tar.gz, b.zip, checksums.txt"
         );
-        let e = select(&RELEASE, &[], &["c.zip".to_owned()], &[]).unwrap_err();
+        let e = select(&RELEASE, &[], &["c.zip".to_owned()]).unwrap_err();
         assert!(e.to_string().ends_with("it has: none"), "{e}");
     }
 
@@ -741,15 +743,28 @@ mod tests {
     fn select_matches_names_ignoring_case_an_exact_one_winning() {
         let items = [attachment("a.tar.gz"), attachment("checksums.txt")];
         let names = |v: Vec<&Attachment>| v.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
-        let picked = select(&RELEASE, &items, &["CHECKSUMS.TXT".to_owned()], &[]).unwrap();
+        let picked = select(&RELEASE, &items, &["CHECKSUMS.TXT".to_owned()]).unwrap();
         assert_eq!(names(picked), ["checksums.txt"]);
 
         let twins = [attachment("A.tgz"), attachment("a.tgz")];
-        let picked = select(&RELEASE, &twins, &["a.tgz".to_owned()], &[]).unwrap();
+        let picked = select(&RELEASE, &twins, &["a.tgz".to_owned()]).unwrap();
         assert_eq!(names(picked), ["a.tgz"], "the exact match wins");
-        let e = select(&RELEASE, &twins, &["A.TGZ".to_owned()], &[]).unwrap_err();
+        let e = select(&RELEASE, &twins, &["A.TGZ".to_owned()]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("\"A.tgz\" and \"a.tgz\""), "{e}");
+    }
+
+    /// Bug this prevents: `download v1 -p CHECKSUMS.TXT` matching nothing while `delete-asset`
+    /// and `edit-asset` find `checksums.txt`. A pattern with no wildcard is a name, picked as
+    /// every name is; one with a wildcard is a glob.
+    #[test]
+    fn a_pattern_without_a_wildcard_is_a_name_ignoring_case() {
+        let items = [attachment("a.tar.gz"), attachment("checksums.txt")];
+        let picked = select(&RELEASE, &items, &["CHECKSUMS.TXT".to_owned()]).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].name, "checksums.txt");
+        let picked = select(&RELEASE, &items, &["*.txt".to_owned(), "A.TAR.GZ".to_owned()]);
+        assert_eq!(picked.unwrap().len(), 2);
     }
 
     /// Bug this prevents: two assets of one name (Gitea accepts them) downloaded to one file,
@@ -758,7 +773,7 @@ mod tests {
     #[test]
     fn two_picked_attachments_of_one_name_are_refused() {
         let items = [attachment("a.tgz"), attachment("b.zip"), attachment("a.tgz")];
-        let e = select(&RELEASE, &items, &[], &[]).unwrap_err();
+        let e = select(&RELEASE, &items, &[]).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(
             e.to_string().starts_with("v1.0.0 has assets called \"a.tgz\" and \"a.tgz\""),
@@ -767,10 +782,10 @@ mod tests {
         // One file on a case-insensitive disk, and one file once the directory is dropped.
         for twins in [["Gea.tgz", "gea.tgz"], ["x/a.tgz", "a.tgz"]] {
             let items = [attachment(twins[0]), attachment(twins[1])];
-            assert!(select(&RELEASE, &items, &[], &[]).is_err(), "{twins:?}");
+            assert!(select(&RELEASE, &items, &[]).is_err(), "{twins:?}");
         }
         // A pick that leaves the twins out is fine.
-        assert_eq!(select(&RELEASE, &items, &["b.zip".to_owned()], &[]).unwrap().len(), 1);
+        assert_eq!(select(&RELEASE, &items, &["b.zip".to_owned()]).unwrap().len(), 1);
     }
 
     /// Bug this prevents: a download that failed halfway leaving a truncated file, which the

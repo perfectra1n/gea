@@ -247,7 +247,8 @@ pub struct DownloadArgs {
     #[command(flatten)]
     pub target: MaybeTagArgs,
 
-    /// Only assets whose name matches this glob. Repeatable
+    /// Only assets whose name matches this glob (`*`, `?`), or, with no wildcard, this name,
+    /// ignoring case. Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 
@@ -1408,7 +1409,7 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
     }
 
     let release = shared::release_for(cx, a.target.tag.as_deref()).await?;
-    let wanted = transfer::select(&assets_of(&release), &release.assets, &[], &a.pattern)?;
+    let wanted = transfer::select(&assets_of(&release), &release.assets, &a.pattern)?;
     if wanted.is_empty() {
         // Not an error when the release simply has no assets; a pattern that matched nothing
         // already was one, inside `select`.
