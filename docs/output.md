@@ -103,9 +103,17 @@ A missing field evaluates to the empty string rather than erroring. Forgiving is
 
 ## Several targets, one document
 
-A `close`, `reopen` or `delete` given several targets prints **one** JSON array under `--json`: each target's document, in the order the targets were given, once the last is done. `--jq`, `--template` and `--csv` see that array, as they see a list's, so `--jq '.[].number'` and `--jq length` work as they do on `list`. A script reads one document rather than one per target.
+This is the contract for a command that accepts several targets. Under `--json` it prints **one** JSON array: each target's document, in the order the targets were given, once the last is done. `--jq`, `--template` and `--csv` see that array, as they see a list's, so `--jq '.[].number'` and `--jq length` work as they do on `list`. A script reads one document rather than one per target.
 
-With **one** target the output is that target's document, not an array of one, exactly as before the command took several. A target that failed has no entry: the array holds what succeeded, and the command then exits 1 naming each failure. When every target failed, nothing is printed on stdout. The human view is printed per target as each one is done.
+With **one** target the output is that target's document, not an array of one, and a failure is that target's own error with its own exit code. With several:
+
+- Every target is checked before any is changed. When a check fails nothing is changed, and the error lists each failed check and says to run the whole command again.
+- A target that fails while acting has no entry in the array: the array holds what succeeded, and the error then lists each failure, once, and says to run the command again for only those targets. When every target failed, nothing is printed on stdout.
+- The exit code is the one the failures share (several targets not found exit 5, as one does), or 1 when they differ.
+- A failure every later target would meet too (the token refused or short of a scope, the instance not reached, the rate limit) stops the rest: what was done is printed, the targets not tried are named on stderr, and the command exits with that failure's own code (4, 6, 8).
+- Under `--dry-run`, when any target's write was withheld no array is printed: the dry-run report is the output.
+
+The human view is printed per target as each one is done.
 
 ## Pagination
 
@@ -141,14 +149,14 @@ Two of those are subtle enough to be worth stating, because each was a real bug:
 | code | meaning |
 | --- | --- |
 | 0 | success — **including an empty result set**, and a `--dry-run` that stopped at a withheld write |
-| 1 | generic failure, including a failed check (`pr checks`), failed CI (`ci`), or a command given several targets where any of them failed (a single target exits with its own code) |
+| 1 | generic failure, including a failed check (`pr checks`), failed CI (`ci`), or several targets that failed in different ways (failures that share a code exit with it, as a single target does) |
 | 2 | usage error |
 | 3 | a newer release is available (`upgrade --check`) — nothing failed |
 | 4 | authentication or authorization required |
 | 5 | not found |
 | 6 | network or transport failure |
 | 7 | server error (5xx) |
-| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), no CI run appeared before `ci watch --appear-timeout`, or a watch or follow reached its `--timeout` first (`StillPending`) — all mean "no result yet; wait and retry" |
+| 8 | rate limited, checks/CI still pending (`pr checks`, `ci`), no CI run appeared before `ci watch --appear-timeout`, or a command that waits with `--timeout` reached it first (`StillPending`) — all mean "no result yet; wait and retry" |
 | 130 | interrupted |
 
 0, 1, 2 and 4 match `gh`, which gives 3 no meaning. An empty list is success: `gea pr list --json number` on a repository with no open pull requests prints `[]` and exits 0, so `if gea pr list ...` tests reachability rather than emptiness.
