@@ -950,6 +950,17 @@ enum Held {
 }
 
 impl Upload {
+    /// This file as it is now: its size and SHA-256 read again (on a dry run, which never opens
+    /// the file, it stays as it was checked).
+    fn reread(&self) -> Result<Self> {
+        if self.sha256.is_none() {
+            return Ok(self.clone());
+        }
+        let (size, sha256) =
+            digest(&self.path).map_err(|e| usage(format!("{}: {e}", self.path.display())))?;
+        Ok(Self { size, sha256: Some(sha256), ..self.clone() })
+    }
+
     fn held_in(&self, files: &[gitea_model::PackageFile]) -> Held {
         let Some(f) = files.iter().find(|f| f.name.to_lowercase() == self.name.to_lowercase())
         else {
@@ -1120,7 +1131,45 @@ async fn upload(
         }
     }
 
-    for (i, file) in to_send.iter().enumerate() {
+    for (i, &checked) in to_send.iter().enumerate() {
+        // Read again right before the PUT: what is sent is the file as it is now, and the checks
+        // below (and the rerun's) compare the version with that, not with the earlier read.
+        let fresh = match checked.reread() {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                let rest = &to_send[i..];
+                return Err(partly_uploaded(e, &target, &done, rest, reach, Rerun::Converges));
+            }
+        };
+        let file = &fresh;
+        if fresh != *checked {
+            match fresh.held_in(&existing) {
+                Held::Same => {
+                    support::note(
+                        rt.term(),
+                        &format!(
+                            "{} changed since gea read it, and the version holds it as it is now; \
+                             skipping it",
+                            defang_line(&file.name)
+                        ),
+                    );
+                    done.push(format!("{} already stored", defang_line(&file.name)));
+                    continue;
+                }
+                Held::Different => {
+                    let e = immutable(reach, target.owner, target.name, target.version, &file.name);
+                    return Err(partly_uploaded(
+                        e,
+                        &target,
+                        &done,
+                        &to_send[i..],
+                        reach,
+                        Rerun::Futile,
+                    ));
+                }
+                Held::Absent | Held::Unread => {}
+            }
+        }
         let path = RootPath::new([
             "api",
             "packages",
@@ -1358,6 +1407,26 @@ impl Purpose {
         }
     }
 
+    /// A refused `GET /user` (a token scoped to packages only has no `read:user`), explained:
+    /// gea asked only to default the owner, and naming one skips that request. The error's kind
+    /// and exit code stand; anything but a 401 or a 403 passes through as it is.
+    /// `reach` is how the `list` command the hint names reaches this instance.
+    fn owner_needed(self, e: Error, reach: support::Reach<'_>) -> Error {
+        if !matches!(e.ctx.status, Some(401 | 403)) {
+            return e;
+        }
+        let how = match self {
+            Self::List => {
+                format!("name the owner: `{}`", reach.command("package list").operand("OWNER"))
+            }
+            Self::Read | Self::Write => "name the owner with --owner OWNER".to_owned(),
+        };
+        e.with_hint(format!(
+            "outside a checkout, gea asks the server whose token this is to know whose packages \
+             to use, and this token may not ask; {how}"
+        ))
+    }
+
     /// How the reader names another owner.
     fn select(self) -> &'static str {
         match self {
@@ -1389,7 +1458,12 @@ async fn owner_for(
         support::note(rt.term(), &format!("{lead} {owner} (owner of {}). {select}", ctx.slug));
         return Ok(owner);
     }
-    let me = api.user().get_current().await?.login;
+    let me = api
+        .user()
+        .get_current()
+        .await
+        .map_err(|e| purpose.owner_needed(e, support::Reach::of(globals)))?
+        .login;
     support::note(rt.term(), &format!("{lead} {me}. {select}"));
     Ok(me)
 }
@@ -2551,6 +2625,47 @@ mod whole_package {
         assert_eq!(t::calls(&fake, "PUT", "/api/packages/acme/generic/tool/1.0/a.bin").len(), 1);
     }
 
+    /// Bug this prevents: the recovery check comparing the listing with the SHA-256 read before
+    /// the run's first request. A file rewritten after that read is sent as it is at the PUT, so
+    /// a failed PUT that landed holds the new content, and judging it by the old hash reported a
+    /// stored upload as a clash. The hash is read again right before the PUT.
+    #[test]
+    fn a_file_rewritten_before_its_put_is_judged_by_what_was_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let path = std::path::PathBuf::from(&files[0]);
+        let listings = AtomicUsize::new(0);
+        let fake = t::on_fn(
+            t::transport(),
+            "GET",
+            "/api/v1/packages/acme/generic/tool/1.0/files",
+            move |_| {
+                if listings.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Rewritten after gea hashed it, before the PUT reads it.
+                    std::fs::write(&path, "b.bin payload").unwrap();
+                    return Canned::json(404, NO_VERSION);
+                }
+                Canned::json(
+                    200,
+                    format!(
+                        r#"[{{"name":"a.bin","size":{},"sha256":"{}"}}]"#,
+                        "b.bin payload".len(),
+                        sha_of("b.bin")
+                    ),
+                )
+            },
+        );
+        let fake = t::on(
+            fake,
+            "PUT",
+            "/api/packages/acme/generic/tool/1.0/a.bin",
+            Canned::json(502, r#"{"message":"bad gateway"}"#),
+        );
+        let (result, _) = run(&upload_argv(&files), fake);
+        result.unwrap();
+    }
+
     /// A re-run after a partial upload converges: a file the version already holds with the
     /// same size and SHA-256 is skipped, not refused, and only the rest is sent.
     #[test]
@@ -2760,6 +2875,29 @@ mod whole_package {
             matches!(err.kind(), ErrorKind::InsufficientScope { needed, .. } if needed == &["write:package"]),
             "{err:?}"
         );
+    }
+
+    /// Bug this prevents: outside a checkout with no `--owner`, a token scoped to packages only
+    /// failing at `GET /user` (no `read:user`) with nothing to say that naming the owner avoids
+    /// that request altogether.
+    #[test]
+    fn an_owner_the_token_cannot_look_up_asks_for_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(&dir, &["a.bin"]);
+        let scope =
+            r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"#;
+        for (argv, flag) in [
+            (vec!["package", "upload", "tool", "1.0", files[0].as_str()], "--owner OWNER"),
+            (vec!["package", "list"], "gea package list OWNER"),
+        ] {
+            let fake = t::on(t::transport(), "GET", "/api/v1/user", Canned::json(403, scope));
+            let (result, fake) = run(&argv, fake);
+            let err = result.unwrap_err();
+            let shown =
+                gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+            assert!(shown.contains(flag), "{argv:?}: {shown}");
+            assert!(t::requests(&fake).iter().all(|r| !r.starts_with("PUT")), "{argv:?}");
+        }
     }
 
     /// Bug this prevents: a file name the registry refuses stopping an upload after earlier files
