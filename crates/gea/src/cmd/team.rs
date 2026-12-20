@@ -396,7 +396,7 @@ fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
         Some(_) | None => None,
     };
     let units_map = if !args.units.is_empty() {
-        let default = unit_level(level.map(PermissionLevel::from).as_ref())?;
+        let default = edit_unit_default(args, level, &current.name)?;
         let base = relevelled.as_ref().unwrap_or(&current.units_map);
         Some(merge_units(base, &args.units, default)?)
     } else if current.units_map.is_empty() {
@@ -423,6 +423,29 @@ fn merge_edit(args: &EditArgs, current: Team) -> Result<EditTeamOption> {
         units_map,
         ..Default::default()
     })
+}
+
+/// The level a bare `--unit` on `team edit` takes: the level being set (`level`, the new
+/// `--permission` or else the team's own). Units beside admin access are refused, in the terms of
+/// whichever set it: `--permission admin`, or the team (Gitea ignores units on an admin team). The
+/// level is read only when some grant names none, so explicit `UNIT=LEVEL` grants never depend
+/// on it.
+fn edit_unit_default(
+    args: &EditArgs,
+    level: Option<&str>,
+    team: &str,
+) -> Result<Option<UnitLevel>> {
+    if args.permission.is_none() && level == Some("admin") {
+        return Err(support::usage(format!(
+            "team {} has admin access, which covers every unit; pass --permission read or \
+             --permission write to set units one by one",
+            defang_line(team)
+        )));
+    }
+    if args.units.iter().all(|g| g.level.is_some()) && level != Some("admin") {
+        return Ok(None);
+    }
+    unit_level(level.map(PermissionLevel::from).as_ref())
 }
 
 /// The level a bare `--unit` takes from `permission`: `read` or `write`, or none (which
@@ -839,6 +862,29 @@ mod tests {
             a.units = vec![grant("code")];
         });
         assert_eq!(merge_edit(&args, dev()).unwrap_err().exit_code(), 2);
+    }
+
+    /// A team that has admin access already: units named with no `--permission` are refused in
+    /// the team's terms (it is the team's level, not a flag, that covers every unit), and with
+    /// `--permission write` beside them they are taken, levels given explicitly needing no
+    /// default from the team at all.
+    #[test]
+    fn units_on_an_admin_team_name_its_access_and_the_way_out() {
+        let admin_team = || Team { permission: "admin".into(), ..dev() };
+        let args = edit_args(|a| a.units = vec![grant("code=write")]);
+        let e = merge_edit(&args, admin_team()).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = e.to_string();
+        assert!(said.contains("team Dev has admin access"), "{said}");
+        assert!(said.contains("--permission read"), "{said}");
+
+        let args = edit_args(|a| {
+            a.permission = Some(PermissionLevel::Write);
+            a.units = vec![grant("code=write"), grant("issues=read")];
+        });
+        let units = merge_edit(&args, admin_team()).unwrap().units_map.unwrap();
+        assert_eq!(units["repo.code"], "write");
+        assert_eq!(units["repo.issues"], "read");
     }
 
     const OWNERS: &str =
