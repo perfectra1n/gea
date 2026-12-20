@@ -136,10 +136,16 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     gitea_core::context::require_git_repo(rt.git())?;
     let git = rt.git();
     if picking(git) {
-        return Err(usage(
+        // Before the pull request is read: the repository is the one this command resolves.
+        let resume = gitea_core::error::render::command(
+            "pr backport --continue",
+            Some(&rt.host().to_string()),
+            rt.repo(globals).ok().map(|ctx| &ctx.slug),
+        );
+        return Err(usage(format!(
             "a cherry-pick is in progress; finish it with `git cherry-pick --continue` (then \
-             `gea pr backport --continue`) or drop it with `git cherry-pick --abort`",
-        ));
+             `{resume}`) or drop it with `git cherry-pick --abort`"
+        )));
     }
     let api = support::api(rt);
     if args.resume {
@@ -174,12 +180,22 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let at = Opening { api: &api, slug: &found.slug, git, remote: &remote, pr, milestone };
 
     let from = starting_point(git)?;
+    // What finishes a kept backport, reaching this pull request's repository from anywhere.
+    let resume = found.command(rt.host(), "pr backport --continue");
     let mut opened = Vec::new();
     let mut failed = Vec::new();
     for (i, to) in targets.iter().enumerate() {
         let branch =
             args.branch.as_ref().map_or_else(|| default_branch(n, to), |b| b.as_str().to_owned());
-        let job = Job { git, remote: &remote, number: n, picks: &picks, to, branch: &branch };
+        let job = Job {
+            git,
+            remote: &remote,
+            number: n,
+            picks: &picks,
+            to,
+            branch: &branch,
+            resume: &resume,
+        };
         let mut back = Return { git, from: from.clone(), armed: true };
         match job.pick(&from, args.keep) {
             Ok(Outcome::Picked) => {
@@ -197,7 +213,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 );
             }
             Ok(Outcome::Conflict { branch, files, kept }) => {
-                let resume = found.command(rt.host(), "pr backport --continue");
                 let said = conflict(to, &branch, &files, kept.then_some(resume.as_str()));
                 if kept {
                     // Stopped on purpose: what was opened is still shown, and the targets not
@@ -378,6 +393,8 @@ struct Job<'a> {
     picks: &'a [String],
     to: &'a str,
     branch: &'a str,
+    /// `gea pr backport --continue`, with the `--host` and `-R` that reach the pull request.
+    resume: &'a str,
 }
 
 impl Job<'_> {
@@ -388,7 +405,8 @@ impl Job<'_> {
         if git.rev_exists(&format!("refs/heads/{branch}"))? {
             return Err(usage(format!(
                 "branch {branch} already exists; choose another with --branch, or finish its \
-                 backport with `gea pr backport --continue` on it"
+                 backport with `{}` on it",
+                self.resume
             )));
         }
         let onto = fetch_tip(git, self.remote, &format!("refs/heads/{}", self.to))?;
@@ -701,6 +719,7 @@ mod tests {
             picks,
             to: "release/1",
             branch: "backport-42-release-1",
+            resume: "gea pr backport --continue --host h -R o/r",
         }
     }
 

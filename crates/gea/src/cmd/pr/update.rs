@@ -86,7 +86,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
         ))
         .with_hint(format!(
             "rebase locally and push with `{}`",
-            found.command(rt.host(), "pr create --agit --topic <t> --force-push")
+            found.command(
+                rt.host(),
+                &format!(
+                    "pr create --agit -B {} --topic <t> --force-push",
+                    gitea_core::dry_run::shell_word(
+                        pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default()
+                    )
+                )
+            )
         )));
     }
     let state = PrState::from(pr);
