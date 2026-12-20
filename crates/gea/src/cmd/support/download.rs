@@ -1,192 +1,27 @@
-//! Writing what the server sends to disk: where each file goes, what to do about one already
-//! there, the progress bar, and unpacking a ZIP archive.
-//!
-//! Shared by `release download` and `run download`, so `-D`, `-O`, `--clobber` and
-//! `--skip-existing` mean the same on both, and so a name the server chose can never choose the
-//! directory: only its base name is used, and a ZIP entry that would land outside the directory
-//! is refused.
+//! Unpacking a downloaded ZIP archive (`run download`'s artifacts): spooled to disk, every entry
+//! placed and checked before any is written, and a ZIP entry that would land outside the
+//! directory refused. Where files go and what to do about one already there are
+//! [`super::transfer`]'s, as on every other download, so `-D`, `--clobber` and `--skip-existing`
+//! mean the same everywhere.
 
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
-use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_core::error::Result;
-use gitea_core::http::{ByteStream, Progress};
+use gitea_core::http::ByteStream;
 
-use super::{Emit, size, usage};
+use super::transfer::{ProgressBar, SaveArgs};
+use super::usage;
 use crate::output::table::defang_line;
 use crate::output::{self, Dest, Term};
 
-/// Where downloaded files go; flattened into each download command.
-#[derive(Debug, Clone, Default, ClapArgs)]
-pub struct Destination {
-    /// Directory to write into. Created if missing
-    #[arg(short = 'D', long, value_name = "DIR")]
-    pub dir: Option<PathBuf>,
-
-    /// Write to this file; '-' is stdout. Only with a single file
-    #[arg(short = 'O', value_name = "FILE")]
-    pub output: Option<String>,
-
-    /// Overwrite files that already exist
-    #[arg(long, conflicts_with = "skip_existing")]
-    pub clobber: bool,
-
-    /// Leave files that already exist alone
-    #[arg(long)]
-    pub skip_existing: bool,
-}
-
-/// What to do about a destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Existing {
-    /// Nothing is there, or `--clobber` said to write over it.
-    Write,
-    /// Something is there and `--skip-existing` said to leave it.
-    Skip,
-}
-
-impl Destination {
-    /// `-D`, or the working directory. Created up front, so that a download of several files
-    /// does not fail on the second.
-    pub fn dir(&self) -> Result<PathBuf> {
-        let dir = self.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| usage(format!("-D/--dir {}: {e}", dir.display())))?;
-        Ok(dir)
-    }
-
-    /// Where a file the server named goes: `-O` wins, then `-D`, then the working directory.
-    ///
-    /// The server chose the name, so it must not be able to choose the *directory*: a file
-    /// called `../../.ssh/authorized_keys` would otherwise escape `-D`. Only its base name is
-    /// used.
-    pub fn file_for(&self, name: &str) -> Result<Dest> {
-        if let Some(out) = &self.output {
-            return Ok(if out == "-" { Dest::Stdout } else { Dest::File(PathBuf::from(out)) });
-        }
-        let base = Path::new(name)
-            .file_name()
-            .ok_or_else(|| usage(format!("{name:?} is not a usable file name")))?;
-        Ok(Dest::File(self.dir()?.join(base)))
-    }
-
-    /// What to do about `path`, which is about to be written: write it when it is new or
-    /// `--clobber` was given, skip it (saying so) with `--skip-existing`, refuse otherwise.
-    pub fn check(&self, path: &Path, term: &Term) -> Result<Existing> {
-        if !path.exists() {
-            return Ok(Existing::Write);
-        }
-        if self.skip_existing {
-            let shown = defang_line(&path.display().to_string());
-            super::note(term, &format!("{shown} exists; skipping"));
-            return Ok(Existing::Skip);
-        }
-        if self.clobber {
-            return Ok(Existing::Write);
-        }
-        Err(usage(format!(
-            "{} already exists; pass --clobber to overwrite it or --skip-existing to leave it \
-             alone",
-            defang_line(&path.display().to_string())
-        )))
-    }
-
-    /// [`Self::check`] for a destination that may be stdout, which always takes the bytes.
-    pub fn check_dest(&self, dest: &Dest, term: &Term) -> Result<Existing> {
-        match dest {
-            Dest::Stdout => Ok(Existing::Write),
-            Dest::File(path) => self.check(path, term),
-        }
-    }
-}
-
-/// A progress bar on stderr, drawn only on a terminal: into a pipe it would become thousands of
-/// carriage-return-separated lines in a CI log, and on stderr it leaves `--json` on stdout
-/// parseable while it runs.
-pub struct ProgressBar(Option<indicatif::ProgressBar>);
-
-impl ProgressBar {
-    /// A bar for `name`, `total` bytes long when that is known, else a spinner.
-    pub fn new(term: &Term, name: &str, total: Option<u64>) -> Self {
-        if !term.tty {
-            return Self(None);
-        }
-        let bar = match total {
-            Some(n) => indicatif::ProgressBar::new(n),
-            // An unknown length (a stream) gets a spinner rather than a bar that never fills.
-            None => indicatif::ProgressBar::new_spinner(),
-        };
-        bar.set_style(
-            indicatif::ProgressStyle::with_template(
-                "{msg} {bar:30} {bytes}/{total_bytes} {bytes_per_sec}",
-            )
-            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
-        );
-        bar.set_message(name.to_owned());
-        Self(Some(bar))
-    }
-
-    /// A [`Progress`] that drives the bar. Safe to hand to the client either way: with no bar
-    /// the callback is absent and the client's counter is the only cost.
-    pub fn hook(&self) -> Progress {
-        match &self.0 {
-            None => Progress::new(),
-            Some(bar) => {
-                let bar = bar.clone();
-                Progress::new().with_callback(move |sent, total| {
-                    if let Some(t) = total {
-                        bar.set_length(t);
-                    }
-                    bar.set_position(sent);
-                })
-            }
-        }
-    }
-
-    /// Move the bar to `sent` of `total`.
-    pub fn set(&self, sent: u64, total: Option<u64>) {
-        if let Some(bar) = &self.0 {
-            if let Some(t) = total {
-                bar.set_length(t);
-            }
-            bar.set_position(sent);
-        }
-    }
-
-    /// Take the bar off the screen.
-    pub fn finish(&self) {
-        if let Some(bar) = &self.0 {
-            bar.finish_and_clear();
-        }
-    }
-}
-
-/// Copy a byte stream to its destination, refusing to put binary on a terminal.
-///
-/// The guard runs **before the first byte is written**: a few kilobytes of a tarball interpreted
-/// as terminal input can leave a session needing `reset`. `--force` overrides it, and a pipe or a
-/// file never triggers it.
-pub async fn write_stream(
-    mime: &str,
-    body: &mut ByteStream,
-    dest: &Dest,
-    term: &Term,
-    force: bool,
-    bar: &ProgressBar,
-) -> Result<u64> {
-    output::guard_binary(mime, term, dest, force)?;
-    let mut sink = output::open_dest(dest)?;
-    let mut total = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
-        total += chunk.len() as u64;
-        sink.write_all(&chunk)?;
-        bar.set(total, None);
-    }
-    sink.flush()?;
-    Ok(total)
+/// The directory artifacts unpack into: `-D`, or the working directory, created up front so the
+/// archive can be spooled beside it.
+pub fn unpack_dir(save: &SaveArgs) -> Result<PathBuf> {
+    let dir = save.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir).map_err(|e| usage(format!("-D/--dir {}: {e}", dir.display())))?;
+    Ok(dir)
 }
 
 /// A whole body spooled to an anonymous temporary file in `dir` and rewound, for an archive that
@@ -209,35 +44,13 @@ pub async fn spool(body: &mut ByteStream, dir: &Path, bar: &ProgressBar) -> Resu
     Ok(file)
 }
 
-/// Say what was written: `Downloaded ./x.tgz (1.5 MiB)` on stdout for a file, a note on stderr
-/// for stdout (whose bytes *are* the output), and nothing under machine output, which has no
-/// document to give.
-pub fn report_written(
-    emit: &mut Emit,
-    term: &Term,
-    dest: &Dest,
-    name: &str,
-    bytes: u64,
-) -> Result<()> {
-    let human = size::human(i64::try_from(bytes).unwrap_or(i64::MAX));
-    match dest {
-        Dest::Stdout => {
-            super::note(term, &format!("wrote {human} of {} to stdout", defang_line(name)));
-            Ok(())
-        }
-        Dest::File(_) if emit.machine() => Ok(()),
-        Dest::File(path) => emit
-            .text(&format!("Downloaded {} ({human})\n", defang_line(&path.display().to_string()))),
-    }
-}
-
 /// Unpack a ZIP archive held in memory into `dir`, which is created; the files written, in
 /// archive order. [`Unpack::plan`] then [`Unpack::write`]; a caller unpacking several archives
 /// plans them all first, so a conflict in the last refuses before the first is written.
 pub fn extract_zip(
     bytes: &[u8],
     dir: &Path,
-    existing: &Destination,
+    existing: &SaveArgs,
     term: &Term,
 ) -> Result<Vec<PathBuf>> {
     Unpack::plan(std::io::Cursor::new(bytes), dir, existing, term)?.write()
@@ -261,7 +74,7 @@ impl<R: Read + Seek> Unpack<R> {
     /// An entry that is absolute or climbs out with `..` would let whoever produced the archive
     /// write anywhere the user can, so the whole archive is refused. Files already there follow
     /// `existing` (`--clobber`, `--skip-existing`); a refusal of any of them refuses the archive.
-    pub fn plan(reader: R, dir: &Path, existing: &Destination, term: &Term) -> Result<Self> {
+    pub fn plan(reader: R, dir: &Path, existing: &SaveArgs, term: &Term) -> Result<Self> {
         let mut archive = zip::ZipArchive::new(reader)
             .map_err(|e| usage(format!("the download is not a ZIP archive: {e}")))?;
         let mut dirs = Vec::new();
@@ -294,9 +107,10 @@ impl<R: Read + Seek> Unpack<R> {
         let mut files = Vec::with_capacity(placed.len());
         let mut skipped = 0;
         for (i, path) in placed {
-            match existing.check(&path, term)? {
-                Existing::Write => files.push((i, path)),
-                Existing::Skip => skipped += 1,
+            if existing.proceed(term, &Dest::File(path.clone()))? {
+                files.push((i, path));
+            } else {
+                skipped += 1;
             }
         }
         Ok(Self { archive, dir: dir.to_owned(), dirs, files, skipped })
@@ -447,7 +261,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bytes = zip_of(&[("a.txt", "one"), ("./a.txt", "two")]);
         let err =
-            extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped()).unwrap_err();
+            extract_zip(&bytes, tmp.path(), &SaveArgs::default(), &Term::piped()).unwrap_err();
         assert!(err.to_string().contains("twice"), "{err}");
         assert!(!tmp.path().join("a.txt").exists());
     }
@@ -479,7 +293,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bytes = zip_of(&[("a.txt", "one"), ("sub/b.txt", "two")]);
         let written =
-            extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped()).unwrap();
+            extract_zip(&bytes, tmp.path(), &SaveArgs::default(), &Term::piped()).unwrap();
         assert_eq!(written.len(), 2);
         assert_eq!(std::fs::read_to_string(tmp.path().join("sub/b.txt")).unwrap(), "two");
     }
@@ -490,7 +304,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("out");
         let bytes = zip_of(&[("fine.txt", "ok"), ("../escaped.txt", "owned")]);
-        let err = extract_zip(&bytes, &dir, &Destination::default(), &Term::piped()).unwrap_err();
+        let err = extract_zip(&bytes, &dir, &SaveArgs::default(), &Term::piped()).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("outside"), "{err}");
         assert!(!tmp.path().join("escaped.txt").exists());
@@ -502,12 +316,12 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bytes = zip_of(&[("a.txt", "new")]);
         let piped = Term::piped();
-        extract_zip(&bytes, tmp.path(), &Destination::default(), &piped).unwrap();
-        let again = extract_zip(&bytes, tmp.path(), &Destination::default(), &piped);
+        extract_zip(&bytes, tmp.path(), &SaveArgs::default(), &piped).unwrap();
+        let again = extract_zip(&bytes, tmp.path(), &SaveArgs::default(), &piped);
         assert_eq!(again.unwrap_err().exit_code(), 2);
-        let skip = Destination { skip_existing: true, ..Destination::default() };
+        let skip = SaveArgs { skip_existing: true, ..SaveArgs::default() };
         assert!(extract_zip(&bytes, tmp.path(), &skip, &piped).unwrap().is_empty());
-        let clobber = Destination { clobber: true, ..Destination::default() };
+        let clobber = SaveArgs { clobber: true, ..SaveArgs::default() };
         assert_eq!(extract_zip(&bytes, tmp.path(), &clobber, &piped).unwrap().len(), 1);
     }
 
@@ -521,18 +335,18 @@ pub(crate) mod tests {
         std::fs::write(tmp.path().join("docs"), "a file").unwrap();
         let bytes = zip_of(&[("docs/a.txt", "x")]);
         let err =
-            extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped()).unwrap_err();
+            extract_zip(&bytes, tmp.path(), &SaveArgs::default(), &Term::piped()).unwrap_err();
         assert!(err.to_string().contains("is not a directory"), "{err}");
 
         let into = tmp.path().join("out");
         let err =
-            extract_zip(&bytes, &tmp.path().join("docs"), &Destination::default(), &Term::piped())
+            extract_zip(&bytes, &tmp.path().join("docs"), &SaveArgs::default(), &Term::piped())
                 .unwrap_err();
         assert!(err.to_string().contains("is not a directory"), "{err}");
         assert!(!into.exists());
 
         let both = zip_of(&[("a", "file"), ("a/b", "under it")]);
-        let err = extract_zip(&both, &into, &Destination::default(), &Term::piped()).unwrap_err();
+        let err = extract_zip(&both, &into, &SaveArgs::default(), &Term::piped()).unwrap_err();
         assert!(err.to_string().contains("both as a file and as a directory"), "{err}");
         assert!(!into.exists());
     }
@@ -542,20 +356,10 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("b.txt"), "mine").unwrap();
         let bytes = zip_of(&[("a.txt", "new"), ("b.txt", "new")]);
-        let err = extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped());
+        let err = extract_zip(&bytes, tmp.path(), &SaveArgs::default(), &Term::piped());
         assert_eq!(err.unwrap_err().exit_code(), 2);
         assert!(!tmp.path().join("a.txt").exists(), "nothing was written");
         assert_eq!(std::fs::read_to_string(tmp.path().join("b.txt")).unwrap(), "mine");
-    }
-
-    #[test]
-    fn a_server_name_cannot_choose_the_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dest = Destination { dir: Some(tmp.path().to_owned()), ..Destination::default() };
-        let Dest::File(path) = dest.file_for("../../.ssh/authorized_keys").unwrap() else {
-            panic!("a file")
-        };
-        assert_eq!(path, tmp.path().join("authorized_keys"));
     }
 
     /// Bug this prevents: an artifact spooled to the system temporary directory, which may be a
@@ -567,7 +371,7 @@ pub(crate) mod tests {
             Box::pin(futures::stream::iter([Ok(bytes::Bytes::from_static(b"zip bytes"))]))
         };
         let tmp = tempfile::tempdir().unwrap();
-        let bar = ProgressBar::new(&Term::piped(), "a", None);
+        let bar = ProgressBar::for_transfer(&Term::piped(), "a", None);
         let mut spooled = spool(&mut body(), tmp.path(), &bar).await.unwrap();
         let mut back = String::new();
         spooled.read_to_string(&mut back).unwrap();

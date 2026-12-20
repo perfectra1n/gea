@@ -23,8 +23,9 @@ use super::artifacts::list_artifacts;
 use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, resolve_run};
 use super::{DownloadArgs, here, int};
-use crate::cmd::support::download::{self, Destination, Existing, ProgressBar, Unpack};
+use crate::cmd::support::download::{self, Unpack};
 use crate::cmd::support::resolve::{Matching, Noun, pick};
+use crate::cmd::support::transfer::{ProgressBar, SaveArgs, Sink};
 use crate::cmd::support::{self, Emit, Window, usage};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_line;
@@ -84,8 +85,8 @@ pub(super) async fn download(
         let (_, mut body) =
             api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
         let size = u64::try_from(artifact.size_in_bytes).ok();
-        let bar = ProgressBar::new(&term, &defang_line(&artifact.name), size);
-        let dir = args.dest.dir()?;
+        let bar = ProgressBar::for_transfer(&term, &defang_line(&artifact.name), size);
+        let dir = download::unpack_dir(&args.dest)?;
         let spooled = download::spool(&mut body, &dir, &bar).await?;
         bar.finish();
         let into = if one { dir } else { dir.join(base_name(&artifact.name)?) };
@@ -127,30 +128,26 @@ async fn keep_archives(
     api: &Api,
     slug: &RepoSlug,
     live: &[&ActionArtifact],
-    dest: &Destination,
+    dest: &SaveArgs,
 ) -> Result<()> {
     let mut wanted = Vec::with_capacity(live.len());
     let mut claimed: BTreeMap<String, &str> = BTreeMap::new();
     for artifact in live {
         let name = format!("{}.zip", artifact.name);
-        let to = dest.file_for(&name)?;
+        let to = dest.destination(&name)?;
         if let Dest::File(path) = &to {
             claim(&mut claimed, path, &artifact.name)?;
         }
-        if dest.check_dest(&to, term)? == Existing::Write {
+        if dest.proceed(term, &to)? {
             wanted.push((artifact, name, to));
         }
     }
+    let mut sink = Sink { emit, term, force: globals.force, debug: globals.debug };
     for (artifact, name, to) in wanted {
         let (mime, mut body) =
             api.artifact().download(&slug.owner, &slug.name, &artifact.id.to_string()).await?;
         let size = u64::try_from(artifact.size_in_bytes).ok();
-        let bar = ProgressBar::new(term, &defang_line(&artifact.name), size);
-        let written =
-            download::write_stream(mime.as_str(), &mut body, &to, term, globals.force, &bar)
-                .await?;
-        bar.finish();
-        download::report_written(emit, term, &to, &name, written)?;
+        sink.save(mime.as_str(), &mut body, &to, &name, size).await?;
     }
     Ok(())
 }
@@ -200,20 +197,18 @@ async fn log_archive(
     api: &Api,
     slug: &RepoSlug,
     run: &ActionWorkflowRun,
-    dest: &Destination,
+    dest: &SaveArgs,
 ) -> Result<()> {
     let name = format!("run-{}-logs.zip", run.id);
-    let to = dest.file_for(&name)?;
-    if dest.check_dest(&to, term)? == Existing::Skip {
+    let to = dest.destination(&name)?;
+    if !dest.proceed(term, &to)? {
         return Ok(());
     }
     let (mime, mut body) =
         api.repo().get_workflow_run_logs(&slug.owner, &slug.name, int(run.id.get())?).await?;
-    let bar = ProgressBar::new(term, &name, None);
-    let written =
-        download::write_stream(mime.as_str(), &mut body, &to, term, globals.force, &bar).await?;
-    bar.finish();
-    download::report_written(emit, term, &to, &name, written)
+    let mut sink = Sink { emit, term, force: globals.force, debug: globals.debug };
+    sink.save(mime.as_str(), &mut body, &to, &name, None).await?;
+    Ok(())
 }
 
 /// The artifacts to download: the newest of each name (a rerun uploads again under the same
@@ -355,7 +350,7 @@ mod tests {
             name: name.iter().map(|s| (*s).to_owned()).collect(),
             zip,
             logs,
-            dest: Destination { output: Some("out.zip".into()), ..Destination::default() },
+            dest: SaveArgs { output: Some("out.zip".into()), ..SaveArgs::default() },
         };
         assert!(check_output(&args(&[], false, true)).is_ok());
         assert!(check_output(&args(&["dist"], true, false)).is_ok());

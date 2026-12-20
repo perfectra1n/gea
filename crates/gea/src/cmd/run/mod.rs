@@ -81,7 +81,7 @@ use crate::cmd::run_ref::{JobRef, RunRef};
 
 use crate::args::{EndBound, LocalRev, RunStatusFilter, TimeBound, UserArg, YesArg};
 use crate::cmd::support;
-use crate::cmd::support::download::Destination;
+use crate::cmd::support::transfer::SaveArgs;
 use crate::cmd::support::{Emit, FieldTable, Interval, Prepared, Timeout};
 pub(crate) use log_shape::LogShape;
 
@@ -332,7 +332,7 @@ pub struct DownloadArgs {
     #[arg(long, conflicts_with = "name")]
     pub logs: bool,
     #[command(flatten)]
-    pub dest: Destination,
+    pub dest: SaveArgs,
 }
 
 #[derive(Debug, ClapArgs)]
