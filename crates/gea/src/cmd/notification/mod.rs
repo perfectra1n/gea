@@ -159,10 +159,11 @@ impl Filters {
 
 #[derive(Debug, ClapArgs)]
 pub struct MarkArgs {
-    /// Thread ids, as printed by `list`. Omit them to act on everything unread
+    /// Thread ids, as printed by `list`. Omit them to act on the inbox: `read` marks its unread
+    /// threads, `unread` its read ones; pinned threads stay pinned
     #[arg(value_parser = crate::args::refusing::<NotificationId>, value_name = "ID")]
     pub ids: Vec<NotificationId>,
-    /// Act on every thread, including ones already read
+    /// With no ids, act on every thread whatever its state, pinned ones too
     #[arg(short = 'a', long)]
     pub all: bool,
 }
@@ -277,29 +278,51 @@ async fn mark(
         return each(emit, api, &args.ids, status).await;
     }
 
-    // No ids: the collection routes, which is the "mark my inbox read" gesture.
-    let q = query::NotifyReadListQuery {
-        // Gitea declares this `all` a string, unlike the one on the list routes.
-        all: Some(args.all.to_string()),
-        to_status: Some(status.as_str().to_owned()),
-        ..Default::default()
-    };
+    // No ids: the collection routes, the "mark my inbox read (or unread)" gesture.
+    let (all, status_types) = inbox_scope(status, args.all);
+    let to_status = Some(status.as_str().to_owned());
     let touched: Vec<NotificationThread> = match &globals.repo {
         Some(r) => {
             let q = query::NotifyReadRepoListQuery {
-                all: Some(args.all.to_string()),
-                to_status: Some(status.as_str().to_owned()),
+                all,
+                status_types,
+                to_status,
                 ..Default::default()
             };
             api.notify().read_repo_list(&r.slug.owner, &r.slug.name, &q).await?
         }
-        None => api.notify().read_list(&q).await?,
+        None => {
+            let q =
+                query::NotifyReadListQuery { all, status_types, to_status, ..Default::default() };
+            api.notify().read_list(&q).await?
+        }
     };
     if emit.machine() {
         emit.json(&touched)?;
     }
     emit.done(&format!("marked {} {status}", count(touched.len())));
     Ok(())
+}
+
+/// Which threads `read`/`unread` with no ids changes: `(all, status-types)`.
+///
+/// Gitea's default status type is `unread`, which is right for `read` and wrong for `unread`: it
+/// would re-mark threads already unread and change nothing. So the state each one moves threads
+/// *from* is spelled out (`read` → the unread ones, `unread` → the read ones), and pinned threads
+/// are left pinned, as `list --mark-read` leaves them. `-a` sends `all=true`, under which Gitea
+/// ignores the status types and changes every thread, pinned ones too.
+fn inbox_scope(status: ThreadState, all: bool) -> (Option<String>, Vec<String>) {
+    let from = match status {
+        ThreadState::Read => ThreadState::Unread,
+        ThreadState::Unread => ThreadState::Read,
+        // No collection gesture pins: `pin` always names its threads.
+        ThreadState::Pinned => ThreadState::Unread,
+    };
+    match all {
+        // Gitea declares this `all` a string, unlike the one on the list routes.
+        true => (Some("true".to_owned()), Vec::new()),
+        false => (None, vec![from.as_str().to_owned()]),
+    }
 }
 
 /// `read`, `unread`, `pin` and `unpin` with ids: one PATCH per thread, through the multi-target
@@ -737,6 +760,32 @@ mod pin_tests {
         result.unwrap();
         let doc: serde_json::Value = serde_json::from_str(&out).expect("one document");
         assert_eq!(doc, serde_json::json!([{"id": 5}, {"id": 6}]));
+    }
+
+    /// Bug this prevents: `unread` with no ids asking Gitea for its default status type
+    /// (unread), so it re-marked the threads that were unread already, changed nothing, and said
+    /// it had marked them. It asks for the read threads; `-a` for every thread.
+    #[test]
+    fn unread_without_ids_marks_the_read_threads() {
+        for (argv, want) in [
+            (&["notification", "unread", "--json", "id"][..], "status-types=read&to-status=unread"),
+            (&["notification", "read", "--json", "id"][..], "status-types=unread&to-status=read"),
+            (&["notification", "unread", "-a", "--json", "id"][..], "all=true&to-status=unread"),
+        ] {
+            let fake = Arc::new(t::on(
+                t::transport(),
+                "PUT",
+                "/api/v1/notifications",
+                Canned::json(205, r#"[{"id":5}]"#),
+            ));
+            let (result, out) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let sent = t::calls(&fake, "PUT", "/api/v1/notifications");
+            assert_eq!(sent.len(), 1, "{argv:?}");
+            assert_eq!(sent[0].query, want, "{argv:?}");
+            let doc: serde_json::Value = serde_json::from_str(&out).expect("one document");
+            assert_eq!(doc, serde_json::json!([{"id": 5}]), "{argv:?}");
+        }
     }
 
     #[test]
