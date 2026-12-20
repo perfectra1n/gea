@@ -672,14 +672,38 @@ async fn locate(
 // ------------------------------------------------------------------------------------------- misc
 
 fn open_compare(rt: &Runtime, slug: &RepoSlug, base: &str, head: &str) -> Result<()> {
-    // `path`, not `segment`: the compare page wants a branch's `/` as it is.
-    let url = support::WebUrl::root(rt).repo(slug)?.path(&format!("compare/{base}...{head}"));
+    let url = compare_url(support::WebUrl::root(rt), slug, base, head)?;
     support::Interact::of(rt).open(&url)
+}
+
+/// The compare page of `base...head`. `path`, not `segment`: the page wants a branch's `/` as
+/// it is; encoded as a path, so a `..` in a branch typed on the command line cannot climb out
+/// of the page.
+fn compare_url(
+    root: support::WebUrl,
+    slug: &RepoSlug,
+    base: &str,
+    head: &str,
+) -> Result<support::WebUrl> {
+    let tail = format!("compare/{base}...{head}");
+    Ok(root.repo(slug)?.path(&gitea_core::http::encode::path_like(&tail)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A branch typed on the command line reaches the compare page as it is, `/` and all; one
+    /// with a `..` segment would climb out of the page and is refused.
+    #[test]
+    fn the_compare_page_keeps_a_branchs_slash_and_refuses_a_climb() {
+        let root = || support::WebUrl::from_server("https://h.example");
+        let slug = RepoSlug::new("o", "r");
+        let url = compare_url(root(), &slug, "main", "feat/x").unwrap();
+        assert_eq!(url.as_str(), "https://h.example/o/r/compare/main...feat/x");
+        let e = compare_url(root(), &slug, "main", "feat/../../../admin").unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+    }
     use gitea_core::context::git::{FakeGit, GitOutput, agit};
 
     /// `locate` asks for the number the *push* reported, and this is the behaviour it depends on:
