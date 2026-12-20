@@ -481,7 +481,9 @@ pub(crate) struct Reruns {
     stopped: Option<Error>,
     /// How many failed runs were tried.
     tried: usize,
-    /// Each run the server refused to rerun, named, in order; each was reported as it happened.
+    /// Each run the server refused to rerun, named, in order. Said nowhere as it happened: the
+    /// error [`Reruns::into_result`] answers lists each, as the target executor lists a failed
+    /// target.
     refused: Vec<(String, Error)>,
     /// The first rerun a dry run withheld, which is the command's answer when nothing failed.
     withheld: Option<Error>,
@@ -491,10 +493,11 @@ pub(crate) struct Reruns {
 }
 
 impl Reruns {
-    /// How many runs were rerun; or what stopped the loop; or, once every run was tried, the one
-    /// refusal as its own error, or several as [`ErrorKind::TargetsFailed`] (naming each run,
-    /// under the exit code they share or 1, retried by `gea ci rerun` for the same target), as
-    /// the target executor reports them; or the dry run's withheld write.
+    /// How many runs were rerun; or what stopped the loop; or, once every run was tried, the
+    /// refusals: the only run tried refused is its own error, and otherwise they are
+    /// [`ErrorKind::TargetsFailed`] (naming each run, under the exit code they share or 1,
+    /// retried by `gea ci rerun` for the same target), as the target executor reports one target
+    /// or several; or the dry run's withheld write.
     ///
     /// Nothing rerun while a run of `resolved` that cannot be read counts as failed is the
     /// [`ErrorKind::CiFailed`] `gea ci` reports for it (exit 1, `repo` as [`repo_flag`]): a
@@ -515,7 +518,7 @@ impl Reruns {
                 }))
             }
             (0, None) => Ok(self.reran),
-            (1, _) => match refused.pop() {
+            (1, _) if self.tried == 1 => match refused.pop() {
                 Some((_, only)) => Err(only),
                 None => Ok(self.reran),
             },
@@ -544,8 +547,10 @@ impl Reruns {
 /// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A failure that
 /// every run would meet alike ([`Error::stops_a_batch`]: a token refused or short of a scope,
 /// a 403, the connection gone, the server failing, the rate limit) stops the loop and is [`Reruns::into_result`]'s answer,
-/// with the reruns before it still counted; any other refusal is about that run, so it is said
-/// and the next run is tried, and one refusal does not leave the rest unrerun.
+/// with the reruns before it still counted, and the refusals before it and the runs not tried
+/// said through `say` as the target executor says them; any other refusal is about that run, so
+/// the next run is tried, and one refusal does not leave the rest unrerun. A refusal is not said
+/// as it happens: [`Reruns::into_result`]'s error lists it, once.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
@@ -560,7 +565,10 @@ pub(crate) async fn rerun_failed(
         withheld: None,
         unreadable: vec![],
     };
-    for run in selected.iter().filter(|r| r.verdict().fails()) {
+    let failing: Vec<&ActionWorkflowRun> =
+        selected.iter().copied().filter(|r| r.verdict().fails()).collect();
+    let label = |run: &ActionWorkflowRun| format!("{} (run {})", workflow_file(&run.path), run.id);
+    for (i, run) in failing.iter().enumerate() {
         let workflow = workflow_file(&run.path);
         if run.verdict() == Verdict::Unreadable {
             say(&format!(
@@ -581,17 +589,18 @@ pub(crate) async fn rerun_failed(
                 reruns.withheld = reruns.withheld.or(Some(e));
             }
             Err(e) if e.stops_a_batch() => {
+                let before: Vec<(String, StepFailure)> =
+                    reruns.refused.iter().map(|(l, e)| (l.clone(), StepFailure::from(e))).collect();
+                let rest: Vec<String> = failing[i + 1..]
+                    .iter()
+                    .filter(|r| r.verdict() != Verdict::Unreadable)
+                    .map(|r| label(r))
+                    .collect();
+                support::targets::say_stopped(&mut say, &before, &rest, &label(run));
                 reruns.stopped = Some(e);
                 break;
             }
-            Err(e) => {
-                say(&format!(
-                    "could not rerun the failed jobs of {workflow} (run {}): {}",
-                    run.id,
-                    gitea_core::error::render::error_line(&e)
-                ));
-                reruns.refused.push((format!("{workflow} (run {})", run.id), e));
-            }
+            Err(e) => reruns.refused.push((label(run), e)),
         }
     }
     reruns

@@ -1033,7 +1033,8 @@ async fn rerun_hits_the_failed_jobs_route_for_failed_runs_only() {
 /// Bug this prevents: a run with no conclusion, or one this build cannot read, sent to the
 /// rerun route, which Gitea refuses for a run that did not fail; and that one refusal stopping
 /// the loop, so the failed runs after it were never rerun. Only a failed run is rerun, every one
-/// is tried, each is reported, and a refusal fails the command afterwards.
+/// is tried, and a refusal fails the command afterwards, said once: in that error, naming the
+/// run, as the target executor lists a failed target, not as it happens as well.
 #[tokio::test]
 async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_rest() {
     let fake = on(
@@ -1061,13 +1062,54 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
         paths,
         [format!("{RUNS}/6442/rerun-failed-jobs"), format!("{RUNS}/6445/rerun-failed-jobs")]
     );
-    assert_eq!(said.len(), 4, "{said:?}");
-    assert!(said[0].starts_with("could not rerun the failed jobs of ci.yml (run 6442): "));
-    assert_eq!(said[1], "reran failed jobs of lint.yml (run 6445)");
-    assert!(said[2].starts_with("skipped none.yml (run 6447): "), "{said:?}");
-    assert!(said[3].starts_with("skipped odd.yml (run 6446): "), "{said:?}");
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert_eq!(said[0], "reran failed jobs of lint.yml (run 6445)");
+    assert!(said[1].starts_with("skipped none.yml (run 6447): "), "{said:?}");
+    assert!(said[2].starts_with("skipped odd.yml (run 6446): "), "{said:?}");
     let err = reruns.into_result(&resolved(None), None).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
+    let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
+    assert_eq!((failed.len(), *total), (1, 2), "{err}");
+    let text = rendered(&err);
+    assert_eq!(text.matches("ci.yml (run 6442)").count(), 1, "{text}");
+}
+
+/// Bug this prevents: a refusal said as it happened, then lost when a refused token stopped
+/// the loop on a later run, since the token's error is the answer. As the target executor
+/// does, what failed before the stop and what was not tried are said beside that error.
+#[tokio::test]
+async fn a_refusal_before_a_stop_is_said_beside_it() {
+    let fake = on(
+        testing::transport(),
+        "POST",
+        &format!("{RUNS}/6442/rerun-failed-jobs"),
+        Canned::json(409, r#"{"message":"this run cannot be rerun"}"#),
+    );
+    let fake = Arc::new(on(
+        fake,
+        "POST",
+        &format!("{RUNS}/6446/rerun-failed-jobs"),
+        Canned::json(401, r#"{"message":"token is required"}"#),
+    ));
+    let runs = vec![
+        run(6442, "ci.yml", "completed", "failure"),
+        run(6445, "lint.yml", "completed", "failure"),
+        run(6446, "docs.yml", "completed", "failure"),
+    ];
+    let selected = select(&runs, false, None);
+    let mut said = Vec::new();
+    let reruns =
+        rerun_failed(&testing::api(fake.clone()), &slug(), &selected, |l| said.push(l.to_owned()))
+            .await;
+    assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
+    let err = reruns.into_result(&resolved(None), None).unwrap_err();
+    assert_eq!(err.exit_code(), 4, "{err}");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("failed: ci.yml (run 6442): "), "{said:?}");
+    assert_eq!(
+        said[1],
+        "not tried: lint.yml (run 6445), which would fail the same way as docs.yml (run 6446)"
+    );
 }
 
 /// Bug this prevents: `gea ci rerun` passing over a run whose conclusion it cannot read without a
@@ -1163,7 +1205,11 @@ async fn an_auth_failure_stops_the_reruns_at_once() {
         .await;
         let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
         assert_eq!(paths, [format!("{RUNS}/6442/rerun-failed-jobs")], "{status}");
-        assert!(said.is_empty(), "{status}: {said:?}");
+        assert_eq!(
+            said,
+            ["not tried: lint.yml (run 6445), which would fail the same way as ci.yml (run 6442)"],
+            "{status}"
+        );
         assert_eq!(reruns.reran, 0, "{status}");
         let err = reruns.into_result(&resolved(None), None).expect_err("stops at the first");
         assert_ne!(err.exit_code(), 0, "{status}");
