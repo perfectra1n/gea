@@ -705,8 +705,14 @@ fn api_request(ctx: &RequestCtx) -> Option<Step> {
 
 /// A request path relative to `/api/v1/`, as `gea api` takes it; `None` for a path that is not
 /// under the API prefix, such as a web route, which `gea api` would send to a different place.
+///
+/// Only the path is searched: a query or fragment may name an API path of its own
+/// (`/user/login?redirect_to=/api/v1/x`) without the request being an API request. What
+/// follows the prefix, query and fragment included, is the result.
 fn api_rel(path: &str) -> Option<&str> {
-    path.split_once("/api/v1/").map(|(_, r)| r.trim_start_matches('/'))
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    let at = path[..end].find("/api/v1/")?;
+    Some(path[at + "/api/v1/".len()..].trim_start_matches('/'))
 }
 
 /// `gea api [-X method] <rel>` on the instance the request ran against.
@@ -4608,6 +4614,18 @@ mod tests {
         );
         assert!(text.contains("    name=ci^[[2J^Jx^?\\u{9b}\n"), "{text:?}");
         assert!(!text.contains('\u{1b}') && !text.contains('\u{9b}'), "{text:?}");
+    }
+
+    /// Bug this prevents: a web route whose query names an API path, such as a sign-in
+    /// redirect's `?next=/api/v1/y`, read as that API path, and a `gea api` step built for a
+    /// request that was never an API request. Only the path is searched for the API prefix.
+    #[test]
+    fn the_api_prefix_is_found_in_the_path_not_the_query() {
+        assert_eq!(api_rel("/x?next=/api/v1/y"), None);
+        assert_eq!(api_rel("/x#/api/v1/y"), None);
+        assert_eq!(api_rel("/api/v1/repos/o/r?next=/api/v1/y"), Some("repos/o/r?next=/api/v1/y"));
+        assert_eq!(api_rel("/gitea/api/v1/repos/o/r#frag"), Some("repos/o/r#frag"));
+        assert_eq!(api_rel("/api/v1/version"), Some("version"));
     }
 
     /// Bug this prevents: a remedy step reading the failed request back as
