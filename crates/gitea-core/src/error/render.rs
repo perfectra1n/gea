@@ -766,6 +766,36 @@ pub fn command(words: &str, host: Option<&str>, repo: Option<&RepoSlug>) -> Stri
     command_with(words, &[], host, repo)
 }
 
+thread_local! {
+    /// Saved host names a printed `--host` spells as an address instead; see [`spell_host_as`].
+    static ADDRESSES: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Spell the host saved as `name` as `address` in every `--host` this thread prints from now on.
+///
+/// For a host whose name alone a later run would read with another scheme
+/// ([`HostEntry::host_flag`](crate::config::HostEntry::host_flag)): `--host h:3000` for a
+/// plain-http host reconnects over https, `--host http://h:3000` does not. Called by whatever
+/// chooses the hosts a command runs against (`gea`'s runtime), so every hint, in this module or
+/// the command's own, names the host the same way without each carrying its scheme. A command
+/// runs on one thread, so this is as wide as the run and no wider.
+pub fn spell_host_as(name: &str, address: &str) {
+    ADDRESSES.with(|a| {
+        let mut a = a.borrow_mut();
+        a.retain(|(n, _)| n != name);
+        a.push((name.to_owned(), address.to_owned()));
+    });
+}
+
+/// How a printed `--host` names the host saved as `name`: its address when [`spell_host_as`] gave
+/// one, otherwise the name.
+fn host_word(name: &str) -> String {
+    let spelled =
+        ADDRESSES.with(|a| a.borrow().iter().find(|(n, _)| n == name).map(|(_, a)| a.clone()));
+    crate::dry_run::shell_word(spelled.as_deref().unwrap_or(name))
+}
+
 /// [`command`] for a command with operands: data the user named, which this quotes. `words` are
 /// the verb and any flags, as the caller writes them.
 ///
@@ -794,7 +824,7 @@ pub fn command_with(
     }
     if let Some(h) = host.filter(|h| !h.is_empty()) {
         out.push_str(" --host ");
-        out.push_str(&word(h));
+        out.push_str(&host_word(h));
     }
     if let Some(r) = repo {
         out.push_str(" -R ");
@@ -4550,6 +4580,17 @@ mod tests {
             ci_command("logs", Some("-wip"), host, Some(&slug)),
             "gea ci logs --host h.example -R o/r -- -wip"
         );
+    }
+
+    /// A host spelled by its address is so spelled in every printed `--host`, and only that host.
+    #[test]
+    fn a_host_spelled_by_its_address_is_printed_so() {
+        spell_host_as("h.example:3000", "http://h.example:3000");
+        assert_eq!(
+            command("repo view", Some("h.example:3000"), None),
+            "gea repo view --host http://h.example:3000"
+        );
+        assert_eq!(command("repo view", Some("h.example"), None), "gea repo view --host h.example");
     }
 
     /// Commands that reach no instance, or name the one they mean themselves, and so carry no

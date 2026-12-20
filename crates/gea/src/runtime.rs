@@ -216,6 +216,7 @@ impl Runtime {
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
+        spell_hosts(&hosts);
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let rt = Self {
@@ -610,6 +611,18 @@ fn describe_source(source: Option<&TokenSource>) -> String {
     }
 }
 
+/// Have every hint this run prints name a host whose saved name would read back with another
+/// scheme (a plain-http instance from `GEA_HOST`, or saved as `http://`) by its address, so a
+/// pasted `--host` reconnects as this run did. See
+/// [`render::spell_host_as`](gitea_core::error::render::spell_host_as).
+fn spell_hosts(hosts: &Hosts) {
+    for entry in hosts.hosts() {
+        if let Some(address) = entry.host_flag() {
+            gitea_core::error::render::spell_host_as(entry.name.as_str(), &address);
+        }
+    }
+}
+
 /// Terminal detection, then the `--color` flag or the stored preference on top.
 fn term_for(globals: &GlobalOpts, config: &Config, host: &HostKey) -> Term {
     let mut term = Term::detect();
@@ -840,6 +853,35 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a hint naming a plain-http instance adopted from the environment as
+    /// `--host h:3000`, which a later run reads as https. Such a host is named by its address;
+    /// an https one, and a saved local one, keep their names.
+    #[test]
+    fn a_plain_http_host_is_named_by_its_address_in_every_hint() {
+        use gitea_core::config::MapEnv;
+        use gitea_core::error::render::command;
+        let mut hosts = Hosts::empty_at(Path::new("/nonexistent/hosts.toml"));
+        hosts.add_host("https://secure.example").unwrap();
+        hosts.add_host("http://localhost:3000").unwrap();
+        let env =
+            MapEnv::new().with("GEA_HOST", "http://plain.example:3000").with("GEA_TOKEN", "t");
+        hosts.adopt_env_host(None, &env).unwrap();
+
+        spell_hosts(&hosts);
+        assert_eq!(
+            command("repo view", Some("plain.example:3000"), None),
+            "gea repo view --host http://plain.example:3000"
+        );
+        assert_eq!(
+            command("repo view", Some("secure.example"), None),
+            "gea repo view --host secure.example"
+        );
+        assert_eq!(
+            command("repo view", Some("localhost:3000"), None),
+            "gea repo view --host localhost:3000"
+        );
+    }
 
     /// Bug this prevents: the environment's last-resort instance URL being taken when nothing
     /// can authenticate to it, replacing "no host is set up" with a confusing 401 later.
