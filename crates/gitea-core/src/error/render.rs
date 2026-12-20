@@ -556,8 +556,9 @@ fn api_command(ctx: &RequestCtx) -> String {
 }
 
 /// The `gea api …` command equivalent to the request that failed, its method included: what
-/// "run it again, and see" means. Runnable, and useful in its own right: layer 1 always works
-/// even when a generated model or a porcelain command does not.
+/// "run it again" means. Only for a request the error proves was never sent (a dry run's
+/// withheld write): after anything else a write may have gone through, and a remedy reads with
+/// [`api_command`] instead. It carries no body, so it is the request's line, not a replay.
 fn api_resend(ctx: &RequestCtx) -> String {
     api_request(ctx, ctx.method.as_deref())
 }
@@ -1437,7 +1438,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "resolve the conflict described in the server message before retrying.",
             ))
-            .todo(Line::step(1, api_resend(ctx)).and_text("  (inspect the request response)"))
+            .todo(Line::step(1, api_command(ctx)).and_text("  (read the current state)"))
             .todo(Line::text("2. correct the reported conflict, then retry")),
 
         Validation { fields, server_message } => {
@@ -1724,12 +1725,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(
                 Line::text("1. inspect the response headers: ")
-                    .and_cmd(format!("{} -i", api_resend(ctx)))
+                    .and_cmd(format!("{} -i", api_command(ctx)))
                     .hang(3),
             )
             .todo(
                 Line::text("2. request a limited number of items: ")
-                    .and_cmd(format!("{} --limit 500", api_resend(ctx)))
+                    .and_cmd(format!("{} --limit 500", api_command(ctx)))
                     .hang(3),
             )
             .todo(Line::text("3. report unexpected pagination behavior to the server or proxy administrator"))
@@ -1783,7 +1784,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("body", quoted(body_excerpt))
             .todo(Line::text("inspect the response for details."))
-            .todo(Line::step(1, format!("{} -i", api_resend(ctx))).and_text("  (the full response)"))
+            .todo(Line::step(1, format!("{} -i", api_command(ctx))).and_text("  (read it, headers included)"))
             .todo(
                 Line::text(
                     "2. check the server and reverse proxy logs",
@@ -1799,7 +1800,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the response does not match the expected API format.",
             ))
-            .todo(Line::step(1, api_resend(ctx)).and_text("  (inspect the API response)"))
+            .todo(Line::step(1, api_command(ctx)).and_text("  (read what the server holds now)"))
             .todo(Line::text("2. report the error with the field path shown above"))
             .todo(Line::note("a write may have succeeded before response decoding failed. Check before retrying.")),
 
@@ -4178,9 +4179,8 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: a conflict on `--host other.example` advising `gea api -X POST …`
-    /// with no `--host`, and a path with a query in it pasted unquoted, which a shell splits at
-    /// the `&`.
+    /// Bug this prevents: a conflict on `--host other.example` advising `gea api …` with no
+    /// `--host`, and a path with a query in it pasted unquoted, which a shell splits at the `&`.
     #[test]
     fn the_api_command_a_remedy_names_carries_the_instance() {
         let ctx = RequestCtx { instance: Some("bücher.example:3000".into()), ..ctx() };
@@ -4192,9 +4192,7 @@ mod tests {
             Color::Never,
         );
         assert!(
-            text.contains(
-                "1. gea api -X POST repos/perf3ct/gea/issues --host 'bücher.example:3000'"
-            ),
+            text.contains("1. gea api repos/perf3ct/gea/issues --host 'bücher.example:3000'"),
             "{text}"
         );
         let ctx = RequestCtx {
@@ -4258,5 +4256,50 @@ mod tests {
         let text = out("");
         assert!(!text.contains("reads still work"), "{text}");
         assert!(!text.contains("-R ''"), "{text}");
+    }
+
+    /// Bug this prevents: a `run rerun 5` whose answer did not decode, a `PATCH` answered with
+    /// an unexpected status, or a `POST` refused as a conflict advising `gea api -X POST …` as
+    /// its first step, which sends the write again though it may have gone through. A remedy
+    /// repeats a write only where nothing was sent: a dry run, which withheld it.
+    #[test]
+    fn no_remedy_repeats_a_write_that_may_have_been_sent() {
+        for method in ["DELETE", "PATCH", "POST", "PUT"] {
+            let ctx = RequestCtx {
+                method: Some(method.into()),
+                path: Some("/api/v1/repos/o/r/actions/runs/5/rerun".into()),
+                ..ctx()
+            };
+            for kind in all_variants() {
+                let name = variant_name(&kind);
+                let cmds = commands(&advise(&kind, &ctx));
+                if matches!(kind, ErrorKind::DryRunWithheld { .. }) {
+                    assert!(cmds.iter().any(|c| c.contains(&format!(" -X {method} "))), "{name}");
+                    continue;
+                }
+                for cmd in cmds {
+                    assert!(!cmd.contains(" -X "), "{name} after {method}: {cmd}");
+                }
+            }
+            for kind in [
+                ErrorKind::Decode {
+                    pointer: "/id".into(),
+                    expected: "integer".into(),
+                    body_excerpt: "{}".into(),
+                },
+                ErrorKind::UnexpectedStatus { status: 418, body_excerpt: "teapot".into() },
+                ErrorKind::Conflict { server_message: "already running".into() },
+            ] {
+                let name = variant_name(&kind);
+                let text = render(
+                    &Error { kind: Box::new(kind), ctx: Box::new(ctx.clone()) },
+                    Color::Never,
+                );
+                assert!(
+                    text.contains("1. gea api repos/o/r/actions/runs/5/rerun"),
+                    "{name} after {method}: {text}"
+                );
+            }
+        }
     }
 }
