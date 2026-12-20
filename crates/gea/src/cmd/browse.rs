@@ -19,6 +19,7 @@
 //!   issues and pull requests share one numbering sequence.
 
 use clap::Args as ClapArgs;
+use gitea_core::context::RepoSource;
 use gitea_core::error::Result;
 use gitea_core::http::encode;
 use gitea_core::types::RepoSlug;
@@ -85,9 +86,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     }
 
     support::in_runtime(globals, emit, async |rt, emit| {
-        let slug = rt.repo(globals)?.slug.clone();
+        let repo = rt.repo(globals)?;
+        let slug = repo.slug.clone();
+        let cwd = working_dir(rt, &repo.source, args.target.as_deref())?;
         let root = WebUrl::root(rt).repo(&slug)?;
-        let url = build_url(root, args, &resolve_ref(rt, args, &slug).await?)?;
+        let url = build_url(root, args, &resolve_ref(rt, args, &slug).await?, &cwd)?;
         if args.no_browser {
             // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
             return emit.line(url.as_str());
@@ -118,6 +121,27 @@ async fn resolve_ref(rt: &Runtime, args: &Args, slug: &RepoSlug) -> Result<Ref> 
     Ok(Ref::Branch(branch))
 }
 
+/// Where a path that starts at `.` or `..` starts: the working directory's place in the
+/// checkout (`docs/`), as `git rev-parse --show-prefix` says and as `gh browse` reads it. Empty
+/// — the repository root — for any other target, outside a checkout, and when the repository
+/// was named by `-R` or the environment rather than found from the checkout, where the working
+/// directory is no place in it.
+fn working_dir(rt: &Runtime, source: &RepoSource, target: Option<&str>) -> Result<String> {
+    let from_checkout = match source {
+        RepoSource::GitConfig { .. } | RepoSource::Remote { .. } => true,
+        RepoSource::Flag | RepoSource::Env { .. } => false,
+    };
+    if !from_checkout || !target.is_some_and(|t| starts_at_a_dot(split_line(t).0)) {
+        return Ok(String::new());
+    }
+    Ok(rt.git().show_prefix()?.unwrap_or_default())
+}
+
+/// Whether `path`'s first segment is `.` or `..`: a path from where the shell is.
+fn starts_at_a_dot(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("." | ".."))
+}
+
 /// What a file path is anchored to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ref {
@@ -127,7 +151,8 @@ pub(crate) enum Ref {
 }
 
 /// Build the URL. Pure, so every route below is covered by a test rather than by clicking.
-pub(crate) fn build_url(root: WebUrl, args: &Args, at: &Ref) -> Result<WebUrl> {
+/// `cwd` is where a file path starting at `.` or `..` starts, from [`working_dir`].
+pub(crate) fn build_url(root: WebUrl, args: &Args, at: &Ref, cwd: &str) -> Result<WebUrl> {
     if args.settings {
         return root.segment("settings");
     }
@@ -162,7 +187,7 @@ pub(crate) fn build_url(root: WebUrl, args: &Args, at: &Ref) -> Result<WebUrl> {
                 // caller gets the branchless route rather than a panic.
                 Ref::None => root.segment("src")?,
             };
-            let page = tree.path(&tree_path(path)?);
+            let page = tree.path(&tree_path(path, cwd)?);
             Ok(match line {
                 Some(l) => page.fragment(&format!("L{l}")),
                 None => page,
@@ -196,13 +221,17 @@ fn split_line(target: &str) -> (&str, Option<&str>) {
 /// as plainly as `README.md` and `docs/x` do, and `browse` sends no request that a dot segment
 /// could redirect, so they are resolved here rather than refused as a request path is.
 ///
+/// A path that starts at `.` or `..` is read from `cwd`, the working directory's place in the
+/// checkout ([`working_dir`]); any other path is from the repository root.
+///
 /// # Errors
 ///
 /// A usage error for a path whose `..` climbs above the repository root, where no file of the
 /// repository is.
-fn tree_path(path: &str) -> Result<String> {
+fn tree_path(path: &str, cwd: &str) -> Result<String> {
+    let base = if starts_at_a_dot(path) { cwd } else { "" };
     let mut kept: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for seg in base.split('/').chain(path.split('/')) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -250,7 +279,7 @@ mod tests {
     }
 
     fn url(a: &Args, at: &Ref) -> String {
-        build_url(WebUrl::from_server(ROOT), a, at).unwrap().to_string()
+        build_url(WebUrl::from_server(ROOT), a, at, "").unwrap().to_string()
     }
 
     /// Every documented target, in one table. Bug this prevents: a flag that parses and then
@@ -332,9 +361,14 @@ mod tests {
         assert_eq!(url(&args(Some("docs//x/")), &main), format!("{tree}/docs/x"));
         assert_eq!(url(&args(Some("docs/a/../x.md:3")), &main), format!("{tree}/docs/x.md#L3"));
         assert_eq!(url(&args(Some(".")), &main), tree);
-        assert_eq!(tree_path("a/b/../../c").unwrap(), "c");
+        assert_eq!(tree_path("a/b/../../c", "").unwrap(), "c");
+        // Only a path that starts at a dot is read from the working directory.
+        assert_eq!(tree_path("./x", "docs/").unwrap(), "docs/x");
+        assert_eq!(tree_path("..", "docs/a/").unwrap(), "docs");
+        assert_eq!(tree_path("x", "docs/").unwrap(), "x");
+        assert_eq!(tree_path("a/../x", "docs/").unwrap(), "x");
         for climbs in ["..", "../x", "a/../../x", "./.."] {
-            let e = tree_path(climbs).expect_err(climbs);
+            let e = tree_path(climbs, "").expect_err(climbs);
             assert_eq!(e.exit_code(), 2, "{climbs}");
             assert!(e.to_string().contains("repository root"), "{climbs}: {e}");
         }
@@ -404,6 +438,49 @@ mod output_contract {
         );
         result.expect("nothing to open");
         assert_eq!(printed, "https://forge.test/explore/code?q=fn%20main\n");
+    }
+
+    /// Bug this prevents: `gea browse .` run in `docs/` of a checkout opening the repository
+    /// root. A path that starts at `.` or `..` is where the shell is, as `gh browse` reads it;
+    /// any other path is from the repository root, as before.
+    #[test]
+    fn a_dot_path_is_read_from_the_working_directory_in_a_checkout() {
+        fn in_docs() -> gitea_core::context::git::FakeGit {
+            t::checkout().with_prefix("docs/")
+        }
+        let tree = "https://forge.test/o/r/src/branch/feature";
+        for (target, opened) in [
+            (".", format!("{tree}/docs\n")),
+            ("./x.md", format!("{tree}/docs/x.md\n")),
+            ("./x.md:3", format!("{tree}/docs/x.md#L3\n")),
+            ("..", format!("{tree}\n")),
+            ("../src/a.rs", format!("{tree}/src/a.rs\n")),
+            ("x.md", format!("{tree}/x.md\n")),
+        ] {
+            let (result, printed) =
+                t::run_captured(&["browse", "-n", target], Arc::new(t::transport()), in_docs);
+            result.unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert_eq!(printed, opened, "{target}");
+        }
+        let (result, _) =
+            t::run_captured(&["browse", "-n", "../.."], Arc::new(t::transport()), in_docs);
+        let e = result.expect_err("climbs above the root");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("repository root"), "{e}");
+
+        // At the root of the checkout, and with `-R` naming the repository rather than the
+        // checkout, `.` is the repository root.
+        let (result, printed) =
+            t::run_captured(&["browse", "-n", "."], Arc::new(t::transport()), t::checkout);
+        result.expect("at the root");
+        assert_eq!(printed, format!("{tree}\n"));
+        let (result, printed) = t::run_captured(
+            &["browse", "-n", "./x.md", "-R", "o/r", "--branch", "feature"],
+            Arc::new(t::transport()),
+            in_docs,
+        );
+        result.expect("-R");
+        assert_eq!(printed, format!("{tree}/x.md\n"));
     }
 
     /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.
