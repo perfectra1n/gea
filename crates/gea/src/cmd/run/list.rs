@@ -6,7 +6,7 @@ use gitea_core::types::{CommitSha, RepoSlug, Timestamp};
 use gitea_model::ActionWorkflowRun;
 
 use super::*;
-use crate::args::{ActionsOutcome, RunStatusFilter, TimeBound};
+use crate::args::{ActionsOutcome, EndBound, RunStatusFilter, TimeBound};
 use crate::cmd::ci::target::Target;
 use crate::cmd::commit::target;
 use crate::cmd::support;
@@ -36,6 +36,7 @@ pub(super) struct Filter {
     pub(super) head_sha: Option<CommitSha>,
     pub(super) actor: Option<String>,
     pub(super) since: Option<Timestamp>,
+    /// The window's last instant, kept: a bare `--until` date is the last second of its day.
     pub(super) until: Option<Timestamp>,
 }
 
@@ -72,7 +73,7 @@ impl Filter {
             head_sha,
             actor,
             since: args.since.map(|TimeBound(t)| t),
-            until: args.until.map(|TimeBound(t)| t),
+            until: args.until.map(|EndBound(t)| t),
         })
     }
 
@@ -106,7 +107,7 @@ impl Filter {
             return Scan::Stop;
         }
         if let (Some(until), Some(created)) = (self.until, created)
-            && created >= until.as_jiff()
+            && created > until.as_jiff()
         {
             return Scan::Skip;
         }
@@ -427,8 +428,8 @@ mod tests {
         assert_eq!(ids(&found), [500, 499, 498, 497]);
         assert_eq!(testing::page_requests(&fake, RUNS), ["page=1 limit=50"]);
 
-        // `--until` skips the newest instead, and is exclusive: run 498, created at 10:00 on
-        // the dot, is not before 10:00. So `--until <date>` ends with the day before it.
+        // `--until` skips the newest instead, and is inclusive, as `times list --until` is:
+        // run 498, created at 10:00 on the dot, is kept by an `--until` of 10:00.
         let until = "2026-09-10T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let filter = Filter {
             since: Some(Timestamp::from_jiff(since)),
@@ -439,7 +440,28 @@ mod tests {
             fetch_runs(&testing::api(runs_route(500)), &slug(), &filter, window(None, None, false))
                 .await
                 .unwrap();
-        assert_eq!(ids(&found), [497]);
+        assert_eq!(ids(&found), [498, 497]);
+    }
+
+    /// Bug this prevents: `run list --until 2026-09-09` ending at the 9th's first second, so the
+    /// day the user named was left out while `times list --until` kept it. A bare date is its
+    /// whole day: run 487 (23:00Z on the 9th) is the newest kept, run 488 (midnight on the
+    /// 10th) the first left out.
+    #[tokio::test]
+    async fn until_a_bare_date_keeps_that_whole_day() {
+        let now = "2026-09-20T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let EndBound(until) =
+            EndBound::parse_at("2026-09-09", now, &jiff::tz::TimeZone::UTC).unwrap();
+        let filter = Filter { until: Some(until), ..Filter::default() };
+        let found = fetch_runs(
+            &testing::api(runs_route(500)),
+            &slug(),
+            &filter,
+            window(Some(2), None, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&found), [487, 486]);
     }
 
     /// Bug this prevents: a run with no creation time slipping past `--since` and `--until`.

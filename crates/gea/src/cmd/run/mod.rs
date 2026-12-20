@@ -79,7 +79,7 @@ use crate::runtime::Runtime;
 
 use crate::cmd::run_ref::{JobRef, RunRef};
 
-use crate::args::{LocalRev, RunStatusFilter, TimeBound, UserArg, YesArg};
+use crate::args::{EndBound, LocalRev, RunStatusFilter, TimeBound, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::download::Destination;
 use crate::cmd::support::{Emit, FieldTable, Interval, Prepared, Timeout};
@@ -197,10 +197,9 @@ pub struct ListArgs {
     /// Only runs created at or after this: a date, an RFC 3339 instant, or a duration ago (`24h`)
     #[arg(long, value_name = "WHEN")]
     pub since: Option<TimeBound>,
-    /// Only runs created before this point, same formats as --since; a date means its start, so
-    /// `--until 2026-09-10` ends with the 9th
+    /// Only runs created up to this point, same formats as --since; a date includes that day
     #[arg(long, value_name = "WHEN")]
-    pub until: Option<TimeBound>,
+    pub until: Option<EndBound>,
 }
 
 #[derive(Debug, ClapArgs)]
