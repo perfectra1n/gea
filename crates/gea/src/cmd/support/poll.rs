@@ -245,12 +245,6 @@ impl Ticker {
         }
     }
 
-    /// When the timeout runs out, if it does: for a loop whose poll is long enough (a walk of
-    /// several pages) to need cutting short by it too.
-    pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
-    }
-
     /// How long since [`Ticker::start`]: what a "still pending after …" reports.
     pub fn waited(&self) -> Duration {
         self.started.elapsed()

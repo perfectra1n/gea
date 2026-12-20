@@ -15,7 +15,6 @@ use gitea_core::error::render::{Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::Timestamp;
 use gitea_model::NotificationThread;
-use tokio::time::Instant;
 
 use super::Filters;
 use super::list::row;
@@ -28,7 +27,7 @@ use crate::output::Term;
 /// How long a watch whose output is not a terminal runs when `--timeout` is not given.
 const PIPED_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, ClapArgs)]
+#[derive(Debug, ClapArgs)]
 #[command(after_long_help = WATCH_HELP)]
 pub struct WatchArgs {
     #[command(flatten)]
@@ -52,11 +51,13 @@ shows at most --limit threads (30 by default; --paginate shows all) and says how
 out; every later check prints everything that moved.
 
 When the output is not a terminal (a pipe, or --output's file) and --timeout is not given, the
-watch stops after a minute, so a script that forgot --timeout does not hang a CI job. Reaching
---timeout after a check that answered is success (exit 0). A watch that may have missed threads
-is not: if the latest checks were failing when --timeout came, it exits with that failure's code
-(6 network, 7 server error, ...); if a check had not finished, it prints what that check read
-and exits 8 (still pending), naming the watch that picks up from there.
+watch stops after a minute, so a script that forgot --timeout does not hang a CI job.
+
+--timeout never cuts a check short: one that has started reads to its end and is printed, and no
+new check starts after the deadline. The watch then exits 0 if its last check answered. If the
+latest checks were failing (an outage still under way), it exits with that failure's code (6
+network, 7 server error, ...). If no check answered at all, it exits 8 (still pending) and names
+the same watch to start over.
 
   gea notification watch
   gea notification watch --type pull -R owner/repo
@@ -84,31 +85,19 @@ pub(super) async fn watch(
     loop {
         let cap = first;
         let read = cap.map_or(usize::MAX, |cap| cap.saturating_add(1));
-        let since = args.filters.since_after(seen.next_since());
         // One copy of each thread (at one `updated_at`) per walk, before the cap counts them: a
         // same-second tie Gitea repeats across a page boundary must not fill the cap's `+ 1`.
         let mut walked = BTreeSet::new();
         let stream = args
             .filters
-            .threads(api, globals, since)
+            .threads(api, globals, seen.next_since())
             .try_filter(move |t| std::future::ready(walked.insert((t.id, t.updated_at))))
             .take(read);
-        // Collected outside the walk, so what it read survives the deadline cutting it short.
-        let mut got = Vec::new();
-        let walk = async {
-            let mut stream = std::pin::pin!(stream);
-            while let Some(thread) = stream.try_next().await? {
-                got.push(thread);
-            }
-            Ok(())
-        };
-        // A walk of many pages is cut short by the deadline too. What it read is printed, but
-        // the threads on the pages it never reached are missed, so that is not a clean end.
-        let Some(walked) = within(ticker.deadline(), walk).await else {
-            print(emit, &mut seen, got, cap)?;
-            return Err(cut_short(globals, args, timeout, &mut outage, cap.is_some(), since));
-        };
-        if let Some(batch) = outage.record(walked.map(|()| got))? {
+        // Never cut short by the deadline: a check that has started is walked to its end (each
+        // request has its own timeout) and printed, and the deadline then stops the watch before
+        // the next one. Cutting it would leave the threads on the pages it never reached unseen.
+        let walked: Result<Vec<NotificationThread>> = stream.try_collect().await;
+        if let Some(batch) = outage.record(walked)? {
             // Only a poll that answered uses up the cap: after a failed first poll, the next one
             // is still the first look at the inbox and must stay capped.
             first = None;
@@ -166,64 +155,38 @@ pub(super) fn refuse_until(filters: &Filters, globals: &GlobalOpts) -> Result<()
     }
 }
 
-/// How a watch ends at its deadline. A stream of events has nothing pending when it stops, so
-/// a watch whose last poll answered succeeds; one that may have missed threads does not:
+/// How a watch ends at its deadline. Every check that started was finished, so a stream of
+/// events has nothing pending when it stops, and a watch whose last check answered succeeds. One
+/// that may have missed threads does not:
 ///
-/// * the latest polls failed (an outage still under way, inside its grace): that failure, with
-///   its own exit code, since threads that arrived meanwhile were never printed;
-/// * the first poll never finished: `unfinished` (still pending, exit 8), since nothing was
-///   printed and exiting 0 would read as an empty inbox.
+/// * no check ever answered (the first failed, and every one after it, inside the outage
+///   grace): `unfinished` (still pending, exit 8), since nothing was printed and exiting 0
+///   would read as an empty inbox;
+/// * the latest checks failed (an outage still under way): that failure, with its own exit
+///   code, since threads that arrived meanwhile were never printed.
 fn at_deadline(
     first_pending: bool,
     outage: &mut Outage,
     unfinished: impl FnOnce() -> Error,
 ) -> Result<()> {
-    if let Some(e) = outage.take_failure() {
-        return Err(e);
+    if first_pending {
+        return Err(unfinished());
     }
-    match first_pending {
-        true => Err(unfinished()),
-        false => Ok(()),
+    match outage.take_failure() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
-/// The first check did not finish by `--timeout`: still pending, resumed by the same watch with
+/// No check answered by `--timeout`: still pending, resumed by the same watch started over, with
 /// twice the time (or none, when there was no timeout to double).
 fn unfinished(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Error {
     let waited = timeout.get().unwrap_or_default();
     let doubled = Timeout::after(waited.saturating_mul(2));
     Error::new(ErrorKind::StillPending {
-        what: "the first check of the notifications".to_owned(),
+        what: "a first look at the notifications".to_owned(),
         waited,
         resume: resume(globals, args, doubled),
-    })
-}
-
-/// A check the deadline cut short, after printing what it read: the failure of an outage still
-/// under way, as [`at_deadline`] says, or else still pending (exit 8), resumed by the same watch
-/// from where that check began (`since`), so the threads on the pages it never reached are
-/// printed then.
-fn cut_short(
-    globals: &GlobalOpts,
-    args: &WatchArgs,
-    timeout: Timeout,
-    outage: &mut Outage,
-    first: bool,
-    since: Option<Timestamp>,
-) -> Error {
-    if let Some(e) = outage.take_failure() {
-        return e;
-    }
-    if first {
-        return unfinished(globals, args, timeout);
-    }
-    let waited = timeout.get().unwrap_or_default();
-    let mut from = args.clone();
-    from.filters.since = since.map(TimeBound);
-    Error::new(ErrorKind::StillPending {
-        what: "a check of the notifications".to_owned(),
-        waited,
-        resume: resume(globals, &from, Timeout::after(waited.saturating_mul(2))),
     })
 }
 
@@ -266,14 +229,6 @@ fn resume(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Command {
         cmd = cmd.flag_value("--template", template);
     }
     cmd
-}
-
-/// `work`'s result, or `None` when `deadline` passes first.
-async fn within<T>(deadline: Option<Instant>, work: impl Future<Output = T>) -> Option<T> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
-        None => Some(work.await),
-    }
 }
 
 /// The newest `cap` of `fresh` (oldest first) when a cap applies, saying on stderr that more
@@ -339,6 +294,8 @@ mod tests {
     use gitea_core::http::FakeTransport;
     use gitea_core::http::transport::Canned;
     use serde_json::{Value, json};
+
+    use tokio::time::Instant;
 
     use super::*;
     use crate::args::ThreadState;
@@ -509,19 +466,6 @@ mod tests {
         assert_eq!(pages(true), 5);
     }
 
-    /// A poll still walking when the timeout comes is cut short, and the watch ends as a timeout.
-    #[tokio::test(start_paused = true)]
-    async fn a_poll_is_cut_short_by_the_deadline() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let slow = tokio::time::sleep(Duration::from_secs(5));
-        assert_eq!(within(Some(deadline), slow).await, None);
-        assert_eq!(within(None, async { 7 }).await, Some(7));
-        assert_eq!(
-            within(Some(Instant::now() + Duration::from_secs(9)), async { 7 }).await,
-            Some(7)
-        );
-    }
-
     /// A script that forgot `--timeout` must not hang a CI job, and nor must a watch saving to
     /// `--output` from a terminal: nobody reads that file as it fills.
     #[test]
@@ -566,7 +510,7 @@ mod tests {
     /// Bug this prevents: a watch whose every poll failed (inside the outage grace) exiting 0
     /// with nothing printed, which a script reads as an empty inbox.
     #[tokio::test(start_paused = true)]
-    async fn a_watch_that_never_saw_an_answer_fails() {
+    async fn a_watch_that_never_saw_an_answer_is_still_pending() {
         let fake = t::on(
             t::transport(),
             "GET",
@@ -579,9 +523,18 @@ mod tests {
             "/api/v1/notifications",
             Canned::json(503, r#"{"message":"down"}"#),
         ));
-        let (result, out) = run_watch(fake, &GlobalOpts::default(), &args("12")).await;
+        let mut a = args("12");
+        a.filters.since = Some("2026-01-01T00:00:00Z".parse().expect("a time"));
+        let (result, out) = run_watch(fake, &GlobalOpts::default(), &a).await;
         let e = result.expect_err("an outage is not an empty inbox");
-        assert!(e.kind().is_transient(), "{e}");
+        assert_eq!(e.exit_code(), 8, "still pending, not the outage's own code: {e}");
+        let ErrorKind::StillPending { resume, waited, .. } = e.kind() else { panic!("{e:?}") };
+        // The same watch, started over: its own `--since` and nothing from the failed checks.
+        assert_eq!(
+            resume.to_string(),
+            "gea notification watch --since 2026-01-01T00:00:00Z -i 5s --timeout 24s"
+        );
+        assert_eq!(*waited, Duration::from_secs(12));
         assert_eq!(out, "");
     }
 
@@ -639,16 +592,22 @@ mod tests {
         assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 
-    /// Bug this prevents: a first check still walking at the timeout exiting 0 with nothing
-    /// printed, which reads as an empty inbox. (A walk cut short end to end is staged below.)
+    /// Which way a deadline ends a watch: no check answered is still pending, even inside an
+    /// outage; otherwise the outage still under way, or a clean end.
     #[test]
-    fn a_first_check_cut_off_by_the_timeout_is_still_pending() {
+    fn the_deadline_ends_a_watch_by_what_its_checks_saw() {
         let mut a = args("3");
         a.filters.types = vec![crate::args::SubjectKind::Pull];
         a.limit = Some(5);
         let globals = GlobalOpts::default();
         let pending = || unfinished(&globals, &a, a.timeout.expect("a timeout"));
-        let e = at_deadline(true, &mut Outage::default(), pending).expect_err("nothing was seen");
+        let mut outage = Outage::default();
+        let failed: Result<Option<()>> = outage.record(Err(Error::new(ErrorKind::ServerError {
+            status: 502,
+            server_message: String::new(),
+        })));
+        assert!(failed.expect("ridden out").is_none());
+        let e = at_deadline(true, &mut outage, pending).expect_err("nothing was seen");
         assert_eq!(e.exit_code(), 8, "{e}");
         let ErrorKind::StillPending { resume, waited, .. } = e.kind() else { panic!("{e:?}") };
         assert_eq!(
@@ -719,30 +678,31 @@ mod tests {
         assert_eq!(global(crate::global::TEMPLATE), ["{{.id}}"], "{line}");
     }
 
-    /// A transport that answers a later poll's second page only after a minute: a walk the
-    /// deadline cuts short halfway.
-    struct Stalls(Arc<FakeTransport>);
+    /// A transport that answers every later check's second page after 10 seconds: a check still
+    /// walking when the deadline comes.
+    struct Slow(Arc<FakeTransport>);
 
-    impl gitea_core::http::Transport for Stalls {
+    impl gitea_core::http::Transport for Slow {
         fn execute(
             &self,
             req: gitea_core::http::HttpRequest,
         ) -> futures::future::BoxFuture<'_, Result<gitea_core::http::Response>> {
-            let stalls = req.url.contains("since=") && req.url.contains("page=2");
+            let slow = req.url.contains("since=") && req.url.contains("page=2");
             let answer = self.0.execute(req);
             Box::pin(async move {
-                if stalls {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                if slow {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
                 }
                 answer.await
             })
         }
     }
 
-    /// Bug this prevents: a later check still walking at the timeout dropping the pages it had
-    /// read and exiting 0, though the threads on the pages it never reached were missed.
+    /// Bug this prevents: the deadline cutting a check halfway through its pages, which either
+    /// lost the threads it had read or ended a watch that saw everything with exit 8. A check that
+    /// has started finishes, is printed, and the watch then stops, successfully.
     #[tokio::test(start_paused = true)]
-    async fn a_later_check_cut_short_prints_what_it_read_and_is_still_pending() {
+    async fn a_check_running_past_the_deadline_finishes_and_the_watch_succeeds() {
         let fake = t::on(
             t::transport(),
             "GET",
@@ -752,12 +712,11 @@ mod tests {
         let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", |c| {
             match c.query_param("since") {
                 None => t::paged(c, &json!([thread(1, T1)]).to_string()),
-                // The walk asks for the next page, which stalls.
                 Some(_) => t::paged(c, &json!([thread(3, T2), thread(2, T2)]).to_string()),
             }
         }));
         let client = gitea_core::http::Client::builder(t::BASE, gitea_core::http::Auth::token("t"))
-            .transport(Arc::new(Stalls(fake)))
+            .transport(Arc::new(Slow(Arc::clone(&fake))))
             .retry(gitea_core::http::RetryPolicy::none())
             .probe_404(false)
             .build()
@@ -766,19 +725,51 @@ mod tests {
         let table = FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD);
         let (mut emit, buf) = t::buffered(&globals, table, &Term::piped());
         let started = Instant::now();
+        // Checks at 0s and 5s; the second walks until 15s, past the 8s deadline.
         let result = watch(&mut emit, &globals, &Api::new(client), &args("8")).await;
-        assert_eq!(started.elapsed(), Duration::from_secs(8), "cut at the deadline");
+        result.expect("the last check finished");
+        assert_eq!(started.elapsed(), Duration::from_secs(15), "the check was not cut");
         let out = buf.text();
         let ids: Vec<&str> = out.lines().filter_map(|l| l.split('\t').next()).collect();
-        assert_eq!(ids, ["1", "2", "3"], "what the cut check read is printed: {out}");
-        let e = result.expect_err("threads on the pages never reached were missed");
-        assert_eq!(e.exit_code(), 8, "{e}");
-        let ErrorKind::StillPending { resume, .. } = e.kind() else { panic!("{e:?}") };
-        // From where the cut check began, so nothing it never reached is skipped.
-        assert_eq!(
-            resume.to_string(),
-            "gea notification watch --since 2026-01-01T09:59:59Z -i 5s --timeout 16s"
-        );
+        assert_eq!(ids, ["1", "2", "3"], "{out}");
+        // No check starts after the deadline.
+        let checks = t::calls(&fake, "GET", "/api/v1/notifications")
+            .iter()
+            .filter(|c| c.query_param("page").is_none_or(|p| p == "1"))
+            .count();
+        assert_eq!(checks, 2);
+    }
+
+    /// A check is due an interval after the last one, and none is started once that is past the
+    /// deadline: the watch waits out the deadline instead.
+    #[tokio::test(start_paused = true)]
+    async fn no_check_is_started_past_the_deadline() {
+        let fake = inbox();
+        let started = Instant::now();
+        // Checks at 0s, 5s and 10s; the next would be due at 15s, past the 12s deadline.
+        let (result, _) = run_watch(Arc::clone(&fake), &GlobalOpts::default(), &args("12")).await;
+        result.expect("the last check answered");
+        assert_eq!(started.elapsed(), Duration::from_secs(12));
+        let checks = t::calls(&fake, "GET", "/api/v1/notifications")
+            .iter()
+            .filter(|c| c.query_param("page").is_none_or(|p| p == "1"))
+            .count();
+        assert_eq!(checks, 3, "0s, 5s and 10s");
+    }
+
+    /// `--page` picks a page of a list; a watch is a stream with no pages, so it is refused.
+    #[test]
+    fn page_is_refused_on_a_watch() {
+        let fake = inbox();
+        let e = t::run_captured(
+            &["notification", "watch", "--page", "2"],
+            Arc::clone(&fake),
+            t::checkout,
+        )
+        .0
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(t::calls(&fake, "GET", "/api/v1/notifications").is_empty());
     }
 
     /// Bug this prevents: a watch with `--until` (fixed at start) matching nothing that arrives,
