@@ -25,9 +25,10 @@ use crate::error::{Result, usage};
 /// what was checked and what goes on the wire.
 ///
 /// Also refused: a URL with userinfo (the request would carry a second credential the user
-/// never gave), and one whose path below `base` holds a `.` or `..` segment once
-/// percent-decoded (`a%2F..%2F..%2Fadmin`), which a proxy that decodes `%2F` would read as
-/// climbing out of the subpath.
+/// never gave), and one whose path below `base` holds a segment that some proxy on the way
+/// reads as `.` or `..` (`a%2F..%2F..%2Fadmin`, `%252e%252e`, `..;`): the same
+/// `encode::is_dot_segment` judgement `encode::refuse_dots`
+/// makes of a path gea builds.
 ///
 /// # Errors
 ///
@@ -57,7 +58,7 @@ pub fn confine(url: &str, base: &Url) -> Result<Url> {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
         _ => return Err(refused("it is on another path of the host")),
     };
-    if crate::http::encode::decodes_to_dot_segment(below) {
+    if below.split('/').any(crate::http::encode::is_dot_segment) {
         return Err(refused("an escaped `..` in it would climb out of the instance"));
     }
     Ok(parsed)
@@ -131,6 +132,22 @@ mod tests {
             "https://h/gitea/o/r/../../../admin",
             "https://h/gitea/a%2F..%2F..%2Fadmin",
             "https://h/gitea/%252e%252e/admin",
+        ] {
+            refused(url, b);
+        }
+    }
+
+    /// What the parser leaves alone but a proxy reads as `..`: a segment decoded twice, or one
+    /// whose `;` parameters a servlet-style front end drops.
+    #[test]
+    fn a_dot_segment_a_proxy_would_read_is_refused() {
+        let b = "https://h/gitea";
+        for url in [
+            "https://h/gitea/..;/admin",
+            "https://h/gitea/%2e%2e;x/admin",
+            "https://h/gitea/o/.;/x",
+            "https://h/gitea/%252e%252e/admin",
+            "https://h/gitea/..%3B/admin",
         ] {
             refused(url, b);
         }
