@@ -1651,6 +1651,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 a.todo(Line::text(lead).and_cmd(command.clone()))
             })
         }
+        // Stdin is read once: importing `-` again reads nothing, so the input goes to a file.
+        Warning { fix: WarningFix::ReplaceAlias { file }, .. } if file == "-" => a
+            .todo(Line::text(
+                "stdin is read once: save the same input to a file, then replace it with",
+            ))
+            .todo(Line::text("").and_cmd("gea alias import aliases.toml --clobber")),
         Warning { fix: WarningFix::ReplaceAlias { file }, .. } => a.todo(
             Line::text("replace it with ")
                 .and_cmd(format!("gea alias import {} --clobber", crate::dry_run::shell_word(file))),
@@ -3712,6 +3718,13 @@ mod tests {
         ends(
             WarningFix::ReplaceAlias { file: "my aliases.toml".into() },
             "  replace it with gea alias import 'my aliases.toml' --clobber",
+        );
+        // Stdin was read once, so importing `-` again would read nothing: the input is saved
+        // to a file first, and that file imported.
+        ends(
+            WarningFix::ReplaceAlias { file: "-".into() },
+            "  stdin is read once: save the same input to a file, then replace it with\n  \
+             gea alias import aliases.toml --clobber",
         );
         ends(
             WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },

@@ -397,7 +397,8 @@ pub enum WarningFix {
     /// entry is printed alike, so no command can select this one.
     RemoveCredentialsOrEntry { masked: String, path: PathBuf, logout: Vec<String> },
     /// An imported alias was skipped because one by that name exists: importing `file` again
-    /// with `--clobber` replaces it. `file` is as given, `-` for stdin.
+    /// with `--clobber` replaces it. `file` is as given, `-` for stdin, which is read once and so
+    /// is saved to a file before importing again.
     ReplaceAlias { file: String },
     /// An imported alias was refused: correct `name` in `file`, then import it again.
     CorrectAlias { name: String, file: String },
