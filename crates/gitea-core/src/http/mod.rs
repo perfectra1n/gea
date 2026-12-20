@@ -880,8 +880,10 @@ impl Client {
 
     /// Warn, once per client, when a request that carried a credential to `sent`, an `http://`
     /// URL, was answered from `https://` on the same host. The credential crossed plain http
-    /// before the redirect; and the transport sends no credential to another origin, which an
-    /// upgrade is on any port, so the request is answered as if none had been sent. Saving the
+    /// before the redirect. And when the upgrade left the instance, as the transport judges it
+    /// ([`InstanceScope`]: another port once each scheme's default is filled in, such as 80 to
+    /// 443, or a path outside the base), the redirected request went without the credential and
+    /// was answered as if none had been sent; within it, it kept the credential. Saving the
     /// instance as `https://` sends every request there directly.
     fn note_upgrade(&self, sent: &str, resp: &Response) {
         let (Some(sink), Some(landed)) = (&self.inner.on_warning, resp.redirected_to.as_deref())
@@ -897,13 +899,15 @@ impl Client {
         if self.inner.upgrade_warned.swap(true, Ordering::Relaxed) {
             return;
         }
-        let subpath = url::Url::parse(&self.inner.web_base)
-            .map(|u| u.path().trim_end_matches('/').to_owned())
-            .unwrap_or_default();
+        let Ok(base) = base_url(&self.inner.web_base) else {
+            return;
+        };
+        let dropped = !InstanceScope::new(base.clone()).holds(&to);
+        let subpath = base.path().trim_end_matches('/').to_owned();
         let (from, to) = (from.origin().ascii_serialization(), to.origin().ascii_serialization());
         let problem = format!(
-            "{from} redirects to {to}: the credential went over plain http before the redirect, \
-             and the redirected request went without it"
+            "{from} redirects to {to}: the credential went over plain http before the redirect{}",
+            if dropped { ", and the redirected request went without it" } else { "" }
         );
         let fix = crate::error::WarningFix::SaveAsHttps { host: format!("{to}{subpath}") };
         sink(&Error::new(ErrorKind::Warning { problem, fix }));
@@ -2049,9 +2053,9 @@ mod tests {
 
     /// Bug this prevents: an instance saved as `http://` that redirects to `https://` costing a
     /// request its credential without a word. The token went over plain http before the
-    /// redirect, and the redirected request went without it, on any port: the upgrade changes
-    /// the origin. The warning says so once per client, with the fix, and never for an
-    /// anonymous request.
+    /// redirect, and the redirected request went without it when the upgrade left the instance:
+    /// a port change (80 to 443) or a path outside its base. The warning says which, once per
+    /// client, with the fix, and never for an anonymous request.
     #[tokio::test]
     async fn an_authenticated_request_upgraded_to_https_warns_once() {
         let warned = |base: &str, auth: Auth, landed: &str| {
@@ -2091,8 +2095,9 @@ mod tests {
             seen[0]
         );
 
-        // Same port: still another origin, so the redirected request went without the
-        // credential too; a subpath install is named with its subpath.
+        // Same port: the upgrade stays on the instance, so the redirected request kept the
+        // credential, which still crossed plain http first; a subpath install is named with
+        // its subpath.
         let (c, seen) = warned(
             "http://h.example:3000/gitea",
             Auth::token("tok"),
@@ -2101,7 +2106,8 @@ mod tests {
         c.value(Request::get("/user")).await.unwrap();
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1, "{seen:?}");
-        assert!(seen[0].contains("went without it"), "{}", seen[0]);
+        assert!(seen[0].contains("went over plain http"), "{}", seen[0]);
+        assert!(!seen[0].contains("went without it"), "{}", seen[0]);
         assert!(
             seen[0]
                 .lines()
@@ -2109,6 +2115,16 @@ mod tests {
             "{}",
             seen[0]
         );
+
+        // Same port but out of the subpath: off the instance, so without the credential.
+        let (c, seen) = warned(
+            "http://h.example:3000/gitea",
+            Auth::token("tok"),
+            "https://h.example:3000/other-app/api/v1/user",
+        );
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0].contains("went without it"), "{}", seen[0]);
 
         // Nothing to warn about: no credential, or no upgrade.
         for (base, auth, landed) in [

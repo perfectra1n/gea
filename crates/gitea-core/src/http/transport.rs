@@ -339,7 +339,7 @@ impl InstanceScope {
     /// Whether `url` is on the instance, as [`confine`](crate::http::confine()) judges it, or is
     /// an `https` upgrade of a URL that is: an `http` instance's own host and port (each scheme's
     /// default filled in) under `https`.
-    fn holds(&self, url: &reqwest::Url) -> bool {
+    pub(crate) fn holds(&self, url: &reqwest::Url) -> bool {
         super::confine::is_within(url, &self.base) || self.upgraded(url)
     }
 
