@@ -926,11 +926,14 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        // A bound that this wait would cross ends the request with this answer.
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(after, false) =>
+                        {
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => return Ok(resp),
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => return Ok(resp),
                     }
                 }
                 Err(e) => {
@@ -941,12 +944,15 @@ impl Client {
                         replayable,
                         retry::Jitter::sample(),
                     );
+                    let timed_out = matches!(e.kind(), ErrorKind::Timeout { .. });
                     match decision {
-                        retry::Decision::Retry { after, reason } => {
+                        retry::Decision::Retry { after, reason }
+                            if bound::may_retry(after, timed_out) =>
+                        {
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Fail => {
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
                             return Err(e.with_ctx(self.ctx(req, None)));
                         }
                     }

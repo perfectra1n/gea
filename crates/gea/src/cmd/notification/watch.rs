@@ -61,7 +61,8 @@ watch stops after a minute, so a script that forgot --timeout does not hang a CI
 
 --timeout never cuts a check short: one that has started reads to its end and is printed, and no
 new check starts after the deadline. Each request a check sends gives up after twice --interval
-(at least 30s), and no later than 10s past --timeout; one that gives up fails its check. The watch then exits 0 if its last check answered. If the
+(at least 30s), retries included, and no later than 10s past --timeout; one that gives up fails
+its check. The watch then exits 0 if its last check answered. If the
 latest checks were failing (an outage still under way), it exits with that failure's code (6
 network, 7 server error, ...). If no check answered at all, it exits 8 (still pending) and names
 the same watch to start over.
@@ -823,6 +824,44 @@ mod tests {
         assert_eq!(buf.text(), "");
         assert_eq!(request_bound("5".parse().expect("an interval")), MIN_REQUEST_TIME);
         assert_eq!(request_bound("1m".parse().expect("an interval")), Duration::from_secs(120));
+    }
+
+    /// Bug this prevents: the retry layer waiting out a `Retry-After: 120` (or backing off) past
+    /// the deadline, so a watch with the default retry policy ran minutes over `--timeout`. A
+    /// retry whose wait would end past the bound is not made; the check fails, and the watch ends
+    /// by the deadline plus the grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_wait_cannot_carry_the_watch_past_its_deadline() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", |c| {
+            match c.query_param("since") {
+                None => t::paged(c, &json!([thread(1, T1)]).to_string()),
+                // The check at 5s is rate limited, with two minutes to wait.
+                Some(_) => Canned::json(429, r#"{"message":"slow down"}"#)
+                    .with_header("retry-after", "120"),
+            }
+        }));
+        let client = gitea_core::http::Client::builder(t::BASE, gitea_core::http::Auth::token("t"))
+            .transport(fake)
+            .retry(gitea_core::http::RetryPolicy::default())
+            .probe_404(false)
+            .build()
+            .expect("a client");
+        let globals = GlobalOpts::default();
+        let table = FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD);
+        let (mut emit, buf) = t::buffered(&globals, table, &Term::piped());
+        let started = Instant::now();
+        let result = watch(&mut emit, &globals, &Api::new(client), &args("8")).await;
+        let took = started.elapsed();
+        assert!(took <= Duration::from_secs(8) + DEADLINE_GRACE, "{took:?}");
+        let e = result.expect_err("the latest check failed");
+        assert!(matches!(e.kind(), ErrorKind::RateLimited { .. }), "{e:?}");
+        assert!(buf.text().starts_with("1\t"), "the first check was printed");
     }
 
     /// A check is due an interval after the last one, and none is started once that is past the
