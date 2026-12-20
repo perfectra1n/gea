@@ -66,6 +66,8 @@ pub struct FakeGit {
     branches: RefCell<Vec<LocalBranch>>,
     /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
     in_the_way: Vec<String>,
+    /// Branches checked out in other worktrees, for `git worktree list --porcelain`.
+    worktree_branches: Vec<String>,
 
     // ---- what an unrecognised invocation returns
     responses: RefCell<VecDeque<GitOutput>>,
@@ -236,6 +238,13 @@ impl FakeGit {
         self
     }
 
+    /// A branch checked out in another worktree of the clone.
+    #[must_use]
+    pub fn with_worktree_branch(mut self, branch: &str) -> Self {
+        self.worktree_branches.push(branch.to_owned());
+        self
+    }
+
     /// git's refusal to overwrite [`FakeGit::with_in_the_way`]'s files, as `what` says it.
     fn refused(&self, what: &str) -> GitOutput {
         let paths: String = self.in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
@@ -328,6 +337,17 @@ impl GitCtx for FakeGit {
                 return Ok(ok_or_no(self.ancestors.contains(&pair)));
             }
             // A git directory no backport worktree has been made in yet.
+            ["worktree", "list", "--porcelain"] => {
+                let main = self
+                    .branch
+                    .iter()
+                    .map(|b| format!("worktree /fake/repo\nbranch refs/heads/{b}\n\n"));
+                let others = self
+                    .worktree_branches
+                    .iter()
+                    .map(|b| format!("worktree /fake/{b}\nbranch refs/heads/{b}\n\n"));
+                return Ok(GitOutput::success().with_stdout(main.chain(others).collect::<String>()));
+            }
             ["rev-parse", "--show-toplevel"] => {
                 return Ok(GitOutput::success().with_stdout("/fake/repo\n".to_owned()));
             }

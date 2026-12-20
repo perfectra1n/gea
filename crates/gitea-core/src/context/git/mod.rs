@@ -441,6 +441,18 @@ pub trait GitCtx {
         Ok(out.ok)
     }
 
+    /// The branches checked out in any worktree of this clone, the main one included (`git
+    /// worktree list --porcelain`): what git refuses to check out a second time, and whose ref
+    /// moves a work tree when it moves.
+    fn checked_out_branches(&self) -> Result<Vec<String>> {
+        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.strip_prefix("branch refs/heads/"))
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Whether a cherry-pick is stopped in this work tree: one commit's (`CHERRY_PICK_HEAD`), or
     /// a sequence's, which a pick that stopped before it began a commit (an untracked file in
     /// the way) leaves with no `CHERRY_PICK_HEAD` at all, only the `sequencer` directory.

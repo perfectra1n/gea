@@ -109,10 +109,39 @@ fn checkout(
     }
 
     let branch = local_branch(args, pr);
+    if let Some(path) = &args.worktree {
+        let placed = into_worktree(git, remote, pr, &branch, args.force, &again, path)?;
+        let said = match placed {
+            Placed::Branch => {
+                track(rt, git, remote, slug, pr, &branch)?;
+                format!("worktree for #{index} at {path}")
+            }
+            Placed::Detached => format!(
+                "worktree for #{index} at {path}, detached at the pull request's head, because \
+                 {branch} is checked out in a work tree already"
+            ),
+        };
+        support::note(rt.term(), &crate::output::table::defang_line(&said));
+        return post(rt, rt.git_in(path).as_ref(), args);
+    }
     update_branch(git, remote, pr, &branch, args.force, &again)?;
+    track(rt, git, remote, slug, pr, &branch)?;
     support::in_the_way(git.checkout(&Checkout::Rev(branch.clone())), "checkout")?;
+    support::note(rt.term(), &format!("checked out #{index} as {branch}"));
+    post(rt, git, args)
+}
 
-    // Only for a pull request whose head branch is in the base repository. See the module docs.
+/// Make `branch` track the pull request's head branch, for a pull request whose head branch is in
+/// the base repository (see the module docs); for another, say why `git push` is not set up.
+fn track(
+    rt: &Runtime,
+    git: &dyn GitCtx,
+    remote: &str,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    branch: &str,
+) -> Result<()> {
+    let index = pr.number.get();
     if common::head_in_repo(slug, pr) {
         let head = pr.head.as_ref().map(|h| h.r#ref.clone()).unwrap_or_default();
         if !head.is_empty() {
@@ -130,17 +159,45 @@ fn checkout(
         );
     }
 
-    if let Some(path) = &args.worktree {
-        // The worktree is created *from* the branch we just fetched, so it works for a fork and for
-        // AGit as well. `git worktree add` refuses a branch already checked out elsewhere, which is
-        // why the branch is left where it is and the worktree gets a detached copy of its tip.
-        git.worktree_add(Path::new(path), &branch, true)?;
-        support::note(rt.term(), &format!("worktree for #{index} at {path}"));
-        return post(rt, rt.git_in(path).as_ref(), args);
-    }
+    Ok(())
+}
 
-    support::note(rt.term(), &format!("checked out #{index} as {branch}"));
-    post(rt, git, args)
+/// Where [`into_worktree`] put the worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    /// At `branch`, its ref brought to the pull request's head.
+    Branch,
+    /// At the pull request's head commit, detached: `branch` is checked out in a work tree (this
+    /// one or another), and moving it would move that work tree.
+    Detached,
+}
+
+/// `--worktree`: a worktree at `path` for the pull request, leaving this checkout as it is.
+///
+/// Its branch's ref is brought to the head ([`update_branch`]) and the worktree made *from* it,
+/// so it works for a fork and for AGit as well; `git worktree add` refuses a branch already
+/// checked out elsewhere, which is why the worktree gets a detached copy of its tip. When the
+/// branch is checked out in any worktree (this one included), its ref is not touched at all:
+/// bringing it up would fast-forward (or with `-f`, reset) that work tree, and refuse over its
+/// edits. The worktree is made at the fetched head commit instead.
+fn into_worktree(
+    git: &dyn GitCtx,
+    remote: &str,
+    pr: &PullRequest,
+    branch: &str,
+    force: bool,
+    again: &str,
+    path: &str,
+) -> Result<Placed> {
+    if git.checked_out_branches()?.iter().any(|b| b == branch) {
+        let pull_ref = format!("refs/pull/{}/head", pr.number.get());
+        let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
+        git.worktree_add(Path::new(path), &head, true)?;
+        return Ok(Placed::Detached);
+    }
+    update_branch(git, remote, pr, branch, force, again)?;
+    git.worktree_add(Path::new(path), branch, true)?;
+    Ok(Placed::Branch)
 }
 
 /// `gea pr checkout <n>` with the `-b`, `--detach`, `-f`, `--worktree` and
@@ -666,5 +723,92 @@ mod tests {
             "gea pr checkout 5 --host h -R o/r -b 'my work' -f"
         );
         assert_eq!(said(&["x", "5", "--detach"]), "gea pr checkout 5 --host h -R o/r --detach");
+    }
+
+    /// Bug this prevents: `pr checkout 42 --worktree ../review` switching this checkout to the
+    /// pull request's branch first, then adding the worktree: the point of `--worktree` is to
+    /// leave this checkout as it is. The branch's ref is updated and the worktree made from it;
+    /// nothing here is checked out.
+    #[test]
+    fn a_worktree_checkout_leaves_this_checkout_alone() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/pull/42/head", "fresh");
+        let placed = into_worktree(
+            &git,
+            "origin",
+            &pr("feature", None, 0),
+            "feature",
+            false,
+            AGAIN,
+            "../review",
+        )
+        .unwrap();
+        assert_eq!(placed, Placed::Branch);
+        let lines = git.command_lines();
+        assert!(lines.iter().any(|l| l == "worktree add --detach ../review feature"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("checkout")), "{lines:?}");
+    }
+
+    /// The same when the branch is checked out in another worktree of this clone: git would
+    /// refuse a second checkout of it, and moving its ref would move that worktree.
+    #[test]
+    fn a_worktree_of_a_branch_checked_out_elsewhere_is_detached_at_the_head() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_worktree_branch("feature")
+            .with_advertised("refs/pull/42/head", "fresh")
+            .with_rev("fresh^{commit}");
+        let placed = into_worktree(
+            &git,
+            "origin",
+            &pr("feature", None, 0),
+            "feature",
+            false,
+            AGAIN,
+            "../review",
+        )
+        .unwrap();
+        assert_eq!(placed, Placed::Detached);
+        let lines = git.command_lines();
+        assert!(
+            lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("fetch") && l.contains(":feature")),
+            "{lines:?}"
+        );
+    }
+
+    /// Bug this prevents: `pr checkout 42 --worktree ../review` on the pull request's own branch
+    /// fast-forwarding (or with `-f`, resetting) this checkout, or refusing over the edits in it.
+    /// This checkout is left alone, edits and all: the worktree is made at the pull request's
+    /// head, detached, because the branch is checked out here.
+    #[test]
+    fn a_worktree_of_the_branch_checked_out_here_is_detached_at_the_head() {
+        for force in [false, true] {
+            let git = current_feature().with_status(" M f.txt\n");
+            let placed = into_worktree(
+                &git,
+                "origin",
+                &pr("feature", None, 0),
+                "feature",
+                force,
+                AGAIN,
+                "../review",
+            )
+            .unwrap();
+            assert_eq!(placed, Placed::Detached);
+            let lines = git.command_lines();
+            assert!(
+                lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
+                "{lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|l| l.starts_with("checkout") || l.starts_with("merge")),
+                "this checkout is not moved: {lines:?}"
+            );
+        }
     }
 }

@@ -386,6 +386,25 @@ mod tests {
         assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("upstream"));
     }
 
+    /// Every branch checked out in any worktree of the clone, the main one included, from
+    /// `git worktree list --porcelain`; a detached worktree has none.
+    #[test]
+    fn checked_out_branches_cover_every_worktree() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a"), "a\n").expect("a");
+        git_ok(&root, &["add", "a"]);
+        git_ok(&root, &["commit", "-q", "-m", "a"]);
+        let other = repo.path().join("other");
+        let detached = repo.path().join("detached");
+        git_ok(&root, &["worktree", "add", "-q", "-b", "feature/x", other.to_str().unwrap()]);
+        git_ok(&root, &["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
+        let git = GitCli::in_dir(&root);
+        assert_eq!(git.checked_out_branches().unwrap(), ["main", "feature/x"]);
+    }
+
     #[test]
     fn parses_remote_v_with_split_urls() {
         // The triangular-workflow case: pushurl differs from the fetch URL, and reading the
