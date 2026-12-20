@@ -792,6 +792,7 @@ mod tests {
                 kind: gitea_core::error::Resource::PushMirror,
                 id: "origin".to_owned(),
                 slug: None,
+                org: None,
                 server_message: None,
             })),
             "origin",

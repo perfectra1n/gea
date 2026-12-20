@@ -403,6 +403,7 @@ fn job_not_found(what: &str, have: Vec<String>) -> Error {
         kind: gitea_core::error::Resource::Other("job"),
         id: format!("{what} (the jobs are: {have})"),
         slug: None,
+        org: None,
         // Discovered locally: the job listing succeeded and nothing in it matched.
         server_message: None,
     })

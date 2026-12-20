@@ -634,6 +634,7 @@ async fn resolve_file(
         kind: Resource::Workflow,
         id: given.to_owned(),
         slug: Some(slug.clone()),
+        org: None,
         // Discovered locally: there was no server reply to quote.
         server_message: None,
     }))

@@ -92,6 +92,7 @@ impl Error {
             kind,
             id: id.to_string(),
             slug: slug.cloned(),
+            org: None,
             server_message,
         };
         self
@@ -848,6 +849,9 @@ pub enum ErrorKind {
         /// The identifier from the path, or empty when the path named only the collection.
         id: String,
         slug: Option<RepoSlug>,
+        /// The organization it was looked for in, for a thing an organization holds (a team),
+        /// so the way out lists that organization's. `None` for everything else.
+        org: Option<String>,
         /// What the server said, when it said anything beyond "not found".
         ///
         /// Without this the message is discarded **by construction**, which is the rule the whole
@@ -1355,12 +1359,14 @@ mod tests {
             kind: Resource::Tag,
             id: "v9".into(),
             slug: None,
+            org: None,
             server_message: Some("release tag does not exist".into()),
         })
         .with_hint("check the tag.");
         let slug = RepoSlug::new("o", "r");
         let e = e.retarget_not_found(Resource::Release, "v9", Some(&slug));
-        let ErrorKind::ResourceNotFound { kind, id, slug: s, server_message } = e.kind() else {
+        let ErrorKind::ResourceNotFound { kind, id, slug: s, org: None, server_message } = e.kind()
+        else {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
         };
         assert_eq!((*kind, id.as_str(), s.as_ref()), (Resource::Release, "v9", Some(&slug)));
@@ -1408,6 +1414,7 @@ mod tests {
             kind: Resource::Issue,
             id: "42".into(),
             slug: None,
+            org: None,
             server_message: None,
         });
         assert_eq!(e.with_hint("time tracking may be off.").exit_code(), 5);

@@ -133,6 +133,7 @@ fn no_pull_request_for(slug: &RepoSlug, branch: &str) -> Error {
         kind: Resource::PullRequest,
         id: format!("head branch {branch}"),
         slug: Some(slug.clone()),
+        org: None,
         // Discovered locally: the listing succeeded and nothing in it matched.
         server_message: None,
     })

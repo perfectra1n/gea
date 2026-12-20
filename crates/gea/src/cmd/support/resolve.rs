@@ -518,14 +518,15 @@ pub async fn team(api: &Api, org: &str, name: &str) -> Result<Team> {
     let all = teams(api, org).await?;
     pick(&all, name, |t| t.name.as_str(), Matching::IgnoreCase).cloned().map_err(
         |miss| match miss {
-            // `ResourceNotFound` rather than a `Usage` string: it exits 5, and its renderer already
-            // knows to suggest `gea team list`.
+            // `ResourceNotFound` rather than a `Usage` string: it exits 5, and its renderer
+            // suggests `gea team list <org>` for the organization it carries.
             Miss::None { .. } => Error::new(ErrorKind::ResourceNotFound {
                 kind: Resource::Team,
-                // The organization goes in the identifier: `slug` is a repository, and filling it
-                // with an organization's name printed `repository: acme  (found)`.
-                id: format!("{name} in {org}"),
+                id: name.to_owned(),
+                // Not `slug`, which is a repository: filling it with an organization's name
+                // printed `repository: acme  (found)`.
                 slug: None,
+                org: Some(org.to_owned()),
                 // Discovered locally: there was no server reply to quote.
                 server_message: None,
             }),
@@ -1049,6 +1050,23 @@ mod tests {
         let err = team(&api, "acme", "OWNERS").await.unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("Owners (id 1), owners (id 2)"), "{err}");
+    }
+
+    /// Bug this prevents: a team no organization has advising `gea team list`, which refuses to
+    /// run without the organization it lists. The way out names the one that was searched.
+    #[tokio::test]
+    async fn a_missing_team_points_at_its_organizations_teams() {
+        use crate::cmd::support::testing;
+        use gitea_core::error::render::{Color, render};
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/orgs/acme/teams", |c| {
+            testing::paged(c, r#"[{"id":1,"name":"Owners"}]"#)
+        });
+        let api = testing::api(std::sync::Arc::new(fake));
+        let err = team(&api, "acme", "devs").await.unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+        let text = render(&err, Color::Never);
+        assert!(text.contains("there is no team devs in acme"), "{text}");
+        assert!(text.contains("gea team list acme"), "{text}");
     }
 
     // ----------------------------------------------------------------------------- branches

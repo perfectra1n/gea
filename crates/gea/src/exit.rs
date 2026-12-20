@@ -426,6 +426,7 @@ mod tests {
                 kind: gitea_core::error::Resource::PullRequest,
                 id: "42".into(),
                 slug: Some(gitea_core::types::RepoSlug::new("o", "r")),
+                org: None,
                 server_message: None,
             })
         };

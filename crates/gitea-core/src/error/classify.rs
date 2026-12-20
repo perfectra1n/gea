@@ -603,6 +603,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
                     kind,
                     id,
                     slug: Some(RepoSlug::new(segs[1], segs[2])),
+                    org: None,
                     server_message,
                 }
             }
@@ -643,7 +644,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
             instance: ctx.instance.clone(),
         };
     }
-    ErrorKind::ResourceNotFound { kind, id, slug: None, server_message }
+    ErrorKind::ResourceNotFound { kind, id, slug: None, org: None, server_message }
 }
 
 /// Top-level API path segments that exist in the Gitea spec.
@@ -1090,7 +1091,7 @@ mod tests {
     fn a_404_under_an_existing_repo_names_the_inner_resource() {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Exists;
-        let ErrorKind::ResourceNotFound { kind, id, slug, server_message } =
+        let ErrorKind::ResourceNotFound { kind, id, slug, org: None, server_message } =
             classify(404, &json(), br#"{"message":"not found"}"#, &c)
         else {
             panic!("expected ResourceNotFound");

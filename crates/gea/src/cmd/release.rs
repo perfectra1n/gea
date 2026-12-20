@@ -1152,6 +1152,7 @@ mod tests {
             kind: gitea_core::error::Resource::Tag,
             id: "v9".into(),
             slug: Some(RepoSlug::new("perf3ct", "gea")),
+            org: None,
             server_message: None,
         })
         .with_ctx(gitea_core::error::RequestCtx { status: Some(404), ..Default::default() });

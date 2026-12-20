@@ -316,7 +316,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         // named, so nothing in the path can be missing; what 404'd is something the request
         // referred to, and only the server's message knows which. Saying "that pull request does
         // not exist" here would be describing the object the user was trying to create.
-        ResourceNotFound { kind, id, slug, .. } => {
+        ResourceNotFound { kind, id, slug, org, .. } => {
             if id.is_empty() {
                 match slug {
                     Some(s) => {
@@ -325,7 +325,10 @@ pub fn headline(kind: &ErrorKind) -> String {
                     None => "referenced resource not found (HTTP 404)".to_owned(),
                 }
             } else {
-                format!("there is no {kind} {id} (HTTP 404)")
+                match org {
+                    Some(org) => format!("there is no {kind} {id} in {org} (HTTP 404)"),
+                    None => format!("there is no {kind} {id} (HTTP 404)"),
+                }
             }
         }
         RouteNotFound { .. } => "API endpoint not found (HTTP 404)".to_owned(),
@@ -720,8 +723,14 @@ fn fields_facts(mut a: Advice, fields: &[FieldError]) -> Advice {
     a
 }
 
-/// A porcelain command that lists things of this kind, for a `ResourceNotFound` remedy.
-fn list_command(kind: Resource, slug: Option<&RepoSlug>, ctx: &RequestCtx) -> String {
+/// A porcelain command that lists things of this kind, for a `ResourceNotFound` remedy: in
+/// `slug`, or in `org` for a thing an organization holds.
+fn list_command(
+    kind: Resource,
+    slug: Option<&RepoSlug>,
+    org: Option<&str>,
+    ctx: &RequestCtx,
+) -> String {
     let words = match kind {
         Resource::PullRequest => "pr list --state all",
         Resource::Issue => "issue list --state all",
@@ -729,7 +738,15 @@ fn list_command(kind: Resource, slug: Option<&RepoSlug>, ctx: &RequestCtx) -> St
         Resource::Label => "label list",
         Resource::Milestone => "milestone list",
         Resource::WorkflowRun => "run list",
-        Resource::Team => return here(ctx, None, "team list", None),
+        // `team list` lists one organization's teams, so without one it is the organizations.
+        Resource::Team => {
+            return match org {
+                Some(org) => {
+                    here(ctx, None, &format!("team list {}", crate::dry_run::shell_word(org)), None)
+                }
+                None => here(ctx, None, "org list", None),
+            };
+        }
         Resource::User => return here(ctx, None, "api users/search --jq '.data[].login'", None),
         Resource::Org => return here(ctx, None, "org list", None),
         // No porcelain lists these on its own, so point at what does exist.
@@ -1358,7 +1375,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // `headline` above — and note that neither remedy below is the other's with a word
         // changed. "Go and list the pull requests" is the answer when an identifier is wrong and
         // exactly the wrong answer when the user was creating one.
-        ResourceNotFound { kind, slug, server_message, id } if id.is_empty() => {
+        ResourceNotFound { kind, slug, server_message, id, .. } if id.is_empty() => {
             let a = a
                 .fact(
                     "repository",
@@ -1396,15 +1413,16 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
 
-        ResourceNotFound { kind, id, slug, server_message } => {
+        ResourceNotFound { kind, id, slug, org, server_message } => {
             let a = a
                 .fact("repository", slug.clone().map(|s| format!("{s}  (found)")).unwrap_or_default())
+                .fact("organization", org.clone().unwrap_or_default())
                 .fact(kind.name(), id)
                 .fact("server says", server_message.clone().unwrap_or_default());
             a.todo(Line::text(format!(
                 "check the {kind} identifier and list the available resources:"
             )))
-            .todo(Line::step(1, list_command(*kind, slug.as_ref(), ctx)))
+            .todo(Line::step(1, list_command(*kind, slug.as_ref(), org.as_deref(), ctx)))
             .todo(Line::note(
                 "most issue and pull request paths use the number shown in the web UI, not the database ID.",
             ))
@@ -2601,6 +2619,7 @@ mod tests {
                 kind: Resource::PullRequest,
                 id: "4212".into(),
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
+                org: None,
                 server_message: None,
             },
             // The collection: no identifier in the path, and the server said why.
@@ -2608,6 +2627,7 @@ mod tests {
                 kind: Resource::PullRequest,
                 id: String::new(),
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
+                org: None,
                 server_message: Some(
                     "could not find 'no-such-branch' to be a commit, branch or tag".into(),
                 ),
@@ -2618,12 +2638,14 @@ mod tests {
                 kind: Resource::PullRequest,
                 id: String::new(),
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
+                org: None,
                 server_message: None,
             },
             ResourceNotFound {
                 kind: Resource::Package,
                 id: String::new(),
                 slug: None,
+                org: None,
                 server_message: None,
             },
             RouteNotFound {
@@ -3150,6 +3172,7 @@ mod tests {
             kind: Resource::Issue,
             id: "42".into(),
             slug: Some(RepoSlug::new("perf3ct", "gea")),
+            org: None,
             server_message: None,
         };
         let hinted = Error::new(kind()).with_ctx(ctx()).with_hint("time tracking may be off.");
@@ -3307,6 +3330,7 @@ mod tests {
                 kind: Resource::PullRequest,
                 id: "4212".into(),
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
+                org: None,
                 server_message: None,
             },
             c
@@ -3327,6 +3351,7 @@ mod tests {
                 kind: Resource::PullRequest,
                 id: String::new(),
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
+                org: None,
                 server_message: Some(
                     "could not find 'no-such-branch' to be a commit, branch or tag".into(),
                 ),
@@ -3348,6 +3373,7 @@ mod tests {
                 kind: Resource::PullRequest,
                 id: String::new(),
                 slug: Some(RepoSlug::new("perf3ct", "gea")),
+                org: None,
                 server_message: None,
             },
             c
@@ -4082,6 +4108,7 @@ mod tests {
             kind: Resource::PullRequest,
             id: "42".into(),
             slug: Some(RepoSlug::new("o", "r")),
+            org: None,
             server_message: None,
         };
         let archived = || ErrorKind::Archived { slug: "o/r".into(), host: "h.example".into() };
@@ -4301,5 +4328,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Bug this prevents: a missing team advising `gea team list --host h`, which refuses to run
+    /// without the organization whose teams it lists. With the organization known it is named,
+    /// quoted as a shell needs it; without one, the organizations are what there is to list.
+    #[test]
+    fn a_missing_team_lists_its_organizations_teams() {
+        let ctx = RequestCtx { instance: Some("h.example".into()), ..RequestCtx::default() };
+        let team = |org: Option<&str>| {
+            render(
+                &Error {
+                    kind: Box::new(ErrorKind::ResourceNotFound {
+                        kind: Resource::Team,
+                        id: "devs".into(),
+                        slug: None,
+                        org: org.map(str::to_owned),
+                        server_message: None,
+                    }),
+                    ctx: Box::new(ctx.clone()),
+                },
+                Color::Never,
+            )
+        };
+        let text = team(Some("acme"));
+        assert!(text.contains("there is no team devs in acme"), "{text}");
+        assert!(text.contains("1. gea team list acme --host h.example"), "{text}");
+        let text = team(Some("my org"));
+        assert!(text.contains("1. gea team list 'my org' --host h.example"), "{text}");
+        let text = team(None);
+        assert!(text.contains("1. gea org list --host h.example"), "{text}");
+        assert!(!text.contains("team list"), "{text}");
     }
 }

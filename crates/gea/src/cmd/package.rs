@@ -516,6 +516,7 @@ async fn resolve(
                 kind: Resource::Package,
                 id: name.to_owned(),
                 slug: None,
+                org: None,
                 // Discovered locally: there was no server reply to quote.
                 server_message: None,
             }),
@@ -799,6 +800,7 @@ mod tests {
                 kind: Resource::Package,
                 id: "x".to_owned(),
                 slug: None,
+                org: None,
                 server_message: None,
             }),
             "acme",
@@ -823,6 +825,7 @@ mod tests {
                 kind: Resource::User,
                 id: "acme".to_owned(),
                 slug: None,
+                org: None,
                 server_message: None,
             }),
             "acme",

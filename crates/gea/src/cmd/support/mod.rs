@@ -117,6 +117,7 @@ pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) ->
         kind,
         id: id.to_string(),
         slug: Some(slug.clone()),
+        org: None,
         // Discovered locally: there was no server reply to quote.
         server_message: None,
     })

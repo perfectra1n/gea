@@ -917,6 +917,7 @@ mod tests {
             kind: gitea_core::error::Resource::Token,
             id: "ci".to_owned(),
             slug: None,
+            org: None,
             // Discovered locally: there was no server reply to quote.
             server_message: None,
         })));

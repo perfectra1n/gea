@@ -780,6 +780,7 @@ mod tests {
                 kind: gitea_core::error::Resource::Issue,
                 id: "42".to_owned(),
                 slug: Some(gitea_core::types::RepoSlug::new("them", "proj")),
+                org: None,
                 server_message: None,
             })
             .with_ctx(gitea_core::error::RequestCtx { status: Some(404), ..Default::default() }),
