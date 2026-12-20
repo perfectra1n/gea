@@ -307,3 +307,59 @@ fn admin_runner_delete_by_id_reads_no_listing() {
     assert!(listed.is_empty(), "{listed:?}");
     assert_eq!(t::calls(&fake, "DELETE", "/api/v1/admin/actions/runners/1").len(), 1);
 }
+
+/// Runner 7 by id, with a listing that answers `listing` in turn.
+fn listing_then(listing: Vec<Canned>) -> Arc<FakeTransport> {
+    let base = "/api/v1/repos/o/r/actions/runners";
+    let fake = FakeTransport::new()
+        .on_sequence(t::method("GET"), base, listing)
+        .on(t::method("GET"), &format!("{base}/7"), Canned::json(200, r#"{"id":7,"name":"r7"}"#))
+        .on(t::method("DELETE"), &format!("{base}/7"), t::empty());
+    Arc::new(fake)
+}
+
+/// Bug this prevents: `runner delete 7` removing runner 7 when the listing that checks no
+/// other runner is named `7` failed, on the strength of a guess. A delete reads the listing
+/// again once, then refuses, naming `id:7` as the way to skip the check.
+#[test]
+fn a_delete_refuses_when_the_name_check_cannot_be_made() {
+    let forbidden = || Canned::json(403, r#"{"message":"forbidden"}"#);
+    let fake = listing_then(vec![forbidden(), forbidden()]);
+    let (result, _) = t::run_captured(
+        &["runner", "delete", "7", "--yes", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    let err = result.unwrap_err();
+    let shown = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+    assert!(shown.contains("pass `id:7`"), "{shown}");
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/o/r/actions/runners").len(), 2);
+    assert!(t::calls(&fake, "DELETE", "/api/v1/repos/o/r/actions/runners/7").is_empty());
+
+    // A listing that answers the second time is the check made: the delete goes on.
+    let fake = listing_then(vec![
+        forbidden(),
+        Canned::json(200, r#"{"total_count":1,"runners":[{"id":7,"name":"r7"}]}"#),
+    ]);
+    let (result, _) = t::run_captured(
+        &["runner", "delete", "7", "--yes", "-R", "o/r"],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    result.unwrap();
+    assert_eq!(t::calls(&fake, "DELETE", "/api/v1/repos/o/r/actions/runners/7").len(), 1);
+}
+
+/// The skipped-check warning reads as one sentence, with no run of blanks from a broken
+/// line continuation.
+#[test]
+fn the_skipped_name_check_warning_is_one_line_of_prose() {
+    let w = skipped_name_check(
+        &OwnerScope::Repo(gitea_core::types::RepoSlug::new("o", "r")),
+        "7",
+        "forbidden",
+        7,
+    );
+    assert!(!w.contains("  "), "{w}");
+    assert!(w.contains("whether 7 is also a runner's name (forbidden)"), "{w}");
+}

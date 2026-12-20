@@ -250,6 +250,25 @@ fn missing(e: &gitea_core::Error) -> bool {
     e.is_not_found() || matches!(e.kind(), gitea_core::error::ErrorKind::RepoNotFound { .. })
 }
 
+/// What a runner is resolved for: a delete never acts on a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// `view`, `enable`, `disable`.
+    Read,
+    /// `delete`.
+    Delete,
+}
+
+/// The warning that digits were taken as an id because the listing that checks they are not
+/// also a runner's name failed with `why`.
+fn skipped_name_check(scope: &OwnerScope, typed: &str, why: &str, id: i64) -> String {
+    format!(
+        "warning: could not list the runners of {scope} to check whether {} is also a runner's \
+         name ({why}); using runner {id} by its id",
+        defang_line(typed)
+    )
+}
+
 /// The runner routes of one scope: the only place [`OwnerScope`] meets them.
 pub(crate) struct Runners<'a> {
     pub api: &'a Api,
@@ -338,27 +357,56 @@ impl Runners<'_> {
             .ok_or_else(|| usage(format!("{} answered without a registration token", self.scope)))
     }
 
-    /// The runner `r` names: by id, read directly; by name, the one runner of the scope that
-    /// has it; by digits, whichever of the two exists, refused when both do and differ (the id
-    /// alone when the name check cannot be made, with a warning).
+    /// The runner `r` names, to read or toggle: by id, read directly; by name, the one runner
+    /// of the scope that has it; by digits, whichever of the two exists, refused when both do
+    /// and differ (the id alone when the name check cannot be made, with a warning).
     pub(crate) async fn resolve(&self, r: &RunnerRef) -> Result<ActionRunner> {
+        self.resolve_for(r, Purpose::Read).await
+    }
+
+    /// [`Runners::resolve`] for a delete, which never acts on a guess: digits whose name check
+    /// cannot be made (the listing failed twice) are refused, with `id:N` as the way to skip it.
+    pub(crate) async fn resolve_to_delete(&self, r: &RunnerRef) -> Result<ActionRunner> {
+        self.resolve_for(r, Purpose::Delete).await
+    }
+
+    async fn resolve_for(&self, r: &RunnerRef, purpose: Purpose) -> Result<ActionRunner> {
         match r {
             RunnerRef::Id(id) => self.get(*id).await,
             RunnerRef::Name(name) => self.named(&self.all().await?, name),
             RunnerRef::Digits { id, typed } => {
                 let (by_id, all) = futures::join!(self.get(*id), self.all());
+                let all = match (all, &by_id, purpose) {
+                    // A delete reads the listing once more before it gives up on the check.
+                    (Err(_), Ok(_), Purpose::Delete) => self.all().await,
+                    (all, _, Purpose::Read | Purpose::Delete) => all,
+                };
                 let (all, by_id) = match (all, by_id) {
                     (Ok(all), by_id) => (all, by_id),
-                    // The id answered but the name check could not be made: the id is what the
-                    // digits most plainly say, so it is used, and the skipped check said.
+                    // The id answered but the name check could not be made: to read or toggle,
+                    // the id is what the digits most plainly say, so it is used, and the skipped
+                    // check said. A delete does not act on that guess.
                     (Err(e), Ok(runner)) => {
-                        support::warn(&format!(
-                            "warning: could not list the runners of {} to check whether {} is                              also a runner's name ({e}); using runner {} by its id",
-                            self.scope,
-                            defang_line(typed),
-                            runner.id
-                        ));
-                        return Ok(runner);
+                        return match purpose {
+                            Purpose::Read => {
+                                support::warn(&skipped_name_check(
+                                    &self.scope,
+                                    typed,
+                                    &e.to_string(),
+                                    runner.id,
+                                ));
+                                Ok(runner)
+                            }
+                            Purpose::Delete => Err(e.with_hint(format!(
+                                "the runners of {} could not be listed to check whether {} is \
+                                 also a runner's name, so nothing was deleted; pass `id:{}` to \
+                                 delete runner {} by its id without that check",
+                                self.scope,
+                                defang_line(typed),
+                                runner.id,
+                                runner.id
+                            ))),
+                        };
                     }
                     (Err(e), Err(by_id)) if missing(&by_id) => return Err(e),
                     (Err(_), Err(by_id)) => return Err(by_id),
@@ -553,7 +601,8 @@ pub(crate) async fn delete(
     yes: YesArg,
 ) -> Result<()> {
     let plan =
-        Plan::resolve(targets, async |r: &RunnerRef| runners.resolve(r).await, |r| r.id).await?;
+        Plan::resolve(targets, async |r: &RunnerRef| runners.resolve_to_delete(r).await, |r| r.id)
+            .await?;
     plan.confirm(yes, |r| {
         format!("unregister runner {} (id {}) from {}", defang_line(&r.name), r.id, runners.scope)
     })?;
