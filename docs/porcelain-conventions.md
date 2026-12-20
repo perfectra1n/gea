@@ -216,6 +216,12 @@ Several global flags change what a command does without the command asking for t
 - Add a `Case` for the leaf in `crates/gea/src/cmd/dry_run_tests/`, or, if it reads, list it in `cmd::policy::READ_ONLY` — which is also what keeps its `--json` its own under `--dry-run`. A read that a flag turns into a write (`notification list --mark-read`) names that flag's id in its entry's `writes_with`, and has a `Case` giving the flag (or refuses a dry run with it). `cmd::policy::Effect::of` is the one classification, `gea api`/`gea web` by method included.
 - Under `--dry-run --json` (or `--jq`) on a write, stdout is the JSON report alone: `output::stdout()` (and so the output facade) sends the command's own output to stderr while the command runs. Print through the facade or `output::stdout()` as usual; never `println!` or `io::stdout()`, which a source scan refuses.
 
+### Commands that only look: `gea doctor` and shell completion
+
+`gea doctor` and the shell completion engine build their runtime with `Runtime::inspect`, never `Runtime::new`: it resolves the host and repository through the same `runtime::locate` (which also says *why* it chose the host, a `HostSource`), and then writes nothing, structurally. An OAuth session is used as stored and never renewed, `hosts.toml` is not saved, nothing is asked (`interact::Why::Inspect`), every client and git context withholds what would write as a dry run does (`session::begin_inspect`), and warnings are kept for `take_warnings` instead of printed. Both contact only the selected host.
+
+A doctor check is one function returning a `doctor::check::Check` (`name`, `Status::{Ok, Warning, Failed, Skipped}`, `detail`, `fix`), added to `CheckName` and to `doctor::collect`. A check that is not ok gives a `Fix` that is a command: `Fix::from_error` for a failure an `ErrorKind` already explains (so the doctor and the failing command say the same thing), `Fix::gea` for a `render::Command`, `Fix::shell` for another program. A local check takes what it reads as arguments (`offline::Local`), so a test hands it the state it is about; a network check goes through the inspect runtime with one attempt and a 10 s bound. Details name things and places, never a secret.
+
 ## Interaction rules
 
 - **Prompt only when stdin *and* stdout are both terminals** and prompting is not disabled (`--no-input`, `--dry-run`, `GEA_PROMPT_DISABLED`, or `prompt = "disabled"` in config). `support::interact::prompting` is the one place that decides.

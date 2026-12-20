@@ -30,6 +30,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `issue close`, `reopen`, `delete` | one issue | one or more | Checked together before any is changed; see 18 below |
 | `issue list --kind`, `--no-assignee`; `issue timeline` | not in `gh` | added | Gitea lists pull requests through the issue route; see 19 below |
 | `issue attachment`, `pr attachment` | not in `gh` | added | Gitea stores files on issues and comments; see 21 below |
+| `doctor` | not in `gh` | added; exits 1 when a check fails, `--json` or not | One command that says what is wrong with this setup; see 24 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
@@ -303,3 +304,11 @@ Gitea stores files on issues, pull requests and comments; GitHub has no API for 
 - **A workflow is named by its file or its display `name:`** on `workflow view`, `run`, `enable`, `disable` and `run list -W`, exactly or ignoring case; two workflows with the same name are refused with their files listed.
 - **`workflow run --follow`** prints the run's logs as they arrive and exits as `run watch --exit-status` does (1 when the run failed, 8 at `--timeout`). `gh workflow run` returns at once. Inputs the command line did not give are asked for on a terminal (a choice is picked, a boolean is yes or no), except those the workflow gives a default, which are left out so the server applies it; a required input with a default is not missing; a disabled workflow is refused before anything is sent. `workflow view --web` opens the workflow's runs, and the human view lists the five newest.
 - **`secret set` and `variable set` take `-f/--env-file`** (every `NAME=value` of a dotenv file, all names checked before any is set) **and `-d/--description`**, which is kept as it was when left out, where Gitea would clear it (except a `--user` secret's: Gitea cannot list user secrets, so it is cleared, as `-d`'s help says). `gea variable view` shows a variable's value and description.
+
+## 24. `gea doctor`
+
+`gh` has no doctor; `gt` has one, and `gea doctor` follows it in checking the instance, the account and the repository, and adds the rest of `gea`'s setup: `config.toml` and `hosts.toml`, the environment, which host a command here would use and why, that host's connection settings (`ca_file`, `client_cert`, `headers`, `insecure`, `http_timeout`), git and whether gea is its credential helper for the host, where SSH remotes connect (`ssh_host`), and whether the installed completion scripts came from this version. Each check that is not ok names a command that fixes it.
+
+It checks only the host a command here would use, chosen as every command chooses it (`--host`, `GEA_HOST`, `-R`, the checkout's remote, `hosts.toml`); `gea auth status` checks every saved login. It writes nothing: an OAuth session is reported, never renewed, `hosts.toml` is not rewritten, and nothing is asked. `gt`'s doctor also looks for a newer release; `gea doctor` contacts nothing but the host, and `gea upgrade --check` answers that.
+
+The report is a list of checks (`name`, `status`, `detail`, `fix`), so `--json`, `--csv`, `--jq` and `--template` work on it as on any list. It exits 1 when a check failed, with `--json` too, as `gea pr checks` does; `gea auth status --json` exits 0 instead because it copies `gh auth status`, and `gh` has no doctor to copy.
