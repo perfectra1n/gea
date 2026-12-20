@@ -11,7 +11,7 @@ use std::time::Duration;
 use clap::Args as ClapArgs;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
-use gitea_core::error::render::{Command, command_with};
+use gitea_core::error::render::Command;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::Timestamp;
 use gitea_model::NotificationThread;
@@ -20,7 +20,7 @@ use super::Filters;
 use super::list::row;
 use crate::args::TimeBound;
 use crate::cmd::support;
-use crate::cmd::support::{Emit, Interval, Outage, Tick, Ticker, Timeout, Window};
+use crate::cmd::support::{Emit, Interval, Outage, Reach, Tick, Ticker, Timeout, Window};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 
@@ -148,18 +148,12 @@ fn print(
 /// watch is about what arrives from now on, and nothing arriving can be before a bound fixed when
 /// the command started, so every later poll would match nothing, silently.
 ///
-/// This runs before the runtime, so the hint carries the instance and repository as typed: a
-/// `-R` (its host first, then `--host`) keeps the pasted listing on the same inbox.
+/// This runs before the runtime, so the hint carries the instance, identity and repository as
+/// typed ([`Reach`]), which keeps the pasted listing on the same inbox.
 pub(super) fn refuse_until(filters: &Filters, globals: &GlobalOpts) -> Result<()> {
     match filters.until {
         Some(_) => {
-            let repo = globals.repo.as_ref();
-            let host = repo.and_then(|r| r.host.as_deref()).or(globals.host.as_deref());
-            let list = gitea_core::error::render::command(
-                "notification list --until …",
-                host,
-                repo.map(|r| &r.slug),
-            );
+            let list = on_same_inbox(globals, "notification list --until …");
             Err(support::usage(format!(
                 "--until bounds a listing, not a watch, which shows what arrives from now on; \
                  use `{list}`, or drop --until"
@@ -210,6 +204,16 @@ fn request_bound(interval: Interval) -> Duration {
     interval.get().saturating_mul(2).max(MIN_REQUEST_TIME)
 }
 
+/// `gea <words>` reaching the inbox this command read: its instance and identity ([`Reach`]),
+/// and a typed `-R`, which narrows the inbox to that repository.
+fn on_same_inbox(globals: &GlobalOpts, words: &str) -> Command {
+    let cmd = Reach::of(globals).command(words);
+    match &globals.repo {
+        Some(r) => cmd.with_repo(&r.slug),
+        None => cmd,
+    }
+}
+
 /// The same watch, to run again with `timeout`: its instance and repository, filters, first-check
 /// limit, interval and output flags, so what it prints reads as this one's would have.
 ///
@@ -217,9 +221,7 @@ fn request_bound(interval: Interval) -> Duration {
 /// would be lost. The pasted command prints where it is run, and the user redirects it.
 fn resume(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Command {
     let f = &args.filters;
-    let repo = globals.repo.as_ref();
-    let host = repo.and_then(|r| r.host.clone()).or_else(crate::session::instance);
-    let mut cmd = command_with("notification watch", &[], host.as_deref(), repo.map(|r| &r.slug));
+    let mut cmd = on_same_inbox(globals, "notification watch");
     if f.all {
         cmd = cmd.flag("-a");
     }
@@ -661,6 +663,7 @@ mod tests {
         a.interval = "1m".parse().expect("an interval");
         let globals = GlobalOpts {
             limit: Some(7),
+            login: Some("ops".into()),
             json: Some("id,subject".into()),
             jq: Some(".id | tostring".into()),
             template: None,
@@ -683,6 +686,8 @@ mod tests {
         );
         let global = |id: &str| raw(&m, id);
         assert_eq!(global(crate::global::JSON), ["id,subject"], "{line}");
+        // The same identity, so the resumed watch reads the same inbox.
+        assert_eq!(global(crate::global::LOGIN), ["ops"], "{line}");
         assert_eq!(global(crate::global::JQ), [".id | tostring"], "{line}");
         // `--csv` is repeated as `--csv`, `--template` as itself.
         let globals = GlobalOpts {
