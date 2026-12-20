@@ -1483,6 +1483,50 @@ mod tests {
         assert_eq!(out, "{\"number\":3,\"state\":\"closed\"}\n");
     }
 
+    /// Bug this prevents: `issue close 1 2 --json number --dry-run`, with #1 already closed,
+    /// printing `[{"number":1}]`, as if #2 were not part of the operation. A dry run that withheld
+    /// any target's write prints no array: the preview report is the answer.
+    #[test]
+    fn a_dry_run_that_withheld_some_writes_prints_no_partial_array() {
+        let fake = several(None, None, Some(1));
+        let (result, out) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r", "--json", "number", "--dry-run"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(writes(&fake).is_empty(), "{:?}", testing::requests(&fake));
+        assert!(!out.contains('['), "{out}");
+    }
+
+    /// Bug this prevents: a failed write of the array (here, `--output` naming a directory)
+    /// replacing the `TargetsFailed` that names the target which failed. That is still the
+    /// error, exit 1.
+    #[test]
+    fn failed_targets_outlive_a_failed_write_of_the_results() {
+        let mut fake = testing::transport();
+        for n in 1..=2 {
+            let path = format!("/api/v1/repos/o/r/issues/{n}");
+            let body = format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#);
+            fake = testing::on(fake, "GET", &path, Canned::json(200, body.clone()));
+            let patch = if n == 2 {
+                Canned::json(403, r#"{"message":"you may not"}"#)
+            } else {
+                Canned::json(200, body.replace("open", "closed"))
+            };
+            fake = testing::on(fake, "PATCH", &path, patch);
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let output = dir.path().display().to_string();
+        let (result, _) = testing::run_captured(
+            &["issue", "close", "1", "2", "-R", "o/r", "--json", "number", "--output", &output],
+            Arc::new(fake),
+            testing::checkout,
+        );
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::TargetsFailed { .. }), "{e:?}");
+    }
+
     /// Issue 1, unlocked, and issue 2, locked, with the lock routes answering; issue 3 is a
     /// pull request.
     fn lockable() -> Arc<FakeTransport> {
