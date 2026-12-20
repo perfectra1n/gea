@@ -169,7 +169,8 @@ mod tests {
     /// or whose name says it holds a user must parse as [`super::UserArg`], which is what resolves
     /// `@me`; `gea raw` and `gea api` pass values through as the API spells them, so they are
     /// not held to it. An `OWNER` is held to it too: it may be an organization, but `@me` is a
-    /// user, so it can always be the authenticated one.
+    /// user, so it can always be the authenticated one. A [`super::Principal`] (a user or an
+    /// `ORG/TEAM`, as a reviewer is) passes: its user half is a `UserArg`.
     #[test]
     fn every_user_valued_argument_is_a_user_arg() {
         const USER_VALUES: &[&str] = &["USER", "LOGIN", "USERNAME", "OWNER"];
@@ -192,7 +193,8 @@ mod tests {
             ("gea repo migrate auth_user", "a credential on the source forge, not on this one"),
             ("gea admin user create username", "names an account that does not exist yet"),
         ];
-        let user_arg = std::any::TypeId::of::<super::UserArg>();
+        let resolves_me =
+            [std::any::TypeId::of::<super::UserArg>(), std::any::TypeId::of::<super::Principal>()];
         let mut offenders = Vec::new();
         for (path, arg) in built_arguments() {
             if path.starts_with("gea raw")
@@ -208,7 +210,8 @@ mod tests {
                     .into_iter()
                     .flatten()
                     .any(|v| USER_VALUES.contains(&v.as_str()));
-            if !user_valued || arg.get_value_parser().type_id() == user_arg {
+            let parsed = arg.get_value_parser().type_id();
+            if !user_valued || resolves_me.iter().any(|t| parsed == *t) {
                 continue;
             }
             let at = format!("{path} {id}");
