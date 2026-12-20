@@ -105,7 +105,7 @@ A missing field evaluates to the empty string rather than erroring. Forgiving is
 
 This is the contract for a command that accepts several targets. Under `--json` it prints **one** JSON array: each target's document, in the order the targets were given, once the last is done. `--jq`, `--template` and `--csv` see that array, as they see a list's, so `--jq '.[].number'` and `--jq length` work as they do on `list`. A script reads one document rather than one per target.
 
-With **one** target the output is that target's document, not an array of one, and a failure is that target's own error with its own exit code. With several:
+With **one** target typed the output is that target's document, not an array of one, and a failure is that target's own error with its own exit code. Two names for the same target (`v1 v1`) are acted on once but are still several typed, so they print an array. With several:
 
 - Every target is checked before any is changed. When a check fails nothing is changed, and the error lists each failed check and says to run the whole command again.
 - A target that fails while acting has no entry in the array: the array holds what succeeded, and the error then lists each failure, once, and says to run the command again for only those targets. When every target failed, nothing is printed on stdout.

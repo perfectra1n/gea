@@ -28,7 +28,9 @@
 //! With exactly one target every step is what the command did before it took several: the
 //! confirmation is the same fragment, the output is the same (its document, not an array of
 //! one), and a failure is that target's own error, so `gea issue delete 9` on a missing issue
-//! still exits 5 and still names issue 9.
+//! still exits 5 and still names issue 9. "One target" is one *typed*: two names for one target
+//! (`label delete v1 v1`) are acted on once but still print an array, since a script that typed
+//! several reads one; the counts in a failure are of the targets acted on.
 
 use std::fmt::Display;
 
@@ -42,6 +44,10 @@ use crate::args::YesArg;
 #[derive(Debug)]
 pub struct Plan<T> {
     targets: Vec<Target<T>>,
+    /// How many targets were typed, before two names for one were merged: what decides between
+    /// one target's own output and error and the several-target contract, since a user who typed
+    /// several reads an array whatever they named.
+    typed: usize,
 }
 
 /// One checked target, with the name the user gave it, for the failure report.
@@ -98,7 +104,7 @@ impl<T> Plan<T> {
             }
         }
         if failed.is_empty() {
-            Ok(Self { targets })
+            Ok(Self { targets, typed: raw.len() })
         } else {
             // The targets as they would have been acted on: two names for one are one, as
             // `run` counts them.
@@ -141,7 +147,7 @@ impl<T> Plan<T> {
     ) -> Result<()> {
         let total = self.targets.len();
         let mut targets = self.targets.into_iter();
-        if total == 1 {
+        if self.typed == 1 {
             return match targets.next() {
                 Some(only) => act(only.value).await,
                 None => Ok(()),
@@ -387,6 +393,25 @@ mod tests {
             testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
         delete_printing(&api, &numbers(&[2]), &mut emit).await.unwrap();
         assert_eq!(buf.text(), "{\"number\":2}\n");
+    }
+
+    /// Bug this prevents: `label delete v1 v1 --json name` printing one object, because the two
+    /// names are one target once merged, so a script that typed several targets and reads an
+    /// array gets an object. Array or object is decided by how many targets were typed.
+    #[tokio::test]
+    async fn two_names_for_one_target_still_print_an_array() {
+        let fake = forge(None, None);
+        let api = testing::api(fake.clone());
+        let (mut emit, buf) =
+            testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
+        delete_printing(&api, &numbers(&[1, 1]), &mut emit).await.unwrap();
+        assert_eq!(buf.text(), "[{\"number\":1}]\n");
+        assert_eq!(deletes(&fake).len(), 1, "acted on once");
+
+        let (mut emit, buf) =
+            testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
+        delete_printing(&api, &numbers(&[3]), &mut emit).await.unwrap();
+        assert_eq!(buf.text(), "{\"number\":3}\n");
     }
 
     /// `--jq` and `--template` run once, on the array, as they do on a list; and a group that
@@ -651,7 +676,7 @@ mod tests {
     /// fragment the command always used.
     #[test]
     fn one_confirmation_names_every_target() {
-        let one = Plan { targets: vec![Target { label: "4".into(), value: 4 }] };
+        let one = Plan { targets: vec![Target { label: "4".into(), value: 4 }], typed: 1 };
         let e = one.confirm(YesArg::default(), |n| format!("delete webhook {n}")).unwrap_err();
         assert_eq!(e.to_string(), "delete webhook 4 is destructive; pass --yes to confirm");
 
@@ -660,6 +685,7 @@ mod tests {
                 Target { label: "4".into(), value: 4 },
                 Target { label: "5".into(), value: 5 },
             ],
+            typed: 2,
         };
         let e = two.confirm(YesArg::default(), |n| format!("delete webhook {n}")).unwrap_err();
         assert!(e.to_string().contains("delete webhook 4; delete webhook 5"), "{e}");
