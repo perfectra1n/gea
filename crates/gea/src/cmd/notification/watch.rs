@@ -11,6 +11,7 @@ use std::time::Duration;
 use clap::Args as ClapArgs;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
+use gitea_core::error::render::{Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::Timestamp;
 use gitea_model::NotificationThread;
@@ -32,6 +33,9 @@ const PIPED_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct WatchArgs {
     #[command(flatten)]
     pub filters: Filters,
+    /// Most threads the first check shows (default 30). The long form is the global `--limit`
+    #[arg(short = 'L', value_name = "N")]
+    pub limit: Option<usize>,
     /// Seconds between checks (at least 1; `30s` and `1m` work too)
     #[arg(short = 'i', long, value_name = "SECONDS", default_value = "5")]
     pub interval: Interval,
@@ -47,8 +51,8 @@ or --timeout. Under --json each thread is one compact JSON object per line. The 
 shows at most --limit threads (30 by default; --paginate shows all) and says how many it left
 out; every later check prints everything that moved.
 
-When stdout is not a terminal and --timeout is not given, the watch stops after a minute, so a
-script that forgot --timeout does not hang a CI job. Reaching --timeout after a check that
+When the output is not a terminal (a pipe, or --output's file) and --timeout is not given, the
+watch stops after a minute, so a script that forgot --timeout does not hang a CI job. Reaching --timeout after a check that
 answered is success (exit 0). A watch that may have missed threads is not: if the latest checks
 were failing when --timeout came, it exits with that failure's code (6 network, 7 server
 error, ...); if the first check had not finished, it exits 8 (still pending).
@@ -57,24 +61,23 @@ error, ...); if the first check had not finished, it exits 8 (still pending).
   gea notification watch --type pull -R owner/repo
   gea notification watch --type pull --json id,subject --timeout 0 | ./notify.sh";
 
-/// Takes the terminal rather than the runtime, so a test drives it on a paused clock.
+/// Takes the API rather than the runtime, so a test drives it on a paused clock.
 pub(super) async fn watch(
-    term: &Term,
     emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &WatchArgs,
 ) -> Result<()> {
-    let timeout = args.timeout.unwrap_or_else(|| default_timeout(term));
+    let timeout = args.timeout.unwrap_or_else(|| default_timeout(emit));
     let mut ticker = Ticker::start(args.interval, timeout)?;
     if !emit.machine() {
-        support::note(term, "Watching notifications; press Ctrl-C to stop");
+        emit.done("Watching notifications; press Ctrl-C to stop");
     }
     // Only the first poll is capped: it is the state now, newest first, and `--limit` says how
     // much of it to show, so it reads one more than that (to know whether it left any out) and
     // stops. Every later poll asks only for what moved and is walked and printed whole, or
     // `since` would move past threads that were never printed.
-    let mut first = Some(Window::new(None, globals).cap());
+    let mut first = Some(Window::new(args.limit, globals).cap());
     let mut outage = Outage::default();
     let mut seen = Seen::default();
     loop {
@@ -165,36 +168,53 @@ fn at_deadline(
 /// twice the time (or none, when there was no timeout to double).
 fn unfinished(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Error {
     let waited = timeout.get().unwrap_or_default();
-    let f = &args.filters;
-    let repo = globals.repo.as_ref();
-    let host = repo.and_then(|r| r.host.clone()).or_else(crate::session::instance);
-    let mut resume = gitea_core::error::render::command_with(
-        "notification watch",
-        &[],
-        host.as_deref(),
-        repo.map(|r| &r.slug),
-    );
-    if f.all {
-        resume = resume.flag("-a");
-    }
-    for state in &f.states {
-        resume = resume.flag(&format!("-s {}", state.as_str()));
-    }
-    for kind in &f.types {
-        resume = resume.flag(&format!("--type {}", kind.as_query()));
-    }
-    if let Some(TimeBound(since)) = f.since {
-        resume = resume.flag_value("--since", &since.to_string());
-    }
-    if let Some(limit) = globals.limit {
-        resume = resume.flag(&format!("-L {limit}"));
-    }
-    let resume = resume.flag(&format!("--timeout {}", waited.as_secs().saturating_mul(2)));
+    let doubled = Timeout::after(waited.saturating_mul(2));
     Error::new(ErrorKind::StillPending {
         what: "the first check of the notifications".to_owned(),
         waited,
-        resume,
+        resume: resume(globals, args, doubled),
     })
+}
+
+/// The same watch, to run again with `timeout`: its instance and repository, filters, first-check
+/// limit, interval and output flags, so what it prints reads as this one's would have.
+///
+/// Not `--output`: run again, it would replace the file this run wrote to, and what is in it
+/// would be lost. The pasted command prints where it is run, and the user redirects it.
+fn resume(globals: &GlobalOpts, args: &WatchArgs, timeout: Timeout) -> Command {
+    let f = &args.filters;
+    let repo = globals.repo.as_ref();
+    let host = repo.and_then(|r| r.host.clone()).or_else(crate::session::instance);
+    let mut cmd = command_with("notification watch", &[], host.as_deref(), repo.map(|r| &r.slug));
+    if f.all {
+        cmd = cmd.flag("-a");
+    }
+    for state in &f.states {
+        cmd = cmd.flag(&format!("-s {}", state.as_str()));
+    }
+    for kind in &f.types {
+        cmd = cmd.flag(&format!("--type {}", kind.as_query()));
+    }
+    if let Some(TimeBound(since)) = f.since {
+        cmd = cmd.flag_value("--since", &since.to_string());
+    }
+    if let Some(limit) = args.limit.or(globals.limit) {
+        cmd = cmd.flag(&format!("-L {limit}"));
+    }
+    if globals.paginate {
+        cmd = cmd.flag("--paginate");
+    }
+    cmd = cmd.flag(&format!("-i {}", args.interval)).flag(&format!("--timeout {timeout}"));
+    if let Some(fields) = &globals.json {
+        cmd = cmd.flag_value(globals.fields_flag(), fields);
+    }
+    if let Some(jq) = &globals.jq {
+        cmd = cmd.flag_value("--jq", jq);
+    }
+    if let Some(template) = &globals.template {
+        cmd = cmd.flag_value("--template", template);
+    }
+    cmd
 }
 
 /// `work`'s result, or `None` when `deadline` passes first.
@@ -218,9 +238,10 @@ fn shown(mut fresh: Vec<NotificationThread>, cap: Option<usize>) -> Vec<Notifica
     fresh
 }
 
-/// Until interrupted on a terminal; a minute when nobody is watching the output.
-fn default_timeout(term: &Term) -> Timeout {
-    if term.tty { Timeout::NEVER } else { Timeout::after(PIPED_TIMEOUT) }
+/// Until interrupted when the output goes to a terminal; a minute when nobody is watching it (a
+/// pipe, or `--output`'s file, even from a terminal).
+fn default_timeout(emit: &Emit) -> Timeout {
+    if emit.term().tty { Timeout::NEVER } else { Timeout::after(PIPED_TIMEOUT) }
 }
 
 /// What a watch has already printed: thread id → the `updated_at` it was printed at.
@@ -269,6 +290,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::args::ThreadState;
     use crate::cmd::support::FieldTable;
     use crate::cmd::support::testing as t;
 
@@ -346,6 +368,7 @@ mod tests {
     fn args(timeout: &str) -> WatchArgs {
         WatchArgs {
             filters: Filters::default(),
+            limit: None,
             interval: "5".parse().expect("an interval"),
             timeout: Some(timeout.parse().expect("a timeout")),
         }
@@ -358,7 +381,7 @@ mod tests {
     ) -> (Result<()>, String) {
         let table = FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD);
         let (mut emit, buf) = t::buffered(globals, table, &Term::piped());
-        let result = watch(&Term::piped(), &mut emit, globals, &t::api(fake), args).await;
+        let result = watch(&mut emit, globals, &t::api(fake), args).await;
         (result, buf.text())
     }
 
@@ -448,11 +471,20 @@ mod tests {
         );
     }
 
-    /// A script that forgot `--timeout` must not hang a CI job.
+    /// A script that forgot `--timeout` must not hang a CI job, and nor must a watch saving to
+    /// `--output` from a terminal: nobody reads that file as it fills.
     #[test]
-    fn watch_defaults_to_a_minute_off_a_terminal() {
-        assert_eq!(default_timeout(&Term::piped()), Timeout::after(Duration::from_secs(60)));
-        assert_eq!(default_timeout(&Term::tty(80)), Timeout::NEVER);
+    fn watch_defaults_to_a_minute_when_the_output_is_not_a_terminal() {
+        let minute = Timeout::after(Duration::from_secs(60));
+        let on =
+            |globals: &GlobalOpts, term: &Term| default_timeout(&Emit::plain(globals).bind(term));
+        let stdout = GlobalOpts::default();
+        assert_eq!(on(&stdout, &Term::piped()), minute);
+        assert_eq!(on(&stdout, &Term::tty(80)), Timeout::NEVER);
+        // Bug this prevents: the console being a terminal keeping a watch into a file running
+        // until Ctrl-C.
+        let to_file = GlobalOpts { output: Some("threads.jsonl".into()), ..GlobalOpts::default() };
+        assert_eq!(on(&to_file, &Term::tty(80)), minute);
     }
 
     #[tokio::test(start_paused = true)]
@@ -563,15 +595,78 @@ mod tests {
     fn a_first_check_cut_off_by_the_timeout_is_still_pending() {
         let mut a = args("3");
         a.filters.types = vec![crate::args::SubjectKind::Pull];
-        let globals = GlobalOpts { limit: Some(5), ..GlobalOpts::default() };
+        a.limit = Some(5);
+        let globals = GlobalOpts::default();
         let pending = || unfinished(&globals, &a, a.timeout.expect("a timeout"));
         let e = at_deadline(true, &mut Outage::default(), pending).expect_err("nothing was seen");
         assert_eq!(e.exit_code(), 8, "{e}");
         let ErrorKind::StillPending { resume, waited, .. } = e.kind() else { panic!("{e:?}") };
-        assert_eq!(resume.to_string(), "gea notification watch --type pull -L 5 --timeout 6");
+        assert_eq!(
+            resume.to_string(),
+            "gea notification watch --type pull -L 5 -i 5s --timeout 6s"
+        );
         assert_eq!(*waited, Duration::from_secs(3));
         // After a check that answered, the deadline is a clean end.
         at_deadline(false, &mut Outage::default(), pending).expect("the last check answered");
+    }
+
+    /// The values the global `id` has in `m`.
+    fn raw(m: &clap::ArgMatches, id: &str) -> Vec<String> {
+        m.get_raw(id)
+            .map(|v| v.map(|s| s.to_string_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Bug this prevents: a resume command the command line refuses (`-L` on a leaf without it),
+    /// or one that runs a different watch: other filters, interval, or output.
+    #[test]
+    fn the_resume_command_parses_back_to_the_same_watch() {
+        let mut a = args("90s");
+        a.filters = Filters {
+            all: true,
+            states: vec![ThreadState::Pinned],
+            types: vec![crate::args::SubjectKind::Pull, crate::args::SubjectKind::Issue],
+            since: Some("2026-01-01T10:00:00Z".parse().expect("a time")),
+            until: None,
+        };
+        a.interval = "1m".parse().expect("an interval");
+        let globals = GlobalOpts {
+            limit: Some(7),
+            json: Some("id,subject".into()),
+            jq: Some(".id | tostring".into()),
+            template: None,
+            ..GlobalOpts::default()
+        };
+        let line = resume(&globals, &a, "3m".parse().expect("a timeout")).to_string();
+        let m = t::parse_back(&line).unwrap_or_else(|e| panic!("{line}: {e}"));
+        let leaf = |id: &str| t::leaf_values(&m, &["notification", "watch"], id);
+        assert_eq!(leaf("types"), ["pull", "issue"], "{line}");
+        assert_eq!(leaf("states"), ["pinned"], "{line}");
+        assert_eq!(leaf("since"), ["2026-01-01T10:00:00Z"], "{line}");
+        assert_eq!(leaf("limit"), ["7"], "{line}");
+        assert_eq!(leaf("interval"), ["1m"], "{line}");
+        assert_eq!(leaf("timeout"), ["3m"], "{line}");
+        assert!(
+            m.subcommand_matches("notification")
+                .and_then(|n| n.subcommand_matches("watch"))
+                .is_some_and(|w| w.get_flag("all")),
+            "{line}"
+        );
+        let global = |id: &str| raw(&m, id);
+        assert_eq!(global(crate::global::JSON), ["id,subject"], "{line}");
+        assert_eq!(global(crate::global::JQ), [".id | tostring"], "{line}");
+        // `--csv` is repeated as `--csv`, `--template` as itself.
+        let globals = GlobalOpts {
+            json: Some("id".into()),
+            encoding: crate::output::Encoding::Csv,
+            template: Some("{{.id}}".into()),
+            ..GlobalOpts::default()
+        };
+        let line = resume(&globals, &a, "3m".parse().expect("a timeout")).to_string();
+        let m = t::parse_back(&line).unwrap_or_else(|e| panic!("{line}: {e}"));
+        let global = |id: &str| raw(&m, id);
+        assert_eq!(global(crate::global::CSV), ["id"], "{line}");
+        assert_eq!(global(crate::global::TEMPLATE), ["{{.id}}"], "{line}");
     }
 
     /// Bug this prevents: a watch with `--until` (fixed at start) matching nothing that arrives,

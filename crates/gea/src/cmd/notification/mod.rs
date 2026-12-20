@@ -195,7 +195,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::List(a) => list::list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view::view(rt, emit, &api, a).await,
-            Cmd::Watch(a) => watch::watch(rt.term(), emit, globals, &api, a).await,
+            Cmd::Watch(a) => watch::watch(emit, globals, &api, a).await,
             Cmd::Read(a) => mark(rt, globals, &api, a, ThreadState::Read).await,
             Cmd::Unread(a) => mark(rt, globals, &api, a, ThreadState::Unread).await,
             Cmd::Pin(a) => pin(rt, &api, &a.ids, ThreadState::Pinned, ("pinned", "")).await,
