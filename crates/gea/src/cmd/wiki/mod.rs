@@ -25,6 +25,7 @@ pub(crate) mod markdown;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
+use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::sha::abbreviate;
@@ -316,6 +317,7 @@ async fn view(
         &content,
         page.commit_count,
         !args.sidebar && !args.footer,
+        rt.repo(globals)?,
     );
 
     // A wiki page is the one thing in this wave long enough to want a pager.
@@ -329,13 +331,15 @@ async fn view(
 }
 
 /// The rendered page, for a terminal: an underlined title, the markdown, and a pointer at the
-/// history. Never used when output is piped — that path writes the committed bytes verbatim.
+/// history, which names the wiki of `here` on its instance. Never used when output is piped —
+/// that path writes the committed bytes verbatim.
 pub(crate) fn render_page(
     term: &Term,
     title: &str,
     content: &str,
     commit_count: i64,
     with_title: bool,
+    here: &RepoContext,
 ) -> String {
     let mut body = String::new();
     if with_title {
@@ -345,9 +349,9 @@ pub(crate) fn render_page(
     body.push_str(&markdown::render(content, term));
     if commit_count > 0 {
         body.push_str(&format!(
-            "\n{commit_count} revision{} — `gea wiki revisions {}`\n",
+            "\n{commit_count} revision{} — `{}`\n",
             if commit_count == 1 { "" } else { "s" },
-            shell_word(title)
+            here.command_with("wiki revisions", &[title])
         ));
     }
     body
@@ -592,15 +596,6 @@ fn short_date(raw: &str) -> String {
     }
 }
 
-/// Quote a title for the shell hint printed under `wiki view`.
-fn shell_word(title: &str) -> String {
-    if title.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')) {
-        title.to_owned()
-    } else {
-        format!("'{}'", title.replace('\'', "'\\''"))
-    }
-}
-
 /// Turn a bare 404 into the two explanations that actually apply to a wiki.
 ///
 /// Gitea answers 404 both for "no such page" and for "this repository's wiki unit is disabled",
@@ -761,9 +756,22 @@ mod tests {
     #[test]
     fn a_page_renders_with_its_title_and_a_pointer_at_its_history() {
         let markdown = "# Home\n\nWelcome.\n\n- one\n- two\n";
+        let here = crate::cmd::support::testing::here("o", "r");
         insta::assert_snapshot!(
             "wiki_view_human",
-            render_page(&testing::term(), "Home", markdown, 3, true)
+            render_page(&testing::term(), "Home", markdown, 3, true, &here)
+        );
+    }
+
+    /// Bug this prevents: the history pointer naming `gea wiki revisions <title>` with neither
+    /// `--host` nor `-R`, so pasted anywhere but the checkout it lists another wiki's history.
+    #[test]
+    fn the_history_pointer_names_this_wiki_on_this_instance() {
+        let here = crate::cmd::support::testing::here("o", "r");
+        let page = render_page(&testing::term(), "Release Process", "x", 2, false, &here);
+        assert!(
+            page.contains("`gea wiki revisions 'Release Process' --host git.example.org -R o/r`"),
+            "{page}"
         );
     }
 
@@ -842,13 +850,6 @@ mod tests {
         let msg = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(msg.contains("no wiki page"), "{msg}");
         assert!(msg.contains("switched off"), "{msg}");
-    }
-
-    #[test]
-    fn a_title_needing_quotes_is_quoted_in_the_hint() {
-        assert_eq!(shell_word("Home"), "Home");
-        assert_eq!(shell_word("Release Process"), "'Release Process'");
-        assert_eq!(shell_word("it's"), "'it'\\''s'");
     }
 }
 
