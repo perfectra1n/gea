@@ -1272,23 +1272,18 @@ fn on_web(req: &Request, mut e: Error) -> Error {
 /// otherwise become `/api/v1/api/v1` and 404 every request.
 /// One of [`normalize_base`]'s results as a [`url::Url`]. It parsed there, so this does not
 /// fail in practice; a failure is reported rather than assumed away.
-/// `url` with each of `extra`'s pairs appended to its query, except a key the query already
-/// has: a `Link` URL the server wrote may echo `sudo` back, and sending it twice is noise.
+/// `url` with each of `extra`'s pairs appended to its query, in place of every pair of the same
+/// name the query already has: a `Link` URL the server wrote may echo `sudo` back, and one that
+/// names another user must not switch the request to them. Every other pair is kept as written.
 fn with_query(url: &str, extra: &[(&'static str, String)]) -> Result<String> {
     if extra.is_empty() {
         return Ok(url.to_owned());
     }
     let mut parsed = base_url(url)?;
-    let has = |key: &str| parsed.query_pairs().any(|(k, _)| k == key);
-    let add =
-        encode::query_string(extra.iter().filter(|(k, _)| !has(k)).map(|(k, v)| (*k, v.as_str())));
-    if add.is_empty() {
-        return Ok(url.to_owned());
-    }
-    let query = match parsed.query() {
-        Some(q) if !q.is_empty() => format!("{q}&{add}"),
-        _ => add,
-    };
+    let names: Vec<&str> = extra.iter().map(|(k, _)| *k).collect();
+    let kept = encode::query_without(parsed.query().unwrap_or_default(), &names);
+    let add = encode::query_string(extra.iter().map(|(k, v)| (*k, v.as_str())));
+    let query = if kept.is_empty() { add } else { format!("{kept}&{add}") };
     parsed.set_query(Some(&query));
     Ok(parsed.into())
 }
@@ -2004,6 +1999,41 @@ mod tests {
                 "https://git.example.org/api/v1/repos/o/r/issues?cursor=a&sudo=bob",
                 "https://git.example.org/api/v1/repos/o/r/issues?cursor=b&sudo=bob",
             ]
+        );
+    }
+
+    /// Bug this prevents: a `Link` URL naming another `sudo` user than the credential's kept
+    /// it, so a server (or a proxy rewriting links) switched the rest of a listing to another
+    /// user without a word. The credential's own value replaces it; every other pair stays.
+    #[tokio::test]
+    async fn a_link_cannot_switch_the_sudo_user() {
+        use futures::TryStreamExt as _;
+
+        let creds =
+            Credentials::new(Auth::token("tok")).with_sudo("bob").with_sudo_style(SudoStyle::Query);
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(Method::GET, "/api/v1/settings/api", Canned::new(404))
+                .on(Method::GET, "/api/v1/version", Canned::new(404))
+                .on_fn(Method::GET, "/api/v1/repos/o/r/issues", |call| {
+                    match call.query_param("cursor") {
+                        None => Canned::json(200, r#"[{"number":1}]"#).with_header(
+                            "link",
+                            r#"<https://git.example.org/api/v1/repos/o/r/issues?cursor=a&sudo=eve&SUDO=x&sudo=mallory&x=1>; rel="next""#,
+                        ),
+                        _ => Canned::json(200, "[]"),
+                    }
+                }),
+        );
+        let c =
+            Client::builder("https://git.example.org", creds).transport(t.clone()).build().unwrap();
+        let _: Vec<serde_json::Value> =
+            c.items(Request::get("/repos/o/r/issues")).try_collect().await.unwrap();
+
+        let sent = t.calls_to(&Method::GET, "/api/v1/repos/o/r/issues");
+        assert_eq!(
+            sent[1].url,
+            "https://git.example.org/api/v1/repos/o/r/issues?cursor=a&SUDO=x&x=1&sudo=bob"
         );
     }
 
