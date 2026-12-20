@@ -43,11 +43,17 @@ impl AgentSigner {
     /// Connect to the agent at `$SSH_AUTH_SOCK` and pick the key `fingerprint` names, or the
     /// only usable one (ed25519 or RSA) when it names none. A named key of a type Gitea cannot
     /// verify is reported as such, not as missing. `host` is the instance, for later errors.
+    ///
+    /// Where gea cannot speak to an agent at all (not unix), that is the answer, whatever
+    /// `SSH_AUTH_SOCK` holds: never "start ssh-agent", which would not help.
     pub fn connect(
         env: &dyn Env,
         fingerprint: Option<&KeyId>,
         host: &str,
     ) -> std::result::Result<Self, SignFailure> {
+        if cfg!(not(unix)) {
+            return Err(SignFailure::AgentUnsupported);
+        }
         let socket =
             env.get_os("SSH_AUTH_SOCK").map(PathBuf::from).ok_or(SignFailure::AgentUnavailable)?;
         let keys = identities(&socket)?;
@@ -228,6 +234,25 @@ fn take_string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (s, tail) = rest.split_at(len);
     *rest = tail;
     Some(s)
+}
+
+/// Bug this prevents: on Windows, `--ssh-agent-key` with no `SSH_AUTH_SOCK` told to start
+/// ssh-agent and add the key, when gea cannot use an agent there at all.
+#[cfg(test)]
+#[cfg(not(unix))]
+mod not_unix_tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_is_unsupported_whatever_the_environment_says() {
+        for env in [
+            crate::config::MapEnv::new(),
+            crate::config::MapEnv::new().with("SSH_AUTH_SOCK", r"\\.\pipe\openssh-ssh-agent"),
+        ] {
+            let e = AgentSigner::connect(&env, None, "git.example.org").unwrap_err();
+            assert_eq!(e, SignFailure::AgentUnsupported);
+        }
+    }
 }
 
 #[cfg(test)]
