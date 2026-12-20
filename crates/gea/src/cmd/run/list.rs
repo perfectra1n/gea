@@ -148,10 +148,15 @@ pub(super) async fn list(
         }
     }
     if runs.iter().any(|r| r.run_status().is_queued()) {
+        let here = here(rt, globals)?;
         support::note(
             rt.term(),
-            "some runs are waiting for a runner. `gea run view <id>` names the labels each job \
-             asks for, and `gea run runners` shows the labels your runners offer.",
+            &format!(
+                "some runs are waiting for a runner. `{}` names the labels each job asks for, and \
+                 `{}` shows the labels your runners offer.",
+                here.command("run view <id>"),
+                here.command("run runners")
+            ),
         );
     }
 

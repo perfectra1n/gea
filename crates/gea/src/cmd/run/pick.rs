@@ -25,9 +25,16 @@ use crate::runtime::Runtime;
 /// How many of the newest runs the picker offers.
 const OFFERED: i32 = 10;
 
-/// What the picker asks for, in the words its refusal uses.
-const NEEDED: Needed<'static> =
-    Needed::Flag("a RUN (an id, a #number or a URL; `gea run list` lists them)");
+/// What the picker asks for, in the words its refusal uses: a RUN, and the command that lists
+/// the runs of `slug` on this instance.
+fn needed(slug: &RepoSlug) -> String {
+    let list = gitea_core::error::render::command(
+        "run list",
+        crate::session::instance().as_deref(),
+        Some(slug),
+    );
+    format!("a RUN (an id, a #number or a URL; `{list}` lists them)")
+}
 
 /// Which runs a verb can act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +58,7 @@ pub(crate) async fn run_or_pick(
     }
     if !support::can_prompt(rt) {
         let why = interact::why_not_asked(Some((rt.config(), Some(rt.host().as_str()))));
-        return Err(usage(format!("pass {NEEDED}: gea cannot ask for one, as {why}")));
+        return Err(usage(format!("pass {}: gea cannot ask for one, as {why}", needed(slug))));
     }
     let q =
         query::GetWorkflowRunsQuery { page: Some(1), limit: Some(OFFERED), ..Default::default() };
@@ -66,7 +73,8 @@ pub(crate) async fn run_or_pick(
         }));
     }
     let labels: Vec<String> = choices.iter().map(|(_, label)| label.clone()).collect();
-    let chosen = interact::select(NEEDED, "Select a run", &labels)?;
+    let needed = needed(slug);
+    let chosen = interact::select(Needed::Flag(&needed), "Select a run", &labels)?;
     choices
         .get(chosen)
         .map(|(id, _)| RunRef::Bare(*id))

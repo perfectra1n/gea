@@ -27,9 +27,10 @@ pub(super) async fn view(
     let here = here(rt, globals)?;
     let slug = &here.slug;
     if !(args.log || args.log_failed) && (args.shape.timestamps || args.shape.tail.is_some()) {
-        return Err(support::usage(
-            "--timestamps and --tail shape a log; add --log or --log-failed, or use `gea run logs`",
-        ));
+        return Err(support::usage(format!(
+            "--timestamps and --tail shape a log; add --log or --log-failed, or use `{}`",
+            here.command("run logs")
+        )));
     }
     let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
 

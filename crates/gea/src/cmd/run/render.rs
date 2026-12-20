@@ -14,7 +14,12 @@ pub(crate) async fn warn_if_actions_disabled(rt: &Runtime, api: &Api, slug: &Rep
             rt.term(),
             &format!(
                 "Actions is disabled for {slug}. Enable it in the repository's settings, or with \
-                 `gea repo edit --enable-actions`."
+                 `{}`.",
+                gitea_core::error::render::command(
+                    "repo edit --enable-actions",
+                    crate::session::instance().as_deref(),
+                    Some(slug),
+                )
             ),
         );
     }
