@@ -490,24 +490,12 @@ async fn follow(
                 .on(here),
         })
     };
-    let mut outage = support::Outage::default();
-    let jobs = loop {
-        if let Some(jobs) = outage.record(run::fetch_jobs(api, slug, id).await)? {
-            if !jobs.is_empty() {
-                break jobs;
-            }
-            // A run that ended before any job showed has no log to follow, and would otherwise
-            // be waited on forever: its verdict is the answer.
-            let read = api.run().view(&slug.owner, &slug.name, run::int(id.get())?).await;
-            if let Some(run) = outage.record(read)?
-                && run.run_status().is_finished()
-            {
-                return run::exit_status(true, here, &run, &[]);
-            }
-        }
-        if ticker.next().await == Tick::TimedOut {
-            return Err(pending(&ticker));
-        }
+    let jobs = match wait_for_jobs(api, slug, id, &mut ticker).await? {
+        Waited::Jobs(jobs) => jobs,
+        // A run that ended before any job showed has no log to follow, and would otherwise be
+        // waited on forever: its verdict is the answer.
+        Waited::Finished(run) => return run::exit_status(true, here, &run, &[]),
+        Waited::TimedOut => return Err(pending(&ticker)),
     };
     let term = *rt.term();
     let tail = Tail { api, here, run: id, stamps: false, interval: args.interval, timeout };
@@ -545,6 +533,46 @@ async fn follow(
             run::exit_status(true, here, &run, &ended)
         }
         run::watch::Watched::TimedOut(_) => Err(pending(&ticker)),
+    }
+}
+
+/// How the wait for a started run's jobs ended.
+#[derive(Debug)]
+enum Waited {
+    /// The jobs showed.
+    Jobs(Vec<gitea_model::ActionWorkflowJob>),
+    /// The run finished before any job showed.
+    Finished(Box<gitea_model::ActionWorkflowRun>),
+    /// The deadline came first.
+    TimedOut,
+}
+
+/// Poll run `id` until its jobs show, it finishes without any, or the ticker's deadline passes.
+async fn wait_for_jobs(
+    api: &Api,
+    slug: &RepoSlug,
+    id: RunId,
+    ticker: &mut Ticker,
+) -> Result<Waited> {
+    // One grace per route: a run read that keeps failing must not be excused by jobs reads that
+    // succeed in between, nor the reverse.
+    let (mut jobs_outage, mut run_outage) =
+        (support::Outage::default(), support::Outage::default());
+    loop {
+        if let Some(jobs) = jobs_outage.record(run::fetch_jobs(api, slug, id).await)? {
+            if !jobs.is_empty() {
+                return Ok(Waited::Jobs(jobs));
+            }
+            let read = api.run().view(&slug.owner, &slug.name, run::int(id.get())?).await;
+            if let Some(run) = run_outage.record(read)?
+                && run.run_status().is_finished()
+            {
+                return Ok(Waited::Finished(Box::new(run)));
+            }
+        }
+        if ticker.next().await == Tick::TimedOut {
+            return Ok(Waited::TimedOut);
+        }
     }
 }
 
@@ -1391,6 +1419,36 @@ mod tests {
                 .on(get(), "/api/v1/repos/o/r/raw/.gitea/workflows/release.yml", Canned::text(200, "name: Release\non: push\n"))
                 .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
         )
+    }
+
+    /// Bug this prevents: the run's own read failing on every poll while the jobs read answers
+    /// (empty) in between, the jobs' successes excusing the run's failures, so the wait went on
+    /// forever instead of giving up after the outage grace. Each route has its own grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_run_read_is_not_excused_by_the_jobs_read() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    crate::cmd::support::testing::method("GET"),
+                    "/api/v1/repos/o/r/actions/runs/7/jobs",
+                    Canned::json(200, r#"{"total_count":0,"jobs":[]}"#),
+                )
+                .on(
+                    crate::cmd::support::testing::method("GET"),
+                    "/api/v1/repos/o/r/actions/runs/7",
+                    Canned::json(502, r#"{"message":"bad gateway"}"#),
+                ),
+        );
+        let api = api_for(fake);
+        let mut ticker = Ticker::start("1".parse().unwrap(), Timeout::NEVER).unwrap();
+        let waited = tokio::time::timeout(
+            support::poll::OUTAGE_GRACE * 2,
+            wait_for_jobs(&api, &RepoSlug::new("o", "r"), RunId::new(7), &mut ticker),
+        )
+        .await
+        .expect("the wait gives up within the outage grace");
+        let err = waited.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ServerError { status: 502, .. }), "{err:?}");
     }
 
     /// `gea workflow view CI` and `gea run list -W CI`: the name the web UI shows reaches its
