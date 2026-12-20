@@ -229,7 +229,7 @@ pub(crate) fn invalid_toml(path: &Path, text: &str, e: &toml::de::Error) -> Erro
 ///
 /// A kind whose message can quote a value (`invalid type: string "…"`, `unknown variant `…``)
 /// is said in gea's words, and so is any message not recognised here. A kind that names a key
-/// keeps the key, which is not a secret, in backticks. A syntax error is the parser's own
+/// keeps the key, which is not a secret, in backticks, when it is a bare key. A syntax error is the parser's own
 /// sentence, which is fixed text and the tokens it expected, never anything from the file.
 fn unechoed(message: &str) -> Cow<'static, str> {
     /// How a kind of error is said.
@@ -279,11 +279,17 @@ fn unechoed(message: &str) -> Cow<'static, str> {
     match said {
         Words(words) => (*words).into(),
         Syntax => crate::http::redact::text(message, &[]).into_owned().into(),
-        Key(words) => match key_named(&message[opening.len()..]) {
+        Key(words) => match key_named(&message[opening.len()..]).filter(|k| is_bare_key(k)) {
             Some(key) => format!("{words} `{key}`").into(),
             None => words.trim_end_matches(':').to_owned().into(),
         },
     }
+}
+
+/// Whether `key` is a TOML bare key (`A-Za-z0-9_-`, not empty): the only keys an error shows,
+/// because a quoted key can hold anything, an escape sequence for the terminal included.
+fn is_bare_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// The key serde names after a kind's opening: `` `name` `` in `` missing field `name` `` and
@@ -863,6 +869,23 @@ mod tests {
         ] {
             assert_eq!(unechoed(message), said, "{message}");
         }
+    }
+
+    /// Bug this prevents: a quoted key that holds an escape sequence (`"\u001b[31m" = 1`)
+    /// printed in backticks as it is, so the terminal ran it. A key is shown only when it is a
+    /// bare key, which has nothing a terminal acts on.
+    #[test]
+    fn a_key_that_needs_quoting_is_not_shown() {
+        for message in [
+            "unknown field `\x1b[31m`, expected `name` or `url`",
+            "unknown field `a b`, expected `name`",
+            "duplicate field `\u{9b}2J`",
+            "missing field ``",
+        ] {
+            let said = unechoed(message);
+            assert!(!said.contains('`') && !said.chars().any(char::is_control), "{said:?}");
+        }
+        assert_eq!(unechoed("unknown field `Bo_gus-2`"), "a key gea does not know: `Bo_gus-2`");
     }
 
     #[test]
