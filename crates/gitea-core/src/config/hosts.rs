@@ -34,7 +34,7 @@ use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
 use crate::context::remote_url::RemoteTarget;
 use crate::dry_run::shell_word;
 use crate::error::{Error, ErrorKind, Result, WarningFix, local_failure, usage};
-use crate::http::connection::{load_identity, load_roots};
+use crate::http::connection::{IdentityError, IdentityFault, load_identity, load_roots};
 use crate::types::Scope;
 use crate::types::TypedUrl;
 
@@ -905,21 +905,29 @@ impl Hosts {
                 let with_key = std::fs::read(path.as_path()).is_ok_and(|b| holds_private_key(&b));
                 let check = |key: Option<&Path>| {
                     if key.is_some() || with_key {
-                        load_identity(path.as_path(), key).map(drop).map_err(|(_, why)| why)
+                        load_identity(path.as_path(), key).map(drop)
                     } else {
-                        load_roots(path.as_path()).map(drop)
+                        load_roots(path.as_path()).map(drop).map_err(|reason| IdentityError {
+                            key: k,
+                            reason,
+                            fault: IdentityFault::Unusable,
+                        })
                     }
                 };
                 let stored = settings.client_key.clone();
-                let checked = match stored.as_ref().map(PemPath::as_path).map(|k| check(Some(k))) {
-                    Some(Ok(())) => Ok(()),
-                    Some(Err(_)) => {
+                let checked = match stored.as_ref().map(PemPath::as_path).map(|p| check(Some(p))) {
+                    // Renewed in place: the stored key no longer fits, and belonged to the old
+                    // certificate. Anything else (the key unreadable, encrypted, not PEM) is
+                    // refused, and the key kept.
+                    Some(Err(e)) if e.fault == IdentityFault::Mismatch => {
                         settings.client_key = None;
                         cleared.push(InstanceKey::ClientKey);
                         check(None)
                     }
+                    Some(other) => other,
                     None => check(None),
                 };
+                let checked = checked.map_err(|e| e.reason);
                 checked.map_err(|why| refuse(k, &path, why))?;
                 settings.client_cert = Some(path);
             }
@@ -936,7 +944,7 @@ impl Hosts {
                 };
                 let path = pem()?;
                 load_identity(cert.as_path(), Some(path.as_path()))
-                    .map_err(|(_, why)| refuse(k, &path, why))?;
+                    .map_err(|e| refuse(k, &path, e.reason))?;
                 settings.client_key = Some(path);
             }
             InstanceKey::Headers => {
@@ -970,12 +978,26 @@ impl Hosts {
         }
         let cert = PemPath::resolve(Path::new(cert.trim()), cwd)?;
         let private_key = PemPath::resolve(Path::new(private_key.trim()), cwd)?;
-        load_identity(cert.as_path(), Some(private_key.as_path())).map_err(|(k, why)| {
-            let path = match k {
+        let refuse = |k: InstanceKey, path: &PemPath, why: String| {
+            usage(format!("{} for {k} cannot be used: {why}", path.as_path().display()))
+        };
+        // Each file for what it is first, so files given the wrong way round (which parse as one
+        // PEM identity whichever comes first) are refused, each blamed for itself; then the pair.
+        load_roots(cert.as_path()).map_err(|why| refuse(InstanceKey::ClientCert, &cert, why))?;
+        let holds_key = std::fs::read(private_key.as_path())
+            .map_err(|e| format!("cannot read it: {e}"))
+            .and_then(|b| {
+                holds_private_key(&b)
+                    .then_some(())
+                    .ok_or_else(|| "it holds no private key".to_owned())
+            });
+        holds_key.map_err(|why| refuse(InstanceKey::ClientKey, &private_key, why))?;
+        load_identity(cert.as_path(), Some(private_key.as_path())).map_err(|e| {
+            let path = match e.key {
                 InstanceKey::ClientKey => &private_key,
                 _ => &cert,
             };
-            usage(format!("{} for {k} cannot be used: {why}", path.as_path().display()))
+            refuse(e.key, path, e.reason)
         })?;
         if let Some(entry) = self.get_mut(key) {
             entry.settings.client_cert = Some(cert);
@@ -2442,6 +2464,59 @@ kind = "pat"
         let e = h.instance_set_identity(&key, "me.pem", "new.key", dir.path());
         assert!(e.is_err());
         assert!(h.instance_get(&key, InstanceKey::ClientKey).unwrap().ends_with("newer.key"));
+    }
+
+    /// Bug this prevents: a certificate and key given the wrong way round stored as a pair
+    /// (both files parse as one PEM identity whichever is first), and a bad certificate
+    /// reported against the key.
+    #[test]
+    fn a_pair_is_refused_with_the_files_swapped_and_each_is_blamed_for_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let swapped = h.instance_set_identity(&key, "client.key", "client.pem", tls_fixtures());
+        let e = swapped.unwrap_err().to_string();
+        assert!(e.contains("client.key") && e.contains("client_cert"), "{e}");
+        assert_eq!(h.instance_get(&key, InstanceKey::ClientCert), None);
+        // A certificate that is no certificate is the certificate's fault, not the key's.
+        std::fs::write(dir.path().join("junk.pem"), "not a certificate").unwrap();
+        let junk = dir.path().join("junk.pem");
+        let key_file = tls_fixtures().join("client.key");
+        let e = h
+            .instance_set_identity(
+                &key,
+                junk.to_str().unwrap(),
+                key_file.to_str().unwrap(),
+                dir.path(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("client_cert") && !e.contains("for client_key"), "{e}");
+        // A key file that holds no key is the key's.
+        let e = h
+            .instance_set_identity(&key, "client.pem", "ca.pem", tls_fixtures())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("client_key"), "{e}");
+    }
+
+    /// Bug this prevents: the stored key cleared because it could not be read (permissions, a
+    /// file gone, an encrypted key), when only a key that no longer fits the renewed
+    /// certificate is the old certificate's. Anything else is refused, and the key kept.
+    #[test]
+    fn a_stored_key_that_cannot_be_read_is_kept_and_the_certificate_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut h, key) = one_host(&dir);
+        let copy = |from: &str, to: &str| {
+            std::fs::copy(tls_fixtures().join(from), dir.path().join(to)).unwrap();
+        };
+        copy("client.pem", "me.pem");
+        copy("client.key", "me.key");
+        h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::ClientKey, "me.key", dir.path()).unwrap();
+        std::fs::remove_file(dir.path().join("me.key")).unwrap();
+        let e = h.instance_set(&key, InstanceKey::ClientCert, "me.pem", dir.path());
+        assert!(e.is_err(), "an unreadable key is not a mismatch");
+        assert!(h.instance_get(&key, InstanceKey::ClientKey).is_some(), "the key is kept");
     }
 
     #[test]

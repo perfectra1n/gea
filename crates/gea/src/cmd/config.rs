@@ -60,7 +60,8 @@ Instance settings live on the host's entry in hosts.toml and always need --host:
   ca_file      PEM CA certificate(s) to trust for the instance, beside the system's
                CAs; git trusts it alone, so for git it must hold every CA needed
   client_cert  PEM client certificate, for an instance that requires one; setting
-               it clears client_key, which belonged to the old certificate
+               another, or one the stored key no longer fits (renewed in place),
+               clears client_key
   client_key   unencrypted PEM key for client_cert (default: inside client_cert)
   headers      \"Name: value\" sent with every request; \"Name:\" removes one, and a
                value of $NAME is read from the environment each time

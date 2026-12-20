@@ -170,12 +170,12 @@ impl Connection {
 
         let identity = match (&settings.client_cert, &settings.client_key) {
             (Some(cert), key) => Some(Arc::new(
-                load_identity(cert.as_path(), key.as_ref().map(PemPath::as_path)).map_err(
-                    |(k, reason)| match k {
-                        InstanceKey::ClientKey => fail(k, key.as_ref(), reason),
-                        _ => fail(InstanceKey::ClientCert, Some(cert), reason),
-                    },
-                )?,
+                load_identity(cert.as_path(), key.as_ref().map(PemPath::as_path)).map_err(|e| {
+                    match e.key {
+                        InstanceKey::ClientKey => fail(e.key, key.as_ref(), e.reason),
+                        _ => fail(InstanceKey::ClientCert, Some(cert), e.reason),
+                    }
+                })?,
             )),
             (None, Some(key)) => {
                 return Err(fail(
@@ -308,14 +308,43 @@ pub fn load_roots(path: &Path) -> std::result::Result<Vec<reqwest::Certificate>,
     Ok(certs)
 }
 
+/// Why a client certificate and key make no identity, and which setting is at fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityError {
+    /// The setting whose file is at fault.
+    pub key: InstanceKey,
+    /// Why, said of that file.
+    pub reason: String,
+    /// What kind of failure: a key that does not fit the certificate, or a file that could not
+    /// be used at all.
+    pub fault: IdentityFault,
+}
+
+/// What kind of failure an [`IdentityError`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityFault {
+    /// Both files read and parse, but the key does not belong to the certificate: what a
+    /// certificate renewed in place does to the key stored for the old one.
+    Mismatch,
+    /// A file could not be read, is encrypted, or is not PEM.
+    Unusable,
+}
+
 /// A client identity from a certificate file and, when given, a separate key file. The error
-/// names which of the two keys is at fault.
+/// names which of the two settings is at fault, and whether the key merely does not fit.
 pub fn load_identity(
     cert: &Path,
     key: Option<&Path>,
-) -> std::result::Result<reqwest::Identity, (InstanceKey, String)> {
+) -> std::result::Result<reqwest::Identity, IdentityError> {
+    let unusable = |key: InstanceKey, reason: String| IdentityError {
+        key,
+        reason,
+        fault: IdentityFault::Unusable,
+    };
     let read = |k: InstanceKey, p: &Path| {
-        std::fs::read(p).map(Zeroizing::new).map_err(|e| (k, format!("cannot read it: {e}")))
+        std::fs::read(p)
+            .map(Zeroizing::new)
+            .map_err(|e| unusable(k, format!("cannot read it: {e}")))
     };
     let mut pem = read(InstanceKey::ClientCert, cert)?;
     let key_owner = match key {
@@ -328,7 +357,7 @@ pub fn load_identity(
         None => InstanceKey::ClientCert,
     };
     if pem.windows(b"ENCRYPTED".len()).any(|w| w == b"ENCRYPTED") {
-        return Err((
+        return Err(unusable(
             key_owner,
             "the key is encrypted, and rustls needs an unencrypted PEM key; convert it with: \
              openssl pkey -in key.pem -out key-plain.pem"
@@ -336,15 +365,17 @@ pub fn load_identity(
         ));
     }
     let identity = reqwest::Identity::from_pem(&pem).map_err(|e| {
-        (key_owner, format!("it is not a PEM certificate with its private key: {e}"))
+        unusable(key_owner, format!("it is not a PEM certificate with its private key: {e}"))
     })?;
     // Parsing does not check that the key belongs to the certificate; building a TLS
     // configuration does, and costs no I/O.
-    reqwest::Client::builder()
-        .tls_certs_only([])
-        .identity(identity.clone())
-        .build()
-        .map_err(|e| (key_owner, format!("the key does not fit the certificate: {e}")))?;
+    reqwest::Client::builder().tls_certs_only([]).identity(identity.clone()).build().map_err(
+        |e| IdentityError {
+            key: key_owner,
+            reason: format!("the key does not fit the certificate: {e}"),
+            fault: IdentityFault::Mismatch,
+        },
+    )?;
     Ok(identity)
 }
 
