@@ -35,7 +35,7 @@ pub(super) async fn logs(
     let (run, jobs) = fetch_view(api, here, &given).await?;
     let only = chosen_job(here, &jobs, &given, args.job.as_ref())?;
     if args.follow {
-        return follow(emit, api, slug, &run, &jobs, only, args).await;
+        return follow(emit, api, here, &run, &jobs, only, args).await;
     }
     let pick = Pick { only, failed: args.failed, shape: args.shape };
     print_logs(emit, api, slug, run.id, &jobs, &pick).await
@@ -45,18 +45,20 @@ pub(super) async fn logs(
 async fn follow(
     emit: &mut Emit,
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     run: &ActionWorkflowRun,
     jobs: &[ActionWorkflowJob],
     only: Option<JobId>,
     args: &LogsArgs,
 ) -> Result<()> {
+    let slug = &here.slug;
     let followed: Vec<ActionWorkflowJob> =
         jobs.iter().filter(|j| only.is_none_or(|id| j.id == id)).cloned().collect();
     if followed.is_empty() {
         return Err(support::usage(format!(
-            "run {} has no jobs yet; follow it with `gea run watch {}`",
-            run.id, run.id
+            "run {} has no jobs yet; follow it with `{}`",
+            run.id,
+            here.command(&format!("run watch {}", run.id))
         )));
     }
     let timeout = args.timeout.unwrap_or(Timeout::NEVER);
@@ -77,13 +79,12 @@ async fn follow(
             what: format!("run {}", run.id),
             waited: ticker.waited(),
             resume: Resume::new(&["run", "logs", &run.id.to_string()])
-                .opt("-R", slug)
                 .switch("--follow", true)
                 .opt_if("--job", only)
                 .switch("--timestamps", args.shape.timestamps)
                 .interval(args.interval, "3")
                 .opt("--timeout", timeout)
-                .into(),
+                .on(here),
         })),
     }
 }

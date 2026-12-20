@@ -32,8 +32,9 @@ pub(super) async fn cancel(
     support::note(
         rt.term(),
         &format!(
-            "requested cancellation of run {}; follow it with `gea run watch {}`",
-            cancelled.id, cancelled.id
+            "requested cancellation of run {}; follow it with `{}`",
+            cancelled.id,
+            here.command(&format!("run watch {}", cancelled.id))
         ),
     );
     // A person has the note; a script asked for the run the server answered with.

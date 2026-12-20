@@ -48,7 +48,7 @@ pub(super) async fn watch(
     // The first poll is the resolution itself; every later one is by the resolved id.
     let run = resolve_run(api, ctx, &given, Fallback::ToNumber).await?;
     if let Some(expected) = &expected {
-        expect_head(slug, &run, expected.clone())?;
+        expect_head(ctx, &run, expected.clone())?;
     }
     let timeout = args.timeout.unwrap_or(Timeout::NEVER);
     let mut ticker = Ticker::start(args.interval, timeout)?;
@@ -58,7 +58,7 @@ pub(super) async fn watch(
         Watched::TimedOut(run) => Err(Error::new(ErrorKind::StillPending {
             what: format!("run {} ({})", run.id, defang_line(&run.status)),
             waited: ticker.waited(),
-            resume: resume(run.id, slug, args, expected.as_ref(), timeout),
+            resume: resume(run.id, ctx, args, expected.as_ref(), timeout),
         })),
     }
 }
@@ -68,18 +68,17 @@ pub(super) async fn watch(
 /// branch may name another commit by the time the hint is pasted.
 pub(super) fn resume(
     id: gitea_core::types::ids::RunId,
-    slug: &RepoSlug,
+    here: &RepoContext,
     args: &WatchArgs,
     expected: Option<&gitea_core::types::CommitSha>,
     timeout: Timeout,
 ) -> gitea_core::error::render::Command {
     Resume::new(&["run", "watch", &id.to_string()])
-        .opt("-R", slug)
         .switch("--exit-status", args.exit_status)
         .opt_if("--expect-head", expected)
         .interval(args.interval, "3")
         .opt("--timeout", timeout)
-        .into()
+        .on(here)
 }
 
 /// How a watch ended, with the run as last seen.
@@ -91,7 +90,7 @@ pub(super) enum Watched {
 
 /// Refuse a run that is not of `expected`: watching it would report another commit's CI.
 pub(super) fn expect_head(
-    slug: &RepoSlug,
+    here: &RepoContext,
     run: &ActionWorkflowRun,
     expected: gitea_core::types::CommitSha,
 ) -> Result<()> {
@@ -100,7 +99,7 @@ pub(super) fn expect_head(
     }
     let reported = run.head_sha.trim();
     Err(Error::new(ErrorKind::RunHeadMismatch {
-        slug: Some(slug.clone()),
+        repo: Some(here.repo_ref()),
         run: run.id.to_string(),
         // As the server said it, never the expected commit: a run with no head is not a match.
         run_sha: if reported.is_empty() { "unknown".to_owned() } else { defang_line(reported) },
@@ -244,7 +243,7 @@ mod tests {
         .args;
         let hint = resume(
             gitea_core::types::ids::RunId::new(7),
-            &RepoSlug::new("o", "r"),
+            &testing::here("o", "r"),
             &args,
             Some(&SHA.parse().unwrap()),
             "10m".parse().unwrap(),
@@ -253,13 +252,17 @@ mod tests {
         // another commit guarded a different commit than the watch did.
         assert_eq!(
             hint.to_string(),
-            format!("gea run watch 7 -R o/r --exit-status --expect-head {SHA} -i 5s --timeout 10m")
+            format!(
+                "gea run watch 7 --host {} -R o/r --exit-status --expect-head {SHA} -i 5s \
+                 --timeout 10m",
+                testing::here("o", "r").host
+            )
         );
     }
 
     #[test]
     fn expect_head_mismatch_fails_before_polling() {
-        let slug = RepoSlug::new("o", "r");
+        let slug = testing::here("o", "r");
         let other: gitea_core::types::CommitSha =
             "0000000000000000000000000000000000000000".parse().unwrap();
         let err = expect_head(&slug, &running(), other).unwrap_err();

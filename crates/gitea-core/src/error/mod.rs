@@ -1297,7 +1297,9 @@ pub enum ErrorKind {
     /// A run is not of the commit the caller expected (`gea run watch --expect-head`): watching
     /// it would report on some other commit's CI, so the command refuses before it waits.
     RunHeadMismatch {
-        slug: Option<RepoSlug>,
+        /// The repository the advice names, as `--host <saved name> -R owner/name`
+        /// ([`command`](crate::error::render::command)); `None` when it needs no `-R`.
+        repo: Option<RepoRef>,
         /// The run id as the user would pass it back to `gea run view`.
         run: String,
         /// The commit the run is of, as the server reported it; `unknown` when it reported none.

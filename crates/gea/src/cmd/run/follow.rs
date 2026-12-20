@@ -113,10 +113,15 @@ async fn follow_one(
         if let Some(log) = read {
             vanished = 0;
             if !log.starts_with(&seen) {
+                let again = gitea_core::error::render::command(
+                    &format!("run logs {} --job {} --follow", tail.run, job.id),
+                    crate::session::instance().as_deref(),
+                    Some(tail.slug),
+                );
                 return Err(support::usage(format!(
                     "the log of job {} changed while it was followed (was it rerun?); run \
-                     `gea run logs {} --job {} --follow -R {}` again",
-                    job.id, tail.run, job.id, tail.slug
+                     `{again}` again",
+                    job.id
                 )));
             }
             out(&lines.push(&log[seen.len()..]))?;

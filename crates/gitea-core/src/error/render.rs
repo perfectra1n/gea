@@ -2568,8 +2568,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         // Watching this run would report on another commit's CI. The run for the expected
         // commit may not exist yet (it was never pushed, or Gitea has not started it).
-        RunHeadMismatch { slug, run, run_sha, expected } => {
-            let scope = slug.as_ref().map(|s| format!(" -R {s}")).unwrap_or_default();
+        RunHeadMismatch { repo, run, run_sha, expected } => {
+            let (host, slug) = addressed(repo.as_ref(), ctx);
+            let list = command(&format!("run list --commit {}", expected.as_str()), host, slug);
             a.fact("run", run)
                 .fact("run's commit", run_sha.as_str())
                 .fact("expected", expected.as_str())
@@ -2579,7 +2580,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         .and_text("  (if the commit is not on the server yet)"),
                 )
                 .todo(
-                    Line::step(2, format!("gea run list --commit {}{scope}", expected.as_str()))
+                    Line::step(2, list)
                         .and_text("  (find the run of the expected commit)"),
                 )
         }
@@ -3927,7 +3928,7 @@ mod tests {
                 url: None,
             },
             RunHeadMismatch {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 run: "918".into(),
                 run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".into(),
                 expected: "0000000c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a whole commit id"),
@@ -5390,7 +5391,7 @@ mod tests {
     fn snapshot_run_head_mismatch() {
         let out = snap(
             ErrorKind::RunHeadMismatch {
-                slug: Some(RepoSlug::new("perf3ct", "gea")),
+                repo: Some(RepoSlug::new("perf3ct", "gea").into()),
                 run: "918".into(),
                 run_sha: "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed"
                     .parse()
