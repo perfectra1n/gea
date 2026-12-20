@@ -114,7 +114,8 @@ Failing runs are the workflows whose latest run on a branch or pull request fail
 last 50 runs; a workflow fixed by a later run drops off. A closed pull request's failed run stays
 until it falls out of those 50. They are left out outside a repository, and with --no-runs.
 
---limit applies separately to each section (default 30). No checkout is required.
+--limit applies separately to each section: 30 per section by default; --paginate lists all.
+No checkout is required.
 
   gea status
   gea status --org my-team
