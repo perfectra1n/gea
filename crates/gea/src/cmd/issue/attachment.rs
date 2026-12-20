@@ -17,7 +17,7 @@ use gitea_client::query::{
     IssueCreateIssueAttachmentQuery, IssueCreateIssueCommentAttachmentQuery,
 };
 use gitea_core::error::Result;
-use gitea_core::error::render::Command;
+use gitea_core::error::render::{Command, command_with};
 use gitea_core::http::{Part, Progress};
 use gitea_core::types::ids::{AttachmentId, CommentId, IssueIndex};
 use gitea_core::types::{RepoRef, RepoSlug};
@@ -392,6 +392,15 @@ impl Here<'_> {
     async fn items(&self) -> Result<Vec<Attachment>> {
         self.host.list(self.api, self.slug).await
     }
+
+    /// `gea {group} attachment {verb} …` acting here, for a hint: on this instance and
+    /// repository, through the shared command builder.
+    fn gea(&self, verb: &str) -> String {
+        let words = self.host.words(self.group, verb);
+        let instance = crate::session::instance();
+        let cmd = command_with(&words, &[], instance.as_deref(), Some(self.slug));
+        self.host.on(cmd).to_string()
+    }
 }
 
 async fn list(here: &Here<'_>, emit: &mut Emit) -> Result<()> {
@@ -535,11 +544,12 @@ async fn download(
     let (api, holder) = (here.api, &here.holder);
     let items = here.items().await?;
     let wanted = match (a.id, a.names.as_slice()) {
-        (Some(id), [name]) => vec![named(holder, here.group, &items, name, Some(id))?],
+        (Some(id), [name]) => vec![named(here, &items, name, Some(id))?],
         (Some(id), _) => vec![items.iter().find(|i| i.id == id).ok_or_else(|| {
             support::usage(format!(
-                "{} has no attachment with id {id}; `gea {} attachment list` lists them",
-                holder.name, here.group
+                "{} has no attachment with id {id}; `{}` lists them",
+                holder.name,
+                here.gea("list")
             ))
         })?],
         (None, _) => {
@@ -571,7 +581,7 @@ async fn download(
 async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
     let holder = &here.holder;
     let items = here.items().await?;
-    let old = named(holder, here.group, &items, &a.current, a.id)?.clone();
+    let old = named(here, &items, &a.current, a.id)?.clone();
     // The same rule as an upload: a second attachment under one name is refused.
     let others: Vec<Attachment> = items.iter().filter(|i| i.id != old.id).cloned().collect();
     refuse_taken(here.host, &others, std::slice::from_ref(&a.name), "pick another name")?;
@@ -582,11 +592,11 @@ async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
 }
 
 async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> {
-    let Here { api, slug, host, ref holder, group, .. } = *here;
+    let Here { api, slug, host, ref holder, .. } = *here;
     let items = here.items().await?;
     let plan = Plan::resolve(
         &a.names,
-        async |name: &String| named(holder, group, &items, name, a.id).cloned(),
+        async |name: &String| named(here, &items, name, a.id).cloned(),
         |attachment| attachment.id,
     )
     .await?;
@@ -605,18 +615,18 @@ async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> 
 /// The attachment called `name`, or the one `id` picks. Two with the name are refused with
 /// their ids, so `--id` can pick one.
 fn named<'a>(
-    holder: &Holder<'_>,
-    group: &str,
+    here: &Here<'_>,
     items: &'a [Attachment],
     name: &str,
     id: Option<AttachmentId>,
 ) -> Result<&'a Attachment> {
+    let holder = &here.holder;
     if let Some(id) = id {
         return items.iter().find(|a| a.id == id && a.name == name).ok_or_else(|| {
             support::usage(format!(
-                "{} has no attachment {name:?} with id {id}; `gea {group} attachment list` \
-                 lists them",
-                holder.name
+                "{} has no attachment {name:?} with id {id}; `{}` lists them",
+                holder.name,
+                here.gea("list")
             ))
         });
     }

@@ -134,6 +134,18 @@ pub struct On<'a> {
     pub carried: Option<&'a RepoRef>,
 }
 
+impl On<'_> {
+    /// `gea {group} {verb} {n}{rest}` on this thread, for a hint: on this instance and
+    /// repository, through the shared command builder.
+    fn gea(&self, verb: &str, rest: &str) -> String {
+        gitea_core::error::render::command(
+            &format!("{} {verb} {}{rest}", self.thread.group(), self.index),
+            crate::session::instance().as_deref(),
+            Some(self.slug),
+        )
+    }
+}
+
 /// The one comment flow for an issue or a pull request.
 pub async fn run(
     rt: &Runtime,
@@ -270,10 +282,9 @@ async fn last_own(api: &Api, on: On<'_>) -> Result<Comment> {
         .ok_or_else(|| {
             support::not_found(Resource::Comment, format!("of yours on #{}", on.index), on.slug)
                 .with_hint(format!(
-                    "you have not commented on #{} yet; add one with `gea {} comment {}`",
+                    "you have not commented on #{} yet; add one with `{}`",
                     on.index,
-                    on.thread.group(),
-                    on.index
+                    on.gea("comment", "")
                 ))
         })
 }
@@ -293,15 +304,14 @@ pub(crate) async fn on_thread(api: &Api, on: On<'_>, id: CommentId) -> Result<Co
     if !on_it {
         return Err(support::usage(format!(
             "comment {id} is not on #{} (it is on {}); a comment id is not an issue number — \
-             `gea {} view {} --comments` lists this one's",
+             `{}` lists this one's",
             on.index,
             // Gitea fills `pull_request_url` instead for a pull request's comment.
             [&comment.issue_url, &comment.pull_request_url]
                 .into_iter()
                 .find(|url| !url.is_empty())
                 .map_or("another issue", String::as_str),
-            on.thread.group(),
-            on.index
+            on.gea("view", " --comments"),
         )));
     }
     Ok(comment)
