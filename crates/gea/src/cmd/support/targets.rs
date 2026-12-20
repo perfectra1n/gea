@@ -31,7 +31,7 @@
 //! confirmation is the same fragment, the output is the same (its document, not an array of
 //! one), and a failure is that target's own error, so `gea issue delete 9` on a missing issue
 //! still exits 5 and still names issue 9. "One target" is one *typed*: two names for one target
-//! (`label delete v1 v1`) are acted on once but still print an array, since a script that typed
+//! (`issue delete 1 '#1'`) are acted on once but still print an array, since a script that typed
 //! several reads one; the counts in a failure are of the targets acted on.
 
 use std::fmt::Display;
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(buf.text(), "{\"number\":2}\n");
     }
 
-    /// Bug this prevents: `label delete v1 v1 --json name` printing one object, because the two
+    /// Bug this prevents: `issue delete 1 '#1' --json number` printing one object, because the two
     /// names are one target once merged, so a script that typed several targets and reads an
     /// array gets an object. Array or object is decided by how many targets were typed.
     #[tokio::test]
@@ -438,7 +438,23 @@ mod tests {
         let api = testing::api(fake.clone());
         let (mut emit, buf) =
             testing::buffered(&testing::json_globals("number"), ISSUES, &Term::piped());
-        delete_printing(&api, &numbers(&[1, 1]), &mut emit).await.unwrap();
+        let plan = Plan::resolve_reporting(
+            &["1", "#1"],
+            async |n: &&str| {
+                let n: IssueIndex = n.parse().map_err(|_| gitea_core::error::usage("a number"))?;
+                api.issue().get_issue("o", "r", n.get()).await
+            },
+            |issue| issue.number,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        plan.run_reporting(&mut |_| {}, async |issue| {
+            api.issue().delete("o", "r", issue.number.get()).await?;
+            emit.one_text(&issue, |_| String::new())
+        })
+        .await
+        .unwrap();
         assert_eq!(buf.text(), "[{\"number\":1}]\n");
         assert_eq!(deletes(&fake).len(), 1, "acted on once");
 
