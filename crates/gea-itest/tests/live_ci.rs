@@ -357,8 +357,10 @@ fn a_pull_request_run_with_no_branch_is_found_by_pr_number_and_by_branch() {
         ["run", "list", "--branch", &branch, "--event", "pull_request", "-R", &slug],
     );
     tty.assert_ok("gea run list --branch, on a terminal");
+    // On this instance and repository, as every hint names them, from wherever it is pasted.
     assert!(
-        tty.stderr.contains(&format!("`gea ci {branch}` finds them by commit")),
+        tty.stderr.contains(&format!("`gea ci {branch} --host "))
+            && tty.stderr.contains(&format!(" -R {slug}` finds them by commit")),
         "the empty listing points at gea ci:\n{}",
         tty.stderr
     );
