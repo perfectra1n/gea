@@ -30,7 +30,8 @@ pub struct Args {
     #[arg(value_name = "REF")]
     pub rev: Option<RevArg>,
 
-    /// Produce a `git am`-applicable patch rather than a diff
+    /// Produce a patch rather than a diff. Its exact bytes, for `git am`, come with --output FILE
+    /// or --allow-escape-sequences; elsewhere it is defanged
     #[arg(long)]
     pub patch: bool,
 

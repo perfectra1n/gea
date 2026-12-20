@@ -15,7 +15,8 @@ Options:
           List the changed file names instead of the diff
 
       --patch
-          Produce a `git am`-applicable patch rather than a diff
+          Produce a patch rather than a diff. Its exact bytes, for `git am`, come with --output FILE
+          or --allow-escape-sequences; elsewhere it is defanged
 
       --binary
           Include binary file changes, so the diff applies with `git apply`
