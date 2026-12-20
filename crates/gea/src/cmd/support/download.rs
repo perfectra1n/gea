@@ -323,12 +323,48 @@ impl<R: Read + Seek> Unpack<R> {
     }
 }
 
-/// The key two archive entries collide on: the path itself, and on the platforms whose file
-/// systems ignore case by default (macOS, Windows), the path ignoring case, where `README.md` and
-/// `readme.md` are one file.
+/// The key two archive entries collide on: the path as this platform's default file system
+/// tells names apart ([`NameFold::HERE`]).
 pub(crate) fn collision_key(path: &Path) -> String {
-    let key = path.to_string_lossy();
-    if cfg!(any(target_os = "macos", windows)) { key.to_lowercase() } else { key.into_owned() }
+    NameFold::HERE.key(path)
+}
+
+/// Which differences between two names a file system ignores, so that both name one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameFold {
+    /// None: every byte counts (Linux and the other Unixes).
+    Exact,
+    /// Case, where `README.md` and `readme.md` are one file (NTFS).
+    Case,
+    /// Case and Unicode normalisation, where `é` written as one code point and as `e` plus a
+    /// combining accent are also one file (APFS and HFS+ on macOS).
+    CaseAndForm,
+}
+
+impl NameFold {
+    /// What the default file system of the platform `gea` was built for ignores.
+    pub(crate) const HERE: Self = if cfg!(target_os = "macos") {
+        Self::CaseAndForm
+    } else if cfg!(windows) {
+        Self::Case
+    } else {
+        Self::Exact
+    };
+
+    /// `path` with what this file system ignores folded away.
+    pub(crate) fn key(self, path: &Path) -> String {
+        let name = path.to_string_lossy();
+        match self {
+            Self::Exact => name.into_owned(),
+            Self::Case => name.to_lowercase(),
+            Self::CaseAndForm => {
+                // Composed before folding case and after: lowercasing a composed letter may
+                // decompose it, and a decomposed one lowercases letter by letter.
+                let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+                nfc.normalize(&nfc.normalize(&name).to_lowercase()).into_owned()
+            }
+        }
+    }
 }
 
 /// Refuse, before anything is written, an unpack that would fail half-way: a directory it must
@@ -402,6 +438,28 @@ pub(crate) mod tests {
             extract_zip(&bytes, tmp.path(), &Destination::default(), &Term::piped()).unwrap_err();
         assert!(err.to_string().contains("twice"), "{err}");
         assert!(!tmp.path().join("a.txt").exists());
+    }
+
+    /// Bug this prevents: on macOS, `café.txt` composed and decomposed are one file, so two
+    /// artifacts (or archive entries) named so would write one file, the second replacing the
+    /// first. Each platform's key ignores what its file system ignores, and no more.
+    #[test]
+    fn names_collide_as_the_file_system_compares_them() {
+        let composed = Path::new("Caf\u{e9}.txt");
+        let decomposed = Path::new("cafe\u{301}.TXT");
+        let key = |fold: NameFold, p: &Path| fold.key(p);
+        assert_eq!(key(NameFold::CaseAndForm, composed), key(NameFold::CaseAndForm, decomposed));
+        assert_ne!(key(NameFold::Case, composed), key(NameFold::Case, decomposed));
+        assert_eq!(key(NameFold::Case, composed), key(NameFold::Case, Path::new("CAF\u{c9}.txt")));
+        assert_ne!(
+            key(NameFold::Exact, composed),
+            key(NameFold::Exact, Path::new("caf\u{e9}.txt"))
+        );
+        // A letter that only differs in form from another is still a different name.
+        assert_ne!(
+            key(NameFold::CaseAndForm, composed),
+            key(NameFold::CaseAndForm, Path::new("cafe.txt"))
+        );
     }
 
     #[test]

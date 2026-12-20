@@ -46,6 +46,9 @@ http = "1"
 # Already in the tree through reqwest, at this version; named so the host and URL parsers read a
 # URL by the WHATWG standard rather than by hand.
 url = "2.5"
+# Already in the tree through url's IDNA mapping, at this version; named so `run download` can
+# compare names as macOS file systems do, which ignore Unicode normalisation.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 
 # --- cli ---
 # `string` lets clap accept owned `String` for ids and long flags. Layer 2 computes both at

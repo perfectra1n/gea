@@ -1467,6 +1467,7 @@ dependencies = [
  "gitea-client",
  "gitea-core",
  "gitea-model",
+ "icu_normalizer",
  "indicatif",
  "inquire",
  "insta",
