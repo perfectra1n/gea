@@ -120,7 +120,7 @@ Three short flags are reserved by globals for the same reason:
 - **no `-t` for `--title`** anywhere. `-t` is `--template`. `gea pr create --title x`, `gea issue create --title x`.
 - **`-L` has no long form** on list commands. `gea pr list -L 50`. The long spelling is the global `--limit`, which means the same thing, so both work: `gea pr list --limit 50`.
 - **`-f` has no long form** on `repo sync`. `gea repo sync -f` resets a diverged local branch; the global `--force` means "allow binary output to a terminal", which is a different thing.
-- **`repo list --source`** lists repositories that are neither forks nor pull mirrors; `gh`'s `--source` means only "not a fork". Mirrors have their own `--mirror`, and `--public`, `--private` and `--internal` are each one visibility (`--public` does not include internal repositories).
+- **`repo list` and `search repos` take two filters `gh` lacks**, beside `gh`'s own: `--no-mirrors` leaves pull mirrors out (`--source --no-mirrors` is "neither a fork nor a mirror"), and `--mirror` keeps only them. `--source` means "not a fork" and `--public` means "not private" (internal repositories included), as in `gh`; `--visibility public|private|internal` keeps exactly one.
 
 `gea upgrade --force` is the global `--force`, read by that one command as "reinstall even if this version is already installed". `upgrade` writes no response body, so the flag's usual meaning has nothing to apply to there, and `--force` is the word every self-updating tool uses for it. `gea upgrade --help` says so, because the global's own help line still describes binary output.
 

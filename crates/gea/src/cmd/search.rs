@@ -286,7 +286,7 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
         topic: args.topic.then_some(true),
         archived: args.archived,
         is_private: args.private.then_some(true),
-        mode: args.kind.kind().map(|k| k.as_mode().to_owned()),
+        mode: args.kind.search_mode().map(str::to_owned),
         sort: args.sort.as_ref().map(|s| s.as_str().to_owned()),
         order: args.order.map(|o| o.as_query().to_owned()),
         ..Default::default()
@@ -296,10 +296,17 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
     if let Some(owner) = UserArg::resolve_opt(args.owner.as_ref(), api).await? {
         q.uid = Some(api.user().get(&owner).await?.id.get());
     }
-    let (repos, _): (Vec<Repository>, _) = support::pages(globals, async |page, size| {
-        let q = query::RepoSearchQuery { page: Some(page), limit: Some(size), ..q.clone() };
-        Ok((api.repo().search(&q).await?.data, None))
-    })
+    // `mode` narrows on the server where it can; the kind flags finish the job here (`--source`
+    // keeps mirrors, which the route's `mode=source` would drop).
+    let kind = args.kind;
+    let (repos, _): (Vec<Repository>, _) = support::pages_where(
+        globals,
+        async |page, size| {
+            let q = query::RepoSearchQuery { page: Some(page), limit: Some(size), ..q.clone() };
+            Ok((api.repo().search(&q).await?.data, None))
+        },
+        |repo| kind.matches(repo),
+    )
     .await?;
 
     emit.list_value(
@@ -592,21 +599,50 @@ mod tests {
         assert!(search.contains("uid=42"), "{search}");
     }
 
-    /// `--fork/--source/--mirror` is the same trio as `repo list`'s, sent as the route's `mode`.
+    /// The kind flags are `repo list`'s: sent as the route's `mode` where that keeps everything
+    /// they keep, and applied to the rows here. `--source` is `gh`'s "not a fork", so a mirror
+    /// stays; the route's own `mode=source` would drop it.
     #[test]
-    fn search_repos_sends_mode_for_a_kind() {
+    fn search_repos_filters_by_kind_with_gh_meanings() {
         use crate::cmd::support::testing as t;
-        let fake = Arc::new(t::on(
-            t::transport(),
-            "GET",
+        let fake = Arc::new(FakeTransport::new().on_fn(
+            "GET".parse().unwrap(),
             "/api/v1/repos/search",
-            Canned::json(200, r#"{"ok":true,"data":[]}"#),
+            |call| {
+                let data = if call.query_param("page").unwrap_or("1") == "1" {
+                    r#"[{"full_name":"o/plain"},{"full_name":"o/fork","fork":true},
+                        {"full_name":"o/mirror","mirror":true}]"#
+                } else {
+                    "[]"
+                };
+                Canned::json(200, format!(r#"{{"ok":true,"data":{data}}}"#))
+            },
         ));
-        let (r, _) =
-            t::run_captured(&["search", "repos", "--mirror"], Arc::clone(&fake), t::checkout);
-        r.unwrap();
-        let sent = t::calls(&fake, "GET", "/api/v1/repos/search");
-        assert_eq!(sent[0].query_param("mode"), Some("mirror"), "{:?}", sent[0].query);
+        for (flags, mode, want) in [
+            (&["--mirror"][..], Some("mirror"), &["o/mirror"][..]),
+            (&["--source"], None, &["o/plain", "o/mirror"]),
+            (&["--source", "--no-mirrors"], Some("source"), &["o/plain"]),
+            (&["--no-mirrors"], None, &["o/plain", "o/fork"]),
+        ] {
+            let before = fake.calls().len();
+            let argv: Vec<&str> = ["search", "repos"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["--json", "full_name"])
+                .collect();
+            let (r, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+            r.unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+            let sent = fake.calls();
+            assert_eq!(sent[before].query_param("mode"), mode, "{flags:?}");
+            let got: Vec<String> = serde_json::from_str::<serde_json::Value>(&out)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["full_name"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(got, want, "{flags:?}");
+        }
     }
 
     /// `issues` and `prs` are the same endpoint with `type=`. Bug this prevents: `search prs`

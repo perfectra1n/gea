@@ -401,8 +401,7 @@ fn a_repository_is_reachable_by_its_numeric_id_and_by_a_search_for_its_name() {
 }
 
 /// `repo list --starred/--watched` walk the account's other collections, and the kind and
-/// language filters narrow them on the client; `search repos --source` sends the same kind as
-/// the search route's `mode`.
+/// language filters narrow them on the client; `search repos` takes the same kind flags.
 #[test]
 fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
     let inst = instance_or_skip!();
@@ -432,6 +431,13 @@ fn repo_list_finds_what_you_starred_and_watch_and_filters_by_language() {
 
     inst.gea(["search", "repos", &repo.name, "--source", "--owner", &repo.owner])
         .assert_ok("gea search repos --source")
+        .assert_says(&slug);
+    // `--source` is gh's "not a fork"; with --no-mirrors it is the route's own mode=source.
+    inst.gea(["search", "repos", &repo.name, "--source", "--no-mirrors", "--owner", &repo.owner])
+        .assert_ok("gea search repos --source --no-mirrors")
+        .assert_says(&slug);
+    inst.gea(["repo", "list", "--starred", "--source", "--no-mirrors", "-L", "1000"])
+        .assert_ok("gea repo list --source --no-mirrors")
         .assert_says(&slug);
     let forks = inst.gea(["search", "repos", &repo.name, "--fork", "--owner", &repo.owner]);
     forks.assert_ok("gea search repos --fork");

@@ -61,13 +61,14 @@ pub struct Args {
     #[arg(long, group = "visibility")]
     pub private: bool,
 
-    /// Only public repositories
+    /// Only repositories that are not private (internal ones included, as in `gh`)
     #[arg(long, group = "visibility")]
     pub public: bool,
 
-    /// Only internal repositories (visible to every signed-in user)
-    #[arg(long, group = "visibility")]
-    pub internal: bool,
+    /// Only repositories of exactly this visibility (`internal`: visible to every signed-in
+    /// user)
+    #[arg(long = "visibility", value_name = "VISIBILITY", value_enum, group = "visibility")]
+    pub only: Option<Visibility>,
 
     /// Only repositories carrying this topic
     #[arg(long, value_name = "TOPIC")]
@@ -105,20 +106,46 @@ enum Source {
     Watched,
 }
 
-/// The visibility a listing keeps, from the `--public | --private | --internal` group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Visibility {
+/// `--visibility`: one of the three a repository has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Visibility {
+    /// Visible to anyone, signed in or not.
     Public,
+    /// Visible to its owner and collaborators.
     Private,
+    /// Visible to every signed-in user.
     Internal,
 }
 
 impl Visibility {
     fn matches(self, repo: &Repository) -> bool {
+        self == Self::of(repo)
+    }
+
+    /// The visibility `repo` has; private outranks internal, as the server does.
+    fn of(repo: &Repository) -> Self {
+        match (repo.private, repo.internal) {
+            (true, _) => Self::Private,
+            (false, true) => Self::Internal,
+            (false, false) => Self::Public,
+        }
+    }
+}
+
+/// What the `--public | --private | --visibility` group keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// `--public`: anything not private, as `gh` means it.
+    NotPrivate,
+    /// `--private`, or `--visibility`: exactly one visibility.
+    Only(Visibility),
+}
+
+impl Keep {
+    fn matches(self, repo: &Repository) -> bool {
         match self {
-            Self::Public => !repo.private && !repo.internal,
-            Self::Private => repo.private,
-            Self::Internal => repo.internal && !repo.private,
+            Self::NotPrivate => !repo.private,
+            Self::Only(v) => v.matches(repo),
         }
     }
 }
@@ -132,12 +159,12 @@ impl Args {
         }
     }
 
-    fn visibility(&self) -> Option<Visibility> {
-        match (self.public, self.private, self.internal) {
-            (true, _, _) => Some(Visibility::Public),
-            (_, true, _) => Some(Visibility::Private),
-            (_, _, true) => Some(Visibility::Internal),
-            (false, false, false) => None,
+    fn visibility(&self) -> Option<Keep> {
+        match (self.public, self.private, self.only) {
+            (true, _, _) => Some(Keep::NotPrivate),
+            (_, true, _) => Some(Keep::Only(Visibility::Private)),
+            (_, _, Some(v)) => Some(Keep::Only(v)),
+            (false, false, None) => None,
         }
     }
 }
@@ -156,10 +183,10 @@ pub fn check(args: &Args, globals: &GlobalOpts) -> Result<()> {
     }
     // The page shows the whole list: a filter given with --web would be dropped unseen.
     let filter = [
-        (args.kind.kind().is_some(), "--fork, --source or --mirror"),
+        (args.kind.given(), "--fork, --source, --mirror or --no-mirrors"),
         (args.archived, "--archived"),
         (args.no_archived, "--no-archived"),
-        (args.visibility().is_some(), "--public, --private or --internal"),
+        (args.visibility().is_some(), "--public, --private or --visibility"),
         (args.topic.is_some(), "--topic"),
         (args.language.is_some(), "--language"),
         (args.limit.is_some() || globals.limit.is_some(), "-L/--limit"),
@@ -276,7 +303,7 @@ async fn collect(
 
 /// The filter predicate, pure so the flag combinations can be tested without a server.
 pub(crate) fn keep(repo: &Repository, args: &Args) -> bool {
-    if args.kind.kind().is_some_and(|kind| !kind.matches(repo)) {
+    if !args.kind.matches(repo) {
         return false;
     }
     if args.archived && !repo.archived {
@@ -329,12 +356,10 @@ pub(crate) fn visibility(repo: &Repository) -> &'static str {
 
 /// Who can read `repo`: `private`, `internal` or `public`, whether or not it is archived.
 pub(crate) fn access(repo: &Repository) -> &'static str {
-    if repo.private {
-        "private"
-    } else if repo.internal {
-        "internal"
-    } else {
-        "public"
+    match Visibility::of(repo) {
+        Visibility::Private => "private",
+        Visibility::Internal => "internal",
+        Visibility::Public => "public",
     }
 }
 
@@ -432,10 +457,13 @@ mod tests {
         let table: &[(&[&str], &Repository, bool)] = &[
             (&["gea", "--mirror"], &mirror, true),
             (&["gea", "--mirror"], &public, false),
-            (&["gea", "--source"], &mirror, false),
-            (&["gea", "--internal"], &internal, true),
-            (&["gea", "--internal"], &public, false),
-            (&["gea", "--public"], &internal, false),
+            (&["gea", "--source"], &mirror, true),
+            (&["gea", "--source", "--no-mirrors"], &mirror, false),
+            (&["gea", "--visibility", "internal"], &internal, true),
+            (&["gea", "--visibility", "internal"], &public, false),
+            (&["gea", "--visibility", "public"], &internal, false),
+            (&["gea", "--visibility", "public"], &public, true),
+            (&["gea", "--public"], &internal, true),
             (&["gea", "--public"], &public, true),
             (&["gea", "--language", "RUST"], &internal, true),
             (&["gea", "--language", "rust"], &public, true),
@@ -455,7 +483,8 @@ mod tests {
             args: Args,
         }
         use clap::Parser;
-        assert!(Harness::try_parse_from(["x", "--private", "--internal"]).is_err());
+        assert!(Harness::try_parse_from(["x", "--private", "--visibility", "internal"]).is_err());
+        assert!(Harness::try_parse_from(["x", "--public", "--visibility", "public"]).is_err());
         assert!(Harness::try_parse_from(["x", "--public", "--private"]).is_err());
         assert!(Harness::try_parse_from(["x", "--fork", "--mirror"]).is_err());
         assert!(Harness::try_parse_from(["x", "--starred", "--watched"]).is_err());
