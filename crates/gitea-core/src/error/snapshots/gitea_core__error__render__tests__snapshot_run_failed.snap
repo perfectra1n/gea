@@ -1,6 +1,7 @@
 ---
 source: crates/gitea-core/src/error/render.rs
-expression: "snap(ErrorKind::RunFailed\n{\n    slug: Some(\"perf3ct/gea\".into()), run: \"918\".into(), conclusion:\n    \"failure\".into(), failed_jobs: vec![\"test (ubuntu-latest)\".into()], url:\n    Some(\"https://git.example.org/perf3ct/gea/actions/runs/918\".into()),\n}, c)"
+assertion_line: 3550
+expression: "snap(ErrorKind::RunFailed\n{\n    repo: Some(RepoSlug::new(\"perf3ct\", \"gea\").into()), run: \"918\".into(),\n    conclusion: \"failure\".into(), failed_jobs:\n    vec![\"test (ubuntu-latest)\".into()], url:\n    Some(\"https://git.example.org/perf3ct/gea/actions/runs/918\".into()),\n}, c)"
 ---
 error: workflow run 918 ended in failure
 
@@ -16,4 +17,5 @@ what to do:
   1. gea run view 918 -R perf3ct/gea --log-failed  (only the steps that failed)
   2. gea run logs 918 -R perf3ct/gea  (full logs)
   note: cancelled or timed-out runs may not have started. Check runner
-        availability with gea run runners.
+        availability:
+        gea run runners -R perf3ct/gea

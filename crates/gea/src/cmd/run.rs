@@ -65,6 +65,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
+use gitea_core::context::RepoContext;
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
@@ -74,23 +75,12 @@ use crate::global::GlobalOpts;
 use crate::output::color;
 use crate::runtime::Runtime;
 
+use crate::cmd::ci::target::Target;
 use crate::cmd::run_ref::{Fallback, JobRef, RunRef, resolve_job, resolve_run};
 
+use crate::args::{ActionsOutcome, OwnerScope, RunStatusFilter, RunnerStatus, UserArg, YesArg};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
-
-/// Values the runs and jobs endpoints accept for `status`. Gitea maps each onto its own internal
-/// states, and anything else is a 400 — so this list is the server's, not a guess at it.
-const STATUSES: &[&str] = &[
-    "queued",
-    "waiting",
-    "in_progress",
-    "completed",
-    "success",
-    "failure",
-    "cancelled",
-    "skipped",
-];
 
 /// How many job logs [`print_logs`] fetches at once.
 ///
@@ -140,8 +130,8 @@ pub struct ListArgs {
     #[arg(long, value_name = "FILE")]
     pub workflow: Option<String>,
     /// Only runs with this status or conclusion
-    #[arg(long, value_name = "STATUS", value_parser = STATUSES.to_vec())]
-    pub status: Option<String>,
+    #[arg(long, value_name = "STATUS", value_enum)]
+    pub status: Option<RunStatusFilter>,
     /// Only runs triggered by this event, e.g. `push`, `workflow_dispatch`
     #[arg(long, value_name = "EVENT")]
     pub event: Option<String>,
@@ -153,7 +143,7 @@ pub struct ListArgs {
     pub commit: Option<String>,
     /// Only runs triggered by this user
     #[arg(short = 'u', long, value_name = "LOGIN")]
-    pub user: Option<String>,
+    pub user: Option<UserArg>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -169,7 +159,7 @@ pub struct ViewArgs {
     /// Only this job: its id, or its name (an unambiguous part of it)
     #[arg(short = 'j', long, value_name = "JOB")]
     pub job: Option<JobRef>,
-    /// Exit non-zero when the run did not succeed
+    /// Exit non-zero unless the run passed (success, skipped or neutral)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
     /// Open the run in a browser instead
@@ -200,9 +190,8 @@ pub struct RerunArgs {
 pub struct DeleteArgs {
     /// The run: an id (6442), a run number (#3623), or the run's URL
     pub run: RunRef,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -225,7 +214,7 @@ pub struct WatchArgs {
     #[arg(short = 'i', long, value_name = "SECONDS", default_value_t = 3,
           value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub interval: u64,
-    /// Exit non-zero when the run did not succeed
+    /// Exit non-zero unless the run passed (success, skipped or neutral)
     #[arg(long = "exit-status")]
     pub exit_status: bool,
 }
@@ -290,7 +279,13 @@ fn fields_for(cmd: &Cmd) -> Fields {
 }
 
 fn slug<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoSlug> {
-    Ok(&rt.repo(globals)?.slug)
+    Ok(&here(rt, globals)?.slug)
+}
+
+/// The repository the command works in, and the instance it is on, which a run URL is checked
+/// against.
+fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
+    rt.repo(globals)
 }
 
 /// The generated client takes run and job ids as `i32` — the spec declares them `integer` with no
@@ -312,11 +307,11 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
     // yet" and sends the user looking for a workflow bug that is not there.
     if runs.is_empty() {
         warn_if_actions_disabled(rt, api, slug).await;
-        if let Some(note) = empty_branch_note(args) {
+        if let Some(note) = empty_branch_note(args, here(rt, globals)?) {
             support::note(rt.term(), &note);
         }
     }
-    if runs.iter().any(|r| is_queued(&r.status)) {
+    if runs.iter().any(|r| r.run_status().is_queued()) {
         support::note(
             rt.term(),
             "some runs are waiting for a runner. `gea run view <id>` names the labels each job \
@@ -326,7 +321,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: RUN_FIELDS,
-        value: serde_json::to_value(runs).map_err(encode_failed)?,
+        value: support::to_value(&runs)?,
         count: runs.len(),
         total: Some(response.total_count),
         noun: "runs",
@@ -352,10 +347,25 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 ///
 /// Gitea records no `head_branch` on a `pull_request` run — the branch filter compares against
 /// that empty field, so a branch whose only CI is its pull request's lists nothing, and reads as
-/// "CI never ran". `gea ci` finds those runs by commit instead, so the note names it.
-fn empty_branch_note(args: &ListArgs) -> Option<String> {
-    args.branch.as_ref().map(|b| {
-        format!("pull_request runs carry no branch on Gitea; `gea ci {b}` finds them by commit")
+/// "CI never ran". `gea ci` finds those runs by commit instead, so the note names it — unless
+/// `gea ci` would read the branch's name as a pull request number or a commit, which it tries
+/// first: then the note says what to give it instead.
+fn empty_branch_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
+    args.branch.as_ref().map(|b| match b.parse::<Target>() {
+        Ok(Target::Branch(_)) => {
+            let ci = here.command(&format!("ci {}", gitea_core::dry_run::shell_word(b)));
+            format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
+        }
+        Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
+            let prs = here.command(&format!(
+                "pr list --head {} --state all",
+                gitea_core::dry_run::shell_word(b)
+            ));
+            format!(
+                "pull_request runs carry no branch on Gitea; gea ci finds them by commit, given \
+                 the branch's pull request number, which `{prs}` shows"
+            )
+        }
     })
 }
 
@@ -369,14 +379,18 @@ async fn fetch_runs(
     limit: usize,
 ) -> Result<gitea_model::ActionWorkflowRunsResponse> {
     let page_size = Some(i32::try_from(limit).unwrap_or(i32::MAX));
+    let actor = match &args.user {
+        Some(user) => Some(user.resolve(api).await?),
+        None => None,
+    };
     let mut response = match &args.workflow {
         Some(file) => {
             let q = query::ActionsListWorkflowRunsQuery {
-                actor: args.user.clone(),
+                actor: actor.clone(),
                 branch: args.branch.clone(),
                 event: args.event.clone(),
                 head_sha: args.commit.clone(),
-                status: args.status.clone(),
+                status: args.status.map(|s| s.as_query().to_owned()),
                 limit: page_size,
                 ..Default::default()
             };
@@ -384,11 +398,11 @@ async fn fetch_runs(
         }
         None => {
             let q = query::GetWorkflowRunsQuery {
-                actor: args.user.clone(),
+                actor: actor.clone(),
                 branch: args.branch.clone(),
                 event: args.event.clone(),
                 head_sha: args.commit.clone(),
-                status: args.status.clone(),
+                status: args.status.map(|s| s.as_query().to_owned()),
                 limit: page_size,
                 ..Default::default()
             };
@@ -405,23 +419,24 @@ async fn fetch_runs(
 // ------------------------------------------------------------------------------------- view
 
 async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
 
     // `--web` is settled before anything overlaps, because it needs the run's URL and nothing
     // else: opening a browser tab should not also cost a job listing that is never read. Same
     // discipline `repo view` applies to its README.
     if args.web {
-        let run = resolve_run(api, slug, &args.run, Fallback::ToNumber).await?;
+        let run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
         return open_url(rt, &run.html_url);
     }
 
     // Every remaining path needs both.
-    let (run, jobs) = fetch_view(api, slug, &args.run).await?;
+    let (run, jobs) = fetch_view(api, here, &args.run).await?;
 
     if args.log || args.log_failed {
-        let only = chosen_job(&jobs, &args.run, args.job.as_ref())?;
+        let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
         print_logs(rt, globals, api, slug, run.id, &jobs, only, args.log_failed).await?;
-        return exit_status(args.exit_status, &run);
+        return exit_status(args.exit_status, here, &run, &jobs);
     }
 
     let mut rows = vec![
@@ -454,59 +469,67 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         ));
     }
 
-    emit::detail(
-        rt,
-        globals,
-        RUN_FIELDS,
-        serde_json::to_value(&run).map_err(encode_failed)?,
-        rows,
-    )?;
+    emit::detail(rt, globals, RUN_FIELDS, support::to_value(&run)?, rows)?;
 
     // Only when something is actually stuck, because it costs requests.
-    if jobs.iter().any(|j| is_queued(&j.status)) {
+    if jobs.iter().any(|j| j.run_status().is_queued()) {
         for line in diagnose_waiting(api, slug, &jobs).await {
             support::note(rt.term(), &line);
         }
     }
-    exit_status(args.exit_status, &run)
+    exit_status(args.exit_status, here, &run, &jobs)
 }
 
-/// `--exit-status`.
-///
-/// **Known wart.** A run that finished with `failure` is not an `gea` error, and the taxonomy in
-/// `gitea-core` has no variant for "the thing you asked about failed" — so this degrades to
-/// `Usage`, which exits **2** where `gh` exits 1. The message is exact, and scripts testing for
-/// "non-zero" are unaffected, but a `RunFailed` variant (exit 1) belongs in `ErrorKind`. It is
-/// deliberately *not* mapped onto `Conflict` or `Io`, both of which would print a headline that is
-/// simply untrue.
-fn exit_status(wanted: bool, run: &ActionWorkflowRun) -> Result<()> {
-    if !wanted || run.conclusion == "success" {
+/// `--exit-status`: [`ErrorKind::RunFailed`] (exit 1, as `gh` exits) for a run whose
+/// [`Verdict`](crate::args::Verdict) fails, the rule `gea ci` exits by, naming the `jobs` that
+/// failed. `jobs` may be empty when the caller did not fetch them; the advice then names the run
+/// alone. An unreadable conclusion fails after [`unreadable_note`](crate::args::actions::unreadable_note).
+fn exit_status(
+    wanted: bool,
+    here: &RepoContext,
+    run: &ActionWorkflowRun,
+    jobs: &[ActionWorkflowJob],
+) -> Result<()> {
+    use crate::args::Verdict;
+    if !wanted {
         return Ok(());
     }
-    if !is_finished(&run.status) {
-        return Err(support::usage(format!(
-            "run {} has not finished yet (status {}); --exit-status reports a conclusion, so \
-             either wait for it with `gea run watch {} --exit-status` or drop the flag",
-            run.id, run.status, run.id
-        )));
+    match run.verdict() {
+        Verdict::Passed => return Ok(()),
+        Verdict::Pending => {
+            return Err(support::usage(format!(
+                "run {} has not finished yet (status {}); --exit-status reports a conclusion, \
+                 so either wait for it with `{} --exit-status` or drop the flag",
+                run.id,
+                run.status,
+                here.command(&format!("run watch {}", run.id))
+            )));
+        }
+        Verdict::Unreadable => {
+            support::warn(&crate::args::actions::unreadable_note(run.id, &run.conclusion));
+        }
+        Verdict::Failed => {}
     }
-    Err(support::usage(format!(
-        "run {} ({}) concluded with {}",
-        run.id,
-        workflow_file(&run.path),
-        outcome(&run.status, &run.conclusion)
-    )))
+    Err(Error::new(ErrorKind::RunFailed {
+        repo: Some(here.repo_ref()),
+        run: run.id.to_string(),
+        conclusion: run.conclusion.clone(),
+        failed_jobs: jobs
+            .iter()
+            .filter(|j| j.conclusion().is_failure())
+            .map(|j| j.name.clone())
+            .collect(),
+        url: Some(run.html_url.clone()).filter(|u| !u.is_empty()),
+    }))
 }
 
 // -------------------------------------------------------------------------- rerun / delete
 
 async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (run, what) = rerun_run(api, slug, args).await?;
-    support::note(
-        rt.term(),
-        &format!("requested a rerun of {what}; follow it with `gea run watch {run}`"),
-    );
+    let here = here(rt, globals)?;
+    let (run, what) = rerun_run(api, here, args).await?;
+    let watch = here.command(&format!("run watch {run}"));
+    support::note(rt.term(), &format!("requested a rerun of {what}; follow it with `{watch}`"));
     Ok(())
 }
 
@@ -515,12 +538,13 @@ async fn rerun(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RerunArgs) 
 /// [`Fallback::Never`]: a rerun acts, so a bare id that is not a run must not quietly become the
 /// run *numbered* that. Split from [`rerun`] so a `FakeTransport` test can assert that no `POST`
 /// is ever sent for such an id.
-async fn rerun_run(api: &Api, slug: &RepoSlug, args: &RerunArgs) -> Result<(RunId, String)> {
-    let run = resolve_run(api, slug, &args.run, Fallback::Never).await?;
+async fn rerun_run(api: &Api, here: &RepoContext, args: &RerunArgs) -> Result<(RunId, String)> {
+    let slug = &here.slug;
+    let run = resolve_run(api, here, &args.run, Fallback::Never).await?;
     // `--failed` is explicit, so it outranks a job URL; `--job` cannot be combined with it.
-    let job = if !args.failed && (args.job.is_some() || args.run.url_job().is_some()) {
+    let job = if !args.failed && (args.job.is_some() || args.run.url_job(&here.host)?.is_some()) {
         let jobs = fetch_jobs(api, slug, run.id).await?;
-        chosen_job(&jobs, &args.run, args.job.as_ref())?
+        chosen_job(here, &jobs, &args.run, args.job.as_ref())?
     } else {
         None
     };
@@ -538,6 +562,7 @@ async fn rerun_run(api: &Api, slug: &RepoSlug, args: &RerunArgs) -> Result<(RunI
 /// `--job` wins over the URL because it is the more deliberate of the two: the URL is whatever
 /// page happened to be open.
 fn chosen_job(
+    here: &RepoContext,
     jobs: &[ActionWorkflowJob],
     run: &RunRef,
     job: Option<&JobRef>,
@@ -545,7 +570,7 @@ fn chosen_job(
     if let Some(j) = job {
         return resolve_job(jobs, j).map(|j| Some(j.id));
     }
-    run.url_job().map(|id| resolve_job(jobs, &JobRef::Id(id)).map(|j| j.id)).transpose()
+    run.url_job(&here.host)?.map(|id| resolve_job(jobs, &JobRef::Id(id)).map(|j| j.id)).transpose()
 }
 
 /// Which part of a finished run to run again — the three routes Gitea has for it.
@@ -589,10 +614,10 @@ pub(crate) async fn request_rerun(
 }
 
 async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let run =
-        delete_run(api, slug, &args.run, |prompt| support::confirm_runtime(rt, args.yes, prompt))
-            .await?;
+    let run = delete_run(api, here(rt, globals)?, &args.run, |prompt| {
+        support::confirm_runtime(rt, args.yes.given(), prompt)
+    })
+    .await?;
     support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
     Ok(())
 }
@@ -606,11 +631,12 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
 /// `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
 async fn delete_run(
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     r: &RunRef,
     confirm: impl FnOnce(&str) -> Result<()>,
 ) -> Result<ActionWorkflowRun> {
-    let run = resolve_run(api, slug, r, Fallback::Never).await?;
+    let slug = &here.slug;
+    let run = resolve_run(api, here, r, Fallback::Never).await?;
     confirm(&delete_prompt(&run, slug))?;
     api.run().delete(&slug.owner, &slug.name, int(run.id.get())?).await?;
     Ok(run)
@@ -628,10 +654,10 @@ fn delete_prompt(run: &ActionWorkflowRun, slug: &RepoSlug) -> String {
 // ------------------------------------------------------------------------------------- logs
 
 async fn logs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &LogsArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (run, jobs) = fetch_view(api, slug, &args.run).await?;
-    let only = chosen_job(&jobs, &args.run, args.job.as_ref())?;
-    print_logs(rt, globals, api, slug, run.id, &jobs, only, args.failed).await
+    let here = here(rt, globals)?;
+    let (run, jobs) = fetch_view(api, here, &args.run).await?;
+    let only = chosen_job(here, &jobs, &args.run, args.job.as_ref())?;
+    print_logs(rt, globals, api, &here.slug, run.id, &jobs, only, args.failed).await
 }
 
 /// Concatenate the per-job plaintext logs.
@@ -650,12 +676,7 @@ pub(crate) async fn print_logs(
     only: Option<JobId>,
     failed_only: bool,
 ) -> Result<()> {
-    let wanted: Vec<&ActionWorkflowJob> = jobs
-        .iter()
-        .filter(|j| only.is_none_or(|id| j.id == id))
-        .filter(|j| !failed_only || j.conclusion == "failure")
-        .collect();
-
+    let wanted = logged_jobs(jobs, only, failed_only);
     if wanted.is_empty() {
         let why = match (only, failed_only) {
             (Some(id), true) => format!("job {id} did not fail"),
@@ -663,9 +684,12 @@ pub(crate) async fn print_logs(
             (None, true) => "no job in this run failed".to_owned(),
             (None, false) => "this run has no jobs yet".to_owned(),
         };
-        return Err(support::usage(format!(
-            "{why}; `gea run jobs {run}` lists the jobs and their ids"
-        )));
+        let list = gitea_core::error::render::command(
+            &format!("run jobs {run}"),
+            Some(&rt.host().to_string()),
+            Some(slug),
+        );
+        return Err(support::usage(format!("{why}; `{list}` lists the jobs and their ids")));
     }
 
     let logs = fetch_logs(api, slug, &wanted).await?;
@@ -678,6 +702,19 @@ pub(crate) async fn print_logs(
         .zip(&logs)
         .map(|(job, text)| (headed.then(|| job_header(job)), text.as_str()));
     emit::text(rt, globals, &concat_logs(sections))
+}
+
+/// The jobs whose logs `run logs` prints: `only` that one, and with `failed_only` just the ones
+/// that ended badly — by the same rule that makes the run itself a failure.
+fn logged_jobs(
+    jobs: &[ActionWorkflowJob],
+    only: Option<JobId>,
+    failed_only: bool,
+) -> Vec<&ActionWorkflowJob> {
+    jobs.iter()
+        .filter(|j| only.is_none_or(|id| j.id == id))
+        .filter(|j| !failed_only || j.conclusion().is_failure())
+        .collect()
 }
 
 /// `run logs`' per-job header: `==> build (job 11, failure)`. Prefixed with `==>` like `tail -f`
@@ -752,23 +789,24 @@ pub(crate) async fn fetch_jobs(
 /// [`Runtime`].
 pub(crate) async fn fetch_view(
     api: &Api,
-    slug: &RepoSlug,
+    here: &RepoContext,
     r: &RunRef,
 ) -> Result<(ActionWorkflowRun, Vec<ActionWorkflowJob>)> {
+    let slug = &here.slug;
     let guess = match r {
-        RunRef::Bare(n) | RunRef::Url { run: n, .. } => *n,
+        RunRef::Bare(id) => *id,
+        // Checked before either request: a URL on another instance names no run here.
+        RunRef::Url(url) => url.clone().on(&here.host)?.page.run,
         RunRef::Number(_) => {
-            let run = resolve_run(api, slug, r, Fallback::ToNumber).await?;
+            let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
             let jobs = fetch_jobs(api, slug, run.id).await?;
             return Ok((run, jobs));
         }
     };
-    let (run, jobs) = futures::join!(
-        resolve_run(api, slug, r, Fallback::ToNumber),
-        fetch_jobs(api, slug, RunId::new(guess))
-    );
+    let (run, jobs) =
+        futures::join!(resolve_run(api, here, r, Fallback::ToNumber), fetch_jobs(api, slug, guess));
     let run = run?;
-    if run.id.get() == guess {
+    if run.id == guess {
         return Ok((run, jobs?));
     }
     let jobs = fetch_jobs(api, slug, run.id).await?;
@@ -814,15 +852,16 @@ pub(crate) async fn job_log(api: &Api, slug: &RepoSlug, job: JobId) -> Result<St
 /// * **It is interruptible.** No `SIGINT` handler is installed, so Ctrl-C keeps its default
 ///   disposition and kills the process immediately — including in the middle of a sleep.
 async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
     let interval = std::time::Duration::from_secs(args.interval);
     // The first poll is the resolution itself; every later one is by the resolved id.
-    let mut run = resolve_run(api, slug, &args.run, Fallback::ToNumber).await?;
+    let mut run = resolve_run(api, here, &args.run, Fallback::ToNumber).await?;
     let id = int(run.id.get())?;
     let mut announced_wait = false;
 
     loop {
-        if is_finished(&run.status) {
+        if run.run_status().is_finished() {
             support::note(
                 rt.term(),
                 &format!(
@@ -832,12 +871,13 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
                     outcome(&run.status, &run.conclusion)
                 ),
             );
-            return exit_status(args.exit_status, &run);
+            // The jobs are not fetched here: a finished watch should cost one request.
+            return exit_status(args.exit_status, here, &run, &[]);
         }
 
         // Diagnose once, not every poll: a run waiting on a label nobody offers will still be
         // waiting on the next poll, and repeating the explanation every three seconds is noise.
-        if !announced_wait && is_queued(&run.status) {
+        if !announced_wait && run.run_status().is_queued() {
             let jobs = fetch_jobs(api, slug, run.id).await?;
             for line in diagnose_waiting(api, slug, &jobs).await {
                 support::note(rt.term(), &line);
@@ -853,11 +893,12 @@ async fn watch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &WatchArgs) 
 // ------------------------------------------------------------------------------------- jobs
 
 async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> Result<()> {
-    let slug = slug(rt, globals)?;
-    let (_, jobs) = fetch_view(api, slug, &args.run).await?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
+    let (_, jobs) = fetch_view(api, here, &args.run).await?;
     let listing = Listing {
         fields: JOB_FIELDS,
-        value: serde_json::to_value(&jobs).map_err(encode_failed)?,
+        value: support::to_value(&jobs)?,
         count: jobs.len(),
         total: None,
         noun: "jobs",
@@ -875,7 +916,7 @@ async fn jobs(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &OneArgs) -> 
             ]);
         }
     })?;
-    if jobs.iter().any(|j| is_queued(&j.status)) {
+    if jobs.iter().any(|j| j.run_status().is_queued()) {
         for line in diagnose_waiting(api, slug, &jobs).await {
             support::note(rt.term(), &line);
         }
@@ -891,11 +932,12 @@ async fn artifacts(
     api: &Api,
     args: &ArtifactsArgs,
 ) -> Result<()> {
-    let slug = slug(rt, globals)?;
+    let here = here(rt, globals)?;
+    let slug = &here.slug;
     let limit = support::limit(None, globals);
     let mut items: Vec<gitea_model::ActionArtifact> = match &args.run {
         Some(r) => {
-            let run = resolve_run(api, slug, r, Fallback::ToNumber).await?;
+            let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
             let q = query::GetArtifactsOfRunQuery { name: args.name.clone() };
             api.run().artifacts(&slug.owner, &slug.name, int(run.id.get())?, &q).await?.artifacts
         }
@@ -908,7 +950,7 @@ async fn artifacts(
 
     let listing = Listing {
         fields: ARTIFACT_FIELDS,
-        value: serde_json::to_value(&items).map_err(encode_failed)?,
+        value: support::to_value(&items)?,
         count: items.len(),
         total: None,
         noun: "artifacts",
@@ -932,25 +974,32 @@ async fn artifacts(
 
 async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersArgs) -> Result<()> {
     let limit = support::limit(None, globals);
-    let mut items: Vec<ActionRunner> = if args.admin {
-        let q = query::GetAdminRunnersQuery::default();
-        api.admin().get_admin_runners(&q).await?.runners
-    } else if args.user {
-        let q = query::GetUserRunnersQuery::default();
-        api.user().get_user_runners(&q).await?.runners
-    } else if let Some(org) = &args.org {
-        let q = query::GetOrgRunnersQuery::default();
-        api.org().get_org_runners(org, &q).await?.runners
-    } else {
-        let slug = slug(rt, globals)?;
-        let q = query::GetRepoRunnersQuery::default();
-        api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?.runners
+    let scope = OwnerScope::from_flags(args.org.as_deref(), args.user, args.admin, || {
+        slug(rt, globals).cloned()
+    })?;
+    let mut items: Vec<ActionRunner> = match &scope {
+        OwnerScope::Global => {
+            let q = query::GetAdminRunnersQuery::default();
+            api.admin().get_admin_runners(&q).await?.runners
+        }
+        OwnerScope::Me => {
+            let q = query::GetUserRunnersQuery::default();
+            api.user().get_user_runners(&q).await?.runners
+        }
+        OwnerScope::Org(org) => {
+            let q = query::GetOrgRunnersQuery::default();
+            api.org().get_org_runners(org, &q).await?.runners
+        }
+        OwnerScope::Repo(slug) => {
+            let q = query::GetRepoRunnersQuery::default();
+            api.repo().get_repo_runners(&slug.owner, &slug.name, &q).await?.runners
+        }
     };
     items.truncate(limit);
 
     let listing = Listing {
         fields: RUNNER_FIELDS,
-        value: serde_json::to_value(&items).map_err(encode_failed)?,
+        value: support::to_value(&items)?,
         count: items.len(),
         total: None,
         noun: "runners",
@@ -968,7 +1017,7 @@ async fn runners(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunnersAr
             ]);
         }
     })?;
-    if items.is_empty() && !args.admin && !args.user && args.org.is_none() {
+    if items.is_empty() && matches!(scope, OwnerScope::Repo(_)) {
         support::note(
             rt.term(),
             "no runner is registered against this repository. Gitea lists organization and \
@@ -1043,8 +1092,11 @@ pub(crate) async fn diagnose_waiting(
     jobs: &[ActionWorkflowJob],
 ) -> Vec<String> {
     let (runners, unseen) = candidate_runners(api, slug).await;
-    let mut lines: Vec<String> =
-        jobs.iter().filter(|j| is_queued(&j.status)).map(|j| explain_job(j, &runners)).collect();
+    let mut lines: Vec<String> = jobs
+        .iter()
+        .filter(|j| j.run_status().is_queued())
+        .map(|j| explain_job(j, &runners))
+        .collect();
     // Only worth saying when nothing matched: if a runner could take the job, what we could not
     // see does not change the answer.
     if !unseen.is_empty() && lines.iter().any(|l| l.contains("no runner matches")) {
@@ -1084,7 +1136,7 @@ fn explain_job(job: &ActionWorkflowJob, runners: &[ActionRunner]) -> String {
             labels(wanted),
         );
     }
-    if matching.iter().all(|r| r.status == "offline") {
+    if matching.iter().all(|r| RunnerStatus::from(r.status.as_str()) == RunnerStatus::Offline) {
         return format!(
             "job {} wants runs-on {}, and the only runner(s) with those labels are offline: {}",
             job.name,
@@ -1116,28 +1168,43 @@ pub(crate) async fn warn_if_actions_disabled(rt: &Runtime, api: &Api, slug: &Rep
 
 // ----------------------------------------------------------------------------------- helpers
 
-/// The run or job has reached an end state. Gitea says so with `status: completed`; the
-/// conclusion then says which end.
-pub(crate) fn is_finished(status: &str) -> bool {
-    status == "completed"
-}
-
-/// Statuses that mean "nothing has picked this up yet" — the state a missing runner label
-/// produces, and the one this module goes out of its way to explain. `queued` is Gitea's name
-/// for a job waiting on a runner; `waiting` is one blocked on something else (an approval, a
-/// `needs:`), which is still worth a diagnosis because it is still not moving.
-pub(crate) fn is_queued(status: &str) -> bool {
-    matches!(status, "queued" | "waiting" | "pending")
-}
-
 /// What to print in a STATUS column: how it ended when it has ended, where it is otherwise.
 pub(crate) fn outcome<'a>(status: &'a str, conclusion: &'a str) -> &'a str {
     if conclusion.is_empty() { status } else { conclusion }
 }
 
-/// `ci.yml` from the run's `path`, which Gitea spells `<workflow file>@<ref>`.
+/// A run's `path`, which Gitea spells `<workflow file>@<ref>`, in its two parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkflowPath<'a> {
+    /// The workflow file: `ci.yml`, `deploy@prod.yml`.
+    pub file: &'a str,
+    /// The ref the run was for, as Gitea gave it (`refs/heads/main`); `None` when there is none.
+    pub git_ref: Option<&'a str>,
+}
+
+impl<'a> WorkflowPath<'a> {
+    /// Split `path` at the `@` that starts the ref. Both a file name and a ref may contain an
+    /// `@`, so it is the one before `refs/` when there is one (a ref Gitea gives in full), and
+    /// otherwise the last. The server wrote it, so nothing is refused: a part that would be
+    /// empty is no part, and the ref is then absent, with the whole path as the file.
+    pub(crate) fn parse(path: &'a str) -> Self {
+        let at = path.find("@refs/").or_else(|| path.rfind('@'));
+        let parts = at
+            .and_then(|i| path.split_at_checked(i))
+            .map(|(file, rest)| (file, rest.strip_prefix('@').unwrap_or(rest)));
+        match parts {
+            Some((file, git_ref)) if !file.is_empty() && !git_ref.is_empty() => {
+                Self { file, git_ref: Some(git_ref) }
+            }
+            Some((file, _)) if !file.is_empty() => Self { file, git_ref: None },
+            _ => Self { file: path, git_ref: None },
+        }
+    }
+}
+
+/// `ci.yml` from the run's `path`: [`WorkflowPath::file`].
 pub(crate) fn workflow_file(path: &str) -> &str {
-    path.split_once('@').map_or(path, |(file, _)| file)
+    WorkflowPath::parse(path).file
 }
 
 /// Labels as `a, b`, or a dash when there are none. A dash rather than an empty cell because in
@@ -1183,16 +1250,13 @@ fn open_url(rt: &Runtime, url: &str) -> Result<()> {
     crate::cmd::browse::open_or_print(rt, url, false)
 }
 
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::output::Term;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
+    use gitea_core::types::ids::RunNumber;
     use gitea_model::ActionRunnerLabel;
     use std::sync::Arc;
 
@@ -1229,6 +1293,11 @@ mod tests {
         }
     }
 
+    /// A finished job that ended with `conclusion`.
+    fn job_ended(name: &str, conclusion: &str) -> ActionWorkflowJob {
+        ActionWorkflowJob { conclusion: conclusion.to_owned(), ..job(name, &[], "completed") }
+    }
+
     fn no_filters() -> ListArgs {
         ListArgs {
             workflow: None,
@@ -1251,11 +1320,11 @@ mod tests {
             Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9,"status":"queued"}]}"#),
         ));
         let args = ListArgs {
-            status: Some("queued".into()),
+            status: Some(RunStatusFilter::Queued),
             event: Some("push".into()),
             branch: Some("main".into()),
             commit: Some("deadbeef".into()),
-            user: Some("alice".into()),
+            user: Some(UserArg::from("alice".to_owned())),
             ..no_filters()
         };
         let out =
@@ -1270,6 +1339,28 @@ mod tests {
         assert!(has("head_sha=deadbeef"), "{q}");
         assert!(has("actor=alice"), "{q}");
         assert!(has("limit=30"), "{q}");
+    }
+
+    /// Bug this prevents: `run list -u @me` asking for runs by a user called `@me`.
+    #[tokio::test]
+    async fn a_user_filter_of_at_me_is_the_authenticated_user() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    "GET".parse().unwrap(),
+                    "/api/v1/user",
+                    Canned::json(200, r#"{"id":1,"login":"tester"}"#),
+                )
+                .on(
+                    "GET".parse().unwrap(),
+                    "/api/v1/repos/o/r/actions/runs",
+                    Canned::json(200, r#"{"total_count":0,"workflow_runs":[]}"#),
+                ),
+        );
+        let args = ListArgs { user: Some(UserArg::Me), ..no_filters() };
+        fetch_runs(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args, 30).await.unwrap();
+        let q = fake.calls()[1].query.clone();
+        assert!(q.split('&').any(|p| p == "actor=tester"), "{q}");
     }
 
     /// Bug this prevents: `--workflow` being sent as a query parameter the repository-wide route
@@ -1386,29 +1477,94 @@ mod tests {
 
     /// `--exit-status` must be non-zero for a failed run and zero for a successful one, and must
     /// not claim a still-running run failed.
+    ///
+    /// Bug this prevents: a failed run exiting 2, which reads as a usage error. It is 1, as `gh`
+    /// exits, and the advice names the jobs that failed — cancelled and timed out ones included.
     #[test]
     fn exit_status_reflects_the_conclusion() {
+        let slug = here();
         let failed = ActionWorkflowRun {
             status: "completed".into(),
             conclusion: "failure".into(),
             ..Default::default()
         };
-        let err = exit_status(true, &failed).unwrap_err();
-        assert_ne!(err.exit_code(), 0);
+        let jobs = [
+            job_ended("build", "failure"),
+            job_ended("lint", "success"),
+            job_ended("deploy", "timed_out"),
+        ];
+        let err = exit_status(true, &slug, &failed, &jobs).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
         assert!(err.to_string().contains("failure"), "{err}");
+        match &*err.kind {
+            ErrorKind::RunFailed { failed_jobs, repo, .. } => {
+                assert_eq!(failed_jobs, &["build", "deploy"]);
+                assert_eq!(repo.as_ref(), Some(&slug.repo_ref()));
+            }
+            other => panic!("expected RunFailed, got {other:?}"),
+        }
         // Without the flag, a failed run is still a successful *command*.
-        assert!(exit_status(false, &failed).is_ok());
+        assert!(exit_status(false, &slug, &failed, &jobs).is_ok());
 
         let ok = ActionWorkflowRun {
             status: "completed".into(),
             conclusion: "success".into(),
             ..Default::default()
         };
-        assert!(exit_status(true, &ok).is_ok());
+        assert!(exit_status(true, &slug, &ok, &[]).is_ok());
+
+        // Bug this prevents: a skipped or neutral run failing `--exit-status` while `gea ci`
+        // does not count the same run as failed. Both fail on exactly the same conclusions.
+        let ended = |conclusion: &str| ActionWorkflowRun {
+            status: "completed".into(),
+            conclusion: conclusion.into(),
+            ..Default::default()
+        };
+        for conclusion in ["success", "skipped", "neutral"] {
+            let run = ended(conclusion);
+            assert!(exit_status(true, &slug, &run, &[]).is_ok(), "{conclusion}");
+            assert_ne!(run.verdict(), crate::args::actions::Verdict::Failed, "{conclusion}");
+        }
+        for conclusion in ["failure", "cancelled", "timed_out"] {
+            let run = ended(conclusion);
+            let err = exit_status(true, &slug, &run, &[]).unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{conclusion}: {err}");
+            assert_eq!(run.verdict(), crate::args::actions::Verdict::Failed, "{conclusion}");
+        }
+        // Bug this prevents: a finished run with no conclusion, or one this build does not
+        // know, passing `--exit-status`, so a script's "did it pass" heard yes for an answer
+        // nobody could read.
+        for conclusion in ["", "stale", "action_required"] {
+            let err = exit_status(true, &slug, &ended(conclusion), &[]).unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{conclusion:?}: {err}");
+            assert_ne!(
+                ended(conclusion).verdict(),
+                crate::args::actions::Verdict::Passed,
+                "{conclusion:?}"
+            );
+        }
 
         let running = ActionWorkflowRun { status: "in_progress".into(), ..Default::default() };
-        let err = exit_status(true, &running).unwrap_err();
+        let err = exit_status(true, &slug, &running, &[]).unwrap_err();
         assert!(err.to_string().contains("has not finished"), "{err}");
+    }
+
+    /// Bug this prevents: `gea --host other.example run view 6442 -R o/r --exit-status` advising
+    /// `gea run view 6442 -R o/r --log-failed`, which reaches the default host. The advice names
+    /// the host the run is on, as saved.
+    #[test]
+    fn a_failed_run_advises_its_own_host() {
+        let failed = ActionWorkflowRun {
+            id: RunId::new(6442),
+            status: "completed".into(),
+            conclusion: "failure".into(),
+            ..Default::default()
+        };
+        let err = exit_status(true, &here(), &failed, &[]).unwrap_err();
+        let out = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        let scope = format!(" --host {} -R o/r", here().host);
+        assert!(out.contains(&format!("gea run view 6442{scope} --log-failed")), "{out}");
+        assert!(out.contains(&format!("gea run logs 6442{scope}")), "{out}");
     }
 
     /// Bug this prevents: `run watch --exit-status` returning zero for a failed run, which turns
@@ -1425,11 +1581,9 @@ mod tests {
         ));
         let api = api_for(fake.clone());
         let run = api.run().view("o", "r", 7).await.unwrap();
-        assert!(is_finished(&run.status));
-        let err = exit_status(true, &run).unwrap_err();
-        assert_ne!(err.exit_code(), 0);
-        // The file, not `ci.yml@refs/heads/main`.
-        assert!(err.to_string().contains("(ci.yml)"), "{err}");
+        assert!(run.run_status().is_finished());
+        let err = exit_status(true, &here(), &run, &[]).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
         assert_eq!(fake.call_count(), 1);
     }
 
@@ -1470,10 +1624,13 @@ mod tests {
                     Canned::json(200, r#"{"total_count":1,"jobs":[{"id":11,"name":"build"}]}"#),
                 ),
         );
-        let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &RunRef::Bare(7))
-                .await
-                .unwrap();
+        let (run, jobs) = fetch_view(
+            &api_for(fake.clone()),
+            &crate::cmd::support::testing::here("o", "r"),
+            &RunRef::Bare(RunId::new(7)),
+        )
+        .await
+        .unwrap();
         assert_eq!(run.id.get(), 7);
         assert_eq!(jobs.len(), 1);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
@@ -1502,7 +1659,9 @@ mod tests {
         );
         let r: RunRef = "#3623".parse().unwrap();
         let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &r).await.unwrap();
+            fetch_view(&api_for(fake.clone()), &crate::cmd::support::testing::here("o", "r"), &r)
+                .await
+                .unwrap();
         assert_eq!((run.id.get(), run.run_number), (6442, 3623));
         assert_eq!(jobs.len(), 3);
         assert_eq!(
@@ -1530,12 +1689,32 @@ mod tests {
         );
         let r: RunRef = "https://git.example.org/o/r/actions/runs/6442/jobs/23".parse().unwrap();
         let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &r).await.unwrap();
+            fetch_view(&api_for(fake.clone()), &crate::cmd::support::testing::here("o", "r"), &r)
+                .await
+                .unwrap();
         assert_eq!(run.id.get(), 6442);
         assert_eq!(fake.call_count(), 2, "{:?}", fake.calls());
         // And the URL's `/jobs/23` is job 23 (an id, as Gitea 1.27 links it), for `view --log` and
         // `logs`.
-        assert_eq!(chosen_job(&jobs, &r, None).unwrap(), Some(JobId::new(23)));
+        assert_eq!(chosen_job(&here(), &jobs, &r, None).unwrap(), Some(JobId::new(23)));
+    }
+
+    /// Bug this prevents: a run URL on another instance shown, rerun or deleted as the run with
+    /// its id here, which is some other run. Every route refuses it before any request.
+    #[tokio::test]
+    async fn a_run_url_on_another_instance_sends_nothing() {
+        let fake = Arc::new(FakeTransport::new());
+        let api = api_for(fake.clone());
+        let r: RunRef = "https://other.example/o/r/actions/runs/6442/jobs/23".parse().unwrap();
+        let usage = |e: Error| assert_eq!(e.exit_code(), 2, "{e}");
+        usage(fetch_view(&api, &here(), &r).await.unwrap_err());
+        usage(delete_run(&api, &here(), &r, |_| Ok(())).await.unwrap_err());
+        for failed in [false, true] {
+            let args = RerunArgs { run: r.clone(), failed, job: None };
+            usage(rerun_run(&api, &here(), &args).await.unwrap_err());
+        }
+        usage(chosen_job(&here(), &jobs_6442(), &r, None).unwrap_err());
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.calls());
     }
 
     /// The reported bug: `gea run view 3623`, typed from the NUMBER column, was a bare 404. The
@@ -1556,14 +1735,21 @@ mod tests {
                     Canned::json(200, JOBS_6442),
                 ),
         );
-        let (run, jobs) =
-            fetch_view(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &RunRef::Bare(3623))
-                .await
-                .unwrap();
+        let (run, jobs) = fetch_view(
+            &api_for(fake.clone()),
+            &crate::cmd::support::testing::here("o", "r"),
+            &RunRef::Bare(RunId::new(3623)),
+        )
+        .await
+        .unwrap();
         assert_eq!(run.id.get(), 6442);
         assert_eq!(jobs.iter().map(|j| j.id.get()).collect::<Vec<_>>(), [21, 22, 23]);
         // The run itself is never read a second time by its resolved id.
         assert!(!paths(&fake).iter().any(|p| p == "/api/v1/repos/o/r/actions/runs/6442"));
+    }
+
+    fn here() -> RepoContext {
+        crate::cmd::support::testing::here("o", "r")
     }
 
     fn jobs_6442() -> Vec<ActionWorkflowJob> {
@@ -1574,20 +1760,30 @@ mod tests {
     #[test]
     fn logs_job_picks_the_job_by_name() {
         let jobs = jobs_6442();
-        let pick = |s: &str| chosen_job(&jobs, &RunRef::Bare(6442), Some(&s.parse().unwrap()));
+        let pick = |s: &str| {
+            chosen_job(&here(), &jobs, &RunRef::Bare(RunId::new(6442)), Some(&s.parse().unwrap()))
+        };
         assert_eq!(pick("lint").unwrap(), Some(JobId::new(23)));
         assert_eq!(pick("MACOS").unwrap(), Some(JobId::new(22)));
         assert_eq!(pick("21").unwrap(), Some(JobId::new(21)));
         // No `--job` and no job URL: every job.
-        assert_eq!(chosen_job(&jobs, &RunRef::Bare(6442), None).unwrap(), None);
+        assert_eq!(
+            chosen_job(&here(), &jobs, &RunRef::Bare(RunId::new(6442)), None).unwrap(),
+            None
+        );
     }
 
     /// Bug this prevents: `--job build` silently printing one of a matrix's two `build` jobs.
     #[test]
     fn an_ambiguous_job_name_is_refused_naming_the_candidates() {
         let jobs = jobs_6442();
-        let err =
-            chosen_job(&jobs, &RunRef::Bare(6442), Some(&"build".parse().unwrap())).unwrap_err();
+        let err = chosen_job(
+            &here(),
+            &jobs,
+            &RunRef::Bare(RunId::new(6442)),
+            Some(&"build".parse().unwrap()),
+        )
+        .unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("build (linux) (id 21)"), "{msg}");
@@ -1598,14 +1794,14 @@ mod tests {
     #[test]
     fn job_flag_wins_over_a_job_url() {
         let jobs = jobs_6442();
-        let r: RunRef = "https://h/o/r/actions/runs/6442/jobs/21".parse().unwrap();
-        assert_eq!(chosen_job(&jobs, &r, None).unwrap(), Some(JobId::new(21)));
+        let r: RunRef = "https://git.example.org/o/r/actions/runs/6442/jobs/21".parse().unwrap();
+        assert_eq!(chosen_job(&here(), &jobs, &r, None).unwrap(), Some(JobId::new(21)));
         assert_eq!(
-            chosen_job(&jobs, &r, Some(&"lint".parse().unwrap())).unwrap(),
+            chosen_job(&here(), &jobs, &r, Some(&"lint".parse().unwrap())).unwrap(),
             Some(JobId::new(23))
         );
-        let past: RunRef = "https://h/o/r/actions/runs/6442/jobs/9".parse().unwrap();
-        assert_eq!(chosen_job(&jobs, &past, None).unwrap_err().exit_code(), 5);
+        let past: RunRef = "https://git.example.org/o/r/actions/runs/6442/jobs/9".parse().unwrap();
+        assert_eq!(chosen_job(&here(), &jobs, &past, None).unwrap_err().exit_code(), 5);
     }
 
     /// Bug this prevents: `run list --branch feature` printing nothing for a branch whose only CI
@@ -1613,10 +1809,29 @@ mod tests {
     #[test]
     fn an_empty_branch_listing_points_at_gea_ci() {
         let args = ListArgs { branch: Some("feature".into()), ..no_filters() };
-        let note = empty_branch_note(&args).unwrap();
+        let note = empty_branch_note(&args, &here()).unwrap();
         assert!(note.contains("pull_request runs carry no branch"), "{note}");
-        assert!(note.contains("`gea ci feature`"), "{note}");
-        assert_eq!(empty_branch_note(&no_filters()), None);
+        assert!(note.contains("`gea ci feature --host git.example.org -R o/r`"), "{note}");
+        assert_eq!(empty_branch_note(&no_filters(), &here()), None);
+    }
+
+    /// Bug this prevents: `run list --branch 2024` suggesting `gea ci 2024`, which reads digits
+    /// as pull request 2024 and hex as a commit before it reads a branch. A branch `gea ci`
+    /// would take for something else gets no command, only what to give it instead.
+    #[test]
+    fn an_empty_listing_of_a_branch_gea_ci_reads_otherwise_names_no_command() {
+        for branch in ["2024", "#7", "deadbeef", "a1b2c3d"] {
+            let args = ListArgs { branch: Some(branch.into()), ..no_filters() };
+            let note = empty_branch_note(&args, &here()).unwrap();
+            assert!(note.contains("pull_request runs carry no branch"), "{branch}: {note}");
+            assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
+            assert!(!note.contains("ci '"), "{branch}: {note}");
+            let pr_list = format!(
+                "`gea pr list --head {} --state all --host git.example.org -R o/r`",
+                gitea_core::dry_run::shell_word(branch)
+            );
+            assert!(note.contains(&pr_list), "{branch}: {note}");
+        }
     }
 
     /// Run 6442 is gone; the run *numbered* 6442 is some other run (id 9001).
@@ -1660,8 +1875,8 @@ mod tests {
         let fake = id_6442_gone_but_numbered_6442_exists();
         let err = delete_run(
             &api_for(fake.clone()),
-            &RepoSlug::new("o", "r"),
-            &RunRef::Bare(6442),
+            &crate::cmd::support::testing::here("o", "r"),
+            &RunRef::Bare(RunId::new(6442)),
             |_| Ok(()),
         )
         .await
@@ -1672,8 +1887,8 @@ mod tests {
         // `#6442` is explicit, and still reaches the run by its number.
         let run = delete_run(
             &api_for(fake.clone()),
-            &RepoSlug::new("o", "r"),
-            &RunRef::Number(6442),
+            &crate::cmd::support::testing::here("o", "r"),
+            &RunRef::Number(RunNumber::new(6442)),
             |_| Ok(()),
         )
         .await
@@ -1687,10 +1902,14 @@ mod tests {
     async fn rerun_never_falls_back_from_a_missing_id_to_a_run_number() {
         let fake = id_6442_gone_but_numbered_6442_exists();
         for failed in [false, true] {
-            let args = RerunArgs { run: RunRef::Bare(6442), failed, job: None };
-            let err = rerun_run(&api_for(fake.clone()), &RepoSlug::new("o", "r"), &args)
-                .await
-                .unwrap_err();
+            let args = RerunArgs { run: RunRef::Bare(RunId::new(6442)), failed, job: None };
+            let err = rerun_run(
+                &api_for(fake.clone()),
+                &crate::cmd::support::testing::here("o", "r"),
+                &args,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.exit_code(), 5, "{err:?}");
         }
         assert_read_only(&fake);
@@ -1723,10 +1942,11 @@ mod tests {
         }
         let m = Harness::try_parse_from(["gea", "view", "#3623", "--log", "-j", "lint"]).unwrap();
         let Cmd::View(v) = m.cmd else { panic!("view") };
-        assert_eq!(v.run, RunRef::Number(3623));
+        assert_eq!(v.run, RunRef::Number(RunNumber::new(3623)));
         assert_eq!(v.job, Some(JobRef::Name("lint".into())));
         for sub in ["view", "rerun", "delete", "logs", "watch", "jobs", "artifacts"] {
-            let ok = Harness::try_parse_from(["gea", sub, "https://h/o/r/actions/runs/7"]);
+            let ok =
+                Harness::try_parse_from(["gea", sub, "https://git.example.org/o/r/actions/runs/7"]);
             assert!(ok.is_ok(), "{sub}");
             let Err(err) = Harness::try_parse_from(["gea", sub, "run-seven"]) else {
                 panic!("{sub} accepted a non-run")
@@ -1801,13 +2021,54 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: `run logs --failed` answering "no job in this run failed" for a run
+    /// whose only bad job was cancelled or timed out — the very command the failed run's advice
+    /// tells the user to run.
+    #[test]
+    fn failed_logs_include_cancelled_and_timed_out_jobs() {
+        let jobs = [
+            job_ended("build", "failure"),
+            job_ended("lint", "success"),
+            job_ended("deploy", "cancelled"),
+            job_ended("e2e", "timed_out"),
+            job_ended("docs", "skipped"),
+        ];
+        let names = |picked: Vec<&ActionWorkflowJob>| -> Vec<String> {
+            picked.into_iter().map(|j| j.name.clone()).collect()
+        };
+        assert_eq!(names(logged_jobs(&jobs, None, true)), ["build", "deploy", "e2e"]);
+        assert_eq!(names(logged_jobs(&jobs, None, false)).len(), jobs.len());
+    }
+
     #[test]
     fn statuses_read_as_their_conclusion_once_there_is_one() {
         assert_eq!(outcome("completed", "failure"), "failure");
         assert_eq!(outcome("queued", ""), "queued");
         assert_eq!(workflow_file("ci.yml@refs/heads/main"), "ci.yml");
         assert_eq!(workflow_file("ci.yml"), "ci.yml");
-        assert!(is_queued("queued") && is_queued("waiting") && !is_queued("in_progress"));
+    }
+
+    /// Bug this prevents: a workflow file with an `@` in its name split at that `@`, so
+    /// `deploy@prod.yml@main` read as the workflow `deploy` on the ref `prod.yml@main`. The ref is
+    /// what follows the `@` before `refs/`, or else the last `@`; a ref may contain one too.
+    #[test]
+    fn a_run_path_splits_at_the_ref_not_the_first_at() {
+        let parts = |p| {
+            let w = WorkflowPath::parse(p);
+            (w.file, w.git_ref)
+        };
+        assert_eq!(parts("deploy@prod.yml@main"), ("deploy@prod.yml", Some("main")));
+        assert_eq!(
+            parts("deploy@prod.yml@refs/heads/main"),
+            ("deploy@prod.yml", Some("refs/heads/main"))
+        );
+        assert_eq!(parts("ci.yml@refs/heads/me@work"), ("ci.yml", Some("refs/heads/me@work")));
+        assert_eq!(parts("ci.yml@refs/heads/main"), ("ci.yml", Some("refs/heads/main")));
+        assert_eq!(parts("ci.yml"), ("ci.yml", None));
+        // Nothing either side of the `@` is not a part: the ref is absent, the file is the path.
+        assert_eq!(parts("ci.yml@"), ("ci.yml", None));
+        assert_eq!(parts("@main"), ("@main", None));
+        assert_eq!(workflow_file("deploy@prod.yml@main"), "deploy@prod.yml");
     }
 
     #[test]

@@ -21,8 +21,9 @@ use gitea_model::ActionWorkflowRun;
 
 use super::target::{self, Resolved};
 use super::view::names;
-use super::{WatchArgs, no_runs_error, no_runs_message, report, select, sha7};
-use crate::cmd::run::{is_finished, outcome, warn_if_actions_disabled};
+use super::{WatchArgs, no_runs_error, no_runs_message, report, select};
+use crate::args::ActionsOutcome;
+use crate::cmd::run::{outcome, warn_if_actions_disabled};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -33,7 +34,7 @@ pub(super) async fn run(
     api: &Api,
     args: &WatchArgs,
 ) -> Result<()> {
-    let resolved = target::resolve_target(rt, globals, api, args.target.as_deref()).await?;
+    let resolved = target::resolve_target(rt, globals, api, args.target.as_ref()).await?;
     let poll = Poll {
         workflow: args.workflow.as_deref(),
         interval: Duration::from_secs(args.interval),
@@ -114,7 +115,7 @@ where
             if !announced {
                 say(&format!(
                     "no runs for {} ({}) yet; waiting up to {}s for them to appear …",
-                    sha7(&resolved.sha),
+                    resolved.sha.short(),
                     resolved.label,
                     poll.appear_timeout.as_secs()
                 ));
@@ -128,7 +129,7 @@ where
                 }
             }
             seen = Some(now);
-            if selected.iter().all(|r| is_finished(&r.status)) {
+            if selected.iter().all(|r| r.run_status().is_finished()) {
                 return Ok(runs);
             }
         }

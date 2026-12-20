@@ -21,7 +21,7 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/orgs/{}/projects/{}/columns/{}/issues/{}",
-            encode::seg(org),
+            encode::seg(org)?,
             id,
             column_id,
             issue_id
@@ -37,7 +37,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::CreateProjectOption,
     ) -> Result<gitea_model::Project> {
-        let req = Request::post(format!("/orgs/{}/projects", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/projects", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -51,7 +51,7 @@ impl super::Org<'_> {
         id: i64,
         body: &gitea_model::CreateProjectColumnOption,
     ) -> Result<gitea_model::ProjectColumn> {
-        let req = Request::post(format!("/orgs/{}/projects/{}/columns", encode::seg(org), id))
+        let req = Request::post(format!("/orgs/{}/projects/{}/columns", encode::seg(org)?, id))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -60,7 +60,7 @@ impl super::Org<'_> {
     ///
     /// `DELETE /orgs/{org}/projects/{id}` — needs the `write:organization` token scope.
     pub async fn delete_project(&self, org: &str, id: i64) -> Result<()> {
-        let req = Request::delete(format!("/orgs/{}/projects/{}", encode::seg(org), id))
+        let req = Request::delete(format!("/orgs/{}/projects/{}", encode::seg(org)?, id))
             .scope("write:organization");
         self.client.empty(req).await
     }
@@ -71,7 +71,7 @@ impl super::Org<'_> {
     pub async fn delete_project_column(&self, org: &str, id: i64, column_id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/orgs/{}/projects/{}/columns/{}",
-            encode::seg(org),
+            encode::seg(org)?,
             id,
             column_id
         ))
@@ -87,7 +87,7 @@ impl super::Org<'_> {
         id: i64,
         body: &gitea_model::EditProjectOption,
     ) -> Result<gitea_model::Project> {
-        let req = Request::patch(format!("/orgs/{}/projects/{}", encode::seg(org), id))
+        let req = Request::patch(format!("/orgs/{}/projects/{}", encode::seg(org)?, id))
             .scope("write:organization")
             .json_body(body)?;
         self.client.json(req).await
@@ -104,7 +104,7 @@ impl super::Org<'_> {
     ) -> Result<gitea_model::ProjectColumn> {
         let req = Request::patch(format!(
             "/orgs/{}/projects/{}/columns/{}",
-            encode::seg(org),
+            encode::seg(org)?,
             id,
             column_id
         ))
@@ -116,7 +116,7 @@ impl super::Org<'_> {
     ///
     /// `GET /orgs/{org}/projects/{id}` — needs the `read:organization` token scope.
     pub async fn get_project(&self, org: &str, id: i64) -> Result<gitea_model::Project> {
-        let req = Request::get(format!("/orgs/{}/projects/{}", encode::seg(org), id))
+        let req = Request::get(format!("/orgs/{}/projects/{}", encode::seg(org)?, id))
             .scope("read:organization");
         self.client.json(req).await
     }
@@ -131,7 +131,7 @@ impl super::Org<'_> {
     ) -> Result<gitea_model::ProjectColumn> {
         let req = Request::get(format!(
             "/orgs/{}/projects/{}/columns/{}",
-            encode::seg(org),
+            encode::seg(org)?,
             id,
             column_id
         ))
@@ -156,19 +156,17 @@ impl super::Org<'_> {
         column_id: i64,
         query: &crate::query::OrgListProjectColumnIssuesQuery,
     ) -> ItemStream<gitea_model::Issue> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/orgs/{}/projects/{}/columns/{}/issues",
-                    encode::seg(org),
+                    encode::seg(org)?,
                     id,
                     column_id
                 ))
                 .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the issues in a project column
     ///
@@ -189,7 +187,7 @@ impl super::Org<'_> {
             query.apply(
                 Request::get(format!(
                     "/orgs/{}/projects/{}/columns/{}/issues",
-                    encode::seg(org),
+                    encode::seg(org)?,
                     id,
                     column_id
                 ))
@@ -216,14 +214,12 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListProjectColumnsQuery,
     ) -> ItemStream<gitea_model::ProjectColumn> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/projects/{}/columns", encode::seg(org), id))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/projects/{}/columns", encode::seg(org)?, id))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a project's columns
     ///
@@ -241,7 +237,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::ProjectColumn>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/projects/{}/columns", encode::seg(org), id))
+                Request::get(format!("/orgs/{}/projects/{}/columns", encode::seg(org)?, id))
                     .scope("read:organization"),
             ),
             paging,
@@ -264,14 +260,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListProjectsQuery,
     ) -> ItemStream<gitea_model::Project> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/projects", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/projects", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's projects
     ///
@@ -288,7 +282,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Project>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/projects", encode::seg(org)))
+                Request::get(format!("/orgs/{}/projects", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -305,9 +299,10 @@ impl super::Org<'_> {
         id: i64,
         body: &gitea_model::MoveProjectColumnsOption,
     ) -> Result<()> {
-        let req = Request::post(format!("/orgs/{}/projects/{}/columns/move", encode::seg(org), id))
-            .scope("write:organization")
-            .json_body(body)?;
+        let req =
+            Request::post(format!("/orgs/{}/projects/{}/columns/move", encode::seg(org)?, id))
+                .scope("write:organization")
+                .json_body(body)?;
         self.client.empty(req).await
     }
     /// Move an issue between a project's columns
@@ -322,7 +317,7 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/orgs/{}/projects/{}/issues/{}/move",
-            encode::seg(org),
+            encode::seg(org)?,
             id,
             issue_id
         ))
@@ -342,7 +337,7 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/orgs/{}/projects/{}/columns/{}/issues/{}",
-            encode::seg(org),
+            encode::seg(org)?,
             id,
             column_id,
             issue_id
@@ -361,7 +356,7 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/orgs/{}/projects/{}/columns/{}/default",
-            encode::seg(org),
+            encode::seg(org)?,
             id,
             column_id
         ))

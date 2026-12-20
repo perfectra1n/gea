@@ -18,8 +18,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::Repository> {
         let req = Request::post(format!(
             "/repos/{}/{}/transfer/accept",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository");
         self.client.json(req).await
@@ -35,8 +35,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::PushMirror> {
         let req = Request::post(format!(
             "/repos/{}/{}/push_mirrors",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -51,10 +51,13 @@ impl super::Repo<'_> {
         repo: &str,
         body: &gitea_model::ApplyDiffPatchFileOptions,
     ) -> Result<gitea_model::FileResponse> {
-        let req =
-            Request::post(format!("/repos/{}/{}/diffpatch", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository")
-                .json_body(body)?;
+        let req = Request::post(format!(
+            "/repos/{}/{}/diffpatch",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository")
+        .json_body(body)?;
         self.client.json(req).await
     }
     /// Create a repository
@@ -77,7 +80,7 @@ impl super::Repo<'_> {
         body: &gitea_model::CreateForkOption,
     ) -> Result<gitea_model::Repository> {
         let req =
-            Request::post(format!("/repos/{}/{}/forks", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/forks", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:repository")
                 .json_body(body)?;
         self.client.json(req).await
@@ -94,9 +97,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::CommitStatus> {
         let req = Request::post(format!(
             "/repos/{}/{}/statuses/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(sha)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(sha)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -113,8 +116,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::TagProtection> {
         let req = Request::post(format!(
             "/repos/{}/{}/tag_protections",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -124,7 +127,7 @@ impl super::Repo<'_> {
     ///
     /// `DELETE /repos/{owner}/{repo}` — needs the `write:repository` token scope.
     pub async fn delete(&self, owner: &str, repo: &str) -> Result<()> {
-        let req = Request::delete(format!("/repos/{}/{}", encode::seg(owner), encode::seg(repo)))
+        let req = Request::delete(format!("/repos/{}/{}", encode::seg(owner)?, encode::seg(repo)?))
             .scope("write:repository");
         self.client.empty(req).await
     }
@@ -132,9 +135,12 @@ impl super::Repo<'_> {
     ///
     /// `DELETE /repos/{owner}/{repo}/avatar` — needs the `write:repository` token scope.
     pub async fn delete_avatar(&self, owner: &str, repo: &str) -> Result<()> {
-        let req =
-            Request::delete(format!("/repos/{}/{}/avatar", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository");
+        let req = Request::delete(format!(
+            "/repos/{}/{}/avatar",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository");
         self.client.empty(req).await
     }
     /// deletes a push mirror from a repository by remoteName
@@ -143,9 +149,9 @@ impl super::Repo<'_> {
     pub async fn delete_push_mirror(&self, owner: &str, repo: &str, name: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/push_mirrors/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(name)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -156,8 +162,8 @@ impl super::Repo<'_> {
     pub async fn delete_tag_protection(&self, owner: &str, repo: &str, id: i32) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/tag_protections/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository");
@@ -172,7 +178,7 @@ impl super::Repo<'_> {
         repo: &str,
         body: &gitea_model::EditRepoOption,
     ) -> Result<gitea_model::Repository> {
-        let req = Request::patch(format!("/repos/{}/{}", encode::seg(owner), encode::seg(repo)))
+        let req = Request::patch(format!("/repos/{}/{}", encode::seg(owner)?, encode::seg(repo)?))
             .scope("write:repository")
             .json_body(body)?;
         self.client.json(req).await
@@ -189,8 +195,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::TagProtection> {
         let req = Request::patch(format!(
             "/repos/{}/{}/tag_protections/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository")
@@ -208,8 +214,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::Repository> {
         let req = Request::post(format!(
             "/repos/{}/{}/generate",
-            encode::seg(template_owner),
-            encode::seg(template_repo)
+            encode::seg(template_owner)?,
+            encode::seg(template_repo)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -219,7 +225,7 @@ impl super::Repo<'_> {
     ///
     /// `GET /repos/{owner}/{repo}` — needs the `read:repository` token scope.
     pub async fn get(&self, owner: &str, repo: &str) -> Result<gitea_model::Repository> {
-        let req = Request::get(format!("/repos/{}/{}", encode::seg(owner), encode::seg(repo)))
+        let req = Request::get(format!("/repos/{}/{}", encode::seg(owner)?, encode::seg(repo)?))
             .scope("read:repository");
         self.client.json(req).await
     }
@@ -236,9 +242,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/archive/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(archive)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(archive)?
             ))
             .scope("read:repository")
             .accept(Accept::Any),
@@ -269,9 +275,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/contents-ext/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::path_like(filepath)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::path_like(filepath)?
             ))
             .scope("read:repository"),
         );
@@ -290,9 +296,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/editorconfig/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::path_like(filepath)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::path_like(filepath)?
             ))
             .scope("read:repository"),
         );
@@ -311,8 +317,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/file-contents",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );
@@ -338,8 +344,8 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/file-contents",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("write:repository")
             .json_body(body)?,
@@ -360,8 +366,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::IssueConfig> {
         let req = Request::get(format!(
             "/repos/{}/{}/issue_config",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -376,8 +382,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<gitea_model::IssueTemplate>> {
         let req = Request::get(format!(
             "/repos/{}/{}/issue_templates",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         Ok(self
@@ -394,9 +400,12 @@ impl super::Repo<'_> {
         owner: &str,
         repo: &str,
     ) -> Result<::std::collections::BTreeMap<String, i64>> {
-        let req =
-            Request::get(format!("/repos/{}/{}/languages", encode::seg(owner), encode::seg(repo)))
-                .scope("read:repository");
+        let req = Request::get(format!(
+            "/repos/{}/{}/languages",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("read:repository");
         self.client.json(req).await
     }
     /// Get repo licenses
@@ -404,7 +413,7 @@ impl super::Repo<'_> {
     /// `GET /repos/{owner}/{repo}/licenses` — needs the `read:repository` token scope.
     pub async fn get_licenses(&self, owner: &str, repo: &str) -> Result<Vec<String>> {
         let req =
-            Request::get(format!("/repos/{}/{}/licenses", encode::seg(owner), encode::seg(repo)))
+            Request::get(format!("/repos/{}/{}/licenses", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("read:repository");
         Ok(self.client.json::<Option<Vec<String>>>(req).await?.unwrap_or_default())
     }
@@ -419,9 +428,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::PushMirror> {
         let req = Request::get(format!(
             "/repos/{}/{}/push_mirrors/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(name)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(name)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -437,8 +446,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::TagProtection> {
         let req = Request::get(format!(
             "/repos/{}/{}/tag_protections/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:repository");
@@ -461,18 +470,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListActivityFeedsQuery,
     ) -> ItemStream<gitea_model::Activity> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/activities/feeds",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repository's activity feeds
     ///
@@ -492,8 +499,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/activities/feeds",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -518,14 +525,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::ListForksQuery,
     ) -> ItemStream<gitea_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/forks", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!(
+                    "/repos/{}/{}/forks",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
+            ))
+        })
     }
     /// List a repository's forks
     ///
@@ -543,8 +552,12 @@ impl super::Repo<'_> {
     ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/forks", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
+                Request::get(format!(
+                    "/repos/{}/{}/forks",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
             ),
             paging,
         );
@@ -567,18 +580,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListPushMirrorsQuery,
     ) -> ItemStream<gitea_model::PushMirror> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/push_mirrors",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get all push mirrors of the repository
     ///
@@ -598,8 +609,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/push_mirrors",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -624,18 +635,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListStargazersQuery,
     ) -> ItemStream<gitea_model::User> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/stargazers",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repo's stargazers
     ///
@@ -655,8 +664,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/stargazers",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -682,19 +691,17 @@ impl super::Repo<'_> {
         sha: &str,
         query: &crate::query::RepoListStatusesQuery,
     ) -> ItemStream<gitea_model::CommitStatus> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/statuses/{}",
-                    encode::seg(owner),
-                    encode::seg(repo),
-                    encode::seg(sha)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
+                    encode::seg(sha)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get a commit's statuses
     ///
@@ -715,9 +722,9 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/statuses/{}",
-                    encode::seg(owner),
-                    encode::seg(repo),
-                    encode::seg(sha)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
+                    encode::seg(sha)?
                 ))
                 .scope("read:repository"),
             ),
@@ -735,8 +742,8 @@ impl super::Repo<'_> {
     ) -> Result<Vec<gitea_model::TagProtection>> {
         let req = Request::get(format!(
             "/repos/{}/{}/tag_protections",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         Ok(self
@@ -756,8 +763,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::MergeUpstreamResponse> {
         let req = Request::post(format!(
             "/repos/{}/{}/merge-upstream",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -779,8 +786,8 @@ impl super::Repo<'_> {
     pub async fn mirror_sync(&self, owner: &str, repo: &str) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/mirror-sync",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -795,8 +802,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::NewIssuePinsAllowed> {
         let req = Request::get(format!(
             "/repos/{}/{}/new_pin_allowed",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -807,8 +814,8 @@ impl super::Repo<'_> {
     pub async fn push_mirror_sync(&self, owner: &str, repo: &str) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/push_mirrors-sync",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository");
         self.client.empty(req).await
@@ -823,8 +830,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::Repository> {
         let req = Request::post(format!(
             "/repos/{}/{}/transfer/reject",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository");
         self.client.json(req).await
@@ -845,8 +852,8 @@ impl super::Repo<'_> {
     pub async fn signing_key(&self, owner: &str, repo: &str) -> Result<String> {
         let req = Request::get(format!(
             "/repos/{}/{}/signing-key.gpg",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository")
         .accept(Accept::Text);
@@ -858,8 +865,8 @@ impl super::Repo<'_> {
     pub async fn signing_key_ssh(&self, owner: &str, repo: &str) -> Result<String> {
         let req = Request::get(format!(
             "/repos/{}/{}/signing-key.pub",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository")
         .accept(Accept::Text);
@@ -882,14 +889,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoTrackedTimesQuery,
     ) -> ItemStream<gitea_model::TrackedTime> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/times", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!(
+                    "/repos/{}/{}/times",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
+            ))
+        })
     }
     /// List a repo's tracked times
     ///
@@ -907,8 +916,12 @@ impl super::Repo<'_> {
     ) -> Result<(Vec<gitea_model::TrackedTime>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/times", encode::seg(owner), encode::seg(repo)))
-                    .scope("read:repository"),
+                Request::get(format!(
+                    "/repos/{}/{}/times",
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
+                ))
+                .scope("read:repository"),
             ),
             paging,
         );
@@ -923,10 +936,13 @@ impl super::Repo<'_> {
         repo: &str,
         body: &gitea_model::TransferRepoOption,
     ) -> Result<gitea_model::Repository> {
-        let req =
-            Request::post(format!("/repos/{}/{}/transfer", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository")
-                .json_body(body)?;
+        let req = Request::post(format!(
+            "/repos/{}/{}/transfer",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository")
+        .json_body(body)?;
         self.client.json(req).await
     }
     /// Update avatar
@@ -939,7 +955,7 @@ impl super::Repo<'_> {
         body: &gitea_model::UpdateRepoAvatarOption,
     ) -> Result<()> {
         let req =
-            Request::post(format!("/repos/{}/{}/avatar", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/avatar", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:repository")
                 .json_body(body)?;
         self.client.empty(req).await
@@ -954,8 +970,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::IssueConfigValidation> {
         let req = Request::get(format!(
             "/repos/{}/{}/issue_config/validate",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("read:repository");
         self.client.json(req).await

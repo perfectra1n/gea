@@ -12,7 +12,7 @@ impl super::Org<'_> {
     ///
     /// `GET /orgs/{org}` — needs the `read:organization` token scope.
     pub async fn get(&self, org: &str) -> Result<gitea_model::Organization> {
-        let req = Request::get(format!("/orgs/{}", encode::seg(org))).scope("read:organization");
+        let req = Request::get(format!("/orgs/{}", encode::seg(org)?)).scope("read:organization");
         self.client.json(req).await
     }
     /// Get list of organizations
@@ -30,11 +30,9 @@ impl super::Org<'_> {
         &self,
         query: &crate::query::OrgGetAllQuery,
     ) -> ItemStream<gitea_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/orgs").scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/orgs").scope("read:organization")))
+        })
     }
     /// Get list of organizations
     ///
@@ -58,7 +56,7 @@ impl super::Org<'_> {
     ///
     /// `GET /orgs/{org}/hooks/{id}` — needs the `read:organization` token scope.
     pub async fn get_hook(&self, org: &str, id: i64) -> Result<gitea_model::Hook> {
-        let req = Request::get(format!("/orgs/{}/hooks/{}", encode::seg(org), id))
+        let req = Request::get(format!("/orgs/{}/hooks/{}", encode::seg(org)?, id))
             .scope("read:organization");
         self.client.json(req).await
     }
@@ -66,7 +64,7 @@ impl super::Org<'_> {
     ///
     /// `GET /orgs/{org}/labels/{id}` — needs the `read:organization` token scope.
     pub async fn get_label(&self, org: &str, id: i64) -> Result<gitea_model::Label> {
-        let req = Request::get(format!("/orgs/{}/labels/{}", encode::seg(org), id))
+        let req = Request::get(format!("/orgs/{}/labels/{}", encode::seg(org)?, id))
             .scope("read:organization");
         self.client.json(req).await
     }
@@ -80,8 +78,8 @@ impl super::Org<'_> {
     ) -> Result<gitea_model::ActionRunner> {
         let req = Request::get(format!(
             "/orgs/{}/actions/runners/{}",
-            encode::seg(org),
-            encode::seg(runner_id)
+            encode::seg(org)?,
+            encode::seg(runner_id)?
         ))
         .scope("read:organization");
         self.client.json(req).await
@@ -95,7 +93,7 @@ impl super::Org<'_> {
         query: &crate::query::GetOrgRunnersQuery,
     ) -> Result<gitea_model::ActionRunnersResponse> {
         let req = query.apply(
-            Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)))
+            Request::get(format!("/orgs/{}/actions/runners", encode::seg(org)?))
                 .scope("read:organization"),
         );
         self.client.json(req).await
@@ -110,8 +108,8 @@ impl super::Org<'_> {
     ) -> Result<gitea_model::ActionVariable> {
         let req = Request::get(format!(
             "/orgs/{}/actions/variables/{}",
-            encode::seg(org),
-            encode::seg(variablename)
+            encode::seg(org)?,
+            encode::seg(variablename)?
         ))
         .scope("read:organization");
         self.client.json(req).await
@@ -132,14 +130,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::GetOrgVariablesListQuery,
     ) -> ItemStream<gitea_model::ActionVariable> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get an org-level variables list
     ///
@@ -156,7 +152,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::ActionVariable>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)))
+                Request::get(format!("/orgs/{}/actions/variables", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -172,7 +168,7 @@ impl super::Org<'_> {
         query: &crate::query::GetOrgWorkflowJobsQuery,
     ) -> Result<gitea_model::ActionWorkflowJobsResponse> {
         let req = query.apply(
-            Request::get(format!("/orgs/{}/actions/jobs", encode::seg(org)))
+            Request::get(format!("/orgs/{}/actions/jobs", encode::seg(org)?))
                 .scope("read:organization"),
         );
         self.client.json(req).await
@@ -186,7 +182,7 @@ impl super::Org<'_> {
         query: &crate::query::GetOrgWorkflowRunsQuery,
     ) -> Result<gitea_model::ActionWorkflowRunsResponse> {
         let req = query.apply(
-            Request::get(format!("/orgs/{}/actions/runs", encode::seg(org)))
+            Request::get(format!("/orgs/{}/actions/runs", encode::seg(org)?))
                 .scope("read:organization"),
         );
         self.client.json(req).await
@@ -208,8 +204,8 @@ impl super::Org<'_> {
     ) -> Result<gitea_model::OrganizationPermissions> {
         let req = Request::get(format!(
             "/users/{}/orgs/{}/permissions",
-            encode::seg(username),
-            encode::seg(org)
+            encode::seg(username)?,
+            encode::seg(org)?
         ))
         .scope("read:organization");
         self.client.json(req).await

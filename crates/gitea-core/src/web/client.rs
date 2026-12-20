@@ -36,7 +36,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, ErrorKind, Result, local_failure};
 use crate::http::transport::{HttpRequest, OutBody, ReqwestTransport, TlsPolicy, Transport};
 
 /// One cookie to present. The value is secret: a session cookie is a bearer credential.
@@ -198,9 +198,7 @@ impl WebClient {
             // `Set-Cookie` a sign-in returns and the only signal that a session has lapsed.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| {
-                Error::new(ErrorKind::Usage(format!("could not initialise the web client: {e}")))
-            })?;
+            .map_err(|e| local_failure("could not initialise the web client", e))?;
         Ok(Self::with_transport(web_base, ReqwestTransport::from_client(inner)))
     }
 
@@ -226,24 +224,21 @@ impl WebClient {
 
     /// Resolve an instance-relative path against the web root.
     ///
-    /// Refuses anything that would leave the instance. A caller passes paths built from a
-    /// repository slug, and a slug is user input; without this, `-R '../../evil.example/x'`
-    /// would aim a session cookie at another host. The same reasoning as
-    /// [`crate::http::Client::web_bytes`]'s host check, applied before the request rather than
-    /// after.
+    /// Refuses anything that would leave the instance, by [`confine`](crate::http::confine()):
+    /// a caller passes paths built from a repository slug, and a slug is user input; without
+    /// this, `-R '../../evil.example/x'` on a subpath install would aim a session cookie at
+    /// another application on the host. `path` is always a path, never a URL: it is appended to
+    /// the web root, so `//evil.example/x` is a path on this instance too.
+    ///
+    /// # Errors
+    ///
+    /// A usage error for a path that leaves the web root once normalised.
     pub fn url_for(&self, path: &str) -> Result<String> {
-        let trimmed = path.trim_start_matches('/');
-        if trimmed.contains("://") || path.starts_with("//") {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "a web path must be relative to the instance, but {path} names a host"
-            ))));
-        }
-        if trimmed.split('/').any(|seg| seg == "..") {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "a web path may not climb out of the instance with `..`: {path}"
-            ))));
-        }
-        Ok(format!("{}/{trimmed}", self.web_base))
+        let base = url::Url::parse(&self.web_base).map_err(|e| {
+            Error::new(ErrorKind::Usage(format!("{} is not a usable host: {e}", self.web_base)))
+        })?;
+        let joined = format!("{}/{}", self.web_base, path.trim_start_matches('/'));
+        Ok(crate::http::confine(&joined, &base)?.into())
     }
 
     /// Send one request. No redirect is followed and no retry is made here; both are decisions
@@ -312,5 +307,42 @@ impl WebClient {
         let headers = resp.headers.clone();
         let body = resp.bytes().await?;
         Ok(WebResponse { status, headers, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::transport::{Canned, FakeTransport};
+
+    fn client(base: &str, t: &Arc<FakeTransport>) -> WebClient {
+        WebClient::with_transport(base, Arc::clone(t))
+    }
+
+    #[test]
+    fn a_path_resolves_under_the_web_root() {
+        let t = Arc::new(FakeTransport::new());
+        let c = client("https://h/gitea/", &t);
+        assert_eq!(c.url_for("/o/r/projects").unwrap(), "https://h/gitea/o/r/projects");
+        assert_eq!(c.url_for("o/r/projects?x=1").unwrap(), "https://h/gitea/o/r/projects?x=1");
+        assert_eq!(c.url_for("o/./r/../r").unwrap(), "https://h/gitea/o/r");
+        // Appended, never read as a URL: it names a path on this instance.
+        assert_eq!(c.url_for("//evil.example/x").unwrap(), "https://h/gitea/evil.example/x");
+    }
+
+    /// Bug this prevents: a path that climbs out of a subpath install in a spelling other than
+    /// a literal `..`, which the URL parser resolves all the same, so the session cookie went to
+    /// another application on the host.
+    #[tokio::test]
+    async fn a_path_that_climbs_out_of_a_subpath_is_refused_before_a_request() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::new(200)));
+        let c = client("https://h/gitea", &t);
+        for path in ["..\\..\\admin", "%2e%2e/admin", ".%2e/admin", ".\t./admin", "o/../../other"] {
+            let e = c.url_for(path).expect_err(path);
+            assert_eq!(e.exit_code(), 2, "{path}: {e}");
+            let sent = c.send(Method::GET, path, WebBody::None, &[]).await;
+            assert!(sent.is_err(), "{path}");
+        }
+        assert_eq!(t.call_count(), 0, "a refused path must never reach the network");
     }
 }

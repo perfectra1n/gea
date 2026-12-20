@@ -23,9 +23,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/compare/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(basehead)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(basehead)?
             ))
             .scope("read:repository"),
         );
@@ -42,8 +42,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::DeployKey> {
         let req = Request::post(format!(
             "/repos/{}/{}/keys/tokens",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -59,7 +59,7 @@ impl super::Repo<'_> {
         body: &gitea_model::CreateKeyOption,
     ) -> Result<gitea_model::DeployKey> {
         let req =
-            Request::post(format!("/repos/{}/{}/keys", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/keys", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:repository")
                 .json_body(body)?;
         self.client.json(req).await
@@ -70,8 +70,8 @@ impl super::Repo<'_> {
     pub async fn delete_key(&self, owner: &str, repo: &str, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/keys/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository");
@@ -89,10 +89,10 @@ impl super::Repo<'_> {
     ) -> Result<String> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/commits/{}.{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(sha),
-            encode::seg(diff_type)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(sha)?,
+            encode::seg(diff_type)?
         ))
         .scope("read:repository")
         .accept(Accept::Text);
@@ -115,18 +115,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoGetAllCommitsQuery,
     ) -> ItemStream<gitea_model::Commit> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/commits",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get a list of all commits from a repository
     ///
@@ -146,8 +144,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/commits",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -168,9 +166,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/commits/{}/status",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::path_like(r#ref)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::path_like(r#ref)?
             ))
             .scope("read:repository"),
         );
@@ -187,9 +185,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::PullRequest> {
         let req = Request::get(format!(
             "/repos/{}/{}/commits/{}/pull",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(sha)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(sha)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -205,8 +203,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::DeployKey> {
         let req = Request::get(format!(
             "/repos/{}/{}/keys/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:repository");
@@ -225,9 +223,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/git/notes/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(sha)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(sha)?
             ))
             .scope("read:repository"),
         );
@@ -247,9 +245,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/git/commits/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(sha)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(sha)?
             ))
             .scope("read:repository"),
         );
@@ -264,7 +262,7 @@ impl super::Repo<'_> {
         repo: &str,
     ) -> Result<Vec<gitea_model::Reference>> {
         let req =
-            Request::get(format!("/repos/{}/{}/git/refs", encode::seg(owner), encode::seg(repo)))
+            Request::get(format!("/repos/{}/{}/git/refs", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("read:repository");
         Ok(self.client.json::<Option<Vec<gitea_model::Reference>>>(req).await?.unwrap_or_default())
     }
@@ -279,9 +277,9 @@ impl super::Repo<'_> {
     ) -> Result<Vec<gitea_model::Reference>> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/refs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::path_like(r#ref)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::path_like(r#ref)?
         ))
         .scope("read:repository");
         Ok(self.client.json::<Option<Vec<gitea_model::Reference>>>(req).await?.unwrap_or_default())
@@ -303,14 +301,12 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListKeysQuery,
     ) -> ItemStream<gitea_model::DeployKey> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/repos/{}/{}/keys", encode::seg(owner), encode::seg(repo)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/repos/{}/{}/keys", encode::seg(owner)?, encode::seg(repo)?))
                     .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repository's keys
     ///
@@ -328,7 +324,7 @@ impl super::Repo<'_> {
     ) -> Result<(Vec<gitea_model::DeployKey>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/repos/{}/{}/keys", encode::seg(owner), encode::seg(repo)))
+                Request::get(format!("/repos/{}/{}/keys", encode::seg(owner)?, encode::seg(repo)?))
                     .scope("read:repository"),
             ),
             paging,
@@ -353,19 +349,17 @@ impl super::Repo<'_> {
         r#ref: &str,
         query: &crate::query::RepoListStatusesByRefQuery,
     ) -> ItemStream<gitea_model::CommitStatus> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/commits/{}/statuses",
-                    encode::seg(owner),
-                    encode::seg(repo),
-                    encode::path_like(r#ref)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
+                    encode::path_like(r#ref)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// Get a commit's statuses, by branch/tag/commit reference
     ///
@@ -386,9 +380,9 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/commits/{}/statuses",
-                    encode::seg(owner),
-                    encode::seg(repo),
-                    encode::path_like(r#ref)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
+                    encode::path_like(r#ref)?
                 ))
                 .scope("read:repository"),
             ),

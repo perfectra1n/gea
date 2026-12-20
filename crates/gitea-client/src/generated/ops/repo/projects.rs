@@ -22,8 +22,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/columns/{}/issues/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             column_id,
             issue_id
@@ -40,10 +40,13 @@ impl super::Repo<'_> {
         repo: &str,
         body: &gitea_model::CreateProjectOption,
     ) -> Result<gitea_model::Project> {
-        let req =
-            Request::post(format!("/repos/{}/{}/projects", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository")
-                .json_body(body)?;
+        let req = Request::post(format!(
+            "/repos/{}/{}/projects",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository")
+        .json_body(body)?;
         self.client.json(req).await
     }
     /// Create a column in a project
@@ -58,8 +61,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ProjectColumn> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/columns",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository")
@@ -72,8 +75,8 @@ impl super::Repo<'_> {
     pub async fn delete_project(&self, owner: &str, repo: &str, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/projects/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository");
@@ -92,8 +95,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/projects/{}/columns/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             column_id
         ))
@@ -112,8 +115,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::Project> {
         let req = Request::patch(format!(
             "/repos/{}/{}/projects/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository")
@@ -133,8 +136,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ProjectColumn> {
         let req = Request::patch(format!(
             "/repos/{}/{}/projects/{}/columns/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             column_id
         ))
@@ -153,8 +156,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::Project> {
         let req = Request::get(format!(
             "/repos/{}/{}/projects/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("read:repository");
@@ -172,8 +175,8 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::ProjectColumn> {
         let req = Request::get(format!(
             "/repos/{}/{}/projects/{}/columns/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             column_id
         ))
@@ -199,20 +202,18 @@ impl super::Repo<'_> {
         column_id: i64,
         query: &crate::query::RepoListProjectColumnIssuesQuery,
     ) -> ItemStream<gitea_model::Issue> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/projects/{}/columns/{}/issues",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     id,
                     column_id
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List the issues in a project column
     ///
@@ -234,8 +235,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/projects/{}/columns/{}/issues",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     id,
                     column_id
                 ))
@@ -263,19 +264,17 @@ impl super::Repo<'_> {
         id: i64,
         query: &crate::query::RepoListProjectColumnsQuery,
     ) -> ItemStream<gitea_model::ProjectColumn> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/projects/{}/columns",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     id
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a project's columns
     ///
@@ -296,8 +295,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/projects/{}/columns",
-                    encode::seg(owner),
-                    encode::seg(repo),
+                    encode::seg(owner)?,
+                    encode::seg(repo)?,
                     id
                 ))
                 .scope("read:repository"),
@@ -323,18 +322,16 @@ impl super::Repo<'_> {
         repo: &str,
         query: &crate::query::RepoListProjectsQuery,
     ) -> ItemStream<gitea_model::Project> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/projects",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a repository's projects
     ///
@@ -354,8 +351,8 @@ impl super::Repo<'_> {
             query.apply(
                 Request::get(format!(
                     "/repos/{}/{}/projects",
-                    encode::seg(owner),
-                    encode::seg(repo)
+                    encode::seg(owner)?,
+                    encode::seg(repo)?
                 ))
                 .scope("read:repository"),
             ),
@@ -376,8 +373,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/columns/move",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id
         ))
         .scope("write:repository")
@@ -397,8 +394,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/issues/{}/move",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             issue_id
         ))
@@ -419,8 +416,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/projects/{}/columns/{}/issues/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             column_id,
             issue_id
@@ -440,8 +437,8 @@ impl super::Repo<'_> {
     ) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/projects/{}/columns/{}/default",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             id,
             column_id
         ))

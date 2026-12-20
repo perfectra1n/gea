@@ -32,8 +32,8 @@ impl<'a> Run<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs/{}/artifacts",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 run
             ))
             .scope("read:repository"),
@@ -52,8 +52,8 @@ impl<'a> Run<'a> {
     ) -> Result<gitea_model::ActionWorkflowRun> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}/attempts/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run,
             attempt
         ))
@@ -74,8 +74,8 @@ impl<'a> Run<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs/{}/attempts/{}/jobs",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 run,
                 attempt
             ))
@@ -89,8 +89,8 @@ impl<'a> Run<'a> {
     pub async fn delete(&self, owner: &str, repo: &str, run: i32) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/actions/runs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("write:repository");
@@ -109,8 +109,8 @@ impl<'a> Run<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs/{}/jobs",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 run
             ))
             .scope("read:repository"),
@@ -129,8 +129,8 @@ impl<'a> Run<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/actions/runs",
-                encode::seg(owner),
-                encode::seg(repo)
+                encode::seg(owner)?,
+                encode::seg(repo)?
             ))
             .scope("read:repository"),
         );
@@ -147,8 +147,8 @@ impl<'a> Run<'a> {
     ) -> Result<gitea_model::ActionWorkflowRun> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/rerun",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("write:repository");
@@ -160,8 +160,8 @@ impl<'a> Run<'a> {
     pub async fn rerun_failed(&self, owner: &str, repo: &str, run: i32) -> Result<()> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/rerun-failed-jobs",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("write:repository");
@@ -179,8 +179,8 @@ impl<'a> Run<'a> {
     ) -> Result<gitea_model::ActionWorkflowJob> {
         let req = Request::post(format!(
             "/repos/{}/{}/actions/runs/{}/jobs/{}/rerun",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run,
             job_id
         ))
@@ -198,8 +198,8 @@ impl<'a> Run<'a> {
     ) -> Result<gitea_model::ActionWorkflowRun> {
         let req = Request::get(format!(
             "/repos/{}/{}/actions/runs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             run
         ))
         .scope("read:repository");

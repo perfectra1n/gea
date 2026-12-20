@@ -25,7 +25,7 @@ use std::io::{BufRead, Write};
 use clap::Args as ClapArgs;
 use gitea_core::ErrorKind;
 use gitea_core::Result;
-use gitea_core::config::HostKey;
+use gitea_core::error::TlsProblem;
 use gitea_core::http::TlsPolicy;
 
 use super::common::{self, Setup};
@@ -132,11 +132,14 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
 
+    // Every saved host on git's `host=` is a candidate, a root install among them, so a host
+    // that matches nothing here is not saved. One saved under two names is answered with nothing,
+    // and the reason goes to stderr, where the user sees why git is asking for a password.
     let key = match setup.hosts.match_prefix(host, path) {
-        Some((entry, _)) => entry.name.clone(),
-        None => {
-            let parsed = HostKey::parse(host).ok()?;
-            setup.hosts.get(&parsed).map(|e| e.name.clone())?
+        Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
+        Err(e) => {
+            common::warn(&e);
+            return None;
         }
     };
     let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
@@ -166,7 +169,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             ) {
                 Ok(fresh) => common::Credential::Oauth(Box::new(fresh)),
                 Err(e) => {
-                    warn_refresh_failed(&e.kind);
+                    warn_refresh_failed(&e);
                     credential
                 }
             }
@@ -194,17 +197,19 @@ const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the
 /// Say once per helper process, on one line, why the session was not renewed. git reads the
 /// helper's stderr straight to the user, in the middle of its own output, so a multi-line
 /// diagnosis — or the same one per request — would bury the push it interrupts.
-fn warn_refresh_failed(kind: &ErrorKind) {
+fn warn_refresh_failed(e: &gitea_core::Error) {
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(kind)));
+    SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e)));
 }
 
-fn refresh_failed_line(kind: &ErrorKind) -> String {
-    match kind {
-        ErrorKind::Tls { .. } => CERTIFICATE_LIMIT.to_owned(),
-        other => format!(
+fn refresh_failed_line(e: &gitea_core::Error) -> String {
+    match e.kind() {
+        ErrorKind::Tls {
+            problem: TlsProblem::UntrustedIssuer | TlsProblem::Certificate, ..
+        } => CERTIFICATE_LIMIT.to_owned(),
+        _ => format!(
             "warning: could not renew the OAuth session ({}); git gets the old token",
-            gitea_core::error::render::headline(other)
+            gitea_core::error::render::error_headline(e)
         ),
     }
 }
@@ -221,20 +226,27 @@ mod tests {
         let tls = ErrorKind::Tls {
             host: "git.example.org".into(),
             cause: "UnknownIssuer".into(),
-            looks_like_private_ca: true,
+            problem: TlsProblem::UntrustedIssuer,
         };
-        assert_eq!(refresh_failed_line(&tls), CERTIFICATE_LIMIT);
+        assert_eq!(refresh_failed_line(&tls.into()), CERTIFICATE_LIMIT);
+        // A handshake the two ends cannot agree on is no certificate's fault.
+        let handshake = ErrorKind::Tls {
+            host: "git.example.org".into(),
+            cause: "received fatal alert: ProtocolVersion".into(),
+            problem: TlsProblem::Handshake,
+        };
+        assert!(!refresh_failed_line(&handshake.into()).contains("certificate"));
         assert!(!CERTIFICATE_LIMIT.contains('\n'), "one line");
     }
 
     /// Any other failure is one line too, naming the cause.
     #[test]
     fn a_refresh_failure_is_one_line() {
-        let line = refresh_failed_line(&ErrorKind::OauthRefreshFailed {
+        let line = refresh_failed_line(&gitea_core::Error::new(ErrorKind::OauthRefreshFailed {
             host: "git.example.org".into(),
             login: "ada".into(),
             reason: Some("invalid_grant".into()),
-        });
+        }));
         assert!(!line.contains('\n'), "{line}");
         assert!(line.contains("old token"), "{line}");
     }

@@ -34,13 +34,17 @@ use std::io::Write;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_core::types::RepoSlug;
+use gitea_core::config::HostKey;
+use gitea_core::error::Resource;
+use gitea_core::http::redact;
 use gitea_core::types::ids::{CommentId, IssueIndex};
+use gitea_core::types::{OnInstance, RepoSlug, written_as_url};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 
 use super::common;
 use super::diff::sanitize;
+use crate::args::{PrRef, PrSelector};
 use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -62,7 +66,7 @@ or the id of any comment in the thread, to `gea pr reply` and `gea pr resolve`.
 pub struct ThreadsArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Only threads nobody has resolved
     #[arg(long, conflicts_with = "resolved")]
@@ -81,7 +85,7 @@ pub fn run_threads(globals: &GlobalOpts, args: &ThreadsArgs) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         let threads: Vec<Thread> = load(&api, &found.slug, found.index())
             .await?
             .into_iter()
@@ -130,6 +134,7 @@ both. The reply joins that comment's thread. With --resolve, the thread is resol
   gea pr reply https://git.example.org/o/r/pulls/42#issuecomment-123 -F reply.md")]
 pub struct ReplyArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
+    // As typed: a comment URL is read from the text itself, and only the masked form is kept.
     #[arg(value_name = "PR")]
     pub pr: Option<String>,
 
@@ -151,13 +156,19 @@ pub fn run_reply(globals: &GlobalOpts, args: &ReplyArgs) -> Result<()> {
         return Ok(());
     }
     crate::runtime::block_on(async move {
-        let (selector, targets) = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
-        let [target] = targets.as_slice() else {
-            return Err(support::usage("a reply answers one comment; pass --to once"));
-        };
+        let named = targets(args.pr.as_deref(), args.to.as_slice(), "--to")?;
+        // Settled from the command line alone, so before a host is looked for: with none set
+        // up, this is still the answer.
+        let one = || support::usage("a reply answers one comment; pass --to once");
+        if named.refs.len() != 1 {
+            return Err(one());
+        }
         let rt = Runtime::new(globals)?;
+        let checked = named.on(rt.host())?;
+        let [target] = checked.refs.as_slice() else { return Err(one()) };
+        checked.in_repo(&rt, globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
 
         let supplied = args.body.resolve(&rt, "")?;
         let body = match supplied.into_text() {
@@ -216,6 +227,7 @@ a comment URL. A comment URL may also be given in place of the pull request.
   gea pr resolve https://git.example.org/o/r/pulls/42#issuecomment-123")]
 pub struct ResolveArgs {
     /// Pull request number, URL, or branch, or a comment URL. Defaults to the branch you are on
+    // As typed: a comment URL is read from the text itself, and only the masked form is kept.
     #[arg(value_name = "PR")]
     pub pr: Option<String>,
 
@@ -245,10 +257,13 @@ pub fn run_unresolve(globals: &GlobalOpts, args: &UnresolveArgs) -> Result<()> {
 
 fn resolve_all(globals: &GlobalOpts, args: &ResolveArgs, resolve: bool) -> Result<()> {
     crate::runtime::block_on(async move {
-        let (selector, targets) = targets(args.pr.as_deref(), &args.comments, "--comment")?;
+        let named = targets(args.pr.as_deref(), &args.comments, "--comment")?;
         let rt = Runtime::new(globals)?;
+        let checked = named.on(rt.host())?;
+        checked.in_repo(&rt, globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, selector.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, checked.selector.as_ref()).await?;
+        let targets = checked.refs;
         let threads = load(&api, &found.slug, found.index()).await?;
 
         // Every id is checked before anything is written, so a typo in the third id does not leave
@@ -293,8 +308,11 @@ async fn set_resolved(
     Ok(())
 }
 
+/// The id is the comment's alone, a name the headline can show as one; the pull request it was
+/// looked for on is the hint.
 fn not_a_thread(id: CommentId, found: &common::Found) -> Error {
-    support::not_found("review comment", format!("{id} on #{}", found.pr.number), &found.slug)
+    support::not_found(Resource::ReviewComment, id, &found.slug)
+        .with_hint(format!("no review thread on #{} holds comment {id}", found.pr.number))
 }
 
 // ---------------------------------------------------------------------------------- the grouping
@@ -385,45 +403,64 @@ pub(crate) fn location(comment: &PullReviewComment) -> String {
 pub(crate) struct CommentRef {
     pub id: CommentId,
     /// The pull request URL the comment URL was under, without its fragment.
-    pub pr_url: Option<String>,
+    pub pr_url: Option<PrSelector>,
 }
 
 impl CommentRef {
-    /// `123`, `#123`, or `https://host/o/r/pulls/42#issuecomment-123`.
+    /// `123`, `#123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative,
+    /// `//host/…`).
     pub fn parse(raw: &str) -> Result<Self> {
-        if raw.contains("://") {
+        if written_as_url(raw) {
             let (pr_url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
             let id = fragment.strip_prefix("issuecomment-").and_then(|n| n.parse().ok());
-            return match (id, common::parse_url(pr_url)) {
-                (Some(id), Some(_)) => Ok(Self { id, pr_url: Some(pr_url.to_owned()) }),
+            let Ok(pr) = pr_url.parse::<PrSelector>();
+            return match (id, pr.named()) {
+                (Some(id), PrRef::Url { .. }) => Ok(Self { id, pr_url: Some(pr) }),
                 _ => Err(support::usage(format!(
-                    "{raw:?} is not a review comment URL; expected one ending in \
-                     /pulls/<n>#issuecomment-<id>"
+                    "{:?} is not a review comment URL; expected one ending in \
+                     /pulls/<n>#issuecomment-<id>",
+                    redact::typed(raw)
                 ))),
             };
         }
-        raw.parse()
-            .map(|id| Self { id, pr_url: None })
-            .map_err(|_| support::usage(format!("{raw:?} is not a comment id or a comment URL")))
+        raw.parse().map(|id| Self { id, pr_url: None }).map_err(|_| {
+            support::usage(format!("{:?} is not a comment id or a comment URL", redact::typed(raw)))
+        })
     }
 }
 
-/// The pull request selector for `common::find`, and the comments, from the positional and the
-/// comment flags.
+/// The instance, repository and number a pull request URL names, once its instance is checked
+/// against `host`; `None` for a selector that is not a URL.
+fn url_of(selector: &PrSelector, host: &HostKey) -> Result<Option<OnInstance<IssueIndex>>> {
+    match selector.named() {
+        PrRef::Url(url) => url.clone().on(host).map(Some),
+        PrRef::Number(_) | PrRef::Branch(_) => Ok(None),
+    }
+}
+
+/// The pull request and the comments a command was given, read but not yet checked against the
+/// instance the command talks to: [`Named::on`] does that.
+#[derive(Debug)]
+pub(crate) struct Named {
+    selector: Option<PrSelector>,
+    refs: Vec<CommentRef>,
+}
+
+/// The pull request selector and the comments from the positional and the comment flags, as
+/// written: [`Named::on`] then checks that they are on this instance and name one pull request.
 ///
 /// A comment URL in the pull request's slot is taken apart into both, because it is what people
-/// paste. Everything that names the pull request must agree. Two comment URLs on different pull
-/// requests, or a URL against a different number, are refused rather than letting one silently
-/// win. A *branch* next to a comment URL is refused outright: telling whether they agree would
-/// take a lookup, and passing both is never needed.
-pub(crate) fn targets(
-    positional: Option<&str>,
-    flagged: &[String],
-    flag: &str,
-) -> Result<(Option<String>, Vec<CommentRef>)> {
+/// paste. It is read from `positional` as typed, not from a selector's masked text: masking a
+/// `?token=…` in the query takes the `#issuecomment-` anchor after it along with the value. Read
+/// before the command connects anywhere, so a malformed comment is a usage error whatever the
+/// configuration.
+pub(crate) fn targets(positional: Option<&str>, flagged: &[String], flag: &str) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
-    let mut selector = positional.map(str::to_owned);
-    if let Some(raw) = positional.filter(|p| p.contains("://") && p.contains("#issuecomment-")) {
+    let mut selector = positional.map(|raw| {
+        let Ok(selector) = raw.parse::<PrSelector>();
+        selector
+    });
+    if let Some(raw) = positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
         let named = CommentRef::parse(raw)?;
         selector.clone_from(&named.pr_url);
         refs.insert(0, named);
@@ -433,27 +470,105 @@ pub(crate) fn targets(
             "name the comment with {flag}, or pass a comment URL; `gea pr threads` lists the ids"
         )));
     }
+    Ok(Named { selector, refs })
+}
 
-    let mut urls = refs.iter().filter_map(|r| r.pr_url.as_deref()).map(common::parse_url);
-    let Some(first) = urls.next() else { return Ok((selector, refs)) };
-    if urls.any(|u| u != first) {
-        return Err(support::usage("the comment URLs are on different pull requests"));
+/// The pull request and the comments, checked against the instance: what [`Named::on`] answers.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    /// The pull request selector for `common::find`.
+    pub selector: Option<PrSelector>,
+    /// The comments, in the order given.
+    pub refs: Vec<CommentRef>,
+    /// The repository a comment URL names when the pull request was given by number, which
+    /// [`Checked::in_repo`] holds against the repository the number is resolved in.
+    comment_repo: Option<(RepoSlug, IssueIndex)>,
+}
+
+impl Checked {
+    /// A usage error unless the comment URLs, when the pull request was given by number, are in
+    /// the repository the number is resolved in: the one the command works on (`-R` or the
+    /// checkout), which need not be the URL's. The number agrees with the URL's, but the comment
+    /// ids would then be looked up, and written to, on a different pull request. Needs no
+    /// request, so it is called before the pull request is looked up.
+    pub(crate) fn in_repo(&self, rt: &Runtime, globals: &GlobalOpts) -> Result<()> {
+        match &self.comment_repo {
+            Some(_) => self.in_slug(&rt.repo(globals)?.slug),
+            None => Ok(()),
+        }
     }
-    let Some(chosen) = selector.as_deref() else {
-        let url = refs.iter().find_map(|r| r.pr_url.clone());
-        return Ok((url, refs));
-    };
-    let agrees = match (common::parse_url(chosen), chosen.parse::<IssueIndex>()) {
-        (Some(pr), _) => Some(pr) == first,
-        (None, Ok(index)) => first.as_ref().is_some_and(|(_, i)| *i == index),
-        (None, Err(_)) => false,
-    };
-    if !agrees {
-        return Err(support::usage(format!(
-            "{chosen} and the comment URL name different pull requests; pass one of them"
-        )));
+
+    /// [`Checked::in_repo`], for a number resolved in `here`.
+    fn in_slug(&self, here: &RepoSlug) -> Result<()> {
+        match &self.comment_repo {
+            Some((slug, index)) if !slug.same_repo(here) => Err(support::usage(format!(
+                "the comment URL is on {slug}#{index}, but pull request #{index} is looked up \
+                 in {here}; pass the comment URL alone, or -R {slug}"
+            ))),
+            Some(_) | None => Ok(()),
+        }
     }
-    Ok((selector, refs))
+}
+
+impl Named {
+    /// The pull request selector for `common::find`, and the comments, once every URL among
+    /// them is checked against `host` and they all name one pull request.
+    ///
+    /// Every URL, the selector's and each comment's, must be on `host`: a comment URL on another
+    /// instance is refused as a pull request URL there is, rather than its id looked up on this
+    /// one. Everything that names the pull request must agree. Two comment URLs on different
+    /// pull requests, or a URL against a different number, are refused rather than letting one
+    /// silently win. A *branch* next to a comment URL is refused outright: telling whether they
+    /// agree would take a lookup, and passing both is never needed.
+    ///
+    /// A number next to a comment URL is held to the URL's repository too, by
+    /// [`Checked::in_repo`] before the number is looked up.
+    pub(crate) fn on(self, host: &HostKey) -> Result<Checked> {
+        let Self { selector, refs } = self;
+        let mut urls = Vec::new();
+        for url in refs.iter().filter_map(|r| r.pr_url.as_ref()) {
+            urls.push(url_of(url, host)?);
+        }
+        let chosen = match selector.as_ref() {
+            Some(chosen) => Some((chosen, url_of(chosen, host)?)),
+            None => None,
+        };
+
+        // One pull request: the same instance, compared as host keys, and the same repository,
+        // compared as Gitea compares them (`Them/Proj` is `them/proj`).
+        let same =
+            |a: &Option<OnInstance<IssueIndex>>, b: &Option<OnInstance<IssueIndex>>| match (a, b) {
+                (Some(a), Some(b)) => {
+                    a.host == b.host && a.slug.same_repo(&b.slug) && a.page == b.page
+                }
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+        let Some((first, rest)) = urls.split_first() else {
+            return Ok(Checked { selector, refs, comment_repo: None });
+        };
+        if rest.iter().any(|u| !same(u, first)) {
+            return Err(support::usage("the comment URLs are on different pull requests"));
+        }
+        let Some((chosen, checked)) = chosen else {
+            let url = refs.iter().find_map(|r| r.pr_url.clone());
+            return Ok(Checked { selector: url, refs, comment_repo: None });
+        };
+        let (agrees, comment_repo) = match chosen.named() {
+            PrRef::Url(_) => (same(&checked, first), None),
+            PrRef::Number(index) => (
+                first.as_ref().is_some_and(|u| u.page == *index),
+                first.as_ref().map(|u| (u.slug.clone(), u.page)),
+            ),
+            PrRef::Branch(_) => (false, None),
+        };
+        if !agrees {
+            return Err(support::usage(format!(
+                "{chosen} and the comment URL name different pull requests; pass one of them"
+            )));
+        }
+        Ok(Checked { selector, refs, comment_repo })
+    }
 }
 
 // ------------------------------------------------------------------------------------- rendering
@@ -519,6 +634,22 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::transport::Canned;
+
+    /// Bug this prevents: the headline quoting prose as if it were a name, `there is no review
+    /// comment "7 on #12"`. The id is the comment's; the pull request is the hint.
+    #[test]
+    fn a_comment_that_starts_no_thread_is_named_by_its_id() {
+        let found = common::Found {
+            slug: RepoSlug::new("o", "r"),
+            pr: gitea_model::PullRequest { number: IssueIndex::new(12), ..Default::default() },
+        };
+        let e = not_a_thread(CommentId::new(7), &found);
+        let gitea_core::ErrorKind::ResourceNotFound { id, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(id, "7");
+        let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!text.contains('"'), "{text}");
+        assert!(text.contains("no review thread on #12 holds comment 7"), "{text}");
+    }
 
     fn comment(
         id: i64,
@@ -594,14 +725,91 @@ mod tests {
         );
         let url = CommentRef::parse("https://git.example.org/o/r/pulls/42#issuecomment-7").unwrap();
         assert_eq!(url.id, CommentId::new(7));
-        assert_eq!(url.pr_url.as_deref(), Some("https://git.example.org/o/r/pulls/42"));
+        assert_eq!(
+            url.pr_url.as_ref().map(PrSelector::as_str),
+            Some("https://git.example.org/o/r/pulls/42")
+        );
         for bad in ["abc", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"] {
             assert_eq!(CommentRef::parse(bad).unwrap_err().exit_code(), 2, "{bad}");
         }
     }
 
+    /// A scheme-relative comment URL is a comment URL, as it is a pull request URL everywhere
+    /// else, in either slot.
+    #[test]
+    fn a_scheme_relative_comment_url_is_a_comment_url() {
+        let url = "//h/o/r/pulls/42#issuecomment-7";
+        let parsed = CommentRef::parse(url).unwrap();
+        assert_eq!(parsed.id, CommentId::new(7));
+        assert_eq!(parsed.pr_url.as_ref().map(PrSelector::as_str), Some("//h/o/r/pulls/42"));
+        let (pr, refs) = on(Some(url), &[], "--to").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("//h/o/r/pulls/42"), vec![7]));
+    }
+
+    /// Bug this prevents: a comment URL whose query carries a secret (`?token=…`) not read as a
+    /// comment URL in the pull request's slot. The slot was read from the masked text, where
+    /// masking the query's value had swallowed the `#issuecomment-` anchor after it.
+    #[test]
+    fn a_comment_url_with_a_secret_query_is_read_from_what_was_typed() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":1,"html_url":"https://forge.test/o/r/pulls/1"}"#;
+        let fake = Arc::new(testing::on(
+            testing::on(
+                FakeTransport::new().fallback(Canned::json(200, "[]")),
+                "GET",
+                "/api/v1/repos/o/r/pulls/1",
+                Canned::json(200, pr),
+            ),
+            "POST",
+            "/api/v1/repos/o/r/pulls/1/comments/2/replies",
+            Canned::json(200, r#"{"id":3,"html_url":"https://forge.test/o/r/pulls/1"}"#),
+        ));
+        let url = "https://forge.test/o/r/pulls/1?token=abc#issuecomment-2";
+        testing::run_argv(&["pr", "reply", url, "-b", "hi"], fake.clone(), testing::checkout)
+            .expect("a reply to comment 2");
+        let posted = testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/1/comments/2/replies");
+        assert_eq!(posted.len(), 1, "{:?}", fake.calls());
+    }
+
+    /// Bug this prevents: a refused comment echoing the password of the URL it was typed as.
+    #[test]
+    fn a_refused_comment_is_quoted_masked() {
+        for bad in [
+            "https://user:pass@h/o/r/pulls/42",
+            "https://user:pass@h/o/r/issues/1#issuecomment-2",
+            "user:pass@h/o/r/pulls/1#issuecomment-2",
+            " //user:pass@h/o/r/pulls/1#issuecomment-x",
+        ] {
+            let e = CommentRef::parse(bad).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{bad}: {e}");
+            assert!(!e.to_string().contains("pass"), "{bad}: {e}");
+            assert!(e.to_string().contains("<redacted>@h/o/r"), "{bad}: {e}");
+        }
+    }
+
     fn ids(refs: &[CommentRef]) -> Vec<i64> {
         refs.iter().map(|r| r.id.get()).collect()
+    }
+
+    fn typed(pr: Option<&PrSelector>) -> Option<&str> {
+        pr.map(PrSelector::as_str)
+    }
+
+    /// [`targets`], checked against `h`, the instance the tests' URLs are on.
+    fn on(
+        positional: Option<&str>,
+        flagged: &[String],
+        flag: &str,
+    ) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
+        let checked =
+            targets(positional, flagged, flag)?.on(&HostKey::parse("h").expect("a host"))?;
+        Ok((checked.selector, checked.refs))
     }
 
     fn strings(words: &[&str]) -> Vec<String> {
@@ -612,11 +820,11 @@ mod tests {
     /// a flag.
     #[test]
     fn the_pull_request_is_the_positional_and_the_comment_a_flag() {
-        let (pr, refs) = targets(Some("42"), &strings(&["123", "130"]), "--comment").unwrap();
-        assert_eq!((pr.as_deref(), ids(&refs)), (Some("42"), vec![123, 130]));
-        let (pr, refs) = targets(None, &strings(&["123"]), "--to").unwrap();
+        let (pr, refs) = on(Some("42"), &strings(&["123", "130"]), "--comment").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("42"), vec![123, 130]));
+        let (pr, refs) = on(None, &strings(&["123"]), "--to").unwrap();
         assert_eq!((pr, ids(&refs)), (None, vec![123]));
-        let e = targets(Some("42"), &[], "--to").unwrap_err();
+        let e = on(Some("42"), &[], "--to").unwrap_err();
         assert!(e.to_string().contains("--to"), "{e}");
     }
 
@@ -624,12 +832,12 @@ mod tests {
     #[test]
     fn a_comment_url_names_the_pull_request_and_the_comment() {
         let url = "https://h/o/r/pulls/1#issuecomment-2";
-        let (pr, refs) = targets(Some(url), &[], "--to").unwrap();
-        assert_eq!((pr.as_deref(), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2]));
-        let (pr, refs) = targets(None, &strings(&[url, "5"]), "--comment").unwrap();
-        assert_eq!((pr.as_deref(), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2, 5]));
-        let (pr, _) = targets(Some("1"), &strings(&[url]), "--comment").unwrap();
-        assert_eq!(pr.as_deref(), Some("1"), "a number that agrees with the URL stands");
+        let (pr, refs) = on(Some(url), &[], "--to").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2]));
+        let (pr, refs) = on(None, &strings(&[url, "5"]), "--comment").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/1"), vec![2, 5]));
+        let (pr, _) = on(Some("1"), &strings(&[url]), "--comment").unwrap();
+        assert_eq!(typed(pr.as_ref()), Some("1"), "a number that agrees with the URL stands");
     }
 
     /// Two names for the pull request that disagree must not quietly pick one.
@@ -637,10 +845,109 @@ mod tests {
     fn disagreeing_names_for_the_pull_request_are_refused() {
         let one = "https://h/o/r/pulls/1#issuecomment-2";
         let three = "https://h/o/r/pulls/3#issuecomment-4";
-        assert!(targets(None, &strings(&[one, three]), "--comment").is_err());
-        assert!(targets(Some("9"), &strings(&[one]), "--comment").is_err());
-        assert!(targets(Some(one), &strings(&[three]), "--comment").is_err());
-        assert!(targets(Some("my-branch"), &strings(&[one]), "--comment").is_err());
+        assert!(on(None, &strings(&[one, three]), "--comment").is_err());
+        assert!(on(Some("9"), &strings(&[one]), "--comment").is_err());
+        assert!(on(Some(one), &strings(&[three]), "--comment").is_err());
+        assert!(on(Some("my-branch"), &strings(&[one]), "--comment").is_err());
+    }
+
+    /// Bug this prevents: one pull request refused as two because its URLs spelled the owner or
+    /// the repository in different case, which Gitea ignores.
+    #[test]
+    fn urls_naming_one_pull_request_in_different_case_agree() {
+        let lower = "https://h/them/proj/pulls/1#issuecomment-2";
+        let upper = "https://h/Them/PROJ/pulls/1#issuecomment-3";
+        let (_, refs) = on(None, &strings(&[lower, upper]), "--comment").unwrap();
+        assert_eq!(ids(&refs), vec![2, 3]);
+        let (pr, _) = on(Some("https://h/THEM/proj/pulls/1"), &strings(&[lower]), "--to").unwrap();
+        assert_eq!(typed(pr.as_ref()), Some("https://h/THEM/proj/pulls/1"));
+    }
+
+    /// Bug this prevents: a comment URL on another instance taken for a comment on this one. The
+    /// selector's instance was checked and the comments' were not, so a comment id from
+    /// `other.example` was resolved, or replied to, on this instance's same-named pull request.
+    #[test]
+    fn a_comment_url_on_another_instance_is_refused_wherever_it_is() {
+        let here = "https://h/o/r/pulls/1#issuecomment-2";
+        for other in [
+            "https://other.example/o/r/pulls/1#issuecomment-3",
+            "https://h:3000/o/r/pulls/1#issuecomment-3",
+            "https://h/sub/o/r/pulls/1#issuecomment-3",
+        ] {
+            for (pr, flagged) in [
+                (None, vec![other]),
+                (Some("1"), vec![other]),
+                (None, vec![here, other]),
+                (Some(here), vec![other]),
+                (Some(other), vec![]),
+                (Some(other), vec!["5"]),
+            ] {
+                let e = on(pr, &strings(&flagged), "--comment").unwrap_err();
+                assert_eq!(e.exit_code(), 2, "{other}: {e}");
+                assert!(e.to_string().contains("add --host"), "{other} {flagged:?}: {e}");
+            }
+        }
+        // The same instance, spelled with its default port and another letter case, is this one.
+        let same = "https://H:443/o/r/pulls/1#issuecomment-3";
+        let (_, refs) = on(None, &strings(&[here, same]), "--comment").unwrap();
+        assert_eq!(ids(&refs), vec![2, 3]);
+    }
+
+    /// Bug this prevents: `pr resolve 1 --comment <URL>` with the URL on `them/proj` and the
+    /// checkout (or `-R`) on `o/r`. The numbers agree, so the pair passed, and the comment id was
+    /// looked up, and resolved, on `o/r`'s pull request 1. It is refused before any write.
+    #[test]
+    fn a_number_next_to_a_comment_url_must_resolve_in_the_urls_repository() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let url = "https://h/them/proj/pulls/1#issuecomment-2";
+        let checked = targets(Some("1"), &strings(&[url]), "--comment")
+            .and_then(|n| n.on(&HostKey::parse("h").expect("a host")))
+            .expect("the numbers agree");
+        let e = checked.in_slug(&RepoSlug::new("o", "r")).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("-R them/proj"), "{e}");
+        checked
+            .in_slug(&RepoSlug::new("Them", "PROJ"))
+            .expect("the same repository, as Gitea compares");
+
+        let pr = r#"{"number":1,"html_url":"https://forge.test/o/r/pulls/1"}"#;
+        for argv in [
+            &[
+                "pr",
+                "resolve",
+                "1",
+                "--comment",
+                "https://forge.test/them/proj/pulls/1#issuecomment-2",
+            ][..],
+            &[
+                "pr",
+                "reply",
+                "1",
+                "--to",
+                "https://forge.test/them/proj/pulls/1#issuecomment-2",
+                "-b",
+                "hi",
+            ][..],
+        ] {
+            let fake = Arc::new(testing::on(
+                FakeTransport::new().fallback(Canned::json(200, "[]")),
+                "GET",
+                "/api/v1/repos/o/r/pulls/1",
+                Canned::json(200, pr),
+            ));
+            let e = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("-R them/proj"), "{argv:?}: {e}");
+            // The repository a number resolves in is known without asking the server, so the
+            // refusal costs no request at all.
+            assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
+        }
     }
 
     /// Bug this prevents: `-e` losing the first line of a reply, which an editor session splits

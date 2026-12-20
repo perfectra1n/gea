@@ -36,7 +36,8 @@ use std::collections::BTreeMap;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::dry_run::shell_word;
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::ContentsResponse;
 use serde_json::Value;
@@ -265,7 +266,10 @@ async fn view(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ViewArgs) ->
         (
             "dispatch".to_owned(),
             if parsed.dispatchable() {
-                format!("yes: `gea workflow run {}`", entry.name)
+                format!(
+                    "yes: `{}`",
+                    rt.repo(globals)?.command(&format!("workflow run {}", shell_word(&entry.name)))
+                )
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
             },
@@ -321,7 +325,7 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
 
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
-        None => default_ref(rt, api, &slug).await?,
+        None => support::resolve::current_or_default_branch(rt.git(), api, &slug).await?,
     };
 
     let body = gitea_model::CreateActionWorkflowDispatch {
@@ -334,13 +338,16 @@ async fn dispatch(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &RunArgs)
         rt,
         globals,
         Fields::Op("ActionsDispatchWorkflow"),
-        serde_json::to_value(&started).map_err(encode_failed)?,
+        support::to_value(&started)?,
         vec![
             ("workflow".to_owned(), filename.clone()),
             ("ref".to_owned(), git_ref),
             ("run".to_owned(), started.workflow_run_id.to_string()),
             ("url".to_owned(), started.html_url.clone()),
-            ("next".to_owned(), format!("gea run watch {}", started.workflow_run_id)),
+            (
+                "next".to_owned(),
+                rt.repo(globals)?.command(&format!("run watch {}", started.workflow_run_id)),
+            ),
         ],
     )
 }
@@ -576,7 +583,7 @@ async fn discover(
                 entries.into_iter().filter(|e| e.r#type == "file" && is_workflow_file(&e.name)),
             ),
             // A repository without `.github/workflows` is the normal case, not a failure.
-            Err(e) if is_not_found(&e) => {}
+            Err(e) if e.is_not_found() => {}
             Err(e) => first_error = first_error.or(Some(e)),
         }
     }
@@ -624,9 +631,10 @@ async fn resolve_file(
         return Ok(hit.clone());
     }
     Err(Error::new(ErrorKind::ResourceNotFound {
-        kind: "workflow",
+        kind: Resource::Workflow,
         id: given.to_owned(),
-        slug: Some(slug.to_string()),
+        slug: Some(slug.clone()),
+        org: None,
         // Discovered locally: there was no server reply to quote.
         server_message: None,
     }))
@@ -686,14 +694,6 @@ async fn read_all(
     .await
 }
 
-/// The ref to dispatch on: the checked-out branch, else the repository's default branch.
-async fn default_ref(rt: &Runtime, api: &Api, slug: &RepoSlug) -> Result<String> {
-    if let Ok(Some(branch)) = rt.git().current_branch() {
-        return Ok(branch);
-    }
-    Ok(api.repo().get(&slug.owner, &slug.name).await?.default_branch)
-}
-
 /// Each workflow's `state` from the Actions listing, keyed by file name (which is what Gitea uses
 /// as a workflow's id).
 ///
@@ -733,22 +733,11 @@ fn join(values: &[String]) -> String {
     if values.is_empty() { "-".to_owned() } else { values.join(", ") }
 }
 
-fn is_not_found(e: &Error) -> bool {
-    matches!(e.kind(), ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. })
-}
-
 fn read_input(source: &str) -> Result<Vec<u8>> {
     if source == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| support::usage(format!("--input -: could not read stdin: {e}")))?;
-        return Ok(buf);
+        return support::read_stdin_bytes("--input -", &mut std::io::stdin());
     }
     std::fs::read(source).map_err(|e| support::usage(format!("--input {source}: {e}")))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
 }
 
 #[cfg(test)]

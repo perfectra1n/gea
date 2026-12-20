@@ -24,14 +24,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListActionsSecretsQuery,
     ) -> ItemStream<gitea_model::Secret> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's actions secrets
     ///
@@ -48,7 +46,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Secret>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)))
+                Request::get(format!("/orgs/{}/actions/secrets", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -71,14 +69,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListActivityFeedsQuery,
     ) -> ItemStream<gitea_model::Activity> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's activity feeds
     ///
@@ -95,7 +91,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Activity>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)))
+                Request::get(format!("/orgs/{}/activities/feeds", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -117,11 +113,9 @@ impl super::Org<'_> {
         &self,
         query: &crate::query::OrgListCurrentUserOrgsQuery,
     ) -> ItemStream<gitea_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/user/orgs").scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/user/orgs").scope("read:organization")))
+        })
     }
     /// List the current user's organizations
     ///
@@ -157,14 +151,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListHooksQuery,
     ) -> ItemStream<gitea_model::Hook> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/hooks", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/hooks", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's webhooks
     ///
@@ -181,7 +173,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Hook>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/hooks", encode::seg(org)))
+                Request::get(format!("/orgs/{}/hooks", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -204,14 +196,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListLabelsQuery,
     ) -> ItemStream<gitea_model::Label> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/labels", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/labels", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's labels
     ///
@@ -228,7 +218,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Label>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/labels", encode::seg(org)))
+                Request::get(format!("/orgs/{}/labels", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -251,14 +241,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListMembersQuery,
     ) -> ItemStream<gitea_model::User> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/members", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/members", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's members
     ///
@@ -275,7 +263,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/members", encode::seg(org)))
+                Request::get(format!("/orgs/{}/members", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -298,14 +286,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListPublicMembersQuery,
     ) -> ItemStream<gitea_model::User> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/public_members", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/public_members", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's public members
     ///
@@ -322,7 +308,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/public_members", encode::seg(org)))
+                Request::get(format!("/orgs/{}/public_members", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -345,14 +331,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListReposQuery,
     ) -> ItemStream<gitea_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/repos", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/repos", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's repos
     ///
@@ -369,7 +353,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Repository>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/repos", encode::seg(org)))
+                Request::get(format!("/orgs/{}/repos", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -392,13 +376,11 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamActivityFeedsQuery,
     ) -> ItemStream<gitea_model::Activity> {
-        let req = crate::stream_request(
-            query.apply(
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
                 Request::get(format!("/teams/{}/activities/feeds", id)).scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a team's activity feeds
     ///
@@ -425,7 +407,7 @@ impl super::Org<'_> {
     ///
     /// `GET /teams/{id}/members/{username}` — needs the `read:organization` token scope.
     pub async fn list_team_member(&self, id: i64, username: &str) -> Result<gitea_model::User> {
-        let req = Request::get(format!("/teams/{}/members/{}", id, encode::seg(username)))
+        let req = Request::get(format!("/teams/{}/members/{}", id, encode::seg(username)?))
             .scope("read:organization");
         self.client.json(req).await
     }
@@ -445,11 +427,10 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamMembersQuery,
     ) -> ItemStream<gitea_model::User> {
-        let req = crate::stream_request(
-            query.apply(Request::get(format!("/teams/{}/members", id)).scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query
+                .apply(Request::get(format!("/teams/{}/members", id)).scope("read:organization")))
+        })
     }
     /// List a team's members
     ///
@@ -479,9 +460,13 @@ impl super::Org<'_> {
         org: &str,
         repo: &str,
     ) -> Result<gitea_model::Repository> {
-        let req =
-            Request::get(format!("/teams/{}/repos/{}/{}", id, encode::seg(org), encode::seg(repo)))
-                .scope("read:organization");
+        let req = Request::get(format!(
+            "/teams/{}/repos/{}/{}",
+            id,
+            encode::seg(org)?,
+            encode::seg(repo)?
+        ))
+        .scope("read:organization");
         self.client.json(req).await
     }
     /// List a team's repos
@@ -500,11 +485,9 @@ impl super::Org<'_> {
         id: i64,
         query: &crate::query::OrgListTeamReposQuery,
     ) -> ItemStream<gitea_model::Repository> {
-        let req = crate::stream_request(
-            query.apply(Request::get(format!("/teams/{}/repos", id)).scope("read:organization")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get(format!("/teams/{}/repos", id)).scope("read:organization")))
+        })
     }
     /// List a team's repos
     ///
@@ -541,14 +524,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrgListTeamsQuery,
     ) -> ItemStream<gitea_model::Team> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/teams", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/teams", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List an organization's teams
     ///
@@ -565,7 +546,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Team>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/teams", encode::seg(org)))
+                Request::get(format!("/orgs/{}/teams", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -588,14 +569,12 @@ impl super::Org<'_> {
         username: &str,
         query: &crate::query::OrgListUserOrgsQuery,
     ) -> ItemStream<gitea_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/users/{}/orgs", encode::seg(username)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/users/{}/orgs", encode::seg(username)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List a user's organizations
     ///
@@ -612,7 +591,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::Organization>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/users/{}/orgs", encode::seg(username)))
+                Request::get(format!("/users/{}/orgs", encode::seg(username)?))
                     .scope("read:organization"),
             ),
             paging,

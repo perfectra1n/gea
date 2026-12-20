@@ -17,10 +17,13 @@ impl super::Repo<'_> {
         repo: &str,
         body: &gitea_model::ChangeFilesOptions,
     ) -> Result<gitea_model::FilesResponse> {
-        let req =
-            Request::post(format!("/repos/{}/{}/contents", encode::seg(owner), encode::seg(repo)))
-                .scope("write:repository")
-                .json_body(body)?;
+        let req = Request::post(format!(
+            "/repos/{}/{}/contents",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:repository")
+        .json_body(body)?;
         self.client.json(req).await
     }
     /// Create a file in a repository
@@ -35,9 +38,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::FileResponse> {
         let req = Request::post(format!(
             "/repos/{}/{}/contents/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::path_like(filepath)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::path_like(filepath)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -55,9 +58,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::FileDeleteResponse> {
         let req = Request::delete(format!(
             "/repos/{}/{}/contents/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::path_like(filepath)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::path_like(filepath)?
         ))
         .scope("write:repository")
         .json_body(body)?;
@@ -78,9 +81,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/contents/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::path_like(filepath)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::path_like(filepath)?
             ))
             .scope("read:repository"),
         );
@@ -97,7 +100,7 @@ impl super::Repo<'_> {
         query: &crate::query::RepoGetContentsListQuery,
     ) -> Result<Vec<gitea_model::ContentsResponse>> {
         let req = query.apply(
-            Request::get(format!("/repos/{}/{}/contents", encode::seg(owner), encode::seg(repo)))
+            Request::get(format!("/repos/{}/{}/contents", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("read:repository"),
         );
         Ok(self
@@ -119,9 +122,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/raw/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::path_like(filepath)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::path_like(filepath)?
             ))
             .scope("read:repository")
             .accept(Accept::Any),
@@ -141,9 +144,9 @@ impl super::Repo<'_> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/media/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::path_like(filepath)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::path_like(filepath)?
             ))
             .scope("read:repository")
             .accept(Accept::Any),
@@ -162,9 +165,9 @@ impl super::Repo<'_> {
     ) -> Result<gitea_model::FileResponse> {
         let req = Request::put(format!(
             "/repos/{}/{}/contents/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::path_like(filepath)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::path_like(filepath)?
         ))
         .scope("write:repository")
         .json_body(body)?;

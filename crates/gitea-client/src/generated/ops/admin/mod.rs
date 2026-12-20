@@ -27,7 +27,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &gitea_model::UserBadgeOption,
     ) -> Result<()> {
-        let req = Request::post(format!("/admin/users/{}/badges", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/badges", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.empty(req).await
@@ -36,9 +36,12 @@ impl<'a> Admin<'a> {
     ///
     /// `POST /admin/unadopted/{owner}/{repo}` — needs the `write:admin` token scope.
     pub async fn adopt_repository(&self, owner: &str, repo: &str) -> Result<()> {
-        let req =
-            Request::post(format!("/admin/unadopted/{}/{}", encode::seg(owner), encode::seg(repo)))
-                .scope("write:admin");
+        let req = Request::post(format!(
+            "/admin/unadopted/{}/{}",
+            encode::seg(owner)?,
+            encode::seg(repo)?
+        ))
+        .scope("write:admin");
         self.client.empty(req).await
     }
     /// Create a hook
@@ -59,7 +62,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &gitea_model::CreateOrgOption,
     ) -> Result<gitea_model::Organization> {
-        let req = Request::post(format!("/admin/users/{}/orgs", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/orgs", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -72,7 +75,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &gitea_model::CreateKeyOption,
     ) -> Result<gitea_model::PublicKey> {
-        let req = Request::post(format!("/admin/users/{}/keys", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/keys", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -85,7 +88,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &gitea_model::CreateRepoOption,
     ) -> Result<gitea_model::Repository> {
-        let req = Request::post(format!("/admin/users/{}/repos", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/repos", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -122,11 +125,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminCronListQuery,
     ) -> ItemStream<gitea_model::Cron> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/cron").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/cron").scope("read:admin")))
+        })
     }
     /// List cron tasks
     ///
@@ -150,14 +151,14 @@ impl<'a> Admin<'a> {
     ///
     /// `POST /admin/cron/{task}` — needs the `write:admin` token scope.
     pub async fn cron_run(&self, task: &str) -> Result<()> {
-        let req = Request::post(format!("/admin/cron/{}", encode::seg(task))).scope("write:admin");
+        let req = Request::post(format!("/admin/cron/{}", encode::seg(task)?)).scope("write:admin");
         self.client.empty(req).await
     }
     /// Delete a global runner
     ///
     /// `DELETE /admin/actions/runners/{runner_id}` — needs the `write:admin` token scope.
     pub async fn delete_admin_runner(&self, runner_id: &str) -> Result<()> {
-        let req = Request::delete(format!("/admin/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::delete(format!("/admin/actions/runners/{}", encode::seg(runner_id)?))
             .scope("write:admin");
         self.client.empty(req).await
     }
@@ -174,8 +175,8 @@ impl<'a> Admin<'a> {
     pub async fn delete_unadopted_repository(&self, owner: &str, repo: &str) -> Result<()> {
         let req = Request::delete(format!(
             "/admin/unadopted/{}/{}",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:admin");
         self.client.empty(req).await
@@ -189,7 +190,8 @@ impl<'a> Admin<'a> {
         query: &crate::query::AdminDeleteUserQuery,
     ) -> Result<()> {
         let req = query.apply(
-            Request::delete(format!("/admin/users/{}", encode::seg(username))).scope("write:admin"),
+            Request::delete(format!("/admin/users/{}", encode::seg(username)?))
+                .scope("write:admin"),
         );
         self.client.empty(req).await
     }
@@ -201,7 +203,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &gitea_model::UserBadgeOption,
     ) -> Result<()> {
-        let req = Request::delete(format!("/admin/users/{}/badges", encode::seg(username)))
+        let req = Request::delete(format!("/admin/users/{}/badges", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.empty(req).await
@@ -210,7 +212,7 @@ impl<'a> Admin<'a> {
     ///
     /// `DELETE /admin/users/{username}/keys/{id}` — needs the `write:admin` token scope.
     pub async fn delete_user_public_key(&self, username: &str, id: i64) -> Result<()> {
-        let req = Request::delete(format!("/admin/users/{}/keys/{}", encode::seg(username), id))
+        let req = Request::delete(format!("/admin/users/{}/keys/{}", encode::seg(username)?, id))
             .scope("write:admin");
         self.client.empty(req).await
     }
@@ -234,7 +236,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &gitea_model::EditUserOption,
     ) -> Result<gitea_model::User> {
-        let req = Request::patch(format!("/admin/users/{}", encode::seg(username)))
+        let req = Request::patch(format!("/admin/users/{}", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await
@@ -243,7 +245,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/actions/runners/{runner_id}` — needs the `read:admin` token scope.
     pub async fn get_admin_runner(&self, runner_id: &str) -> Result<gitea_model::ActionRunner> {
-        let req = Request::get(format!("/admin/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::get(format!("/admin/actions/runners/{}", encode::seg(runner_id)?))
             .scope("read:admin");
         self.client.json(req).await
     }
@@ -272,11 +274,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminGetAllEmailsQuery,
     ) -> ItemStream<gitea_model::Email> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/emails").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/emails").scope("read:admin")))
+        })
     }
     /// List all emails
     ///
@@ -311,11 +311,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminGetAllOrgsQuery,
     ) -> ItemStream<gitea_model::Organization> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/orgs").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/orgs").scope("read:admin")))
+        })
     }
     /// List all organizations
     ///
@@ -377,11 +375,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminListHooksQuery,
     ) -> ItemStream<gitea_model::Hook> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/hooks").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/hooks").scope("read:admin")))
+        })
     }
     /// List system's webhooks
     ///
@@ -416,11 +412,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminListPackagesQuery,
     ) -> ItemStream<gitea_model::Package> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/packages").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/packages").scope("read:admin")))
+        })
     }
     /// List all packages
     ///
@@ -444,7 +438,7 @@ impl<'a> Admin<'a> {
     ///
     /// `GET /admin/users/{username}/badges` — needs the `read:admin` token scope.
     pub async fn list_user_badges(&self, username: &str) -> Result<Vec<gitea_model::Badge>> {
-        let req = Request::get(format!("/admin/users/{}/badges", encode::seg(username)))
+        let req = Request::get(format!("/admin/users/{}/badges", encode::seg(username)?))
             .scope("read:admin");
         Ok(self.client.json::<Option<Vec<gitea_model::Badge>>>(req).await?.unwrap_or_default())
     }
@@ -456,7 +450,7 @@ impl<'a> Admin<'a> {
         username: &str,
         body: &gitea_model::RenameUserOption,
     ) -> Result<()> {
-        let req = Request::post(format!("/admin/users/{}/rename", encode::seg(username)))
+        let req = Request::post(format!("/admin/users/{}/rename", encode::seg(username)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.empty(req).await
@@ -476,11 +470,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminSearchEmailsQuery,
     ) -> ItemStream<gitea_model::Email> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/emails/search").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/emails/search").scope("read:admin")))
+        })
     }
     /// Search all emails
     ///
@@ -515,11 +507,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminSearchUsersQuery,
     ) -> ItemStream<gitea_model::User> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/users").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/users").scope("read:admin")))
+        })
     }
     /// Search users according filter conditions
     ///
@@ -554,11 +544,9 @@ impl<'a> Admin<'a> {
         &self,
         query: &crate::query::AdminUnadoptedListQuery,
     ) -> ItemStream<String> {
-        let req = crate::stream_request(
-            query.apply(Request::get("/admin/unadopted").scope("read:admin")),
-            "page",
-        );
-        self.client.items(req)
+        crate::items(self.client, "page", || {
+            Ok(query.apply(Request::get("/admin/unadopted").scope("read:admin")))
+        })
     }
     /// List unadopted repositories
     ///
@@ -586,7 +574,7 @@ impl<'a> Admin<'a> {
         runner_id: &str,
         body: &gitea_model::EditActionRunnerOption,
     ) -> Result<gitea_model::ActionRunner> {
-        let req = Request::patch(format!("/admin/actions/runners/{}", encode::seg(runner_id)))
+        let req = Request::patch(format!("/admin/actions/runners/{}", encode::seg(runner_id)?))
             .scope("write:admin")
             .json_body(body)?;
         self.client.json(req).await

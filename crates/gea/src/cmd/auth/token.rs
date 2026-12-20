@@ -37,10 +37,10 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut creds = setup.credentials(Some(&key));
     let token = creds.token(&mut setup.hosts, &key, &login)?;
     for kind in creds.take_warnings() {
-        common::warn(&kind);
+        common::warn(&gitea_core::Error::new(kind));
     }
     if let Err(e) = setup.hosts.save_if_dirty() {
-        common::warn(&e.kind);
+        common::warn(&e);
     }
 
     let Some(token) = token else {

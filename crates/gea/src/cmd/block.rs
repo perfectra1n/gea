@@ -18,6 +18,7 @@ use gitea_client::gitea_model::User;
 use gitea_core::error::Result;
 use gitea_core::http::Paging;
 
+use crate::args::UserArg;
 use crate::cmd::support::{self, Emit, Json};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
@@ -52,7 +53,7 @@ pub struct Scope {
 pub struct Who {
     /// The account to block or unblock
     #[arg(value_name = "USER")]
-    pub user: String,
+    pub user: UserArg,
 
     #[command(flatten)]
     pub scope: Scope,
@@ -87,38 +88,39 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         match &args.command {
             Cmd::List(scope) => list(&api, scope.org.as_deref(), globals, &mut emit).await,
             Cmd::Add(b) => {
-                block(&api, &b.who, b.note.as_deref()).await?;
-                let w = &b.who;
-                emit.done(&format!("blocked {} {}", w.user, whose(w.scope.org.as_deref())));
+                let user = b.who.user.resolve(&api).await?;
+                block(&api, &user, &b.who.scope, b.note.as_deref()).await?;
+                emit.done(&format!("blocked {user} {}", whose(b.who.scope.org.as_deref())));
                 Ok(())
             }
             Cmd::Remove(w) => {
+                let user = w.user.resolve(&api).await?;
                 match &w.scope.org {
-                    Some(org) => api.org().organization_unblock_user(org, &w.user).await?,
-                    None => api.user().unblock_user(&w.user).await?,
+                    Some(org) => api.org().organization_unblock_user(org, &user).await?,
+                    None => api.user().unblock_user(&user).await?,
                 }
-                emit.done(&format!("unblocked {} {}", w.user, whose(w.scope.org.as_deref())));
+                emit.done(&format!("unblocked {user} {}", whose(w.scope.org.as_deref())));
                 Ok(())
             }
         }
     })
 }
 
-async fn block(api: &Api, w: &Who, note: Option<&str>) -> Result<()> {
-    match &w.scope.org {
+async fn block(api: &Api, user: &str, scope: &Scope, note: Option<&str>) -> Result<()> {
+    match &scope.org {
         Some(org) => {
             let mut q = gitea_client::query::OrganizationBlockUserQuery::default();
             if let Some(n) = note {
                 q = q.with_note(n);
             }
-            api.org().organization_block_user(org, &w.user, &q).await
+            api.org().organization_block_user(org, user, &q).await
         }
         None => {
             let mut q = gitea_client::query::UserBlockUserQuery::default();
             if let Some(n) = note {
                 q = q.with_note(n);
             }
-            api.user().block_user(&w.user, &q).await
+            api.user().block_user(user, &q).await
         }
     }
 }
@@ -200,11 +202,11 @@ mod tests {
         ));
         let api = testing::api(fake.clone());
 
-        let me = Who { user: "mallory".into(), scope: Scope { org: None } };
-        let acme = Who { user: "mallory".into(), scope: Scope { org: Some("acme".into()) } };
-        block(&api, &me, Some("spam")).await.unwrap();
+        let mine = Scope { org: None };
+        let acme = Scope { org: Some("acme".into()) };
+        block(&api, "mallory", &mine, Some("spam")).await.unwrap();
         api.user().unblock_user("mallory").await.unwrap();
-        block(&api, &acme, None).await.unwrap();
+        block(&api, "mallory", &acme, None).await.unwrap();
         api.org().organization_unblock_user("acme", "mallory").await.unwrap();
 
         let seen: Vec<String> = fake

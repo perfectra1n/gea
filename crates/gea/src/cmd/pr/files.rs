@@ -12,6 +12,7 @@ use gitea_model::ChangedFile;
 
 use super::common;
 use super::diff::sanitize;
+use crate::args::PrSelector;
 use crate::cmd::support;
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -32,7 +33,7 @@ Filenames are escaped for safe terminal display.
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
-    pub pr: Option<String>,
+    pub pr: Option<PrSelector>,
 
     /// Maximum number of files. The long form is the global `--limit`
     #[arg(short = 'L', value_name = "N")]
@@ -51,7 +52,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
         let api = support::api(&rt);
-        let found = common::find(&rt, globals, &api, args.pr.as_deref()).await?;
+        let found = common::find(&rt, globals, &api, args.pr.as_ref()).await?;
         // A file list is not a 30-row resource: a large pull request touching 400 files should show
         // all of them, so the default cap is the pull request's own `changed_files` when we know it.
         let limit = args

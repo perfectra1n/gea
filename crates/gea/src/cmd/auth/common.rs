@@ -19,7 +19,7 @@
 
 use gitea_core::config::secrets::{CredentialStore, Token};
 use gitea_core::config::{Config, Credentials, Env, HostEntry, HostKey, Hosts};
-use gitea_core::error::{ErrorKind, Result, TokenSource};
+use gitea_core::error::{Result, TokenSource};
 use gitea_core::http::{Auth, Client, Credentials as HttpCredentials, TlsPolicy};
 use gitea_core::oauth::StoredOauth;
 
@@ -45,12 +45,22 @@ impl Setup {
             let (config, hosts) = crate::runtime::testing::config()?;
             return Ok(Self { config, hosts });
         }
-        let config = Config::load(env())?;
+        let config = Self::load_config()?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
         for kind in hosts.take_warnings() {
-            warn(&kind);
+            warn(&gitea_core::Error::new(kind));
         }
         Ok(Self { config, hosts })
+    }
+
+    /// `config.toml` alone, for a command that has no use for `hosts.toml`: one that does not
+    /// load (not TOML, an instance saved twice) is then no reason for it to fail.
+    pub fn load_config() -> Result<Config> {
+        #[cfg(test)]
+        if crate::runtime::testing::active() {
+            return crate::runtime::testing::config().map(|(config, _)| config);
+        }
+        Config::load(env())
     }
 
     /// A fresh [`Credentials`] honouring the stored `credential_store` preference for `host`.
@@ -61,8 +71,8 @@ impl Setup {
 }
 
 /// Report a survivable problem on stderr, keeping the remedy the renderer attaches to it.
-pub fn warn(kind: &ErrorKind) {
-    crate::exit::warn(kind, crate::runtime::diagnostic_color());
+pub fn warn(warning: &gitea_core::Error) {
+    crate::exit::warn(warning, crate::runtime::diagnostic_color());
 }
 
 // ------------------------------------------------------------------------------ token check

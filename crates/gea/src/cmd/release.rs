@@ -19,18 +19,21 @@
 //! There is no API route that returns an asset's bytes:
 //! `GET /repos/{o}/{r}/releases/{id}/assets/{attachment_id}` answers with JSON metadata.
 //! Downloads therefore go to `Attachment.browser_download_url`, which is under the instance's
-//! *web* root. See [`web_get`] for how that is reached, and for what should replace it.
+//! *web* root. See [`web_get`] for how that is reached.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
-use gitea_core::error::{Error, ErrorKind, Result};
-use gitea_core::http::{Accept, Part, Progress, Request};
+use gitea_core::error::{Error, Result};
+use gitea_core::http::{Part, Progress};
 use gitea_core::types::ids::ReleaseId;
+use gitea_core::types::sha::abbreviate;
+use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::{Attachment, Release};
 
+use crate::args::YesArg;
 use crate::cmd::issue::shared::{self, BodyFlags, Cx, Out, ReleasePatch};
 use crate::cmd::support;
 use crate::global::GlobalOpts;
@@ -193,9 +196,8 @@ pub struct DeleteArgs {
     #[arg(long)]
     pub cleanup_tag: bool,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -273,9 +275,8 @@ pub struct DeleteAssetArgs {
     #[arg(value_name = "NAME")]
     pub name: String,
 
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -369,6 +370,19 @@ fn kind(r: &Release) -> &'static str {
 
 // -------------------------------------------------------------------------------- create
 
+/// `--verify-tag` found no such tag: say how to get one, on the 404 itself, which stays a
+/// not-found (exit 5) with its request.
+fn unverified_tag(e: Error, slug: Option<&RepoSlug>, tag: &str) -> Error {
+    if !e.is_not_found() {
+        return e;
+    }
+    e.with_hint(format!(
+        "--verify-tag: {} has no tag {tag:?}; push the tag first, or drop --verify-tag to have \
+         Gitea create it from --target",
+        slug.map(ToString::to_string).unwrap_or_default(),
+    ))
+}
+
 async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
     // Every asset is checked before the release exists. Creating a release and *then* failing on
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
@@ -381,19 +395,11 @@ async fn create(cx: &Cx, a: &CreateArgs) -> Result<()> {
         // gh's `--verify-tag`: refuse rather than create the tag. Gitea creates a tag from
         // `target_commitish` silently, which in a release pipeline is how you get `v1.0.0`
         // pointing at whatever the default branch happened to be.
-        cx.api.repo().get_tag(cx.owner()?, cx.name()?, &a.tag).await.map_err(|e| {
-            match &*e.kind {
-                ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. } => {
-                    support::usage(format!(
-                        "--verify-tag: {} has no tag {:?}; push the tag first, or drop \
-                         --verify-tag to have Gitea create it from --target",
-                        cx.repo().map(|s| s.to_string()).unwrap_or_default(),
-                        a.tag
-                    ))
-                }
-                _ => e,
-            }
-        })?;
+        cx.api
+            .repo()
+            .get_tag(cx.owner()?, cx.name()?, &a.tag)
+            .await
+            .map_err(|e| unverified_tag(e, cx.repo().ok(), &a.tag))?;
     }
 
     let mut notes =
@@ -479,7 +485,7 @@ async fn generate_notes(cx: &Cx, tag: &str) -> Result<String> {
             .as_ref()
             .map(|c| c.message.lines().next().unwrap_or_default().to_owned())
             .unwrap_or_default();
-        let short: String = commit.sha.chars().take(7).collect();
+        let short = abbreviate(&commit.sha, CommitSha::SHORT);
         notes.push_str(&format!("- {subject} ({short})\n"));
     }
     if compare.commits.is_empty() {
@@ -577,7 +583,7 @@ async fn delete(cx: &Cx, a: &DeleteArgs) -> Result<()> {
             release.assets.len(),
             cx.repo()?
         ),
-        a.yes,
+        a.yes.given(),
     )?;
     cx.api.repo().delete_release(cx.owner()?, cx.name()?, release.id.get()).await?;
     if a.cleanup_tag {
@@ -595,7 +601,7 @@ async fn delete_asset(cx: &Cx, a: &DeleteAssetArgs) -> Result<()> {
     let asset = shared::asset_by_name(&release, &a.name)
         .ok_or_else(|| unknown_asset(&release, &a.name))?
         .clone();
-    cx.confirm(&format!("Delete asset {:?} from {}", asset.name, release.tag_name), a.yes)?;
+    cx.confirm(&format!("Delete asset {:?} from {}", asset.name, release.tag_name), a.yes.given())?;
     cx.api
         .repo()
         .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get())
@@ -954,31 +960,17 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
 /// GET an absolute URL under the instance's **web** root rather than its API root.
 ///
 /// Release assets have no API route that returns bytes — `GET /releases/{id}/assets/{id}` answers
-/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`. `Client` builds
-/// every URL as `api_base + path`, and `api_base` is exactly `web_base + "/api/v1"`, so the path
-/// is prefixed with `/../..` to climb back out: URL parsing removes dot segments (RFC 3986
-/// §5.2.4), and `https://host/api/v1/../../owner/repo/releases/download/v1/x.tgz` is sent as
-/// `https://host/owner/repo/releases/download/v1/x.tgz` — with the same credentials, retry policy
-/// and error classification as every other request, which is the reason not to reach for a bare
-/// HTTP client here.
+/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`, through
+/// [`Client::web_bytes`](gitea_core::http::Client::web_bytes): the same credentials, retry policy
+/// and error classification as every other request.
 ///
-/// **This is a workaround.** `gitea-core` should grow a `Client::web_bytes(&str)`; it is
-/// reported alongside this change.
-///
-/// A URL that is not under the web root is refused rather than followed. Gitea supports
-/// *external* attachments whose URL points anywhere, and following one would make the server able
-/// to aim an authenticated client at a host of its choosing.
+/// A URL that is not under the web root is refused rather than followed (see
+/// [`gitea_core::http::confine()`]). Gitea supports *external* attachments whose URL points
+/// anywhere, and following one would make the server able to aim an authenticated client at a
+/// host of its choosing.
 async fn web_get(cx: &Cx, url: &str) -> Result<(String, gitea_core::http::ByteStream)> {
-    let base = cx.api.client().web_base();
-    let rest = url.strip_prefix(base).ok_or_else(|| {
-        support::usage(format!(
-            "{url} is outside {base}. Download this external attachment separately; gea will not send your token to another host."
-        ))
-    })?;
-    let rest = if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
-    let req = Request::get(format!("/../..{rest}")).accept(Accept::Any);
-    cx.trace(&format!("GET {base}{rest}"));
-    let (mime, body) = cx.api.client().bytes(req).await?;
+    cx.trace(&format!("GET {}", gitea_core::http::redact::url(url)));
+    let (mime, body) = cx.api.client().web_bytes(url).await?;
     Ok((mime.as_str().to_owned(), body))
 }
 
@@ -1042,9 +1034,9 @@ fn human_size(bytes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::Canned;
     use gitea_core::http::{Auth, Client, FakeTransport, RetryPolicy};
-    use gitea_core::types::RepoSlug;
     use std::sync::{Arc, Mutex};
 
     macro_rules! method {
@@ -1107,6 +1099,61 @@ mod tests {
             .await
             .unwrap();
         insta::assert_snapshot!("view_human", text(&buf));
+    }
+
+    /// Bug this prevents: a missing tag reported without its request. Re-pointing the 404 at
+    /// the release the user named rebuilt the error from scratch, which dropped the `request:`
+    /// line and the status along with the classifier's work.
+    #[tokio::test]
+    async fn a_missing_release_names_the_tag_and_keeps_the_request() {
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v9",
+                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                )
+                .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let globals = GlobalOpts::default();
+        let cx = cx(fake, &buf, &globals, Term::piped());
+        let e = view(&cx, &ViewArgs { target: TagArgs { tag: "v9".to_owned() }, web: false })
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 5);
+        let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
+            panic!("expected ResourceNotFound, got {:?}", e.kind());
+        };
+        assert_eq!((*kind, id.as_str()), (gitea_core::error::Resource::Release, "v9"));
+        assert_eq!(e.ctx.status, Some(404));
+        assert_eq!(e.ctx.path.as_deref(), Some("/api/v1/repos/perf3ct/gea/releases/tags/v9"));
+    }
+
+    /// Bug this prevents: `--verify-tag` turning the server's 404 into a usage error (exit 2),
+    /// so a script testing for "not found" (5) missed it, and the request line was lost.
+    #[test]
+    fn an_unverified_tag_stays_a_not_found_and_says_how_to_fix_it() {
+        let e = Error::new(ErrorKind::ResourceNotFound {
+            kind: gitea_core::error::Resource::Tag,
+            id: "v9".into(),
+            slug: Some(RepoSlug::new("perf3ct", "gea")),
+            org: None,
+            server_message: None,
+        })
+        .with_ctx(gitea_core::error::RequestCtx { status: Some(404), ..Default::default() });
+        let e = unverified_tag(e, Some(&RepoSlug::new("perf3ct", "gea")), "v9");
+        assert_eq!(e.exit_code(), 5);
+        assert_eq!(e.ctx.status, Some(404));
+        let msg = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(msg.contains("perf3ct/gea has no tag \"v9\"; push the tag first"), "{msg}");
+
+        let other = unverified_tag(
+            Error::new(ErrorKind::Forbidden { server_message: "no".into() }),
+            None,
+            "v9",
+        );
+        assert!(other.ctx.hint.is_none(), "only a not-found is explained");
     }
 
     #[tokio::test]
@@ -1182,13 +1229,9 @@ mod tests {
     /// The asset download goes to the **web** root, because no API route serves the bytes.
     #[tokio::test]
     async fn an_asset_is_fetched_from_the_web_root_not_the_api() {
-        // Registered at the *unresolved* path, because `FakeTransport` matches the URL string
-        // it is handed and does no URL parsing. A real transport parses first, and dot-segment
-        // removal turns this into `/perf3ct/gea/releases/download/v1.0.0/checksums.txt` — which
-        // the itest against a real Gitea is what actually proves. See `web_get`.
         let fake = Arc::new(by_tag().on_fn(
             method!("GET"),
-            "/api/v1/../../perf3ct/gea/releases/download/v1.0.0/checksums.txt",
+            "/perf3ct/gea/releases/download/v1.0.0/checksums.txt",
             |_| Canned::new(200).with_header("content-type", "text/plain").with_body("deadbeef"),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1211,12 +1254,8 @@ mod tests {
             .into_iter()
             .find(|c| c.path.ends_with("checksums.txt"))
             .expect("the asset request");
-        // It climbs out of `/api/v1` rather than asking the API for bytes it does not serve.
-        assert_eq!(
-            get.path, "/api/v1/../../perf3ct/gea/releases/download/v1.0.0/checksums.txt",
-            "{}",
-            get.url
-        );
+        // From the web root, rather than asking the API for bytes it does not serve.
+        assert_eq!(get.path, "/perf3ct/gea/releases/download/v1.0.0/checksums.txt", "{}", get.url);
         assert_eq!(std::fs::read(dir.path().join("checksums.txt")).unwrap(), b"deadbeef");
     }
 
@@ -1228,13 +1267,21 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
-        let e = match web_get(&cx, "https://evil.example.net/x.tar.gz").await {
-            Err(e) => e,
-            Ok(_) => panic!("an off-instance URL must be refused"),
-        };
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("external attachment"), "{e}");
+        // The second shares the instance's name as a prefix: a match on text alone took it for
+        // a path on this instance.
+        for url in [
+            "https://evil.example.net/x.tar.gz",
+            "https://git.example.org.evil.example/x.tar.gz",
+            "http://git.example.org/x.tar.gz",
+        ] {
+            // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
+            let e = match web_get(&cx, url).await {
+                Err(e) => e,
+                Ok(_) => panic!("an off-instance URL must be refused: {url}"),
+            };
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("is outside https://git.example.org"), "{e}");
+        }
         assert_eq!(fake.call_count(), 0, "not one byte is sent anywhere");
     }
 

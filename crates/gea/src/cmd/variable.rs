@@ -17,9 +17,10 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::Result;
 use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 
+use crate::args::YesArg;
 use crate::cmd::secret::{Scope, ScopeArgs};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
@@ -81,9 +82,8 @@ pub struct DeleteArgs {
     pub name: String,
     #[command(flatten)]
     pub scope: ScopeArgs,
-    /// Skip the confirmation
-    #[arg(long)]
-    pub yes: bool,
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -134,7 +134,7 @@ async fn list(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ListArgs) ->
 
     let listing = Listing {
         fields: Fields::Op("getRepoVariablesList"),
-        value: serde_json::to_value(&vars).map_err(encode_failed)?,
+        value: support::to_value(&vars)?,
         count: vars.len(),
         total: None,
         noun: "variables",
@@ -156,7 +156,7 @@ async fn get(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &GetArgs) -> R
         rt,
         globals,
         Fields::Op("getRepoVariable"),
-        serde_json::to_value(&var).map_err(encode_failed)?,
+        support::to_value(&var)?,
         vec![("name".to_owned(), var.name.clone()), ("value".to_owned(), var.data.clone())],
     )
 }
@@ -199,7 +199,7 @@ async fn delete(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &DeleteArgs
     let scope = args.scope.resolve(rt, globals)?;
     support::confirm_runtime(
         rt,
-        args.yes,
+        args.yes.given(),
         &format!("delete the variable {} from {scope}", args.name),
     )?;
     match &scope {
@@ -255,10 +255,6 @@ fn read_value(args: &SetArgs) -> Result<String> {
     // One trailing newline removed, by the same rule as `secret set`: `echo x | …` is the common
     // shape, and the newline would otherwise become part of the value.
     Ok(crate::cmd::secret::strip_one_newline(&text))
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
 }
 
 #[cfg(test)]

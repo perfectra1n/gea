@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::config::Config;
@@ -302,11 +302,7 @@ fn delete(_globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
 
 fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let text = if args.file == "-" {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| support::usage(format!("could not read stdin: {e}")))?;
-        buf
+        support::read_stdin("", &mut std::io::stdin())?
     } else {
         std::fs::read_to_string(&args.file)
             .map_err(|e| support::usage(format!("{}: {e}", args.file)))?
@@ -340,7 +336,9 @@ fn import(_globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
         config.save()?;
     }
     for line in &skipped {
-        common::warn(&gitea_core::ErrorKind::Usage(format!("skipped {line}")));
+        common::warn(&gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
+            "skipped {line}"
+        ))));
     }
     support::note(&term, &format!("imported {added} of {} alias(es)", incoming.len()));
     Ok(())

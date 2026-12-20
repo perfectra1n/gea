@@ -18,7 +18,7 @@ impl super::Org<'_> {
         query: &crate::query::OrganizationBlockUserQuery,
     ) -> Result<()> {
         let req = query.apply(
-            Request::put(format!("/orgs/{}/blocks/{}", encode::seg(org), encode::seg(username)))
+            Request::put(format!("/orgs/{}/blocks/{}", encode::seg(org)?, encode::seg(username)?))
                 .scope("write:organization"),
         );
         self.client.empty(req).await
@@ -28,7 +28,7 @@ impl super::Org<'_> {
     /// `GET /orgs/{org}/blocks/{username}` — needs the `read:organization` token scope.
     pub async fn organization_check_user_block(&self, org: &str, username: &str) -> Result<()> {
         let req =
-            Request::get(format!("/orgs/{}/blocks/{}", encode::seg(org), encode::seg(username)))
+            Request::get(format!("/orgs/{}/blocks/{}", encode::seg(org)?, encode::seg(username)?))
                 .scope("read:organization");
         self.client.empty(req).await
     }
@@ -48,14 +48,12 @@ impl super::Org<'_> {
         org: &str,
         query: &crate::query::OrganizationListBlocksQuery,
     ) -> ItemStream<gitea_model::User> {
-        let req = crate::stream_request(
-            query.apply(
-                Request::get(format!("/orgs/{}/blocks", encode::seg(org)))
+        crate::items(self.client, "page", || {
+            Ok(query.apply(
+                Request::get(format!("/orgs/{}/blocks", encode::seg(org)?))
                     .scope("read:organization"),
-            ),
-            "page",
-        );
-        self.client.items(req)
+            ))
+        })
     }
     /// List users blocked by the organization
     ///
@@ -72,7 +70,7 @@ impl super::Org<'_> {
     ) -> Result<(Vec<gitea_model::User>, PageInfo)> {
         let req = crate::page_request(
             query.apply(
-                Request::get(format!("/orgs/{}/blocks", encode::seg(org)))
+                Request::get(format!("/orgs/{}/blocks", encode::seg(org)?))
                     .scope("read:organization"),
             ),
             paging,
@@ -83,9 +81,12 @@ impl super::Org<'_> {
     ///
     /// `DELETE /orgs/{org}/blocks/{username}` — needs the `write:organization` token scope.
     pub async fn organization_unblock_user(&self, org: &str, username: &str) -> Result<()> {
-        let req =
-            Request::delete(format!("/orgs/{}/blocks/{}", encode::seg(org), encode::seg(username)))
-                .scope("write:organization");
+        let req = Request::delete(format!(
+            "/orgs/{}/blocks/{}",
+            encode::seg(org)?,
+            encode::seg(username)?
+        ))
+        .scope("write:organization");
         self.client.empty(req).await
     }
 }

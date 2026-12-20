@@ -20,10 +20,10 @@ impl super::Issue<'_> {
     ) -> Result<()> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/assignees/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
-            encode::seg(assignee)
+            encode::seg(assignee)?
         ))
         .scope("read:issue");
         self.client.empty(req).await
@@ -39,8 +39,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::WatchInfo> {
         let req = Request::get(format!(
             "/repos/{}/{}/issues/{}/subscriptions/check",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("read:issue");
@@ -52,8 +52,8 @@ impl super::Issue<'_> {
     pub async fn clear_labels(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/labels",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
@@ -71,8 +71,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Comment> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/comments",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -90,7 +90,7 @@ impl super::Issue<'_> {
         body: &gitea_model::CreateIssueOption,
     ) -> Result<gitea_model::Issue> {
         let req =
-            Request::post(format!("/repos/{}/{}/issues", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/issues", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:issue")
                 .json_body(body)?;
         self.client.json(req).await
@@ -111,8 +111,8 @@ impl super::Issue<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/issues/{}/assets",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 index
             ))
             .scope("write:issue")
@@ -133,9 +133,9 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Issue> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/blocks",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(index)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(index)?
         ))
         .scope("write:issue")
         .json_body(body)?;
@@ -157,8 +157,8 @@ impl super::Issue<'_> {
         let req = query.apply(
             Request::post(format!(
                 "/repos/{}/{}/issues/comments/{}/assets",
-                encode::seg(owner),
-                encode::seg(repo),
+                encode::seg(owner)?,
+                encode::seg(repo)?,
                 id
             ))
             .scope("write:issue")
@@ -179,9 +179,9 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Issue> {
         let req = Request::post(format!(
             "/repos/{}/{}/issues/{}/dependencies",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(index)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(index)?
         ))
         .scope("write:issue")
         .json_body(body)?;
@@ -197,7 +197,7 @@ impl super::Issue<'_> {
         body: &gitea_model::CreateLabelOption,
     ) -> Result<gitea_model::Label> {
         let req =
-            Request::post(format!("/repos/{}/{}/labels", encode::seg(owner), encode::seg(repo)))
+            Request::post(format!("/repos/{}/{}/labels", encode::seg(owner)?, encode::seg(repo)?))
                 .scope("write:issue")
                 .json_body(body)?;
         self.client.json(req).await
@@ -213,8 +213,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Milestone> {
         let req = Request::post(format!(
             "/repos/{}/{}/milestones",
-            encode::seg(owner),
-            encode::seg(repo)
+            encode::seg(owner)?,
+            encode::seg(repo)?
         ))
         .scope("write:issue")
         .json_body(body)?;

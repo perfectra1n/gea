@@ -69,8 +69,9 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     // A subpath install shares its authority with anything else behind the same proxy, and git
     // only sends the path to a helper when asked to. Without this, two Gitea instances at
-    // example.org/a and example.org/b are indistinguishable to the helper.
-    if !key.subpath().is_empty() {
+    // example.org/a and example.org/b are indistinguishable to the helper. Of the saved name as
+    // it reads as a host, as the helper matches it: `https://h.example/` has none.
+    if !key.as_read().subpath().is_empty() {
         steps.push(vec![
             "config".to_owned(),
             "--global".to_owned(),

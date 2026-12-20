@@ -16,7 +16,7 @@ impl super::Org<'_> {
         org: &str,
         body: &gitea_model::UpdateUserAvatarOption,
     ) -> Result<()> {
-        let req = Request::post(format!("/orgs/{}/avatar", encode::seg(org)))
+        let req = Request::post(format!("/orgs/{}/avatar", encode::seg(org)?))
             .scope("write:organization")
             .json_body(body)?;
         self.client.empty(req).await
@@ -32,8 +32,8 @@ impl super::Org<'_> {
     ) -> Result<gitea_model::ActionRunner> {
         let req = Request::patch(format!(
             "/orgs/{}/actions/runners/{}",
-            encode::seg(org),
-            encode::seg(runner_id)
+            encode::seg(org)?,
+            encode::seg(runner_id)?
         ))
         .scope("write:organization")
         .json_body(body)?;
@@ -50,8 +50,8 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/orgs/{}/actions/secrets/{}",
-            encode::seg(org),
-            encode::seg(secretname)
+            encode::seg(org)?,
+            encode::seg(secretname)?
         ))
         .scope("write:organization")
         .json_body(body)?;
@@ -68,8 +68,8 @@ impl super::Org<'_> {
     ) -> Result<()> {
         let req = Request::put(format!(
             "/orgs/{}/actions/variables/{}",
-            encode::seg(org),
-            encode::seg(variablename)
+            encode::seg(org)?,
+            encode::seg(variablename)?
         ))
         .scope("write:organization")
         .json_body(body)?;

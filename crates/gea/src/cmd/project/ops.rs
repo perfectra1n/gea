@@ -20,13 +20,18 @@
 
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Result, usage};
+use gitea_core::types::HexColor;
+use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
 use gitea_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
 };
 
 use super::model::{Board, Card, Column, ProjectRef};
+use crate::args::{ColorEdit, StateFilter};
+use crate::cmd::support::resolve::same_name_ci;
+use crate::cmd::support::resolve::{Matching, Miss, pick};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -67,11 +72,7 @@ impl Scope {
             Err(e) => return Err(e),
         }
         let me = api.user().get_current().await?;
-        if me.login.eq_ignore_ascii_case(owner) {
-            Ok(Self::Me)
-        } else {
-            Ok(Self::User(owner.to_owned()))
-        }
+        if same_name_ci(&me.login, owner) { Ok(Self::Me) } else { Ok(Self::User(owner.to_owned())) }
     }
 }
 
@@ -113,8 +114,8 @@ macro_rules! all {
 }
 
 /// Every board in one state.
-pub async fn list(api: &Api, scope: &Scope, state: &str) -> Result<Vec<ProjectRef>> {
-    let state = Some(state.to_owned());
+pub async fn list(api: &Api, scope: &Scope, state: StateFilter) -> Result<Vec<ProjectRef>> {
+    let state = Some(state.as_query().to_owned());
     let boards: Vec<gitea_model::Project> = match scope {
         Scope::Repo { owner, repo } => {
             let q = gitea_client::query::RepoListProjectsQuery { state, ..Default::default() };
@@ -138,42 +139,43 @@ pub async fn list(api: &Api, scope: &Scope, state: &str) -> Result<Vec<ProjectRe
 }
 
 /// The board a user named, by title or by `--id`.
-pub async fn find(api: &Api, scope: &Scope, name: &str, id: Option<i64>) -> Result<ProjectRef> {
+pub async fn find(
+    api: &Api,
+    scope: &Scope,
+    name: &str,
+    id: Option<ProjectId>,
+) -> Result<ProjectRef> {
     // Closed boards are searched too: closing one must not make it unreachable, which is the
     // rule `gea milestone list -s all` already follows.
-    let all = list(api, scope, "all").await?;
+    let all = list(api, scope, StateFilter::All).await?;
     if let Some(id) = id {
         return all
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| not_found(&format!("no board with id {id}")));
     }
-    let mut hits: Vec<ProjectRef> = all.into_iter().filter(|p| p.title == name).collect();
-    match hits.len() {
-        1 => Ok(hits.remove(0)),
-        0 => Err(not_found(&format!("no board called {name:?}"))),
-        _ => {
-            let ids: Vec<String> = hits.iter().map(|p| p.id.to_string()).collect();
-            Err(Error::new(ErrorKind::Usage(format!(
-                "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
-                hits.len(),
-                ids.join(", ")
-            ))))
-        }
-    }
+    pick(&all, name, |p| p.title.as_str(), Matching::Exact).cloned().map_err(|miss| match miss {
+        Miss::None { .. } => not_found(&format!("no board called {name:?}")),
+        Miss::Ambiguous { hits } => usage(format!(
+            "{} boards are called {name:?} (ids {}). Name one with --id <ID>.",
+            hits.len(),
+            hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    })
 }
 
 /// A board's full contents: its columns in order, and each column's cards.
 pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board> {
     let mut columns: Vec<gitea_model::ProjectColumn> =
-        all!(api, scope, list_project_columns / current_list_project_columns(board.id))?;
+        all!(api, scope, list_project_columns / current_list_project_columns(board.id.get()))?;
     columns.sort_by_key(|c| (c.sorting, c.id));
     let mut out = Vec::with_capacity(columns.len());
     for column in columns {
         let issues: Vec<gitea_model::Issue> = all!(
             api,
             scope,
-            list_project_column_issues / current_list_project_column_issues(board.id, column.id)
+            list_project_column_issues
+                / current_list_project_column_issues(board.id.get(), column.id)
         )?;
         out.push(Column::new(column, issues.into_iter().map(Card::from).collect()));
     }
@@ -181,24 +183,21 @@ pub async fn view(api: &Api, scope: &Scope, board: &ProjectRef) -> Result<Board>
 }
 
 /// A column on a board, by title.
-pub fn column_of(board: &Board, name: &str) -> Result<i64> {
-    let hits: Vec<&Column> = board.columns.iter().filter(|c| c.title == name).collect();
-    match hits.len() {
-        1 => Ok(hits[0].id),
-        0 => {
-            let have: Vec<&str> = board.columns.iter().map(|c| c.title.as_str()).collect();
-            Err(not_found(&format!(
+pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
+    pick(&board.columns, name, |c| c.title.as_str(), Matching::Exact).map(|c| c.id).map_err(
+        |miss| match miss {
+            Miss::None { known } => not_found(&format!(
                 "no column called {name:?} on {:?}. It has: {}",
                 board.title,
-                have.join(", ")
-            )))
-        }
-        _ => Err(Error::new(ErrorKind::Usage(format!(
-            "{} columns on {:?} are called {name:?}; rename one",
-            hits.len(),
-            board.title
-        )))),
-    }
+                known.join(", ")
+            )),
+            Miss::Ambiguous { hits } => usage(format!(
+                "{} columns on {:?} are called {name:?}; rename one",
+                hits.len(),
+                board.title
+            )),
+        },
+    )
 }
 
 pub async fn create(
@@ -221,24 +220,31 @@ pub async fn create(
     Ok(made.into())
 }
 
-pub async fn set_state(api: &Api, scope: &Scope, id: i64, closed: bool) -> Result<()> {
+pub async fn set_state(api: &Api, scope: &Scope, id: ProjectId, closed: bool) -> Result<()> {
     let state = if closed { EditProjectOptionState::Closed } else { EditProjectOptionState::Open };
     let body = EditProjectOption { state: Some(state), ..Default::default() };
-    let _: gitea_model::Project = at!(api, scope, edit_project / current_edit_project(id, &body))?;
+    let _: gitea_model::Project =
+        at!(api, scope, edit_project / current_edit_project(id.get(), &body))?;
     Ok(())
 }
 
-pub async fn delete(api: &Api, scope: &Scope, id: i64) -> Result<()> {
-    at!(api, scope, delete_project / current_delete_project(id))
+pub async fn delete(api: &Api, scope: &Scope, id: ProjectId) -> Result<()> {
+    at!(api, scope, delete_project / current_delete_project(id.get()))
 }
 
-pub async fn add_column(api: &Api, scope: &Scope, id: i64, title: &str, color: &str) -> Result<()> {
+pub async fn add_column(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    title: &str,
+    color: Option<&HexColor>,
+) -> Result<()> {
     let body = CreateProjectColumnOption {
         title: title.to_owned(),
-        color: Some(color.to_owned()).filter(|c| !c.is_empty()),
+        color: color.map(HexColor::to_string),
     };
     let _: gitea_model::ProjectColumn =
-        at!(api, scope, create_project_column / current_create_project_column(id, &body))?;
+        at!(api, scope, create_project_column / current_create_project_column(id.get(), &body))?;
     Ok(())
 }
 
@@ -247,37 +253,50 @@ pub async fn add_column(api: &Api, scope: &Scope, id: i64, title: &str, color: &
 pub async fn edit_column(
     api: &Api,
     scope: &Scope,
-    id: i64,
-    column: i64,
+    id: ProjectId,
+    column: ColumnId,
     title: Option<&str>,
-    color: Option<&str>,
+    color: Option<&ColorEdit>,
 ) -> Result<()> {
     let body = EditProjectColumnOption {
         title: title.map(str::to_owned),
-        color: color.map(str::to_owned),
+        // Gitea stores what it is sent, so `""` is how a colour is cleared.
+        color: color.map(|c| c.as_api().to_owned()),
         sorting: None,
     };
-    let _: gitea_model::ProjectColumn =
-        at!(api, scope, edit_project_column / current_edit_project_column(id, column, &body))?;
+    let _: gitea_model::ProjectColumn = at!(
+        api,
+        scope,
+        edit_project_column / current_edit_project_column(id.get(), column.get(), &body)
+    )?;
     Ok(())
 }
 
 /// Write a new column order for a whole board.
-pub async fn reorder_columns(api: &Api, scope: &Scope, id: i64, ordered: &[i64]) -> Result<()> {
-    let body = MoveProjectColumnsOption { column_ids: ordered.to_vec() };
-    at!(api, scope, move_project_columns / current_move_project_columns(id, &body))
+pub async fn reorder_columns(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    ordered: &[ColumnId],
+) -> Result<()> {
+    let body = MoveProjectColumnsOption { column_ids: ordered.iter().map(|c| c.get()).collect() };
+    at!(api, scope, move_project_columns / current_move_project_columns(id.get(), &body))
 }
 
-pub async fn delete_column(api: &Api, scope: &Scope, id: i64, column: &Column) -> Result<()> {
+pub async fn delete_column(api: &Api, scope: &Scope, id: ProjectId, column: &Column) -> Result<()> {
     // Checked here rather than left to the server, so the refusal says what to do about it.
     if column.default {
-        return Err(Error::new(ErrorKind::Usage(format!(
+        return Err(usage(format!(
             "{:?} is the board's default column, where issues land when no column is given, and \
              Gitea will not delete it. Make another column the default first.",
             column.title
-        ))));
+        )));
     }
-    at!(api, scope, delete_project_column / current_delete_project_column(id, column.id))
+    at!(
+        api,
+        scope,
+        delete_project_column / current_delete_project_column(id.get(), column.id.get())
+    )
 }
 
 /// Put an issue on a board, in `column`.
@@ -285,7 +304,14 @@ pub async fn delete_column(api: &Api, scope: &Scope, id: i64, column: &Column) -
 /// Unlike the web route this replaced, which *set* an issue's whole collection of boards and so
 /// had to be sent the ones it was already on, the API adds one placement and leaves the issue's
 /// other boards alone.
-pub async fn add_card(api: &Api, scope: &Scope, id: i64, column: i64, issue: i64) -> Result<()> {
+pub async fn add_card(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    column: ColumnId,
+    issue: IssueId,
+) -> Result<()> {
+    let (id, column, issue) = (id.get(), column.get(), issue.get());
     at!(
         api,
         scope,
@@ -294,13 +320,19 @@ pub async fn add_card(api: &Api, scope: &Scope, id: i64, column: i64, issue: i64
 }
 
 /// Move an issue that is already on a board into another of its columns.
-pub async fn move_card(api: &Api, scope: &Scope, id: i64, column: i64, issue: i64) -> Result<()> {
-    let body = MoveProjectIssueOption { column_id: column, sorting: None };
-    at!(api, scope, move_project_issue / current_move_project_issue(id, issue, &body))
+pub async fn move_card(
+    api: &Api,
+    scope: &Scope,
+    id: ProjectId,
+    column: ColumnId,
+    issue: IssueId,
+) -> Result<()> {
+    let body = MoveProjectIssueOption { column_id: column.get(), sorting: None };
+    at!(api, scope, move_project_issue / current_move_project_issue(id.get(), issue.get(), &body))
 }
 
 /// The column an issue lands in when none is named: the board's default, as in the web UI.
-pub fn default_column(board: &Board) -> Result<i64> {
+pub fn default_column(board: &Board) -> Result<ColumnId> {
     board
         .columns
         .iter()
@@ -308,18 +340,18 @@ pub fn default_column(board: &Board) -> Result<i64> {
         .or_else(|| board.columns.first())
         .map(|c| c.id)
         .ok_or_else(|| {
-            Error::new(ErrorKind::Usage(format!(
+            usage(format!(
                 "{:?} has no columns to put the issue in; add one with `gea project column add`",
                 board.title
-            )))
+            ))
         })
 }
 
 fn read_only(user: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "{user} is another user, and Gitea lets only a user manage their own boards. Their boards \
          can be listed (`gea project list --owner {user}`); to change one, sign in as {user}."
-    )))
+    ))
 }
 
 fn is_not_found(e: &Error) -> bool {
@@ -340,22 +372,25 @@ pub enum Move<'a> {
 /// Pure, and separated from the request for exactly that reason: off-by-one is the entire risk
 /// in a reorder, and this is the part a test can pin without a server. Every case below was a
 /// wrong answer in a first draft.
-pub fn reordered(columns: &[Column], moving: i64, to: Move<'_>) -> Result<Vec<i64>> {
-    let mut ids: Vec<i64> = columns.iter().map(|c| c.id).collect();
+pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<Vec<ColumnId>> {
+    let mut ids: Vec<ColumnId> = columns.iter().map(|c| c.id).collect();
     let Some(from) = ids.iter().position(|id| *id == moving) else {
         return Err(not_found("that column is not on this board"));
     };
     ids.remove(from);
 
     let index_of = |name: &str| -> Result<usize> {
-        let target = columns
-            .iter()
-            .find(|c| c.title == name)
-            .ok_or_else(|| not_found(&format!("no column called {name:?} on this board")))?;
+        let target = pick(columns, name, |c| c.title.as_str(), Matching::Exact).map_err(
+            |miss| match miss {
+                Miss::None { .. } => not_found(&format!("no column called {name:?} on this board")),
+                Miss::Ambiguous { hits } => usage(format!(
+                    "{} columns on this board are called {name:?}; rename one",
+                    hits.len()
+                )),
+            },
+        )?;
         if target.id == moving {
-            return Err(Error::new(ErrorKind::Usage(
-                "a column cannot be moved relative to itself".to_owned(),
-            )));
+            return Err(usage("a column cannot be moved relative to itself".to_owned()));
         }
         // Positions are looked up in the list with the moving column ALREADY REMOVED, so the
         // anchor's index is the one that matters after the removal, not before it. Computing it
@@ -376,7 +411,7 @@ pub fn reordered(columns: &[Column], moving: i64, to: Move<'_>) -> Result<Vec<i6
 }
 
 fn not_found(msg: &str) -> Error {
-    Error::new(ErrorKind::Usage(msg.to_owned()))
+    usage(msg.to_owned())
 }
 
 #[cfg(test)]
@@ -389,7 +424,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, t)| Column {
-                id: i as i64 + 1,
+                id: ColumnId::new(i as i64 + 1),
                 title: (*t).to_owned(),
                 color: None,
                 sorting: i as i64,
@@ -400,7 +435,8 @@ mod tests {
     }
 
     fn order(moving: i64, to: Move<'_>) -> Vec<i64> {
-        reordered(&board(), moving, to).expect("reorders")
+        let ids = reordered(&board(), ColumnId::new(moving), to).expect("reorders");
+        ids.into_iter().map(ColumnId::get).collect()
     }
 
     #[test]
@@ -442,10 +478,10 @@ mod tests {
                     }
                     _ => None,
                 };
-                if anchor == Some(moving) {
+                if anchor == Some(ColumnId::new(moving)) {
                     continue;
                 }
-                let got = reordered(&board(), moving, to).expect("reorders");
+                let got = order(moving, to);
                 let mut sorted = got.clone();
                 sorted.sort_unstable();
                 assert_eq!(sorted, [1, 2, 3, 4], "{to:?} of {moving} lost or duplicated a column");
@@ -458,15 +494,47 @@ mod tests {
     /// silently treated as a no-op — the user meant something, and it was not this.
     #[test]
     fn a_column_cannot_anchor_against_itself() {
-        let err = reordered(&board(), 2, Move::Before("To Do")).expect_err("refuses");
+        let err =
+            reordered(&board(), ColumnId::new(2), Move::Before("To Do")).expect_err("refuses");
         assert!(err.to_string().contains("itself"), "{err}");
     }
 
     #[test]
     fn an_unknown_column_or_anchor_is_named_in_the_error() {
-        let err = reordered(&board(), 99, Move::First).expect_err("refuses");
+        let err = reordered(&board(), ColumnId::new(99), Move::First).expect_err("refuses");
         assert!(err.to_string().contains("not on this board"), "{err}");
-        let err = reordered(&board(), 1, Move::Before("Nope")).expect_err("refuses");
+        let err = reordered(&board(), ColumnId::new(1), Move::Before("Nope")).expect_err("refuses");
         assert!(err.to_string().contains("Nope"), "{err}");
+    }
+
+    /// Bug this prevents: no way to take a column's colour off. Gitea stores the `color` it is
+    /// sent as is, so clearing sends `""`; setting sends the API form; and a title-only edit
+    /// sends no `color` at all, leaving the colour alone.
+    #[tokio::test]
+    async fn a_column_colour_is_set_cleared_or_left_alone() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let path = "/api/v1/repos/o/r/projects/3/columns/9";
+        let reply = Canned::json(200, r#"{"id":9,"title":"Done"}"#);
+        let fake = std::sync::Arc::new(testing::on(testing::transport(), "PATCH", path, reply));
+        let api = testing::api(fake.clone());
+        let scope = Scope::Repo { owner: "o".to_owned(), repo: "r".to_owned() };
+        let (id, column) = (ProjectId::new(3), ColumnId::new(9));
+        let red: ColorEdit = "E11D21".parse().expect("a colour");
+        for color in [Some(&ColorEdit::Clear), Some(&red), None] {
+            edit_column(&api, &scope, id, column, Some("Done"), color).await.expect("edited");
+        }
+        let bodies: Vec<String> =
+            testing::calls(&fake, "PATCH", path).iter().map(|c| c.body_str()).collect();
+        assert_eq!(
+            bodies,
+            [
+                r#"{"color":"","title":"Done"}"#,
+                r##"{"color":"#e11d21","title":"Done"}"##,
+                r#"{"title":"Done"}"#,
+            ]
+        );
     }
 }

@@ -8,12 +8,13 @@
 //! answers for the whole instance and an ordinary token answers only for what it can see. That
 //! difference is worth knowing, so the help says it: with a non-admin token this is a search of
 //! *your* repositories, and it will not error to tell you so.
-
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateRepoOption, Repository};
 use gitea_core::error::Result;
 
+use crate::args::{RepoSort, UserArg, open_enum};
+use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
@@ -44,7 +45,7 @@ pub struct List {
 
     /// Only repositories owned by this account or organization
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
 
     /// Only archived repositories, or with --no-archived only live ones
     #[arg(long)]
@@ -55,8 +56,8 @@ pub struct List {
     pub no_archived: bool,
 
     /// Ordering field: alpha, created, updated, size, id
-    #[arg(long, value_name = "FIELD")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
+    pub sort: Option<RepoSort>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -67,7 +68,7 @@ pub struct Create {
 
     /// The account or organization that will own it
     #[arg(long, value_name = "OWNER")]
-    pub owner: String,
+    pub owner: UserArg,
 
     /// One-line description
     #[arg(short = 'd', long, value_name = "TEXT")]
@@ -113,11 +114,12 @@ pub fn writes(cmd: &Cmd) -> bool {
 pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd) -> Result<()> {
     match cmd {
         Cmd::List(a) => {
+            let owner = UserArg::resolve_opt(a.owner.as_ref(), api).await?;
             let mut q = gitea_client::query::RepoSearchQuery::default().with_private(true);
             if let Some(text) = &a.query {
                 q = q.with_q(text);
             }
-            if let Some(owner) = &a.owner {
+            if let Some(owner) = &owner {
                 // `q` searches names; the API scopes to an owner by passing the owner's name in
                 // `q` together with `exclusive`, which is not the same thing. Using the documented
                 // route — a `user/{owner}` prefix is not supported here — means we filter after
@@ -131,7 +133,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 q = q.with_archived(false);
             }
             if let Some(sort) = &a.sort {
-                q = q.with_sort(sort);
+                q = q.with_sort(sort.as_str());
             }
             // `--limit` reaches the server as the page size, because `/repos/search` is a
             // single-shot search rather than a walked collection.
@@ -140,12 +142,8 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
             }
 
             let found = api.repo().search(&q).await?;
-            let repos: Vec<Repository> = match &a.owner {
-                Some(owner) => found
-                    .data
-                    .into_iter()
-                    .filter(|r| r.owner.as_ref().is_some_and(|u| &u.login == owner))
-                    .collect(),
+            let repos: Vec<Repository> = match &owner {
+                Some(owner) => found.data.into_iter().filter(|r| owned_by(r, owner)).collect(),
                 None => found.data,
             };
             emit.many(&repos, None, "repositories", |table, repos| {
@@ -176,8 +174,9 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit<'_>, cmd: &Cmd
                 template: Some(a.template),
                 trust_model: Default::default(),
             };
-            let repo = api.admin().create_repo(&a.owner, &body).await?;
-            emit.done(&format!("created {} for {}", repo.full_name, a.owner));
+            let owner = a.owner.resolve(api).await?;
+            let repo = api.admin().create_repo(&owner, &body).await?;
+            emit.done(&format!("created {} for {owner}", repo.full_name));
             emit.one(&repo, |t| detail(t, &repo))
         }
     }
@@ -210,8 +209,29 @@ fn detail(table: &mut Table, r: &Repository) {
     table.row(["ssh_url".to_owned(), r.ssh_url.clone()]);
 }
 
+/// Whether `owner` owns `repo`, its login compared as Gitea compares one: ignoring case.
+fn owned_by(repo: &Repository, owner: &str) -> bool {
+    repo.owner.as_ref().is_some_and(|u| same_name_ci(&u.login, owner))
+}
+
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: `admin repo list --owner Acme` listing nothing for the `acme`
+    /// organization, because the server's answer was filtered by exact login.
+    #[test]
+    fn the_owner_filter_ignores_case() {
+        let repo = Repository {
+            owner: Some(gitea_client::gitea_model::User {
+                login: "acme".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(super::owned_by(&repo, "Acme"));
+        assert!(!super::owned_by(&repo, "acme2"));
+        assert!(!super::owned_by(&Repository::default(), "acme"));
+    }
+
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::FakeTransport;
@@ -269,7 +289,7 @@ mod tests {
         let api = testing::api(fake);
         let globals = GlobalOpts::default();
         let mut args = list_args();
-        args.owner = Some("acme".to_owned());
+        args.owner = Some(UserArg::from("acme".to_owned()));
         let mut buf: Vec<u8> = Vec::new();
         {
             let mut emit =
@@ -294,7 +314,7 @@ mod tests {
         let api = testing::api(fake.clone());
         let args = Create {
             name: "widget".into(),
-            owner: "acme".into(),
+            owner: UserArg::from("acme".to_owned()),
             description: None,
             private: true,
             auto_init: true,

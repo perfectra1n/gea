@@ -60,20 +60,17 @@ impl Endpoints {
         }
     }
 
-    /// Accept a discovered endpoint only if it is on this instance.
+    /// Accept a discovered endpoint only if it is an absolute URL on this instance; an empty or
+    /// relative one is not resolved against the web root, it is replaced by the fixed path.
     ///
     /// The document is served by the instance, so a compromised or misconfigured one could name
     /// any host it liked — and the token request that followed would carry an authorization code
-    /// there. `Client::web_form` would refuse such a URL anyway, but refusing it here means the
-    /// failure is "we ignored a bad discovery document and used the normal path", not "your
-    /// login broke".
+    /// there. `Client::web_form` would refuse such a URL anyway, by the same
+    /// [`confine`](crate::http::confine()), but refusing it here means the failure is "we
+    /// ignored a bad discovery document and used the normal path", not "your login broke".
     fn vet(candidate: Option<String>, web_base: &str) -> Option<String> {
-        let c = candidate?;
-        let on_instance = c.strip_prefix(web_base).is_some_and(|rest| {
-            // `https://host` must not be treated as a prefix of `https://host.evil.example`.
-            rest.is_empty() || rest.starts_with(['/', '?', '#'])
-        });
-        on_instance.then_some(c)
+        let base = url::Url::parse(web_base).ok()?;
+        crate::http::confine(&candidate?, &base).ok().map(String::from)
     }
 }
 
@@ -138,5 +135,22 @@ mod tests {
         let e = Endpoints::discover(&c).await;
         assert_eq!(e.authorize, "https://git.example.org/login/oauth/authorize");
         assert_eq!(e.token, "https://git.example.org/o/tok");
+    }
+
+    /// Bug this prevents: an empty or relative endpoint resolved against the web root, so the
+    /// token request went to whatever path on the instance the document named (`""` is the web
+    /// root itself). An endpoint must be an absolute URL; anything else is the fixed path.
+    #[tokio::test]
+    async fn an_empty_or_relative_endpoint_falls_back_to_the_fixed_path() {
+        for (authorize, token) in [("", ""), ("/o/auth", "o/tok"), ("?x=1", "#f")] {
+            let doc =
+                format!(r#"{{"authorization_endpoint":"{authorize}","token_endpoint":"{token}"}}"#);
+            let c = client_returning(Some(Box::leak(doc.into_boxed_str())));
+            assert_eq!(
+                Endpoints::discover(&c).await,
+                Endpoints::fixed("https://git.example.org"),
+                "{authorize:?} {token:?}"
+            );
+        }
     }
 }

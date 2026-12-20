@@ -1,9 +1,9 @@
 //! `gea auth login` — the command every authentication error tells the user to run.
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{HostEntry, HostKey};
+use gitea_core::config::HostEntry;
 use gitea_core::error::{Result, TokenSource};
 use gitea_core::types::Scope;
 
@@ -105,13 +105,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             ));
         }
     };
-    let key = HostKey::parse(&host_input)?;
-
-    // Registering the host now gives us its canonical URL for the token-creation hint. Nothing
+    // Registering the host now gives us its canonical URL for the token-creation hint, and the
+    // name it is saved under: a host already saved under another spelling keeps its name. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
-    let (url, settings_url) = {
+    let (key, url, settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
-        (entry.url.clone(), entry.token_settings_url())
+        (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
 
     if args.with_password {
@@ -179,11 +178,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         {
             // Not fatal: the token is valid and we know whose it is. Silence would be worse —
             // the user would later wonder why `--login` names an account that is not there.
-            common::warn(&gitea_core::ErrorKind::Usage(format!(
+            common::warn(&gitea_core::Error::new(gitea_core::ErrorKind::Usage(format!(
                 "--login {asked} was ignored: this token belongs to {}, and a token is always \
                  filed under the account it actually authenticates as",
                 me.login
-            )));
+            ))));
         }
 
         let mut creds = setup.credentials(Some(&key)).insecure_storage(args.insecure_storage);
@@ -203,7 +202,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         // Printed after the store attempt, so a keyring that could not be reached is reported
         // together with the fallback that was used instead of it.
         for kind in creds.take_warnings() {
-            common::warn(&kind);
+            common::warn(&gitea_core::Error::new(kind));
         }
 
         let mut out = support::writer(globals)?;
@@ -283,10 +282,7 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
 /// natural way to produce one is `gea ... --with-token < token.txt`, and a token carrying a
 /// `\n` fails authentication with a 401 that says nothing about whitespace.
 fn read_stdin_token() -> Result<String> {
-    let mut buf = String::new();
-    std::io::stdin()
-        .read_to_string(&mut buf)
-        .map_err(|e| support::usage(format!("--with-token: could not read stdin: {e}")))?;
+    let buf = support::read_stdin("--with-token", &mut std::io::stdin())?;
     match buf.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(t) => Ok(t.to_owned()),
         None => Err(support::usage("--with-token: stdin was empty")),

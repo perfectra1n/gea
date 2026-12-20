@@ -18,11 +18,14 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::{Api, query};
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, Result};
 use gitea_model::{Issue, Repository, TopicResponse, User};
 
+use crate::args::{RepoSort, UserArg, open_enum};
+use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::listing::{self as emit, Fields, Listing};
+use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
@@ -74,7 +77,7 @@ pub struct ReposArgs {
     pub query: Vec<String>,
     /// Only repositories owned by this user or organization
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
     /// Treat the query as a topic name
     #[arg(long)]
     pub topic: bool,
@@ -85,11 +88,11 @@ pub struct ReposArgs {
     #[arg(long)]
     pub private: bool,
     /// Sort by `alpha`, `created`, `updated`, `size`, `id`, or `stars`
-    #[arg(long, value_name = "FIELD")]
-    pub sort: Option<String>,
+    #[arg(long, value_name = "FIELD", value_parser = open_enum::<RepoSort>(), hide_possible_values = true)]
+    pub sort: Option<RepoSort>,
     /// `asc` or `desc`
-    #[arg(long, value_name = "ORDER", value_parser = ["asc", "desc"])]
-    pub order: Option<String>,
+    #[arg(long, value_name = "ORDER", value_enum)]
+    pub order: Option<SortOrder>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -98,15 +101,14 @@ pub struct IssuesArgs {
     #[arg(value_name = "QUERY", num_args = 0..)]
     pub query: Vec<String>,
     /// `open`, `closed`, or `all`
-    #[arg(short = 's', long, value_name = "STATE", value_parser = ["open", "closed", "all"],
-          default_value = "open")]
-    pub state: String,
+    #[arg(short = 's', long, value_name = "STATE", value_enum, default_value_t = StateFilter::Open)]
+    pub state: StateFilter,
     /// Only issues carrying this label; repeatable
     #[arg(short = 'l', long = "label", value_name = "LABEL")]
     pub labels: Vec<String>,
     /// Only in repositories owned by this user or organization
     #[arg(long, value_name = "OWNER")]
-    pub owner: Option<String>,
+    pub owner: Option<UserArg>,
     /// Only issues assigned to you
     #[arg(long)]
     pub assigned: bool,
@@ -178,22 +180,22 @@ async fn repos(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &ReposArgs) 
         topic: args.topic.then_some(true),
         archived: args.archived,
         is_private: args.private.then_some(true),
-        sort: args.sort.clone(),
-        order: args.order.clone(),
+        sort: args.sort.as_ref().map(|s| s.as_str().to_owned()),
+        order: args.order.map(|o| o.as_query().to_owned()),
         limit: Some(i32::try_from(limit).unwrap_or(i32::MAX)),
         ..Default::default()
     };
     // `/repos/search` takes an owner *id*, not a name — so a name has to be resolved first. This
     // is the kind of thing a porcelain command exists to hide.
-    if let Some(owner) = &args.owner {
-        q.uid = Some(api.user().get(owner).await?.id.get());
+    if let Some(owner) = UserArg::resolve_opt(args.owner.as_ref(), api).await? {
+        q.uid = Some(api.user().get(&owner).await?.id.get());
     }
     let found = api.repo().search(&q).await?;
     let repos: Vec<Repository> = found.data;
 
     let listing = Listing {
         fields: Fields::Op("repoGet"),
-        value: serde_json::to_value(&repos).map_err(encode_failed)?,
+        value: support::to_value(&repos)?,
         count: repos.len(),
         total: None,
         noun: "repositories",
@@ -220,13 +222,14 @@ async fn issues(
     pulls: bool,
 ) -> Result<()> {
     let limit = support::limit(None, globals);
+    let owner = UserArg::resolve_opt(args.owner.as_ref(), api).await?;
     let q = query::IssueSearchIssuesQuery {
         q: terms(&args.query),
-        state: Some(args.state.clone()),
+        state: Some(args.state.as_query().to_owned()),
         // The API takes one comma-separated list, not a repeated parameter.
         labels: (!args.labels.is_empty()).then(|| args.labels.join(",")),
         milestones: (!args.milestones.is_empty()).then(|| args.milestones.join(",")),
-        owner: args.owner.clone(),
+        owner,
         assigned: args.assigned.then_some(true),
         created: args.created.then_some(true),
         mentioned: args.mentioned.then_some(true),
@@ -241,7 +244,7 @@ async fn issues(
     let noun = if pulls { "pull requests" } else { "issues" };
     let listing = Listing {
         fields: Fields::Op("issueSearchIssues"),
-        value: serde_json::to_value(&found).map_err(encode_failed)?,
+        value: support::to_value(&found)?,
         count: found.len(),
         total: None,
         noun,
@@ -272,7 +275,7 @@ async fn users(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs) 
 
     let listing = Listing {
         fields: Fields::Op("userGet"),
-        value: serde_json::to_value(&found).map_err(encode_failed)?,
+        value: support::to_value(&found)?,
         count: found.len(),
         total: None,
         noun: "users",
@@ -301,7 +304,7 @@ async fn topics(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &QueryArgs)
 
     let listing = Listing {
         fields: Fields::Custom(TOPIC_FIELDS),
-        value: serde_json::to_value(&found).map_err(encode_failed)?,
+        value: support::to_value(&found)?,
         count: found.len(),
         total: None,
         noun: "topics",
@@ -334,9 +337,9 @@ fn code(rt: &Runtime, args: &CodeArgs) -> Result<()> {
 
 /// Why `search code` cannot search.
 fn no_code_api(query: &str) -> Error {
-    Error::new(ErrorKind::Usage(format!(
+    usage(format!(
         "Gitea code search is only available in the web interface. Open it with:\n  gea search code {query} --web\nor search repository names and descriptions:\n  gea search repos {query}"
-    )))
+    ))
 }
 
 fn visibility(r: &Repository) -> String {
@@ -347,10 +350,6 @@ fn visibility(r: &Repository) -> String {
     } else {
         "public".to_owned()
     }
-}
-
-fn encode_failed(e: serde_json::Error) -> Error {
-    Error::new(ErrorKind::Usage(format!("could not serialise the response: {e}")))
 }
 
 #[cfg(test)]

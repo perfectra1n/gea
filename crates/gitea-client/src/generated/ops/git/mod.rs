@@ -30,9 +30,9 @@ impl<'a> Git<'a> {
     ) -> Result<gitea_model::AnnotatedTag> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/tags/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(sha)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(sha)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -48,9 +48,9 @@ impl<'a> Git<'a> {
     ) -> Result<gitea_model::GitBlobResponse> {
         let req = Request::get(format!(
             "/repos/{}/{}/git/blobs/{}",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(sha)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(sha)?
         ))
         .scope("read:repository");
         self.client.json(req).await
@@ -68,9 +68,9 @@ impl<'a> Git<'a> {
         let req = query.apply(
             Request::get(format!(
                 "/repos/{}/{}/git/trees/{}",
-                encode::seg(owner),
-                encode::seg(repo),
-                encode::seg(sha)
+                encode::seg(owner)?,
+                encode::seg(repo)?,
+                encode::seg(sha)?
             ))
             .scope("read:repository"),
         );

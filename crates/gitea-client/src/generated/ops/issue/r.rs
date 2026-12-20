@@ -20,8 +20,8 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/assignees",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -40,9 +40,9 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/blocks",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(index)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(index)?
         ))
         .scope("write:issue")
         .json_body(body)?;
@@ -60,9 +60,9 @@ impl super::Issue<'_> {
     ) -> Result<gitea_model::Issue> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/dependencies",
-            encode::seg(owner),
-            encode::seg(repo),
-            encode::seg(index)
+            encode::seg(owner)?,
+            encode::seg(repo)?,
+            encode::seg(index)?
         ))
         .scope("write:issue")
         .json_body(body)?;
@@ -74,8 +74,8 @@ impl super::Issue<'_> {
     pub async fn remove_label(&self, owner: &str, repo: &str, index: i64, id: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/labels/{}",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index,
             id
         ))
@@ -94,8 +94,8 @@ impl super::Issue<'_> {
     ) -> Result<Vec<gitea_model::Label>> {
         let req = Request::put(format!(
             "/repos/{}/{}/issues/{}/labels",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue")
@@ -108,8 +108,8 @@ impl super::Issue<'_> {
     pub async fn reset_time(&self, owner: &str, repo: &str, index: i64) -> Result<()> {
         let req = Request::delete(format!(
             "/repos/{}/{}/issues/{}/times",
-            encode::seg(owner),
-            encode::seg(repo),
+            encode::seg(owner)?,
+            encode::seg(repo)?,
             index
         ))
         .scope("write:issue");
