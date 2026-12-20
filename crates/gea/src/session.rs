@@ -126,6 +126,12 @@ pub fn instance() -> Option<String> {
     CURRENT.with(|s| s.borrow().instance.clone())
 }
 
+/// `--output`'s file, as given, or `None` for stdout: where a result printed outside the output
+/// facade goes (the address `-w/--web` prints when no browser opens).
+pub fn output() -> Option<PathBuf> {
+    CURRENT.with(|s| s.borrow().output.clone())
+}
+
 /// Whether the command has written to `--output`'s file in this invocation.
 pub fn output_written() -> bool {
     CURRENT.with(|s| s.borrow().output_written)

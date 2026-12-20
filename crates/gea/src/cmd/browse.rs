@@ -440,6 +440,37 @@ mod output_contract {
         assert_eq!(printed, "https://forge.test/explore/code?q=fn%20main\n");
     }
 
+    /// Bug this prevents: `browse` and `-w/--web` with no browser to open writing the address on
+    /// stdout when `--output` names a file, as if the flag were not there.
+    #[test]
+    fn without_a_terminal_the_address_honours_output() {
+        let pr = r#"{"number":5,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/5"}"#;
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            gitea_core::http::transport::Canned::json(200, pr),
+        ));
+        for (argv, url) in [
+            (&["browse", "42"][..], "https://forge.test/o/r/issues/42\n"),
+            (
+                &["search", "code", "fn main", "--web"][..],
+                "https://forge.test/explore/code?q=fn%20main\n",
+            ),
+            (&["pr", "view", "5", "--web"][..], "https://forge.test/o/r/pulls/5\n"),
+        ] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let path = dir.path().join("out");
+            let path_arg = path.display().to_string();
+            let mut with = argv.to_vec();
+            with.extend(["--output", path_arg.as_str()]);
+            let (result, printed) = t::run_captured(&with, Arc::clone(&fake), t::checkout);
+            result.expect("nothing to open");
+            assert_eq!(printed, "", "{argv:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), url, "{argv:?}");
+        }
+    }
+
     /// Bug this prevents: `gea browse .` run in `docs/` of a checkout opening the repository
     /// root. A path that starts at `.` or `..` is where the shell is, as `gh browse` reads it;
     /// any other path is from the repository root, as before.

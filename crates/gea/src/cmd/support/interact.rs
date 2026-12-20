@@ -666,7 +666,7 @@ impl Interact {
 }
 
 /// Open a URL in the user's browser — `browser` is the configured one, `None` the platform's
-/// default — or print it when nobody is watching. The one way every `-w/--web` opens a page;
+/// default — or print it (on stdout, or into `--output`'s file) when nobody is watching. The one way every `-w/--web` opens a page;
 /// [`Interact::open`] for a command with a runtime, this for one without (`auth login`, which runs
 /// before a host is set up).
 ///
@@ -676,8 +676,9 @@ impl Interact {
 pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
     if !term.tty {
         // The URL is the answer when nobody is watching a browser: `gea pr view --web | cat`
-        // should still tell you where it would have gone.
-        let mut out = crate::output::stdout();
+        // should still tell you where it would have gone, and `--output` where to write it.
+        let dest = crate::output::dest_for(crate::session::output().as_deref());
+        let mut out = crate::output::open_dest(&dest)?;
         writeln!(out, "{url}")?;
         out.flush()?;
         return Ok(());
