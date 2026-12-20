@@ -32,6 +32,7 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::context::git::{FetchSpec, GitCtx, PushSpec};
+use gitea_core::error::render::{self, Command};
 use gitea_core::error::{StepFailure, TargetsPhase};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
@@ -60,9 +61,11 @@ const KEY_REPO: &str = "gea-backport-repo";
 const KEY_HOST: &str = "gea-backport-host";
 /// Where the backport is in its life, a [`BackportState`].
 const KEY_STATE: &str = "gea-backport-state";
+/// The milestone `-m` named, by title, so a bare `--continue` keeps it.
+const KEY_MILESTONE: &str = "gea-backport-milestone";
 /// Every key above, which a finished backport forgets.
-const KEYS: [&str; 7] =
-    [KEY_NUMBER, KEY_TARGET, KEY_ONTO, KEY_WORKTREE, KEY_REPO, KEY_HOST, KEY_STATE];
+const KEYS: [&str; 8] =
+    [KEY_NUMBER, KEY_TARGET, KEY_ONTO, KEY_WORKTREE, KEY_REPO, KEY_HOST, KEY_STATE, KEY_MILESTONE];
 
 /// Where a backport is in its life, recorded as `branch.<name>.gea-backport-state` until its pull
 /// request is open: what `--continue` may do with it when its worktree is gone.
@@ -172,6 +175,8 @@ pub enum Outcome {
     Picked,
     /// The target already has the change; nothing was left behind.
     AlreadyThere,
+    /// `branch` is already this target's backport, unfinished: `--continue --branch` finishes it.
+    Unfinished { branch: String },
     /// The cherry-pick stopped at conflicts in `files`; `kept` says whether it is still in
     /// progress on `branch`, in the worktree at `worktree`.
     Conflict { branch: String, worktree: String, files: Vec<String>, kept: bool },
@@ -205,13 +210,21 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             targets.join(", ")
         )),
     )?;
-    let milestone = milestone(&api, &found.slug, args, pr).await?;
+    let milestone = milestone(&api, &found.slug, args.milestone.as_deref(), pr).await?;
     let at = Opening { api: &api, slug: &found.slug, git, remote: &remote, pr, milestone };
 
-    // What finishes a kept backport, reaching this pull request's repository from anywhere.
-    let resume = found.command(rt.host(), "pr backport --continue").to_string();
+    // What finishes a kept backport, reaching this pull request's repository from anywhere,
+    // with the milestone asked for (recorded on the branch too).
+    let resume = found.command(rt.host(), "pr backport --continue");
+    let resume = match &args.milestone {
+        Some(m) => resume.flag_value("-m", m),
+        None => resume,
+    };
+    let again = Again { n, host: rt.host(), slug: &found.slug, args };
     let mut opened = Vec::new();
     let mut failed = Vec::new();
+    // Targets picked whose push or pull request failed: finished with `--continue`, not retried.
+    let mut kept = Vec::new();
     for (i, to) in targets.iter().enumerate() {
         let branch =
             args.branch.as_ref().map_or_else(|| default_branch(n, to), |b| b.as_str().to_owned());
@@ -224,14 +237,25 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             branch: &branch,
             host: rt.host(),
             slug: &found.slug,
-            resume: &resume,
+            milestone: args.milestone.as_deref(),
         };
         match job.run(|dir| rt.git_in(dir), args.keep) {
             Ok(Outcome::Picked) => match finish(&at, to, &branch).await {
                 Ok(made) => opened.push(made),
                 Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-                Err(e) => failed.push((to.clone(), StepFailure::new(e.to_string(), &e))),
+                Err(e) => {
+                    failed.push((to.clone(), unfinished(&e, &branch, &resume)));
+                    kept.push(Kept { to: to.clone(), branch });
+                }
             },
+            Ok(Outcome::Unfinished { branch }) => {
+                let finish = continue_on(&resume, &branch);
+                let said = format!(
+                    "{branch} is already an unfinished backport; finish it with `{finish}`"
+                );
+                failed.push((to.clone(), conflicted(defang_line(&said))));
+                kept.push(Kept { to: to.clone(), branch });
+            }
             Ok(Outcome::AlreadyThere) => {
                 support::note(
                     rt.term(),
@@ -239,13 +263,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 );
             }
             Ok(Outcome::Conflict { branch, worktree, files, kept: stopped }) => {
-                let kept_at = stopped.then_some((worktree.as_str(), resume.as_str()));
+                let kept_at = stopped.then_some((worktree.as_str(), &resume));
                 let said = conflict(to, &branch, &files, kept_at);
                 if stopped {
                     // Stopped on purpose: what was opened is still shown, and the targets not
                     // reached are named, before the conflict ends the command (exit 1).
                     show_opened(emit, &opened)?;
-                    let again = Again { n, host: rt.host(), slug: &found.slug, args };
                     return Err(kept_conflict(&again, said, &failed, &targets[i + 1..]));
                 }
                 failed.push((to.clone(), conflicted(said)));
@@ -254,7 +277,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Err(e) => failed.push((to.clone(), StepFailure::new(e.to_string(), &e))),
         }
     }
-    report(emit, &opened, failed, targets.len())
+    report(emit, &opened, failed, targets.len(), &again, &kept, &resume)
 }
 
 /// The created pull requests: their URLs, or the documents under `--json`.
@@ -307,21 +330,20 @@ struct Again<'a> {
 }
 
 impl Again<'_> {
-    fn command(&self, targets: &[String]) -> String {
-        let quote = gitea_core::dry_run::shell_word;
-        let mut words = vec![format!("pr backport {}", self.n)];
-        words.extend(targets.iter().map(|t| format!("--to {}", quote(t))));
-        if let Some(m) = &self.args.milestone {
-            words.push(format!("-m {}", quote(m)));
-        }
-        if self.args.keep {
-            words.push("--keep".to_owned());
-        }
-        gitea_core::error::render::command(
-            &words.join(" "),
+    /// `gea pr backport <n> --host … -R … --to <target>… [-m <milestone>] [--keep]`.
+    fn command(&self, targets: &[String]) -> Command {
+        let cmd = render::command_with(
+            &format!("pr backport {}", self.n),
+            &[],
             Some(&self.host.to_string()),
             Some(self.slug),
-        )
+        );
+        let cmd = targets.iter().fold(cmd, |cmd, to| cmd.flag_value("--to", to));
+        let cmd = match &self.args.milestone {
+            Some(m) => cmd.flag_value("-m", m),
+            None => cmd,
+        };
+        if self.args.keep { cmd.flag("--keep") } else { cmd }
     }
 }
 
@@ -331,25 +353,75 @@ fn report(
     opened: &[PullRequest],
     failed: Vec<(String, StepFailure)>,
     total: usize,
+    again: &Again<'_>,
+    kept: &[Kept],
+    resume: &Command,
 ) -> Result<()> {
     show_opened(emit, opened)?;
     if failed.is_empty() {
         return Ok(());
     }
+    Err(failure(failed, total, again, kept, resume, opened))
+}
+
+/// A target whose branch is kept, picked, for `--continue --branch` to finish: its push or pull
+/// request failed, or it was already an unfinished backport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    to: String,
+    branch: String,
+}
+
+/// `resume` (`gea pr backport --continue`, reaching the pull request, with `-m`) for `branch`.
+fn continue_on(resume: &Command, branch: &str) -> Command {
+    resume.clone().flag_value("--branch", branch)
+}
+
+/// The error for the targets that failed. When every one is kept (picked, its push or pull request
+/// failed, or already an unfinished backport), what is left is to finish them: a partial success
+/// whose next steps are their `--continue --branch` commands. Otherwise the one target's reason,
+/// or each target's with the command that backports those again, with this run's other flags;
+/// the kept ones are left out of it, their reasons naming their `--continue`.
+fn failure(
+    failed: Vec<(String, StepFailure)>,
+    total: usize,
+    again: &Again<'_>,
+    kept: &[Kept],
+    resume: &Command,
+    opened: &[PullRequest],
+) -> Error {
+    let is_kept = |to: &String| kept.iter().any(|k| k.to == *to);
+    if failed.iter().all(|(to, _)| is_kept(to)) {
+        let what = if total == 1 { "the backport was picked" } else { "every backport was picked" };
+        return Error::new(ErrorKind::PartlyDone {
+            what: what.to_owned(),
+            done: opened.iter().map(|p| format!("opened {}", defang_line(&p.html_url))).collect(),
+            failed,
+            retry: kept
+                .iter()
+                .map(|k| render::Carried::Gea(continue_on(resume, &k.branch)))
+                .collect(),
+        });
+    }
     if total == 1 {
         let why = failed.into_iter().map(|(_, why)| why.reason).collect::<Vec<_>>().join("; ");
-        return Err(Error::new(ErrorKind::StateConflict {
+        return Error::new(ErrorKind::StateConflict {
             resource: Some("backport".to_owned()),
             state: None,
             server_message: why,
-        }));
+        });
     }
-    Err(Error::new(ErrorKind::TargetsFailed {
-        phase: TargetsPhase::Act,
-        failed,
-        total,
-        retry: None,
-    }))
+    let targets: Vec<String> =
+        failed.iter().map(|(to, _)| to.clone()).filter(|to| !is_kept(to)).collect();
+    let retry = (!targets.is_empty()).then(|| again.command(&targets));
+    Error::new(ErrorKind::TargetsFailed { phase: TargetsPhase::Act, failed, total, retry })
+}
+
+/// A target picked cleanly whose push or pull request then failed (`err`): its branch is kept,
+/// recorded `picked`, and `--continue --branch` finishes it.
+fn unfinished(err: &Error, branch: &str, resume: &Command) -> StepFailure {
+    let finish = continue_on(resume, branch);
+    StepFailure::new(format!("{err}; {branch} is kept: finish it with `{finish}`"), err)
 }
 
 /// A conflict that undid its backport, as a failed target: no request failed, and it exits 1
@@ -373,14 +445,14 @@ fn default_branch(n: i64, to: &str) -> String {
     format!("backport-{n}-{}", to.replace('/', "-"))
 }
 
-/// `-m`, or the original's milestone.
+/// The milestone `title` names (`-m`), or the original's.
 async fn milestone(
     api: &Api,
     slug: &RepoSlug,
-    args: &Args,
+    title: Option<&str>,
     pr: &PullRequest,
 ) -> Result<Option<i64>> {
-    match &args.milestone {
+    match title {
         Some(title) => support::resolve::milestone_id(api, slug, title, IdFallback::Accept)
             .await
             .map(|id| Some(id.get())),
@@ -422,8 +494,8 @@ struct Job<'a> {
     /// The pull request's instance and repository, recorded for `--continue`.
     host: &'a HostKey,
     slug: &'a RepoSlug,
-    /// `gea pr backport --continue`, with the `--host` and `-R` that reach the pull request.
-    resume: &'a str,
+    /// `-m`, recorded for `--continue`.
+    milestone: Option<&'a str>,
 }
 
 impl Job<'_> {
@@ -432,6 +504,7 @@ impl Job<'_> {
     fn run(&self, open: impl Fn(&Path) -> Box<dyn GitCtx>, keep: bool) -> Result<Outcome> {
         match self.start()? {
             Started::AlreadyThere => Ok(Outcome::AlreadyThere),
+            Started::Unfinished => Ok(Outcome::Unfinished { branch: self.branch.to_owned() }),
             Started::At { onto, worktree } => {
                 let tree = open(Path::new(&worktree));
                 self.pick_in(tree.as_ref(), &worktree, &onto, keep)
@@ -445,20 +518,16 @@ impl Job<'_> {
         let git = self.git;
         let branch = self.branch;
         if git.rev_exists(&format!("refs/heads/{branch}"))? {
-            let quoted = gitea_core::dry_run::shell_word(branch);
-            // Only a branch with a backport recorded on it is one `--continue` can finish.
-            return Err(usage(if BackportState::of(git, branch)?.is_some() {
-                format!(
-                    "branch {branch} is an unfinished backport; finish it with `{} --branch \
-                     {quoted}`, or choose another branch with --branch",
-                    self.resume
-                )
-            } else {
-                format!(
-                    "branch {branch} already exists; choose another with --branch, or delete it \
-                     with `git branch -D {quoted}` if it is not needed"
-                )
-            }));
+            // A branch with a backport recorded on it is this target's, kept for `--continue`;
+            // any other is in the way.
+            if BackportState::of(git, branch)?.is_some() {
+                return Ok(Started::Unfinished);
+            }
+            return Err(usage(format!(
+                "branch {branch} already exists; choose another with --branch, or delete it \
+                 with `git branch -D {}` if it is not needed",
+                gitea_core::dry_run::shell_word(branch)
+            )));
         }
         let onto = fetch_tip(git, self.remote, &format!("refs/heads/{}", self.to))?;
         let last = self.picks.last().map_or("", String::as_str);
@@ -496,6 +565,9 @@ impl Job<'_> {
             (KEY_STATE, BackportState::Picking.as_str().to_owned()),
         ] {
             self.git.config_set_local(&format!("branch.{branch}.{key}"), &value)?;
+        }
+        if let Some(title) = self.milestone {
+            self.git.config_set_local(&format!("branch.{branch}.{KEY_MILESTONE}"), title)?;
         }
         let mut argv = vec!["cherry-pick", "-x", "--allow-empty"];
         argv.extend(self.picks.iter().map(String::as_str));
@@ -558,6 +630,8 @@ impl Job<'_> {
 enum Started {
     /// The target already has the change; nothing was made.
     AlreadyThere,
+    /// The branch is already this target's backport, unfinished; nothing was made.
+    Unfinished,
     /// The backport branch, from `onto`, checked out in the worktree at `worktree`.
     At { onto: String, worktree: String },
 }
@@ -658,9 +732,10 @@ fn empty_pick(git: &dyn GitCtx) -> bool {
 
 /// The message for a conflict on `to`: kept, in its worktree and with the command that resumes
 /// the backport (`kept`), or undone.
-fn conflict(to: &str, branch: &str, files: &[String], kept: Option<(&str, &str)>) -> String {
+fn conflict(to: &str, branch: &str, files: &[String], kept: Option<(&str, &Command)>) -> String {
     let files = if files.is_empty() { String::new() } else { format!(" in {}", files.join(", ")) };
     let said = if let Some((worktree, resume)) = kept {
+        let resume = continue_on(resume, branch);
         format!(
             "cherry-picking to {to} conflicts{files}; {branch} is kept in the worktree {worktree}: \
              resolve the conflicts there, `git add` them, `git cherry-pick --continue`, then \
@@ -749,7 +824,8 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
         args.yes,
         Action::Fragment(&format!("push {branch} to {remote} and open its pull request")),
     )?;
-    let milestone = milestone(api, &found.slug, args, &found.pr).await?;
+    let title = requested_milestone(args.milestone.as_deref(), get(KEY_MILESTONE));
+    let milestone = milestone(api, &found.slug, title.as_deref(), &found.pr).await?;
     let at = Opening { api, slug: &found.slug, git, remote: &remote, pr: &found.pr, milestone };
     let opened = finish(&at, &to, &branch).await?;
     if let Some(dir) = worktree {
@@ -788,12 +864,24 @@ fn ready_to_push(git: &dyn GitCtx, branch: &str, tree: Option<(&str, &dyn GitCtx
     }
     match BackportState::of(git, branch)? {
         Some(BackportState::Picked) => Ok(()),
-        Some(BackportState::Picking) | None => Err(usage(defang_line(&format!(
-            "the worktree holding {branch}'s unfinished pick is gone, so nothing was pushed; start \
-             over: delete the branch with `git branch -D {}` and run the backport again",
-            gitea_core::dry_run::shell_word(branch)
-        )))),
+        Some(BackportState::Picking) | None => {
+            let quoted = gitea_core::dry_run::shell_word(branch);
+            Err(usage(defang_line(&format!(
+                "the worktree holding {branch}'s unfinished pick is gone, so nothing was pushed. \
+                 Start over: delete the branch with `git branch -D {quoted}` and run the backport \
+                 again. Or, if you finished the pick on the branch yourself, check it (`git log \
+                 {quoted}`), mark it done with `git config branch.{branch}.{KEY_STATE} {}`, and \
+                 run `--continue` again",
+                BackportState::Picked.as_str()
+            ))))
+        }
     }
+}
+
+/// The milestone `--continue` asks for: the `-m` typed with it, or else the one recorded on the
+/// branch when the backport started, so a bare `--continue` keeps it.
+fn requested_milestone(typed: Option<&str>, recorded: Option<String>) -> Option<String> {
+    typed.map(str::to_owned).or(recorded)
 }
 
 /// The recorded worktree, if it is still there. One already removed (after a clean pick, or by
@@ -1033,6 +1121,9 @@ mod tests {
         std::sync::LazyLock::new(|| HostKey::parse("h").expect("a host"));
     static SLUG: std::sync::LazyLock<RepoSlug> =
         std::sync::LazyLock::new(|| RepoSlug::new("o", "r"));
+    static RESUME: std::sync::LazyLock<Command> = std::sync::LazyLock::new(|| {
+        render::command_with("pr backport --continue", &[], Some("h"), Some(&SLUG))
+    });
 
     fn job<'a>(git: &'a FakeGit, picks: &'a [String]) -> Job<'a> {
         Job {
@@ -1044,7 +1135,7 @@ mod tests {
             branch: "backport-42-release-1",
             host: &HOST,
             slug: &SLUG,
-            resume: "gea pr backport --continue --host h -R o/r",
+            milestone: None,
         }
     }
 
@@ -1052,6 +1143,7 @@ mod tests {
     fn pick(job: &Job<'_>, git: &FakeGit, keep: bool) -> Result<Outcome> {
         match job.start()? {
             Started::AlreadyThere => Ok(Outcome::AlreadyThere),
+            Started::Unfinished => Ok(Outcome::Unfinished { branch: job.branch.to_owned() }),
             Started::At { onto, worktree } => job.pick_in(git, &worktree, &onto, keep),
         }
     }
@@ -1180,7 +1272,7 @@ mod tests {
         assert!(lines.contains("branch.backport-42-release-1.gea-backport-repo o/r"), "{lines}");
         assert!(lines.contains("branch.backport-42-release-1.gea-backport-host h"), "{lines}");
         let resume = "gea pr backport --continue --host h -R o/r";
-        let said = conflict("release/1", "b", &[], Some((WORKTREE, resume)));
+        let said = conflict("release/1", "b", &[], Some((WORKTREE, &RESUME)));
         assert!(said.contains(resume) && said.contains(WORKTREE), "{said}");
     }
 
@@ -1257,7 +1349,7 @@ mod tests {
             branch: "backport-42-release-1",
             host: &HOST,
             slug: &SLUG,
-            resume: "gea pr backport --continue",
+            milestone: None,
         };
         let open = |dir: &Path| -> Box<dyn GitCtx> { Box::new(GitCli::in_dir(dir)) };
         assert_eq!(job.run(open, false).unwrap(), Outcome::Picked);
@@ -1268,7 +1360,7 @@ mod tests {
         let picked = sh(&clone, &["show", "-s", "--format=%s", "backport-42-release-1"]);
         assert_eq!(picked, "track local.toml");
         // Until its pull request is open (a failed push, say) it is unfinished: found again by
-        // `--continue`, its removed worktree pruned, and a plain rerun pointed there.
+        // `--continue`, its removed worktree pruned, and a plain rerun keeps it for that.
         assert_eq!(kept_branch(&git, None).unwrap().as_deref(), Some("backport-42-release-1"));
         let recorded =
             git.config_get("branch.backport-42-release-1.gea-backport-worktree").unwrap();
@@ -1276,8 +1368,8 @@ mod tests {
         let state = BackportState::of(&git, "backport-42-release-1").unwrap();
         assert_eq!(state, Some(BackportState::Picked));
         assert_eq!(live_worktree(&git, recorded), None, "removed, and pruned");
-        let again = job.run(open, false).expect_err("the branch exists");
-        assert!(again.to_string().contains("--continue --branch backport-42-release-1"), "{again}");
+        let again = job.run(open, false).unwrap();
+        assert_eq!(again, Outcome::Unfinished { branch: "backport-42-release-1".to_owned() });
 
         // A conflict kept with --keep: the worktree stays, with the pick in progress there.
         std::fs::write(clone.join("a"), "on release\n").unwrap();
@@ -1337,8 +1429,9 @@ mod tests {
         let key = format!("branch.b.{KEY_STATE}");
         let picking = FakeGit::repo().with_config(&key, "picking");
         let e = ready_to_push(&picking, "b", None).expect_err("half picked");
+        assert!(rendered(&e).contains("git config branch.b.gea-backport-state picked"), "{e}");
         assert!(
-            e.to_string().contains("start over") && e.to_string().contains("git branch -D b"),
+            e.to_string().contains("Start over") && e.to_string().contains("git branch -D b"),
             "{e}"
         );
         assert!(ready_to_push(&FakeGit::repo(), "b", None).is_err(), "no state: not picked");
@@ -1357,6 +1450,102 @@ mod tests {
         assert!(ready_to_push(&picking, "b", Some(("/w/b", &stopped))).is_err());
     }
 
+    fn resume_cmd() -> Command {
+        render::command_with("pr backport --continue", &[], Some("h"), Some(&SLUG))
+            .flag_value("-m", "v 1.0")
+    }
+
+    fn rendered(e: &Error) -> String {
+        gitea_core::error::render::render(e, gitea_core::error::render::Color::Never)
+    }
+
+    /// Bug this prevents: a backport whose push or pull request failed after a clean pick
+    /// retried with the same `--to`, which then stopped at "branch already exists", or told to
+    /// "run the command again naming only these targets". When every failure is a kept branch,
+    /// what is printed is the `--continue --branch` command for each, with the `-m` asked for;
+    /// beside other failures, the retry names only those, and the kept ones their `--continue`.
+    #[test]
+    fn unfinished_targets_are_continued_not_retried() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let argv = ["x", "42", "--to", "a", "--to", "b", "--to", "c", "-m", "v 1.0"];
+        let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
+        let again = Again { n: 42, host: &HOST, slug: &SLUG, args: &args };
+        let push = Error::new(ErrorKind::GitFailed {
+            command: "git push origin refs/heads/backport-42-a".to_owned(),
+            stderr: "rejected".to_owned(),
+            status: Some(1),
+        });
+        let resume = resume_cmd();
+        let kept = |to: &str, branch: &str| Kept { to: to.to_owned(), branch: branch.to_owned() };
+
+        let all = vec![
+            ("a".to_owned(), unfinished(&push, "backport-42-a", &resume)),
+            ("b".to_owned(), unfinished(&push, "backport-42-b", &resume)),
+        ];
+        let e = failure(
+            all,
+            3,
+            &again,
+            &[kept("a", "backport-42-a"), kept("b", "backport-42-b")],
+            &resume,
+            &[],
+        );
+        let said = rendered(&e);
+        for b in ["backport-42-a", "backport-42-b"] {
+            let finish =
+                format!("gea pr backport --continue --host h -R o/r -m 'v 1.0' --branch {b}");
+            assert!(said.contains(&finish), "{said}");
+        }
+        assert!(!said.contains("naming only these targets") && !said.contains("--to"), "{said}");
+        assert_eq!(e.exit_code(), 1);
+
+        let mixed = vec![
+            ("b".to_owned(), unfinished(&push, "backport-42-b", &resume)),
+            ("c".to_owned(), conflicted("cherry-picking to c conflicts".to_owned())),
+        ];
+        let said =
+            rendered(&failure(mixed, 3, &again, &[kept("b", "backport-42-b")], &resume, &[]));
+        assert!(said.contains("gea pr backport 42 --host h -R o/r --to c -m 'v 1.0'"), "{said}");
+        assert!(!said.contains("--to b"), "b is continued, not retried: {said}");
+        assert!(
+            said.contains("--continue --host h -R o/r -m 'v 1.0' --branch backport-42-b"),
+            "{said}"
+        );
+
+        // One target, kept: its `--continue` too.
+        let one = vec![("a".to_owned(), unfinished(&push, "backport-42-a", &resume))];
+        let said = rendered(&failure(one, 1, &again, &[kept("a", "backport-42-a")], &resume, &[]));
+        assert!(
+            said.contains("--continue --host h -R o/r -m 'v 1.0' --branch backport-42-a"),
+            "{said}"
+        );
+    }
+
+    /// `-m` is recorded on the branch, so a bare `--continue` keeps it; one typed with
+    /// `--continue` wins.
+    #[test]
+    fn continue_keeps_the_recorded_milestone() {
+        let picks = vec!["c1".to_owned()];
+        let git = conflicting();
+        let job = Job { milestone: Some("v 1.0"), ..job(&git, &picks) };
+        pick(&job, &git, true).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(
+            lines.contains("branch.backport-42-release-1.gea-backport-milestone v 1.0"),
+            "{lines}"
+        );
+        assert_eq!(requested_milestone(None, Some("v 1.0".to_owned())).as_deref(), Some("v 1.0"));
+        assert_eq!(
+            requested_milestone(Some("v 2"), Some("v 1.0".to_owned())).as_deref(),
+            Some("v 2")
+        );
+        assert_eq!(requested_milestone(None, None), None);
+    }
+
     /// Bug this prevents: a rerun on a branch of the same name told to `--continue` a backport
     /// that was never one. Only a branch with a backport recorded is named with `--continue
     /// --branch`; any other with `--branch` or deleting it.
@@ -1370,9 +1559,10 @@ mod tests {
         let kept = FakeGit::repo()
             .with_rev("refs/heads/backport-42-release-1")
             .with_config(&format!("branch.backport-42-release-1.{KEY_STATE}"), "picked");
-        let e = job(&kept, &picks).start().expect_err("exists");
-        let said = e.to_string();
-        assert!(said.contains("--continue --host h -R o/r --branch backport-42-release-1"), "{e}");
+        // An unfinished backport's branch is not refused: it is kept, for `--continue`.
+        let open = |_: &Path| -> Box<dyn GitCtx> { Box::new(FakeGit::repo()) };
+        let outcome = job(&kept, &picks).run(open, false).unwrap();
+        assert_eq!(outcome, Outcome::Unfinished { branch: "backport-42-release-1".to_owned() });
     }
 
     /// Bug this prevents: on Windows, `canonicalize` answering a `\\?\` verbatim path, which
@@ -1463,10 +1653,40 @@ mod tests {
         assert!(said.contains("not attempted: release/2, release/3"), "{said}");
         assert!(
             said.contains(
-                "gea pr backport 42 --to release/2 --to release/3 -m 'v 1.0' --keep \
-                 --host git.work.example -R o/r"
+                "gea pr backport 42 --host git.work.example -R o/r --to release/2 --to release/3 \
+                 -m 'v 1.0' --keep"
             ),
             "{said}"
+        );
+    }
+
+    /// Several targets with some failed: exit 1, each named with its reason, and a retry that
+    /// backports only the failed ones to the same repository with the same flags.
+    #[test]
+    fn failed_targets_carry_a_retry_for_just_those() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let argv = ["x", "42", "--to", "a", "--to", "b", "--to", "c", "-m", "v 1.0"];
+        let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
+        let host = gitea_core::config::HostKey::parse("git.work.example").unwrap();
+        let slug = RepoSlug::new("o", "r");
+        let again = Again { n: 42, host: &host, slug: &slug, args: &args };
+        let failed = vec![
+            ("b".to_owned(), conflicted("push refused".to_owned())),
+            ("c".to_owned(), conflicted("cherry-picking to c conflicts".to_owned())),
+        ];
+        let e = failure(failed, 3, &again, &[], &RESUME, &[]);
+        assert_eq!(e.exit_code(), 1);
+        let ErrorKind::TargetsFailed { phase, failed, total, retry } = e.kind() else {
+            panic!("several targets fail as TargetsFailed: {:?}", e.kind())
+        };
+        assert_eq!((*phase, failed.len(), *total), (TargetsPhase::Act, 2, 3));
+        assert_eq!(
+            retry.as_ref().map(ToString::to_string).as_deref(),
+            Some("gea pr backport 42 --host git.work.example -R o/r --to b --to c -m 'v 1.0'")
         );
     }
 
