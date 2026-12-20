@@ -357,9 +357,14 @@ fn empty_branch_note(args: &ListArgs, here: &RepoContext) -> Option<String> {
             format!("pull_request runs carry no branch on Gitea; `{ci}` finds them by commit")
         }
         Ok(Target::Pr(_) | Target::Commit(_)) | Err(_) => {
-            "pull_request runs carry no branch on Gitea; gea ci finds them by commit, given the \
-             branch's pull request number"
-                .to_owned()
+            let prs = here.command(&format!(
+                "pr list --head {} --state all",
+                gitea_core::dry_run::shell_word(b)
+            ));
+            format!(
+                "pull_request runs carry no branch on Gitea; gea ci finds them by commit, given \
+                 the branch's pull request number, which `{prs}` shows"
+            )
         }
     })
 }
@@ -1821,6 +1826,11 @@ mod tests {
             assert!(note.contains("pull_request runs carry no branch"), "{branch}: {note}");
             assert!(!note.contains(&format!("ci {branch}")), "{branch}: {note}");
             assert!(!note.contains("ci '"), "{branch}: {note}");
+            let pr_list = format!(
+                "`gea pr list --head {} --state all --host git.example.org -R o/r`",
+                gitea_core::dry_run::shell_word(branch)
+            );
+            assert!(note.contains(&pr_list), "{branch}: {note}");
         }
     }
 
