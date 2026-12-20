@@ -169,14 +169,13 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     };
 
     let mut setup = Setup::load()?;
-    let term = Term::detect();
     let tls = crate::runtime::tls_policy(globals);
 
     let selected: Vec<HostKey> = match globals.host.as_deref() {
         Some(h) => vec![setup.hosts.resolve_host(Some(h), common::env())?],
         None => setup.hosts.keys(),
     };
-    let mut emit = emit.bind(&term);
+    let mut emit = emit.bind(&Term::detect());
 
     if selected.is_empty() {
         // `[]` and exit 0 under a machine flag, for the same reason an empty list is not an error
@@ -217,13 +216,11 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         common::warn(&e);
     }
 
+    show(&mut emit, &rows)?;
     if emit.machine() {
-        emit.json(&Value::Array(rows.iter().map(Row::to_json).collect()))?;
         // Exit 0 even when a host failed: the user asked for a report and got a correct one.
         return Ok(());
     }
-
-    emit.render_text(|out| write_human(&rows, &term, out))?;
 
     // Report the first real failure through the taxonomy rather than inventing an exit code, so
     // the "what to do" block the renderer attaches to a `TokenRejected` survives. Note this is
@@ -233,6 +230,16 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// The report: every row as a JSON array under machine output, otherwise the human view, drawn
+/// for where it goes ([`Emit::term`]): the terminal, or a pipe for `--output`'s file.
+fn show(emit: &mut Emit, rows: &[Row]) -> Result<()> {
+    if emit.machine() {
+        return emit.json(&Value::Array(rows.iter().map(Row::to_json).collect()));
+    }
+    let drawn = *emit.term();
+    emit.render_text(|out| write_human(rows, &drawn, out))
 }
 
 /// A [`Row`] with its `GET /user` still outstanding.
@@ -574,6 +581,24 @@ mod tests {
         let out = rendered(&[r]);
         assert!(out.contains("not applicable"), "{out}");
         assert!(!out.contains("--scopes"), "{out}");
+    }
+
+    /// Bug this prevents: the report drawn for the terminal the command runs on into
+    /// `--output`'s file, which then holds colour escape codes a program reading it trips on.
+    #[test]
+    fn a_report_saved_to_a_file_has_no_escape_codes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("status.txt");
+        let g = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let Ok(Prepared::Ready(emit)) = Emit::prepare(&g, FieldTable::Local(FIELDS)) else {
+            panic!("prepared")
+        };
+        let colour = Term { color: true, hyperlinks: true, ..Term::tty(100) };
+        let mut emit = emit.bind(&colour);
+        show(&mut emit, &[row(true), row(false)]).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("Logged in to git.example.org"), "{saved}");
+        assert!(!saved.contains('\x1b'), "{saved:?}");
     }
 
     fn rendered(rows: &[Row]) -> String {

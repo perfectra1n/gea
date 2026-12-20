@@ -65,9 +65,32 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         );
     }
 
-    let mut out = Emit::plain(globals);
-    // A newline for a human, none for a pipe. `$(gea auth token)` strips a trailing newline
-    // anyway, but `read -r -N` and a `curl --config -` do not, and a stray byte in an
-    // `Authorization` header is a 401 nobody can explain.
-    if term.tty { out.line(credential.expose()) } else { out.text(credential.expose()) }
+    print(Emit::plain(globals).bind(&term), credential.expose())
+}
+
+/// The token, with a newline for a human and none for a pipe or a file. `$(gea auth token)`
+/// strips a trailing newline anyway, but `read -r -N` and a `curl --config -` do not, and a stray
+/// byte in an `Authorization` header is a 401 nobody can explain.
+/// Whether it is a human is [`Emit::term`]'s answer: the terminal, or a pipe for `--output`'s
+/// file.
+fn print(mut out: Emit, token: &str) -> Result<()> {
+    if out.term().tty { out.line(token) } else { out.text(token) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug this prevents: `gea auth token --output token.txt` run at a terminal writing the
+    /// newline meant for the person at it into the file, a stray byte in whatever header the
+    /// file is read into.
+    #[test]
+    fn a_token_saved_to_a_file_has_no_newline() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token.txt");
+        let g = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let tty = Term::tty(80);
+        print(Emit::plain(&g).bind(&tty), "s3cret").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "s3cret");
+    }
 }
