@@ -33,6 +33,7 @@
 //! tool, so it says so rather than wrapping one of them badly.
 
 use clap::{Args as ClapArgs, Subcommand};
+use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_model::Package;
@@ -276,7 +277,6 @@ async fn view(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        globals,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -338,7 +338,6 @@ async fn files(
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        globals,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -385,7 +384,6 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     let owner = owner_for(rt, api, globals, args.owner.as_ref()).await?;
     let found = resolve(
         api,
-        globals,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -451,12 +449,23 @@ async fn fetch(
     r#type: Option<&str>,
     name: Option<&str>,
 ) -> Result<Vec<Package>> {
+    support::Window::new(None, globals).drain(listing(api, owner, r#type, name)).await
+}
+
+/// `owner`'s packages, filtered on the server by type and by `name` as a substring, as a stream
+/// that follows the collection to its end.
+fn listing(
+    api: &Api,
+    owner: &str,
+    r#type: Option<&str>,
+    name: Option<&str>,
+) -> gitea_core::http::ItemStream<Package> {
     let query = gitea_client::query::ListPackagesQuery {
         r#type: r#type.map(str::to_owned),
         q: name.map(str::to_owned),
         ..Default::default()
     };
-    support::Window::new(None, globals).drain(api.package().list_packages(owner, &query)).await
+    api.package().list_packages(owner, &query)
 }
 
 /// Find the one package version the user meant.
@@ -464,10 +473,11 @@ async fn fetch(
 /// The API's path needs `{type}` and `{version}` as well as the name, and a user reading
 /// `gea package list` knows the name. So an omitted type or version is resolved by listing and
 /// insisting the answer is unique — never by picking the first, which would silently delete the
-/// wrong version the one time it mattered.
+/// wrong version the one time it mattered. The listing is the whole collection, never `-L`'s
+/// window of it: a second version past the window is exactly the one that makes the name
+/// ambiguous.
 async fn resolve(
     api: &Api,
-    globals: &GlobalOpts,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -483,7 +493,8 @@ async fn resolve(
             .map_err(|e| explain_missing(e, owner, name, Some(v), Some(t)));
     }
 
-    let candidates: Vec<Package> = fetch(api, globals, owner, r#type, Some(name))
+    let candidates: Vec<Package> = listing(api, owner, r#type, Some(name))
+        .try_collect::<Vec<_>>()
         .await
         .map_err(|e| explain(e, owner))?
         .into_iter()
@@ -687,10 +698,31 @@ mod tests {
             testing::one_page(body),
         ));
         let api = testing::api(fake);
-        let found =
-            resolve(&api, &GlobalOpts::default(), "acme", "mycrate", None, None).await.unwrap();
+        let found = resolve(&api, "acme", "mycrate", None, None).await.unwrap();
         assert_eq!(found.name, "mycrate");
         assert_eq!(found.version, "1.2.3");
+    }
+
+    /// Bug this prevents: the uniqueness check reading only the first `-L` (30 by default)
+    /// packages, so a second version further down the collection went unseen and `package delete
+    /// mycrate` deleted the first one it saw instead of refusing as ambiguous.
+    #[tokio::test]
+    async fn resolution_reads_every_match_past_the_list_window() {
+        let item = |id: usize, name: &str, version: &str| {
+            format!(r#"{{"id":{id},"name":"{name}","version":"{version}","type":"cargo"}}"#)
+        };
+        let mut items = vec![item(1, "mycrate", "1.0.0")];
+        items.extend((2..=34).map(|id| item(id, "mycrate-macros", &format!("0.{id}.0"))));
+        items.push(item(35, "mycrate", "2.0.0"));
+        let fake = Arc::new(FakeTransport::new().on(
+            testing::method("GET"),
+            "/api/v1/packages/acme",
+            testing::one_page(&format!("[{}]", items.join(","))),
+        ));
+        let api = testing::api(fake);
+        let e = resolve(&api, "acme", "mycrate", None, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("matches 2 package versions"), "{e}");
     }
 
     /// Fully specified: one request to the versioned path, and no listing at all. This is the
@@ -703,10 +735,7 @@ mod tests {
             Canned::json(200, r#"{"id":1,"name":"mycrate","version":"1.2.3","type":"cargo"}"#),
         ));
         let api = testing::api(fake.clone());
-        let found =
-            resolve(&api, &GlobalOpts::default(), "acme", "mycrate", Some("1.2.3"), Some("cargo"))
-                .await
-                .unwrap();
+        let found = resolve(&api, "acme", "mycrate", Some("1.2.3"), Some("cargo")).await.unwrap();
         assert_eq!(found.version, "1.2.3");
         assert_eq!(fake.call_count(), 1, "no listing request should have been made");
     }
