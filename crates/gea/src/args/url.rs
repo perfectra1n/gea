@@ -28,17 +28,56 @@ const SERVER_PATHS: &str =
 const AT_REFUSED: &str =
     "an `@` in an address can hide a username or token; write a literal @ in a path as %40";
 
-/// Whether a remote address may carry a credential, for a warning before it is stored: any
-/// unencoded `@`, wherever it stands, or a userinfo the URL standard reads, whatever else is
-/// wrong with the address, or a query parameter named for a credential (`?private_token=`). A
-/// warning that may be needless beats one that is missing. The one exception to the `@` rule is
-/// how ssh names its user, a login with no secret in it: `git@host:o/r` and `ssh://git@host/o/r`,
-/// also under `git+ssh://` and `ssh+git://` ([`ssh_login_only`]).
-pub fn may_carry_credentials(address: &str) -> bool {
+/// Why a remote address may carry a credential, each with its own fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialRisk {
+    /// An unencoded `@` (one that can end a username or password), or a userinfo the URL
+    /// standard reads.
+    Userinfo,
+    /// A query or fragment parameter named for a credential (`?token=`, `#access_token=`).
+    Query,
+}
+
+impl CredentialRisk {
+    /// What to do about it, for a note before the address is stored.
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::Userinfo => {
+                "this address has an `@` that can end a username or password, which Gitea saves \
+                 with the mirror and your shell keeps in its history; give the user with \
+                 --username and the password at the prompt instead (a literal @ in a path is \
+                 written %40)"
+            }
+            Self::Query => {
+                "this address has a parameter named for a credential (token=, password=, …), \
+                 which Gitea saves with the mirror and your shell keeps in its history; drop it \
+                 from the address and give the credential with --username and the password \
+                 prompt instead"
+            }
+        }
+    }
+}
+
+/// Why a remote address may carry a credential, for a warning before it is stored; empty when
+/// nothing in it looks like one.
+///
+/// [`CredentialRisk::Userinfo`] for any unencoded `@`, wherever it stands, or a userinfo the URL
+/// standard reads, whatever else is wrong with the address; [`CredentialRisk::Query`] for a
+/// parameter named for a credential ([`carries_credential_query`]). A warning that may be
+/// needless beats one that is missing. The one exception to the `@` rule is how ssh names its
+/// user, a login with no secret in it: `git@host:o/r` and `ssh://git@host/o/r`, also under
+/// `git+ssh://` and `ssh+git://` ([`ssh_login_only`]).
+pub fn credential_risks(address: &str) -> Vec<CredentialRisk> {
     let address = address.trim();
-    let flagged = address.contains('@')
+    let at = address.contains('@')
         || TypedUrl::parse(address).is_ok_and(|typed| typed.has_credentials());
-    (flagged && !ssh_login_only(address)) || carries_credential_query(address)
+    [
+        (at && !ssh_login_only(address), CredentialRisk::Userinfo),
+        (carries_credential_query(address), CredentialRisk::Query),
+    ]
+    .into_iter()
+    .filter_map(|(found, risk)| found.then_some(risk))
+    .collect()
 }
 
 /// Whether `address` is an ssh address whose only `@` ends a bare login name: scp's
@@ -183,12 +222,13 @@ pub fn gitea_repo_name(name: &str) -> bool {
         && !RESERVED_ENDINGS.iter().any(|ending| lower.ends_with(ending))
 }
 
-/// Whether the query string names a credential (`?private_token=..`, `?access_token=..`,
-/// `?password=..`): Gitea stores the whole address, query included. Each name is read
+/// Whether the query or the fragment names a credential (`?private_token=..`,
+/// `#access_token=..`, `?password=..`): Gitea stores the whole address. Read as the masking reads
+/// it ([`redact::url`]): from the first `?` or `#`, pairs split on `&`, `?` and `#`, each name
 /// percent-decoded, as the server reads it (`?%74oken=` is `token`).
 fn carries_credential_query(address: &str) -> bool {
-    let Some((_, query)) = address.split_once('?') else { return false };
-    query.split(['&', '?']).any(|pair| {
+    let Some(start) = address.find(['?', '#']) else { return false };
+    address[start + 1..].split(['&', '?', '#']).any(|pair| {
         let key = pair.split_once('=').map_or(pair, |(key, _)| key);
         redact::is_sensitive_query(&redact::percent_decoded(key))
     })
@@ -366,7 +406,7 @@ mod tests {
             "https://abc/def/ghi@h/o/r",
             "https://h/team/lib@v2.git",
         ] {
-            assert!(may_carry_credentials(warned), "{warned}");
+            assert!(!credential_risks(warned).is_empty(), "{warned}");
         }
         for quiet in [
             "https://github.com/me/proj.git",
@@ -380,7 +420,40 @@ mod tests {
             "git+ssh://git@h/o/r",
             "SSH+GIT://git@h/o/r",
         ] {
-            assert!(!may_carry_credentials(quiet), "{quiet}");
+            assert!(credential_risks(quiet).is_empty(), "{quiet}");
         }
+    }
+
+    /// Each cause has its own advice: a userinfo is moved to `--username` and the prompt, a
+    /// credential parameter is dropped from the address. Both are named when both are there.
+    #[test]
+    fn each_cause_of_a_credential_warning_is_named_with_its_own_fix() {
+        use CredentialRisk::{Query, Userinfo};
+        for (address, want) in [
+            ("https://me:pw@h/o/r", &[Userinfo][..]),
+            ("https://h/o/r?private_token=x", &[Query]),
+            ("https://me:pw@h/o/r?token=x", &[Userinfo, Query]),
+            // A fragment is read for parameters too, as the masking reads it.
+            ("https://h/o/r#access_token=x", &[Query]),
+            ("https://h/o/r?ref=main#token=x", &[Query]),
+            ("https://h/o/r", &[]),
+        ] {
+            assert_eq!(credential_risks(address), want, "{address}");
+        }
+        assert!(Userinfo.advice().contains("--username"), "{}", Userinfo.advice());
+        assert!(Userinfo.advice().contains("%40"), "{}", Userinfo.advice());
+        assert!(Query.advice().contains("drop"), "{}", Query.advice());
+        assert!(!Query.advice().contains("%40"), "{}", Query.advice());
+    }
+
+    /// Bug this prevents: a credential after `#` accepted into an import address, which the
+    /// masking would hide but Gitea would store.
+    #[test]
+    fn a_credential_parameter_after_a_fragment_mark_is_found() {
+        assert!(carries_credential_query("https://h/o/r#access_token=x"));
+        assert!(carries_credential_query("https://h/o/r?a=1#b=2&password=x"));
+        assert!(!carries_credential_query("https://h/o/r#readme"));
+        let said = "https://h/o/r#token=s3cret".parse::<CloneUrl>().unwrap_err().to_string();
+        assert!(said.contains("credentials") && !said.contains("s3cret"), "{said}");
     }
 }

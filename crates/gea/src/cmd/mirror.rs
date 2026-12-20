@@ -36,7 +36,7 @@ use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
-use crate::args::{MirrorInterval, YesArg, may_carry_credentials};
+use crate::args::{MirrorInterval, YesArg, credential_risks};
 use crate::cmd::support::render::YesNo;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -218,11 +218,8 @@ async fn add(
     // Gitea stores the remote address verbatim, so a password in the URL is persisted
     // server-side *and* is now in the user's shell history. `--username`/`--password` keep it
     // out of both.
-    if may_carry_credentials(&args.address) {
-        support::note(
-            rt.term(),
-            "note: this address may carry a credential (an `@` that can end a username or password, or a query parameter such as token= or password=), which Gitea saves with the mirror and your shell keeps in its history. Use --username and enter the password at the prompt instead; a literal @ in a path is written %40.",
-        );
+    for risk in credential_risks(&args.address) {
+        support::note(rt.term(), &format!("note: {}.", risk.advice()));
     }
 
     let password = match (&args.username, &args.password) {
