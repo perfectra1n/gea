@@ -397,21 +397,43 @@ pub(crate) fn pick_job<'a, T>(
     })
 }
 
+/// The id is what was asked for, a name the headline can show as one; the jobs there are is
+/// the hint.
 fn job_not_found(what: &str, have: Vec<String>) -> Error {
-    let have = if have.is_empty() { "none yet".to_owned() } else { have.join(", ") };
+    let hint = if have.is_empty() {
+        "the run has no jobs yet".to_owned()
+    } else {
+        format!("the jobs are: {}", have.join(", "))
+    };
     Error::new(ErrorKind::ResourceNotFound {
         kind: gitea_core::error::Resource::Other("job"),
-        id: format!("{what} (the jobs are: {have})"),
+        id: what.to_owned(),
         slug: None,
         org: None,
         // Discovered locally: the job listing succeeded and nothing in it matched.
         server_message: None,
     })
+    .with_hint(hint)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: the headline quoting prose as if it were a name, `there is no job
+    /// "build (the jobs are: test, lint)"`. The id is what was asked for; the jobs there are
+    /// is the hint.
+    #[test]
+    fn a_missing_job_is_named_as_asked_and_the_jobs_are_a_hint() {
+        let e = job_not_found("build", vec!["test".into(), "lint".into()]);
+        let ErrorKind::ResourceNotFound { id, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(id, "build");
+        let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(text.starts_with("error: there is no job build\n"), "{text}");
+        assert!(text.contains("the jobs are: test, lint"), "{text}");
+        let e = job_not_found("build", Vec::new());
+        assert_eq!(e.ctx.hint.as_deref(), Some("the run has no jobs yet"));
+    }
     use crate::cmd::support::testing::{self, on, on_fn};
     use gitea_core::http::transport::Canned;
     use std::sync::Arc;
@@ -874,7 +896,8 @@ mod tests {
         for r in [JobRef::Id(JobId::new(99)), JobRef::Name("deploy".into())] {
             let err = resolve_job(&jobs(), &r).unwrap_err();
             assert_eq!(err.exit_code(), 5, "{err}");
-            assert!(err.to_string().contains("Fast Checks (fmt + static lints) (id 14)"), "{err}");
+            let hint = err.ctx.hint.as_deref().unwrap_or_default();
+            assert!(hint.contains("Fast Checks (fmt + static lints) (id 14)"), "{hint}");
         }
     }
 

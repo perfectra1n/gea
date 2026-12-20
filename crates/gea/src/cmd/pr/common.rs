@@ -128,15 +128,20 @@ async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullReque
         .ok_or_else(|| no_pull_request_for(slug, branch))
 }
 
+/// The id is the branch alone, a name the headline can show as one; what it is the head of is
+/// the hint.
 fn no_pull_request_for(slug: &RepoSlug, branch: &str) -> Error {
     Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::PullRequest,
-        id: format!("head branch {branch}"),
+        id: branch.to_owned(),
         slug: Some(slug.clone()),
         org: None,
         // Discovered locally: the listing succeeded and nothing in it matched.
         server_message: None,
     })
+    .with_hint(format!(
+        "no pull request in {slug}, open or closed, has {branch} as its head branch"
+    ))
 }
 
 /// Whether the pull request arrived over AGit, with no branch in any repository.
@@ -296,6 +301,19 @@ pub fn emit_or(
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: the headline quoting prose as if it were a name, `there is no pull
+    /// request "head branch feat" in o/r`. The id is the branch; what it is the head of is the
+    /// hint.
+    #[test]
+    fn a_branch_with_no_pull_request_is_named_as_the_branch() {
+        let e = super::no_pull_request_for(&gitea_core::types::RepoSlug::new("o", "r"), "feat");
+        let gitea_core::ErrorKind::ResourceNotFound { id, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(id, "feat");
+        let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!text.contains('"'), "{text}");
+        assert!(e.ctx.hint.as_deref().is_some_and(|h| h.contains("has feat as its head branch")));
+    }
+
     /// Bug this prevents: a pull request URL on another instance read as the same `owner/name`
     /// and number on this one, showing (or merging) an unrelated pull request. The URL's host is
     /// compared as a host key, so this instance written with its default port is still this one.

@@ -308,12 +308,11 @@ async fn set_resolved(
     Ok(())
 }
 
+/// The id is the comment's alone, a name the headline can show as one; the pull request it was
+/// looked for on is the hint.
 fn not_a_thread(id: CommentId, found: &common::Found) -> Error {
-    support::not_found(
-        Resource::ReviewComment,
-        format!("{id} on #{}", found.pr.number),
-        &found.slug,
-    )
+    support::not_found(Resource::ReviewComment, id, &found.slug)
+        .with_hint(format!("no review thread on #{} holds comment {id}", found.pr.number))
 }
 
 // ---------------------------------------------------------------------------------- the grouping
@@ -635,6 +634,22 @@ mod tests {
     use super::*;
     use crate::cmd::support::testing;
     use gitea_core::http::transport::Canned;
+
+    /// Bug this prevents: the headline quoting prose as if it were a name, `there is no review
+    /// comment "7 on #12"`. The id is the comment's; the pull request is the hint.
+    #[test]
+    fn a_comment_that_starts_no_thread_is_named_by_its_id() {
+        let found = common::Found {
+            slug: RepoSlug::new("o", "r"),
+            pr: gitea_model::PullRequest { number: IssueIndex::new(12), ..Default::default() },
+        };
+        let e = not_a_thread(CommentId::new(7), &found);
+        let gitea_core::ErrorKind::ResourceNotFound { id, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(id, "7");
+        let text = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!text.contains('"'), "{text}");
+        assert!(text.contains("no review thread on #12 holds comment 7"), "{text}");
+    }
 
     fn comment(
         id: i64,
