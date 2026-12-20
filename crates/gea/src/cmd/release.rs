@@ -1513,13 +1513,13 @@ mod output_contract {
         let fake = t::on(
             fake,
             "GET",
-            "/api/v1/../../o/r/releases/download/v1.0.0/gea-x86_64.tar.gz",
+            "/o/r/releases/download/v1.0.0/gea-x86_64.tar.gz",
             Canned::bytes(200, "application/octet-stream", "TARBALL"),
         );
         let fake = t::on(
             fake,
             "GET",
-            "/api/v1/../../o/r/releases/download/v1.0.0/checksums.txt",
+            "/o/r/releases/download/v1.0.0/checksums.txt",
             Canned::bytes(200, "text/plain", "deadbeef\n"),
         );
         let fake = t::on(
