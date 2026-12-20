@@ -6,11 +6,13 @@
 //!    three issue numbers must not leave the first two closed and the user working out which.
 //!    When any check fails, nothing is written and every failed check is reported together.
 //! 2. **Confirm once** ([`Plan::confirm`]), naming each target, rather than asking three times.
-//! 3. **Act on each in order** ([`Plan::run`]). A failure is reported on stderr as it happens and
-//!    the rest still run, because they were all checked and each is independent. A failure every
-//!    later target would meet too ([`Error::stops_a_batch`]: the token refused, the instance not
-//!    reached) stops the batch instead: what was done is printed, what was not tried is said, and
-//!    that error is the command's answer, under its own exit code.
+//! 3. **Act on each in order** ([`Plan::run`]). A failure does not stop the rest, because they
+//!    were all checked and each is independent; it is listed once, with its reason, in the error
+//!    at the end (step 5), not on stderr as it happens as well. A failure every later target
+//!    would meet too ([`Error::stops_a_batch`]: the token refused, the instance not reached)
+//!    stops the batch instead: what was done is printed, the failures before it and the targets
+//!    not tried are said on stderr, and that error is the command's answer, under its own exit
+//!    code.
 //!    A write that a dry run withheld counts as done: it is what the preview asked for.
 //! 4. **Print one document**: under `--json`, `--jq`, `--template` or `--csv`, what each target
 //!    printed is printed once the last is done, as **one array**, in order, through the same
@@ -72,8 +74,8 @@ impl<T> Plan<T> {
         key: impl Fn(&T) -> K,
         report: &mut dyn FnMut(&str),
     ) -> Result<Self> {
-        let total = raw.len();
-        let mut targets: Vec<Target<T>> = Vec::with_capacity(total);
+        let single = raw.len() == 1;
+        let mut targets: Vec<Target<T>> = Vec::with_capacity(raw.len());
         let mut failed = Vec::new();
         for r in raw {
             match resolve(r).await {
@@ -88,13 +90,16 @@ impl<T> Plan<T> {
                         None => targets.push(Target { label, value }),
                     }
                 }
-                Err(e) if total == 1 => return Err(e),
+                Err(e) if single => return Err(e),
                 Err(e) => failed.push((r.to_string(), StepFailure::from(&e))),
             }
         }
         if failed.is_empty() {
             Ok(Self { targets })
         } else {
+            // The targets as they would have been acted on: two names for one are one, as
+            // `run` counts them.
+            let total = targets.len() + failed.len();
             let phase = TargetsPhase::Check;
             Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
         }
@@ -125,7 +130,7 @@ impl<T> Plan<T> {
         self.run_reporting(&mut |line| super::warn(line), act).await
     }
 
-    /// [`Plan::run`], with the per-target failure lines sent to `report` rather than stderr.
+    /// [`Plan::run`], with the lines said when a batch stops sent to `report` rather than stderr.
     async fn run_reporting(
         self,
         report: &mut dyn FnMut(&str),
@@ -140,16 +145,20 @@ impl<T> Plan<T> {
             };
         }
         let holding = held::hold();
-        let mut failed = Vec::new();
+        let mut failed: Vec<(String, StepFailure)> = Vec::new();
         while let Some(Target { label, value }) = targets.next() {
             match act(value).await {
                 Ok(()) => {}
                 // What the preview asked for; the dry-run report lists it.
                 Err(e) if gitea_core::dry_run::withheld(&e) => {}
-                // Every target after it would meet it too: what was done is printed, what was not
-                // tried is said, and it is the command's answer.
+                // Every target after it would meet it too: what was done is printed, what failed
+                // before it (listed nowhere else now) and what was not tried are said, and it is
+                // the command's answer.
                 Err(e) if e.stops_a_batch() => {
                     holding.print()?;
+                    for (before, why) in &failed {
+                        report(&format!("failed: {before}: {}", why.reason));
+                    }
                     let rest: Vec<String> = targets.map(|t| t.label).collect();
                     if !rest.is_empty() {
                         report(&format!(
@@ -159,10 +168,8 @@ impl<T> Plan<T> {
                     }
                     return Err(e);
                 }
-                Err(e) => {
-                    report(&format!("failed: {label}: {e}"));
-                    failed.push((label, StepFailure::from(&e)));
-                }
+                // Listed once, with its reason, in the error at the end.
+                Err(e) => failed.push((label, StepFailure::from(&e))),
             }
         }
         holding.print()?;
@@ -221,8 +228,8 @@ mod tests {
         ns.iter().copied().map(IssueIndex::new).collect()
     }
 
-    /// What `issue delete` does through a plan: check, act, report on stdout; the failure lines
-    /// go to `report` and the result is returned whole.
+    /// What `issue delete` does through a plan: check, act, report on stdout; the lines a stopped
+    /// batch says go to `report` and the result is returned whole.
     async fn delete(api: &Api, raw: &[IssueIndex], emit: &mut Emit) -> (Result<()>, Vec<String>) {
         let plan = match Plan::resolve(
             raw,
@@ -273,8 +280,8 @@ mod tests {
     }
 
     /// Bug this prevents: stopping at the first failed write, so the third target, checked and
-    /// independent, is never attempted. Each one is tried, each is reported, and the command
-    /// still fails.
+    /// independent, is never attempted. Each one is tried, each failure is listed in the error, and the
+    /// command still fails.
     #[tokio::test]
     async fn a_failed_write_is_reported_and_the_rest_still_run() {
         let fake = forge(None, Some(2));
@@ -286,6 +293,7 @@ mod tests {
         let e = result.unwrap_err();
         assert_eq!(deletes(&fake).len(), 3);
         assert_eq!(e.exit_code(), 1);
+        assert!(lines.is_empty(), "each failure is listed once, in the error: {lines:?}");
         let report = format!(
             "stdout:\n{}\nstderr:\n{}\n\n{}",
             buf.text(),
@@ -507,6 +515,46 @@ mod tests {
         .unwrap();
         assert_eq!(acted, [1, 2], "first-seen order, each once");
         assert_eq!(notes, ["`1` and `#1` name the same target; acting on it once"]);
+    }
+
+    /// Bug this prevents: `issue delete 1 '#1' 2` with 2 missing saying "1 of 3 targets failed"
+    /// after a check, and "1 of 2" after a write, for the same targets. Both count the targets
+    /// as acted on, once each.
+    #[tokio::test]
+    async fn both_phases_count_two_names_for_one_target_once() {
+        let fake = forge(Some(2), None);
+        let api = testing::api(fake.clone());
+        let raw = ["1", "#1", "2"];
+        let e = Plan::resolve_reporting(
+            &raw,
+            async |n: &&str| {
+                let n: IssueIndex = n.parse().map_err(|_| gitea_core::error::usage("a number"))?;
+                api.issue().get_issue("o", "r", n.get()).await
+            },
+            |issue| issue.number,
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+        let ErrorKind::TargetsFailed { total, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(*total, 2, "{e}");
+    }
+
+    /// Bug this prevents: each failure while acting printed twice, once as it happened and again
+    /// in the error. The error is the one place a failure is listed, with its reason.
+    #[tokio::test]
+    async fn a_failed_write_is_listed_once() {
+        let fake = forge(None, Some(2));
+        let api = testing::api(fake.clone());
+        let (mut emit, _buf) =
+            testing::buffered(&GlobalOpts::default(), FieldTable::Ignored, &testing::term());
+        let (result, lines) = delete(&api, &numbers(&[1, 2, 3]), &mut emit).await;
+        assert!(lines.is_empty(), "{lines:?}");
+        let text = gitea_core::error::render::render(
+            &result.unwrap_err(),
+            gitea_core::error::render::Color::Never,
+        );
+        assert_eq!(text.matches("permission denied").count(), 1, "{text}");
     }
 
     /// Several targets are confirmed in one question naming each; a single target keeps the

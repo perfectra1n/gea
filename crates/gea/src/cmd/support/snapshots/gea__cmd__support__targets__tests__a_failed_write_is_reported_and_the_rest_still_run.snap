@@ -1,6 +1,6 @@
 ---
 source: crates/gea/src/cmd/support/targets.rs
-assertion_line: 277
+assertion_line: 303
 expression: report
 ---
 stdout:
@@ -8,7 +8,7 @@ Deleted issue #1 (issue 1)
 Deleted issue #3 (issue 3)
 
 stderr:
-failed: 2: permission denied (HTTP 403)
+
 
 error: 1 of 3 targets failed
 
