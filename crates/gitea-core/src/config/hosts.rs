@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::instance::{HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath};
+use super::instance::{
+    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, holds_private_key,
+};
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
 use crate::context::remote_url::RemoteTarget;
@@ -894,8 +896,7 @@ impl Hosts {
                 // cleared rather than tried against the new one. A file holding the key too
                 // must hold a usable pair; one holding only the certificate waits for
                 // `client_key`, which checks the pair.
-                let with_key = std::fs::read(path.as_path())
-                    .is_ok_and(|b| b.windows(11).any(|w| w == b"PRIVATE KEY"));
+                let with_key = std::fs::read(path.as_path()).is_ok_and(|b| holds_private_key(&b));
                 if with_key {
                     load_identity(path.as_path(), None)
                         .map_err(|(_, why)| refuse(k, &path, why))?;
@@ -2465,6 +2466,64 @@ kind = "pat"
         );
         let h = load_text(&dir, &quoted);
         assert!(!h.get(&key).unwrap().settings.insecure.is_verify());
+    }
+
+    /// Bug this prevents: a hand edit that leaves a client key with no certificate, or a header
+    /// no request can carry, loading fine and then failing every command that reaches the host.
+    /// Each is dropped on load with a warning that says how to set it again, and the host's
+    /// connection then builds.
+    #[test]
+    fn a_lone_client_key_and_a_bad_header_are_dropped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let dropped = |h: &Hosts| -> Vec<InstanceKey> {
+            h.warnings()
+                .iter()
+                .filter_map(|w| match w {
+                    ErrorKind::Warning { fix: WarningFix::SetAgain { key, .. }, .. } => Some(*key),
+                    _ => None,
+                })
+                .collect()
+        };
+        let builds = |h: &Hosts| {
+            let spec = crate::http::ConnectionSpec {
+                settings: Some(&h.get(&key).unwrap().settings),
+                host: Some(&key),
+                ..crate::http::ConnectionSpec::default()
+            };
+            crate::http::Connection::resolve(spec, &crate::config::MapEnv::new()).map(|_| ())
+        };
+        let with = |extra: &str| {
+            V026.replace(
+                "credential_store = \"file\"\n",
+                &format!("credential_store = \"file\"\n{extra}"),
+            )
+        };
+        // A key with no certificate.
+        let h = load_text(&dir, &with("client_key = \"/k/me.key\"\n"));
+        assert!(h.get(&key).unwrap().settings.client_key.is_none());
+        assert_eq!(dropped(&h), [InstanceKey::ClientKey]);
+        builds(&h).unwrap();
+        // A certificate alone stays, as `config set client_cert` leaves it until the key is
+        // set, whether or not its file holds the key.
+        let both = dir.path().join("both.pem");
+        let read = |f: &str| std::fs::read_to_string(tls_fixtures().join(f)).unwrap();
+        std::fs::write(&both, read("client.pem") + &read("client.key")).unwrap();
+        for cert in [tls_fixtures().join("client.pem"), both] {
+            let h =
+                load_text(&dir, &with(&format!("client_cert = {:?}\n", cert.to_str().unwrap())));
+            assert!(h.get(&key).unwrap().settings.client_cert.is_some(), "{cert:?}");
+            assert!(dropped(&h).is_empty(), "{cert:?}");
+        }
+        // Headers: a name that is no header name, one gea sets itself, and a literal value no
+        // request can carry. A good one and a `$NAME` one (read each run) stay.
+        let headers = "\n[hosts.headers]\n\"x ok\" = \"1\"\nauthorization = \"t\"\nx-bad-value = \"a\\u0007b\"\nx-good = \"1\"\nx-env = \"$GEA_X\"\n";
+        let h = load_text(&dir, &with(headers));
+        let kept: Vec<String> =
+            h.get(&key).unwrap().settings.headers.iter().map(|(k, _)| k.to_string()).collect();
+        assert_eq!(kept, ["x-env", "x-good"]);
+        assert_eq!(dropped(&h), [InstanceKey::Headers; 3]);
+        builds(&h).unwrap();
     }
 
     #[test]

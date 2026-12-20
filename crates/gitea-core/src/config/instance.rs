@@ -7,14 +7,16 @@
 //! certificate it demands, headers an access proxy in front of it wants. Both kinds are edited
 //! with `gea config set KEY VALUE --host H`; [`InstanceKey`] names the ones that live here.
 //!
-//! # Checked when set, never when loaded
+//! # Checked when set; dropped, never refused, when loaded
 //!
-//! A file path that no longer exists, or a header name a hand edit got wrong, must not lock the
-//! user out of `gea config unset`, which has to load `hosts.toml` to fix it. So loading accepts
-//! a path or header it finds, and drops with a warning a value of the wrong type, or an
-//! `ssh_host` that is not a host; `gea config set` refuses bad input; and building a connection
-//! ([`crate::http::Connection::resolve`]) reports a broken setting with the command that removes
-//! it.
+//! A setting a hand edit got wrong must not lock the user out of `gea config unset`, which has
+//! to load `hosts.toml` to fix it, nor fail every command that reaches the host. So loading
+//! drops, with a warning naming the setting and how to set it again, any setting no request
+//! could use: a value of the wrong type, a relative path, an `ssh_host` that is not a host, a
+//! `client_key` with no `client_cert`, and a header with an invalid or reserved name or a
+//! literal value no request can carry. `gea config set` refuses bad input. What only a run can tell (a file gone
+//! or unparsable, a `$NAME` header value) is reported by building a connection
+//! ([`crate::http::Connection::resolve`]) with the command that removes it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -138,9 +140,10 @@ impl InstanceSettings {
 /// Make every host's instance settings in a freshly parsed `hosts.toml` loadable, so one bad
 /// hand-edited value cannot lock the user out of every command (`gea config unset` included).
 ///
-/// `insecure` is a bool, or the strings `"true"`/`"false"`; a path is a string; `headers` is a
-/// table of strings. Anything else is removed, with a warning naming the setting and how to set
-/// it again; the next save then leaves it out.
+/// `insecure` is a bool, or the strings `"true"`/`"false"`; a path is an absolute one; a
+/// `client_key` has its `client_cert`; `headers` is a table of strings a request can carry. Anything else is
+/// removed, with a warning naming the setting and how to set it again; the next save then leaves
+/// it out.
 pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
     let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return };
     for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
@@ -196,6 +199,14 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
                 }
             }
         }
+        // A key with no certificate is no identity, and fails every request to the host;
+        // without it the host is reached with no client certificate. A certificate without a
+        // key stays: it is how `config set client_cert` leaves it until `client_key` is set,
+        // and the connection names the key it waits for.
+        let key = InstanceKey::ClientKey;
+        if host.contains_key(key.as_str()) && !host.contains_key(InstanceKey::ClientCert.as_str()) {
+            drop(host, key.as_str(), key, "it is set without client_cert");
+        }
         let ssh_host = InstanceKey::SshHost;
         if host
             .get(ssh_host.as_str())
@@ -206,15 +217,12 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
         match host.get_mut("headers") {
             None => {}
             Some(toml::Value::Table(headers)) => {
-                let bad: Vec<String> =
-                    headers.iter().filter(|(_, v)| !v.is_str()).map(|(n, _)| n.clone()).collect();
-                for header in bad {
-                    drop(
-                        headers,
-                        &header,
-                        InstanceKey::Headers,
-                        &format!("header {header} is not text"),
-                    );
+                let bad: Vec<(String, String)> = headers
+                    .iter()
+                    .filter_map(|(n, v)| header_problem(n, v).map(|why| (n.clone(), why)))
+                    .collect();
+                for (header, why) in bad {
+                    drop(headers, &header, InstanceKey::Headers, &format!("header {header} {why}"));
                 }
             }
             Some(_) => drop(host, "headers", InstanceKey::Headers, "it is not a table of headers"),
@@ -222,10 +230,31 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
     }
 }
 
+/// Why a stored header cannot be sent, or `None` when it can: its name as [`HeaderKey::check`]
+/// reads it, and a literal value as a request carries it. A `$NAME` value is read each run, and
+/// checked then.
+fn header_problem(name: &str, value: &toml::Value) -> Option<String> {
+    let Some(text) = value.as_str() else { return Some("is not text".to_owned()) };
+    if let Err(e) = HeaderKey(name.trim().to_ascii_lowercase()).check() {
+        return Some(format!("cannot be sent: {}", crate::error::render::headline(e.kind())));
+    }
+    match HeaderValueSpec::parse(text) {
+        HeaderValueSpec::Literal(v) if http::HeaderValue::from_str(&v).is_err() => {
+            Some("has a value no request can carry (a control character)".to_owned())
+        }
+        HeaderValueSpec::Literal(_) | HeaderValueSpec::Env(_) => None,
+    }
+}
+
+/// Whether PEM `bytes` hold a private key, as a client certificate's file may.
+pub(crate) fn holds_private_key(bytes: &[u8]) -> bool {
+    bytes.windows(11).any(|w| w == b"PRIVATE KEY")
+}
+
 // ---------------------------------------------------------------------------- PemPath
 
-/// An absolute path to a PEM file. Resolved and checked readable when set; never checked when
-/// loaded (see the module docs).
+/// An absolute path to a PEM file. Resolved and checked readable when set; when loaded, only
+/// checked to be absolute (see the module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PemPath(PathBuf);
