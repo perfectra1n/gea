@@ -383,8 +383,10 @@ fn not_found_headline(
 /// control character as an escape rather than sending it to the terminal. Prose, not a command:
 /// a command quotes with [`shell_word`](crate::dry_run::shell_word).
 pub(crate) fn prose_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        format!("{name:?}").into()
+    let unprintable = crate::text::unprintable;
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || unprintable(c)) {
+        // `Debug` escapes control characters but may leave a bidi control raw.
+        crate::text::escape_unprintable(&format!("{name:?}")).into_owned().into()
     } else {
         name.into()
     }
@@ -899,10 +901,10 @@ impl Command {
     }
 }
 
-/// Every part of a printed command is defanged as it is written, control characters shown as
-/// caret notation: shell quoting keeps an operand one word, but does nothing for the terminal the
-/// advice is read on, and a ref name may hold a C1 control or a line separator. Such a command no longer pastes as the original
-/// value, which it could not have anyway.
+/// Every part of a printed command is defanged as it is written, every unprintable character (a
+/// control, a line separator, a bidi control) escaped: shell quoting keeps an operand one word, but
+/// does nothing for the terminal the advice is read on, and a ref name may hold any of them. Such a
+/// command no longer pastes as the original value, which it could not have anyway.
 impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut raw = String::new();
@@ -2675,30 +2677,11 @@ fn masked_note() -> Line {
     ))
 }
 
-/// `s` with every control character written in caret notation (`ESC` as `^[`, a newline as
-/// `^J`, `DEL` as `^?`) or, past the C0 range, as `\u{…}`, and the line and paragraph separators
-/// (U+2028, U+2029) as `\u{…}` too: text from a request body or a printed command is shown as
-/// data, and a raw escape sequence in it would reprogram the terminal reading the remedy.
+/// `s` with every [unprintable](crate::text::unprintable) character escaped: text from a request
+/// body or a printed command is shown as data, and a raw escape sequence or bidi control in it
+/// would reprogram or reorder the terminal reading the remedy.
 fn defanged(s: &str) -> Cow<'_, str> {
-    let unprintable = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    if !s.chars().any(unprintable) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match u32::from(c) {
-            n @ 0..=0x1f => {
-                out.push('^');
-                out.push(char::from(b'@' + u8::try_from(n).unwrap_or(0)));
-            }
-            0x7f => out.push_str("^?"),
-            n if unprintable(c) => {
-                let _ = write!(out, "\\u{{{n:x}}}");
-            }
-            _ => out.push(c),
-        }
-    }
-    Cow::Owned(out)
+    crate::text::escape_unprintable(s)
 }
 
 const RELEASES_URL: &str = "https://github.com/perfectra1n/gea/releases";
@@ -4873,6 +4856,19 @@ mod tests {
     /// character (an ESC sequence, a C1 CSI) or a line separator, which the terminal reading the
     /// advice would obey. Quoting keeps a word one word for a shell; it does nothing for a
     /// terminal, so every part of a printed command is defanged too.
+    #[test]
+    fn a_printed_command_shows_bidi_controls_as_text() {
+        let text = command_with("branch delete", &["\u{202e}niam\u{2066}"], None, None).to_string();
+        assert_eq!(text, "gea branch delete '\\u{202e}niam\\u{2066}'");
+    }
+
+    /// A name in prose shows a bidi control as an escape, as a command does.
+    #[test]
+    fn a_prose_name_shows_bidi_controls_as_escapes() {
+        assert_eq!(prose_name("\u{202e}niam"), r#""\u{202e}niam""#);
+        assert_eq!(prose_name("plain"), "plain");
+    }
+
     #[test]
     fn a_printed_command_shows_control_characters_as_text() {
         let cmd = command_with("commit status", &["a\u{1b}]0;owned\u{7}b"], Some("h"), None)

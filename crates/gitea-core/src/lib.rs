@@ -13,6 +13,7 @@ pub mod dry_run;
 pub mod error;
 pub mod http;
 pub mod oauth;
+pub mod text;
 pub mod types;
 pub mod web;
 
