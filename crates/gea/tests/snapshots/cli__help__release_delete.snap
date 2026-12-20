@@ -12,7 +12,8 @@ Arguments:
 
 Options:
       --cleanup-tag
-          Also delete the git tag
+          Also delete the git tag. A draft's is left alone: Gitea makes a draft's tag only on
+          publishing, so a tag of its name predates it
 
       --yes
           Skip the confirmation
