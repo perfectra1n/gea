@@ -4,11 +4,18 @@
 //! site administration UI, and only then can it be attached by its slug. So `add` with a slug the
 //! instance does not define is refused by the server — with a 500 and "badge does not exist" —
 //! and the error points at the site-administration page where badges are made.
+//!
+//! Gitea's badge model carries no JSON names, so the server sends a badge's fields as Go spells
+//! them (`ID`, `Slug`, `Description`, `ImageURL`) rather than as its own spec declares (`id`,
+//! `slug`, …). The generated client reads the spec's names and would see every badge as blank,
+//! so the account's badges are read here, accepting either spelling ([`worn`]).
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_client::gitea_model::UserBadgeOption;
+use gitea_client::gitea_model::{Badge, UserBadgeOption};
 use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::http::{Request, encode};
+use serde::Deserialize;
 
 use crate::args::{UserArg, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
@@ -73,7 +80,7 @@ pub async fn run(api: &Api, emit: &mut Emit, cmd: &Cmd, reach: support::Reach<'_
 }
 
 async fn list(api: &Api, emit: &mut Emit, args: &ListArgs) -> Result<()> {
-    let badges = api.admin().list_user_badges(&args.username.resolve(api).await?).await?;
+    let badges = worn(api, &args.username.resolve(api).await?).await?;
     emit.list(&badges, Shown::counted("badges"), |t| {
         t.headers(["SLUG", "DESCRIPTION", "IMAGE"]);
         for b in &badges {
@@ -87,13 +94,61 @@ fn body(slugs: &[String]) -> UserBadgeOption {
     UserBadgeOption { badge_slugs: Some(slugs.to_vec()) }
 }
 
+/// The badges `username` wears, read under either spelling of their fields (see the module
+/// docs). The route and scope are the generated `Admin::list_user_badges`'s.
+async fn worn(api: &Api, username: &str) -> Result<Vec<Badge>> {
+    let req =
+        Request::get(format!("/admin/users/{}/badges", encode::seg(username)?)).scope("read:admin");
+    let sent: Option<Vec<SentBadge>> = api.client().json(req).await?;
+    Ok(sent.unwrap_or_default().into_iter().map(Badge::from).collect())
+}
+
+/// A badge as the server sends it: Go's field names (Gitea 28) or the spec's.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SentBadge {
+    #[serde(alias = "ID")]
+    id: Option<i64>,
+    #[serde(alias = "Slug")]
+    slug: Option<String>,
+    #[serde(alias = "Description")]
+    description: Option<String>,
+    #[serde(alias = "ImageURL")]
+    image_url: Option<String>,
+}
+
+impl From<SentBadge> for Badge {
+    fn from(b: SentBadge) -> Self {
+        Badge {
+            id: b.id.unwrap_or_default(),
+            slug: b.slug.unwrap_or_default(),
+            description: b.description.unwrap_or_default(),
+            image_url: b.image_url.unwrap_or_default(),
+        }
+    }
+}
+
+/// Attach the named badges. Gitea refuses a badge the account already wears with a 500 ("user
+/// badge already exists"), which reads like an outage and stops the rest; so the account's
+/// badges are read first, a slug it wears (ignoring ASCII case) is skipped with a note, and only
+/// the others are sent.
 async fn add(api: &Api, emit: &mut Emit, args: &ChangeArgs) -> Result<()> {
     let username = args.username.resolve(api).await?;
+    let worn = worn(api, &username).await?;
+    let (already, new): (Vec<&String>, Vec<&String>) =
+        args.slugs.iter().partition(|slug| worn.iter().any(|b| b.slug.eq_ignore_ascii_case(slug)));
+    if !already.is_empty() {
+        support::warn(&format!("note: {username} already wears {}", join(&already)));
+    }
+    if new.is_empty() {
+        return Ok(());
+    }
+    let new: Vec<String> = new.into_iter().cloned().collect();
     api.admin()
-        .add_user_badges(&username, &body(&args.slugs))
+        .add_user_badges(&username, &body(&new))
         .await
         .map_err(|e| where_badges_come_from(e, api.client().web_base()))?;
-    emit.done(&format!("attached {} to {username}", args.slugs.join(", ")));
+    emit.done(&format!("attached {} to {username}", join(&new.iter().collect::<Vec<_>>())));
     Ok(())
 }
 
@@ -108,7 +163,7 @@ async fn remove(
 ) -> Result<()> {
     let ChangeArgs { username, slugs } = &args.change;
     let username = &username.resolve(api).await?;
-    let worn = api.admin().list_user_badges(username).await?;
+    let worn = worn(api, username).await?;
     // Matched ignoring ASCII case, and sent as the account wears it: how the server compares
     // slugs depends on its database.
     let mut attached: Vec<&String> = Vec::new();
@@ -154,7 +209,8 @@ fn where_badges_come_from(e: Error, web_base: &str) -> Error {
     }
     e.with_hint(format!(
         "this instance has no badge with that slug; badges are created by a site administrator \
-         at {web_base}/-/admin/badges, and only then attached here"
+         in the site administration UI ({web_base}/-/admin/badges, if the instance has that \
+         page), and only then attached here"
     ))
 }
 
@@ -176,12 +232,21 @@ mod tests {
 
     use crate::cmd::support::testing as t;
 
+    /// The account's badges as Gitea 28 sends them: its badge model has no JSON names, so the
+    /// fields arrive as Go spells them (`ID`, `Slug`, …), not as the spec's `id`, `slug`.
+    const WORN_AS_SENT: &str =
+        r#"[{"ID":1,"Slug":"helper","Description":"Helps","ImageURL":"https://x/h.png"}]"#;
+
+    fn wearing(json: &'static str) -> gitea_core::http::transport::FakeTransport {
+        t::on(t::transport(), "GET", "/api/v1/admin/users/ada/badges", Canned::json(200, json))
+    }
+
     /// One request carries every slug: the route takes a list, and one request per slug would
     /// leave half of them attached when a later one fails.
     #[test]
     fn add_sends_every_slug_in_one_request() {
         let fake =
-            Arc::new(t::on(t::transport(), "POST", "/api/v1/admin/users/ada/badges", t::empty()));
+            Arc::new(t::on(wearing("[]"), "POST", "/api/v1/admin/users/ada/badges", t::empty()));
         let (result, _) = t::run_captured(
             &["admin", "user", "badge", "add", "ada", "early", "helper"],
             Arc::clone(&fake),
@@ -195,13 +260,77 @@ mod tests {
         assert_eq!(t::calls(&fake, "POST", "/api/v1/admin/users/ada/badges").len(), 1);
     }
 
+    /// Bug this prevents: attaching a badge the account already wears, which Gitea refuses with
+    /// a 500 ("user badge already exists") that reads like an outage. A worn slug (ignoring
+    /// case) is skipped with a note; when every slug is worn, nothing is sent.
+    #[test]
+    fn add_skips_badges_already_worn() {
+        let fake = Arc::new(t::on(
+            wearing(WORN_AS_SENT),
+            "POST",
+            "/api/v1/admin/users/ada/badges",
+            t::empty(),
+        ));
+        let (result, out) = t::run_captured(
+            &["admin", "user", "badge", "add", "ada", "HELPER", "early"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::body(&fake, "POST", "/api/v1/admin/users/ada/badges"),
+            serde_json::json!({"badge_slugs": ["early"]})
+        );
+        assert!(!out.contains("attached HELPER"), "{out}");
+
+        let (result, _) = t::run_captured(
+            &["admin", "user", "badge", "add", "ada", "helper"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "POST", "/api/v1/admin/users/ada/badges").len(), 1);
+    }
+
+    /// Bug this prevents: `badge list` printing empty rows, and `remove` never finding a worn
+    /// badge, because the server's Go-cased field names did not match the spec's.
+    #[test]
+    fn badges_are_read_as_the_server_sends_them() {
+        let fake = Arc::new(wearing(WORN_AS_SENT));
+        let (result, out) = t::run_captured(
+            &["admin", "user", "badge", "list", "ada", "--json", "slug,description"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(listed, serde_json::json!([{"slug": "helper", "description": "Helps"}]));
+
+        let fake = Arc::new(t::on(
+            wearing(WORN_AS_SENT),
+            "DELETE",
+            "/api/v1/admin/users/ada/badges",
+            t::empty(),
+        ));
+        let (result, _) = t::run_captured(
+            &["admin", "user", "badge", "remove", "ada", "Helper", "--yes"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::body(&fake, "DELETE", "/api/v1/admin/users/ada/badges"),
+            serde_json::json!({"badge_slugs": ["helper"]})
+        );
+    }
+
     /// Bug this prevents: Gitea's 500 for a badge it does not define reading as an outage, with
     /// nothing to say that badges are made elsewhere.
     #[test]
     fn an_unknown_badge_is_reported_with_where_badges_come_from() {
         let refused = Canned::json(500, r#"{"message":"badge does not exist [slug: nope]"}"#);
         let fake =
-            Arc::new(t::on(t::transport(), "POST", "/api/v1/admin/users/ada/badges", refused));
+            Arc::new(t::on(wearing("[]"), "POST", "/api/v1/admin/users/ada/badges", refused));
         let (result, _) =
             t::run_captured(&["admin", "user", "badge", "add", "ada", "nope"], fake, t::checkout);
         let e = result.unwrap_err();
@@ -209,6 +338,8 @@ mod tests {
         assert!(shown.contains("badge does not exist"), "{shown}");
         let hint = e.ctx.hint.as_deref().unwrap_or_default();
         assert!(hint.contains("https://forge.test/-/admin/badges"), "{hint}");
+        // The page is recent: an older Gitea may lack it, so the hint does not promise it.
+        assert!(hint.contains("if the instance has that page"), "{hint}");
         assert!(!hint.contains("badge list"), "{hint}");
     }
 
@@ -217,7 +348,7 @@ mod tests {
     fn a_missing_account_gets_no_badge_hint() {
         let gone = Canned::json(404, r#"{"message":"user does not exist [uid: 0, name: nobody]"}"#);
         let fake =
-            Arc::new(t::on(t::transport(), "POST", "/api/v1/admin/users/nobody/badges", gone));
+            Arc::new(t::on(t::transport(), "GET", "/api/v1/admin/users/nobody/badges", gone));
         let (result, _) = t::run_captured(
             &["admin", "user", "badge", "add", "nobody", "early"],
             fake,

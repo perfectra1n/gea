@@ -453,6 +453,21 @@ impl Instance {
         Ok(token)
     }
 
+    /// Define a badge with `slug` on the instance, which no API route can do (badges are made in
+    /// the site administration UI): a row written straight into the container's SQLite database.
+    /// `Err` when we attached to an instance rather than starting one, or the write failed; the
+    /// caller skips what needs the badge.
+    pub fn define_badge(&self, slug: &str) -> Result<(), String> {
+        if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!("{slug:?}: a test badge slug is ASCII letters, digits and '-'"));
+        }
+        let sql = format!(
+            "INSERT OR IGNORE INTO badge (slug, description, image_url) \
+             VALUES ('{slug}', 'gea test badge', 'https://example.invalid/{slug}.png');"
+        );
+        self.exec(&["sqlite3", "/data/gitea/gitea.db", &sql]).map(drop)
+    }
+
     /// Run something in the container as the `git` user.
     ///
     /// Gitea's data is owned by `git` inside the image and its CLI refuses to run as root.

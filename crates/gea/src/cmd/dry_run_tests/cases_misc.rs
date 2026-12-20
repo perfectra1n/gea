@@ -42,7 +42,11 @@ pub const CASES: &[Case] = &[
         reads: &[],
         git: no_checkout,
     },
-    Case { argv: &["admin", "user", "badge", "add", "u", "early"], reads: &[], git: no_checkout },
+    Case {
+        argv: &["admin", "user", "badge", "add", "u", "early"],
+        reads: &[("/api/v1/admin/users/u/badges", "[]")],
+        git: no_checkout,
+    },
     Case {
         argv: &["admin", "user", "badge", "remove", "u", "early", "--yes"],
         reads: &[(

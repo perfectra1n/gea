@@ -1104,6 +1104,29 @@ fn badges_can_be_listed_and_detached_but_only_existing_ones_attached() {
     // The route itself: a slug the account does not wear is a quiet 204, not an error.
     inst.gea(["raw", "admin", "delete-user-badges", &user.name, "--badge-slugs", "no-such-badge"])
         .assert_ok("gea raw admin delete-user-badges");
+
+    // With a badge defined (straight in the database: no route makes one), the round trip.
+    let slug = inst.unique_repo_name("gea-badge");
+    if let Err(why) = inst.define_badge(&slug) {
+        eprintln!("skipping the attach round trip: {why}");
+        return;
+    }
+    inst.gea(["admin", "user", "badge", "add", &user.name, &slug])
+        .assert_ok("gea admin user badge add");
+    // Gitea refuses a second attach with a 500 ("user badge already exists"); gea reads the
+    // account's badges first and sends nothing, whatever case the slug is typed in.
+    inst.gea(["admin", "user", "badge", "add", &user.name, &slug.to_uppercase()])
+        .assert_ok("gea admin user badge add, already worn")
+        .assert_says(&format!("already wears {}", slug.to_uppercase()));
+    // Gitea 28 sends a badge's fields under Go's names (`Slug`, not `slug`); the listing must
+    // still show the slug, once.
+    let listed = inst.gea(["admin", "user", "badge", "list", &user.name, "--json", "slug"]);
+    listed.assert_ok("gea admin user badge list, one badge");
+    assert_eq!(listed.json(), serde_json::json!([{ "slug": slug }]), "worn once, by its slug");
+    inst.gea(["admin", "user", "badge", "remove", &user.name, &slug, "--yes"])
+        .assert_ok("gea admin user badge remove, worn");
+    let listed = inst.gea(["admin", "user", "badge", "list", &user.name, "--json", "slug"]);
+    assert_eq!(listed.json(), serde_json::json!([]), "the badge was detached");
 }
 
 /// The instance-wide Actions listings answer with a count beside the list, never `null`.
