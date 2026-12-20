@@ -41,11 +41,11 @@ pub struct Rev {
 
 impl Rev {
     /// How a hint or an error names this commit so that it can be typed back: the REF as typed,
-    /// or the short id for "here".
+    /// or the full id for "here" (a short one may match a second commit by the time it is pasted).
     pub fn named(&self) -> String {
         match &self.given {
             Some(rev) => rev.to_string(),
-            None => self.sha.short().to_owned(),
+            None => self.sha.to_string(),
         }
     }
 }

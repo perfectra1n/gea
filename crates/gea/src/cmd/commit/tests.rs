@@ -321,14 +321,15 @@ fn commit_status_with_no_statuses_exits_zero_with_a_note() {
     assert_eq!(out, "", "no checks prints no table");
 }
 
-/// Here, the subject is the short SHA, so the advice can be typed back.
+/// Here, the subject is the full SHA, so the advice can be typed back, and still names this
+/// commit after a later one shares its short id.
 #[test]
-fn commit_status_here_names_the_short_sha() {
+fn commit_status_here_names_the_full_sha() {
     let fake = fake(&status_json(&[("ci/build", "pending")]));
     let (result, _) = t::run_captured(&["commit", "status"], fake, t::checkout);
     let err = result.unwrap_err();
     let ErrorKind::ChecksPending { subject, .. } = err.kind() else { panic!("{err:?}") };
-    assert!(matches!(subject, CheckSubject::Commit { rev, .. } if rev == "f36d1a7"), "{subject:?}");
+    assert!(matches!(subject, CheckSubject::Commit { rev, .. } if rev == SHA), "{subject:?}");
 }
 
 #[test]

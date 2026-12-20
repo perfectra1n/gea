@@ -478,11 +478,13 @@ pub enum CheckSubject {
 
 impl CheckSubject {
     /// What to put after `gea ci logs` or `gea ci watch` so it looks at the same commit's runs:
-    /// the pull request's index, or the commit (see [`crate::types::CommitSha::as_target`]).
+    /// the pull request's index, or the commit's full id. Not a short one: an id with no letter
+    /// reads as a pull request number, and a short id may match a second commit by the time the
+    /// hint is pasted.
     pub fn ci_target(&self) -> &str {
         match self {
             Self::PullRequest { index } => index,
-            Self::Commit { sha, .. } => sha.as_target(),
+            Self::Commit { sha, .. } => sha.as_str(),
         }
     }
 

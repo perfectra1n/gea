@@ -852,7 +852,9 @@ mod tests {
         let at = Checked { host: &host(), slug: &slug, sha: &sha, subject: on_main() };
         let (out, _) = report(&s, &Term::tty(120), &at);
         assert!(
-            out.ends_with("next: gea ci logs f36d1a7 --host gitea.example.org -R them/proj\n"),
+            out.ends_with(&format!(
+                "next: gea ci logs {SHA} --host gitea.example.org -R them/proj\n"
+            )),
             "{out}"
         );
     }

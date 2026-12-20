@@ -4,7 +4,7 @@ expression: "format!(\"{pending}\\n----\\n{failed}\")"
 ---
 error: checks are pending on commit main
 
-  commit:        main (f36d1a7)
+  commit:        main (f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed)
   repository:    perf3ct/gea
   still running: lint
 
@@ -15,7 +15,7 @@ what to do:
 ----
 error: a check on commit main failed
 
-  commit: main (f36d1a7)
+  commit: main (f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed)
   failed: lint
 
 what to do:
@@ -24,4 +24,4 @@ what to do:
      checks
   note: checks may come from external services. For Gitea Actions, this
         prints the failed jobs' logs:
-        gea ci logs f36d1a7
+        gea ci logs f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed

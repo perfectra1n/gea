@@ -1162,14 +1162,15 @@ fn attempts(mut a: Advice, tried: &[Attempt]) -> Advice {
 }
 
 /// What a set of checks was about, as the first fact: `pull request: 42`, or `commit: main`
-/// with the resolved short SHA when the revision was a name.
+/// with the resolved full SHA unless the revision is that SHA (in any case), so the reader
+/// always sees which commit the checks are on.
 fn subject_fact(a: Advice, subject: &CheckSubject) -> Advice {
     match subject {
         CheckSubject::PullRequest { index } => a.fact("pull request", index),
-        CheckSubject::Commit { rev, sha } if sha.as_str().starts_with(rev.as_str()) => {
+        CheckSubject::Commit { rev, sha } if rev.eq_ignore_ascii_case(sha.as_str()) => {
             a.fact("commit", rev)
         }
-        CheckSubject::Commit { rev, sha } => a.fact("commit", format!("{rev} ({})", sha.short())),
+        CheckSubject::Commit { rev, sha } => a.fact("commit", format!("{rev} ({sha})")),
     }
 }
 
@@ -4453,6 +4454,28 @@ mod tests {
 
     /// A commit's checks: the advice re-runs `gea commit status`, offers no automatic merge
     /// (there is no pull request to merge), and points `gea ci` at the commit, not the branch.
+    /// Bug this prevents: `commit: ad` for branch `ad` whose tip is `ad41…`, hiding which commit
+    /// the checks were on, and `commit: F36D1A7 (f36d1a7)` for an id typed in capitals. The full
+    /// id shows unless the revision is that id, in any case.
+    #[test]
+    fn the_commit_fact_shows_the_full_id_unless_the_revision_is_it() {
+        let sha: crate::types::CommitSha =
+            "ad41a7c0ffee0ddba11f00dfeedface0b5e55ed0".parse().expect("a full id");
+        let fact = |rev: &str| {
+            let subject = CheckSubject::Commit { rev: rev.into(), sha: sha.clone() };
+            let text = snap(
+                ErrorKind::ChecksFailed { repo: None, subject, failed: vec![] },
+                RequestCtx::default(),
+            );
+            text.lines().find(|l| l.trim_start().starts_with("commit:")).unwrap_or("").to_owned()
+        };
+        assert!(fact("ad").contains(&format!("ad ({sha})")));
+        assert!(fact("AD41A7").contains(&format!("AD41A7 ({sha})")));
+        let upper = sha.as_str().to_ascii_uppercase();
+        let shown = fact(&upper);
+        assert!(shown.contains(&upper) && !shown.contains('('), "{shown}");
+    }
+
     #[test]
     fn snapshot_checks_on_a_commit() {
         let sha: crate::types::CommitSha =
