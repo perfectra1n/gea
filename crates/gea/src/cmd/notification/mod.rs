@@ -36,9 +36,9 @@ use gitea_model::NotificationThread;
 
 use crate::args::{EndBound, SubjectKind, ThreadState, TimeBound};
 use crate::cmd::support;
+use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
-use crate::runtime::Runtime;
 
 mod list;
 mod view;
@@ -201,13 +201,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List(a) => list::list(rt, emit, globals, &api, a).await,
             Cmd::View(a) => view::view(rt, emit, &api, a).await,
             Cmd::Watch(a) => watch::watch(emit, globals, &api, a).await,
-            Cmd::Read(a) => mark(rt, globals, &api, a, ThreadState::Read).await,
-            Cmd::Unread(a) => mark(rt, globals, &api, a, ThreadState::Unread).await,
-            Cmd::Pin(a) => pin(rt, &api, &a.ids, ThreadState::Pinned, ("pinned", "")).await,
+            Cmd::Read(a) => mark(emit, globals, &api, a, ThreadState::Read).await,
+            Cmd::Unread(a) => mark(emit, globals, &api, a, ThreadState::Unread).await,
+            Cmd::Pin(a) => each(emit, &api, &a.ids, ThreadState::Pinned).await,
             // The API has no `unpinned`; see the module docs.
-            Cmd::Unpin(a) => {
-                pin(rt, &api, &a.ids, ThreadState::Unread, ("unpinned", " (now unread)")).await
-            }
+            Cmd::Unpin(a) => each(emit, &api, &a.ids, ThreadState::Unread).await,
         }
     })
 }
@@ -219,12 +217,12 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
         Cmd::View(ViewArgs { web: true, .. }) => {
             FieldTable::Prose("--web opens the thread in a browser and prints no document")
         }
-        Cmd::View(_) | Cmd::Watch(_) => {
-            FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD)
-        }
-        Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => FieldTable::Prose(
-            "this command reports what it changed on stderr and prints no document",
-        ),
+        Cmd::View(_)
+        | Cmd::Watch(_)
+        | Cmd::Read(_)
+        | Cmd::Unread(_)
+        | Cmd::Pin(_)
+        | Cmd::Unpin(_) => FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD),
     }
 }
 
@@ -272,20 +270,16 @@ async fn mark_each(
 }
 
 async fn mark(
-    rt: &Runtime,
+    emit: &mut Emit,
     globals: &GlobalOpts,
     api: &Api,
     args: &MarkArgs,
     status: ThreadState,
 ) -> Result<()> {
     if !args.ids.is_empty() {
-        // Named ids get one PATCH each — the collection route below would act on the whole inbox,
-        // which is not what naming ids means. Concurrently, for the same reason as `--mark-read`:
-        // `gea notification read 1 2 3 … ` is otherwise one round trip per argument.
-        let ids = unique(&args.ids);
-        mark_each(api, ids.iter().copied(), status).await?;
-        support::note(rt.term(), &format!("marked {} {status}", count(ids.len())));
-        return Ok(());
+        // Named ids get one PATCH each: the collection route below would act on the whole inbox,
+        // which is not what naming ids means.
+        return each(emit, api, &args.ids, status).await;
     }
 
     // No ids: the collection routes, which is the "mark my inbox read" gesture.
@@ -306,34 +300,37 @@ async fn mark(
         }
         None => api.notify().read_list(&q).await?,
     };
-    support::note(rt.term(), &format!("marked {} {status}", count(touched.len())));
+    if emit.machine() {
+        emit.json(&touched)?;
+    }
+    emit.done(&format!("marked {} {status}", count(touched.len())));
     Ok(())
 }
 
-/// `pin`/`unpin`: one PATCH per id, through [`mark_each`]. One id keeps the sentence it always
-/// printed; several are counted.
-async fn pin(
-    rt: &Runtime,
+/// `read`, `unread`, `pin` and `unpin` with ids: one PATCH per thread, through the multi-target
+/// plan. A thread the server refuses does not stop the others; each refusal is listed in the error
+/// at the end. Under `--json` one id prints its thread and several print one array.
+///
+/// In order, not concurrently as `list --mark-read` is: typed ids are few, and the plan's report
+/// (what was done, what failed, what a failure every later id would meet stopped) needs them one
+/// at a time.
+async fn each(
+    emit: &mut Emit,
     api: &Api,
     ids: &[NotificationId],
     status: ThreadState,
-    (done, after): (&str, &str),
 ) -> Result<()> {
-    let ids = unique(ids);
-    if let [id] = ids.as_slice() {
-        api.notify().read_thread(&id.to_string(), &to_status(status)).await?;
-        support::note(rt.term(), &format!("thread {id} is now {status}"));
-        return Ok(());
-    }
-    mark_each(api, ids.iter().copied(), status).await?;
-    support::note(rt.term(), &format!("{done} {}{after}", count(ids.len())));
-    Ok(())
-}
-
-/// `ids` in the order given, each once: `pin 5 5` is one PATCH, and the note counts one thread.
-fn unique(ids: &[NotificationId]) -> Vec<NotificationId> {
-    let mut seen = std::collections::BTreeSet::new();
-    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+    // Nothing to check before acting: an id is the thread, and a missing one is that id's 404.
+    let plan = Plan::resolve(ids, async |id: &NotificationId| Ok(*id), |id| *id).await?;
+    plan.run(async |id| {
+        let thread = api.notify().read_thread(&id.to_string(), &to_status(status)).await?;
+        if emit.machine() {
+            emit.json(&thread)?;
+        }
+        emit.done(&format!("thread {id} is now {status}"));
+        Ok(())
+    })
+    .await
 }
 
 /// `1 thread`, `2 threads`: how a note counts threads.
@@ -387,12 +384,6 @@ mod tests {
             filters(true, &[ThreadState::Pinned]).scope(),
             (None, vec!["pinned".to_owned()])
         );
-    }
-
-    #[test]
-    fn repeated_ids_are_acted_on_once_in_the_order_given() {
-        let ids = |v: &[i64]| v.iter().copied().map(NotificationId::new).collect::<Vec<_>>();
-        assert_eq!(unique(&ids(&[6, 5, 6, 5, 7])), ids(&[6, 5, 7]));
     }
 
     #[test]
@@ -686,6 +677,73 @@ mod pin_tests {
         }
     }
 
+    /// A server with threads 5, 6 and 7, where `missing` is gone (404).
+    fn threads(missing: Option<i64>) -> Arc<gitea_core::http::FakeTransport> {
+        let mut fake = t::transport();
+        for id in 5..=7 {
+            let answer = match Some(id) == missing {
+                true => Canned::json(404, r#"{"message":"thread not found"}"#),
+                false => Canned::json(205, format!(r#"{{"id":{id},"pinned":true}}"#)),
+            };
+            fake = t::on(fake, "PATCH", &format!("/api/v1/notifications/threads/{id}"), answer);
+        }
+        Arc::new(fake)
+    }
+
+    /// Several ids print one JSON array, as every multi-target command does; one id prints its
+    /// thread. Bug this prevents: `--json` refused, or one document per id.
+    #[test]
+    fn several_ids_print_one_array_and_one_id_its_thread() {
+        for verb in ["pin", "unpin", "read", "unread"] {
+            let argv = ["notification", verb, "5", "6", "--json", "id"];
+            let (result, out) = t::run_captured(&argv, threads(None), t::checkout);
+            result.unwrap_or_else(|e| panic!("{verb}: {e}"));
+            let doc: serde_json::Value = serde_json::from_str(&out).expect("one document");
+            assert_eq!(doc, serde_json::json!([{"id": 5}, {"id": 6}]), "{verb}");
+            let argv = ["notification", verb, "5", "--json", "id"];
+            let (result, out) = t::run_captured(&argv, threads(None), t::checkout);
+            result.unwrap_or_else(|e| panic!("{verb}: {e}"));
+            assert_eq!(out.trim(), r#"{"id":5}"#, "{verb}");
+        }
+    }
+
+    /// Bug this prevents: the first refused id stopping the rest, so `pin 5 6 7` with 6 gone
+    /// left 7 unpinned and the user working out which were done.
+    #[test]
+    fn a_refused_id_does_not_stop_the_others() {
+        let fake = threads(Some(6));
+        let argv = ["notification", "pin", "5", "6", "7", "--json", "id"];
+        let (result, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+        let e = result.expect_err("6 is gone");
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let gitea_core::error::ErrorKind::TargetsFailed { failed, .. } = e.kind() else {
+            panic!("{e:?}")
+        };
+        let named: Vec<&str> = failed.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(named, ["6"]);
+        let patched: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
+        assert!(patched.iter().any(|p| p.ends_with("/threads/7")), "{patched:?}");
+        let doc: serde_json::Value = serde_json::from_str(&out).expect("one document");
+        assert_eq!(doc, serde_json::json!([{"id": 5}, {"id": 7}]));
+    }
+
+    /// With no ids, `read` marks the inbox through the collection route and prints the threads it
+    /// changed under `--json`.
+    #[test]
+    fn read_without_ids_prints_the_threads_it_marked() {
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/notifications",
+            Canned::json(205, r#"[{"id":5},{"id":6}]"#),
+        ));
+        let (result, out) =
+            t::run_captured(&["notification", "read", "--json", "id"], fake, t::checkout);
+        result.unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&out).expect("one document");
+        assert_eq!(doc, serde_json::json!([{"id": 5}, {"id": 6}]));
+    }
+
     #[test]
     fn pin_without_ids_is_a_usage_error() {
         let argv: Vec<std::ffi::OsString> =
@@ -712,7 +770,7 @@ mod output_contract {
     const THREAD: &str = r#"{"id":11,"unread":false,"pinned":false}"#;
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
-    /// that print no document.
+    /// that change threads (their document under machine output, nothing on stdout otherwise).
     #[test]
     fn every_leaf_in_every_output_mode() {
         let fake = t::on(

@@ -1048,7 +1048,14 @@ fn a_notification_thread_walks_unread_read_pinned_and_back() {
         )["pinned"]
             .clone()
     };
-    inst.gea(["notification", "pin", &id_s, &second_s]).assert_ok("gea notification pin <a> <b>");
+    let both = inst.gea(["notification", "pin", &id_s, &second_s, "--json", "id,pinned"]);
+    both.assert_ok("gea notification pin <a> <b> --json id,pinned");
+    // Several ids print one array, in the order given.
+    assert_eq!(
+        both.json(),
+        serde_json::json!([{"id": id, "pinned": true}, {"id": second, "pinned": true}]),
+        "pin <a> <b> --json"
+    );
     assert_eq!(pinned_of(second), serde_json::json!(true), "the second id was not pinned");
     assert_eq!(pinned_of(id), serde_json::json!(true), "the first id was not pinned");
     inst.gea(["notification", "unpin", &second_s, &id_s])
