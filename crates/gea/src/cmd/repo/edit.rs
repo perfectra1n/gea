@@ -298,7 +298,9 @@ fn pull_request_flags(args: &Args) -> Vec<&'static str> {
 /// * they are stored in the pull-request unit, so with pull requests off Gitea turns them back
 ///   on to store them (and with `--disable-pull-requests` in the same request, drops them);
 /// * the default merge style has to stay an allowed one, whether the default or the allowed
-///   styles are what changes.
+///   styles are what changes; a default the repository already disallows is left to an edit
+///   that names it;
+/// * a unit `--enable-pull-requests` turns back on starts from Gitea's fresh defaults.
 pub(crate) fn check_against(
     slug: &RepoSlug,
     current: &Repository,
@@ -326,6 +328,15 @@ pub(crate) fn check_against(
         Some(true) | None => {}
     }
 
+    // A unit switched back on starts from Gitea's fresh defaults, not from the empty view of a
+    // unit that is off.
+    let fresh;
+    let current = if body.has_pull_requests == Some(true) && !current.has_pull_requests {
+        fresh = fresh_pull_requests(current);
+        &fresh
+    } else {
+        current
+    };
     let default = match args.default_merge_style {
         Some(style) => Some(style),
         None => {
@@ -334,7 +345,11 @@ pub(crate) fn check_against(
         }
     };
     let Some(unit) = default.and_then(DefaultMergeStyle::unit) else { return Ok(()) };
-    if unit.allowed_after(body, current) {
+    // Refused only when this edit leaves the default disallowed: by naming it, or by disallowing
+    // it. A default the repository already disallows is not this edit's doing.
+    let allowed_before = unit.allowed_after(&EditRepoOption::default(), current);
+    let already_disallowed = args.default_merge_style.is_none() && !allowed_before;
+    if already_disallowed || unit.allowed_after(body, current) {
         return Ok(());
     }
     let allowed: Vec<&str> = MergeStyleUnit::ALL
@@ -356,6 +371,23 @@ pub(crate) fn check_against(
              disallowed; also pass --default-merge-style with {choose}"
         ),
     }))
+}
+
+/// `repo` as Gitea makes it when its pull-request unit is turned on afresh: every merge style
+/// allowed and `merge` the default (`PullRequestsConfig`'s defaults in Gitea's repository
+/// service), before the request's own settings apply.
+fn fresh_pull_requests(repo: &Repository) -> Repository {
+    Repository {
+        has_pull_requests: true,
+        allow_merge_commits: true,
+        allow_rebase: true,
+        allow_rebase_explicit: true,
+        allow_squash_merge: true,
+        allow_fast_forward_only_merge: true,
+        allow_manual_merge: true,
+        default_merge_style: DefaultMergeStyle::Merge.as_str().to_owned(),
+        ..repo.clone()
+    }
 }
 
 /// The PATCH body: exactly the settings the user asked about, and nothing else.
@@ -687,6 +719,36 @@ mod tests {
         // Settings outside the unit need no read at all.
         assert!(pull_request_flags(&args(&["gea", "--description", "x"])).is_empty());
         checked(&["gea", "--description", "x"], &off).unwrap();
+    }
+
+    /// Bug this prevents: `--enable-pull-requests` checked against the switched-off unit's
+    /// empty view (no style allowed), when Gitea turns the unit on with its fresh defaults:
+    /// every style allowed and `merge` the default.
+    #[test]
+    fn turning_pull_requests_on_checks_against_gitea_fresh_defaults() {
+        // What Gitea shows for a repository whose pull-request unit is off.
+        let off = Repository { has_pull_requests: false, ..Repository::default() };
+        checked(&["gea", "--enable-pull-requests", "--default-merge-style", "squash"], &off)
+            .unwrap();
+        let e =
+            checked(&["gea", "--enable-pull-requests", "--disallow-merge-style", "merge"], &off)
+                .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("merge is o/r's default merge style"), "{e}");
+        checked(&["gea", "--enable-pull-requests", "--disallow-merge-style", "squash"], &off)
+            .unwrap();
+    }
+
+    /// Bug this prevents: an edit that leaves the merge styles alone refused because the
+    /// repository's default is already disallowed, a state this edit did not make.
+    #[test]
+    fn a_default_already_disallowed_does_not_block_an_unrelated_edit() {
+        let stale = Repository { allow_squash_merge: false, ..current() };
+        checked(&["gea", "--delete-branch-on-merge"], &stale).unwrap();
+        checked(&["gea", "--disallow-merge-style", "rebase"], &stale).unwrap();
+        // Naming that default again is this edit's own doing.
+        let e = checked(&["gea", "--default-merge-style", "squash"], &stale).unwrap_err();
+        assert!(e.to_string().contains("--allow-merge-style squash"), "{e}");
     }
 
     /// The same style allowed and forbidden has no answer a script could rely on.

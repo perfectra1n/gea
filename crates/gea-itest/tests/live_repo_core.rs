@@ -350,6 +350,33 @@ fn editing_a_repository_changes_only_the_settings_that_were_named() {
         .assert_code(2, "a merge setting with pull requests off")
         .assert_says("--enable-pull-requests");
     assert_eq!(repo_json(inst, &repo.slug())["has_pull_requests"], serde_json::json!(false));
+
+    // Turned back on, the unit starts from Gitea's fresh defaults (every style allowed, `merge`
+    // the default): disallowing `merge` with it would leave the default disallowed, and any
+    // allowed style can be made the default.
+    inst.gea([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--disallow-merge-style",
+        "merge",
+    ])
+    .assert_code(2, "disallowing the fresh default merge style")
+    .assert_says("--default-merge-style");
+    inst.gea([
+        "repo",
+        "edit",
+        &repo.slug(),
+        "--enable-pull-requests",
+        "--default-merge-style",
+        "squash",
+    ])
+    .assert_ok("turning pull requests on with a default merge style");
+    let after = repo_json(inst, &repo.slug());
+    assert_eq!(after["has_pull_requests"], serde_json::json!(true), "{after}");
+    assert_eq!(after["default_merge_style"], serde_json::json!("squash"), "{after}");
+    assert_eq!(after["allow_squash_merge"], serde_json::json!(true), "{after}");
 }
 
 /// Archiving is the one repository setting with an externally visible consequence, so this asserts
