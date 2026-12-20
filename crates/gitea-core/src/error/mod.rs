@@ -162,6 +162,7 @@ impl std::error::Error for Error {
             | SavedHostName { .. }
             | TlsVerificationDisabled
             | InsecureRedirectRefused { .. }
+            | RedirectRefused { .. }
             | OauthNotSupported { .. }
             | OauthAuthorizationDenied { .. }
             | OauthStateMismatch { .. }
@@ -301,6 +302,16 @@ pub enum TlsProblem {
     /// The two ends could not agree on a handshake: no common protocol version or cipher, or a
     /// reply that is not TLS at all.
     Handshake,
+}
+
+/// Why a redirect chain was not followed ([`ErrorKind::RedirectRefused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectRefusal {
+    /// More than `limit` redirects in a row: a loop, most often.
+    TooMany { limit: usize },
+    /// A redirect to a `scheme:` URL. gea follows only `http` and `https`: another scheme could
+    /// read a local file or hand the request to another program.
+    NotHttp { scheme: String },
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
@@ -771,6 +782,14 @@ pub enum ErrorKind {
     InsecureRedirectRefused {
         from: String,
         to: String,
+    },
+    /// A redirect chain gea would not follow to its end: it ran past the redirect limit, or
+    /// pointed at a URL that is neither `http` nor `https`. The server answers the same way
+    /// every time, so it is never retried.
+    RedirectRefused {
+        reason: RedirectRefusal,
+        /// Where the redirect that was refused pointed, masked.
+        location: String,
     },
 
     // ------------------------------------------------------------------- OAuth2
@@ -1285,6 +1304,8 @@ impl ErrorKind {
             // Certificate verification turned off: a warning about it, or a redirect it would
             // not follow to another origin.
             TlsVerificationDisabled | InsecureRedirectRefused { .. } => 1,
+            // A redirect chain gea will not follow: the server's answer, not the network's.
+            RedirectRefused { .. } => 1,
             // The repository context could not be settled from the checkout.
             NotAGitRepo
             | RepoNotResolved { .. }

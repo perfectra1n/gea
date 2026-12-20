@@ -21,9 +21,10 @@
 //! and `Cookie` on its way to another host. Every rule about a redirect lives in that loop, for
 //! both TLS policies:
 //!
-//! - **How far.** At most `MAX_REDIRECTS`, reqwest's default. With certificate checks off,
-//!   only within the instance (`may_follow`): `--insecure-skip-tls-verify` vouches for one
-//!   instance, not for wherever it points.
+//! - **How far.** At most `MAX_REDIRECTS`, reqwest's default, and only to `http` and `https`
+//!   URLs; past either, the request fails with [`ErrorKind::RedirectRefused`], never retried.
+//!   With certificate checks off, only within the instance (`may_follow`):
+//!   `--insecure-skip-tls-verify` vouches for one instance, not for wherever it points.
 //! - **What goes along.** The first redirect off the instance strips everything gea added for
 //!   it. The instance is what [`confine`](crate::http::confine()) holds a URL to: the scheme,
 //!   host and port of its base, and a path at or under the base's at a `/` boundary, so on a
@@ -64,7 +65,7 @@ use http::{HeaderMap, Method, StatusCode};
 use super::multipart::{self, Part, Progress};
 use super::{Source, redact};
 use crate::config::hosts;
-use crate::error::{Error, ErrorKind, Phase, Result, TlsProblem, local_failure};
+use crate::error::{Error, ErrorKind, Phase, RedirectRefusal, Result, TlsProblem, local_failure};
 
 /// A stream of response body chunks.
 ///
@@ -497,14 +498,14 @@ impl ReqwestTransport {
                 return Ok(into_response(resp));
             };
             if followed == MAX_REDIRECTS {
-                return Err(redirect_failed(
-                    &current,
-                    format!("more than {MAX_REDIRECTS} redirects"),
+                return Err(redirect_refused(
+                    RedirectRefusal::TooMany { limit: MAX_REDIRECTS },
+                    &next,
                 ));
             }
             if !matches!(next.scheme(), "http" | "https") {
-                let cause = format!("a redirect to a {} URL, which is not http", next.scheme());
-                return Err(redirect_failed(&current, cause));
+                let scheme = next.scheme().to_owned();
+                return Err(redirect_refused(RedirectRefusal::NotHttp { scheme }, &next));
             }
             // Once off the instance, off for good: a host gea was sent to without credentials
             // does not get to choose where they are spent on the way back.
@@ -634,13 +635,11 @@ fn without_credential_query(mut next: reqwest::Url, keys: &[&str]) -> reqwest::U
     next
 }
 
-/// A redirect chain that cannot be followed, classified as reqwest's own redirect errors were.
-fn redirect_failed(at: &reqwest::Url, cause: String) -> Error {
-    Error::new(ErrorKind::Connect {
-        host: host_of(at.as_str()),
-        port: 0,
-        cause,
-        scheme: at.scheme().to_owned(),
+/// The refusal of a redirect to `next`, which names it masked.
+fn redirect_refused(reason: RedirectRefusal, next: &reqwest::Url) -> Error {
+    Error::new(ErrorKind::RedirectRefused {
+        reason,
+        location: redact::url(next.as_str()).into_owned(),
     })
 }
 
@@ -1216,6 +1215,32 @@ mod tests {
         }
         assert_eq!(counts[0], counts[1], "same hop count with the policy on and off");
         assert_eq!(counts[0], MAX_REDIRECTS + 1, "the original request plus MAX_REDIRECTS hops");
+    }
+
+    /// Bug this prevents: a redirect loop, or a redirect to a `file:` URL, reported as a refused
+    /// connection to port 0 — network advice for a server's answer, and retried as though the
+    /// network might clear it. Each is its own refusal, which names where it was pointed.
+    #[tokio::test]
+    async fn a_redirect_chain_gea_will_not_follow_is_its_own_refusal() {
+        let (port, _) = endless_redirects();
+        let t = ReqwestTransport::with_tls("gitea-core/test", TlsPolicy::Verify).expect("t");
+        let err = t.execute(get(&format!("http://127.0.0.1:{port}/0"))).await.expect_err("loop");
+        let ErrorKind::RedirectRefused { reason, location } = err.kind() else {
+            panic!("{:?}", err.kind())
+        };
+        assert_eq!(reason, &RedirectRefusal::TooMany { limit: MAX_REDIRECTS });
+        assert_eq!(location, &format!("http://127.0.0.1:{port}/{}", MAX_REDIRECTS + 1));
+        assert_eq!(err.exit_code(), 1);
+
+        let (port, seen) = recording_server(302, "file:///etc/passwd?token=s3cret");
+        let req = credentialed(Method::GET, port, OutBody::Empty);
+        let err = t.execute(req).await.expect_err("not http");
+        let ErrorKind::RedirectRefused { reason, location } = err.kind() else {
+            panic!("{:?}", err.kind())
+        };
+        assert_eq!(reason, &RedirectRefusal::NotHttp { scheme: "file".to_owned() });
+        assert_eq!(location, "file:///etc/passwd?token=<redacted>");
+        assert_eq!(seen.lock().expect("log").len(), 1);
     }
 
     async fn fetch(tls: TlsPolicy, port: u16) -> Result<Response> {

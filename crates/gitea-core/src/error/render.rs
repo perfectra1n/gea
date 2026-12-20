@@ -28,8 +28,8 @@ use anstyle::{AnsiColor, Style};
 use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
-    FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, Resource,
-    SavedNameFix, TlsProblem, TokenSource, UpgradeProblem,
+    FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
+    Resource, SavedNameFix, TlsProblem, TokenSource, UpgradeProblem,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -406,6 +406,12 @@ pub fn headline(kind: &ErrorKind) -> String {
         SavedHostName { problem, .. } => problem.clone(),
         InsecureRedirectRefused { to, .. } => {
             format!("refused to follow a redirect to {to} with certificate verification off")
+        }
+        RedirectRefused { reason: RedirectRefusal::TooMany { limit }, .. } => {
+            format!("gave up after {limit} redirects")
+        }
+        RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, .. } => {
+            format!("refused to follow a redirect to a {scheme}: URL")
         }
         TlsVerificationDisabled => {
             "TLS certificate verification is off for this command".to_owned()
@@ -1435,6 +1441,49 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Line::step(2, format!("gea --host {to} api version"))
                     .and_text("  (if that is the instance itself, use its address directly)"),
             ),
+
+        RedirectRefused { reason: RedirectRefusal::TooMany { limit }, location } => a
+            .fact("last to", location)
+            .todo(Line::text(
+                "the server kept redirecting. That is usually a loop between the instance and a \
+                 reverse proxy in front of it: a proxy that forces https while ROOT_URL in the \
+                 instance's app.ini says http, or the other way round.",
+            ))
+            .todo(Line::text("1. see every hop the server sends:").hang(3))
+            .todo(Line::text("   ").and_cmd(format!(
+                "curl -sSIL --max-redirs {limit} {}",
+                crate::dry_run::shell_word(location)
+            )))
+            .todo(
+                Line::text(
+                    "2. make ROOT_URL match the address the proxy serves (the instance's \
+                     administrator can), then retry",
+                )
+                .hang(3),
+            ),
+
+        RedirectRefused { reason: RedirectRefusal::NotHttp { scheme }, location } => a
+            .fact("location", location)
+            .todo(Line::text(format!(
+                "the server answered with a redirect to a {scheme}: URL. gea follows only http \
+                 and https redirects: another scheme could read a local file or start another \
+                 program."
+            )))
+            .todo(
+                Line::text(format!(
+                    "1. if you expected it, open the location with a program that handles \
+                     {scheme}: URLs"
+                ))
+                .hang(3),
+            )
+            .todo(
+                Line::step(2, here(ctx, None, "api version", None))
+                    .and_text("  (check the instance answers without one)"),
+            )
+            .todo(Line::note(
+                "the instance or a proxy in front of it sets a redirect like this; its \
+                 administrator can say why.",
+            )),
 
         TlsVerificationDisabled => a
             .fact("risk", "anything on the network path can read your token")
@@ -2482,6 +2531,7 @@ mod tests {
             SavedHostName { .. } => "SavedHostName",
             TlsVerificationDisabled => "TlsVerificationDisabled",
             InsecureRedirectRefused { .. } => "InsecureRedirectRefused",
+            RedirectRefused { .. } => "RedirectRefused",
             NotAGitRepo => "NotAGitRepo",
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
@@ -2773,6 +2823,14 @@ mod tests {
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::TooMany { limit: 10 },
+                location: "https://git.example.org/user/login?redirect_to=%2F".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::NotHttp { scheme: "file".into() },
+                location: "file:///etc/gitea/app.ini".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -4187,6 +4245,28 @@ mod tests {
                 to: "https://elsewhere.example:443".into(),
             },
             RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_redirect_refused_too_many() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::RedirectRefused {
+                reason: RedirectRefusal::TooMany { limit: 10 },
+                location: "https://git.example.org/user/login?redirect_to=%2F".into(),
+            },
+            ctx()
+        ));
+    }
+
+    #[test]
+    fn snapshot_redirect_refused_not_http() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::RedirectRefused {
+                reason: RedirectRefusal::NotHttp { scheme: "file".into() },
+                location: "file:///etc/gitea/app.ini".into(),
+            },
+            ctx()
         ));
     }
 

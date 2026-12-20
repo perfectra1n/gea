@@ -41,6 +41,8 @@ SavedHostName                1
 SavedHostName                1
 TlsVerificationDisabled      1
 InsecureRedirectRefused      1
+RedirectRefused              1
+RedirectRefused              1
 NotAGitRepo                  1
 RepoNotResolved              1
 AmbiguousRemote              1

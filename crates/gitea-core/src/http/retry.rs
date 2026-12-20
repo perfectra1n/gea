@@ -221,9 +221,9 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
         Tls { .. } | Proxy { .. } => false,
-        // A refused cross-origin redirect is refused again on every attempt; the warning is not
-        // a transport failure at all.
-        InsecureRedirectRefused { .. } | TlsVerificationDisabled => false,
+        // A refused redirect is refused again on every attempt; the warning is not a transport
+        // failure at all.
+        InsecureRedirectRefused { .. } | RedirectRefused { .. } | TlsVerificationDisabled => false,
 
         // HTTP answers. `on_status` decides these from the status code, before they are
         // classified; once classified, the server's answer is settled.
@@ -443,6 +443,17 @@ mod tests {
             host: "h".into(),
             cause: "invalid peer certificate: UnknownIssuer".into(),
             problem: crate::error::TlsProblem::UntrustedIssuer,
+        };
+        assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
+    }
+
+    /// A redirect chain gea refused is refused again on every attempt.
+    #[test]
+    fn a_refused_redirect_is_not_retried() {
+        let p = RetryPolicy::default();
+        let kind = ErrorKind::RedirectRefused {
+            reason: crate::error::RedirectRefusal::TooMany { limit: 10 },
+            location: "https://h/loop".into(),
         };
         assert_eq!(p.on_transport(&Method::GET, &kind, 1, true, MID), Decision::Fail);
     }
