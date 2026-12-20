@@ -297,21 +297,22 @@ pub enum Checkout {
     /// Detach HEAD onto a revision. For reading and testing: it leaves no branch behind.
     Detach(String),
     /// Create a branch and switch to it. `force` is `-B` rather than `-b`, which resets a
-    /// branch that already exists.
-    NewBranch { branch: String, start_point: Option<String>, force: bool },
+    /// branch that already exists; `track: false` is `--no-track`, which leaves the branch's
+    /// upstream as it is configured, where a remote-tracking start point would rewrite it.
+    NewBranch { branch: String, start_point: Option<String>, force: bool, track: bool },
 }
 
 impl Checkout {
     /// `git checkout -b <branch> [<start>]`.
     pub fn new_branch(branch: impl Into<String>) -> Self {
-        Self::NewBranch { branch: branch.into(), start_point: None, force: false }
+        Self::NewBranch { branch: branch.into(), start_point: None, force: false, track: true }
     }
 
     #[must_use]
     pub fn from_point(self, start_point: impl Into<String>) -> Self {
         match self {
-            Self::NewBranch { branch, force, .. } => {
-                Self::NewBranch { branch, start_point: Some(start_point.into()), force }
+            Self::NewBranch { branch, force, track, .. } => {
+                Self::NewBranch { branch, start_point: Some(start_point.into()), force, track }
             }
             other => other,
         }
@@ -320,8 +321,19 @@ impl Checkout {
     #[must_use]
     pub fn forced(self, force: bool) -> Self {
         match self {
-            Self::NewBranch { branch, start_point, .. } => {
-                Self::NewBranch { branch, start_point, force }
+            Self::NewBranch { branch, start_point, track, .. } => {
+                Self::NewBranch { branch, start_point, force, track }
+            }
+            other => other,
+        }
+    }
+
+    /// `--no-track`: the branch keeps the upstream it has (or none), whatever the start point.
+    #[must_use]
+    pub fn no_track(self) -> Self {
+        match self {
+            Self::NewBranch { branch, start_point, force, .. } => {
+                Self::NewBranch { branch, start_point, force, track: false }
             }
             other => other,
         }
@@ -337,7 +349,10 @@ impl Checkout {
                 argv.push("--detach".into());
                 argv.push(OsString::from(rev));
             }
-            Self::NewBranch { branch, start_point, force } => {
+            Self::NewBranch { branch, start_point, force, track } => {
+                if !track {
+                    argv.push("--no-track".into());
+                }
                 argv.push(if *force { "-B".into() } else { OsString::from("-b") });
                 argv.push(OsString::from(branch));
                 if let Some(start) = start_point {
@@ -433,6 +448,12 @@ mod tests {
         assert_eq!(
             render(Checkout::new_branch("pr/7").from_point("FETCH_HEAD")),
             ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD"]
+        );
+        assert_eq!(
+            render(
+                Checkout::new_branch("main").from_point("upstream/main").forced(true).no_track()
+            ),
+            ["checkout", "--no-overwrite-ignore", "--no-track", "-B", "main", "upstream/main"]
         );
         // `-B` and not `-b --force`: the latter is not a thing, and would fail at runtime.
         assert_eq!(

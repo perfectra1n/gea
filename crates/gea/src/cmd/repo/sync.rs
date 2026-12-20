@@ -21,7 +21,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::context::git::{FetchSpec, GitCtx};
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{MergeUpstreamRequest, MergeUpstreamResponse};
@@ -191,10 +191,19 @@ fn fast_forward(
     branch: &str,
     force: bool,
 ) -> Result<()> {
+    let done = move_branch(git, remote, branch, force)?;
+    support::note(rt.term(), &done);
+    Ok(())
+}
+
+/// [`fast_forward`]'s git half, answering what it did. Both moves leave ignored files to git
+/// (`--no-overwrite-ignore`), which refuses, naming them, rather than replacing one the target
+/// tracks; `reset --hard` would replace it without a word, so `-f` moves the branch with
+/// `checkout -B`, the same move on the clean tree it requires.
+fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<String> {
     let target = format!("{remote}/{branch}");
-    if git.merge_ff_only(&target)? {
-        support::note(rt.term(), &format!("Fast-forwarded {branch} to {target}"));
-        return Ok(());
+    if support::in_the_way(git.merge_ff_only(&target), "fast-forward")? {
+        return Ok(format!("Fast-forwarded {branch} to {target}"));
     }
     if !force {
         return Err(usage(format!(
@@ -204,8 +213,7 @@ fn fast_forward(
         )));
     }
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
-    // history, and nobody types `-f` meaning "and also delete the file I am editing". `git reset
-    // --hard` would do exactly that, silently.
+    // history, and nobody types `-f` meaning "and also delete the file I am editing".
     let dirty = git.porcelain_status()?;
     if !dirty.is_empty() {
         return Err(usage(format!(
@@ -214,9 +222,11 @@ fn fast_forward(
             dirty
         )));
     }
-    git.reset_hard(&target)?;
-    support::note(rt.term(), &format!("Reset {branch} to {target}"));
-    Ok(())
+    // `--no-track`: a fork clone's branch tracks the fork; `-B` from `upstream/main` would make
+    // it track the parent, and the next `git push` go there.
+    let reset = Checkout::new_branch(branch).from_point(&target).forced(true).no_track();
+    support::in_the_way(git.checkout(&reset), "checkout")?;
+    Ok(format!("Reset {branch} to {target}"))
 }
 
 #[cfg(test)]
@@ -229,6 +239,33 @@ mod tests {
 
     fn resp(t: &str) -> MergeUpstreamResponse {
         MergeUpstreamResponse { merge_type: t.to_owned() }
+    }
+
+    /// Bug this prevents: `repo sync` on the checked-out branch replacing an ignored file the
+    /// upstream tracks (`-f` through `reset --hard`), or reading git's refusal as a divergence.
+    /// git refuses either move, and the files are named; `-f` moves the branch with
+    /// `checkout -B`.
+    #[test]
+    fn local_moves_leave_ignored_files_to_git() {
+        use gitea_core::context::git::FakeGit;
+        for force in [false, true] {
+            let git = FakeGit::repo().with_branch("main").with_in_the_way(&["local.toml"]);
+            let e = move_branch(&git, "upstream", "main", force).expect_err("in the way");
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("local.toml"), "{e}");
+            assert!(!e.to_string().contains("cannot be fast-forwarded"), "{e}");
+        }
+        let git = FakeGit::repo().with_branch("main").with_diverged_branch();
+        assert_eq!(
+            move_branch(&git, "upstream", "main", true).unwrap(),
+            "Reset main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(
+            lines.contains("checkout --no-overwrite-ignore --no-track -B main upstream/main"),
+            "{lines}"
+        );
+        assert!(!lines.contains("reset --hard"), "{lines}");
     }
 
     /// Bug this prevents: an up-to-date fork being reported as "synced", which reads as if

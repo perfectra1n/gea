@@ -248,8 +248,8 @@ pub trait GitCtx {
     /// `git status --porcelain`, trimmed. Empty means a clean work tree.
     ///
     /// Untracked files are asked for explicitly: with `status.showUntrackedFiles=no` a plain
-    /// `status` hides them, and a caller about to `reset --hard` would take a tree whose
-    /// untracked files the reset overwrites for a clean one.
+    /// `status` hides them, and a caller about to move a branch under `-f` would take a tree
+    /// with untracked files in it for a clean one.
     fn porcelain_status(&self) -> Result<String> {
         let out = self.run(&["status", "--porcelain", "--untracked-files=normal"])?;
         Ok(out.stdout.trim().to_owned())
@@ -274,8 +274,7 @@ pub trait GitCtx {
 
     /// Whether no *tracked* file has uncommitted changes. Untracked files do not count: a
     /// checkout or merge leaves them alone (git refuses one it would overwrite itself). Not before
-    /// `reset --hard`, which overwrites an untracked file the target tracks: ask [`is_clean`]
-    /// there.
+    /// a `-f` that moves the branch, which promises a clean tree: ask [`is_clean`] there.
     ///
     /// [`is_clean`]: GitCtx::is_clean
     fn tracked_clean(&self) -> Result<bool> {
@@ -451,13 +450,6 @@ pub trait GitCtx {
         }
         let dir = self.try_run(&["rev-parse", "--absolute-git-dir"])?;
         Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
-    }
-
-    /// `git reset --hard <target>`. Destroys uncommitted work — check [`GitCtx::is_clean`]
-    /// first, because nobody who passes a `--force` flag about *branch history* means "and
-    /// also delete the file I am editing".
-    fn reset_hard(&self, target: &str) -> Result<()> {
-        self.run(&["reset", "--hard", target]).map(|_| ())
     }
 
     /// `git worktree add [--detach] <path> <rev>`.

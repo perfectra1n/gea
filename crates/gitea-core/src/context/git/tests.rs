@@ -328,7 +328,7 @@ fn is_ancestor_answers_can_this_fast_forward() {
     assert!(!git.is_ancestor("FETCH_HEAD", "pr/7").unwrap());
 }
 
-/// Bug this prevents: `repo sync -f` running `git reset --hard` over uncommitted work.
+/// Bug this prevents: `repo sync -f` moving the branch over uncommitted work.
 /// `-f` is about the branch's history; nobody types it meaning "and delete the file I am
 /// editing".
 #[test]

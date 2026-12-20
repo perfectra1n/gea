@@ -103,14 +103,14 @@ fn checkout(
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
-        common::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
+        support::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         return post(rt, git, args);
     }
 
     let branch = local_branch(args, pr);
     update_branch(git, remote, pr, &branch, args.force, &again)?;
-    common::in_the_way(git.checkout(&Checkout::Rev(branch.clone())), "checkout")?;
+    support::in_the_way(git.checkout(&Checkout::Rev(branch.clone())), "checkout")?;
 
     // Only for a pull request whose head branch is in the base repository. See the module docs.
     if common::head_in_repo(slug, pr) {
@@ -206,7 +206,7 @@ fn update_branch(
             // `reset --hard` would replace an ignored file the head tracks without a word;
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
             let reset = Checkout::new_branch(branch).from_point(head).forced(true);
-            return common::in_the_way(git.checkout(&reset), "checkout");
+            return support::in_the_way(git.checkout(&reset), "checkout");
         }
         // Asked before merging, so each refusal says which of the two it is.
         if !lags {
@@ -218,7 +218,7 @@ fn update_branch(
                  run `{again}` again to fast-forward it"
             )));
         }
-        if common::in_the_way(git.merge_ff_only(&head), "fast-forward")? {
+        if support::in_the_way(git.merge_ff_only(&head), "fast-forward")? {
             return Ok(());
         }
         return Err(diverged(branch, index));

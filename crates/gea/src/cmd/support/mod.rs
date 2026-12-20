@@ -71,6 +71,7 @@ pub mod targets;
 #[cfg(test)]
 pub mod testing;
 pub mod transfer;
+pub mod tree_moves;
 pub mod value_file;
 pub mod web;
 
@@ -86,6 +87,7 @@ pub use page::{
 };
 pub use poll::{Interval, Outage, Resume, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
+pub use tree_moves::in_the_way;
 pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;
 

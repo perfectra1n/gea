@@ -91,28 +91,6 @@ pub fn typed_command(globals: &GlobalOpts, words: &str) -> Command {
     render::command_with(words, &[], host, repo.map(|r| &r.slug))
 }
 
-/// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
-/// fast-forwards run with `--no-overwrite-ignore`) as a usage error that names them and says
-/// what to do. `what` is git's word for the move: `checkout`, `fast-forward`. Any other
-/// failure is returned as it was.
-pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
-    moved.map_err(|err| {
-        let Some(paths) = gitea_core::context::git::in_the_way(&err) else { return err };
-        const SHOWN: usize = 5;
-        let mut list: Vec<String> = paths.iter().take(SHOWN).map(|p| defang_line(p)).collect();
-        if paths.len() > SHOWN {
-            list.push(format!("and {} more", paths.len() - SHOWN));
-        }
-        let (s, them) = if paths.len() == 1 { ("", "it") } else { ("s", "them") };
-        support::usage(format!(
-            "the {what} would overwrite {} untracked or ignored file{s} you have locally: {}; \
-             move {them} aside (or delete {them}), then run the command again",
-            paths.len(),
-            list.join(", ")
-        ))
-    })
-}
-
 /// Resolve the selector. See the module docs for the four shapes.
 ///
 /// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so

@@ -357,6 +357,35 @@ mod tests {
         assert!(!git.cherry_pick_in_progress().unwrap());
     }
 
+    /// Bug this prevents: `repo sync -f` in a fork clone moving `main` with `checkout -B main
+    /// upstream/main`, which rewrites `main`'s upstream to the parent, so the next `git push`
+    /// went there. `--no-track` leaves `branch.main.remote` and `.merge` as they were.
+    #[test]
+    fn a_no_track_reset_keeps_the_branch_upstream() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a"), "a\n").expect("a");
+        git_ok(root, &["add", "a"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        git_ok(root, &["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+        git_ok(root, &["config", "remote.upstream.url", "https://example.org/parent.git"]);
+        git_ok(root, &["config", "remote.upstream.fetch", "+refs/heads/*:refs/remotes/upstream/*"]);
+        git_ok(root, &["config", "branch.main.remote", "origin"]);
+        git_ok(root, &["config", "branch.main.merge", "refs/heads/main"]);
+        let git = GitCli::in_dir(root);
+        let reset = Checkout::new_branch("main").from_point("upstream/main").forced(true);
+        git.checkout(&reset.clone().no_track()).expect("the reset");
+        assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("origin"));
+        assert_eq!(
+            git.config_get("branch.main.merge").unwrap().as_deref(),
+            Some("refs/heads/main")
+        );
+        // Without it, git rewrites the upstream: the bug.
+        git.checkout(&reset).expect("the reset");
+        assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("upstream"));
+    }
+
     #[test]
     fn parses_remote_v_with_split_urls() {
         // The triangular-workflow case: pushurl differs from the fetch URL, and reading the
