@@ -24,8 +24,8 @@ use std::str::FromStr;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
+use gitea_core::error::render::{Command, command_with};
 use gitea_model::{ActionRunner, EditActionRunnerOption};
 
 use crate::args::{OwnerScope, Refusal, RunnerStatus, YesArg, open_enum};
@@ -376,15 +376,15 @@ impl Runners<'_> {
     }
 
     /// `gea <words>` with the flags that select this scope, on this instance.
-    fn command(&self, words: &str) -> String {
+    fn command(&self, words: &str) -> Command {
         let host = crate::session::instance();
-        let (words, repo) = match &self.scope {
-            OwnerScope::Repo(slug) => (words.to_owned(), Some(slug)),
-            OwnerScope::Org(org) => (format!("{words} --org {}", shell_word(org)), None),
-            OwnerScope::Me => (format!("{words} --user"), None),
-            OwnerScope::Global => (format!("{words} --admin"), None),
-        };
-        gitea_core::error::render::command(&words, host.as_deref(), repo)
+        let cmd = command_with(words, &[], host.as_deref(), None);
+        match &self.scope {
+            OwnerScope::Repo(slug) => cmd.with_repo(slug),
+            OwnerScope::Org(org) => cmd.flag_value("--org", org),
+            OwnerScope::Me => cmd.flag("--user"),
+            OwnerScope::Global => cmd.flag("--admin"),
+        }
     }
 }
 
