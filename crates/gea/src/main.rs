@@ -30,6 +30,11 @@ use gitea_client::meta_types::lookup;
 fn main() -> ExitCode {
     reset_sigpipe();
     let argv: Vec<OsString> = std::env::args_os().collect();
+    // A TAB in a shell running `gea completion`'s script: one `var_os` when it is not, and
+    // before alias expansion, so nothing else is on that path. See `cmd::completion::engine`.
+    if gea::cmd::completion::engine::answer(&argv) {
+        return ExitCode::SUCCESS;
+    }
     exit::report(dispatch(&argv))
 }
 

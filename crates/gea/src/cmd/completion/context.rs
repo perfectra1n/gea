@@ -1,0 +1,170 @@
+//! What the line typed so far selects — the host, the repository, the command — worked out
+//! without running anything, for the value sources to read.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+
+use clap::Command;
+use gitea_core::Result;
+
+use super::Shell;
+use crate::global::GlobalOpts;
+
+/// The line being completed, read.
+#[derive(Debug, Clone)]
+pub struct Context {
+    /// The shell asking, which decides which values it can be offered (see `engine`).
+    pub shell: Shell,
+    /// The global flags typed before the cursor (`-R`, `--host`, `--login`, `--cwd`). Never a
+    /// dry run, never debug output, never a prompt: completion only looks, and says nothing.
+    pub globals: GlobalOpts,
+    /// The command the line has reached, as typed after `gea`: `"issue edit"`, `""` at the root.
+    pub leaf: String,
+    /// The words of the line, program name first, after a user alias in the command position is
+    /// expanded.
+    pub words: Vec<OsString>,
+    /// Which of `words` is being completed.
+    pub index: usize,
+    /// The values the line gave each argument of the leaf before the cursor, by argument id:
+    /// the `ORG` of `team view ORG <TAB>`, the numbers `issue close 3 4 <TAB>` already has.
+    values: BTreeMap<String, Vec<String>>,
+}
+
+impl Context {
+    /// Read `words[..index]` against `tree`, leniently: a line half typed (a required argument
+    /// still missing, an unknown flag) still yields its globals and its command. A line clap
+    /// cannot read at all yields an empty context, for which the sources that need nothing from
+    /// the line still answer.
+    pub fn read(shell: Shell, words: Vec<OsString>, index: usize, tree: &Command) -> Self {
+        let before = words.get(..index).unwrap_or(&words).to_vec();
+        let parsed = tree.clone().ignore_errors(true).try_get_matches_from(before);
+        let (globals, leaf, values) = match &parsed {
+            Ok(m) => {
+                let chain = crate::cli::chain(m);
+                let leaf_matches = chain.first().copied().unwrap_or(m);
+                (GlobalOpts::from_chain(&chain), crate::cli::leaf_path(m), values_of(leaf_matches))
+            }
+            Err(_) => (GlobalOpts::default(), String::new(), BTreeMap::new()),
+        };
+        Self { shell, globals: quiet(globals), leaf, words, index, values }
+    }
+
+    /// The first value the line gave argument `id`, if any.
+    pub fn value(&self, id: &str) -> Option<&str> {
+        self.values.get(id).and_then(|v| v.first()).map(String::as_str)
+    }
+
+    /// Every value the line gave argument `id`, so a positional that takes several does not offer
+    /// one already given.
+    pub fn given(&self, id: &str) -> &[String] {
+        self.values.get(id).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The globals as completion runs them: the line's choice of host, login, repository and
+/// directory, and nothing that would make it act, print or ask.
+fn quiet(mut globals: GlobalOpts) -> GlobalOpts {
+    globals.dry_run = false;
+    globals.debug = false;
+    globals.no_input = true;
+    globals.output = None;
+    globals
+}
+
+/// Each argument of `m` the line gave, with its values as typed.
+fn values_of(m: &clap::ArgMatches) -> BTreeMap<String, Vec<String>> {
+    m.ids()
+        .filter_map(|id| {
+            let raw = m.try_get_raw(id.as_str()).ok().flatten()?;
+            let values: Vec<String> = raw.filter_map(|v| v.to_str().map(str::to_owned)).collect();
+            Some((id.as_str().to_owned(), values))
+        })
+        .collect()
+}
+
+/// Expand a user alias in the command position the way running the line would, keeping the
+/// cursor on the same word: only the words before the cursor are expanded, so an alias still
+/// being typed is not, and the words from the cursor on follow the expansion. `expand` is
+/// [`crate::cmd::alias::expand`]; an error leaves the line as it was.
+pub fn expand_alias(
+    words: Vec<OsString>,
+    index: usize,
+    expand: impl FnOnce(&[OsString]) -> Result<Vec<OsString>>,
+) -> (Vec<OsString>, usize) {
+    let index = index.min(words.len());
+    let Ok(head) = expand(&words[..index]) else { return (words, index) };
+    let at = head.len();
+    let mut out = head;
+    out.extend(words[index..].iter().cloned());
+    (out, at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(w: &[&str]) -> Vec<OsString> {
+        w.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn context_reads_globals_typed_before_the_cursor() {
+        let line = words(&["gea", "-R", "h.example/o/r", "issue", "edit", "3", "--add-label", ""]);
+        let ctx = Context::read(Shell::Bash, line, 7, &super::super::root());
+        assert_eq!(ctx.leaf, "issue edit");
+        let repo = ctx.globals.repo.as_ref().expect("-R was read");
+        assert_eq!(repo.slug.to_string(), "o/r");
+        assert_eq!(repo.host.as_deref(), Some("h.example"));
+        assert_eq!(ctx.value("number"), Some("3"));
+    }
+
+    #[test]
+    fn context_survives_a_half_typed_line() {
+        let line = words(&["gea", "pr", "edit", "--nosuch", "--title"]);
+        let ctx = Context::read(Shell::Zsh, line, 5, &super::super::root());
+        assert_eq!(ctx.leaf, "pr edit");
+        let line = words(&["gea", "issue", "close", ""]);
+        let ctx = Context::read(Shell::Zsh, line, 3, &super::super::root());
+        assert_eq!(ctx.leaf, "issue close", "a missing required number is no reason to give up");
+    }
+
+    #[test]
+    fn completion_never_runs_as_a_dry_run_or_with_debug_output() {
+        let line = words(&["gea", "--dry-run", "--debug", "issue", "view", ""]);
+        let ctx = Context::read(Shell::Bash, line, 5, &super::super::root());
+        assert!(!ctx.globals.dry_run && !ctx.globals.debug && ctx.globals.no_input);
+    }
+
+    #[test]
+    fn already_given_positionals_are_known() {
+        let line = words(&["gea", "issue", "close", "3", "4", ""]);
+        let ctx = Context::read(Shell::Bash, line, 5, &super::super::root());
+        assert_eq!(ctx.given("numbers"), ["3", "4"]);
+    }
+
+    #[test]
+    fn a_user_alias_is_expanded_and_the_cursor_shifted() {
+        let aliases = |w: &[OsString]| -> Result<Vec<OsString>> {
+            let mut out = w.to_vec();
+            if out.get(1).is_some_and(|v| v == "prs") {
+                out.splice(1..2, words(&["pr", "list", "--author", "@me"]));
+            }
+            Ok(out)
+        };
+        let (line, at) = expand_alias(words(&["gea", "prs", "--state", ""]), 3, aliases);
+        assert_eq!(line, words(&["gea", "pr", "list", "--author", "@me", "--state", ""]));
+        assert_eq!(at, 6);
+        // The alias being typed is not expanded.
+        let (line, at) = expand_alias(words(&["gea", "prs"]), 1, aliases);
+        assert_eq!((line, at), (words(&["gea", "prs"]), 1));
+    }
+
+    #[test]
+    fn cwd_in_the_words_is_read() {
+        let dir = std::env::temp_dir();
+        let line = words(&["gea", "--cwd", &dir.to_string_lossy(), "pr", "view", ""]);
+        let ctx = Context::read(Shell::Bash, line, 5, &super::super::root());
+        let cwd = ctx.globals.cwd.as_ref().map(|c| c.path().to_path_buf());
+        assert_eq!(cwd, Some(std::path::absolute(dir).unwrap()));
+    }
+}

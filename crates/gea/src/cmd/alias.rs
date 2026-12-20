@@ -528,7 +528,7 @@ pub fn expand(argv: &[OsString]) -> Result<Vec<OsString>> {
     let Some(at) = command_word_index(argv) else { return Ok(argv.to_vec()) };
     let Some(word) = argv[at].to_str() else { return Ok(argv.to_vec()) };
 
-    let config = Config::load(common::env())?;
+    let config = common::Setup::load_config()?;
     let aliases = with_builtins(config.aliases());
     if !aliases.contains_key(word) {
         return Ok(argv.to_vec());

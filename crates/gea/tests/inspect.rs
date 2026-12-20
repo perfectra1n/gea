@@ -52,7 +52,12 @@ struct Stub {
 
 impl Stub {
     fn start(routes: &[(&str, u16, &str)]) -> Self {
-        use std::io::{BufRead, BufReader, Write};
+        Self::start_slow(routes, &[], Duration::ZERO)
+    }
+
+    /// [`Stub::start`], answering each of `slow` only after `delay`.
+    fn start_slow(routes: &[(&str, u16, &str)], slow: &[&str], delay: Duration) -> Self {
+        let slow: Vec<String> = slow.iter().map(|s| (*s).to_owned()).collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let base = format!("http://{}", listener.local_addr().expect("an address"));
         let routes: BTreeMap<String, (u16, String)> =
@@ -61,31 +66,10 @@ impl Stub {
         let log = Arc::clone(&seen);
         // Detached: every test is its own process under nextest, and the thread dies with it.
         std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let Ok(clone) = stream.try_clone() else { continue };
-                let mut reader = BufReader::new(clone);
-                let mut head = String::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    head.push_str(&line);
-                }
-                let mut words = head.split_whitespace();
-                let method = words.next().unwrap_or("?").to_owned();
-                let path = words.next().unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
-                log.lock().unwrap().push(format!("{method} {path}"));
-                let (status, body) = routes
-                    .get(&path)
-                    .cloned()
-                    .unwrap_or((404, r#"{"message":"not found"}"#.into()));
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
+            for stream in listener.incoming().flatten() {
+                let (routes, log, slow) = (routes.clone(), Arc::clone(&log), slow.clone());
+                // One thread per connection, so a slow answer holds up no other.
+                std::thread::spawn(move || serve(stream, &routes, &log, &slow, delay));
             }
         });
         Self { base, seen }
@@ -107,6 +91,7 @@ impl Stub {
                 200,
                 r#"[{"id":1,"name":"kind/bug","description":"a bug","color":"ff0000"}]"#,
             ),
+            ("/api/v1/repos/o/r/issues", 200, r#"[{"number":7,"title":"Fix the widget"}]"#),
         ])
     }
 
@@ -118,6 +103,42 @@ impl Stub {
     fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
+}
+
+/// Answer one connection of a [`Stub`].
+fn serve(
+    mut stream: std::net::TcpStream,
+    routes: &BTreeMap<String, (u16, String)>,
+    log: &Mutex<Vec<String>>,
+    slow: &[String],
+    delay: Duration,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(clone) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(clone);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        head.push_str(&line);
+    }
+    let mut words = head.split_whitespace();
+    let method = words.next().unwrap_or("?").to_owned();
+    let path = words.next().unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
+    log.lock().unwrap().push(format!("{method} {path}"));
+    if slow.contains(&path) {
+        std::thread::sleep(delay);
+    }
+    let (status, body) =
+        routes.get(&path).cloned().unwrap_or((404, r#"{"message":"not found"}"#.into()));
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
 }
 
 /// One `[[hosts]]` entry with a login whose token is in the file.
@@ -342,4 +363,171 @@ fn doctor_with_no_host_says_how_to_log_in() {
     assert!(host["fix"].as_str().unwrap().contains("gea auth login"), "{v}");
     let git = v.as_array().unwrap().iter().find(|c| c["name"] == "git").unwrap();
     assert_ne!(git["status"], "skipped", "{v}");
+}
+
+// -------------------------------------------------------------------------------- completion
+
+/// `GEA_COMPLETE=bash gea -- <words>` as bash's script runs it, the cursor on the last word.
+fn tab(dir: &Path, cwd: &Path, words: &[&str]) -> std::process::Output {
+    let mut c = cmd(dir);
+    c.current_dir(cwd)
+        .env("GEA_COMPLETE", "bash")
+        .env("_CLAP_COMPLETE_INDEX", (words.len() - 1).to_string())
+        .env("_CLAP_IFS", "\n")
+        .arg("--")
+        .args(words);
+    c.output().unwrap()
+}
+
+/// Values from the selected instance, nothing on stderr, and the configuration directory
+/// untouched.
+#[test]
+fn completion_offers_issue_numbers_and_says_nothing_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let repo = checkout(dir.path(), &stub);
+    let before = snapshot(dir.path());
+    let out = tab(dir.path(), &repo, &["gea", "issue", "view", ""]);
+    assert!(out.status.success());
+    assert!(text(&out.stdout).lines().any(|l| l == "7"), "{}", text(&out.stdout));
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let out = tab(dir.path(), &repo, &["gea", "--debug", "issue", "edit", "7", "--add-label", ""]);
+    assert!(text(&out.stdout).lines().any(|l| l == "kind/bug"), "{}", text(&out.stdout));
+    assert!(out.stderr.is_empty(), "--debug on the line printed: {}", text(&out.stderr));
+    assert!(stub.seen().iter().all(|r| r.starts_with("GET ")), "{:?}", stub.seen());
+    assert_eq!(snapshot(dir.path()), before, "completion changed the configuration directory");
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(!text(stream).contains(PLANTED));
+    }
+}
+
+/// A warning a command would print (here, a `hosts.toml` others can read) stays off the
+/// prompt while completing.
+#[cfg(unix)]
+#[test]
+fn completion_keeps_warnings_off_the_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let hosts = dir.path().join("hosts.toml");
+    std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let repo = checkout(dir.path(), &stub);
+    let out = tab(dir.path(), &repo, &["gea", "issue", "view", ""]);
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).lines().any(|l| l == "7"), "{}", text(&out.stdout));
+}
+
+/// Only the selected host is asked; a host typed on the line that hosts.toml does not save is
+/// asked nothing, and neither is any other.
+#[test]
+fn completion_asks_only_the_selected_saved_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = Stub::healthy();
+    let other = Stub::healthy();
+    write_hosts(dir.path(), &other, &[host_entry(&chosen, PLANTED), host_entry(&other, PLANTED)]);
+    let out = tab(
+        dir.path(),
+        dir.path(),
+        &["gea", "--host", chosen.name(), "-R", "o/r", "issue", "view", ""],
+    );
+    assert!(text(&out.stdout).lines().any(|l| l == "7"), "{}", text(&out.stdout));
+    assert!(other.seen().is_empty(), "{:?}", other.seen());
+
+    let before = (chosen.seen().len(), other.seen().len());
+    let out =
+        tab(dir.path(), dir.path(), &["gea", "-R", "unsaved.example/o/r", "issue", "view", ""]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert_eq!((chosen.seen().len(), other.seen().len()), before, "an unsaved host was asked for");
+    // Even with a token in the environment, a half-typed --host is not adopted.
+    let out = cmd(dir.path())
+        .env("GEA_TOKEN", PLANTED)
+        .env("GEA_COMPLETE", "fish")
+        .args(["--", "gea", "--host", "127.0.0.1:1", "-R", "o/r", "issue", "view", ""])
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+}
+
+/// `api_completion = "disabled"` turns the instance off and leaves the rest.
+#[test]
+fn api_completion_disabled_asks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    std::fs::write(dir.path().join("config.toml"), "api_completion = \"disabled\"\n").unwrap();
+    let repo = checkout(dir.path(), &stub);
+    let out = tab(dir.path(), &repo, &["gea", "issue", "view", ""]);
+    assert!(!text(&out.stdout).lines().any(|l| l == "7"), "{}", text(&out.stdout));
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+    let out = tab(dir.path(), &repo, &["gea", "issue", "list", "--json", "num"]);
+    assert_eq!(text(&out.stdout).trim(), "number", "offline sources still answer");
+}
+
+/// A server that does not answer costs at most the deadline, and what is known locally (the
+/// checkout's own branch) is still offered.
+#[test]
+fn a_slow_server_yields_offline_candidates_within_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start_slow(
+        &[("/api/v1/repos/o/r/branches", 200, r#"[{"name":"remote-only"}]"#)],
+        &["/api/v1/repos/o/r/branches"],
+        Duration::from_secs(8),
+    );
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let repo = checkout(dir.path(), &stub);
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+    };
+    git(&["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "x"]);
+    git(&["branch", "-M", "local-one"]);
+    let started = std::time::Instant::now();
+    let out = tab(dir.path(), &repo, &["gea", "branch", "view", ""]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert!(text(&out.stdout).lines().any(|l| l == "local-one"), "{}", text(&out.stdout));
+    assert!(!text(&out.stdout).contains("remote-only"));
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+}
+
+/// An unknown shell gets nothing, and exits 0.
+#[test]
+fn an_unknown_shell_answers_nothing_and_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = cmd(dir.path()).env("GEA_COMPLETE", "tcsh").args(["--", "gea", ""]).output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    // `0` and empty are "not completing": the command runs as usual.
+    let out = cmd(dir.path()).env("GEA_COMPLETE", "0").arg("--version").output().unwrap();
+    assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
+}
+
+/// A script `gea completion` writes (as an install or `gea upgrade` writes it) is one the doctor
+/// calls current; one an older gea left is a warning with the command that regenerates it.
+#[test]
+fn doctor_tells_a_current_completion_script_from_a_stale_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = cmd(dir.path()).args(["completion", "bash"]).output().unwrap();
+    assert!(script.status.success());
+    let installed = dir.path().join("data/bash-completion/completions/gea");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::write(&installed, &script.stdout).unwrap();
+    let row = |out: &std::process::Output| -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v.as_array().unwrap().iter().find(|c| c["name"] == "completion").cloned().unwrap()
+    };
+    let args = ["doctor", "--offline", "--json", "name,status,fix"];
+    let current = row(&cmd(dir.path()).args(args).output().unwrap());
+    assert_eq!(current["status"], "ok", "{current}");
+    std::fs::write(&installed, "complete -F _gea gea\n# gea 0.0.1 dynamic completion\n").unwrap();
+    let stale = row(&cmd(dir.path()).args(args).output().unwrap());
+    assert_eq!(stale["status"], "warning", "{stale}");
+    assert!(stale["fix"].as_str().unwrap().starts_with("gea completion bash > "), "{stale}");
 }

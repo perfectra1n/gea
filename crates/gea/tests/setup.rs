@@ -1317,7 +1317,7 @@ fn a_signed_login_without_a_usable_key_fails_before_the_network() {
 fn an_alias_is_expanded_before_the_command_line_is_parsed() {
     let dir = tmp();
     cmd(dir.path()).args(["alias", "set", "shell", "completion fish"]).assert().success();
-    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c gea"));
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("GEA_COMPLETE=fish"));
     // And a global flag before the alias must not stop it being found.
     cmd(dir.path()).args(["--color", "never", "shell"]).assert().success();
 }
@@ -1348,12 +1348,12 @@ fn alias_set_over_a_different_expansion_needs_clobber() {
         .code(2)
         .stderr(contains("already expands to \"completion fish\""))
         .stderr(contains("--clobber"));
-    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c gea"));
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("GEA_COMPLETE=fish"));
     cmd(dir.path())
         .args(["alias", "set", "shell", "completion bash", "--clobber"])
         .assert()
         .success();
-    cmd(dir.path()).arg("shell").assert().success().stdout(contains("complete -c gea").not());
+    cmd(dir.path()).arg("shell").assert().success().stdout(contains("GEA_COMPLETE=fish").not());
 }
 
 /// `alias delete` checks every name before deleting any, and `--all` needs `--yes` with no
@@ -1413,7 +1413,11 @@ fn a_hand_edited_alias_loop_fails_instead_of_hanging() {
 fn placeholders_consume_positionally_and_the_rest_is_appended() {
     let dir = tmp();
     cmd(dir.path()).args(["alias", "set", "shell", "completion $1"]).assert().success();
-    cmd(dir.path()).args(["shell", "fish"]).assert().success().stdout(contains("complete -c gea"));
+    cmd(dir.path())
+        .args(["shell", "fish"])
+        .assert()
+        .success()
+        .stdout(contains("GEA_COMPLETE=fish"));
     // A missing placeholder names the alias and how many arguments it wants, rather than sending
     // a literal `$1` on to the command.
     cmd(dir.path()).arg("shell").assert().code(2).stderr(contains("$1"));
@@ -1454,7 +1458,8 @@ fn alias_import_skips_what_it_cannot_use_and_keeps_the_rest() {
 
 // ------------------------------------------------------------------------------- completion
 
-/// Bug this prevents: silently omitting layer 2 from completions. It *is* omitted, deliberately,
+/// Bug this prevents: silently omitting layer 2 from completions. The default script calls back
+/// into gea, which completes every layer; the `--static` one omits raw operations, deliberately,
 /// and the help text has to say so — a completion that quietly covers half the tool teaches users
 /// the other half does not exist.
 #[test]
@@ -1462,6 +1467,10 @@ fn completion_covers_layers_one_and_three_and_admits_what_it_omits() {
     let dir = tmp();
     for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
         let out = cmd(dir.path()).args(["completion", shell]).output().expect("gea runs");
+        assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("GEA_COMPLETE"), "{shell}");
+        let out =
+            cmd(dir.path()).args(["completion", shell, "--static"]).output().expect("gea runs");
         assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
         let script = String::from_utf8_lossy(&out.stdout);
         for word in ["auth", "config", "alias", "status", "upgrade", "api", "raw"] {

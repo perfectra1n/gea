@@ -1,18 +1,25 @@
-//! `gea completion` — a shell completion script.
+//! `gea completion` — a shell completion script, and the engine that script calls back into.
 //!
-//! # What is and is not covered, and why
+//! # Two kinds of script
 //!
-//! Layer 2 is 506 operations behind a two-phase parse: `main` never builds that tree unless the
-//! first non-flag word is `raw`, because constructing thousands of `Arg`s costs five to twenty
-//! milliseconds on a twenty-five millisecond startup budget. `clap_complete` generates from a
-//! **fully built** `Command`, so a completion script covering every layer-2 leaf would require
-//! building exactly the tree the two-phase parse exists to avoid — and the resulting bash script
-//! would be well over a megabyte.
+//! The default script is a few lines that run `GEA_COMPLETE=<shell> gea -- <words>` on every TAB
+//! and offer what that prints ([`engine::answer`], checked first thing in `main`). Because gea
+//! answers, the answer can come from anywhere gea can look: the whole command tree, `gea raw`'s
+//! operations and flags included (built for the one group on the line, see [`engine`]), the
+//! hosts and aliases in the configuration, git's remotes and branches, and values from the
+//! selected instance — issue numbers, labels, branches — through a runtime that only looks
+//! ([`api`]). `gea completion <shell> --static` prints the self-contained script clap generates
+//! ahead of time instead: it never runs gea, so it completes commands and flags only, and stops
+//! at `gea raw`'s group names, because the 506 operations under them are what the two-phase parse
+//! exists to avoid building and would make a bash script well over a megabyte.
 //!
-//! So the generated script covers layer 1 (`gea api`), all of layer 3, and the `raw` **group**
-//! names, stopping there. `--help` says so, out loud: a completion that silently omits half the
-//! tool teaches users the omitted half does not exist. `gea raw search <words>` is the discovery
-//! tool for the rest, and it is named in the help text for that reason.
+//! Every script ends with a marker comment, `# gea <version> <kind> completion` ([`marker`]), so
+//! `gea doctor` can tell a script this version wrote from one an older version left behind.
+
+pub mod api;
+pub mod context;
+pub mod engine;
+pub mod sources;
 
 use clap::builder::PossibleValue;
 use clap::{Args as ClapArgs, Command, ValueEnum};
@@ -22,26 +29,44 @@ use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 
+/// The environment variable the scripts set when they call back into gea. Not clap's default
+/// `COMPLETE`, which every clap program shares.
+pub const VAR: &str = "GEA_COMPLETE";
+
 #[derive(Debug, ClapArgs)]
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {
     /// Shell to generate a script for
     #[arg(value_name = "SHELL", value_enum)]
     pub shell: Shell,
+    /// Print a self-contained script that never runs gea while completing: no values from your
+    /// configuration or instance, and no raw operations
+    #[arg(long = "static")]
+    pub static_script: bool,
 }
 
 const LONG_HELP: &str = "\
 Generate a shell completion script.
 
-Completions include common commands, flags, and `gea raw` group names.
-Individual raw operations are not included. Find them with `gea raw search <words>`
-or `gea raw <group> --help`.
+The script runs gea each time you press TAB, so commands, flags, `gea raw`
+operations and their flags complete, and so do values: hosts and aliases from
+your configuration, git remotes and branches, and issue numbers, pull requests,
+labels, milestones, branches and more from the selected instance. Instance
+lookups use your saved login, take at most a second and a half, and change
+nothing; turn them off with `gea config set api_completion disabled` (add
+--host for one instance).
 
-  gea completion bash > /etc/bash_completion.d/gea
+--static prints a self-contained script that never runs gea instead. It covers
+commands, flags and `gea raw` group names, and nothing from your configuration
+or instance. Individual raw operations are not included in it. Find them with
+`gea raw search <words>` or `gea raw <group> --help`.
+
+  gea completion bash > ~/.local/share/bash-completion/completions/gea
   gea completion zsh  > \"${fpath[1]}/_gea\"
-  gea completion fish > ~/.config/fish/completions/gea.fish";
+  gea completion fish > ~/.config/fish/completions/gea.fish
+  gea completion bash --static > /etc/bash_completion.d/gea";
 
-/// The shells `clap_complete` ships generators for.
+/// The shells gea writes scripts for.
 ///
 /// Spelled out locally rather than re-exporting `clap_complete::Shell` so that the value list in
 /// `--help` is ours and cannot silently grow or shrink with a dependency bump — a completion for a
@@ -61,13 +86,43 @@ impl ValueEnum for Shell {
     }
 
     fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(match self {
+        Some(PossibleValue::new(self.as_str()))
+    }
+}
+
+impl Shell {
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Bash => "bash",
             Self::Zsh => "zsh",
             Self::Fish => "fish",
             Self::PowerShell => "powershell",
             Self::Elvish => "elvish",
-        }))
+        }
+    }
+
+    /// The shell a script names in [`VAR`]: one of ours, or a path to it (`$SHELL`), or `pwsh`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let stem = std::path::Path::new(name).file_stem()?.to_str()?;
+        match stem {
+            "bash" => Some(Self::Bash),
+            "zsh" => Some(Self::Zsh),
+            "fish" => Some(Self::Fish),
+            "powershell" | "pwsh" | "powershell_ise" => Some(Self::PowerShell),
+            "elvish" => Some(Self::Elvish),
+            _ => None,
+        }
+    }
+
+    /// clap's adapter for the shell, which writes the registration script.
+    fn env_completer(self) -> &'static dyn clap_complete::env::EnvCompleter {
+        match self {
+            Self::Bash => &clap_complete::env::Bash,
+            Self::Zsh => &clap_complete::env::Zsh,
+            Self::Fish => &clap_complete::env::Fish,
+            Self::PowerShell => &clap_complete::env::Powershell,
+            Self::Elvish => &clap_complete::env::Elvish,
+        }
     }
 }
 
@@ -90,11 +145,25 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
              --template and --csv",
         ));
     }
-    let mut cmd = root();
-    Emit::plain(globals).render_text(|out| {
-        clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "gea", out);
-        writeln!(out, "{}", marker(Kind::Static))
+    let (shell, static_script) = (args.shell, args.static_script);
+    Emit::plain(globals).render_text(|out| match static_script {
+        true => write_static(shell, out),
+        false => write_dynamic(shell, out),
     })
+}
+
+/// The script that calls back into `gea` by name (found on `PATH`, so a script generated once
+/// and shipped in a release archive works wherever gea is installed), ending with [`marker`].
+pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    shell.env_completer().write_registration(VAR, "gea", "gea", "gea", out)?;
+    writeln!(out, "{}", marker(Kind::Dynamic))
+}
+
+/// clap's self-contained script over [`root`], ending with [`marker`].
+fn write_static(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    let mut cmd = root();
+    clap_complete::generate(clap_complete::Shell::from(shell), &mut cmd, "gea", out);
+    writeln!(out, "{}", marker(Kind::Static))
 }
 
 /// Which kind of script `gea completion` wrote.
@@ -134,7 +203,8 @@ pub fn is_current(script: &str) -> bool {
 /// (`gea web` was, while this was a hand-built copy).
 ///
 /// The one change is under `raw`: the real root forwards everything after `raw` to the layer-2
-/// parse, so for completion the group names are hung off it as stubs.
+/// parse, so for completion the group names are hung off it as stubs. The engine swaps in the
+/// real subtree of the one group on the line ([`engine`]).
 pub fn root() -> Command {
     crate::cli::command().mut_subcommand("raw", |raw| {
         // `x` is `raw`'s hidden alias, answered by the layer-2 peek rather than by clap.
@@ -147,7 +217,7 @@ pub fn root() -> Command {
 /// `gea raw <group>` with no leaves under it.
 ///
 /// The group names come from the generated table, so they cannot drift from what `gea raw` will
-/// actually accept. Leaves are deliberately absent — see the module comment.
+/// actually accept.
 fn raw_group_stubs() -> Command {
     let mut raw = Command::new("raw")
         .visible_alias("x")
@@ -180,30 +250,65 @@ pub fn command_names() -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// Bug this prevents: `root()` drifting from `main.rs`'s derive tree, so a completion script
-    /// silently omits a whole group. The layer-3 list comes from `Porcelain` itself, which is the
-    /// same enum `main` flattens, so the check is that the three top-level pieces are all present.
+    fn script(shell: Shell, dynamic: bool) -> String {
+        let mut buf = Vec::new();
+        match dynamic {
+            true => write_dynamic(shell, &mut buf).unwrap(),
+            false => write_static(shell, &mut buf).unwrap(),
+        }
+        String::from_utf8(buf).expect("scripts are UTF-8")
+    }
+
+    /// Bug this prevents: a hand-built copy of the tree drifting from the real one, so a
+    /// command (it was `gea web`) is neither completed nor protected from `alias set`.
     #[test]
     fn the_completion_root_carries_all_three_layers() {
-        // Bug this prevents: a hand-built copy of the tree drifting from the real one, so a
-        // command (it was `gea web`) is neither completed nor protected from `alias set`.
         let names = command_names();
         for cmd in crate::cli::command().get_subcommands() {
             assert!(names.iter().any(|n| n == cmd.get_name()), "{} is missing", cmd.get_name());
         }
-        let names = command_names();
         assert!(names.contains(&"api".to_owned()), "{names:?}");
         assert!(names.contains(&"raw".to_owned()), "{names:?}");
         assert!(names.contains(&"x".to_owned()), "the hidden raw alias: {names:?}");
-        for group in
-            ["auth", "config", "alias", "completion", "upgrade", "status", "pr", "issue", "repo"]
-        {
+        for group in [
+            "auth",
+            "config",
+            "alias",
+            "completion",
+            "doctor",
+            "upgrade",
+            "status",
+            "pr",
+            "issue",
+            "repo",
+        ] {
             assert!(names.contains(&group.to_owned()), "{group} missing from {names:?}");
         }
     }
 
-    /// Bug this prevents: building the layer-2 leaves here after all, which is the cost the
-    /// two-phase parse exists to avoid and would produce a multi-megabyte script.
+    /// Every leaf of the real tree, at every depth, is a leaf of the completion root, so no
+    /// command added later can be missing from completion.
+    #[test]
+    fn every_leaf_of_the_cli_is_reachable_in_the_completion_root() {
+        fn leaves(cmd: &Command, path: &str, out: &mut Vec<String>) {
+            for sub in cmd.get_subcommands().filter(|s| s.get_name() != "raw") {
+                let p = format!("{path} {}", sub.get_name());
+                if sub.has_subcommands() {
+                    leaves(sub, &p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        let (mut real, mut completed) = (Vec::new(), Vec::new());
+        leaves(&crate::cli::command(), "", &mut real);
+        leaves(&root(), "", &mut completed);
+        assert!(real.len() > 200, "{}", real.len());
+        assert_eq!(real, completed);
+    }
+
+    /// Bug this prevents: building the layer-2 leaves into the root after all, which is the cost
+    /// the two-phase parse exists to avoid.
     #[test]
     fn raw_carries_group_names_but_no_leaves() {
         let root = root();
@@ -215,26 +320,53 @@ mod tests {
         assert_eq!(repo.get_subcommands().count(), 0, "layer-2 leaves must not be built");
     }
 
-    /// Bug this prevents: a script that will not load. Generating into a buffer at least proves
-    /// the generator ran over the whole tree without panicking on a duplicate name, which is how
-    /// a clap tree usually breaks.
+    /// The default scripts call back into the bare `gea` with gea's own variable, never an
+    /// absolute path (they are shipped in release archives), and end with the marker.
     #[test]
-    fn every_shell_generates_something_that_mentions_the_groups() {
+    fn registration_scripts_call_back_bare_gea_with_the_gea_var() {
+        let mut seen = std::collections::BTreeSet::new();
         for shell in <Shell as ValueEnum>::value_variants() {
-            let mut buf = Vec::new();
-            let mut cmd = root();
-            clap_complete::generate(clap_complete::Shell::from(*shell), &mut cmd, "gea", &mut buf);
-            let text = String::from_utf8(buf).expect("generated scripts are UTF-8");
-            assert!(text.contains("auth"), "{shell:?} script has no auth");
-            assert!(!text.is_empty());
+            let text = script(*shell, true);
+            assert!(text.contains(VAR), "{shell:?}: {text}");
+            let others = text.replace(VAR, "").replace("_CLAP_COMPLETE_", "");
+            assert!(!others.contains("COMPLETE="), "clap's shared variable: {text}");
+            assert!(!text.contains("/gea"), "{shell:?} names a path: {text}");
+            assert_eq!(text.lines().last(), Some(marker(Kind::Dynamic).as_str()), "{shell:?}");
+            assert!(is_current(&text));
+            assert!(seen.insert(text), "{shell:?}'s script is another shell's");
         }
+        assert!(script(Shell::Zsh, true).starts_with("#compdef gea"));
+        // The protocol the engine reads back: bash and zsh pass the cursor this way.
+        assert!(script(Shell::Bash, true).contains("_CLAP_COMPLETE_INDEX"));
+        assert!(script(Shell::Zsh, true).contains("_CLAP_COMPLETE_INDEX"));
     }
 
-    /// The help text has to *say* that layer 2's leaves are absent. A completion that quietly
-    /// omits half the tool teaches users the omitted half does not exist.
+    /// `--static` keeps the ahead-of-time script, which mentions the groups, ends with its own
+    /// marker, and says what it leaves out.
     #[test]
-    fn the_help_admits_what_it_does_not_cover() {
+    fn static_flag_keeps_the_aot_script() {
+        for shell in <Shell as ValueEnum>::value_variants() {
+            let text = script(*shell, false);
+            assert!(text.contains("auth"), "{shell:?} script has no auth");
+            assert!(!text.contains(VAR), "{shell:?}");
+            assert_eq!(text.lines().last(), Some(marker(Kind::Static).as_str()));
+        }
         assert!(LONG_HELP.contains("Individual raw operations are not included"), "{LONG_HELP}");
         assert!(LONG_HELP.contains("gea raw search"), "{LONG_HELP}");
+    }
+
+    #[test]
+    fn a_script_from_another_version_is_not_current() {
+        assert!(!is_current("complete -F _gea gea\n"));
+        assert!(!is_current("x\n# gea 0.0.1 dynamic completion\n"));
+        assert!(is_current(&format!("x\n{}\n\n", marker(Kind::Static))));
+    }
+
+    #[test]
+    fn a_shell_is_named_as_the_scripts_and_shell_variable_name_it() {
+        assert_eq!(Shell::from_name("bash"), Some(Shell::Bash));
+        assert_eq!(Shell::from_name("/usr/bin/zsh"), Some(Shell::Zsh));
+        assert_eq!(Shell::from_name("pwsh"), Some(Shell::PowerShell));
+        assert_eq!(Shell::from_name("tcsh"), None);
     }
 }

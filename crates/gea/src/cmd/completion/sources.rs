@@ -1,0 +1,575 @@
+//! Where each argument's values come from, attached to the tree by one walk.
+//!
+//! An argument is recognised by what it is rather than by which command declares it, so a
+//! command added later is covered without anybody remembering to: a few command-specific rules
+//! first ([`UNDER`], where one id means different things in different groups), then the
+//! argument's value type ([`TYPES`]: a `RepoArg` is a repository wherever it appears), then its
+//! id ([`IDS`], with `add_`/`remove_` and a plural taken off). An argument with values of its own
+//! (an enum) or a path, directory or URL hint keeps clap's completion. A test walks every leaf
+//! and fails on an argument that names something on the instance (a label, a branch, a team)
+//! and has no source, unless [`NO_SOURCE`] says why.
+
+use std::any::TypeId;
+use std::sync::Arc;
+
+use clap::builder::StyledStr;
+use clap::{Arg, Command};
+use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
+use gitea_core::config::{Config, Hosts};
+
+use super::context::Context;
+use crate::args::{PrSelector, Principal, RepoArg, RevArg, TeamRef, UserArg};
+
+/// Where a value's candidates come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Source {
+    // ------------------------------------------------- read locally, never from the network
+    /// The hosts `hosts.toml` saves.
+    Host,
+    /// The logins saved for the line's host.
+    Login,
+    /// User aliases.
+    Alias,
+    /// `gea help` topics and command words.
+    HelpTopic,
+    /// `--json`/`--csv` field names of the line's command.
+    Fields,
+    /// git remotes of the checkout.
+    Remote,
+    // -------------------------------------------------------- from the selected instance
+    /// `owner/name`: the checkout's own first, then the instance's.
+    Repo,
+    /// A user or organization that owns repositories.
+    Owner,
+    Org,
+    /// A team name, or `org/team`.
+    Team,
+    User,
+    /// A user, or `org/team` once a `/` is typed.
+    Principal,
+    Issue,
+    Pull,
+    Label,
+    Milestone,
+    /// Local and remote branches.
+    Branch,
+    Tag,
+    /// Branches and tags.
+    Revision,
+    /// A release, by tag.
+    Release,
+    /// A workflow file.
+    Workflow,
+    Run,
+    Secret,
+    Variable,
+    Project,
+}
+
+impl Source {
+    /// Whether the candidates come from the instance rather than from this machine.
+    pub fn is_instance(self) -> bool {
+        match self {
+            Self::Host
+            | Self::Login
+            | Self::Alias
+            | Self::HelpTopic
+            | Self::Fields
+            | Self::Remote => false,
+            Self::Repo
+            | Self::Owner
+            | Self::Org
+            | Self::Team
+            | Self::User
+            | Self::Principal
+            | Self::Issue
+            | Self::Pull
+            | Self::Label
+            | Self::Milestone
+            | Self::Branch
+            | Self::Tag
+            | Self::Revision
+            | Self::Release
+            | Self::Workflow
+            | Self::Run
+            | Self::Secret
+            | Self::Variable
+            | Self::Project => true,
+        }
+    }
+}
+
+/// Command-specific rules, checked first: `(command or group, argument id, source)`, the id as
+/// [`normalise`] spells it.
+const UNDER: &[(&str, &str, Source)] = &[
+    ("issue", "number", Source::Issue),
+    ("milestone issue", "number", Source::Issue),
+    ("milestone", "title", Source::Milestone),
+    ("release create", "tag", Source::Tag),
+    ("release", "tag", Source::Release),
+    ("tag", "tag", Source::Tag),
+    ("branch rename", "from", Source::Branch),
+    ("branch protection view", "rule", Source::Branch),
+    ("branch unprotect", "rule", Source::Branch),
+    ("secret", "name", Source::Secret),
+    ("variable", "name", Source::Variable),
+    ("alias delete", "name", Source::Alias),
+    ("help", "word", Source::HelpTopic),
+    ("schema", "command", Source::HelpTopic),
+    ("man", "command", Source::HelpTopic),
+    ("label clone", "source", Source::Repo),
+    ("label", "name", Source::Label),
+    ("project view", "title", Source::Project),
+    ("project edit", "title", Source::Project),
+    ("project close", "title", Source::Project),
+    ("project reopen", "title", Source::Project),
+    ("project delete", "title", Source::Project),
+    ("ci", "target", Source::Revision),
+    ("repo sync", "source", Source::Repo),
+    ("branch create", "source", Source::Revision),
+    ("activity", "owner", Source::Owner),
+    ("status", "exclude", Source::Repo),
+    ("repo create", "from_template", Source::Repo),
+    ("repo edit", "default_branch", Source::Branch),
+    ("release edit", "new_tag", Source::Tag),
+];
+
+/// A value type, named by the function that answers its `TypeId` (`TypeId::of` is not const).
+type TypeOf = fn() -> TypeId;
+
+/// Value types, checked second: an argument of one of these types is the same thing wherever
+/// it appears.
+const TYPES: &[(TypeOf, Source)] = &[
+    (TypeId::of::<RepoArg>, Source::Repo),
+    (TypeId::of::<gitea_core::types::RepoRef>, Source::Repo),
+    (TypeId::of::<UserArg>, Source::User),
+    (TypeId::of::<PrSelector>, Source::Pull),
+    (TypeId::of::<Principal>, Source::Principal),
+    (TypeId::of::<TeamRef>, Source::Team),
+    (TypeId::of::<RevArg>, Source::Revision),
+];
+
+/// Argument ids, checked last, as [`normalise`] spells them.
+const IDS: &[(&str, Source)] = &[
+    ("label", Source::Label),
+    ("milestone", Source::Milestone),
+    ("assignee", Source::User),
+    ("reviewer", Source::User),
+    ("author", Source::User),
+    ("user", Source::User),
+    ("username", Source::User),
+    ("owner", Source::Owner),
+    ("project", Source::Project),
+    ("org", Source::Org),
+    ("team", Source::Team),
+    ("branch", Source::Branch),
+    ("base", Source::Branch),
+    ("head", Source::Branch),
+    ("tag", Source::Tag),
+    ("target", Source::Revision),
+    ("ref", Source::Revision),
+    ("git_ref", Source::Revision),
+    ("rev", Source::Revision),
+    ("commit", Source::Revision),
+    ("workflow", Source::Workflow),
+    ("run", Source::Run),
+    ("issue", Source::Issue),
+    ("block", Source::Issue),
+    ("blocked_by", Source::Issue),
+    ("pr", Source::Pull),
+    ("repo", Source::Repo),
+    ("host", Source::Host),
+    ("login", Source::Login),
+    ("json", Source::Fields),
+    ("csv", Source::Fields),
+    ("remote", Source::Remote),
+];
+
+/// Arguments that name something on the instance and deliberately complete nothing, each with
+/// why: `(command or group, argument id, reason)`.
+pub const NO_SOURCE: &[(&str, &str, &str)] = &[
+    ("org create", "name", "a new organization's name"),
+    ("admin org create", "name", "a new organization's name"),
+    ("admin org create", "owner", "a user the instance may not list to this login"),
+    ("admin user create", "username", "a new account's name"),
+    ("admin user rename", "new_username", "a new account's name"),
+    ("team create", "name", "a new team's name"),
+    ("branch create", "branch", "a new branch's name"),
+    ("branch rename", "to", "a new branch's name"),
+    ("tag create", "tag", "a new tag's name"),
+    ("milestone create", "title", "a new milestone's title"),
+    ("label create", "name", "a new label's name"),
+    ("project create", "title", "a new board's title"),
+    ("repo create", "name", "a new repository's name"),
+    ("admin repo create", "name", "a new repository's name"),
+    ("repo migrate", "name", "a new repository's name"),
+    ("mirror add", "username", "an account on the remote being mirrored, not this instance"),
+    ("transfer start", "team", "Gitea's transfer route takes team ids, not names"),
+    ("runner", "runner", "runners are listed per scope (--org, --user, --admin) at once"),
+    ("admin", "username", "instance administration names accounts the line cannot list cheaply"),
+    (
+        "admin repo list",
+        "owner",
+        "instance administration names accounts the line cannot list cheaply",
+    ),
+    ("pr checkout", "branch", "the local branch to create"),
+    ("webhook", "org", "an organization's webhooks; any of the user's organizations may have them"),
+    ("", "sudo", "any account on the instance, for an administrator to act as"),
+    ("repo create", "default_branch", "the branch a new repository starts with"),
+    ("admin repo create", "default_branch", "the branch a new repository starts with"),
+    ("repo migrate", "auth_user", "an account on the source being migrated, not this instance"),
+    (
+        "admin adopt",
+        "path",
+        "unadopted repositories on the server's disk; `admin adopt list` shows them",
+    ),
+];
+
+/// Ids that name something on the instance: an argument with one of these ids, or one of
+/// [`ADDRESSABLE_NAMES`] as its value name, must have a source or a [`NO_SOURCE`] reason.
+#[cfg(test)]
+const ADDRESSABLE: &[&str] = &[
+    "label",
+    "milestone",
+    "assignee",
+    "reviewer",
+    "team",
+    "org",
+    "repo",
+    "branch",
+    "tag",
+    "project",
+    "workflow",
+    "run",
+    "user",
+    "username",
+    "owner",
+    "issue",
+    "pr",
+];
+
+#[cfg(test)]
+const ADDRESSABLE_NAMES: &[&str] =
+    &["USER", "ORG", "TEAM", "BRANCH", "TAG", "REPOSITORY", "OWNER/NAME", "PROJECT"];
+
+/// `add_label`, `remove_labels`, `labels` and `label` are all `label`; `g:host` is `host`.
+pub fn normalise(id: &str) -> String {
+    let id = id.strip_prefix("g:").unwrap_or(id);
+    let id = id.strip_prefix("add_").or_else(|| id.strip_prefix("remove_")).unwrap_or(id);
+    match id {
+        "branches" => "branch".to_owned(),
+        "prs" => "pr".to_owned(),
+        "words" => "word".to_owned(),
+        "rules" => "rule".to_owned(),
+        other => other.strip_suffix('s').filter(|s| !s.is_empty()).unwrap_or(other).to_owned(),
+    }
+}
+
+/// Whether `path` is the command `under`, or a command in that group.
+fn is_under(path: &str, under: &str) -> bool {
+    path == under || path.strip_prefix(under).is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// Whether clap completes `arg` itself, or nothing completes it: a flag with no value, one with
+/// its own values, or a path, directory or URL.
+fn left_to_clap(arg: &Arg) -> bool {
+    let takes =
+        arg.get_num_args().is_none_or(|n| n.takes_values()) && arg.get_action().takes_values();
+    !takes
+        || !arg.get_possible_values().is_empty()
+        || !matches!(arg.get_value_hint(), clap::ValueHint::Unknown | clap::ValueHint::Other)
+}
+
+/// The source for argument `arg` of the command at `path`, if it has one.
+pub fn source_for(path: &str, arg: &Arg) -> Option<Source> {
+    if left_to_clap(arg) {
+        return None;
+    }
+    let id = normalise(arg.get_id().as_str());
+    if NO_SOURCE.iter().any(|(under, i, _)| is_under(path, under) && *i == id) {
+        return None;
+    }
+    let ty = arg.get_value_parser().type_id();
+    UNDER
+        .iter()
+        .find(|(under, i, _)| is_under(path, under) && *i == id)
+        .map(|(_, _, s)| *s)
+        .or_else(|| TYPES.iter().find(|(t, _)| ty == t()).map(|(_, s)| *s))
+        .or_else(|| IDS.iter().find(|(i, _)| *i == id).map(|(_, s)| *s))
+}
+
+/// Attach a completer to every argument of `cmd` and its subcommands that has a source. `gea
+/// raw`'s generated leaves are left as clap completes them: their flags are path and body
+/// parameters (`--repo` is a name there, not `owner/name`), which the instance completes worse
+/// than nothing.
+pub fn annotate(cmd: Command, ctx: &Arc<Context>) -> Command {
+    walk(cmd, "", ctx)
+}
+
+fn walk(cmd: Command, path: &str, ctx: &Arc<Context>) -> Command {
+    let cmd = cmd.mut_args(|arg| match source_for(path, &arg) {
+        Some(source) => {
+            let ctx = Arc::clone(ctx);
+            let id = arg.get_id().as_str().to_owned();
+            arg.add(ArgValueCompleter::new(move |current: &std::ffi::OsStr| {
+                candidates(source, &ctx, &id, &current.to_string_lossy())
+            }))
+        }
+        None => arg,
+    });
+    cmd.mut_subcommands(|sub| {
+        let name = sub.get_name().to_owned();
+        if path.is_empty() && matches!(name.as_str(), "raw" | "x") {
+            return sub;
+        }
+        let deeper = if path.is_empty() { name } else { format!("{path} {name}") };
+        walk(sub, &deeper, ctx)
+    })
+}
+
+/// `(command, argument id, source)` for every annotated argument of `cmd`: what the audit and
+/// the inventory snapshot read.
+pub fn inventory(cmd: &Command) -> Vec<(String, String, Source)> {
+    fn visit(cmd: &Command, path: &str, out: &mut Vec<(String, String, Source)>) {
+        for arg in cmd.get_arguments().filter(|a| path.is_empty() || !a.is_global_set()) {
+            if let Some(s) = source_for(path, arg) {
+                out.push((path.to_owned(), arg.get_id().as_str().to_owned(), s));
+            }
+        }
+        for sub in cmd.get_subcommands().filter(|s| !(path.is_empty() && s.get_name() == "raw")) {
+            let deeper = if path.is_empty() {
+                sub.get_name().to_owned()
+            } else {
+                format!("{path} {}", sub.get_name())
+            };
+            visit(sub, &deeper, out);
+        }
+    }
+    let mut out = Vec::new();
+    visit(cmd, "", &mut out);
+    out
+}
+
+/// One value to offer, and what to show beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub value: String,
+    pub help: String,
+}
+
+impl Item {
+    pub fn new(value: impl Into<String>, help: impl Into<String>) -> Self {
+        Self { value: value.into(), help: help.into() }
+    }
+}
+
+/// How wide a candidate's description may be.
+const HELP_WIDTH: usize = 60;
+
+/// The candidates `source` offers for `current`, the value typed so far of argument `id`.
+fn candidates(source: Source, ctx: &Context, id: &str, current: &str) -> Vec<CompletionCandidate> {
+    // A comma-separated list (`--json a,b,`) completes its last element and keeps the rest.
+    let (prefix, last) = match source {
+        Source::Fields => current.rsplit_once(',').map_or(("", current), |(p, l)| (p, l)),
+        _ => ("", current),
+    };
+    let given: Vec<&str> = match source {
+        Source::Fields => prefix.split(',').filter(|s| !s.is_empty()).collect(),
+        _ => ctx.given(id).iter().map(String::as_str).collect(),
+    };
+    let items = match source.is_instance() {
+        true => {
+            let mut items = local_part(source);
+            items.extend(super::api::fetch(ctx, source, last));
+            items
+        }
+        false => local(source, ctx),
+    };
+    let lead = if prefix.is_empty() { String::new() } else { format!("{prefix},") };
+    let mut seen = std::collections::BTreeSet::new();
+    items
+        .into_iter()
+        .filter(|i| i.value.starts_with(last) && !given.contains(&i.value.as_str()))
+        .filter(|i| !i.value.is_empty() && !i.value.chars().any(char::is_control))
+        .filter(|i| seen.insert(i.value.clone()))
+        .take(super::api::LIMIT)
+        .map(|i| {
+            let help = crate::output::table::defang_line(&i.help);
+            let help = crate::output::color::truncate_visible(&help, HELP_WIDTH);
+            let candidate = CompletionCandidate::new(format!("{lead}{}", i.value));
+            match help.is_empty() {
+                true => candidate,
+                false => candidate.help(Some(StyledStr::from(help))),
+            }
+        })
+        .collect()
+}
+
+/// `config.toml` and `hosts.toml`, read the way commands read them; `None` when either will not.
+fn configuration() -> Option<(Config, Hosts)> {
+    #[cfg(test)]
+    if crate::runtime::testing::active() {
+        return crate::runtime::testing::config().ok();
+    }
+    let config = Config::load(&crate::env::PROCESS).ok()?;
+    let hosts = Hosts::load_at(&config.hosts_path()).ok()?;
+    Some((config, hosts))
+}
+
+/// The candidates of a source read on this machine.
+fn local(source: Source, ctx: &Context) -> Vec<Item> {
+    match source {
+        Source::Host => configuration().map_or_else(Vec::new, |(_, hosts)| {
+            hosts
+                .hosts()
+                .iter()
+                .map(|h| {
+                    let logins: Vec<&str> = h.logins.iter().map(|l| l.user.as_str()).collect();
+                    Item::new(h.name.to_string(), logins.join(", "))
+                })
+                .collect()
+        }),
+        Source::Login => configuration().map_or_else(Vec::new, |(_, mut hosts)| {
+            let flag = ctx.globals.host.as_deref();
+            let Ok(host) = crate::runtime::resolve_host(flag, &mut hosts, &crate::env::PROCESS)
+            else {
+                return Vec::new();
+            };
+            let Some(entry) = hosts.get(&host) else { return Vec::new() };
+            entry
+                .logins
+                .iter()
+                .map(|l| {
+                    let active = entry.active_login.as_deref() == Some(l.user.as_str());
+                    Item::new(l.user.clone(), if active { "(active)" } else { "" })
+                })
+                .collect()
+        }),
+        Source::Alias => alias_items(),
+        Source::HelpTopic => {
+            let topics =
+                crate::cmd::help::Topic::ALL.iter().map(|t| Item::new(t.name(), t.summary()));
+            let commands = super::root()
+                .get_subcommands()
+                .filter(|c| !c.is_hide_set())
+                .map(|c| {
+                    Item::new(
+                        c.get_name(),
+                        c.get_about().map(ToString::to_string).unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            topics.chain(commands).collect()
+        }
+        Source::Fields => crate::cmd::schema::SCHEMA
+            .iter()
+            .find(|(leaf, _)| *leaf == ctx.leaf)
+            .map(|(_, table)| table.specs().into_iter().map(|f| Item::new(f.name, f.doc)).collect())
+            .unwrap_or_default(),
+        Source::Remote => remotes()
+            .into_iter()
+            .map(|r| {
+                let url = r
+                    .fetch
+                    .as_deref()
+                    .map(gitea_core::http::redact::without_credentials)
+                    .unwrap_or_default();
+                Item::new(r.name, url)
+            })
+            .collect(),
+        Source::Repo
+        | Source::Owner
+        | Source::Org
+        | Source::Team
+        | Source::User
+        | Source::Principal
+        | Source::Issue
+        | Source::Pull
+        | Source::Label
+        | Source::Milestone
+        | Source::Branch
+        | Source::Tag
+        | Source::Revision
+        | Source::Release
+        | Source::Workflow
+        | Source::Run
+        | Source::Secret
+        | Source::Variable
+        | Source::Project => local_part(source),
+    }
+}
+
+/// The user's aliases, each with its expansion; never the hidden built-in `tea` ones.
+pub fn alias_items() -> Vec<Item> {
+    configuration().map_or_else(Vec::new, |(config, _)| {
+        config
+            .aliases()
+            .into_iter()
+            .map(|(name, exp)| Item::new(name, format!("alias: {exp}")))
+            .collect()
+    })
+}
+
+/// What an instance source can offer before asking the instance: the checkout's own
+/// repositories, local branches, `@me`.
+fn local_part(source: Source) -> Vec<Item> {
+    match source {
+        Source::Repo => checkout_repos(),
+        Source::Branch | Source::Revision => local_branches(),
+        Source::User | Source::Principal => vec![Item::new("@me", "you")],
+        Source::Host
+        | Source::Login
+        | Source::Alias
+        | Source::HelpTopic
+        | Source::Fields
+        | Source::Remote
+        | Source::Owner
+        | Source::Org
+        | Source::Team
+        | Source::Issue
+        | Source::Pull
+        | Source::Label
+        | Source::Milestone
+        | Source::Tag
+        | Source::Release
+        | Source::Workflow
+        | Source::Run
+        | Source::Secret
+        | Source::Variable
+        | Source::Project => Vec::new(),
+    }
+}
+
+fn remotes() -> Vec<gitea_core::context::git::Remote> {
+    crate::runtime::work_dir_git().remotes().unwrap_or_default()
+}
+
+/// `owner/name` of each remote of the checkout that is on a saved host.
+fn checkout_repos() -> Vec<Item> {
+    let Some((_, hosts)) = configuration() else { return Vec::new() };
+    let targets = hosts.remote_targets();
+    remotes()
+        .into_iter()
+        .filter_map(|r| {
+            let url = r.fetch.as_deref()?;
+            match gitea_core::context::remote_url::resolve(url, &targets) {
+                gitea_core::context::remote_url::Resolution::Matched { slug, host } => {
+                    Some(Item::new(slug.to_string(), format!("remote {} on {host}", r.name)))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The checkout's local branches.
+fn local_branches() -> Vec<Item> {
+    let git = crate::runtime::work_dir_git();
+    let out = git
+        .stdout_of(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .unwrap_or_default();
+    out.lines().filter(|l| !l.is_empty()).map(|b| Item::new(b, "local branch")).collect()
+}
+
+#[cfg(test)]
+mod tests;

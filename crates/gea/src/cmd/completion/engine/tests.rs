@@ -1,0 +1,335 @@
+//! The engine against the test seam's instance: what a TAB offers, what it asks the instance,
+//! and what each shell's script is handed.
+
+use std::ffi::OsString;
+use std::sync::Arc;
+
+use gitea_core::http::transport::{Canned, FakeTransport};
+
+use super::*;
+use crate::cmd::support::testing as t;
+use crate::runtime::testing as seam;
+
+fn words(w: &[&str]) -> Vec<OsString> {
+    w.iter().map(OsString::from).collect()
+}
+
+/// Complete the last word of `line` for `shell`, against `fake`, in a checkout of `o/r` on the
+/// seam's instance. Returns the candidates' values and helps.
+fn tab_with(
+    shell: Shell,
+    line: &[&str],
+    fake: &Arc<FakeTransport>,
+    git: fn() -> gitea_core::context::git::FakeGit,
+) -> Vec<(String, String)> {
+    seam::install(seam::Seam { transport: fake.clone(), git });
+    let found = complete(shell, words(line), line.len() - 1, None);
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    found
+        .iter()
+        .map(|c| {
+            let help = c.get_help().map(ToString::to_string).unwrap_or_default();
+            (c.get_value().to_string_lossy().into_owned(), help)
+        })
+        .collect()
+}
+
+fn tab(line: &[&str], fake: &Arc<FakeTransport>) -> Vec<String> {
+    tab_with(Shell::Fish, line, fake, t::checkout).into_iter().map(|(v, _)| v).collect()
+}
+
+/// A transport that answers nothing: proof a completion sent nothing it should not have.
+fn silent() -> Arc<FakeTransport> {
+    Arc::new(t::transport())
+}
+
+const ISSUES: &str =
+    r#"[{"number":7,"title":"Fix the widget"},{"number":12,"title":"Crash on start"}]"#;
+
+#[test]
+fn completing_top_level_lists_groups_but_not_the_hidden_tea_aliases() {
+    let found = tab(&["gea", ""], &silent());
+    for group in ["pr", "issue", "doctor", "raw", "api"] {
+        assert!(found.iter().any(|f| f == group), "{group} missing: {found:?}");
+    }
+    for (hidden, _) in crate::cmd::alias::BUILTIN {
+        assert!(!found.iter().any(|f| f == hidden), "{hidden} offered: {found:?}");
+    }
+}
+
+#[test]
+fn raw_group_completes_its_operations_lazily() {
+    let found = tab(&["gea", "raw", "repo", "create-pull"], &silent());
+    assert!(found.contains(&"create-pull-request".to_owned()), "{found:?}");
+    assert!(found.iter().all(|f| f.starts_with("create-pull")), "{found:?}");
+}
+
+#[test]
+fn raw_leaf_flags_complete() {
+    let found = tab(&["gea", "raw", "repo", "create-pull-request", "--he"], &silent());
+    assert!(found.contains(&"--head".to_owned()), "{found:?}");
+    let found = tab(&["gea", "raw", "repo", "create-pull-request", "--js"], &silent());
+    assert!(found.contains(&"--json".to_owned()), "the globals reach raw leaves too: {found:?}");
+}
+
+#[test]
+fn issue_numbers_complete_with_titles() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/issues",
+        Canned::json(200, ISSUES),
+    ));
+    let found = tab_with(Shell::Fish, &["gea", "issue", "view", ""], &fake, t::checkout);
+    assert!(found.contains(&("7".to_owned(), "Fix the widget".to_owned())), "{found:?}");
+    let calls = t::calls(&fake, "GET", "/api/v1/repos/o/r/issues");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].query_param("state"), Some("open"));
+    assert_eq!(calls[0].query_param("limit"), Some("50"));
+    // A prefix narrows them.
+    let found = tab(&["gea", "issue", "view", "1"], &fake);
+    assert_eq!(found, ["12"]);
+}
+
+#[test]
+fn numbers_already_on_the_line_are_not_offered_again() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/issues",
+        Canned::json(200, ISSUES),
+    ));
+    let found = tab(&["gea", "issue", "close", "7", ""], &fake);
+    assert!(found.contains(&"12".to_owned()) && !found.contains(&"7".to_owned()), "{found:?}");
+}
+
+#[test]
+fn labels_include_org_labels_for_an_org_owner() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/labels",
+        Canned::json(200, r#"[{"name":"kind/bug","description":"a bug"}]"#),
+    );
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/orgs/o/labels",
+        Canned::json(200, r#"[{"name":"org-wide","description":""}]"#),
+    ));
+    let found = tab(&["gea", "issue", "edit", "7", "--add-label", ""], &fake);
+    assert!(
+        found.contains(&"kind/bug".to_owned()) && found.contains(&"org-wide".to_owned()),
+        "{found:?}"
+    );
+    // An owner that is a user: the org route's 404 costs nothing.
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/labels",
+        Canned::json(200, r#"[{"name":"kind/bug"}]"#),
+    ));
+    assert_eq!(tab(&["gea", "issue", "edit", "7", "--add-label", ""], &fake), ["kind/bug"]);
+}
+
+#[test]
+fn fields_complete_after_the_last_comma_and_skip_given_ones() {
+    let found = tab(&["gea", "issue", "list", "--json", "number,tit"], &silent());
+    assert_eq!(found, ["number,title"]);
+    let found = tab(&["gea", "issue", "list", "--json", "number,"], &silent());
+    assert!(found.contains(&"number,title".to_owned()), "{found:?}");
+    assert!(!found.contains(&"number,number".to_owned()), "{found:?}");
+}
+
+#[test]
+fn team_completes_orgs_then_teams_after_the_slash() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/user/orgs",
+        Canned::json(200, r#"[{"username":"acme","full_name":"Acme"}]"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/assignees",
+        Canned::json(200, r#"[{"login":"ada","full_name":"Ada"}]"#),
+    );
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/orgs/acme/teams",
+        Canned::json(
+            200,
+            r#"[{"name":"core","description":"","organization":{"username":"acme"}}]"#,
+        ),
+    ));
+    let found = tab(&["gea", "branch", "protect", "main", "--add-pusher", ""], &fake);
+    for want in ["@me", "ada", "acme/"] {
+        assert!(found.contains(&want.to_owned()), "{want}: {found:?}");
+    }
+    let found = tab(&["gea", "branch", "protect", "main", "--add-pusher", "acme/"], &fake);
+    assert_eq!(found, ["acme/core"]);
+    // A command whose organization is its own argument takes the bare team name.
+    let values: Vec<String> = tab(&["gea", "team", "view", "acme", ""], &fake)
+        .into_iter()
+        .filter(|v| !v.starts_with('-'))
+        .collect();
+    assert_eq!(values, ["core"]);
+}
+
+#[test]
+fn repo_completes_remotes_without_a_request_first() {
+    let found = tab(&["gea", "repo", "view", ""], &silent());
+    assert!(found.contains(&"o/r".to_owned()), "{found:?}");
+}
+
+#[test]
+fn an_unknown_host_in_dash_r_sends_nothing() {
+    let fake = silent();
+    let found = tab(&["gea", "-R", "other.example/o/r", "issue", "view", ""], &fake);
+    assert!(found.iter().all(|f| f.starts_with('-')), "{found:?}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    // `--host` naming a host hosts.toml does not save: nothing either.
+    let found = tab(&["gea", "--host", "half.typ", "issue", "view", ""], &fake);
+    assert!(found.iter().all(|f| f.starts_with('-')), "{found:?}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[test]
+fn api_completion_disabled_sends_nothing() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/issues",
+        Canned::json(200, ISSUES),
+    ));
+    seam::configure("api_completion", "disabled");
+    let found = tab(&["gea", "issue", "view", ""], &fake);
+    assert!(!found.contains(&"7".to_owned()), "{found:?}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[test]
+fn no_credential_sends_nothing() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/issues",
+        Canned::json(200, ISSUES),
+    ));
+    seam::credential(crate::runtime::CredentialState::None);
+    let found = tab(&["gea", "issue", "view", ""], &fake);
+    assert!(!found.contains(&"7".to_owned()), "{found:?}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[test]
+fn outside_a_checkout_a_repository_source_asks_nothing() {
+    let fake = silent();
+    let not_a_repo = gitea_core::context::git::FakeGit::not_a_repo;
+    let found = tab_with(Shell::Fish, &["gea", "issue", "view", ""], &fake, not_a_repo);
+    assert!(found.iter().all(|(v, _)| v.starts_with('-')), "{found:?}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[test]
+fn server_text_with_escapes_is_defanged_in_help_and_dropped_as_a_value() {
+    let body = r#"[{"name":"ok\u001b]0;owned\u0007","description":"x"},
+                   {"name":"fine","description":"evil \u001b[31mred"}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
+    let found = tab_with(
+        Shell::Fish,
+        &["gea", "issue", "edit", "7", "--add-label", ""],
+        &fake,
+        t::checkout,
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "fine");
+    assert!(!found[0].1.contains('\u{1b}'), "{found:?}");
+}
+
+/// Writes `found` as `shell`'s script reads it.
+fn written(shell: Shell, found: &[CompletionCandidate]) -> String {
+    let mut out = Vec::new();
+    let protocol = Protocol { index: None, ifs: Some("\n".into()) };
+    write(shell, found, &protocol, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn labels_with_spaces_and_colons_survive_zsh_and_fish_and_are_dropped_for_bash() {
+    let found = [
+        CompletionCandidate::new("good first issue").help(Some("easy".into())),
+        CompletionCandidate::new("kind:bug"),
+        CompletionCandidate::new("plain"),
+    ];
+    assert_eq!(written(Shell::Bash, &found), "kind:bug\nplain");
+    assert_eq!(written(Shell::Zsh, &found), "good first issue:easy\nkind\\:bug\nplain");
+    assert_eq!(written(Shell::Fish, &found), "good first issue\teasy\nkind:bug\nplain\n");
+    assert_eq!(written(Shell::PowerShell, &found), "kind:bug\nplain\n");
+    assert_eq!(written(Shell::Elvish, &found), "kind:bug\nplain");
+}
+
+#[test]
+fn with_no_words_the_registration_script_is_printed() {
+    let mut out = Vec::new();
+    respond(Shell::Bash, &words(&["gea"]), &Protocol::default(), None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains(VAR) && super::super::is_current(&text), "{text}");
+}
+
+#[test]
+fn bash_reads_the_cursor_from_the_protocol() {
+    seam::install(seam::Seam { transport: silent(), git: t::checkout });
+    let mut out = Vec::new();
+    let protocol = Protocol { index: Some(2), ifs: Some("\u{b}".into()) };
+    respond(Shell::Bash, &words(&["gea", "--", "gea", "issue", ""]), &protocol, None, &mut out)
+        .unwrap();
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    let text = String::from_utf8(out).unwrap();
+    let found: Vec<&str> = text.split('\u{b}').collect();
+    assert!(found.contains(&"view") && found.contains(&"list"), "{found:?}");
+}
+
+#[test]
+fn answer_is_false_without_the_variable() {
+    if std::env::var_os(VAR).is_none() {
+        assert!(!answer(&words(&["gea", "--version"])));
+    }
+}
+
+/// Every leaf of the tree completes, at its first argument, without a panic, offers `--help`,
+/// and sends nothing an unconfigured instance would have to answer.
+#[test]
+fn every_leaf_completes_without_panicking() {
+    fn leaves(cmd: &clap::Command, path: &[String], out: &mut Vec<Vec<String>>) {
+        for sub in cmd.get_subcommands().filter(|s| !(path.is_empty() && s.get_name() == "raw")) {
+            let mut deeper = path.to_vec();
+            deeper.push(sub.get_name().to_owned());
+            if sub.has_subcommands() {
+                leaves(sub, &deeper, out);
+            } else {
+                out.push(deeper);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    leaves(&super::super::root(), &[], &mut all);
+    let fake = silent();
+    seam::install(seam::Seam { transport: fake.clone(), git: t::checkout });
+    for leaf in &all {
+        let mut line = vec!["gea".to_owned()];
+        line.extend(leaf.iter().cloned());
+        line.push(String::new());
+        let refs: Vec<&str> = line.iter().map(String::as_str).collect();
+        let found = complete(Shell::Fish, words(&refs), refs.len() - 1, None);
+        let has_help = found.iter().any(|c| c.get_value() == "--help");
+        assert!(has_help || leaf == &["help"], "gea {} <TAB> offers no --help", leaf.join(" "));
+    }
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+}

@@ -405,6 +405,11 @@ impl Runtime {
         &self.source
     }
 
+    /// Where this runtime's host entry came from: `hosts.toml`, or the environment for this run.
+    pub fn host_origin(&self) -> Option<gitea_core::config::Origin> {
+        self.hosts.get(&self.host).map(|e| e.origin)
+    }
+
     /// The credential this runtime's client sends, described; never its value.
     pub fn credential(&self) -> &CredentialState {
         &self.credential
@@ -1214,6 +1219,55 @@ pub mod testing {
     /// [`clear`]: an `editor`, a `prompt = "disabled"`.
     pub fn configure(key: &'static str, value: &str) {
         SETTINGS.with(|c| c.borrow_mut().push((key, value.to_owned())));
+    }
+
+    /// This thread's seam and its pending settings, to carry to a worker thread that builds a
+    /// runtime of its own (completion's instance lookups): the seam is per thread.
+    pub fn snapshot() -> Snapshot {
+        Snapshot {
+            seam: installed(),
+            settings: SETTINGS.with(|c| c.borrow().clone()),
+            credential: CREDENTIAL.with(|c| c.borrow().as_ref().map(copy_credential)),
+        }
+    }
+
+    /// What [`snapshot`] took.
+    pub struct Snapshot {
+        seam: Option<Seam>,
+        settings: Vec<(&'static str, String)>,
+        credential: Option<CredentialState>,
+    }
+
+    impl Snapshot {
+        /// Install on this thread what the snapshot's thread had.
+        pub fn restore(self) {
+            if let Some(seam) = self.seam {
+                install(seam);
+            }
+            SETTINGS.with(|c| *c.borrow_mut() = self.settings);
+            CREDENTIAL.with(|c| *c.borrow_mut() = self.credential);
+        }
+    }
+
+    /// A copy of a test's credential description; an unusable one keeps its words.
+    fn copy_credential(state: &CredentialState) -> CredentialState {
+        match state {
+            CredentialState::None => CredentialState::None,
+            CredentialState::Token { source } => CredentialState::Token { source: source.clone() },
+            CredentialState::Oauth { source, expires_at, refreshable } => CredentialState::Oauth {
+                source: source.clone(),
+                expires_at: *expires_at,
+                refreshable: *refreshable,
+            },
+            CredentialState::Signed { source, key } => {
+                CredentialState::Signed { source: source.clone(), key: key.clone() }
+            }
+            CredentialState::Unusable { source, reason, fix } => CredentialState::Unusable {
+                source: source.clone(),
+                reason: reason.clone(),
+                fix: fix.clone(),
+            },
+        }
     }
 
     /// The terminal [`draw_for`] set, if any.
