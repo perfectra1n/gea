@@ -510,7 +510,7 @@ async fn follow(
         }
     };
     let term = *rt.term();
-    let tail = Tail { api, slug, run: id, stamps: false };
+    let tail = Tail { api, here, run: id, stamps: false, interval: args.interval, timeout };
     let followed = follow_jobs(
         &tail,
         &jobs,

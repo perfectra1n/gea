@@ -17,7 +17,7 @@ use super::run_ref::{Fallback, RunRef, resolve_run};
 use super::*;
 use crate::args::ActionsOutcome;
 use crate::cmd::support;
-use crate::cmd::support::{Emit, Resume, Ticker, Timeout};
+use crate::cmd::support::{Emit, Ticker, Timeout};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
@@ -51,7 +51,6 @@ async fn follow(
     only: Option<JobId>,
     args: &LogsArgs,
 ) -> Result<()> {
-    let slug = &here.slug;
     let followed: Vec<ActionWorkflowJob> =
         jobs.iter().filter(|j| only.is_none_or(|id| j.id == id)).cloned().collect();
     if followed.is_empty() {
@@ -63,7 +62,14 @@ async fn follow(
     }
     let timeout = args.timeout.unwrap_or(Timeout::NEVER);
     let mut ticker = Ticker::start(args.interval, timeout)?;
-    let tail = Tail { api, slug, run: run.id, stamps: args.shape.timestamps };
+    let tail = Tail {
+        api,
+        here,
+        run: run.id,
+        stamps: args.shape.timestamps,
+        interval: args.interval,
+        timeout,
+    };
     let term = *emit.term();
     let followed = follow_jobs(
         &tail,
@@ -78,13 +84,7 @@ async fn follow(
         Followed::TimedOut => Err(Error::new(ErrorKind::StillPending {
             what: format!("run {}", run.id),
             waited: ticker.waited(),
-            resume: Resume::new(&["run", "logs", &run.id.to_string()])
-                .switch("--follow", true)
-                .opt_if("--job", only)
-                .switch("--timestamps", args.shape.timestamps)
-                .interval(args.interval, "3")
-                .opt("--timeout", timeout)
-                .on(here),
+            resume: tail.resume(only),
         })),
     }
 }

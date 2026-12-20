@@ -20,25 +20,43 @@
 //! several jobs, every line is prefixed `name\t`, so the output stays greppable by job.
 
 use gitea_client::Api;
+use gitea_core::context::RepoContext;
 use gitea_core::error::Result;
-use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{JobId, RunId};
 use gitea_model::ActionWorkflowJob;
 
 use super::log_shape::split_stamp;
 use crate::args::ActionsOutcome;
-use crate::cmd::support::{self, Outage, Tick, Ticker, resolve};
+use crate::cmd::support::{self, Interval, Outage, Resume, Tick, Ticker, Timeout, resolve};
 use crate::output::table::defang_line;
 
 /// What [`follow_jobs`] follows.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tail<'a> {
     pub api: &'a Api,
-    pub slug: &'a RepoSlug,
+    /// The repository, and the instance a command that starts again must name.
+    pub here: &'a RepoContext,
     /// The run the jobs belong to, for the error that names how to start again.
     pub run: RunId,
     /// Keep each line's timestamp (`--timestamps`).
     pub stamps: bool,
+    /// The poll interval and the deadline the follow was given, repeated by [`Tail::resume`].
+    pub interval: Interval,
+    pub timeout: Timeout,
+}
+
+impl Tail<'_> {
+    /// `gea run logs <run> --follow` that follows again as this one did: `job` (or every job),
+    /// with the same timestamps, interval and deadline, on this repository and instance.
+    pub(crate) fn resume(&self, job: Option<JobId>) -> gitea_core::error::render::Command {
+        Resume::new(&["run", "logs", &self.run.to_string()])
+            .switch("--follow", true)
+            .opt_if("--job", job)
+            .switch("--timestamps", self.stamps)
+            .interval(self.interval, "3")
+            .opt("--timeout", self.timeout)
+            .on(self.here)
+    }
 }
 
 /// How a follow ended.
@@ -115,11 +133,7 @@ async fn follow_one(
         if let Some(log) = read {
             vanished = 0;
             if !log.starts_with(&seen) {
-                let again = gitea_core::error::render::command(
-                    &format!("run logs {} --job {} --follow", tail.run, job.id),
-                    crate::session::instance().as_deref(),
-                    Some(tail.slug),
-                );
+                let again = tail.resume(Some(job.id));
                 return Err(support::usage(format!(
                     "the log of job {} changed while it was followed (was it rerun?); run \
                      `{again}` again",
@@ -163,13 +177,13 @@ const VANISHED_POLLS: u32 = 3;
 
 /// The job as the server has it now.
 async fn job_now(tail: &Tail<'_>, job: JobId) -> Result<ActionWorkflowJob> {
-    tail.api.job().view(&tail.slug.owner, &tail.slug.name, &job.to_string()).await
+    tail.api.job().view(&tail.here.slug.owner, &tail.here.slug.name, &job.to_string()).await
 }
 
 /// The job's log so far, as bytes. A job that has not started has no log yet, which Gitea
 /// answers with a 404: that is an empty log, not an error.
 async fn log_so_far(tail: &Tail<'_>, job: JobId) -> Result<Vec<u8>> {
-    match super::logs::job_log_bytes(tail.api, tail.slug, job).await {
+    match super::logs::job_log_bytes(tail.api, &tail.here.slug, job).await {
         Err(e) if resolve::is_missing(&e) => Ok(Vec::new()),
         other => other,
     }
@@ -230,7 +244,6 @@ mod tests {
 
     use super::*;
     use crate::cmd::support::testing;
-    use crate::cmd::support::{Interval, Timeout};
 
     const JOB_11: &str = "/api/v1/repos/o/r/actions/jobs/11";
     const LOG_11: &str = "/api/v1/repos/o/r/actions/jobs/11/logs";
@@ -257,8 +270,15 @@ mod tests {
         stamps: bool,
     ) -> (Result<Followed>, String, Vec<String>) {
         let api = testing::api(Arc::new(fake));
-        let slug = RepoSlug::new("o", "r");
-        let tail = Tail { api: &api, slug: &slug, run: RunId::new(7), stamps };
+        let here = testing::here("o", "r");
+        let tail = Tail {
+            api: &api,
+            here: &here,
+            run: RunId::new(7),
+            stamps,
+            interval: "5".parse().unwrap(),
+            timeout: "10m".parse().unwrap(),
+        };
         let mut printed = String::new();
         let notes = RefCell::new(Vec::new());
         let mut ticks = ticker(timeout);
@@ -322,7 +342,13 @@ mod tests {
         let (got, out, _) = follow(fake, &[job(11, "build")], "0", true).await;
         let err = got.unwrap_err();
         assert_eq!(err.exit_code(), 2, "{err}");
-        assert!(err.to_string().contains("gea run logs 7 --job 11 --follow -R o/r"), "{err}");
+        // Bug this prevents: the hint dropping the flags the follow was given, so a pasted
+        // follow lost its timestamps and its deadline.
+        let again = format!(
+            "gea run logs 7 --host {} -R o/r --follow --job 11 --timestamps -i 5s --timeout 10m",
+            testing::here("o", "r").host
+        );
+        assert!(err.to_string().contains(&again), "{err}");
         assert_eq!(out, "first attempt\n");
     }
 
