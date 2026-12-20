@@ -524,10 +524,10 @@ fn exit_status(
         Verdict::Pending => {
             return Err(support::usage(format!(
                 "run {} has not finished yet (status {}); --exit-status reports a conclusion, \
-                 so either wait for it with `{} --exit-status` or drop the flag",
+                 so either wait for it with `{}` or drop the flag",
                 run.id,
                 run.status,
-                here.command(&format!("run watch {}", run.id))
+                here.command_with(&format!("run watch {}", run.id), &[]).flag("--exit-status")
             )));
         }
         Verdict::Unreadable => {

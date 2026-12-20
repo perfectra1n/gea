@@ -343,6 +343,7 @@ fn package_command(verb: &str, owner: Option<&str>, p: &Package) -> String {
         crate::session::instance().as_deref(),
         None,
     )
+    .to_string()
 }
 
 async fn files(

@@ -345,13 +345,56 @@ mod tests {
             &["-rc1", "1.0"],
             Some("forge.test"),
             None,
-        );
+        )
+        .to_string();
         assert_eq!(printed, "gea package view --type cargo --host forge.test -- -rc1 1.0");
         let m = root().try_get_matches_from(printed.split_whitespace()).expect("it parses");
         let Some(("package", m)) = m.subcommand() else { panic!("package") };
         let Some(("view", m)) = m.subcommand() else { panic!("view") };
         assert_eq!(m.get_one::<String>("name").map(String::as_str), Some("-rc1"));
         assert_eq!(m.get_one::<String>("version").map(String::as_str), Some("1.0"));
+    }
+
+    /// A flag the advice adds to a printed command with a dash-leading operand parses back as
+    /// that flag, and the operand as the operand: the flag stays before the `--`.
+    #[test]
+    fn a_flag_added_to_a_printed_command_parses_back_as_a_flag() {
+        use gitea_core::error::render::ci_command;
+        let slug = gitea_core::types::RepoSlug::new("o", "r");
+        let raw = |m: &clap::ArgMatches| {
+            m.get_raw("target")
+                .into_iter()
+                .flatten()
+                .map(|v| v.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let logs = ci_command("logs", Some("-wip"), Some("forge.test"), Some(&slug)).flag("--all");
+        assert_eq!(logs.to_string(), "gea ci logs --host forge.test -R o/r --all -- -wip");
+        let m =
+            root().try_get_matches_from(logs.to_string().split_whitespace()).expect("it parses");
+        let Some(("ci", m)) = m.subcommand() else { panic!("ci") };
+        let Some(("logs", m)) = m.subcommand() else { panic!("logs") };
+        assert!(m.get_flag("all"));
+        assert_eq!(raw(m), ["-wip"]);
+
+        let watch = ci_command("watch", Some("-wip"), None, None).flag("--appear-timeout 300");
+        let m =
+            root().try_get_matches_from(watch.to_string().split_whitespace()).expect("it parses");
+        let Some(("ci", m)) = m.subcommand() else { panic!("ci") };
+        let Some(("watch", m)) = m.subcommand() else { panic!("watch") };
+        assert_eq!(m.get_one::<u64>("appear_timeout"), Some(&300));
+        assert_eq!(raw(m), ["-wip"]);
+
+        // An operand containing ` -- ` stays one quoted word when a host is added after it.
+        let quoted = ci_command("logs", Some("v1 -- beta"), None, None).with_host("forge.test");
+        let printed = quoted.to_string();
+        assert_eq!(printed, "gea ci logs 'v1 -- beta' --host forge.test");
+        let words = printed.replace("'v1 -- beta'", "\u{0}");
+        let argv = words.split_whitespace().map(|w| if w == "\u{0}" { "v1 -- beta" } else { w });
+        let m = root().try_get_matches_from(argv).expect("it parses");
+        let Some(("ci", m)) = m.subcommand() else { panic!("ci") };
+        let Some(("logs", m)) = m.subcommand() else { panic!("logs") };
+        assert_eq!(raw(m), ["v1 -- beta"]);
     }
 
     /// `gea --remote origin pr list` parses — and is then refused with the nudge, before any
