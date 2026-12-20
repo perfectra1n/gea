@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(
             text(crate::cmd::alias::already_set("co", "my aliases.toml")),
             "warning: skipped co: an alias by that name exists\n\nwhat to do:\n  \
-             replace it with gea alias import 'my aliases.toml' --clobber\n"
+             replace it with gea alias import --clobber 'my aliases.toml'\n"
         );
         assert_eq!(
             text(crate::cmd::alias::refused(

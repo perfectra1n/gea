@@ -1025,12 +1025,19 @@ fn here_command(
 
 /// A `gea` command a variant carries as its caller wrote it (`StillPending`'s resume,
 /// `PartlyDone`'s retries), on the instance the command ran against: with `--host <instance>`
-/// added when it names no host, as every command [`command`] builds does. A global flag goes
-/// anywhere on the line, so it is added at the end. Anything else (`git …`) is left as it is.
+/// added when it names no host, as every command [`command`] builds does, and spelled as
+/// [`command`] spells it ([`spell_host_as`]). A global flag goes anywhere among the flags, so it
+/// is added at their end: before a `--` that [`command_with`] put ahead of a flag-like operand,
+/// where it would otherwise be read as one more operand. Anything else (`git …`) is left as it
+/// is.
 fn reaching(ctx: &RequestCtx, cmd: &str) -> String {
     match ctx.instance.as_deref().filter(|h| !h.is_empty()) {
         Some(h) if cmd.starts_with("gea ") && !cmd.split(' ').any(|w| w == "--host") => {
-            format!("{cmd} --host {}", crate::dry_run::shell_word(h))
+            let host = format!("--host {}", host_word(h));
+            match cmd.split_once(" -- ") {
+                Some((flags, operands)) => format!("{flags} {host} -- {operands}"),
+                None => format!("{cmd} {host}"),
+            }
         }
         Some(_) | None => cmd.to_owned(),
     }
@@ -1636,7 +1643,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("a token belongs in ")
-                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+                    .and_cmd(command("auth login", Some(host), None)),
             ),
         Warning {
             fix: WarningFix::RemoveCredentialsOrEntry { masked, path, logout }, ..
@@ -1661,25 +1668,31 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "stdin is read once: save the same input to a file, then replace it with",
             ))
-            .todo(Line::text("").and_cmd("gea alias import aliases.toml --clobber")),
+            .todo(Line::text("").and_cmd("gea alias import --clobber aliases.toml")),
         Warning { fix: WarningFix::ReplaceAlias { file }, .. } => a.todo(
             Line::text("replace it with ")
-                .and_cmd(format!("gea alias import {} --clobber", crate::dry_run::shell_word(file))),
+                .and_cmd(command_with("alias import --clobber", &[file], None, None)),
         ),
         Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
-            let source = if file == "-" { "what was read from stdin".to_owned() } else { file.clone() };
+            // `-` is stdin, which `alias import` takes as its operand, not a flag to put `--`
+            // ahead of.
+            let (source, again) = if file == "-" {
+                ("what was read from stdin".to_owned(), command("alias import -", None, None))
+            } else {
+                (file.clone(), command_with("alias import", &[file], None, None).to_string())
+            };
             a.todo(
                 Line::text(format!("correct {name} in "))
                     .and_literal(source)
                     .and_text(", then ")
-                    .and_cmd(format!("gea alias import {}", crate::dry_run::shell_word(file))),
+                    .and_cmd(again),
             )
         }
         Warning { fix: WarningFix::LogInAs { asked, host }, .. } => a
             .todo(Line::text(format!("to save a token as {asked}, log in with one {asked} created:")))
             .todo(
                 Line::text("")
-                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+                    .and_cmd(command("auth login", Some(host), None)),
             ),
         Warning { fix: WarningFix::Unset(vars), .. } => a.todo(
             Line::text("only the shell that set it can clear it: ")
@@ -1696,7 +1709,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("save the host as https, so no request crosses plain http:"))
             .todo(
                 Line::text("")
-                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+                    .and_cmd(command("auth login", Some(host), None)),
             ),
 
         InsecureRedirectRefused { from, to } => a
@@ -3779,14 +3792,14 @@ mod tests {
         };
         ends(
             WarningFix::ReplaceAlias { file: "my aliases.toml".into() },
-            "  replace it with gea alias import 'my aliases.toml' --clobber",
+            "  replace it with gea alias import --clobber 'my aliases.toml'",
         );
         // Stdin was read once, so importing `-` again would read nothing: the input is saved
         // to a file first, and that file imported.
         ends(
             WarningFix::ReplaceAlias { file: "-".into() },
             "  stdin is read once: save the same input to a file, then replace it with\n  \
-             gea alias import aliases.toml --clobber",
+             gea alias import --clobber aliases.toml",
         );
         ends(
             WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },
@@ -5303,6 +5316,24 @@ mod tests {
         assert_eq!(reaching(&on, "gea --host h api version"), "gea --host h api version");
         assert_eq!(reaching(&on, "git push origin main"), "git push origin main");
         assert_eq!(reaching(&ctx(), "gea run watch 1"), "gea run watch 1");
+    }
+
+    /// Bug this prevents: a carried command built by [`command_with`] for a flag-like operand
+    /// (`gea ci rerun -- -wip`) given its `--host` after the `--`, where a pasted command reads it
+    /// as two more operands; and a plain-http host named by the bare name a later run reads as
+    /// https.
+    #[test]
+    fn a_carried_command_names_its_host_among_the_flags_and_as_printed_everywhere() {
+        let on = RequestCtx { instance: Some("h.example:3000".into()), ..ctx() };
+        assert_eq!(
+            reaching(&on, &command_with("ci rerun", &["-wip"], None, None).to_string()),
+            "gea ci rerun --host h.example:3000 -- -wip"
+        );
+        spell_host_as("h.example:3000", "http://h.example:3000");
+        assert_eq!(
+            reaching(&on, "gea run watch 6442 -R o/r"),
+            "gea run watch 6442 -R o/r --host http://h.example:3000"
+        );
     }
 
     /// Bug this prevents: a conflict on `--host other.example` advising `gea api …` with no
