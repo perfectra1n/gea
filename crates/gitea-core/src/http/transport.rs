@@ -28,17 +28,20 @@
 //!   it. The instance is what [`confine`](crate::http::confine()) holds a URL to: the scheme,
 //!   host and port of its base, and a path at or under the base's at a `/` boundary, so on a
 //!   subpath install (`example.org/gitea`) another application on the same host
-//!   (`example.org/other-app`) is off it. A transport built without an [`InstanceScope`] takes
-//!   the origin each request starts on as its instance. Stripped: every header but the
+//!   (`example.org/other-app`) is off it. An `https` upgrade of an `http` instance stays on it
+//!   only when nothing but the scheme changed: the same host, and the same port once each
+//!   scheme's default is filled in (`http://h:3000` to `https://h:3000`). `http://h` to
+//!   `https://h` moves from port 80 to 443, which may be another service, and leaves it. A
+//!   transport built without an [`InstanceScope`] takes the origin each request starts on as
+//!   its instance. Stripped, for the rest of the chain once off it: every header but the
 //!   content-negotiation and transport ones in `PORTABLE_HEADERS` — so the token,
 //!   `X-Gitea-OTP`, `Sudo`, configured `headers` entries and `-H` values all stay behind — and
 //!   every pair of the credential's own query parameters
 //!   ([`InstanceScope::with_credential_query`], `sudo` under the query style), so a `sudo=` the
 //!   instance echoed back does too. Every other pair is kept byte for byte, since a signed CDN
-//!   URL is signed over them; a transport given no scope strips none. It stays stripped for the
-//!   rest of the chain. No `Referer` is sent. A redirect to
-//!   an S3 bucket or a CDN, which is how release and attachment downloads are often served, is
-//!   still followed: it just arrives without credentials it does not need.
+//!   URL is signed over them; a transport given no scope strips none. No `Referer` is sent. A
+//!   redirect to an S3 bucket or a CDN, which is how release and attachment downloads are often
+//!   served, is still followed: it just arrives without credentials it does not need.
 //! - **Method and body.** As reqwest treated them (see `redirected`), with one exception: a
 //!   body never leaves the instance. A redirect off it that would repeat the body (a `307` or
 //!   `308`, or a `301` or `302` of anything but a `POST`) is not followed, and the redirect
@@ -326,9 +329,27 @@ impl InstanceScope {
         Self { base, credential_query: Vec::new() }
     }
 
-    /// Whether `url` is on the instance, as [`confine`](crate::http::confine()) judges it.
+    /// Whether `url` is on the instance, as [`confine`](crate::http::confine()) judges it, or is
+    /// an `https` upgrade of a URL that is: an `http` instance's own host and port (each scheme's
+    /// default filled in) under `https`.
     fn holds(&self, url: &reqwest::Url) -> bool {
-        super::confine::is_within(url, &self.base)
+        super::confine::is_within(url, &self.base) || self.upgraded(url)
+    }
+
+    /// Whether `url` is an `https` URL that, read as `http` on the same port, is on an `http`
+    /// instance.
+    fn upgraded(&self, url: &reqwest::Url) -> bool {
+        if self.base.scheme() != "http" || url.scheme() != "https" {
+            return false;
+        }
+        let port = url.port_or_known_default();
+        if port != self.base.port_or_known_default() {
+            return false;
+        }
+        let mut plain = url.clone();
+        plain.set_scheme("http").is_ok()
+            && plain.set_port(port).is_ok()
+            && super::confine::is_within(&plain, &self.base)
     }
 }
 
@@ -1370,6 +1391,29 @@ mod tests {
         assert!(!may_follow(&u("https://git.example.org/a"), &u("http://git.example.org/b")));
         assert!(!may_follow(&u("https://git.example.org/a"), &u("https://git.example.org:8443/")));
         assert!(!may_follow(&u("https://git.example.org/a"), &u("https://cdn.example.net/x")));
+    }
+
+    /// Bug this prevents: an instance on `http://h:3000` that upgrades to `https://h:3000` losing
+    /// the credential on the way, so every request after the upgrade failed as anonymous. An
+    /// upgrade stays on the instance when only the scheme changed: the same host, and the same
+    /// port once each scheme's default is filled in. `http://h` to `https://h` moves from 80 to
+    /// 443, another service as far as gea can tell, and is off it.
+    #[test]
+    fn an_https_upgrade_on_the_same_host_and_port_stays_on_the_instance() {
+        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
+        let on = |base: &str, url: &str| InstanceScope::new(u(base)).holds(&u(url));
+        assert!(on("http://h:3000", "https://h:3000/x"));
+        assert!(on("http://h:3000/gitea", "https://h:3000/gitea/x"));
+        assert!(on("http://h:443", "https://h/x"));
+        assert!(on("http://h", "https://h:80/x"));
+        assert!(!on("http://h", "https://h/x"), "80 to 443 is a port change");
+        assert!(!on("http://h:3000", "https://h/x"));
+        assert!(!on("http://h:3000/gitea", "https://h:3000/other-app"));
+        assert!(!on("http://h:3000", "https://other:3000/x"));
+        assert!(!on("https://h:3000", "http://h:3000/x"), "a downgrade is never on it");
+        let origin = InstanceScope::of_origin(&u("http://h:3000/api/v1/user?sudo=bob"));
+        assert!(origin.holds(&u("https://h:3000/elsewhere")));
+        assert!(!origin.holds(&u("https://h/elsewhere")));
     }
 
     /// Bug this prevents: `--insecure-skip-tls-verify` following a redirect to another host with
