@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod base64;
+mod confine;
 pub mod encode;
 pub mod multipart;
 pub mod paginate;
@@ -64,6 +65,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
+pub use confine::confine;
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
@@ -564,19 +566,13 @@ impl Client {
     ///
     /// # The host check is the point
     ///
-    /// `url` must be under [`Client::web_base`], and is refused otherwise. Gitea supports
-    /// *external* attachments whose URL points anywhere the uploader likes, so following one
-    /// blindly would let a server aim an `Authorization`-bearing client at a host of its
-    /// choosing and harvest the token. A prefix match is not enough on its own — `https://host`
-    /// prefixes `https://host.evil.example` — so the character after the prefix must be a `/`,
-    /// a `?`, a `#`, or nothing at all.
-    ///
-    /// Without this, callers reached the same place by asking for `/../..` and relying on RFC
-    /// 3986 dot-segment removal to climb out of `/api/v1`. That works, and it is not something a
-    /// reader should have to reconstruct.
+    /// `url` must be under [`Client::web_base`], and is refused otherwise; see [`confine()`].
+    /// Gitea supports *external* attachments whose URL points anywhere the uploader likes, so
+    /// following one blindly would let a server aim an `Authorization`-bearing client at a host
+    /// of its choosing and harvest the token.
     pub async fn web_bytes(&self, url: &str) -> Result<(Mime, ByteStream)> {
-        let req = self.web_request(Method::GET, url)?;
-        let resp = self.web_send(&req, url).await?;
+        let (req, url) = self.web_request(Method::GET, url)?;
+        let resp = self.web_send(&req, &url).await?;
         let mime = Mime::new(resp.content_type().unwrap_or("application/octet-stream"));
         Ok((mime, resp.body))
     }
@@ -587,9 +583,9 @@ impl Client {
     /// is that the body is collected and deserialised. Exists for OpenID Connect discovery,
     /// which lives at `/.well-known/openid-configuration` and so is not an API route.
     pub async fn web_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let mut req = self.web_request(Method::GET, url)?;
+        let (mut req, url) = self.web_request(Method::GET, url)?;
         req.accept = Accept::Json;
-        let resp = self.web_send(&req, url).await?;
+        let resp = self.web_send(&req, &url).await?;
         let bytes = resp.bytes().await?;
         self.decode(&req, &bytes)
     }
@@ -611,8 +607,8 @@ impl Client {
         url: &str,
         fields: Vec<(String, String)>,
     ) -> Result<T> {
-        let req = self.web_form_request(url, fields)?;
-        let resp = self.web_send(&req, url).await?;
+        let (req, url) = self.web_form_request(url, fields)?;
+        let resp = self.web_send(&req, &url).await?;
         let bytes = resp.bytes().await?;
         self.decode(&req, &bytes)
     }
@@ -629,8 +625,8 @@ impl Client {
         url: &str,
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
-        let req = self.web_form_request(url, fields)?;
-        let resp = self.dispatch(&req, Some(url)).await.map_err(|mut e| {
+        let (req, url) = self.web_form_request(url, fields)?;
+        let resp = self.dispatch(&req, Some(url.as_str())).await.map_err(|mut e| {
             e.ctx.path = Some(req.path.clone());
             e
         })?;
@@ -642,11 +638,15 @@ impl Client {
         Ok(RawResponse { status: status.as_u16(), headers, body: collect(body).await? })
     }
 
-    fn web_form_request(&self, url: &str, fields: Vec<(String, String)>) -> Result<Request> {
-        let mut req = self.web_request(Method::POST, url)?;
+    fn web_form_request(
+        &self,
+        url: &str,
+        fields: Vec<(String, String)>,
+    ) -> Result<(Request, url::Url)> {
+        let (mut req, url) = self.web_request(Method::POST, url)?;
         req.accept = Accept::Json;
         req.body = Body::Form(fields);
-        Ok(req)
+        Ok((req, url))
     }
 
     /// Send a request whose URL is on the web root, correcting the path reported on failure.
@@ -654,8 +654,8 @@ impl Client {
     /// `wire_path` prefixes the API subpath, which is right for every other request and wrong
     /// for these — the URL is on the web root. Correcting it here means the `request:` line
     /// names what was actually fetched rather than an `/api/v1/…` path that does not exist.
-    async fn web_send(&self, req: &Request, url: &str) -> Result<Response> {
-        self.send(req, Some(url)).await.map_err(|mut e| {
+    async fn web_send(&self, req: &Request, url: &url::Url) -> Result<Response> {
+        self.send(req, Some(url.as_str())).await.map_err(|mut e| {
             e.ctx.path = Some(req.path.clone());
             e
         })
@@ -688,30 +688,28 @@ impl Client {
         }
     }
 
-    /// The [`Request`] `web_bytes` sends, separated out so the host check is testable and so a
-    /// caller wanting the bytes collected rather than streamed is not forced to re-derive it.
+    /// The [`Request`] `web_bytes` sends and the URL it is sent to, which is `url` as
+    /// [`confine()`] normalised it under the web root. Separated out so the check is testable
+    /// and so a caller wanting the bytes collected rather than streamed is not forced to
+    /// re-derive it.
     ///
-    /// Its `path` is the instance-relative remainder of `url`, which is what the error messages
-    /// and `--debug` trace show. The request is dispatched with `url` as an override, so the
-    /// path is never used to build the URL and cannot reintroduce the `/api/v1` prefix.
-    fn web_request(&self, method: Method, url: &str) -> Result<Request> {
-        let base = &self.inner.web_base;
-        let rest = url.strip_prefix(base.as_str()).filter(|rest| {
-            // `https://forge.test` must not be treated as a prefix of
-            // `https://forge.test.evil.example/...`.
-            rest.is_empty() || rest.starts_with(['/', '?', '#'])
-        });
-        let Some(rest) = rest else {
-            return Err(Error::new(ErrorKind::Usage(format!(
-                "{url} is outside {base}. gea will not send your token to this external URL. Download it separately with curl or a browser."
-            ))));
-        };
-        // A `..` would climb out of a subpath install's web root to another application on the
-        // same host, with this instance's token. The query and fragment are not path.
-        encode::refuse_dots(rest.split(['?', '#']).next().unwrap_or_default())?;
+    /// Its `path` is the instance-relative remainder of the URL, which is what the error
+    /// messages and `--debug` trace show. The request is dispatched with the URL as an
+    /// override, so the path is never used to build the URL and cannot reintroduce the
+    /// `/api/v1` prefix.
+    fn web_request(&self, method: Method, url: &str) -> Result<(Request, url::Url)> {
+        let base = base_url(&self.inner.web_base)?;
+        let url = confine(url, &base)?;
+        let below = &url[url::Position::BeforePath..];
+        let rest = below.strip_prefix(base.path().trim_end_matches('/')).unwrap_or(below);
         let mut req = Request::new(method, if rest.is_empty() { "/" } else { rest });
         req.accept = Accept::Any;
-        Ok(req)
+        Ok((req, url))
+    }
+
+    /// The API root as a [`url::Url`], for [`confine()`]-ing a `Link` URL under it.
+    fn api_url(&self) -> Result<url::Url> {
+        base_url(&self.inner.api_base)
     }
 
     /// Every item of a paginated collection, as a stream.
@@ -1256,6 +1254,14 @@ impl ClientBuilder {
 /// trailing slash, a subpath install (`https://example.org/gitea`), and a URL that already
 /// ends in `/api/v1` — which is what people copy out of API documentation, and which would
 /// otherwise become `/api/v1/api/v1` and 404 every request.
+/// One of [`normalize_base`]'s results as a [`url::Url`]. It parsed there, so this does not
+/// fail in practice; a failure is reported rather than assumed away.
+fn base_url(base: &str) -> Result<url::Url> {
+    url::Url::parse(base).map_err(|e| {
+        crate::error::usage(format!("{:?} is not a usable host: {e}", redact::typed(base)))
+    })
+}
+
 fn normalize_base(base: &str) -> Result<(String, String)> {
     let trimmed = base.trim();
     if trimmed.is_empty() {
@@ -1478,6 +1484,15 @@ impl<T: DeserializeOwned> PageWalk<T> {
             paginate::Next::Stop(reason) => {
                 self.done = true;
                 self.stopped = Some(reason);
+            }
+            // The server wrote the `Link` URL, and it is sent with this instance's credential:
+            // one that is not under the API root is not followed. The walk goes on by page
+            // number, which reaches the same items, rather than failing.
+            paginate::Next::Url(u) => {
+                self.next = Some(match self.client.api_url().and_then(|b| confine(&u, &b)) {
+                    Ok(url) => paginate::Next::Url(url.into()),
+                    Err(_) => paginate::Next::Page(self.paginator.pages_seen + 1),
+                });
             }
             next => self.next = Some(next),
         }
@@ -1963,7 +1978,7 @@ mod tests {
                 Err(e) => e,
             };
             assert!(
-                matches!(e.kind(), ErrorKind::Usage(m) if m.contains("will not send your token")),
+                matches!(e.kind(), ErrorKind::Usage(m) if m.contains("credentials only to URLs")),
                 "{url} should have been refused, got {e}"
             );
         }
@@ -1980,9 +1995,15 @@ mod tests {
             .transport(t.clone())
             .build()
             .unwrap();
-        for url in
-            ["https://example.org/gitea/../admin", "https://example.org/gitea/a/%2e%2e/%2E%2E/x"]
-        {
+        for url in [
+            "https://example.org/gitea/../admin",
+            "https://example.org/gitea/a/%2e%2e/%2E%2E/x",
+            "https://example.org/gitea/..\\..\\admin",
+            "https://example.org/gitea/.\t./admin",
+            "https://example.org/gitea/.%2e/admin",
+            "https://example.org/other",
+            "https://example.org/gitea-other/x",
+        ] {
             let e = match c.web_bytes(url).await {
                 Ok(_) => panic!("{url} was fetched instead of refused"),
                 Err(e) => e,
@@ -1993,6 +2014,18 @@ mod tests {
         let (_, body) =
             c.web_bytes("https://example.org/gitea/o/r/raw/x?next=../..").await.unwrap();
         drop(body);
+        // A dot segment that stays under the web root is resolved, and what is sent is the
+        // resolved URL: the one that was checked.
+        let (_, body) = c.web_bytes("https://example.org/gitea/o/./r/../r/raw/y").await.unwrap();
+        drop(body);
+        let sent: Vec<String> = t.calls().into_iter().map(|c| c.url).collect();
+        assert_eq!(
+            sent,
+            [
+                "https://example.org/gitea/o/r/raw/x?next=../..",
+                "https://example.org/gitea/o/r/raw/y"
+            ]
+        );
     }
 
     /// The `request:` line must name what was actually fetched. `wire_path` prefixes the API

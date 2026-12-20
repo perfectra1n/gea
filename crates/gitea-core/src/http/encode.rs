@@ -12,9 +12,9 @@
 //! survive [`path_like`] intact, and an owner literally named `a/b` must come out of [`seg`]
 //! as `a%2Fb`.
 //!
-//! Neither encoder accepts a dot segment. `.` is unreserved and `%2E` decodes straight back to
-//! it, so no encoding stops `..` from climbing out of its route once a URL parser or proxy has
-//! read it; [`refuse_dots`] refuses the value instead, and both encoders return a `Result`.
+//! Neither encoder accepts a dot segment. `.` is unreserved, so no encoding stops `..` from
+//! climbing out of its route once a URL parser or proxy has read it; [`refuse_dots`] refuses the
+//! value instead, and both encoders return a `Result`.
 //!
 //! We hand-roll the encoder rather than take a `percent-encoding` dependency: the rule is
 //! twelve lines, and the set of characters we preserve is a decision worth having in front of
@@ -88,11 +88,15 @@ pub fn path_like(s: &str) -> crate::Result<Cow<'_, str>> {
 /// URL parsers remove dot segments (RFC 3986 §5.2.4) and reverse proxies normalise them, so a
 /// value `..` climbs out of its route: `DELETE repos/o/r/push_mirrors/..` arrives as
 /// `DELETE repos/o/r`, which deletes the repository. Encoding cannot help, because `.` is
-/// unreserved and `%2E` is decoded right back. The value is read as a server might read it:
-/// percent-decoded until nothing changes (an escaped `%252e` is still a dot to a proxy that
-/// decodes twice), then split on `/` (a `%2F` some servers decode too). No legitimate owner,
-/// repository, branch, tag or file path has a segment that is exactly `.` or `..`, so nothing
-/// real is lost; dots inside a segment (`my.repo`, `.gitignore`, `v1..2`) are untouched.
+/// unreserved. No legitimate owner, repository, branch, tag or file path has a segment that is
+/// exactly `.` or `..`, so nothing real is lost; dots inside a segment (`my.repo`, `.gitignore`,
+/// `v1..2`) are untouched.
+///
+/// The value is read as the server reads what [`seg`] and [`path_like`] make of it. They encode
+/// every `%` as `%25` and (for [`seg`]) every `/` as `%2F`, so one decode by the server gives
+/// back the value exactly: a dot segment can only be one written as `.` or `..` between `/`s.
+/// A name that is literally `%2e`, `%2e%2e` or `a%2F..` is sent as `%252e`, `%252e%252e` and
+/// `a%252F..`, which the server decodes to those names, and is accepted.
 ///
 /// Called by [`seg`] and [`path_like`], so every path the API client builds is checked before
 /// a request exists.
@@ -101,12 +105,7 @@ pub fn path_like(s: &str) -> crate::Result<Cow<'_, str>> {
 ///
 /// A usage error (exit 2) quoting the value.
 pub fn refuse_dots(s: &str) -> crate::Result<()> {
-    if !s.contains(['.', '%']) {
-        // The overwhelmingly common case: no dot can hide in the value.
-        return Ok(());
-    }
-    let decoded = fully_decoded(s);
-    if !decoded.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..") {
+    if !s.split('/').any(|seg| seg == "." || seg == "..") {
         return Ok(());
     }
     Err(crate::error::usage(format!(
@@ -115,6 +114,14 @@ pub fn refuse_dots(s: &str) -> crate::Result<()> {
          than the one named",
         crate::http::redact::typed(s)
     )))
+}
+
+/// Whether `s`, percent-decoded until a pass changes nothing and then split on `/`, has a `.`
+/// or `..` segment: how a URL path the *server* wrote reads to a proxy that decodes `%2F` (and
+/// one that decodes twice). See [`crate::http::confine`].
+pub(crate) fn decodes_to_dot_segment(s: &str) -> bool {
+    s.contains(['.', '%'])
+        && fully_decoded(s).split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..")
 }
 
 /// `s` percent-decoded until a pass changes nothing, bounded so a hostile value cannot spin.
@@ -352,37 +359,37 @@ mod tests {
 
     /// `gea mirror delete .. --yes` was `DELETE repos/o/r/push_mirrors/..`, which every URL
     /// parser on the way normalises to `DELETE repos/o/r`: the repository itself. A dot segment
-    /// in any spelling a server or proxy may decode is refused before a request exists.
+    /// is refused before a request exists.
     #[test]
-    fn a_dot_segment_in_any_spelling_is_refused() {
-        let dots = [
-            ".",
-            "..",
-            "%2e",
-            "%2E",
-            "%2e%2e",
-            "%2E%2E",
-            "%2e%2E",
-            ".%2e",
-            ".%2E",
-            "%2e.",
-            "%2E.",
-            "%252e",
-            "%252e%252e",
-            "a/..",
-            "../x",
-            "a%2F..",
-            "./",
-        ];
-        for value in dots {
+    fn a_dot_segment_is_refused() {
+        for value in [".", "..", "a/..", "../x", "./"] {
             let e = seg(value).expect_err(value);
             assert_eq!(e.exit_code(), 2, "{value}");
             assert!(e.to_string().contains(&format!("{value:?}")), "{value}: {e}");
             assert!(path_like(value).is_err(), "path_like {value}");
         }
-        for value in ["src/../../x", "a/./b", "a/%2e%2e"] {
+        for value in ["src/../../x", "a/./b", "a/.."] {
             assert!(path_like(value).is_err(), "path_like {value}");
         }
+    }
+
+    /// Bug this prevents: refusing a name that is literally `%2e`. Every `%` is sent as `%25`,
+    /// so the server decodes `%252e` to the name `%2e`, never to a dot; only what one decode of
+    /// the encoder's output yields can be a dot segment.
+    #[test]
+    fn a_name_that_only_looks_escaped_is_sent_as_written() {
+        for (value, sent) in [
+            ("%2e", "%252e"),
+            ("%2E%2E", "%252E%252E"),
+            ("%2e%2e", "%252e%252e"),
+            (".%2e", ".%252e"),
+            ("%252e", "%25252e"),
+            ("a%2F..", "a%252F.."),
+        ] {
+            assert_eq!(seg(value).expect(value), sent, "seg {value}");
+            assert_eq!(path_like(value).expect(value), sent, "path_like {value}");
+        }
+        assert_eq!(path_like("a/%2e%2e/b").expect("escaped name"), "a/%252e%252e/b");
     }
 
     /// Dots that are not a whole segment are ordinary names: a repository `my.repo`, a file
@@ -394,6 +401,17 @@ mod tests {
             assert_eq!(seg(value).expect(value), encode(value, b""), "{value}");
         }
         assert_eq!(path_like("a/.github/x.yml").expect("dotfile dir"), "a/.github/x.yml");
+    }
+
+    /// What a server-written URL path reads as to a proxy that decodes `%2F`, or decodes twice.
+    #[test]
+    fn a_decoded_dot_segment_is_found_in_any_spelling() {
+        for s in ["/..", "/a%2F..%2Fb", "/%252e%252e/x", "/%2e", "/x/."] {
+            assert!(decodes_to_dot_segment(s), "{s}");
+        }
+        for s in ["/a/b", "/v1..2", "/.gitignore", "/%2e%2e%2e", ""] {
+            assert!(!decodes_to_dot_segment(s), "{s}");
+        }
     }
 
     #[test]

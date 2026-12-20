@@ -626,22 +626,25 @@ mod tests {
     }
 
     /// A placeholder filled with a dot segment would climb out of the route the user wrote:
-    /// `repos/{owner}/{repo}` with a repository spelled `%2e%2e` is `repos/o/..`, which is
-    /// `repos`. It is refused before anything is sent, as a usage error.
+    /// `repos/{owner}/{repo}` with a repository `..` is `repos/o/..`, which is `repos`. `-R`
+    /// refuses `.` and `..` itself, and a value only spelled like one, `%2e%2e`, is sent with
+    /// its `%` encoded, so the server's one decode reads the name `%2e%2e`, never a dot segment.
     #[test]
-    fn a_placeholder_filled_with_a_dot_segment_sends_nothing() {
+    fn a_placeholder_value_is_sent_as_a_name_never_a_dot_segment() {
         use crate::cmd::support::testing;
         use gitea_core::http::transport::{Canned, FakeTransport};
         use std::sync::Arc;
 
-        for repo in ["o/%2e%2e", "o/%2E.", "%2e/r"] {
+        for (repo, sent) in [
+            ("o/%2e%2e", "/api/v1/repos/o/%252e%252e"),
+            ("o/%2E.", "/api/v1/repos/o/%252E."),
+            ("%2e/r", "/api/v1/repos/%252e/r"),
+        ] {
             let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
             let argv = ["api", "-X", "DELETE", "repos/{owner}/{repo}", "-R", repo];
-            let e = testing::run_argv(&argv, fake.clone(), testing::checkout)
-                .expect_err("a dot segment");
-            assert_eq!(e.exit_code(), 2, "{repo}: {e}");
-            assert!(e.to_string().contains("request path"), "{repo}: {e}");
-            assert!(fake.calls().is_empty(), "{repo}: {:?}", fake.calls());
+            testing::run_argv(&argv, fake.clone(), testing::checkout).expect(repo);
+            let paths: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
+            assert_eq!(paths, [sent], "{repo}");
         }
     }
 

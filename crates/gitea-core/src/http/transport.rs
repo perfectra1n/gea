@@ -330,6 +330,12 @@ fn redirect_policy(tls: TlsPolicy) -> reqwest::redirect::Policy {
 /// Whether a redirect from `start` to `next` stays on the instance: the same origin, or the
 /// same host moving from `http` to `https` — on the default https port, or on the port it was
 /// already on. Any other port on that host is another service.
+///
+/// Not [`confine`](crate::http::confine()), which judges the URLs a response *names* against
+/// the instance's base. A redirect policy sees only the URL the request started at, which is
+/// not the base, and this question is a different one: how far `--insecure-skip-tls-verify`
+/// reaches, which is an origin, upgrade included. Credentials are not what it protects —
+/// `reqwest` drops `Authorization` and `Cookie` on any redirect to another host or port.
 fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
     let upgrade = start.scheme() == "http"
         && next.scheme() == "https"

@@ -518,7 +518,7 @@ async fn a_dot_segment_is_refused_before_anything_is_sent() {
     let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
     let api = api(fake.clone());
 
-    for name in ["..", ".", "%2e%2E", ".%2e"] {
+    for name in ["..", "."] {
         let e = api.repo().delete_push_mirror("o", "r", name).await.expect_err(name);
         assert!(matches!(e.kind(), ErrorKind::Usage(_)), "{name}: {e:?}");
         assert!(e.to_string().contains(&format!("{name:?}")), "{name}: {e}");
@@ -536,4 +536,10 @@ async fn a_dot_segment_is_refused_before_anything_is_sent() {
         .expect_err("a path that climbs");
     assert!(matches!(e.kind(), ErrorKind::Usage(_)), "{e:?}");
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+    // A name that only looks escaped is a name: every `%` is sent as `%25`, so the server's one
+    // decode gives back `%2e%2E`, never a dot segment.
+    api.repo().delete_push_mirror("o", "r", "%2e%2E").await.expect("a literal name");
+    let sent: Vec<String> = fake.calls().into_iter().map(|c| c.path).collect();
+    assert_eq!(sent, ["/api/v1/repos/o/r/push_mirrors/%252e%252E"]);
 }

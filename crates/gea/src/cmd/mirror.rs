@@ -566,11 +566,12 @@ mod tests {
     }
 
     /// `gea mirror delete .. --yes` sent `DELETE repos/o/r/push_mirrors/..`, which a URL parser
-    /// reads as `DELETE repos/o/r`: the repository itself. Every spelling of a dot segment is a
-    /// usage error, and nothing reaches the wire.
+    /// reads as `DELETE repos/o/r`: the repository itself. A dot segment is a usage error, and
+    /// nothing reaches the wire. (A name written `%2e%2e` is sent as `%252e%252e`, which the
+    /// server reads as those six characters, not as a dot segment.)
     #[test]
     fn deleting_a_mirror_named_dot_dot_sends_nothing() {
-        for name in ["..", ".", "%2e%2e", ".%2E"] {
+        for name in ["..", "."] {
             let fake = Arc::new(FakeTransport::new().fallback(Canned::json(204, "")));
             let argv = ["mirror", "delete", name, "--yes", "-R", "them/proj"];
             let e = crate::cmd::support::testing::run_argv(

@@ -64,16 +64,12 @@ impl Endpoints {
     ///
     /// The document is served by the instance, so a compromised or misconfigured one could name
     /// any host it liked — and the token request that followed would carry an authorization code
-    /// there. `Client::web_form` would refuse such a URL anyway, but refusing it here means the
-    /// failure is "we ignored a bad discovery document and used the normal path", not "your
-    /// login broke".
+    /// there. `Client::web_form` would refuse such a URL anyway, by the same
+    /// [`confine`](crate::http::confine()), but refusing it here means the failure is "we
+    /// ignored a bad discovery document and used the normal path", not "your login broke".
     fn vet(candidate: Option<String>, web_base: &str) -> Option<String> {
-        let c = candidate?;
-        let on_instance = c.strip_prefix(web_base).is_some_and(|rest| {
-            // `https://host` must not be treated as a prefix of `https://host.evil.example`.
-            rest.is_empty() || rest.starts_with(['/', '?', '#'])
-        });
-        on_instance.then_some(c)
+        let base = url::Url::parse(web_base).ok()?;
+        crate::http::confine(&candidate?, &base).ok().map(String::from)
     }
 }
 

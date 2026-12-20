@@ -19,7 +19,7 @@
 //! There is no API route that returns an asset's bytes:
 //! `GET /repos/{o}/{r}/releases/{id}/assets/{attachment_id}` answers with JSON metadata.
 //! Downloads therefore go to `Attachment.browser_download_url`, which is under the instance's
-//! *web* root. See [`web_get`] for how that is reached, and for what should replace it.
+//! *web* root. See [`web_get`] for how that is reached.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_core::error::{Error, Result};
-use gitea_core::http::{Accept, Part, Progress, Request};
+use gitea_core::http::{Part, Progress};
 use gitea_core::types::ids::ReleaseId;
 use gitea_core::types::sha::abbreviate;
 use gitea_core::types::{CommitSha, RepoSlug};
@@ -960,34 +960,17 @@ fn report_written(cx: &Cx, dest: &Dest, name: &str, bytes: u64) -> Result<()> {
 /// GET an absolute URL under the instance's **web** root rather than its API root.
 ///
 /// Release assets have no API route that returns bytes — `GET /releases/{id}/assets/{id}` answers
-/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`. `Client` builds
-/// every URL as `api_base + path`, and `api_base` is exactly `web_base + "/api/v1"`, so the path
-/// is prefixed with `/../..` to climb back out: URL parsing removes dot segments (RFC 3986
-/// §5.2.4), and `https://host/api/v1/../../owner/repo/releases/download/v1/x.tgz` is sent as
-/// `https://host/owner/repo/releases/download/v1/x.tgz` — with the same credentials, retry policy
-/// and error classification as every other request, which is the reason not to reach for a bare
-/// HTTP client here.
+/// with JSON — so the only way to fetch one is `Attachment.browser_download_url`, through
+/// [`Client::web_bytes`](gitea_core::http::Client::web_bytes): the same credentials, retry policy
+/// and error classification as every other request.
 ///
-/// **This is a workaround.** `gitea-core` should grow a `Client::web_bytes(&str)`; it is
-/// reported alongside this change.
-///
-/// A URL that is not under the web root is refused rather than followed. Gitea supports
-/// *external* attachments whose URL points anywhere, and following one would make the server able
-/// to aim an authenticated client at a host of its choosing.
+/// A URL that is not under the web root is refused rather than followed (see
+/// [`gitea_core::http::confine()`]). Gitea supports *external* attachments whose URL points
+/// anywhere, and following one would make the server able to aim an authenticated client at a
+/// host of its choosing.
 async fn web_get(cx: &Cx, url: &str) -> Result<(String, gitea_core::http::ByteStream)> {
-    let base = cx.api.client().web_base();
-    let rest = url.strip_prefix(base).ok_or_else(|| {
-        support::usage(format!(
-            "{url} is outside {base}. Download this external attachment separately; gea will not send your token to another host."
-        ))
-    })?;
-    // The server wrote this URL. A dot segment in it would climb past the web root — on a
-    // subpath install, to another application on the host — with this instance's token.
-    gitea_core::http::encode::refuse_dots(rest.split(['?', '#']).next().unwrap_or_default())?;
-    let rest = if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
-    let req = Request::get(format!("/../..{rest}")).accept(Accept::Any);
-    cx.trace(&format!("GET {base}{rest}"));
-    let (mime, body) = cx.api.client().bytes(req).await?;
+    cx.trace(&format!("GET {}", gitea_core::http::redact::url(url)));
+    let (mime, body) = cx.api.client().web_bytes(url).await?;
     Ok((mime.as_str().to_owned(), body))
 }
 
@@ -1246,13 +1229,9 @@ mod tests {
     /// The asset download goes to the **web** root, because no API route serves the bytes.
     #[tokio::test]
     async fn an_asset_is_fetched_from_the_web_root_not_the_api() {
-        // Registered at the *unresolved* path, because `FakeTransport` matches the URL string
-        // it is handed and does no URL parsing. A real transport parses first, and dot-segment
-        // removal turns this into `/perf3ct/gea/releases/download/v1.0.0/checksums.txt` — which
-        // the itest against a real Gitea is what actually proves. See `web_get`.
         let fake = Arc::new(by_tag().on_fn(
             method!("GET"),
-            "/api/v1/../../perf3ct/gea/releases/download/v1.0.0/checksums.txt",
+            "/perf3ct/gea/releases/download/v1.0.0/checksums.txt",
             |_| Canned::new(200).with_header("content-type", "text/plain").with_body("deadbeef"),
         ));
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1275,12 +1254,8 @@ mod tests {
             .into_iter()
             .find(|c| c.path.ends_with("checksums.txt"))
             .expect("the asset request");
-        // It climbs out of `/api/v1` rather than asking the API for bytes it does not serve.
-        assert_eq!(
-            get.path, "/api/v1/../../perf3ct/gea/releases/download/v1.0.0/checksums.txt",
-            "{}",
-            get.url
-        );
+        // From the web root, rather than asking the API for bytes it does not serve.
+        assert_eq!(get.path, "/perf3ct/gea/releases/download/v1.0.0/checksums.txt", "{}", get.url);
         assert_eq!(std::fs::read(dir.path().join("checksums.txt")).unwrap(), b"deadbeef");
     }
 
@@ -1292,13 +1267,21 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let globals = GlobalOpts::default();
         let cx = cx(fake.clone(), &buf, &globals, Term::piped());
-        // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
-        let e = match web_get(&cx, "https://evil.example.net/x.tar.gz").await {
-            Err(e) => e,
-            Ok(_) => panic!("an off-instance URL must be refused"),
-        };
-        assert_eq!(e.exit_code(), 2);
-        assert!(e.to_string().contains("external attachment"), "{e}");
+        // The second shares the instance's name as a prefix: a match on text alone took it for
+        // a path on this instance.
+        for url in [
+            "https://evil.example.net/x.tar.gz",
+            "https://git.example.org.evil.example/x.tar.gz",
+            "http://git.example.org/x.tar.gz",
+        ] {
+            // `unwrap_err` would need `Debug` on a `ByteStream`, which is a trait object.
+            let e = match web_get(&cx, url).await {
+                Err(e) => e,
+                Ok(_) => panic!("an off-instance URL must be refused: {url}"),
+            };
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("is outside https://git.example.org"), "{e}");
+        }
         assert_eq!(fake.call_count(), 0, "not one byte is sent anywhere");
     }
 
