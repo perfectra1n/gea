@@ -3,13 +3,11 @@
 //! The transport sets no whole-request timeout by default (a release-asset download or a large
 //! clone can legitimately take minutes), so a server that accepts a connection and never answers
 //! would hang a caller forever. A loop with a deadline of its own (`gea notification watch`)
-//! holds a [`Bounded`] guard while it runs: every request this thread prepares meanwhile carries
-//! a timeout ([`HttpRequest::timeout`](super::transport::HttpRequest)) of at most `each`, and
-//! never reaching past `until`.
-//!
-//! The retry layer keeps to it too ([`may_retry`]): no retry waits past `until`, and a request
-//! that timed out is not repeated, so one request takes at most `each` however the retry policy
-//! is set.
+//! holds a [`Bounded`] guard while it runs. Each request this thread sends meanwhile, counted
+//! from its first attempt and with its retries included, ends within `each` and never past
+//! `until`: every attempt carries what is left of that time as its timeout
+//! ([`HttpRequest::timeout`](super::transport::HttpRequest)), and the retry layer makes a retry
+//! only when its wait and [`MIN_ATTEMPT`] still fit ([`may_retry`]).
 //!
 //! Per thread, as [`crate::error::render::spell_host_as`] is: a command runs on one thread, and
 //! the generated operations build their requests where no caller can reach them, so the bound
@@ -56,27 +54,43 @@ impl Drop for Bounded {
     }
 }
 
-/// Whether a retry that first waits `after` may be made under the bound held, if any: not when
-/// the wait would end past `until`, and not at all for a request that `timed_out`, whose bound
-/// is spent. Without a bound, the retry policy alone decides.
-pub(crate) fn may_retry(after: Duration, timed_out: bool) -> bool {
-    match BOUND.with(Cell::get) {
-        None => true,
-        Some(_) if timed_out => false,
-        Some(Bound { until: Some(until), .. }) => {
-            Instant::now().checked_add(after).is_some_and(|end| end <= until)
-        }
-        Some(Bound { until: None, .. }) => true,
+/// The least time an attempt is worth making with: a retry that would leave less than this
+/// before the bound ends is not made, and the last real answer (a 429, a 503) is returned
+/// instead of a timeout of a few milliseconds.
+pub(crate) const MIN_ATTEMPT: Duration = Duration::from_secs(2);
+
+/// When a request whose first attempt began at `started` must be done under the bound held:
+/// `started + each`, or `until` when that is sooner. `None` without a bound.
+fn end_of(started: Instant) -> Option<Instant> {
+    let b = BOUND.with(Cell::get)?;
+    // An instant the clock cannot count is never reached.
+    let own = started.checked_add(b.each);
+    match (own, b.until) {
+        (Some(own), Some(until)) => Some(own.min(until)),
+        (own, until) => own.or(until),
     }
 }
 
-/// The timeout for a request prepared now: the shorter of the one the request asked for and
-/// the bound held, if any. Past `until`, zero: the request fails at once.
-pub(crate) fn timeout_for(asked: Option<Duration>) -> Option<Duration> {
-    let bound = BOUND.with(Cell::get).map(|b| match b.until {
-        Some(until) => b.each.min(until.saturating_duration_since(Instant::now())),
-        None => b.each,
-    });
+/// Whether a retry of the request begun at `started`, waiting `after` first, may be made under
+/// the bound held: only when at least [`MIN_ATTEMPT`] is left of the request's time
+/// ([`end_of`]) once the wait is over. So one request, retries included, ends within `each` and
+/// by `until`; a timeout that used up the bound is never retried, while a short one (the
+/// connection not opening) is when there is time. Without a bound, the retry policy decides.
+pub(crate) fn may_retry(started: Instant, after: Duration) -> bool {
+    match end_of(started) {
+        None => true,
+        Some(end) => Instant::now()
+            .checked_add(after)
+            .and_then(|resumed| resumed.checked_add(MIN_ATTEMPT))
+            .is_some_and(|needed| needed <= end),
+    }
+}
+
+/// The timeout for an attempt, prepared now, of the request begun at `started`: the shorter of
+/// the one the request asked for and what is left of its time under the bound held, if any
+/// (zero once that has run out, so the attempt fails at once).
+pub(crate) fn timeout_for(started: Instant, asked: Option<Duration>) -> Option<Duration> {
+    let bound = end_of(started).map(|end| end.saturating_duration_since(Instant::now()));
     match (asked, bound) {
         (Some(asked), Some(bound)) => Some(asked.min(bound)),
         (asked, bound) => asked.or(bound),
@@ -90,36 +104,51 @@ mod tests {
     const S: fn(u64) -> Duration = Duration::from_secs;
 
     #[tokio::test(start_paused = true)]
-    async fn under_a_bound_no_retry_waits_past_until_or_repeats_a_timeout() {
-        assert!(may_retry(S(120), false), "no bound: the retry policy decides");
-        assert!(may_retry(S(1), true));
-        let _bound = bound_requests(S(30), Some(Instant::now() + S(10)));
-        assert!(may_retry(S(9), false));
-        assert!(!may_retry(S(11), false), "the wait would end past until");
-        assert!(!may_retry(Duration::ZERO, true), "a timed-out request used its bound");
-        let _no_end = bound_requests(S(30), None);
-        assert!(may_retry(S(120), false));
-        assert!(!may_retry(Duration::ZERO, true));
+    async fn each_request_has_its_own_time_and_none_runs_past_until() {
+        let t0 = Instant::now();
+        assert_eq!(timeout_for(t0, None), None, "no bound, no timeout");
+        assert_eq!(timeout_for(t0, Some(S(5))), Some(S(5)));
+        {
+            let _outer = bound_requests(S(30), Some(t0 + S(40)));
+            assert_eq!(timeout_for(t0, None), Some(S(30)));
+            assert_eq!(timeout_for(t0, Some(S(5))), Some(S(5)), "a shorter asked timeout wins");
+            tokio::time::advance(S(10)).await;
+            // A retry of the request begun at t0 gets what is left of its 30s, not 30s more.
+            assert_eq!(timeout_for(t0, None), Some(S(20)));
+            // A request begun now has its own 30s, capped by `until`.
+            assert_eq!(timeout_for(Instant::now(), None), Some(S(30)));
+            tokio::time::advance(S(15)).await;
+            assert_eq!(timeout_for(Instant::now(), None), Some(S(15)), "capped by until");
+            {
+                let _inner = bound_requests(S(2), None);
+                assert_eq!(timeout_for(Instant::now(), None), Some(S(2)));
+            }
+            assert_eq!(timeout_for(Instant::now(), None), Some(S(15)), "the outer bound is back");
+            tokio::time::advance(S(20)).await;
+            assert_eq!(timeout_for(Instant::now(), None), Some(Duration::ZERO), "past until");
+        }
+        assert_eq!(timeout_for(t0, None), None, "dropped");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_bound_caps_each_request_and_ends_at_until() {
-        assert_eq!(timeout_for(None), None, "no bound, no timeout");
-        assert_eq!(timeout_for(Some(S(5))), Some(S(5)));
-        {
-            let _outer = bound_requests(S(30), Some(Instant::now() + S(40)));
-            assert_eq!(timeout_for(None), Some(S(30)));
-            assert_eq!(timeout_for(Some(S(5))), Some(S(5)), "a shorter asked timeout wins");
-            tokio::time::advance(S(25)).await;
-            assert_eq!(timeout_for(None), Some(S(15)), "capped by the time left");
-            {
-                let _inner = bound_requests(S(2), None);
-                assert_eq!(timeout_for(None), Some(S(2)));
-            }
-            assert_eq!(timeout_for(None), Some(S(15)), "the outer bound is back");
-            tokio::time::advance(S(20)).await;
-            assert_eq!(timeout_for(None), Some(Duration::ZERO), "past until: at once");
-        }
-        assert_eq!(timeout_for(None), None, "dropped");
+    async fn a_retry_needs_its_wait_and_a_minimum_attempt_to_fit() {
+        let t0 = Instant::now();
+        assert!(may_retry(t0, S(120)), "no bound: the retry policy decides");
+        // No deadline: each request still ends within its 30s, retries included.
+        let _each = bound_requests(S(30), None);
+        assert!(!may_retry(t0, S(120)), "a Retry-After of two minutes");
+        assert!(may_retry(t0, S(28)), "28s of waiting leaves the 2s an attempt needs");
+        assert!(!may_retry(t0, S(29)), "29s would leave 1s, too little to be worth it");
+        // A connect timeout after 10s used a third of the bound: a retry still fits.
+        tokio::time::advance(S(10)).await;
+        assert!(may_retry(t0, S(1)));
+        // A timeout that used the whole bound is not retried.
+        tokio::time::advance(S(20)).await;
+        assert!(!may_retry(t0, Duration::ZERO));
+        // `until` caps it too.
+        let now = Instant::now();
+        let _until = bound_requests(S(30), Some(now + S(10)));
+        assert!(may_retry(now, S(8)));
+        assert!(!may_retry(now, S(9)), "would leave 1s before until");
     }
 }

@@ -903,8 +903,11 @@ impl Client {
     /// Send with retry, returning whatever status came back.
     async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
         let mut attempt = 1u32;
+        // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
+        // time, retries included, from here.
+        let started = tokio::time::Instant::now();
         loop {
-            let http = self.prepare(req, url)?;
+            let http = self.prepare(req, url, started)?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
             let sent =
@@ -928,7 +931,7 @@ impl Client {
                     match decision {
                         // A bound that this wait would cross ends the request with this answer.
                         retry::Decision::Retry { after, reason }
-                            if bound::may_retry(after, false) =>
+                            if bound::may_retry(started, after) =>
                         {
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
@@ -944,10 +947,9 @@ impl Client {
                         replayable,
                         retry::Jitter::sample(),
                     );
-                    let timed_out = matches!(e.kind(), ErrorKind::Timeout { .. });
                     match decision {
                         retry::Decision::Retry { after, reason }
-                            if bound::may_retry(after, timed_out) =>
+                            if bound::may_retry(started, after) =>
                         {
                             self.wait(attempt, after, reason).await;
                             attempt += 1;
@@ -1013,7 +1015,12 @@ impl Client {
     }
 
     /// Build the wire request. The **only** place headers and URLs are assembled.
-    fn prepare(&self, req: &Request, url_override: Option<&str>) -> Result<HttpRequest> {
+    fn prepare(
+        &self,
+        req: &Request,
+        url_override: Option<&str>,
+        started: tokio::time::Instant,
+    ) -> Result<HttpRequest> {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::ACCEPT, http::HeaderValue::from_str(req.accept.header())?);
 
@@ -1061,7 +1068,7 @@ impl Client {
             }
         };
 
-        let timeout = bound::timeout_for(req.timeout);
+        let timeout = bound::timeout_for(started, req.timeout);
         Ok(HttpRequest { method: req.method.clone(), url, headers, body, timeout })
     }
 

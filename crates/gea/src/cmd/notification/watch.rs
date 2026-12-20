@@ -62,10 +62,10 @@ watch stops after a minute, so a script that forgot --timeout does not hang a CI
 --timeout never cuts a check short: one that has started reads to its end and is printed, and no
 new check starts after the deadline. Each request a check sends gives up after twice --interval
 (at least 30s), retries included, and no later than 10s past --timeout; one that gives up fails
-its check. The watch then exits 0 if its last check answered. If the
-latest checks were failing (an outage still under way), it exits with that failure's code (6
-network, 7 server error, ...). If no check answered at all, it exits 8 (still pending) and names
-the same watch to start over.
+its check, with the last answer it had (a 429, a 503) when it had one. The watch then exits 0 if
+its last check answered. If the latest checks were failing (an outage still under way), it exits
+with that failure's code (6 network, 7 server error, ...). If no check answered at all, it exits
+8 (still pending) and names the same watch to start over.
 
   gea notification watch
   gea notification watch --type pull -R owner/repo
@@ -862,6 +862,46 @@ mod tests {
         let e = result.expect_err("the latest check failed");
         assert!(matches!(e.kind(), ErrorKind::RateLimited { .. }), "{e:?}");
         assert!(buf.text().starts_with("1\t"), "the first check was printed");
+    }
+
+    /// Bug this prevents: with no deadline (`--timeout 0`), nothing bounded a request's retries,
+    /// so one `Retry-After: 120` held a check for two minutes though the help says each request
+    /// gives up after its bound, retries included. The rate-limited check fails at once; the
+    /// next, five seconds later, ends the watch with its own (non-transient) answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_wait_cannot_stretch_a_request_past_its_bound_without_a_deadline() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        // The capability probe answered, so the default policy has no reason to wait on it.
+        let fake =
+            t::on(fake, "GET", "/api/v1/version", Canned::json(200, r#"{"version":"1.24.0"}"#));
+        let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/notifications", move |_| match counter
+            .fetch_add(1, Ordering::SeqCst)
+        {
+            0 => Canned::json(429, r#"{"message":"slow down"}"#).with_header("retry-after", "120"),
+            _ => Canned::json(404, r#"{"message":"gone"}"#),
+        }));
+        let client = gitea_core::http::Client::builder(t::BASE, gitea_core::http::Auth::token("t"))
+            .transport(fake)
+            .retry(gitea_core::http::RetryPolicy::default())
+            .probe_404(false)
+            .build()
+            .expect("a client");
+        let globals = GlobalOpts::default();
+        let table = FieldTable::Model(gitea_client::fields::FIELDS_NOTIFICATION_THREAD);
+        let (mut emit, _buf) = t::buffered(&globals, table, &Term::piped());
+        let started = Instant::now();
+        let result = watch(&mut emit, &globals, &Api::new(client), &args("0")).await;
+        let took = started.elapsed();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the 429 was not retried: {result:?}");
+        assert_eq!(result.expect_err("the second check is refused").exit_code(), 5);
+        assert_eq!(took, Duration::from_secs(5), "no two-minute wait");
     }
 
     /// A check is due an interval after the last one, and none is started once that is past the
