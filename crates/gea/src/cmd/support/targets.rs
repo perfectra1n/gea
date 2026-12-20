@@ -7,8 +7,11 @@
 //!    When any check fails, nothing is written and every failed check is reported together.
 //! 2. **Confirm once** ([`Plan::confirm`]), naming each target, rather than asking three times.
 //! 3. **Act on each in order** ([`Plan::run`]). A failure is reported on stderr as it happens and
-//!    the rest still run, because they were all checked and each is independent. A write that a
-//!    dry run withheld counts as done: it is what the preview asked for.
+//!    the rest still run, because they were all checked and each is independent. A failure every
+//!    later target would meet too ([`Error::stops_a_batch`]: the token refused, the instance not
+//!    reached) stops the batch instead: what was done is printed, what was not tried is said, and
+//!    that error is the command's answer, under its own exit code.
+//!    A write that a dry run withheld counts as done: it is what the preview asked for.
 //! 4. **Print one document**: under `--json`, `--jq`, `--template` or `--csv`, what each target
 //!    printed is printed once the last is done, as **one array**, in order, through the same
 //!    pipeline (`--jq '.[].number'` sees the array). A script reads one JSON document, as it does
@@ -138,11 +141,24 @@ impl<T> Plan<T> {
         }
         let holding = held::hold();
         let mut failed = Vec::new();
-        for Target { label, value } in targets {
+        while let Some(Target { label, value }) = targets.next() {
             match act(value).await {
                 Ok(()) => {}
                 // What the preview asked for; the dry-run report lists it.
                 Err(e) if gitea_core::dry_run::withheld(&e) => {}
+                // Every target after it would meet it too: what was done is printed, what was not
+                // tried is said, and it is the command's answer.
+                Err(e) if e.stops_a_batch() => {
+                    holding.print()?;
+                    let rest: Vec<String> = targets.map(|t| t.label).collect();
+                    if !rest.is_empty() {
+                        report(&format!(
+                            "not tried: {}, which would fail the same way as {label}",
+                            rest.join(", ")
+                        ));
+                    }
+                    return Err(e);
+                }
                 Err(e) => {
                     report(&format!("failed: {label}: {e}"));
                     failed.push((label, StepFailure::from(&e)));
@@ -428,6 +444,38 @@ mod tests {
         assert_eq!(buf.text(), "", "nothing was deleted, so nothing says it was");
         assert!(deletes(&fake).is_empty(), "a dry run sends no write");
         assert_eq!(log.entries().len(), 3, "every target's write is in the preview");
+    }
+
+    /// Bug this prevents: a refused token or a dead connection on the second of three targets
+    /// sending the third anyway, to fail the same way, and the command exiting 1 instead of the
+    /// 4 a script reads as "log in again". The batch stops there, after printing what was done
+    /// and saying what failed before and what was not tried, and its answer is that error.
+    #[tokio::test]
+    async fn a_failure_every_target_would_meet_stops_the_rest() {
+        let mut fake = testing::transport();
+        for n in 1..=4 {
+            let path = format!("{ISSUE}/{n}");
+            let delete = match n {
+                1 => Canned::json(403, r#"{"message":"you may not delete this issue"}"#),
+                3 => Canned::json(401, r#"{"message":"token is required"}"#),
+                _ => testing::empty(),
+            };
+            fake = testing::on(testing::on(fake, "GET", &path, issue(n)), "DELETE", &path, delete);
+        }
+        let fake = Arc::new(fake);
+        let api = testing::api(fake.clone());
+        let (mut emit, buf) =
+            testing::buffered(&GlobalOpts::default(), FieldTable::Ignored, &testing::term());
+        let (result, lines) = delete(&api, &numbers(&[1, 2, 3, 4]), &mut emit).await;
+
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 4, "{e:?}");
+        assert!(matches!(e.kind(), ErrorKind::TokenRejected { .. }), "{e:?}");
+        assert_eq!(deletes(&fake).len(), 3, "4 is not sent: {:?}", deletes(&fake));
+        assert_eq!(buf.text(), "Deleted issue #2 (issue 2)\n");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("failed: 1: "), "{lines:?}");
+        assert_eq!(lines[1], "not tried: 4, which would fail the same way as 3");
     }
 
     /// Bug this prevents: `label delete bug Bug` or `issue delete 1 '#1'` deleting once and then

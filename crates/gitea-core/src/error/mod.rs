@@ -116,6 +116,12 @@ impl Error {
     pub fn exit_code(&self) -> i32 {
         self.kind.exit_code()
     }
+
+    /// Whether a command acting on several things in turn should stop at this error rather
+    /// than go on to the next: see [`ErrorKind::stops_a_batch`].
+    pub fn stops_a_batch(&self) -> bool {
+        self.kind.stops_a_batch()
+    }
 }
 
 impl From<ErrorKind> for Error {
@@ -1472,6 +1478,91 @@ impl ErrorKind {
         }
     }
 
+    /// Whether every later request of a batch would meet this error too, so a command acting on
+    /// several things in turn (several targets, several runs to rerun) stops here instead of
+    /// sending the rest: the credential refused or short of a scope, the instance not reached,
+    /// the rate limit, a credential store or session that needs attention, Ctrl-C.
+    ///
+    /// The rest is about the one thing the request named (it is not there, it is in a state
+    /// that refuses this, the server would not let the caller change *it*, the server failed
+    /// answering it), so the next thing may fare better. The one definition both the target
+    /// executor and `gea ci rerun` stop by.
+    pub fn stops_a_batch(&self) -> bool {
+        use ErrorKind::*;
+        match self {
+            // The credential, or the way to get one: the same for every request.
+            NotAuthenticated { .. }
+            | TokenRejected { .. }
+            | InsufficientScope { .. }
+            | TwoFactorRequired { .. }
+            | NoHostConfigured
+            | UnknownHost { .. }
+            | OauthNotSupported { .. }
+            | OauthAuthorizationDenied { .. }
+            | OauthStateMismatch { .. }
+            | OauthCallbackUnavailable { .. }
+            | OauthTokenExchangeFailed { .. }
+            | OauthRefreshFailed { .. }
+            | OauthEntropyUnavailable { .. }
+            | WebSessionMissing { .. }
+            | WebSessionExpired { .. }
+            | WebLoginFailed { .. }
+            | WebAuthnRequired { .. }
+            | KeyringUnavailable { .. }
+            | CredFilePermissions { .. } => true,
+            // The instance not reached, or reached in a way gea refuses.
+            Dns { .. }
+            | Connect { .. }
+            | Tls { .. }
+            | Timeout { .. }
+            | Proxy { .. }
+            | TlsVerificationDisabled
+            | InsecureRedirectRefused { .. }
+            | RedirectRefused { .. }
+            | RateLimited { .. } => true,
+            // A status the classifier did not name, read the same way.
+            UnexpectedStatus { status, .. } => matches!(status, 401 | 407 | 429),
+            Cancelled => true,
+            // About the one thing the request named, or not a request's answer at all.
+            RepoNotFound { .. }
+            | ResourceNotFound { .. }
+            | RouteNotFound { .. }
+            | Conflict { .. }
+            | Validation { .. }
+            | QuotaExceeded { .. }
+            | Archived { .. }
+            | StateConflict { .. }
+            | Forbidden { .. }
+            | ServerError { .. }
+            | PaginationDidNotTerminate { .. }
+            | Decode { .. }
+            | Io(_)
+            | ChecksPending { .. }
+            | ChecksFailed { .. }
+            | RunFailed { .. }
+            | CiFailed { .. }
+            | CiPending { .. }
+            | CiNoRuns { .. }
+            | StillPending { .. }
+            | NotAGitRepo
+            | RepoNotResolved { .. }
+            | AmbiguousRemote { .. }
+            | RemoteHostUnknown { .. }
+            | Usage(_)
+            | UnknownJsonField { .. }
+            | JqCompile { .. }
+            | Template { .. }
+            | GitFailed { .. }
+            | AgitRefused { .. }
+            | UpdateAvailable { .. }
+            | Upgrade(_)
+            | TargetsFailed { .. }
+            | PartlyDone { .. }
+            | Warning { .. }
+            | DryRunWithheld { .. } => false,
+        }
+    }
+
     /// Whether retrying this request could plausibly succeed. Note that this says nothing
     /// about whether it is *safe* to retry — see `http::retry`, which additionally refuses
     /// to retry POST and PATCH regardless of what this returns.
@@ -1827,6 +1918,47 @@ mod tests {
         }
         assert_eq!(failed(TargetsPhase::Check, &[2, 2]), 2, "nothing changed: a usage refusal");
         assert_eq!(failed(TargetsPhase::Act, &[2, 2]), 1, "the rest are done: never usage");
+    }
+
+    /// What stops a batch is what every later target would meet too: the credential refused or
+    /// short of a scope, the instance not reached, the rate limit. A refusal of one target (not
+    /// found, a conflict, a 403 about that object, a server error answering it) does not.
+    #[test]
+    fn a_batch_stops_on_what_every_target_would_meet() {
+        let host = || "git.example.org".to_owned();
+        let stops = [
+            ErrorKind::TokenRejected { host: host(), login: None, settings_url: String::new() },
+            ErrorKind::InsufficientScope {
+                host: host(),
+                needed: vec!["write:issue".into()],
+                have: None,
+                settings_url: String::new(),
+            },
+            ErrorKind::Dns { host: host() },
+            ErrorKind::Connect {
+                host: host(),
+                port: 443,
+                cause: "refused".into(),
+                scheme: "https".into(),
+            },
+            ErrorKind::RateLimited { host: host(), retry_after: None },
+            ErrorKind::UnexpectedStatus { status: 401, body_excerpt: String::new() },
+            ErrorKind::Cancelled,
+        ];
+        for kind in stops {
+            assert!(Error::new(kind).stops_a_batch(), "should stop");
+        }
+        let goes_on = [
+            ErrorKind::Conflict { server_message: String::new() },
+            ErrorKind::Forbidden { server_message: "you may not delete this issue".into() },
+            ErrorKind::ServerError { status: 500, server_message: String::new() },
+            ErrorKind::UnexpectedStatus { status: 410, body_excerpt: String::new() },
+            ErrorKind::Usage("x".into()),
+        ];
+        for kind in goes_on {
+            let name = format!("{kind:?}");
+            assert!(!Error::new(kind).stops_a_batch(), "{name} should not stop");
+        }
     }
 
     #[test]

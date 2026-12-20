@@ -1129,17 +1129,15 @@ fn ci_status_advice_explains_a_run_it_cannot_read_instead_of_a_rerun() {
     assert!(flat.contains(&crate::args::actions::unreadable_reason("stale")), "{out}");
 }
 
-/// Bug this prevents: a refused token, a missing permission or a dead connection on the first
-/// rerun reported once per failed run, each request sent anyway against a server that had already
-/// said no to all of them. Only the server refusing that one run moves the loop on to the next;
-/// an auth or transport failure is the command's answer at once.
+/// Bug this prevents: a refused token or a rate limit on the first rerun reported once per
+/// failed run, each request sent anyway against a server that had already said no to all of
+/// them. What every run would meet alike (`Error::stops_a_batch`) is the command's answer at
+/// once; the server refusing that one run moves the loop on to the next.
 #[tokio::test]
 async fn an_auth_failure_stops_the_reruns_at_once() {
-    for (status, body) in [
-        (401, r#"{"message":"token is required"}"#),
-        (403, r#"{"message":"forbidden"}"#),
-        (500, "{}"),
-    ] {
+    for (status, body) in
+        [(401, r#"{"message":"token is required"}"#), (429, r#"{"message":"slow down"}"#)]
+    {
         let fake = on(
             testing::transport(),
             "POST",

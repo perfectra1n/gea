@@ -476,8 +476,8 @@ async fn rerun(
 pub(crate) struct Reruns {
     /// The runs whose failed jobs were rerun.
     pub reran: usize,
-    /// What stopped the loop: a failure no other run would fare better against (a token
-    /// refused, a permission missing, the connection gone), after the reruns before it.
+    /// What stopped the loop: a failure no other run would fare better against
+    /// ([`Error::stops_a_batch`]), after the reruns before it.
     stopped: Option<Error>,
     /// How many failed runs were tried.
     tried: usize,
@@ -541,11 +541,11 @@ impl Reruns {
 /// is still going is not touched: rerunning a green workflow is not what "rerun CI" means, and
 /// Gitea refuses one that has not finished. Nor is one whose conclusion cannot be read: it
 /// counts as failed for the exit code, but there is no failed job in it to rerun, so it is
-/// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A rerun the
-/// server refuses for that run alone ([`refuses_only_this_run`]) is said and the next run is
-/// tried, so one refusal does not leave the rest unrerun; any other failure — a token refused, a
-/// permission missing, the connection gone — would fail every run alike, so it stops the loop
-/// and is [`Reruns::into_result`]'s answer, with the reruns before it still counted.
+/// skipped with [`unreadable_reason`] said and kept for [`Reruns::into_result`]. A failure that
+/// every run would meet alike ([`Error::stops_a_batch`]: a token refused or short of a scope,
+/// the connection gone, the rate limit) stops the loop and is [`Reruns::into_result`]'s answer,
+/// with the reruns before it still counted; any other refusal is about that run, so it is said
+/// and the next run is tried, and one refusal does not leave the rest unrerun.
 pub(crate) async fn rerun_failed(
     api: &Api,
     slug: &RepoSlug,
@@ -580,7 +580,7 @@ pub(crate) async fn rerun_failed(
             Err(e) if gitea_core::dry_run::withheld(&e) => {
                 reruns.withheld = reruns.withheld.or(Some(e));
             }
-            Err(e) if !refuses_only_this_run(&e) => {
+            Err(e) if e.stops_a_batch() => {
                 reruns.stopped = Some(e);
                 break;
             }
@@ -595,24 +595,6 @@ pub(crate) async fn rerun_failed(
         }
     }
     reruns
-}
-
-/// Whether `e` is the server refusing to rerun one run — it is not in a state to rerun, it is
-/// gone, the request about it was invalid — rather than refusing the caller or not being reached,
-/// which no other run would fare better against.
-fn refuses_only_this_run(e: &Error) -> bool {
-    match e.kind() {
-        ErrorKind::Conflict { .. }
-        | ErrorKind::StateConflict { .. }
-        | ErrorKind::Validation { .. }
-        | ErrorKind::ResourceNotFound { .. } => true,
-        ErrorKind::UnexpectedStatus { status, .. } => {
-            (400..500).contains(status) && !matches!(status, 401 | 403 | 407 | 429)
-        }
-        // Authentication and permission, transport, rate limits, the server failing, and
-        // anything a rerun's answer cannot otherwise be: the same for every run.
-        _ => false,
-    }
 }
 
 #[cfg(test)]
