@@ -1037,6 +1037,12 @@ pub fn ci_command(
     command_with(&format!("ci {verb}"), &operands, host, repo)
 }
 
+/// The command that shows `subject`'s checks again, with its operand quoted.
+fn recheck(subject: &CheckSubject, host: Option<&str>, repo: Option<&RepoSlug>) -> Command {
+    let (words, operand) = subject.recheck();
+    command_with(words, &[operand], host, repo)
+}
+
 /// [`command`] on the instance the command ran against ([`RequestCtx::instance`]), or on
 /// `fallback` — the host the error itself names — until that is known.
 fn here(ctx: &RequestCtx, fallback: Option<&str>, words: &str, repo: Option<&RepoSlug>) -> String {
@@ -2108,7 +2114,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .todo(Line::text(
                     "wait for the pending checks to finish.",
                 ))
-                .todo(Line::step(1, command(&subject.recheck(), host, slug)).and_text("  (run it again in a minute)"));
+                .todo(Line::step(1, recheck(subject, host, slug)).and_text("  (run it again in a minute)"));
             // Only a pull request has a merge to automate.
             let a = match subject {
                 CheckSubject::PullRequest { index } => a.todo(
@@ -2158,7 +2164,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             // `pr checks --web` opens the checks; a commit's page has no checks tab to open.
             let a = match subject {
                 CheckSubject::PullRequest { .. } => a.todo(
-                    Line::step(2, command_with(&subject.recheck(), &[], host, slug).flag("--web"))
+                    Line::step(2, recheck(subject, host, slug).flag("--web"))
                         .and_text("  (the same checks in a browser)"),
                 ),
                 CheckSubject::Commit { .. } => a,

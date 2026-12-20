@@ -92,7 +92,7 @@ pub async fn create(
                 e.with_hint(format!(
                     "{} already exists: `{}`",
                     a.branch,
-                    ctx.command(&format!("branch view {}", shell_word(a.branch.as_str())))
+                    ctx.command_with("branch view", &[a.branch.as_str()])
                 ))
             } else {
                 e

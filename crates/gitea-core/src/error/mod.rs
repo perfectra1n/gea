@@ -496,15 +496,14 @@ impl CheckSubject {
         }
     }
 
-    /// The words of the command that shows these checks again, after `gea` and before the
-    /// `--host`/`-R` that [`command`](crate::error::render::command) adds. A revision is quoted
-    /// where a shell would split or expand it: a ref name may hold `$`, `(` or `;`.
-    pub fn recheck(&self) -> String {
+    /// The command that shows these checks again, after `gea` and before the `--host`/`-R` that
+    /// [`command_with`](crate::error::render::command_with) adds: its words and its operand. The
+    /// operand is quoted there, where a shell would split or expand it: a ref name may hold
+    /// `$`, `(` or `;`.
+    pub fn recheck(&self) -> (&'static str, &str) {
         match self {
-            Self::PullRequest { index } => format!("pr checks {index}"),
-            Self::Commit { rev, .. } => {
-                format!("commit status {}", crate::dry_run::shell_word(rev))
-            }
+            Self::PullRequest { index } => ("pr checks", index),
+            Self::Commit { rev, .. } => ("commit status", rev),
         }
     }
 }
@@ -1808,9 +1807,13 @@ mod tests {
         let sha: crate::types::CommitSha =
             "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed".parse().expect("a full id");
         let subject = CheckSubject::Commit { rev: "fix$(touch x)".into(), sha: sha.clone() };
-        assert_eq!(subject.recheck(), "commit status 'fix$(touch x)'");
+        let (words, rev) = subject.recheck();
+        let cmd = crate::error::render::command_with(words, &[rev], None, None);
+        assert_eq!(cmd.to_string(), "gea commit status 'fix$(touch x)'");
         let plain = CheckSubject::Commit { rev: "main".into(), sha };
-        assert_eq!(plain.recheck(), "commit status main");
+        let (words, rev) = plain.recheck();
+        let cmd = crate::error::render::command_with(words, &[rev], None, None);
+        assert_eq!(cmd.to_string(), "gea commit status main");
     }
 
     /// Matches `gh pr checks`, and the overlap with `RateLimited` is the documented intent —

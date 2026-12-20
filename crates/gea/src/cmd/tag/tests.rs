@@ -116,7 +116,7 @@ fn delete_with_a_release_hints_release_delete() {
     let text = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        joined.contains("gea release delete v2 --cleanup-tag --host forge.test -R o/r"),
+        joined.contains("gea release delete v2 --host forge.test -R o/r --cleanup-tag"),
         "{text}"
     );
     assert!(text.contains("tag is used by a release"), "the server's words stay: {text}");

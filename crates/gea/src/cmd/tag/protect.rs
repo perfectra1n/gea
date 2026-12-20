@@ -8,7 +8,6 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{CreateTagProtectionOption, EditTagProtectionOption, TagProtection};
@@ -127,7 +126,7 @@ pub async fn protect(
                     Some(_) => format!(
                         "that would leave nobody allowed, which blocks every tag matching \
                          {pattern}; `{}` removes the rule instead",
-                        ctx.command(&format!("tag unprotect {}", shell_word(pattern.as_str())))
+                        ctx.command_with("tag unprotect", &[pattern.as_str()])
                     ),
                 }));
             }

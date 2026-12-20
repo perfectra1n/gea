@@ -17,7 +17,6 @@ mod tests;
 
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::fields;
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
 
 use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
@@ -129,7 +128,7 @@ pub(crate) fn protection_hint(
     if !b.protected || rule.is_empty() {
         return None;
     }
-    let unprotect = ctx.command(&format!("branch unprotect {}", shell_word(rule)));
+    let unprotect = ctx.command_with("branch unprotect", &[rule]);
     let hint = if crate::cmd::protection::RulePattern::is_exactly(rule, &b.name) {
         format!("{} is protected: `{unprotect}`", b.name)
     } else {

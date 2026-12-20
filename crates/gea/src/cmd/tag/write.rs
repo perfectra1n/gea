@@ -1,7 +1,6 @@
 //! `gea tag create` and `gea tag delete`.
 
 use clap::Args as ClapArgs;
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::{ErrorKind, Resource, Result};
 use gitea_model::CreateTagOption;
 
@@ -85,7 +84,7 @@ pub async fn create(
             e.with_hint(format!(
                 "{} already exists: `{}`",
                 a.tag,
-                ctx.command(&format!("tag view {}", shell_word(a.tag.as_str())))
+                ctx.command_with("tag view", &[a.tag.as_str()])
             ))
         } else {
             e
@@ -124,7 +123,7 @@ pub async fn delete(
                 let hint = format!(
                     "a release uses {}: `{}` deletes both",
                     t.name,
-                    ctx.command(&format!("release delete {} --cleanup-tag", shell_word(&t.name)))
+                    ctx.command_with("release delete", &[&t.name]).flag("--cleanup-tag")
                 );
                 e.with_hint(hint)
             } else if matches!(kind, ErrorKind::Validation { .. } | ErrorKind::StateConflict { .. })
