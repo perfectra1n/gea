@@ -100,8 +100,13 @@ enum Frag {
 
 /// The body of a numbered step: a command, which is what a step is unless it says otherwise,
 /// or prose for a step no command performs.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Cmd(String),
+    /// A `gea api` command for the failed request, built by [`api_words`]. Its path carries the
+    /// request's query with any secret in it masked, so a [`Line`] holding one shows
+    /// [`masked_note`] under the remedy whenever the mask is in it.
+    Api(String),
     Prose(String),
 }
 
@@ -122,6 +127,7 @@ impl Step {
     fn with_flags(self, flags: &str) -> Self {
         match self {
             Step::Cmd(c) => Step::Cmd(format!("{c} {flags}")),
+            Step::Api(c) => Step::Api(format!("{c} {flags}")),
             prose @ Step::Prose(_) => prose,
         }
     }
@@ -132,25 +138,38 @@ struct Line {
     frags: Vec<Frag>,
     /// Extra indent, for continuation lines under a numbered bullet.
     hang: usize,
+    /// Whether a [`Step::Api`] in this line shows a masked value, which [`Advice::todo`]
+    /// answers with [`masked_note`].
+    masked: bool,
 }
 
 impl Line {
     fn text(s: impl Into<String>) -> Self {
-        Self { frags: vec![Frag::Plain(s.into())], hang: 0 }
+        Self { frags: vec![Frag::Plain(s.into())], hang: 0, masked: false }
     }
 
     /// A numbered bullet whose body is a command, `1. gea auth login --host x`, or where no
     /// command applies, what to do instead.
     fn step(n: usize, body: impl Into<Step>) -> Self {
-        let body = match body.into() {
-            Step::Cmd(c) => Frag::Cmd(c),
-            Step::Prose(p) => Frag::Plain(p),
-        };
-        Self { frags: vec![Frag::Plain(format!("{n}. ")), body], hang: 0 }
+        Line::text(format!("{n}. ")).and_step(body.into())
     }
 
     fn note(s: impl Into<String>) -> Self {
-        Self { frags: vec![Frag::Plain(format!("note: {}", s.into()))], hang: 6 }
+        Self { frags: vec![Frag::Plain(format!("note: {}", s.into()))], hang: 6, masked: false }
+    }
+
+    /// `step` appended: a command, or prose. The one place a [`Step::Api`] becomes text, so
+    /// the one place that notices a mask in it.
+    fn and_step(mut self, step: Step) -> Self {
+        match step {
+            Step::Cmd(c) => self.frags.push(Frag::Cmd(c)),
+            Step::Api(c) => {
+                self.masked |= c.contains(crate::http::redact::MASK);
+                self.frags.push(Frag::Cmd(c));
+            }
+            Step::Prose(p) => self.frags.push(Frag::Plain(p)),
+        }
+        self
     }
 
     fn and_text(mut self, s: impl Into<String>) -> Self {
@@ -250,11 +269,14 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
 struct Advice {
     facts: Vec<(String, String)>,
     todo: Vec<Line>,
+    /// [`masked_note`], once a line of `todo` shows a masked value in a `gea api` command:
+    /// rendered after every other line, once however many lines show one.
+    mask_note: Option<Line>,
 }
 
 impl Advice {
     fn new() -> Self {
-        Self { facts: Vec::new(), todo: Vec::new() }
+        Self { facts: Vec::new(), todo: Vec::new(), mask_note: None }
     }
 
     fn fact(mut self, key: &str, value: impl Into<String>) -> Self {
@@ -272,9 +294,20 @@ impl Advice {
         self
     }
 
+    /// A line of the remedy. One that shows a masked value in a `gea api` command (see
+    /// [`Step::Api`]) brings [`masked_note`] with it, so no remedy can show the mask without
+    /// saying it is not the value to send.
     fn todo(mut self, line: Line) -> Self {
+        if line.masked && self.mask_note.is_none() {
+            self.mask_note = Some(masked_note());
+        }
         self.todo.push(line);
         self
+    }
+
+    /// Every line of the remedy, in the order it is rendered.
+    fn lines(&self) -> impl Iterator<Item = &Line> {
+        self.todo.iter().chain(&self.mask_note)
     }
 }
 
@@ -538,7 +571,7 @@ pub fn render(err: &Error, color: Color) -> String {
     if let Some(request) = request_line(&err.ctx) {
         facts.push(("request".to_owned(), request));
     }
-    facts.extend(advice.facts);
+    facts.extend(std::mem::take(&mut advice.facts));
     if let Some(source) = token_source_line(&err.ctx) {
         // Placed last, because it is context for the *credential* rather than for the failure,
         // and only shown for failures where the credential is implicated.
@@ -567,7 +600,7 @@ pub fn render(err: &Error, color: Color) -> String {
     if !advice.todo.is_empty() {
         out.push_str("\n\n");
         let _ = writeln!(out, "{}", color.paint("what to do:", bold()));
-        for line in &advice.todo {
+        for line in advice.lines() {
             let pad = " ".repeat(2 + line.hang);
             for (i, part) in line.lines(color).into_iter().enumerate() {
                 if i == 0 {
@@ -658,7 +691,7 @@ fn api_command(ctx: &RequestCtx) -> Step {
         return Step::Prose("check the resource in the web interface".to_owned());
     };
     match read_back(ctx.method.as_deref(), rel) {
-        ReadBack::Path(rel) => Step::Cmd(api_words(ctx, &rel, None)),
+        ReadBack::Path(rel) => Step::Api(api_words(ctx, &rel, None)),
         ReadBack::Unreadable => Step::Prose("check the resource the request acted on".to_owned()),
     }
 }
@@ -666,8 +699,8 @@ fn api_command(ctx: &RequestCtx) -> Step {
 /// `gea api <path>` for the failed request's path, on the instance it ran against; `None` when
 /// the error names no request, or a request `gea api` cannot send (one on the web root), and
 /// then a remedy has no command step for it rather than one about something else.
-fn api_request(ctx: &RequestCtx) -> Option<String> {
-    Some(api_words(ctx, api_rel(ctx.path.as_deref()?)?, None))
+fn api_request(ctx: &RequestCtx) -> Option<Step> {
+    Some(Step::Api(api_words(ctx, api_rel(ctx.path.as_deref()?)?, None)))
 }
 
 /// A request path relative to `/api/v1/`, as `gea api` takes it; `None` for a path that is not
@@ -1850,18 +1883,14 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 ));
             let report = "report unexpected pagination behavior to the server or proxy administrator";
             let a = match api_request(ctx) {
-                Some(cmd) => {
-                    let masked = cmd.contains(crate::http::redact::MASK);
-                    let a = a
-                        .todo(Line::text("1. inspect the response headers: ").and_cmd(format!("{cmd} -i")).hang(3))
-                        .todo(
-                            Line::text("2. request a limited number of items: ")
-                                .and_cmd(format!("{cmd} --paginate --limit 500"))
-                                .hang(3),
-                        )
-                        .todo(Line::text(format!("3. {report}")));
-                    if masked { a.todo(masked_note()) } else { a }
-                }
+                Some(cmd) => a
+                    .todo(Line::text("1. inspect the response headers: ").and_step(cmd.clone().with_flags("-i")).hang(3))
+                    .todo(
+                        Line::text("2. request a limited number of items: ")
+                            .and_step(cmd.with_flags("--paginate --limit 500"))
+                            .hang(3),
+                    )
+                    .todo(Line::text(format!("3. {report}"))),
                 None => a
                     .todo(Line::text("1. run the command again with --limit, to cap how many items it fetches"))
                     .todo(Line::text(format!("2. {report}"))),
@@ -4443,13 +4472,15 @@ mod tests {
             ..ctx
         };
         assert_eq!(
-            api_request(&ctx).unwrap_or_default(),
-            "gea api 'repos/o/r/issues?state=all&page=2' --host 'bücher.example:3000'"
+            api_request(&ctx),
+            Some(Step::Api(
+                "gea api 'repos/o/r/issues?state=all&page=2' --host 'bücher.example:3000'".into()
+            ))
         );
         // Not known yet: as it was.
         assert_eq!(
-            api_request(&RequestCtx { instance: None, ..ctx }).unwrap_or_default(),
-            "gea api 'repos/o/r/issues?state=all&page=2'"
+            api_request(&RequestCtx { instance: None, ..ctx }),
+            Some(Step::Api("gea api 'repos/o/r/issues?state=all&page=2'".into()))
         );
     }
 
@@ -4577,6 +4608,50 @@ mod tests {
         );
         assert!(text.contains("    name=ci^[[2J^Jx^?\\u{9b}\n"), "{text:?}");
         assert!(!text.contains('\u{1b}') && !text.contains('\u{9b}'), "{text:?}");
+    }
+
+    /// Bug this prevents: a remedy step reading the failed request back as
+    /// `gea api 'repos/o/r/issues?token=<redacted>'` with nothing to say the masked value is not
+    /// the one to send. The note comes with the step, so no variant can show the mask without it.
+    #[test]
+    fn every_remedy_step_that_shows_a_masked_value_says_so() {
+        use crate::http::redact::MASK;
+        let note = format!("{MASK}, the real value is not shown here");
+        for method in ["GET", "POST", "PATCH", "DELETE"] {
+            let ctx = RequestCtx {
+                method: Some(method.into()),
+                path: Some(format!("/api/v1/repos/o/r/issues?state=open&token={MASK}")),
+                ..ctx()
+            };
+            let mut masked = Vec::new();
+            for kind in all_variants() {
+                let name = variant_name(&kind);
+                // A `gea api` command is the one built from the request, whose path is where the
+                // mask comes from; a saved host name with credentials in it is masked too, and
+                // its remedy says what to do with that itself.
+                let shows_mask = commands(&advise(&kind, &ctx))
+                    .iter()
+                    .any(|c| c.starts_with("gea api ") && c.contains(MASK));
+                let err = Error { kind: Box::new(kind), ctx: Box::new(ctx.clone()) };
+                let text = render(&err, Color::Never);
+                if shows_mask {
+                    masked.push(name);
+                    assert_eq!(text.matches(&note).count(), 1, "{method} {name}: {text}");
+                }
+            }
+            if method == "GET" {
+                for name in [
+                    "Conflict",
+                    "StateConflict",
+                    "UnexpectedStatus",
+                    "Decode",
+                    "PaginationDidNotTerminate",
+                    "Cancelled",
+                ] {
+                    assert!(masked.contains(&name), "{name} no longer reads the request back");
+                }
+            }
+        }
     }
 
     /// Bug this prevents: a listing that never ended advising `gea api 'repos/o/r/x?token=<redacted>'`
