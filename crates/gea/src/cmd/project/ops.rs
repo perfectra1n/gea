@@ -583,10 +583,14 @@ impl IssueBoards {
             Some(hit) => Ok(hit),
             None => {
                 let unread = self.unread();
+                let host = crate::session::instance();
+                let list = |repo| command_with("project list", &[], host.as_deref(), repo);
                 let mut message = format!(
-                    "neither {slug} nor {} has a board called {title:?}; `gea project list` \
-                     lists them",
-                    slug.owner
+                    "neither {slug} nor {} has a board called {title:?}; `{}` and `{}` list \
+                     them",
+                    slug.owner,
+                    list(Some(slug)),
+                    list(None).flag_value("--owner", &slug.owner),
                 );
                 if !unread.is_empty() {
                     message.push_str(&format!(" ({})", unread.join("; ")));
