@@ -1873,7 +1873,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("2. request a limited number of items: ")
-                    .and_cmd(format!("{} --limit 500", api_request(ctx, None)))
+                    .and_cmd(format!("{} --paginate --limit 500", api_request(ctx, None)))
                     .hang(3),
             )
             .todo(Line::text("3. report unexpected pagination behavior to the server or proxy administrator"))
@@ -4384,6 +4384,26 @@ mod tests {
             api_resend(&RequestCtx { instance: None, ..ctx }),
             "gea api 'repos/o/r/issues?state=all&page=2'"
         );
+    }
+
+    /// Bug this prevents: "request a limited number of items" advising `gea api <path> --limit
+    /// 500`, which reads one page whatever `--limit` says: `--limit` caps what `--paginate`
+    /// fetches, and without it there are no further pages to cap.
+    #[test]
+    fn a_runaway_listing_is_capped_with_paginate() {
+        let ctx = RequestCtx {
+            method: Some("GET".into()),
+            path: Some("/api/v1/repos/o/r/issues".into()),
+            ..RequestCtx::default()
+        };
+        let text = render(
+            &Error {
+                kind: Box::new(ErrorKind::PaginationDidNotTerminate { pages: 1000, items: 50000 }),
+                ctx: Box::new(ctx),
+            },
+            Color::Never,
+        );
+        assert!(text.contains("gea api repos/o/r/issues --paginate --limit 500\n"), "{text}");
     }
 
     /// Bug this prevents: a dry run's "this step on its own" naming `gea api -X POST <path>`
