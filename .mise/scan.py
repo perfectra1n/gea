@@ -795,7 +795,8 @@ def _enclosing_open(s: str, i: int) -> int:
 
 def _is_pattern(s: str, m) -> bool:
     """Is the `Variant(` at `m` a pattern -- a match arm, an or-pattern, or a
-    `let .. else`, alone or inside a tuple pattern (`(Variant(m), None) =>`) --
+    `let .. else`, alone or inside a tuple pattern (`(Variant(m), None) =>`) or
+    another variant's (`Some(Variant(m)) =>`, `let Err(Variant(_)) = ..`) --
     rather than a construction? Reading a usage error's message back is not
     building a second one."""
     start, close = m.start(), _matching(s, m.end() - 1)
@@ -810,12 +811,24 @@ def _is_pattern(s: str, m) -> bool:
         if not re.match(r"\s*[,)]", after):
             return False
         start = _enclosing_open(s, start)
-        # A call's parens (`refuse(..)`, `matches!(..)`) hold an argument being built, never a
-        # pattern's element: only a tuple's are climbed.
-        if start < 0 or _is_call_paren(s, start):
+        if start < 0:
             return False
         close = _matching(s, start)
+        # A call's parens (`refuse(..)`, `matches!(..)`) hold an argument being built, never a
+        # pattern's element: only a tuple's are climbed, and a variant's or a tuple struct's
+        # (`Some(..)`, `ErrorKind::Usage(..)`), which the pattern test above then decides from
+        # where the whole of it stands.
+        if _is_call_paren(s, start):
+            variant = _VARIANT_CALLEE.search(s[:start].rstrip())
+            if not variant:
+                return False
+            start = variant.start()
     return False
+
+
+# The path a variant or a tuple struct is named by, ending at a `(`: `Some`, `ErrorKind::Usage`.
+# A function's name is snake_case; a macro's ends with `!`, which this never matches.
+_VARIANT_CALLEE = re.compile(r"(?<![\w:])(?:[A-Za-z_]\w*::)*[A-Z]\w*$")
 
 
 _NOT_A_CALLEE = re.compile(r"\b(?:match|let|if|while|for|in|return|else|move)$")
@@ -1185,6 +1198,13 @@ fn fine(kind: &Kind, name: &str, pr: &Pr) -> Result<()> {
         (ErrorKind::Usage(m), None) => {}
         ((ErrorKind::Usage(m), _), _) | _ => {}
     }
+    match found {
+        Some(ErrorKind::Usage(m)) => {}
+        Err(Wrapped::Kind(ErrorKind::Usage(_))) | Ok(_) => {}
+        _ => {}
+    }
+    let Err(ErrorKind::Usage(_)) = checked else { return Ok(()) };
+    let Some((ErrorKind::Usage(m), _)) = pair else { return Ok(()) };
     Err(usage("pick one"))
 }
 """
@@ -1210,6 +1230,13 @@ _PLUMBING_BUILT = [
     "    if refuse(ErrorKind::Usage(m)) | x {}",
     "    if refuse(ErrorKind::Usage(m)) || x {}",
     "    let t = (ErrorKind::Usage(m), y) || z;",
+    # A variant's parens in expression position, and a call's in a match guard: built, though
+    # a pattern's `=>` or `let` is near.
+    "    let r = Some(ErrorKind::Usage(m));",
+    "    return Err(Error::new(ErrorKind::Usage(m)));",
+    "    match x { _ if refuse(ErrorKind::Usage(m)) => {} }",
+    "    match x { _ => Some(ErrorKind::Usage(m)), }",
+    "    let r = Some(refuse(ErrorKind::Usage(m))) else { return };",
 ]
 
 
