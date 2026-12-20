@@ -903,8 +903,9 @@ impl Client {
 
         let url = match url_override {
             // A `Link: rel="next"` URL is followed verbatim. Re-deriving it from parts would
-            // drop parameters the server added and re-add ones it dropped.
-            Some(u) => u.to_owned(),
+            // drop parameters the server added and re-add ones it dropped. The credential's
+            // own query (`sudo` under the query style) still goes with it.
+            Some(u) => with_query(u, &extra_query)?,
             None => self.url_for(req, &extra_query),
         };
 
@@ -1256,6 +1257,27 @@ impl ClientBuilder {
 /// otherwise become `/api/v1/api/v1` and 404 every request.
 /// One of [`normalize_base`]'s results as a [`url::Url`]. It parsed there, so this does not
 /// fail in practice; a failure is reported rather than assumed away.
+/// `url` with each of `extra`'s pairs appended to its query, except a key the query already
+/// has: a `Link` URL the server wrote may echo `sudo` back, and sending it twice is noise.
+fn with_query(url: &str, extra: &[(&'static str, String)]) -> Result<String> {
+    if extra.is_empty() {
+        return Ok(url.to_owned());
+    }
+    let mut parsed = base_url(url)?;
+    let has = |key: &str| parsed.query_pairs().any(|(k, _)| k == key);
+    let add =
+        encode::query_string(extra.iter().filter(|(k, _)| !has(k)).map(|(k, v)| (*k, v.as_str())));
+    if add.is_empty() {
+        return Ok(url.to_owned());
+    }
+    let query = match parsed.query() {
+        Some(q) if !q.is_empty() => format!("{q}&{add}"),
+        _ => add,
+    };
+    parsed.set_query(Some(&query));
+    Ok(parsed.into())
+}
+
 fn base_url(base: &str) -> Result<url::Url> {
     url::Url::parse(base).map_err(|e| {
         crate::error::usage(format!("{:?} is not a usable host: {e}", redact::typed(base)))
@@ -1911,6 +1933,64 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------ web_bytes
+
+    /// Bug this prevents: `--sudo` under the query style dropped from every request sent to a
+    /// URL rather than built from parts — a release asset on the web root, a `Link` page — so
+    /// it ran as the token's own user. The parameter is appended once, and not again when the
+    /// server already echoed it into the URL.
+    #[tokio::test]
+    async fn a_query_style_sudo_reaches_a_url_override_once() {
+        use futures::TryStreamExt as _;
+
+        let creds =
+            Credentials::new(Auth::token("tok")).with_sudo("bob").with_sudo_style(SudoStyle::Query);
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(Method::GET, "/api/v1/settings/api", Canned::new(404))
+                .on(Method::GET, "/api/v1/version", Canned::new(404))
+                .on(Method::GET, "/o/r/releases/download/v1/a.tgz", Canned::new(200))
+                .on_fn(Method::GET, "/api/v1/repos/o/r/issues", |call| {
+                    match call.query_param("cursor") {
+                        None => Canned::json(200, r#"[{"number":1}]"#).with_header(
+                            "link",
+                            r#"<https://git.example.org/api/v1/repos/o/r/issues?cursor=a>; rel="next""#,
+                        ),
+                        Some("a") => Canned::json(200, r#"[{"number":2}]"#).with_header(
+                            "link",
+                            r#"<https://git.example.org/api/v1/repos/o/r/issues?cursor=b&sudo=bob>; rel="next""#,
+                        ),
+                        _ => Canned::json(200, "[]").with_header("link", r#"<?x=1>; rel="first""#),
+                    }
+                }),
+        );
+        let c =
+            Client::builder("https://git.example.org", creds).transport(t.clone()).build().unwrap();
+
+        let (_, body) = c
+            .web_bytes("https://git.example.org/o/r/releases/download/v1/a.tgz?x=1")
+            .await
+            .unwrap();
+        collect(body).await.unwrap();
+        let rows: Vec<serde_json::Value> =
+            c.items(Request::get("/repos/o/r/issues")).try_collect().await.unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let sent: Vec<String> = t
+            .calls()
+            .into_iter()
+            .filter(|c| !c.url.contains("/settings/") && !c.url.contains("/version"))
+            .map(|c| c.url)
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "https://git.example.org/o/r/releases/download/v1/a.tgz?x=1&sudo=bob",
+                "https://git.example.org/api/v1/repos/o/r/issues?sudo=bob",
+                "https://git.example.org/api/v1/repos/o/r/issues?cursor=a&sudo=bob",
+                "https://git.example.org/api/v1/repos/o/r/issues?cursor=b&sudo=bob",
+            ]
+        );
+    }
 
     /// Release assets, raw files and wiki content live on the web root, not under `/api/v1`,
     /// and there is no API route that hands back their bytes.
