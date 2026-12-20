@@ -1,0 +1,18 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: text
+---
+error: cannot connect to objects.example-cdn.net, where the instance redirected the request
+
+  request:       POST /api/v1/repos/perf3ct/gea/issues
+  redirected to: https://objects.example-cdn.net/bucket/asset.tar.gz
+  cause:         connection refused
+
+what to do:
+  the instance sent this request on to another host (its storage, or a CDN),
+  which could not be reached from this machine. gea goes there without the
+  instance's login or settings, so logging in again does not help.
+  1. check this machine's network, DNS and proxy for that host
+  2. see whether it answers at all: curl -sS -o /dev/null -D - https://objects.example-cdn.net/bucket/asset.tar.gz
+  note: if it never answers from anywhere, the instance's administrator
+        can say where it serves this content from.

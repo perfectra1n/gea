@@ -152,6 +152,7 @@ impl std::error::Error for Error {
             | Connect { .. }
             | Tls { .. }
             | TlsElsewhere { .. }
+            | RedirectTargetUnreachable { .. }
             | Timeout { .. }
             | Proxy { .. }
             | NoHostConfigured
@@ -953,6 +954,16 @@ pub enum ErrorKind {
         cause: String,
         problem: TlsProblem,
     },
+    /// A host the instance redirected to (object storage, a CDN) could not be reached:
+    /// `failure` is how (a [`Dns`](ErrorKind::Dns), [`Connect`](ErrorKind::Connect),
+    /// [`Timeout`](ErrorKind::Timeout) or [`Proxy`](ErrorKind::Proxy) failure naming that host).
+    /// Its remedy is this machine's network, never the instance's login or settings, which do
+    /// not reach that host.
+    RedirectTargetUnreachable {
+        /// Where the request was sent: masked, without its query (a presigned URL's signature).
+        url: String,
+        failure: Box<ErrorKind>,
+    },
     Timeout {
         host: String,
         after: Duration,
@@ -1637,6 +1648,7 @@ impl ErrorKind {
             | TlsElsewhere { .. }
             | Timeout { .. }
             | Proxy { .. } => 6,
+            RedirectTargetUnreachable { failure, .. } => failure.exit_code(),
 
             ServerError { .. } | PaginationDidNotTerminate { .. } => 7,
             // Classed as the instance's own status would be: busy (8), failing (7), refused (1).
@@ -1787,6 +1799,7 @@ impl ErrorKind {
             | ConnectionSetting { .. }
             | TlsElsewhere { .. }
             | RedirectedWrite { .. }
+            | RedirectTargetUnreachable { .. }
             | InsecureRedirectRefused { .. }
             | RedirectRefused { .. }
             | RateLimited { .. } => true,
@@ -1850,7 +1863,7 @@ impl ErrorKind {
                 | RateLimited { .. }
                 | ServerError { .. }
                 | RedirectTargetFailed { status: 429 | 500..=599, .. }
-        )
+        ) || matches!(self, RedirectTargetUnreachable { failure, .. } if failure.is_transient())
     }
 }
 
@@ -2271,6 +2284,13 @@ mod tests {
             ErrorKind::UnexpectedStatus { status: 502, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 503, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 504, body_excerpt: String::new() },
+            // The password refused for the account, not for one target.
+            ErrorKind::BasicAuthRefused { host: host(), reason: BasicRefusal::InvalidOtp },
+            // The network to where the instance sends its requests, met by the next one too.
+            ErrorKind::RedirectTargetUnreachable {
+                url: "https://storage.example.org/o".into(),
+                failure: Box::new(ErrorKind::Dns { host: "storage.example.org".into() }),
+            },
         ];
         for kind in stops {
             let name = format!("{kind:?}");
@@ -2289,6 +2309,15 @@ mod tests {
             ErrorKind::ServerError { status: 501, server_message: String::new() },
             ErrorKind::UnexpectedStatus { status: 500, body_excerpt: String::new() },
             ErrorKind::UnexpectedStatus { status: 505, body_excerpt: String::new() },
+            // A status from where a redirect led: about the one object it was sent for.
+            ErrorKind::RedirectTargetFailed {
+                host: "storage.example.org".into(),
+                url: "https://storage.example.org/o".into(),
+                status: 500,
+                body_excerpt: String::new(),
+                site: HopSite::Elsewhere,
+                next: None,
+            },
         ];
         for kind in goes_on {
             let name = format!("{kind:?}");

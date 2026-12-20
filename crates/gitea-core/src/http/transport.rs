@@ -862,7 +862,7 @@ fn hop_failed(
         return unread(e, course, asked);
     }
     match &course.bare_hop {
-        Some(_) => e.with_ctx(RequestCtx {
+        Some(_) => off_instance(e, url).with_ctx(RequestCtx {
             host: Some(host_of(url.as_str())),
             method: Some(method.to_string()),
             path: Some(url.path().to_owned()),
@@ -871,6 +871,23 @@ fn hop_failed(
             ..RequestCtx::default()
         }),
         None => e,
+    }
+}
+
+/// `e`, a failure to reach `url`, a host a redirect led to, as that: a network failure there
+/// is [`ErrorKind::RedirectTargetUnreachable`], whose advice is this machine's network and never
+/// the instance's login or settings. Any other failure (a TLS one is already
+/// [`ErrorKind::TlsElsewhere`]) as it is.
+fn off_instance(e: Error, url: &reqwest::Url) -> Error {
+    match *e.kind {
+        kind @ (ErrorKind::Dns { .. }
+        | ErrorKind::Connect { .. }
+        | ErrorKind::Timeout { .. }
+        | ErrorKind::Proxy { .. }) => Error::new(ErrorKind::RedirectTargetUnreachable {
+            url: shown_hop(url.as_str()),
+            failure: Box::new(kind),
+        }),
+        kind => Error { kind: Box::new(kind), ctx: e.ctx },
     }
 }
 
@@ -2317,6 +2334,42 @@ mod tests {
         };
         assert_eq!((method.as_str(), *why), ("POST", WriteStop::ConfirmedAnswerUnread));
         assert!(e.ctx.hint.as_deref().is_some_and(|h| h.starts_with("reading it failed: ")));
+    }
+
+    /// Bug this prevents: a storage host or CDN that a download was redirected to, unreachable,
+    /// reported as the instance's connection failure, whose advice logs in again at that host
+    /// (`gea auth login --host <cdn>`). It is the redirect target's failure, named without the
+    /// presigned URL's query, and placed at that host.
+    #[tokio::test]
+    async fn an_unreachable_redirect_target_is_named_as_that() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let dead = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let location: &'static str =
+            Box::leak(format!("http://localhost:{dead}/bucket/a?X-Amz-Signature=s3cret").into());
+        let (port, _seen) = recording_server(302, location);
+        let req = credentialed(Method::GET, port, OutBody::Empty);
+        let t = ReqwestTransport::for_instance(
+            "gitea-core/test",
+            &Connection::default(),
+            scope(port, ""),
+        )
+        .expect("transport");
+        let e = t.execute(req).await.expect_err("unreachable");
+
+        let ErrorKind::RedirectTargetUnreachable { url, failure } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert!(matches!(**failure, ErrorKind::Connect { .. }), "{failure:?}");
+        assert_eq!(url, &format!("http://localhost:{dead}/bucket/a"));
+        assert_eq!(e.ctx.host.as_deref(), Some(format!("localhost:{dead}").as_str()));
+        let shown = crate::error::render::render(&e, crate::error::render::Color::Never);
+        assert!(
+            !shown.contains("gea auth") && !shown.contains("--host"),
+            "CDN given instance advice: {shown}"
+        );
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(e.kind().is_transient(), "a storage host's outage can clear");
     }
 
     /// Never from `https` down to plain `http` off the instance; an `http` instance's own

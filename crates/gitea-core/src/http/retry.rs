@@ -221,6 +221,8 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         // retry only delays the same answer. Every other handshake failure is not one of these:
         // the transport classifies it as `Connect`.
         Tls { .. } | TlsElsewhere { .. } | Proxy { .. } => false,
+        // As the failure it wraps: a storage host's outage can clear like the instance's.
+        RedirectTargetUnreachable { failure, .. } => transport_retryable(failure),
         // A refused redirect is refused again on every attempt; the warning is not a transport
         // failure at all.
         InsecureRedirectRefused { .. }

@@ -406,6 +406,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         TlsElsewhere { host, .. } => {
             format!("TLS connection to {host}, where the instance redirected, failed")
         }
+        RedirectTargetUnreachable { failure, .. } => {
+            format!("{}, where the instance redirected the request", headline(failure))
+        }
         Timeout { host, .. } => format!("timed out waiting for {host}"),
         Proxy { proxy, .. } => format!("proxy {proxy} rejected the request"),
 
@@ -842,6 +845,15 @@ fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> Command {
         Some(m) => format!("api -X {m} {rel}"),
     };
     here_command(ctx, None, &words, None)
+}
+
+/// What a [`Phase`] of a timed-out request was doing, said as a fact.
+fn phase_label(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Connect => "opening the connection",
+        Phase::Headers => "waiting for a response",
+        Phase::Body => "reading the response body",
+    }
 }
 
 /// A best-effort web URL for this instance, for "do it in the UI" advice.
@@ -1427,6 +1439,28 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
 
+        RedirectTargetUnreachable { url, failure } => {
+            let a = a.fact("redirected to", url);
+            let a = match &**failure {
+                Connect { cause, .. } | Proxy { cause, .. } => a.fact("cause", cause),
+                Timeout { phase, .. } => a.fact("phase", phase_label(*phase)),
+                _ => a,
+            };
+            a.todo(Line::text(
+                "the instance sent this request on to another host (its storage, or a CDN), \
+                 which could not be reached from this machine. gea goes there without the \
+                 instance's login or settings, so logging in again does not help.",
+            ))
+            .todo(Line::text("1. check this machine's network, DNS and proxy for that host").hang(3))
+            .todo(Line::text("2. see whether it answers at all: ").and_cmd(format!(
+                "curl -sS -o /dev/null -D - {}",
+                crate::dry_run::shell_word(url)
+            )))
+            .todo(Line::note(
+                "if it never answers from anywhere, the instance's administrator can say where \
+                 it serves this content from.",
+            ))
+        }
         TlsElsewhere { host, cause, problem } => {
             let a = a.fact("host", host).fact("cause", cause).todo(Line::text(
                 "gea reaches a host the instance redirects to with the system's CAs alone and no \
@@ -1530,14 +1564,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         Timeout { host, after, phase } => a
             .fact("host", host)
-            .fact(
-                "phase",
-                match phase {
-                    Phase::Connect => "opening the connection",
-                    Phase::Headers => "waiting for a response",
-                    Phase::Body => "reading the response body",
-                },
-            )
+            .fact("phase", phase_label(*phase))
             .fact("waited", if after.is_zero() { String::new() } else { format!("{:.1?}", after) })
             .todo(Line::text("the request timed out during the phase shown above."))
             .todo(Line::step(1, here(ctx, Some(host), "api version", None)).and_text("  (check server availability)"))
@@ -3346,6 +3373,7 @@ mod tests {
             Connect { .. } => "Connect",
             Tls { .. } => "Tls",
             TlsElsewhere { .. } => "TlsElsewhere",
+            RedirectTargetUnreachable { .. } => "RedirectTargetUnreachable",
             Timeout { .. } => "Timeout",
             Proxy { .. } => "Proxy",
             NoHostConfigured => "NoHostConfigured",
@@ -3554,6 +3582,15 @@ mod tests {
                 host: "objects.example.org".into(),
                 cause: "received fatal alert: CertificateRequired".into(),
                 problem: TlsProblem::ClientCertificateRequired,
+            },
+            RedirectTargetUnreachable {
+                url: "https://objects.example-cdn.net/bucket/asset.tar.gz".into(),
+                failure: Box::new(Connect {
+                    host: "objects.example-cdn.net".into(),
+                    port: 443,
+                    cause: "connection refused".into(),
+                    scheme: "https".into(),
+                }),
             },
             Timeout {
                 host: "git.example.org".into(),
@@ -5743,6 +5780,23 @@ mod tests {
             },
             ctx()
         ));
+    }
+
+    #[test]
+    fn snapshot_redirect_target_unreachable() {
+        let kind = ErrorKind::RedirectTargetUnreachable {
+            url: "https://objects.example-cdn.net/bucket/asset.tar.gz".into(),
+            failure: Box::new(ErrorKind::Connect {
+                host: "objects.example-cdn.net".into(),
+                port: 443,
+                cause: "connection refused".into(),
+                scheme: "https".into(),
+            }),
+        };
+        let text = snap(kind, ctx());
+        // Auth and the instance's settings are for the instance: never at the storage host.
+        assert!(!text.contains("gea auth") && !text.contains("--host"), "{text}");
+        insta::assert_snapshot!(text);
     }
 
     #[test]
