@@ -20,10 +20,10 @@
 
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
-use gitea_core::dry_run::shell_word;
+use gitea_core::error::render::{Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result, usage};
-use gitea_core::types::HexColor;
 use gitea_core::types::ids::{ColumnId, IssueId, ProjectId};
+use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::{
     CreateProjectColumnOption, CreateProjectOption, EditProjectColumnOption, EditProjectOption,
     EditProjectOptionState, MoveProjectColumnsOption, MoveProjectIssueOption,
@@ -59,17 +59,30 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// The words a suggested command needs to act on this scope's boards again, wherever it is
-    /// pasted: ` --host <saved> --owner X` for an organisation or user, ` --host <saved> -R
-    /// owner/name` for the repository.
-    pub fn scope_args(&self) -> String {
+    /// `gea <words> <operands>` acting on this scope's boards again, wherever it is pasted,
+    /// through [`command_with`]: with `--host <saved> -R owner/name` for the repository's, and
+    /// `--host <saved> --owner X` for an organisation's or a user's. `operands` (titles the user
+    /// or the server gave) are quoted.
+    pub fn command(&self, words: &str, operands: &[&str]) -> Command {
+        self.command_numbering(words, operands, None)
+    }
+
+    /// [`Scope::command`] whose `words` carry an issue number, which an owner's boards do not
+    /// number: `-R numbered` says which repository's issue it is. A repository's boards number
+    /// it already, so `numbered` is not used for them.
+    pub fn command_numbering(
+        &self,
+        words: &str,
+        operands: &[&str],
+        numbered: Option<&RepoSlug>,
+    ) -> Command {
         match self {
             Self::Repo { owner, repo, host } => {
-                let slug = gitea_core::types::RepoSlug::new(owner.clone(), repo.clone());
-                format!(" --host {} -R {}", shell_word(host), shell_word(&slug.to_string()))
+                let slug = RepoSlug::new(owner.clone(), repo.clone());
+                command_with(words, operands, Some(host), Some(&slug))
             }
             Self::Org { name, host } | Self::Me { name, host } | Self::User { name, host } => {
-                format!(" --host {} --owner {}", shell_word(host), shell_word(name))
+                command_with(words, operands, Some(host), numbered).flag_value("--owner", name)
             }
         }
     }
@@ -248,9 +261,10 @@ fn matching(name: &str, hits: &[&ProjectRef]) -> String {
 /// The advice to rename one of `hits`, as a command that acts on the same boards.
 fn rename_one(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> String {
     format!(
-        "rename one of them with `gea project edit {} --id <ID> --title <NEW>{}`",
-        shell_word(hits.first().map_or(name, |p| p.title.as_str())),
-        scope.scope_args()
+        "rename one of them with `{}`",
+        scope
+            .command("project edit", &[hits.first().map_or(name, |p| p.title.as_str())])
+            .flag("--id <ID> --title <NEW>")
     )
 }
 
@@ -486,11 +500,9 @@ pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
         .map(|c| c.id)
         .ok_or_else(|| {
             usage(format!(
-                "{:?} has no columns to put the issue in; add one with `gea project column add \
-                 {} <TITLE>{}`",
+                "{:?} has no columns to put the issue in; add one with `{}`",
                 board.title,
-                shell_word(&board.title),
-                scope.scope_args()
+                scope.command("project column add", &[&board.title]).flag("<TITLE>")
             ))
         })
 }
@@ -498,10 +510,8 @@ pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
 fn read_only(user: &str, host: &str) -> Error {
     usage(format!(
         "{user} is another user, and Gitea lets only a user manage their own boards. Their boards \
-         can be listed (`gea project list --host {} --owner {}`); to change one, sign in as \
-         {user}.",
-        shell_word(host),
-        shell_word(user)
+         can be listed (`{}`); to change one, sign in as {user}.",
+        command_with("project list", &[], Some(host), None).flag_value("--owner", user)
     ))
 }
 

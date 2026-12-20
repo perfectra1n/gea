@@ -25,8 +25,8 @@ pub mod file;
 pub mod sync;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::Result;
+use gitea_core::error::render::{Command, command_with};
 use gitea_core::types::{HexColor, RepoSlug};
 use gitea_model::Label;
 
@@ -454,13 +454,13 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
         Err(Miss::Ambiguous { hits }) => {
             let names: Vec<String> =
                 hits.iter().map(|l| format!("{:?} (id {})", l.name, l.id)).collect();
+            let first = hits.first().map(|l| l.id.to_string()).unwrap_or_default();
             return Err(support::usage(format!(
-                "{scope} already has {} labels matching {:?} ignoring case: {}; rename or \
-                 delete one by id first, with {}",
+                "{scope} already has {} labels matching {:?} ignoring case: {}. {}",
                 hits.len(),
                 a.name,
                 names.join(", "),
-                by_id(cx, scope)
+                resolve::by_id(resolve::LABEL, &scope.collection(), &first)
             )));
         }
     };
@@ -468,10 +468,9 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
         if !a.update_existing {
             return Err(support::usage(format!(
                 "{scope} already has a label called {:?}; pass --update-existing to update it, \
-                 or `gea label edit {}{}` to change it",
+                 or `{}` to change it",
                 taken.name,
-                shell_word(&taken.name),
-                scope_args(cx, scope)
+                scope_command(cx, scope, "label edit", &[&taken.name])
             )));
         }
         // Only what was given: `create bug -c b60205 --update-existing` recolours `bug` and
@@ -534,7 +533,7 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
     // also the check that the label exists: a PATCH against a guessed id would hit a *different*
     // label.
     let all = resolve::labels(&cx.api, scope).await?;
-    let existing = named(cx, scope, &all, &a.name)?;
+    let existing = named(scope, &all, &a.name)?;
     // A rename onto another label's name makes two labels no lookup can tell apart.
     if let Some(new) = &a.new_name
         && let Some(other) =
@@ -557,7 +556,7 @@ async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
     let all = resolve::labels(&cx.api, scope).await?;
     let plan = Plan::resolve(
         &a.names,
-        async |name: &String| named(cx, scope, &all, name).cloned(),
+        async |name: &String| named(scope, &all, name).cloned(),
         |label| label.id,
     )
     .await?;
@@ -677,53 +676,26 @@ fn emit_report(cx: &mut Cx, report: &SyncReport, headline: impl Fn(usize) -> Str
     cx.emit.one_text(&touched, |_| format!("{}\n{}", headline(touched.len()), left_alone(report)))
 }
 
-/// The words a suggested `gea label` command needs to act on `scope` again, wherever it is
-/// pasted: ` --host <saved> --org X` for an organization's labels, ` --host <saved> -R owner/name` for a
-/// repository's.
-fn scope_args(cx: &Cx, scope: &LabelScope) -> String {
+/// `gea <words> <operands>` acting on `scope` again, wherever it is pasted, through
+/// [`command_with`]: with `--host <saved> -R owner/name` for a repository's labels, and
+/// `--host <saved> --org X` for an organization's. `operands` (names the user or the server gave)
+/// are quoted.
+fn scope_command(cx: &Cx, scope: &LabelScope, words: &str, operands: &[&str]) -> Command {
     match scope {
-        LabelScope::Repo(slug) => {
-            format!(" --host {} -R {}", shell_word(cx.host()), shell_word(&slug.to_string()))
-        }
+        LabelScope::Repo(slug) => command_with(words, operands, Some(cx.host()), Some(slug)),
         LabelScope::Org(org) => {
-            format!(" --host {} --org {}", shell_word(cx.host()), shell_word(org))
+            command_with(words, operands, Some(cx.host()), None).flag_value("--org", org)
         }
     }
 }
 
 /// The one label of `all` (`scope`'s) that `name` names, by the lookup rule. Several of one name
-/// get the by-id advice rather than the shared "rename or delete one": `gea label edit` and
-/// `delete` take a name, so they cannot be how two labels of the very same name are told apart.
-fn named<'a>(cx: &Cx, scope: &LabelScope, all: &'a [Label], name: &str) -> Result<&'a Label> {
-    resolve::pick(all, name, |l| l.name.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
-        Miss::Ambiguous { hits } => support::usage(format!(
-            "{scope} has {} labels matching {name:?} ignoring case (ids {}); rename or delete one \
-             by id with {}",
-            hits.len(),
-            hits.iter().map(|l| l.id.to_string()).collect::<Vec<_>>().join(", "),
-            by_id(cx, scope)
-        )),
-        miss @ Miss::None { .. } => {
-            miss.into_error(resolve::LABEL, name, scope, &scope.collection(), |l| l.id.to_string())
-        }
+/// get the shared by-id advice: `gea label edit` and `delete` take a name, so they cannot be how
+/// two labels of the very same name are told apart.
+fn named<'a>(scope: &LabelScope, all: &'a [Label], name: &str) -> Result<&'a Label> {
+    resolve::pick(all, name, |l| l.name.as_str(), Matching::IgnoreCase).map_err(|miss| {
+        miss.into_error(resolve::LABEL, name, scope, &scope.collection(), |l| l.id.to_string())
     })
-}
-
-/// The `gea raw` commands that rename and delete one of `scope`'s labels by id: the way out
-/// when several labels match one name, since `gea label edit` and `gea label delete` take a name
-/// and so cannot tell two labels of the very same name apart.
-fn by_id(cx: &Cx, scope: &LabelScope) -> String {
-    let hosted = format!(" --host {}", shell_word(cx.host()));
-    let (group, path) = match scope {
-        LabelScope::Repo(slug) => {
-            ("issue", format!("{} {}", shell_word(&slug.owner), shell_word(&slug.name)))
-        }
-        LabelScope::Org(org) => ("org", shell_word(org)),
-    };
-    format!(
-        "`gea raw {group} edit-label{hosted} {path} <ID> --name <NEW>` or \
-         `gea raw {group} delete-label{hosted} {path} <ID>`"
-    )
 }
 
 /// The lines naming what a sync left alone, and why.
@@ -765,7 +737,7 @@ async fn export(cx: &mut Cx, scope: &LabelScope) -> Result<()> {
     if labels.is_empty() {
         support::note(&cx.term, &format!("{scope} has no labels"));
     }
-    let json_export = format!("gea label export --json{}", scope_args(cx, scope));
+    let json_export = scope_command(cx, scope, "label export --json", &[]).to_string();
     cx.emit.text(&LabelFile::render(&labels, &json_export)?)
 }
 
@@ -970,31 +942,13 @@ mod tests {
         let globals = GlobalOpts::default();
         let cx = cx(Arc::new(label_routes()), &buf, &globals, Term::piped());
         assert_eq!(
-            scope_args(&cx, &LabelScope::Repo(slug())),
-            " --host git.example.org -R perf3ct/gea"
+            scope_command(&cx, &LabelScope::Repo(slug()), "label edit", &["bug"]).to_string(),
+            "gea label edit bug --host git.example.org -R perf3ct/gea"
         );
         assert_eq!(
-            scope_args(&cx, &LabelScope::Org("my org".to_owned())),
-            " --host git.example.org --org 'my org'"
-        );
-    }
-
-    /// Two labels of the very same name cannot be told apart by `gea label edit` or `delete`, so
-    /// the advice is the by-id commands, for the scope the labels are in, on this host.
-    #[test]
-    fn labels_of_one_name_are_renamed_or_deleted_by_id() {
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let cx = cx(Arc::new(label_routes()), &buf, &globals, Term::piped());
-        assert_eq!(
-            by_id(&cx, &LabelScope::Repo(slug())),
-            "`gea raw issue edit-label --host git.example.org perf3ct gea <ID> --name <NEW>` or \
-             `gea raw issue delete-label --host git.example.org perf3ct gea <ID>`"
-        );
-        assert_eq!(
-            by_id(&cx, &LabelScope::Org("my org".to_owned())),
-            "`gea raw org edit-label --host git.example.org 'my org' <ID> --name <NEW>` or \
-             `gea raw org delete-label --host git.example.org 'my org' <ID>`"
+            scope_command(&cx, &LabelScope::Org("my org".to_owned()), "label edit", &["bug"])
+                .to_string(),
+            "gea label edit bug --host git.example.org --org 'my org'"
         );
     }
 
@@ -1024,7 +978,7 @@ mod tests {
 
     /// Bug this prevents: `label edit bug` and `label delete bug`, with two labels exactly
     /// `bug`, advising a rename or delete that `gea label` could not do either (it takes a name);
-    /// the advice is the `gea raw` commands that act by id.
+    /// the advice is the `gea api` commands that act by id.
     #[tokio::test]
     async fn edit_and_delete_of_a_shared_name_point_at_the_by_id_commands() {
         let buf = Buffer::default();
@@ -1043,7 +997,7 @@ mod tests {
         let e = edit(&mut cx, &scope, &args).await.unwrap_err().to_string();
         assert!(e.contains("(ids 4, 9)"), "{e}");
         assert!(
-            e.contains("gea raw issue edit-label --host git.example.org perf3ct gea <ID>"),
+            e.contains("gea api -X PATCH repos/perf3ct/gea/labels/4 -f name='NEW NAME'"),
             "{e}"
         );
 
@@ -1054,10 +1008,7 @@ mod tests {
             yes: YesArg { yes: true },
         };
         let e = delete(&mut cx, &scope, &args).await.unwrap_err().to_string();
-        assert!(
-            e.contains("gea raw issue delete-label --host git.example.org perf3ct gea <ID>"),
-            "{e}"
-        );
+        assert!(e.contains("gea api -X DELETE repos/perf3ct/gea/labels/4"), "{e}");
     }
 
     fn cx_again(buf: &Buffer, globals: &GlobalOpts) -> Cx {

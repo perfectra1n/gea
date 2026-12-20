@@ -18,8 +18,8 @@ use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use gitea_client::Api;
 use gitea_core::error::Result;
-use gitea_core::types::HexColor;
 use gitea_core::types::ids::{IssueId, IssueIndex, ProjectId};
+use gitea_core::types::{HexColor, RepoSlug};
 
 pub use model::{Board, Card, CardType, Column, ProjectRef};
 
@@ -30,7 +30,6 @@ use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
 use crate::runtime::Runtime;
-use gitea_core::dry_run::shell_word;
 use ops::{By, Scope};
 
 #[derive(Debug, ClapArgs)]
@@ -594,21 +593,19 @@ async fn cmd_create(
         if !a.update_existing {
             return Err(usage(format!(
                 "there is already a board called {:?} (id {}); pass --update-existing to update \
-                 it, or `gea project edit {}{}` to change it",
+                 it, or `{}` to change it",
                 taken.title,
                 taken.id,
-                shell_word(&taken.title),
-                scope.scope_args()
+                scope.command("project edit", &[&taken.title])
             )));
         }
         // Columns come only with a new board; an existing one keeps the columns it has.
         if a.template != Template::None {
             return Err(usage(format!(
                 "board {:?} already exists, and --from-template only sets up a new board's \
-                 columns; add columns with `gea project column add {} <TITLE>{}`",
+                 columns; add columns with `{}`",
                 taken.title,
-                shell_word(&taken.title),
-                scope.scope_args()
+                scope.command("project column add", &[&taken.title]).flag("<TITLE>")
             )));
         }
         let patch = ops::ProjectPatch {
@@ -781,14 +778,13 @@ async fn cmd_card(
             // makes `gea project card move 42 --to Done` a one-liner in CI.
             // Where `a.issue` is numbered, for a suggested `card add` on an owner's board: the
             // board's scope does not say, and a pasted number means whatever repository is here.
-            let issue_args = match &scope {
-                Scope::Repo { .. } => String::new(),
-                // The scope's words already carry `--host`, the same host, so `-R` alone.
+            let numbered = match &scope {
+                Scope::Repo { .. } => None,
                 Scope::Org { .. } | Scope::Me { .. } | Scope::User { .. } => {
-                    format!(" -R {}", shell_word(&rt.repo(globals)?.slug.to_string()))
+                    Some(rt.repo(globals)?.slug.clone())
                 }
             };
-            let number = (a.issue, issue_args.as_str());
+            let number = (a.issue, numbered.as_ref());
             let board = locate(api, &scope, a.project.as_deref(), issue, number).await?;
             let column = ops::column_of(&board, &a.to)?;
             ops::move_card(api, &scope, board.id, column, issue).await?;
@@ -800,11 +796,10 @@ async fn cmd_card(
             let issue = issue_id(rt, globals, api, a.issue).await?;
             let column = ops::column_holding(&board, issue).ok_or_else(|| {
                 usage(format!(
-                    "#{} is not on {:?}; `gea project view {}{}` shows what is",
+                    "#{} is not on {:?}; `{}` shows what is",
                     a.issue,
                     board.title,
-                    shell_word(&board.title),
-                    scope.scope_args()
+                    scope.command("project view", &[&board.title])
                 ))
             })?;
             ops::remove_card(api, &scope, board.id, column, issue).await?;
@@ -820,9 +815,9 @@ async fn locate(
     scope: &Scope,
     named: Option<&str>,
     issue: IssueId,
-    number: (IssueIndex, &str),
+    number: (IssueIndex, Option<&RepoSlug>),
 ) -> Result<Board> {
-    let (number, issue_args) = number;
+    let (number, numbered) = number;
     if let Some(title) = named {
         let found = ops::find(api, scope, title, By::Title).await?;
         return ops::view(api, scope, &found).await;
@@ -838,9 +833,11 @@ async fn locate(
     }
     match hits.len() {
         0 => Err(usage(format!(
-            "that issue is not on any open board. Put it on one with `gea project card add \
-             {number} --project <BOARD>{}{issue_args}`, or name the board with --project.",
-            scope.scope_args()
+            "that issue is not on any open board. Put it on one with `{}`, or name the board \
+             with --project.",
+            scope
+                .command_numbering("project card add", &[&number.to_string()], numbered)
+                .flag("--project <BOARD>")
         ))),
         1 => Ok(hits.remove(0)),
         _ => Err(usage(format!(
@@ -1244,8 +1241,10 @@ mod tests {
         assert!(msg.contains("2 boards match \"plan\" ignoring case (ids 7, 8)"), "{msg}");
         // `project create` has no --id, so the way out is a rename, not --id.
         assert!(!msg.contains("Name one with --id"), "{msg}");
-        assert!(msg.contains("gea project edit Plan --id <ID> --title <NEW> --host "), "{msg}");
-        assert!(msg.contains(" -R o/r`"), "the repository is carried: {msg}");
+        assert!(
+            msg.contains("gea project edit Plan --host forge.test -R o/r --id <ID> --title <NEW>`"),
+            "the host and the repository are carried: {msg}"
+        );
         assert!(writes(&fake).is_empty());
 
         let (result, _, fake) = run(&["project", "create", "B", "--update-existing"]);
@@ -1267,11 +1266,12 @@ mod tests {
         );
         let api = testing::api(std::sync::Arc::new(fake));
         let scope = Scope::Org { name: "acme".into(), host: "h.test".into() };
-        let number = (IssueIndex::new(42), " -R acme/api");
+        let api_repo = RepoSlug::new("acme", "api");
+        let number = (IssueIndex::new(42), Some(&api_repo));
         let e = locate(&api, &scope, None, IssueId::new(5), number).await.unwrap_err().to_string();
         assert!(
             e.contains(
-                "`gea project card add 42 --project <BOARD> --host h.test --owner acme -R acme/api`"
+                "`gea project card add 42 --host h.test -R acme/api --owner acme --project <BOARD>`"
             ),
             "{e}"
         );
@@ -1332,14 +1332,14 @@ mod tests {
         assert_eq!(
             e,
             "2 boards match \"Q3 plan\" ignoring case (ids 7, 8); rename one of them with \
-             `gea project edit 'Q3 plan' --id <ID> --title <NEW> --host h.test --owner acme`"
+             `gea project edit 'Q3 plan' --host h.test --owner acme --id <ID> --title <NEW>`"
         );
         // A repository's boards: the command carries the host and the repository.
         let repo = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
         let e = ops::find_in(&twins, &repo, "Q3 plan", By::Title).unwrap_err().to_string();
         assert!(
             e.ends_with(
-                "`gea project edit 'Q3 plan' --id <ID> --title <NEW> --host h.test -R o/r`"
+                "`gea project edit 'Q3 plan' --host h.test -R o/r --id <ID> --title <NEW>`"
             ),
             "{e}"
         );
