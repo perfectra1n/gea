@@ -1,6 +1,7 @@
 //! `gea branch create`, `rename`, `delete`.
 
 use clap::Args as ClapArgs;
+use gitea_core::context::{GitCtx, RepoSource};
 use gitea_core::dry_run::shell_word;
 use gitea_core::error::{ErrorKind, Resource, Result};
 use gitea_model::{Branch, CreateBranchRepoOption, RenameBranchRepoOption};
@@ -34,8 +35,9 @@ pub struct CreateArgs {
 #[command(long_about = "\
 Rename a branch on the server. Renaming the default branch makes the new name the default.
 
-A checkout keeps the old name until you rename it there too:
-  git branch -m OLD NEW && git fetch -p
+A checkout keeps the old name, tracking the old upstream, until you rename it there too:
+  git branch -m OLD NEW && git fetch -p && git branch -u origin/NEW NEW
+The note printed after a rename names the remote the local branch tracks.
 
   gea branch rename feature feature-2")]
 pub struct RenameArgs {
@@ -120,15 +122,39 @@ pub async fn rename(
     if a.from.as_str() == default {
         support::note(rt.term(), &format!("{} is now the default branch of {slug}", a.to));
     }
+    let remote = shell_word(&tracked_remote(rt.git(), &ctx.source, a.from.as_str()));
+    let (from, to) = (shell_word(a.from.as_str()), shell_word(a.to.as_str()));
     support::note(
         rt.term(),
         &format!(
-            "in a checkout: git branch -m {} {} && git fetch -p",
-            shell_word(a.from.as_str()),
-            shell_word(a.to.as_str())
+            "in a checkout: git branch -m {from} {to} && git fetch -p && git branch -u \
+             {remote}/{to} {to}"
         ),
     );
     Ok(())
+}
+
+/// The remote a checkout's `branch` tracks, for the rename note: `branch.<name>.remote` when the
+/// repository is the checkout's and it names a remote (not `.`, a local upstream), else the
+/// remote the repository was found through, else `origin`. A renamed branch keeps tracking its
+/// old name, which `fetch -p` then prunes, so the note sets the upstream to the new one.
+fn tracked_remote(git: &dyn GitCtx, source: &RepoSource, branch: &str) -> String {
+    let configured = || {
+        git.config_get(&format!("branch.{branch}.remote"))
+            .ok()
+            .flatten()
+            .filter(|r| !r.is_empty() && r != ".")
+    };
+    resolve::from_checkout(source)
+        .then(configured)
+        .flatten()
+        .or_else(|| match source {
+            RepoSource::Remote { remote, .. } | RepoSource::GitConfig { remote, .. } => {
+                Some(remote.clone())
+            }
+            RepoSource::Flag | RepoSource::Env { .. } => None,
+        })
+        .unwrap_or_else(|| "origin".to_owned())
 }
 
 pub async fn delete(
@@ -170,4 +196,33 @@ pub async fn delete(
         Ok(())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use gitea_core::context::git::FakeGit;
+
+    use super::*;
+
+    fn found_through(remote: &str) -> RepoSource {
+        RepoSource::Remote { remote: remote.to_owned(), score: 3 }
+    }
+
+    /// Bug this prevents: the rename note's `git branch -m OLD NEW && git fetch -p` leaving NEW
+    /// tracking `origin/OLD`, which the prune deletes, so the next `git pull` fails. The note
+    /// sets the upstream on the remote the branch really tracks.
+    #[test]
+    fn the_rename_note_uses_the_remote_the_branch_tracks() {
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://forge.test/me/r.git")
+            .with_remote("upstream", "https://forge.test/o/r.git")
+            .with_config("branch.feature.remote", "upstream");
+        assert_eq!(tracked_remote(&git, &found_through("origin"), "feature"), "upstream");
+        // Not tracked (or tracking a local branch): the remote the repository was found through.
+        assert_eq!(tracked_remote(&git, &found_through("origin"), "other"), "origin");
+        let local = FakeGit::repo().with_config("branch.feature.remote", ".");
+        assert_eq!(tracked_remote(&local, &found_through("fork"), "feature"), "fork");
+        // `-R` names a repository the checkout may not be: its config says nothing about it.
+        assert_eq!(tracked_remote(&git, &RepoSource::Flag, "feature"), "origin");
+    }
 }
