@@ -17,33 +17,82 @@ use url::Url;
 
 use crate::error::{Result, usage};
 
-/// `url`, resolved against `base` when relative and normalised as it will be sent, when it is
-/// on the same instance as `base`: the same scheme, host and port, and a path that is `base`'s
-/// path or continues it past a `/`. Anything else is refused.
+/// `url`, normalised as it will be sent, when it is on the same instance as `base`: the same
+/// scheme, host and port, and a path that is `base`'s path or continues it past a `/`.
+/// Anything else is refused.
 ///
 /// The caller sends the returned [`Url`], never `url` itself, so nothing can differ between
 /// what was checked and what goes on the wire.
 ///
+/// `url` must be absolute. A server names an endpoint, an asset or a page in full, and an empty
+/// or relative one resolved against `base` would send the credential to whatever path of the
+/// instance it happened to reach (`""` is the web root itself). A scheme-relative URL
+/// (`//host/x`) names its host, so it counts as absolute: it takes `base`'s scheme and is then
+/// judged like any other. A relative reference the server is entitled to send — a `Link`
+/// target — goes through [`confine_reference`] instead.
+///
 /// Also refused: a URL with userinfo (the request would carry a second credential the user
 /// never gave), and one whose path below `base` holds a segment that some proxy on the way
 /// reads as `.` or `..` (`a%2F..%2F..%2Fadmin`, `%252e%252e`, `..;`): the same
-/// `encode::is_dot_segment` judgement `encode::refuse_dots`
-/// makes of a path gea builds.
+/// `encode::is_dot_segment` judgement `encode::refuse_dots` makes of a path gea builds.
 ///
 /// # Errors
 ///
-/// A usage error quoting `url` masked, for a URL that does not parse or is not under `base`.
+/// A usage error quoting `url` masked, for a URL that does not parse, is not absolute, or is
+/// not under `base`.
 pub fn confine(url: &str, base: &Url) -> Result<Url> {
-    let refused = |why: &str| {
-        usage(format!(
-            "{} is outside {}: {why}. gea sends this instance's credentials only to URLs under \
-             it; fetch this one separately, with curl or a browser",
-            crate::http::redact::url(url),
-            crate::http::redact::url(base.as_str()),
-        ))
+    let parsed = match Url::parse(url) {
+        Ok(u) => u,
+        Err(url::ParseError::RelativeUrlWithoutBase) if is_scheme_relative(url) => Url::options()
+            .base_url(Some(base))
+            .parse(url)
+            .map_err(|_| refusal(url, base, "it is not a URL"))?,
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            return Err(refusal(url, base, "it is not an absolute URL"));
+        }
+        Err(_) => return Err(refusal(url, base, "it is not a URL")),
     };
-    let parsed =
-        Url::options().base_url(Some(base)).parse(url).map_err(|_| refused("it is not a URL"))?;
+    within(url, parsed, base)
+}
+
+/// `reference`, a `Link` target or similar the server is entitled to write relative,
+/// resolved against `request` — the URL that was requested, as RFC 8288 §3.2 says — and then
+/// confined to `base` like [`confine`]. `<?page=2>` is the requested endpoint with `page=2`,
+/// not `base` with `page=2`.
+///
+/// # Errors
+///
+/// As [`confine`], for a reference that does not resolve to a URL under `base`.
+pub fn confine_reference(reference: &str, request: &Url, base: &Url) -> Result<Url> {
+    let resolved =
+        request.join(reference).map_err(|_| refusal(reference, base, "it is not a URL"))?;
+    within(reference, resolved, base)
+}
+
+/// Whether `url` begins, as the WHATWG parser reads it, with two slashes (a `\` counts as `/`
+/// for an `http` or `https` base): a URL that names its host and borrows only the scheme.
+fn is_scheme_relative(url: &str) -> bool {
+    let mut chars = url
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'));
+    let slash = |c: Option<char>| matches!(c, Some('/' | '\\'));
+    slash(chars.next()) && slash(chars.next())
+}
+
+/// The usage error for `url` refused under `base` because of `why`, both masked.
+fn refusal(url: &str, base: &Url, why: &str) -> crate::Error {
+    usage(format!(
+        "{} is outside {}: {why}. gea sends this instance's credentials only to URLs under it; \
+         fetch this one separately, with curl or a browser",
+        crate::http::redact::url(url),
+        crate::http::redact::url(base.as_str()),
+    ))
+}
+
+/// `parsed` (the parse of `url`, which errors quote) when it is under `base`.
+fn within(url: &str, parsed: Url, base: &Url) -> Result<Url> {
+    let refused = |why: &str| refusal(url, base, why);
     if parsed.scheme() != base.scheme()
         || parsed.host() != base.host()
         || parsed.port_or_known_default() != base.port_or_known_default()
@@ -59,7 +108,9 @@ pub fn confine(url: &str, base: &Url) -> Result<Url> {
         _ => return Err(refused("it is on another path of the host")),
     };
     if below.split('/').any(crate::http::encode::is_dot_segment) {
-        return Err(refused("an escaped `..` in it would climb out of the instance"));
+        return Err(refused(
+            "a `..` in it, escaped or followed by `;`, would climb out of the instance",
+        ));
     }
     Ok(parsed)
 }
@@ -93,10 +144,33 @@ mod tests {
         assert_eq!(ok("https://forge.test:443/o/r?a=1", b), "https://forge.test/o/r?a=1");
         assert_eq!(ok("https://FORGE.test/o", b), "https://forge.test/o");
         assert_eq!(ok("https://forge.test", b), "https://forge.test/");
-        // Relative: resolved against the base, as a browser would.
-        assert_eq!(ok("/o/r", b), "https://forge.test/o/r");
         // Dot segments that stay inside are resolved, not refused.
         assert_eq!(ok("https://forge.test/a/../o/r", b), "https://forge.test/o/r");
+    }
+
+    /// Bug this prevents: an empty or relative URL resolved against the base, so a server that
+    /// named `""` or `o/r` for an endpoint or an asset had gea send its credential to whichever
+    /// path of the instance that resolved to. A server-named URL is absolute or refused.
+    #[test]
+    fn an_empty_or_relative_url_is_refused() {
+        for b in ["https://forge.test", "https://h/gitea/"] {
+            for url in ["", " ", "/o/r", "o/r", "?page=2", "#top", "../x", "\\o\\r"] {
+                let e = refused(url, b);
+                assert!(e.contains("not an absolute URL"), "{url:?}: {e}");
+            }
+        }
+    }
+
+    /// A scheme-relative URL names a host, so it is read as absolute: kept when it resolves to
+    /// the base's own scheme, host and port, refused otherwise.
+    #[test]
+    fn a_scheme_relative_url_is_judged_by_the_host_it_names() {
+        let b = "https://forge.test/gitea";
+        assert_eq!(ok("//forge.test/gitea/o/r", b), "https://forge.test/gitea/o/r");
+        assert_eq!(ok("\t//FORGE.test:443/gitea/x", b), "https://forge.test/gitea/x");
+        refused("//evil.example/gitea/x", b);
+        refused("//forge.test/admin", b);
+        refused("\\\\evil.example\\gitea", b);
     }
 
     #[test]

@@ -65,7 +65,7 @@ use crate::error::{CredentialKind, Error, ErrorKind, RequestCtx, Result, TokenSo
 pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
-pub use confine::confine;
+pub use confine::{confine, confine_reference};
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
 pub use retry::{RetryPolicy, WaitNotice};
@@ -707,7 +707,7 @@ impl Client {
         Ok((req, url))
     }
 
-    /// The API root as a [`url::Url`], for [`confine()`]-ing a `Link` URL under it.
+    /// The API root as a [`url::Url`], for [`confine_reference()`]-ing a `Link` URL under it.
     fn api_url(&self) -> Result<url::Url> {
         base_url(&self.inner.api_base)
     }
@@ -1464,6 +1464,8 @@ impl<T: DeserializeOwned> PageWalk<T> {
             }
         }
 
+        // What a relative `Link` target is resolved against: the URL this page was asked for.
+        let requested = url.clone().unwrap_or_else(|| self.client.url_for(&req, &[]));
         let resp = self.client.send(&req, url.as_deref()).await?;
         let (_, headers, body) = resp.into_parts();
         let bytes = collect(body).await?;
@@ -1485,13 +1487,18 @@ impl<T: DeserializeOwned> PageWalk<T> {
                 self.done = true;
                 self.stopped = Some(reason);
             }
-            // The server wrote the `Link` URL, and it is sent with this instance's credential:
-            // one that is not under the API root is not followed. The walk goes on by page
+            // The server wrote the `Link` URL, and it is sent with this instance's credential.
+            // It is resolved against the URL this page was requested at (RFC 8288), and one
+            // that is not then under the API root is not followed. The walk goes on by page
             // number, which reaches the same items, rather than failing.
             paginate::Next::Url(u) => {
-                self.next = Some(match self.client.api_url().and_then(|b| confine(&u, &b)) {
-                    Ok(url) => paginate::Next::Url(url.into()),
-                    Err(_) => paginate::Next::Page(self.paginator.pages_seen + 1),
+                let followed = url::Url::parse(&requested)
+                    .ok()
+                    .zip(self.client.api_url().ok())
+                    .and_then(|(requested, api)| confine_reference(&u, &requested, &api).ok());
+                self.next = Some(match followed {
+                    Some(url) => paginate::Next::Url(url.into()),
+                    None => paginate::Next::Page(self.paginator.pages_seen + 1),
                 });
             }
             next => self.next = Some(next),
