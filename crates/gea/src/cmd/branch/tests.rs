@@ -239,6 +239,19 @@ fn protect_new_rule_uses_d4_defaults() {
     "#);
 }
 
+/// Bug this prevents: refusing to protect a branch that does not exist yet. A rule is a pattern
+/// Gitea applies to whatever branch is later pushed with that name, so a release branch can be
+/// protected before it is cut.
+#[test]
+fn protect_a_branch_that_does_not_exist_yet() {
+    let (result, _, fake) = run(&["branch", "protect", "nope"]);
+    result.unwrap();
+    assert_eq!(
+        t::body(&fake, "POST", "/api/v1/repos/o/r/branch_protections")["rule_name"],
+        json!("nope")
+    );
+}
+
 /// **Review focus: create-or-patch.** On an existing rule only the named field is sent.
 #[test]
 fn protect_existing_rule_patches_only_named_fields() {

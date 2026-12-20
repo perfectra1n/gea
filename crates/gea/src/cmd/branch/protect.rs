@@ -21,7 +21,7 @@
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::context::RepoContext;
-use gitea_core::error::{Resource, Result};
+use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{BranchProtection, CreateBranchProtectionOption, EditBranchProtectionOption};
 
@@ -41,9 +41,10 @@ const DEFAULT_APPROVALS: i64 = 1;
 #[command(long_about = "\
 Protect branches, or change how they are protected.
 
-Each BRANCH gets a rule of its own; --pattern protects every branch matching a glob. A rule
-that exists is edited, and only the settings named by a flag change. A new rule requires 1
-approval and allows no direct pushes unless the flags say otherwise.
+Each BRANCH gets a rule of its own, and may not exist yet: the rule protects it once it is
+pushed. --pattern protects every branch matching a glob. A rule that exists is edited, and
+only the settings named by a flag change. A new rule requires 1 approval and allows no direct
+pushes unless the flags say otherwise.
 
 Adding or removing pushers turns the allow-list on (only those listed may push directly), or,
 when it ends up empty, turns direct pushes off.
@@ -332,10 +333,17 @@ pub async fn protect(
             Plan::resolve(
                 &a.branches,
                 async |b: &RefName| {
-                    api.repo()
-                        .get_branch(&slug.owner, &slug.name, b.as_str())
-                        .await
-                        .map_err(|e| resolve::retarget_missing(e, Resource::Branch, b, &slug))?;
+                    // A rule is a pattern Gitea applies to whatever branch has that name, so one
+                    // can be made before the branch exists; a missing branch is only said, in
+                    // case it is a typo.
+                    match api.repo().get_branch(&slug.owner, &slug.name, b.as_str()).await {
+                        Ok(_) => {}
+                        Err(e) if resolve::is_missing(&e) => support::warn(&format!(
+                            "note: {slug} has no branch {b} yet; the rule protects it once it is \
+                             pushed"
+                        )),
+                        Err(e) => return Err(e),
+                    }
                     decide(RulePattern::exactly(b))
                 },
                 same_rule,
