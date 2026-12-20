@@ -462,10 +462,12 @@ async fn member_visibility(
     let verb = if public { "publicize" } else { "conceal" };
     if let Err(e) = sent {
         // Your own membership is always yours to change, so a 403 on it has another cause (not
-        // a member, say) and the server's words stand alone.
+        // a member, say) and the server's words stand alone; so they do when gea cannot tell
+        // whose it is.
         let forbidden = matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. });
-        let explain =
-            forbidden && !gitea_core::dry_run::withheld(&e) && !is_me(api, args, &user).await;
+        let explain = forbidden
+            && !gitea_core::dry_run::withheld(&e)
+            && is_me(api, args, &user).await == Some(false);
         return Err(if explain { who_can_change(e, reach, &args.org, &user, verb) } else { e });
     }
     let done = if public { "publicized" } else { "concealed" };
@@ -477,15 +479,16 @@ async fn member_visibility(
 }
 
 /// Whether `user` is the caller: no USER or `@me`, or a login that is the token's own (asked of
-/// the server only then).
-async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> bool {
+/// the server only then). `None` when the server could not say who the caller is.
+async fn is_me(api: &Api, args: &VisibilityArgs, user: &str) -> Option<bool> {
     match args.user.as_ref().and_then(UserArg::login) {
-        None => true,
+        None => Some(true),
         Some(_) => api
             .user()
             .get_current()
             .await
-            .is_ok_and(|me| crate::cmd::support::resolve::same_name_ci(&me.login, user)),
+            .ok()
+            .map(|me| crate::cmd::support::resolve::same_name_ci(&me.login, user)),
     }
 }
 
@@ -667,11 +670,20 @@ mod tests {
         assert_eq!(t::calls(&fake, "DELETE", "/api/v1/orgs/acme/public_members/bob").len(), 1);
     }
 
+    /// A transport that also answers `GET /user` as `ada`, so a refusal on `bob`'s membership is
+    /// known to be someone else's.
+    fn signed_in_as_ada(
+        fake: gitea_core::http::transport::FakeTransport,
+    ) -> Arc<gitea_core::http::transport::FakeTransport> {
+        use crate::cmd::support::testing as t;
+        Arc::new(t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"ada"}"#)))
+    }
+
     /// Bug this prevents: a member trying to publicize someone else seeing a bare 403.
     #[test]
     fn another_members_visibility_is_refused_naming_who_can_change_it() {
         use crate::cmd::support::testing as t;
-        let fake = Arc::new(t::on(
+        let fake = signed_in_as_ada(t::on(
             t::transport(),
             "PUT",
             "/api/v1/orgs/acme/public_members/bob",
@@ -689,11 +701,37 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: a failed `GET /user` read as "you are someone else", so a refusal on
+    /// what may be your own membership was explained as another member's. When gea cannot tell
+    /// who you are, the server's error stands as it is.
+    #[test]
+    fn an_unknown_caller_leaves_the_refusal_alone() {
+        use crate::cmd::support::testing as t;
+        let fake = t::on(
+            t::transport(),
+            "PUT",
+            "/api/v1/orgs/acme/public_members/bob",
+            Canned::json(403, r#"{"message":"Cannot publicize another member"}"#),
+        );
+        let fake = Arc::new(t::on(
+            fake,
+            "GET",
+            "/api/v1/user",
+            Canned::json(500, r#"{"message":"database is locked"}"#),
+        ));
+        let (result, _) =
+            t::run_captured(&["org", "member", "publicize", "acme", "bob"], fake, t::checkout);
+        let e = result.unwrap_err();
+        assert!(matches!(e.kind(), gitea_core::error::ErrorKind::Forbidden { .. }), "{e}");
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        assert!(!hint.contains("ask"), "{hint}");
+    }
+
     /// The command the hint names reaches the instance this one ran against.
     #[test]
     fn the_who_can_change_hint_carries_the_host() {
         use crate::cmd::support::testing as t;
-        let fake = Arc::new(t::on(
+        let fake = signed_in_as_ada(t::on(
             t::transport(),
             "PUT",
             "/api/v1/orgs/acme/public_members/bob",
