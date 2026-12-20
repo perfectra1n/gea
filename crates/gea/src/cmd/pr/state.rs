@@ -209,8 +209,8 @@ pub async fn run_comment(
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
 
-    let supplied = args.body.resolve(rt, "")?;
-    let body = match supplied.body {
+    // The whole buffer: a comment has no title for an editor's first line to become.
+    let body = match args.body.read(rt, "", support::Ext::Markdown)? {
         Some(b) if !b.trim().is_empty() => b,
         _ if support::can_prompt(rt) => {
             support::interact::ask(support::interact::Needed::Flag("--body"), "Comment", None)?
@@ -333,9 +333,11 @@ async fn edit(
 ) -> Result<(PullRequest, Vec<String>)> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    // Seeded with the current body, so `-e` opens what is there rather than a blank buffer —
-    // an editor that discards the existing description is a trap, not a convenience.
-    let supplied = args.body.resolve(rt, &found.pr.body)?;
+    // Seeded with the current title and body, so `-e` opens what is there rather than a blank
+    // buffer — an editor that discards the existing description is a trap, not a convenience —
+    // and its first line is the title, as `-e` promises and `issue edit -e` does.
+    let title = args.title.as_deref().unwrap_or(&found.pr.title);
+    let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
     let mut body = Map::new();
     if let Some(title) = args.title.clone().or(supplied.title) {
         body.insert("title".to_owned(), Value::String(title));

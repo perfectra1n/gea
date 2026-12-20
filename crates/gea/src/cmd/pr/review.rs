@@ -114,8 +114,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let comments = inline_comments(&api, &found, args).await?;
     let needs_body = needs_body(&event) && comments.is_empty();
 
-    let supplied = args.body.resolve(rt, "")?;
-    let body = match supplied.body {
+    // The whole buffer: a review has no title for an editor's first line to become.
+    let body = match args.body.read(rt, "", support::Ext::Markdown)? {
         Some(b) => b,
         None if !needs_body => String::new(),
         None if support::can_prompt(rt) => {

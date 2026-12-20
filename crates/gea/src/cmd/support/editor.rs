@@ -37,17 +37,6 @@ pub struct TitleBody {
 }
 
 impl TitleBody {
-    /// The whole text, for a comment: something with a body and no title.
-    ///
-    /// An editor session always splits off a first line as the title, and dropping it would lose
-    /// the first line of what was written.
-    pub fn into_text(self) -> Option<String> {
-        match (self.title, self.body) {
-            (Some(t), Some(b)) => Some(format!("{t}\n\n{b}")),
-            (t, b) => t.or(b),
-        }
-    }
-
     /// The pair as plain strings, with an absent half becoming `""`.
     ///
     /// For the call sites that go straight into a request body where the API treats an empty
@@ -140,7 +129,8 @@ impl BodyOpts {
     }
 
     /// The body alone, or `None` when no source was named: for a command whose title is not in
-    /// the editor buffer (`wiki edit`). `seed` starts the editor session, which is what makes
+    /// the editor buffer (`wiki edit`, a comment, a review, a reply), which gets the buffer whole.
+    /// [`BodyOpts::resolve`] would split its first line off as a title and lose it. `seed` starts the editor session, which is what makes
     /// `wiki edit -e` an edit rather than a retype; `ext` is the buffer's kind.
     pub fn read(&self, rt: &Runtime, seed: &str, ext: Ext) -> Result<Option<String>> {
         Ok(self.text(rt, seed, ext)?.map(|t| match t {

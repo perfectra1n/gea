@@ -167,8 +167,8 @@ pub(crate) async fn run_reply(
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, checked.selector.as_ref()).await?;
 
-    let supplied = args.body.resolve(rt, "")?;
-    let body = match supplied.into_text() {
+    // The whole buffer: a reply has no title for an editor's first line to become.
+    let body = match args.body.read(rt, "", support::Ext::Markdown)? {
         Some(b) if !b.trim().is_empty() => b,
         _ if support::can_prompt(rt) => {
             support::interact::ask(support::interact::Needed::Flag("--body"), "Reply", None)?
@@ -931,16 +931,6 @@ mod tests {
             // refusal costs no request at all.
             assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
         }
-    }
-
-    /// Bug this prevents: `-e` losing the first line of a reply, which an editor session splits
-    /// off as a title that a comment has nowhere to put.
-    #[test]
-    fn an_editor_reply_keeps_its_first_line() {
-        let text = support::editor::split_editor_text("Good catch.\n\nFixed in 4f2e1c9.\n");
-        assert_eq!(text.into_text().as_deref(), Some("Good catch.\n\nFixed in 4f2e1c9."));
-        let one = support::editor::split_editor_text("thanks\n");
-        assert_eq!(one.into_text().as_deref(), Some("thanks"));
     }
 
     #[test]

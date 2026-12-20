@@ -335,6 +335,51 @@ mod output_contract {
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }
 
+    /// Bug this prevents: `pr comment -e` (and `review -e`, `reply -e`) sending the editor buffer
+    /// without its first line, which was split off as a title none of them has.
+    #[test]
+    fn a_body_only_editor_buffer_is_sent_whole() {
+        let written = "First line\nsecond line\n";
+        for (argv, method, path, field) in [
+            (
+                &["pr", "comment", "5", "-e"][..],
+                "POST",
+                "/api/v1/repos/o/r/issues/5/comments",
+                "body",
+            ),
+            (
+                &["pr", "review", "5", "--comment", "-e"],
+                "POST",
+                "/api/v1/repos/o/r/pulls/5/reviews",
+                "body",
+            ),
+            (
+                &["pr", "reply", "5", "--to", "123", "-e"],
+                "POST",
+                "/api/v1/repos/o/r/pulls/5/comments/123/replies",
+                "body",
+            ),
+        ] {
+            let fake = fake();
+            crate::runtime::testing::configure("editor", "printf 'First line\\nsecond line\\n' >");
+            t::run_argv(argv, Arc::clone(&fake), t::checkout)
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(t::body(&fake, method, path)[field], written, "{argv:?}");
+        }
+    }
+
+    /// Bug this prevents: `pr edit -e` opening on the body alone and then taking the body's first
+    /// line for the new title. The buffer holds the title and the body, as `issue edit -e`'s does.
+    #[test]
+    fn pr_edit_opens_the_editor_on_the_title_and_the_body() {
+        let fake = fake();
+        crate::runtime::testing::configure("editor", "sed -i -e '1s/^/edited /'");
+        t::run_argv(&["pr", "edit", "5", "-e"], Arc::clone(&fake), t::checkout).unwrap();
+        let sent = t::body(&fake, "PATCH", "/api/v1/repos/o/r/pulls/5");
+        assert_eq!(sent["title"], "edited Add the thing");
+        assert_eq!(sent["body"], "Why it matters.");
+    }
+
     /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
     /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
     /// have printed.
