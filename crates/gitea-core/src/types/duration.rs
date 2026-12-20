@@ -205,14 +205,21 @@ impl FromStr for HttpTimeout {
 }
 
 impl fmt::Display for HttpTimeout {
-    /// `0` for none, else whole seconds in the compact grammar (`1m30s`), which parses back.
+    /// `0` for none, else the compact grammar down to the nanosecond (`1m30s`, `1s500ms`,
+    /// `250us`), which parses back to the same timeout: a part under a second is never dropped,
+    /// so a timeout never prints as `0`, which reads back as none.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Some(d) = self.0 else { return f.write_str("0") };
-        let mut rest = d.as_secs();
-        if rest == 0 {
-            return write!(f, "{}ms", d.as_millis());
-        }
-        for (unit, size) in [("h", 3_600u64), ("m", 60), ("s", 1)] {
+        let mut rest = d.as_nanos();
+        const UNITS: [(&str, u128); 6] = [
+            ("h", 3_600_000_000_000),
+            ("m", 60_000_000_000),
+            ("s", 1_000_000_000),
+            ("ms", 1_000_000),
+            ("us", 1_000),
+            ("ns", 1),
+        ];
+        for (unit, size) in UNITS {
             let n = rest / size;
             if n > 0 {
                 write!(f, "{n}{unit}")?;
@@ -264,8 +271,35 @@ mod tests {
 
     #[test]
     fn http_timeout_displays_what_it_parses() {
-        for text in ["0", "30s", "1m30s", "2h"] {
+        for text in ["0", "30s", "1m30s", "2h", "1s500ms", "250ms", "1ms500us", "1ns", "2h1ns"] {
             assert_eq!(text.parse::<HttpTimeout>().unwrap().to_string(), text);
+        }
+    }
+
+    /// Bug this prevents: `config list` showing a timeout that `config set` reads back as
+    /// another: `1.5s` printed as `1s`, or 500 microseconds as `0ms`, which is no timeout at
+    /// all. Every duration, down to the nanosecond, prints as text that parses to itself.
+    #[test]
+    fn http_timeout_round_trips_through_its_display() {
+        // A fixed xorshift sequence: many durations, the same ones each run.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let edges = [1, 999, 1_000, 1_000_000, 999_999_999, 1_000_000_000, 3_600_000_000_001];
+        let random = (0..2_000).map(|_| {
+            // Up to a week, at every precision from whole hours down to nanoseconds.
+            let nanos = next() % (7 * 24 * 3_600 * 1_000_000_000);
+            nanos - nanos % [1, 1_000, 1_000_000, 1_000_000_000][(next() % 4) as usize]
+        });
+        for nanos in edges.into_iter().chain(random).filter(|n| *n > 0) {
+            let timeout = HttpTimeout::after(Duration::from_nanos(nanos));
+            let shown = timeout.to_string();
+            assert_ne!(shown, "0", "{nanos}ns printed as no timeout");
+            assert_eq!(shown.parse::<HttpTimeout>().unwrap(), timeout, "{nanos}ns as {shown}");
         }
     }
 }
