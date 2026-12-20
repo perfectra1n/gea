@@ -211,6 +211,15 @@ impl std::error::Error for Error {
     }
 }
 
+/// When a [`ErrorKind::TargetsFailed`] failed: before anything was changed, or after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetsPhase {
+    /// Checking each target before any is changed: nothing was changed.
+    Check,
+    /// Acting on each checked target: the targets that did not fail are done.
+    Act,
+}
+
 /// Why one step of a [`ErrorKind::PartlyDone`] failed: the reason, and what the error that
 /// stopped it carried — the request it was answering, its hint, and its exit code — so a partial
 /// report loses none of what the error alone would have said.
@@ -1231,14 +1240,20 @@ pub enum ErrorKind {
     Io(std::io::Error),
     /// A command given several targets (`gea issue close 3 4 5`) could not act on all of them.
     ///
-    /// `failed` holds each target that failed, as the user named it, with the one-line reason;
-    /// `total` is how many were named. Every target is checked before any is changed, so a
-    /// failed check means nothing was changed; a failure while acting leaves the others done.
-    /// With a single target the command returns that target's own error instead, so its exit
-    /// code (5 for a not-found, 2 for a refusal) is what a script already branches on.
+    /// `phase` says when: every target is checked before any is changed, so after a failed
+    /// [`TargetsPhase::Check`] nothing was changed and the whole command is run again, while a
+    /// failure while acting ([`TargetsPhase::Act`]) leaves the other targets done and only the
+    /// failed ones are run again. `failed` holds each target that failed, as the user named it,
+    /// with the one-line reason; `total` is how many distinct targets there were. `retry` is the
+    /// command that runs it again (the whole command after a failed check, the failed targets
+    /// after a failed act), when the caller can build one; without it the advice says which in
+    /// words. With a single target the command returns that target's own error instead, so its
+    /// exit code (5 for a not-found, 2 for a refusal) is what a script already branches on.
     TargetsFailed {
+        phase: TargetsPhase,
         failed: Vec<(String, String)>,
         total: usize,
+        retry: Option<String>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
     /// steps after it did not. `done` names the steps that ran, `failed` each one that failed

@@ -516,7 +516,12 @@ impl Reruns {
             },
             (_, _) => {
                 let failed = refused.into_iter().map(|(run, e)| (run, e.to_string())).collect();
-                Err(Error::new(ErrorKind::TargetsFailed { failed, total: self.tried }))
+                Err(Error::new(ErrorKind::TargetsFailed {
+                    phase: gitea_core::error::TargetsPhase::Act,
+                    failed,
+                    total: self.tried,
+                    retry: None,
+                }))
             }
         }
     }

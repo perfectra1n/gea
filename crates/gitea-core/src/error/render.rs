@@ -29,7 +29,7 @@ use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RedirectRefusal, RemoteCandidate, RequestCtx,
-    Resource, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
+    Resource, TargetsPhase, TlsProblem, TokenSource, UpgradeProblem, WarningFix,
 };
 use crate::types::{RepoRef, RepoSlug};
 
@@ -539,7 +539,12 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         Upgrade(problem) => upgrade_headline(problem),
         Io(e) => format!("a local file operation failed: {e}"),
-        TargetsFailed { failed, total } => format!("{} of {total} targets failed", failed.len()),
+        TargetsFailed { phase: TargetsPhase::Check, failed, total, .. } => {
+            format!("{} of {total} targets failed their check; nothing was changed", failed.len())
+        }
+        TargetsFailed { phase: TargetsPhase::Act, failed, total, .. } => {
+            format!("{} of {total} targets failed", failed.len())
+        }
         PartlyDone { what, failed, .. } => format!(
             "{what}, but {} step{} after it failed",
             failed.len(),
@@ -2453,21 +2458,46 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, "df -h .").and_text("  (out of space?)"))
             .todo(Line::text("2. check that the path exists and is writable by you")),
 
-        // Each target's own reason, then the retry: only what failed, since the rest is done
-        // and acting on it again is not a no-op for every verb (a second delete is a 404).
-        TargetsFailed { failed, .. } => {
+        // Each target's own reason, then the retry. A failed check changed nothing, so the
+        // retry is the whole command: running only the failed targets would never act on the
+        // ones that passed. A failure while acting left the rest done, and acting on them again
+        // is not a no-op for every verb (a second delete is a 404), so the retry is only what
+        // failed.
+        TargetsFailed { phase, failed, retry, .. } => {
             let mut a = a;
             for (i, (target, reason)) in failed.iter().enumerate() {
                 let line = format!("{target}: {reason}");
                 a = if i == 0 { a.fact("failed", line) } else { a.cont(line) };
             }
-            let names: Vec<&str> = failed.iter().map(|(target, _)| target.as_str()).collect();
-            a.todo(Line::text("fix what each failure names, then run the same command for only these targets:"))
-                .todo(Line::step(1, names.join(" ")))
-                .todo(Line::note(
-                    "every target is checked before any is changed, so a failed check changed nothing; \
-                     a failure while acting leaves the other targets done.",
-                ))
+            let names = || {
+                let quoted: Vec<String> =
+                    failed.iter().map(|(target, _)| crate::dry_run::shell_word(target)).collect();
+                quoted.join(" ")
+            };
+            match (phase, retry) {
+                (TargetsPhase::Check, Some(cmd)) => a
+                    .todo(Line::text(
+                        "nothing was changed. Fix what each failure names, then run the whole \
+                         command again:",
+                    ))
+                    .todo(Line::step(1, reaching(ctx, cmd))),
+                (TargetsPhase::Check, None) => a.todo(Line::text(
+                    "nothing was changed. Fix what each failure names, then run the whole \
+                     command again, every target included.",
+                )),
+                (TargetsPhase::Act, Some(cmd)) => a
+                    .todo(Line::text(
+                        "the other targets are done. Fix what each failure names, then run the \
+                         command again for only these targets:",
+                    ))
+                    .todo(Line::step(1, reaching(ctx, cmd))),
+                (TargetsPhase::Act, None) => a
+                    .todo(Line::text(
+                        "the other targets are done. Fix what each failure names, then run the \
+                         command again naming only these targets:",
+                    ))
+                    .todo(Line::text("  ").and_literal(names())),
+            }
         }
 
         // What ran, what failed and why, then the commands that finish the job, in order.
@@ -3382,11 +3412,19 @@ mod tests {
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             TargetsFailed {
+                phase: TargetsPhase::Act,
                 failed: vec![
                     ("4".into(), "issue #4 was not found in perf3ct/gea".into()),
                     ("7".into(), "the server answered 403: permission denied".into()),
                 ],
                 total: 3,
+                retry: None,
+            },
+            TargetsFailed {
+                phase: TargetsPhase::Check,
+                failed: vec![("4".into(), "issue #4 was not found in perf3ct/gea".into())],
+                total: 3,
+                retry: Some("gea issue delete 1 4 7".into()),
             },
             PartlyDone {
                 what: "acme/x was created".into(),
@@ -3633,9 +3671,13 @@ mod tests {
             // shown as data because a command rebuilt from it would be a different request.
             // So too a listing that never ended with no request to name: its remedy is the
             // user's own command with --limit.
-            let own_command = matches!(kind, ErrorKind::DryRunWithheld { .. })
-                || (ctx.path.is_none()
-                    && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
+            // And several targets' failure when the command could not be named: its remedy is
+            // the user's own command, whole or with only the failed targets, said in words.
+            let own_command = matches!(
+                kind,
+                ErrorKind::DryRunWithheld { .. } | ErrorKind::TargetsFailed { retry: None, .. }
+            ) || (ctx.path.is_none()
+                && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
                 assert!(
                     advice.todo.iter().any(Line::has_command),
@@ -4322,20 +4364,63 @@ mod tests {
         ));
     }
 
-    /// Several targets, two failed: each reason on its own line under the headline's count, and
-    /// a retry that names only the failed targets, because the rest are already done.
+    /// Several targets, two failed while acting: each reason on its own line under the
+    /// headline's count, and a retry that names only the failed targets, because the rest are
+    /// already done. Without a command to name, the targets are named, quoted for a shell.
     #[test]
     fn snapshot_targets_failed_lists_each_failure_and_retries_only_those() {
         insta::assert_snapshot!(snap(
             ErrorKind::TargetsFailed {
+                phase: TargetsPhase::Act,
                 failed: vec![
                     ("4".into(), "issue #4 was not found in perf3ct/gea".into()),
-                    ("7".into(), "the server answered 403: permission denied".into()),
+                    ("#7".into(), "the server answered 403: permission denied".into()),
                 ],
                 total: 3,
+                retry: None,
             },
             RequestCtx::default()
         ));
+        insta::assert_snapshot!(
+            "targets_failed_act_with_its_command",
+            snap(
+                ErrorKind::TargetsFailed {
+                    phase: TargetsPhase::Act,
+                    failed: vec![("4".into(), "the server answered 403: permission denied".into())],
+                    total: 3,
+                    retry: Some("gea issue delete 4".into()),
+                },
+                RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
+            )
+        );
+    }
+
+    /// Bug this prevents: `issue delete 1 2 3` with 2 missing advising a rerun of only `2`, so 1
+    /// and 3, which passed their check but were never deleted because nothing is changed after
+    /// a failed check, would never be deleted. A failed check retries the whole command.
+    #[test]
+    fn snapshot_a_failed_check_retries_the_whole_command() {
+        insta::assert_snapshot!(snap(
+            ErrorKind::TargetsFailed {
+                phase: TargetsPhase::Check,
+                failed: vec![("2".into(), "issue #2 was not found in perf3ct/gea".into())],
+                total: 3,
+                retry: Some("gea issue delete 1 2 3".into()),
+            },
+            RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
+        ));
+        insta::assert_snapshot!(
+            "targets_failed_check_without_a_command",
+            snap(
+                ErrorKind::TargetsFailed {
+                    phase: TargetsPhase::Check,
+                    failed: vec![("2".into(), "issue #2 was not found in perf3ct/gea".into())],
+                    total: 3,
+                    retry: None,
+                },
+                RequestCtx::default()
+            )
+        );
     }
 
     /// The main write done, a later step failed: what ran, what failed, and the commands that

@@ -23,7 +23,7 @@
 
 use std::fmt::Display;
 
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, ErrorKind, Result, TargetsPhase};
 
 use super::emit::held;
 use super::interact::{self, Action};
@@ -90,7 +90,8 @@ impl<T> Plan<T> {
         if failed.is_empty() {
             Ok(Self { targets })
         } else {
-            Err(Error::new(ErrorKind::TargetsFailed { failed, total }))
+            let phase = TargetsPhase::Check;
+            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
         }
     }
 
@@ -150,7 +151,8 @@ impl<T> Plan<T> {
         if failed.is_empty() {
             Ok(())
         } else {
-            Err(Error::new(ErrorKind::TargetsFailed { failed, total }))
+            let phase = TargetsPhase::Act;
+            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
         }
     }
 }
@@ -243,9 +245,10 @@ mod tests {
         assert!(deletes(&fake).is_empty(), "{:?}", testing::requests(&fake));
         assert_eq!(buf.text(), "");
         assert!(lines.is_empty());
-        let ErrorKind::TargetsFailed { failed, total } = e.kind() else {
+        let ErrorKind::TargetsFailed { phase, failed, total, .. } = e.kind() else {
             panic!("expected TargetsFailed, got {:?}", e.kind())
         };
+        assert_eq!(*phase, TargetsPhase::Check, "nothing was changed");
         assert_eq!(*total, 3);
         assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["2"]);
         assert_eq!(e.exit_code(), 1);

@@ -1368,7 +1368,7 @@ async fn several_refused_reruns_are_targets_failed() {
     assert_eq!(reruns.reran, 1);
     let err = reruns.into_result(&resolved(None), None).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
-    let ErrorKind::TargetsFailed { failed, total } = err.kind() else { panic!("{err:?}") };
+    let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
     assert_eq!(*total, 3);
     let named: Vec<&str> = failed.iter().map(|(label, _)| label.as_str()).collect();
     assert_eq!(named, ["ci.yml (run 6442)", "lint.yml (run 6445)"]);
