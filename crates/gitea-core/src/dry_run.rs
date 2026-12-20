@@ -176,9 +176,13 @@ impl fmt::Display for WithheldCommand {
 /// Quote a word only when a shell would split or expand it, so the common case stays readable
 /// and the uncommon one stays pasteable. The one quoting for every command gea prints for a
 /// reader to paste.
+///
+/// zsh counts: `^` is a glob operator there under `extendedglob`, and a word starting with `=`
+/// is replaced by the path of the command it names, so both are quoted.
 pub fn shell_word(s: &str) -> String {
     let plain = !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:=@,+%^".contains(&b));
+        && !s.starts_with('=')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:=@,+%".contains(&b));
     if plain { s.to_owned() } else { format!("'{}'", s.replace('\'', r"'\''")) }
 }
 
@@ -789,6 +793,22 @@ mod tests {
     use crate::http::transport::{Canned, FakeTransport};
     use bytes::Bytes;
     use http::HeaderMap;
+
+    /// Bug this prevents: a printed command that zsh expands rather than runs as shown. With
+    /// `extendedglob`, `^` anywhere is a glob operator (`^main` is every file but `main`), and a
+    /// word starting with `=` is replaced by the path of the command it names (`=ls`).
+    #[test]
+    fn shell_word_quotes_what_zsh_would_expand() {
+        assert_eq!(shell_word("^main"), "'^main'");
+        assert_eq!(shell_word("v1^2"), "'v1^2'");
+        assert_eq!(shell_word("=ls"), "'=ls'");
+        // `=` after the first character is a plain word in every shell (`key=value`).
+        assert_eq!(shell_word("key=value"), "key=value");
+        for plain in ["main", "o/r", "v1.0.0-rc.1+build", "-rc1", "user@host:8080", "50%"] {
+            assert_eq!(shell_word(plain), plain);
+        }
+        assert_eq!(shell_word("it's"), r"'it'\''s'");
+    }
 
     fn req(method: Method, url: &str, body: OutBody) -> HttpRequest {
         HttpRequest { method, url: url.to_owned(), headers: HeaderMap::new(), body, timeout: None }
