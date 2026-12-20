@@ -18,16 +18,17 @@ pub struct RootPath(String);
 
 impl RootPath {
     /// Join `segments` under the web root, each encoded with [`encode::seg`] (so `/` becomes
-    /// `%2F`). An empty segment, `.` or `..` is refused: an HTTP client or a proxy may resolve a
-    /// dot segment, even percent-encoded, and the request would then reach a different route.
+    /// `%2F`, and a dot segment, however it is spelled, is refused: an HTTP client or a proxy may
+    /// resolve one and the request would then reach a different route). An empty segment is
+    /// refused too, since it would address a different route as well.
     pub fn new<'a>(segments: impl IntoIterator<Item = &'a str>) -> Result<Self> {
         let mut path = String::new();
         for segment in segments {
-            if segment.is_empty() || segment == "." || segment == ".." {
-                return Err(usage(format!(
-                    "{segment:?} cannot be part of a web path; rename it, since an empty, `.` or \
-                     `..` name would address a different route"
-                )));
+            if segment.is_empty() {
+                return Err(usage(
+                    "an empty name cannot be part of a web path: it would address a different \
+                     route",
+                ));
             }
             path.push('/');
             path.push_str(&encode::seg(segment)?);

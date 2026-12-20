@@ -341,7 +341,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Edit(a) => {
             SetEdit::new(&a.add_event, &a.remove_event).validate("event", Compare::Exact)?;
             let config = config_from(&a.field)?;
-            refuse_secret_on_edit(&config, a.secret_file.as_ref(), &support::reach_args(globals))?;
+            refuse_secret_on_edit(&config, a.secret_file.as_ref(), support::Reach::of(globals))?;
             let header = a
                 .authorization_header_file
                 .as_ref()
@@ -731,18 +731,20 @@ const SECRET: &str = "secret";
 
 /// D7: Gitea's `editHook` never reads `config.secret` (see the module docs), so an edit that
 /// carries one would report success and change nothing. Refused before any request. `reach` is
-/// [`support::reach_args`], for the commands the refusal names.
+/// how the commands the refusal names reach this instance.
 fn refuse_secret_on_edit(
     config: &BTreeMap<String, String>,
     file: Option<&FileArg>,
-    reach: &str,
+    reach: support::Reach<'_>,
 ) -> Result<()> {
     if file.is_none() && !config.contains_key(SECRET) {
         return Ok(());
     }
     Err(support::usage(format!(
         "Gitea cannot change a hook's signing secret; delete and recreate the hook \
-         (`gea{reach} webhook delete ID` then `gea{reach} webhook create … --secret-file FILE`)"
+         (`{}` then `{}`)",
+        reach.command("webhook delete ID"),
+        reach.command("webhook create … --secret-file FILE"),
     )))
 }
 

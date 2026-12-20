@@ -46,7 +46,6 @@ use std::path::PathBuf;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt as _;
 use gitea_client::Api;
-use gitea_core::dry_run::shell_word;
 use gitea_core::error::render::Command;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::http::{Body, Method, RootPath, Source};
@@ -348,7 +347,7 @@ async fn list(
     emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::List).await?;
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
     if let Some(t) = &args.r#type {
         warn_unknown_type(rt, t);
     }
@@ -360,7 +359,7 @@ async fn list(
         args.name.as_deref(),
     )
     .await
-    .map_err(|e| explain(e, &reach, &owner))?;
+    .map_err(|e| explain(e, reach, &owner))?;
 
     if args.linked {
         // The API has no "linked to this repository" filter, so it is applied here. Named
@@ -369,7 +368,7 @@ async fn list(
         packages.retain(|p| p.repository.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name)));
     }
 
-    let shown = Shown::counted("packages").when_empty(nothing(&reach, &owner, args));
+    let shown = Shown::counted("packages").when_empty(nothing(reach, &owner, args));
     emit.list(&packages, shown, |t| fill_list(t, &packages))
 }
 
@@ -389,7 +388,7 @@ pub(crate) fn fill_list(t: &mut Table, packages: &[Package]) {
     }
 }
 
-fn nothing(reach: &str, owner: &str, args: &ListArgs) -> String {
+fn nothing(reach: support::Reach<'_>, owner: &str, args: &ListArgs) -> String {
     let mut filters: Vec<String> = Vec::new();
     if let Some(t) = &args.r#type {
         filters.push(format!("type {t}"));
@@ -406,7 +405,8 @@ fn nothing(reach: &str, owner: &str, args: &ListArgs) -> String {
         format!(" matching {}", filters.join(" and "))
     };
     format!(
-        "{owner} has no packages{suffix}. Publish with the registry's own tool, such as cargo publish, npm publish, or docker push, or upload to the generic registry with gea{reach} package upload."
+        "{owner} has no packages{suffix}. Publish with the registry's own tool, such as cargo publish, npm publish, or docker push, or upload to the generic registry with {}.",
+        reach.command("package upload")
     )
 }
 
@@ -420,11 +420,11 @@ async fn view(
     emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
     let found = resolve(
         api,
         Verb::View,
-        &reach,
+        reach,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -432,7 +432,7 @@ async fn view(
     )
     .await?;
 
-    emit.one_text(&found, |term| render_view(term, &found, &reach))
+    emit.one_text(&found, |term| render_view(term, &found, reach))
 }
 
 /// The `view` detail.
@@ -440,8 +440,8 @@ async fn view(
 /// The immutability note is printed every time rather than only on an attempted change, because
 /// "how do I edit this" is the next question and the answer — you cannot — is not the one people
 /// expect from a registry.
-/// `reach` is [`support::reach_args`], for the `files` hint at the end.
-pub(crate) fn render_view(term: &Term, p: &Package, reach: &str) -> String {
+/// `reach` is [`support::Reach`], for the `files` hint at the end.
+pub(crate) fn render_view(term: &Term, p: &Package, reach: support::Reach<'_>) -> String {
     // `let _ =` throughout: `fmt::Write` on a `String` cannot fail.
     use std::fmt::Write as _;
     let mut o = String::new();
@@ -481,15 +481,18 @@ pub(crate) fn render_view(term: &Term, p: &Package, reach: &str) -> String {
     let _ = writeln!(
         o,
         "This version cannot be edited. Publish a new version to make changes.\n\
-         List its files with `gea{reach} package files {} {} --type {}{}`.",
-        word(&p.name),
-        word(&p.version),
-        word(&p.r#type),
-        p.owner
-            .as_ref()
-            .filter(|u| !u.login.is_empty())
-            .map(|u| format!(" --owner {}", word(&u.login)))
-            .unwrap_or_default()
+         List its files with `{}`.",
+        {
+            let files = reach
+                .command("package files")
+                .operand(&name)
+                .operand(&version)
+                .flag_value("--type", &kind);
+            match p.owner.as_ref().filter(|u| !u.login.is_empty()) {
+                Some(u) => files.flag_value("--owner", &defang_line(&u.login)),
+                None => files,
+            }
+        }
     );
     o
 }
@@ -502,11 +505,11 @@ async fn files(
     emit: &mut Emit,
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Read).await?;
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
     let found = resolve(
         api,
         Verb::Files,
-        &reach,
+        reach,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -517,7 +520,7 @@ async fn files(
         .package()
         .list_package_files(&owner, &found.r#type, &found.name, &found.version)
         .await
-        .map_err(|e| explain(e, &reach, &owner))?;
+        .map_err(|e| explain(e, reach, &owner))?;
 
     let shown = Shown::counted("files").when_empty(format!(
         "{} {} has no files recorded",
@@ -563,8 +566,10 @@ async fn versions(
         &args.name,
         args.r#type.as_ref(),
         &Again {
-            reach: &support::reach_args(globals),
-            words: format!("versions {}", word(&args.name)),
+            reach: support::Reach::of(globals),
+            cmd: support::Reach::of(globals)
+                .command("package versions")
+                .operand(&defang_line(&args.name)),
         },
     )
     .await?;
@@ -578,7 +583,7 @@ async fn versions(
     )
     .await
     .map_err(|e| {
-        explain_missing(e, &support::reach_args(globals), &owner, &name, None, Some(&kind))
+        explain_missing(e, support::Reach::of(globals), &owner, &name, None, Some(&kind))
     })?;
     let shown = fetched.counted("versions");
     let versions = fetched.items;
@@ -600,13 +605,19 @@ pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
 async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let repo = link_target(&owner, &args.repo)?;
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
     let package = whole(
         api,
         &owner,
         &args.name,
         args.r#type.as_ref(),
-        &Again { reach: &reach, words: format!("link {} {}", word(&args.name), word(&args.repo)) },
+        &Again {
+            reach,
+            cmd: reach
+                .command("package link")
+                .operand(&defang_line(&args.name))
+                .operand(&defang_line(&args.repo)),
+        },
     )
     .await?;
     let shown = defang_line(&package.name);
@@ -623,7 +634,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
             return Err(usage(format!(
                 "{shown} is already linked to {}; unlink it first with `{}`",
                 defang_line(current),
-                package.command("unlink", &reach, &owner)
+                package.again(reach.command("package unlink"), &owner)
             )));
         }
         None => {}
@@ -635,8 +646,8 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
             } else if e.is_not_found() {
                 e.with_hint(format!(
                     "{owner} has no repository {repo:?}, or the package {shown} is gone. List the \
-                     repositories with `gea{reach} repo list {}`.",
-                    word(&owner)
+                     repositories with `{}`.",
+                    reach.command("repo list").operand(&defang_line(&owner))
                 ))
             } else if e.ctx.status == Some(400) {
                 // No version showed a link, yet Gitea refuses a package that has one: it is
@@ -645,7 +656,7 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
                     "{shown} is already linked to a repository of {owner} you cannot access; \
                      someone with write access to it (an owner of {owner}, or a site \
                      administrator) can unlink it with `{}`",
-                    package.command("unlink", &reach, &owner)
+                    package.again(reach.command("package unlink"), &owner)
                 ))
             } else {
                 e
@@ -658,13 +669,13 @@ async fn link(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &LinkArgs) ->
 
 async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
     let package = whole(
         api,
         &owner,
         &args.name,
         args.r#type.as_ref(),
-        &Again { reach: &reach, words: format!("unlink {}", word(&args.name)) },
+        &Again { reach, cmd: reach.command("package unlink").operand(&defang_line(&args.name)) },
     )
     .await?;
     // Sent even when no version shows a link: Gitea leaves the repository out of a package it
@@ -684,7 +695,7 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
                 "{shown} is linked to a repository of {owner} you cannot access; someone with \
                  write access to it (an owner of {owner}, or a site administrator) can unlink it \
                  with `{}`",
-                package.command("unlink", &reach, &owner)
+                package.again(reach.command("package unlink"), &owner)
             )));
         }
         Err(e) => return Err(e),
@@ -729,13 +740,13 @@ fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
 async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     if args.all {
-        return delete_all(rt, api, &owner, &support::reach_args(globals), args).await;
+        return delete_all(rt, api, &owner, support::Reach::of(globals), args).await;
     }
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
     let found = resolve(
         api,
         Verb::Delete,
-        &reach,
+        reach,
         &owner,
         &args.name,
         args.version.as_deref(),
@@ -755,7 +766,7 @@ async fn delete(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &DeleteArgs
     api.package()
         .delete_package_version(&owner, &found.r#type, &found.name, &found.version)
         .await
-        .map_err(|e| explain(e, &reach, &owner))?;
+        .map_err(|e| explain(e, reach, &owner))?;
     support::note(
         rt.term(),
         &format!(
@@ -774,7 +785,7 @@ async fn delete_all(
     rt: &Runtime,
     api: &Api,
     owner: &str,
-    reach: &str,
+    reach: support::Reach<'_>,
     args: &DeleteArgs,
 ) -> Result<()> {
     let package = whole(
@@ -782,7 +793,10 @@ async fn delete_all(
         owner,
         &args.name,
         args.r#type.as_ref(),
-        &Again { reach, words: format!("delete {} --all", word(&args.name)) },
+        &Again {
+            reach,
+            cmd: reach.command("package delete").operand(&defang_line(&args.name)).flag("--all"),
+        },
     )
     .await?;
     let count = package.versions.len();
@@ -1036,7 +1050,7 @@ fn digest(path: &std::path::Path) -> std::io::Result<(u64, String)> {
 /// creates).
 async fn version_files(
     api: &Api,
-    reach: &str,
+    reach: support::Reach<'_>,
     target: &Target<'_>,
 ) -> Result<Vec<gitea_model::PackageFile>> {
     let Target { owner, name, version } = *target;
@@ -1057,12 +1071,12 @@ async fn upload(
 ) -> Result<()> {
     let owner = owner_for(rt, api, globals, args.owner.as_ref(), Purpose::Write).await?;
     let target = Target { owner: &owner, name: args.name.as_str(), version: args.version.as_str() };
-    let reach = support::reach_args(globals);
+    let reach = support::Reach::of(globals);
 
     // A version keeps its files. A name it holds with this very content is skipped, so a re-run
     // after a partial upload converges; a name it holds with other content is refused before
     // anything is sent, rather than stopping halfway with some files in.
-    let existing = version_files(api, &reach, &target).await?;
+    let existing = version_files(api, reach, &target).await?;
     let mut done: Vec<String> = Vec::new();
     let mut to_send: Vec<&Upload> = Vec::new();
     for file in files {
@@ -1081,7 +1095,7 @@ async fn upload(
             }
             Held::Different => {
                 return Err(immutable(
-                    &reach,
+                    reach,
                     target.owner,
                     target.name,
                     target.version,
@@ -1126,7 +1140,7 @@ async fn upload(
             Err(e) => {
                 // Whatever failed, the version may hold the file anyway (a proxy timing out on
                 // a PUT that landed): read what it holds before saying what happened.
-                let now = version_files(api, &reach, &target).await.unwrap_or_default();
+                let now = version_files(api, reach, &target).await.unwrap_or_default();
                 match file.held_in(&now) {
                     Held::Same => support::warn(&format!(
                         "note: the upload of {} reported a failure, but the version holds it \
@@ -1140,15 +1154,8 @@ async fn upload(
                         } else {
                             Rerun::Converges
                         };
-                        let e = upload_failed(api, e, &reach, &target, file, held).await;
-                        return Err(partly_uploaded(
-                            e,
-                            &target,
-                            &done,
-                            &to_send[i..],
-                            &reach,
-                            next,
-                        ));
+                        let e = upload_failed(api, e, reach, &target, file, held).await;
+                        return Err(partly_uploaded(e, &target, &done, &to_send[i..], reach, next));
                     }
                 }
             }
@@ -1196,7 +1203,7 @@ impl Target<'_> {
 async fn upload_failed(
     api: &Api,
     e: Error,
-    reach: &str,
+    reach: support::Reach<'_>,
     target: &Target<'_>,
     file: &Upload,
     held: Held,
@@ -1244,13 +1251,13 @@ async fn token_works(api: &Api) -> bool {
 /// running it converges (unless `next` says it cannot, when no retry is printed). Before anything
 /// is in the version, the failure is reported as it is.
 ///
-/// `reach` is [`support::reach_args`], so the retry reaches the same instance as the same user.
+/// `reach` is [`support::Reach`], so the retry reaches the same instance as the same user.
 fn partly_uploaded(
     e: Error,
     target: &Target<'_>,
     done: &[String],
     rest: &[&Upload],
-    reach: &str,
+    reach: support::Reach<'_>,
     next: Rerun,
 ) -> Error {
     let ([failed, ..], false) = (rest, done.is_empty()) else { return e };
@@ -1281,22 +1288,17 @@ fn partly_uploaded(
     })
 }
 
-/// `gea package upload` of `files` to `target`, ready to paste; `reach` is
-/// [`support::reach_args`]. A path starting with `-` puts `--` before the operands, so it is not
-/// read as a flag.
-fn upload_command(target: &Target<'_>, files: &[&Upload], reach: &str) -> Command {
-    let cmd = Command::new("package upload")
+/// `gea package upload` of `files` to `target`, ready to paste. A path starting with `-` puts
+/// `--` before the operands, so it is not read as a flag.
+fn upload_command(target: &Target<'_>, files: &[&Upload], reach: support::Reach<'_>) -> Command {
+    let cmd = reach
+        .command("package upload")
         .operand(&defang_line(target.name))
         .operand(&defang_line(target.version));
-    let cmd = files
+    files
         .iter()
         .fold(cmd, |cmd, f| cmd.operand(&f.path.display().to_string()))
-        .flag_value("--owner", &defang_line(target.owner));
-    // `reach` is already a run of quoted flags.
-    match reach.trim_start() {
-        "" => cmd,
-        flags => cmd.flag(flags),
-    }
+        .flag_value("--owner", &defang_line(target.owner))
 }
 
 /// Whether running the upload again for the files left can finish the version.
@@ -1309,25 +1311,30 @@ enum Rerun {
 }
 
 /// A file the version already holds: packages are immutable, so the answer is a new version.
-fn immutable(reach: &str, owner: &str, name: &str, version: &str, file: &str) -> Error {
+fn immutable(
+    reach: support::Reach<'_>,
+    owner: &str,
+    name: &str,
+    version: &str,
+    file: &str,
+) -> Error {
     usage(format!(
         "{file} already exists in {name} {version}; packages are immutable — upload a new \
-         version, or delete this one with `gea{reach} package delete {} {} --type generic \
-         --owner {}`",
-        word(name),
-        word(version),
-        word(owner)
+         version, or delete this one with `{}`",
+        reach
+            .command("package delete")
+            .operand(&defang_line(name))
+            .operand(&defang_line(version))
+            .flag("--type generic")
+            .flag_value("--owner", &defang_line(owner))
     ))
 }
 
 // ------------------------------------------------------------------------------------ shared
-
-/// `s` as one shell word for a command printed in a hint, with any control character escaped
-/// first: package names, versions and types come from the server (a version is checked only for
-/// surrounding space), and a quoted word still carries a raw escape sequence to the terminal.
-fn word(s: &str) -> String {
-    shell_word(&defang_line(s))
-}
+//
+// Every value a printed command names goes in through `defang_line` first: package names,
+// versions and types come from the server (a version is checked only for surrounding space), and
+// the quoting `Command` gives a word still carries a raw escape sequence to the terminal.
 
 /// Whether a command reads an owner's packages or writes to them, which the note naming an
 /// inferred owner says: for a write it is the only sign of where the change lands.
@@ -1409,7 +1416,7 @@ async fn fetch(
 async fn resolve(
     api: &Api,
     verb: Verb,
-    reach: &str,
+    reach: support::Reach<'_>,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -1462,14 +1469,11 @@ impl Whole {
         self.versions.iter().find_map(|v| v.repository.as_ref().map(|r| r.full_name.as_str()))
     }
 
-    /// `gea package <verb>` for this package, ready to paste; `reach` as [`support::reach_args`].
-    fn command(&self, verb: &str, reach: &str, owner: &str) -> String {
-        format!(
-            "gea{reach} package {verb} {} --type {} --owner {}",
-            word(&self.name),
-            word(&self.r#type),
-            word(owner)
-        )
+    /// `cmd` (`gea package <verb>` from [`support::Reach`]) for this package of `owner`.
+    fn again(&self, cmd: Command, owner: &str) -> Command {
+        cmd.operand(&defang_line(&self.name))
+            .flag_value("--type", &defang_line(&self.r#type))
+            .flag_value("--owner", &defang_line(owner))
     }
 }
 
@@ -1495,12 +1499,12 @@ async fn whole(
     Ok(Whole { name, r#type: kind, versions })
 }
 
-/// The command an ambiguous `--type` refusal suggests once per registry: `reach` as
-/// [`support::reach_args`], and `words` (shell-quoted) between `gea package` and `--type`, such
-/// as `delete tool --all`.
+/// The command an ambiguous `--type` refusal suggests once per registry, with `--type` and
+/// `--owner` added: `cmd`, such as `gea package delete tool --all` from `reach`
+/// ([`support::Reach`]), which also reaches the commands other refusals name.
 struct Again<'a> {
-    reach: &'a str,
-    words: String,
+    reach: support::Reach<'a>,
+    cmd: Command,
 }
 
 /// The registry type of package `name`, and the server's spelling of the name.
@@ -1530,13 +1534,12 @@ async fn package_type(
             let lines: String = several
                 .iter()
                 .map(|(kind, _)| {
-                    format!(
-                        "\n  gea{} package {} --type {} --owner {}",
-                        again.reach,
-                        again.words,
-                        word(kind),
-                        word(owner)
-                    )
+                    let cmd = again
+                        .cmd
+                        .clone()
+                        .flag_value("--type", &defang_line(kind))
+                        .flag_value("--owner", &defang_line(owner));
+                    format!("\n  {cmd}")
                 })
                 .collect();
             Err(usage(format!(
@@ -1556,7 +1559,7 @@ async fn package_type(
 /// an owner with many packages cannot make a real package look missing.
 async fn named_versions(
     api: &Api,
-    reach: &str,
+    reach: support::Reach<'_>,
     owner: &str,
     r#type: Option<&str>,
     name: &str,
@@ -1612,7 +1615,7 @@ fn named(rows: Vec<Package>, name: &str) -> Vec<Package> {
 /// No package by that name (and version, and type), found locally: there was no server reply to
 /// quote, so it is a not-found with the advice, never a usage error.
 fn missing(
-    reach: &str,
+    reach: support::Reach<'_>,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -1657,18 +1660,24 @@ impl Verb {
 ///
 /// Lists them, because the user's next command is one of these lines and retyping the whole
 /// invocation from `--help` is friction they do not need.
-/// `reach` is [`support::reach_args`], so a pasted line reaches the same instance.
-fn ambiguous(verb: Verb, reach: &str, owner: &str, name: &str, candidates: &[Package]) -> Error {
-    let owner = word(owner);
+/// `reach` is [`support::Reach`], so a pasted line reaches the same instance.
+fn ambiguous(
+    verb: Verb,
+    reach: support::Reach<'_>,
+    owner: &str,
+    name: &str,
+    candidates: &[Package],
+) -> Error {
+    let owner = defang_line(owner);
     let mut lines = String::new();
     for p in candidates.iter().take(20) {
-        lines.push_str(&format!(
-            "\n  gea{reach} package {} {} {} --type {} --owner {owner}",
-            verb.as_str(),
-            word(&p.name),
-            word(&p.version),
-            word(&p.r#type)
-        ));
+        let cmd = reach
+            .command(&format!("package {}", verb.as_str()))
+            .operand(&defang_line(&p.name))
+            .operand(&defang_line(&p.version))
+            .flag_value("--type", &defang_line(&p.r#type))
+            .flag_value("--owner", &owner);
+        lines.push_str(&format!("\n  {cmd}"));
     }
     if candidates.len() > 20 {
         lines.push_str(&format!("\n  … and {} more", candidates.len() - 20));
@@ -1679,11 +1688,13 @@ fn ambiguous(verb: Verb, reach: &str, owner: &str, name: &str, candidates: &[Pac
         kinds.sort_unstable();
         kinds.dedup();
         if let [kind] = kinds.as_slice() {
-            lines.push_str(&format!(
-                "\nor every version at once:\n  gea{reach} package delete {} --all --type {} --owner {owner}",
-                word(name),
-                word(kind)
-            ));
+            let cmd = reach
+                .command("package delete")
+                .operand(&defang_line(name))
+                .flag("--all")
+                .flag_value("--type", &defang_line(kind))
+                .flag_value("--owner", &owner);
+            lines.push_str(&format!("\nor every version at once:\n  {cmd}"));
         }
     }
     usage(format!(
@@ -1696,7 +1707,7 @@ fn ambiguous(verb: Verb, reach: &str, owner: &str, name: &str, candidates: &[Pac
 
 fn explain_missing(
     e: Error,
-    reach: &str,
+    reach: support::Reach<'_>,
     owner: &str,
     name: &str,
     version: Option<&str>,
@@ -1715,19 +1726,20 @@ fn explain_missing(
         _ => name.to_owned(),
     };
     e.with_hint(format!(
-        "{owner} has no package {what}. Check the user or organization name, then run `gea{reach} package list {}`.",
-        word(owner)
+        "{owner} has no package {what}. Check the user or organization name, then run `{}`.",
+        reach.command("package list").operand(&defang_line(owner))
     ))
 }
 
-/// A failed package request explained. `reach` is [`support::reach_args`], for the commands the
+/// A failed package request explained. `reach` is [`support::Reach`], for the commands the
 /// hints name.
-fn explain(e: Error, reach: &str, owner: &str) -> Error {
+fn explain(e: Error, reach: support::Reach<'_>, owner: &str) -> Error {
     match &*e.kind {
         ErrorKind::RouteNotFound { .. } => e.with_hint(format!(
             "this instance did not answer the package endpoint; the registry can be switched off \
-             with [packages] ENABLED = false in app.ini. `gea{reach} nodeinfo` shows what the \
-             instance is running."
+             with [packages] ENABLED = false in app.ini. `{}` shows what the instance is \
+             running.",
+            reach.command("nodeinfo")
         )),
         ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
             "no such owner {owner:?}, or they have no package registry. Packages belong to a user \
@@ -1759,6 +1771,11 @@ mod tests {
     use clap::{CommandFactory, Parser};
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
+
+    /// The reach of a command run with no global flags: printed commands name no host.
+    fn nowhere() -> support::Reach<'static> {
+        support::Reach::of(Box::leak(Box::default()))
+    }
 
     #[derive(Parser)]
     struct Harness {
@@ -1848,7 +1865,8 @@ mod tests {
             testing::one_page(body),
         ));
         let api = testing::api(fake);
-        let found = resolve(&api, Verb::View, "", "acme", "mycrate", None, None).await.unwrap();
+        let found =
+            resolve(&api, Verb::View, nowhere(), "acme", "mycrate", None, None).await.unwrap();
         assert_eq!(found.name, "mycrate");
         assert_eq!(found.version, "1.2.3");
     }
@@ -1863,9 +1881,10 @@ mod tests {
             Canned::json(200, r#"{"id":1,"name":"mycrate","version":"1.2.3","type":"cargo"}"#),
         ));
         let api = testing::api(fake.clone());
-        let found = resolve(&api, Verb::View, "", "acme", "mycrate", Some("1.2.3"), Some("cargo"))
-            .await
-            .unwrap();
+        let found =
+            resolve(&api, Verb::View, nowhere(), "acme", "mycrate", Some("1.2.3"), Some("cargo"))
+                .await
+                .unwrap();
         assert_eq!(found.version, "1.2.3");
         assert_eq!(fake.call_count(), 1, "no listing request should have been made");
     }
@@ -1891,7 +1910,7 @@ mod tests {
     /// The detail view, which says out loud that the version cannot be edited.
     #[test]
     fn the_view_states_immutability_every_time() {
-        let out = render_view(&testing::term(), &packages()[0], "");
+        let out = render_view(&testing::term(), &packages()[0], nowhere());
         assert!(out.contains("cannot be edited"), "{out}");
         insta::assert_snapshot!("package_view_human", out);
     }
@@ -1911,7 +1930,7 @@ mod tests {
     fn an_ambiguous_name_refuses_and_lists_the_candidates() {
         let e = ambiguous(
             Verb::View,
-            "",
+            nowhere(),
             "my org",
             "mycrate",
             &[pkg("mycrate", "1.2.3", "cargo"), pkg("mycrate", "1.3.0", "cargo")],
@@ -1948,7 +1967,10 @@ mod tests {
                 org: None,
                 server_message: None,
             }),
-            " --host forge.test",
+            support::Reach::of(&crate::global::GlobalOpts {
+                host: Some("forge.test".to_owned()),
+                ..Default::default()
+            }),
             "acme",
             "mycrate",
             Some("1.0.0"),
@@ -1959,7 +1981,7 @@ mod tests {
         assert_eq!(e.ctx.status, Some(404));
         let msg = rendered(&e);
         // The command it names reaches the instance this one ran against.
-        assert!(msg.contains("gea --host forge.test package list acme"), "{msg}");
+        assert!(msg.contains("gea package list acme --host forge.test"), "{msg}");
         assert!(msg.contains("organization name"), "{msg}");
     }
 
@@ -1975,7 +1997,7 @@ mod tests {
                 org: None,
                 server_message: None,
             }),
-            "",
+            nowhere(),
             "acme",
         );
         assert_eq!(owner.exit_code(), 5);
@@ -1988,7 +2010,7 @@ mod tests {
                 path: "/packages/acme".to_owned(),
                 instance: None,
             }),
-            "",
+            nowhere(),
             "acme",
         );
         assert_eq!(route.exit_code(), 5);
@@ -2099,7 +2121,7 @@ mod whole_package {
         assert!(
             text.lines()
                 .filter(|l| l.contains("gea "))
-                .all(|l| l.contains("gea --host forge.test package")),
+                .all(|l| l.contains("gea package delete tool") && l.contains(" --host forge.test ")),
             "{text}"
         );
     }
@@ -2113,7 +2135,12 @@ mod whole_package {
         let (result, _) =
             run(&["package", "delete", "tool", "--all", "--owner", "acme", "--yes"], fake);
         let text = result.unwrap_err().to_string();
-        assert!(text.contains("gea package delete tool --all --type npm --owner acme"), "{text}");
+        assert!(
+            text.contains(
+                "gea package delete tool --host forge.test --all --type npm --owner acme"
+            ),
+            "{text}"
+        );
     }
 
     /// Each registry is its own namespace: a generic `tool` and an npm `Tool` are both what `tool`
@@ -2327,7 +2354,12 @@ mod whole_package {
         // Every suggested command names the owner, the destructive `--all` one above all: run
         // from another checkout, without it, it would act on a different owner's package.
         let msg = err.to_string();
-        assert!(msg.contains("gea package delete tool --all --type generic --owner acme"), "{msg}");
+        assert!(
+            msg.contains(
+                "gea package delete tool --host forge.test --all --type generic --owner acme"
+            ),
+            "{msg}"
+        );
         assert!(
             msg.lines().filter(|l| l.contains("gea package")).all(|l| l.contains("--owner acme")),
             "{msg}"
@@ -2401,7 +2433,12 @@ mod whole_package {
         assert_eq!(err.exit_code(), 2);
         let text = err.to_string();
         assert!(text.contains("A.bin already exists") && text.contains("immutable"), "{text}");
-        assert!(text.contains("gea package delete tool 1.0 --type generic --owner acme"), "{text}");
+        assert!(
+            text.contains(
+                "gea package delete tool 1.0 --host forge.test --type generic --owner acme"
+            ),
+            "{text}"
+        );
         assert!(!t::requests(&fake).iter().any(|r| r.starts_with("PUT")));
     }
 
