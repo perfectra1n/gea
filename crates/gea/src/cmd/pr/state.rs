@@ -340,16 +340,20 @@ async fn edit(
     // and its first line is the title, as `-e` promises and `issue edit -e` does.
     let title = args.title.as_deref().unwrap_or(&found.pr.title);
     let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
+    // After an editor session the buffer is the title and the whole description: its first line
+    // is the title over `--title`, which only seeded it, and a body deleted there is cleared
+    // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
+    // it, before anything is sent.
+    let (title, text) = if args.body.editor {
+        let (title, text) = supplied.edited()?;
+        (Some(title), Some(text))
+    } else {
+        (args.title.clone(), supplied.body)
+    };
     let mut body = Map::new();
-    // The editor's first line over `--title`: with `-e` the flag only seeds the buffer, and what
-    // the editor leaves there is the title. An abandoned buffer has none, and the flag stands.
-    if let Some(title) = supplied.title.or_else(|| args.title.clone()) {
+    if let Some(title) = title {
         body.insert("title".to_owned(), Value::String(title));
     }
-    // After an editor session the buffer is the whole description, so a body deleted there is
-    // cleared rather than left as it was.
-    let text =
-        if args.body.editor { Some(supplied.body.unwrap_or_default()) } else { supplied.body };
     if let Some(text) = text {
         body.insert("body".to_owned(), Value::String(text));
     }

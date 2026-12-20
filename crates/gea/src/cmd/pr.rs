@@ -445,6 +445,29 @@ mod output_contract {
         assert_eq!(sent["body"], "");
     }
 
+    /// Bug this prevents: `pr edit -e` with the buffer emptied, or its title line blanked,
+    /// renaming the pull request to `""` or sending an edit nobody wrote. It is refused as a usage
+    /// error, in `issue edit -e`'s words, and nothing is sent.
+    #[test]
+    fn pr_edit_refuses_an_editor_buffer_without_a_title() {
+        for (editor, what) in
+            [(": >", "an empty buffer"), ("sed -i -e '1s/.*//'", "an empty title line")]
+        {
+            let fake = fake();
+            crate::runtime::testing::configure("editor", editor);
+            let e = t::run_argv(&["pr", "edit", "5", "-e"], Arc::clone(&fake), t::checkout)
+                .expect_err(what);
+            assert_eq!(e.exit_code(), 2, "{what}: {e}");
+            assert!(
+                e.to_string().contains("the first line of the editor buffer is the title"),
+                "{what}: {e}"
+            );
+            let sent: Vec<_> =
+                t::requests(&fake).into_iter().filter(|r| !r.starts_with("GET ")).collect();
+            assert!(sent.is_empty(), "{what}: {sent:?}");
+        }
+    }
+
     /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
     /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
     /// have printed.

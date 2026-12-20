@@ -44,6 +44,20 @@ impl TitleBody {
     pub fn parts(self) -> (String, String) {
         (self.title.unwrap_or_default(), self.body.unwrap_or_default())
     }
+
+    /// The pair an editor session left for an edit whose buffer holds the title and the body:
+    /// the title, and the body with a deleted one as `""` so that deleting it clears it.
+    ///
+    /// The buffer is the only thing that could have supplied the title, so an empty first line,
+    /// an emptied buffer included, is refused as a usage error before anything is sent.
+    pub fn edited(self) -> Result<(String, String)> {
+        match self.title {
+            Some(title) => Ok((title, self.body.unwrap_or_default())),
+            None => {
+                Err(usage("the first line of the editor buffer is the title, and it was empty"))
+            }
+        }
+    }
 }
 
 /// Split what an editor session produced: **first line is the title, the rest is the body.**

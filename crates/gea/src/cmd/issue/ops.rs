@@ -617,12 +617,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>)> {
             patch.body.as_deref().unwrap_or(&issue.body),
         );
         let (title, body) =
-            support::split_editor_text(&cx.interact.edit(&seed, support::Ext::Markdown)?).parts();
-        if title.trim().is_empty() {
-            return Err(support::usage(
-                "the first line of the editor buffer is the title, and it was empty",
-            ));
-        }
+            support::split_editor_text(&cx.interact.edit(&seed, support::Ext::Markdown)?)
+                .edited()?;
         patch.title = Some(title);
         patch.body = Some(body);
     }
