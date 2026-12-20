@@ -511,7 +511,7 @@ pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
 /// operand after the board, so a title that starts with `-` (both then follow `--`) keeps them in
 /// order.
 pub fn add_column_command(scope: &Scope, board: &str) -> Command {
-    scope.command("project column add", &[board, "<TITLE>"])
+    scope.command("project column add", &[board]).placeholder("<TITLE>")
 }
 
 fn read_only(user: &str, host: &str) -> Error {
@@ -610,11 +610,11 @@ mod tests {
         let scope = Scope::Repo { owner: "o".into(), repo: "r".into(), host: "h.test".into() };
         assert_eq!(
             add_column_command(&scope, "Roadmap").to_string(),
-            "gea project column add Roadmap '<TITLE>' --host h.test -R o/r"
+            "gea project column add Roadmap <TITLE> --host h.test -R o/r"
         );
         assert_eq!(
             add_column_command(&scope, "-wip").to_string(),
-            "gea project column add --host h.test -R o/r -- -wip '<TITLE>'"
+            "gea project column add --host h.test -R o/r -- -wip <TITLE>"
         );
     }
 
