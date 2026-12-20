@@ -36,6 +36,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -386,6 +387,7 @@ impl Paging {
 // -------------------------------------------------------------------------------- the client
 
 type WaitSink = Arc<dyn Fn(&WaitNotice) + Send + Sync>;
+type WarningSink = Arc<dyn Fn(&Error) + Send + Sync>;
 
 struct Inner {
     /// `https://host[/subpath]/api/v1`, no trailing slash.
@@ -407,6 +409,9 @@ struct Inner {
     /// See [`Client::capabilities`] for the deadlock that conflating the two would cause.
     caps_gate: tokio::sync::Mutex<()>,
     on_wait: Option<WaitSink>,
+    on_warning: Option<WarningSink>,
+    /// Whether the `http` → `https` upgrade warning has been given; it is given once.
+    upgrade_warned: AtomicBool,
 }
 
 /// The API client. Cheap to clone (one `Arc`), which the paginated streams rely on.
@@ -436,6 +441,7 @@ pub struct ClientBuilder {
     login: Option<String>,
     probe_404: bool,
     on_wait: Option<WaitSink>,
+    on_warning: Option<WarningSink>,
     tls: TlsPolicy,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
 }
@@ -461,6 +467,7 @@ impl Client {
             login: None,
             probe_404: true,
             on_wait: None,
+            on_warning: None,
             tls: TlsPolicy::Verify,
             dry_run: None,
         }
@@ -679,6 +686,8 @@ impl Client {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.inner.on_wait.clone(),
+                on_warning: self.inner.on_warning.clone(),
+                upgrade_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -821,9 +830,14 @@ impl Client {
             let http = self.prepare(req, url)?;
             let replayable = http.body.is_replayable();
             let method = http.method.clone();
+            let sent =
+                (http.headers.contains_key(http::header::AUTHORIZATION)).then(|| http.url.clone());
 
             match self.inner.transport.execute(http).await {
                 Ok(resp) => {
+                    if let Some(sent) = &sent {
+                        self.note_upgrade(sent, &resp);
+                    }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
                     let decision = self.inner.retry.on_status(
@@ -862,6 +876,38 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Warn, once per client, when a request that carried a credential to `sent`, an `http://`
+    /// URL, was answered from `https://` on the same host. The credential crossed plain http
+    /// before the redirect; and `reqwest` drops `Authorization` from a redirect to another
+    /// port, so an upgrade from 80 to 443 is answered as if no credential had been sent.
+    /// Saving the instance as `https://` sends every request there directly.
+    fn note_upgrade(&self, sent: &str, resp: &Response) {
+        let (Some(sink), Some(landed)) = (&self.inner.on_warning, resp.redirected_to.as_deref())
+        else {
+            return;
+        };
+        let (Ok(from), Ok(to)) = (url::Url::parse(sent), url::Url::parse(landed)) else {
+            return;
+        };
+        if from.scheme() != "http" || to.scheme() != "https" || from.host_str() != to.host_str() {
+            return;
+        }
+        if self.inner.upgrade_warned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let dropped = from.port_or_known_default() != to.port_or_known_default();
+        let subpath = url::Url::parse(&self.inner.web_base)
+            .map(|u| u.path().trim_end_matches('/').to_owned())
+            .unwrap_or_default();
+        let (from, to) = (from.origin().ascii_serialization(), to.origin().ascii_serialization());
+        let problem = format!(
+            "{from} redirects to {to}: the credential went over plain http before the redirect{}",
+            if dropped { ", and the redirected request went without it" } else { "" }
+        );
+        let fix = crate::error::WarningFix::SaveAsHttps { host: format!("{to}{subpath}") };
+        sink(&Error::new(ErrorKind::Warning { problem, fix }));
     }
 
     /// Announce a wait that a user would otherwise experience as a hang, then sleep.
@@ -1210,6 +1256,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Called with a warning the client gives while it carries on: an [`ErrorKind::Warning`]
+    /// naming its own fix, such as an instance saved as `http://` that redirects to
+    /// `https://`. The binary prints it as a warning; the SDK's other users can ignore it.
+    pub fn on_warning<F: Fn(&Error) + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.on_warning = Some(Arc::new(f));
+        self
+    }
+
     /// Send reads, and withhold every write into `log` instead of sending it.
     ///
     /// Wraps whichever transport [`ClientBuilder::build`] ends up with — the default one or one
@@ -1249,6 +1303,8 @@ impl ClientBuilder {
                 caps: Mutex::new(None),
                 caps_gate: tokio::sync::Mutex::new(()),
                 on_wait: self.on_wait,
+                on_warning: self.on_warning,
+                upgrade_warned: AtomicBool::new(false),
             }),
         })
     }
@@ -1991,6 +2047,80 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------ web_bytes
+
+    /// Bug this prevents: an instance saved as `http://` that redirects to `https://` costing a
+    /// request its credential without a word. The token went over plain http before the
+    /// redirect, and on another port the redirected request went without it; the warning says
+    /// so once per client, with the fix, and never for an anonymous request.
+    #[tokio::test]
+    async fn an_authenticated_request_upgraded_to_https_warns_once() {
+        let warned = |base: &str, auth: Auth, landed: &str| {
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let sink = Arc::clone(&seen);
+            let t = FakeTransport::new()
+                .fallback(Canned::json(200, "{}").with_redirect_to(landed.to_owned()));
+            let c = Client::builder(base, auth)
+                .transport(Arc::new(t))
+                .on_warning(move |e: &Error| {
+                    let text = crate::error::render::render(e, crate::error::render::Color::Never);
+                    sink.lock().unwrap().push(text);
+                })
+                .build()
+                .unwrap();
+            (c, seen)
+        };
+
+        let (c, seen) = warned(
+            "http://git.example.org",
+            Auth::token("tok"),
+            "https://git.example.org/api/v1/user",
+        );
+        c.value(Request::get("/user")).await.unwrap();
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "once per client: {seen:?}");
+        assert!(
+            seen[0].contains("http://git.example.org redirects to https://git.example.org"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[0].contains("went without it"), "{}", seen[0]);
+        assert!(
+            seen[0].lines().any(|l| l.trim() == "gea auth login --host https://git.example.org"),
+            "{}",
+            seen[0]
+        );
+
+        // Same port: the credential is kept on the redirected request, but it still crossed
+        // plain http first; a subpath install is named with its subpath.
+        let (c, seen) = warned(
+            "http://h.example:3000/gitea",
+            Auth::token("tok"),
+            "https://h.example:3000/gitea/api/v1/user",
+        );
+        c.value(Request::get("/user")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(!seen[0].contains("went without it"), "{}", seen[0]);
+        assert!(
+            seen[0]
+                .lines()
+                .any(|l| l.trim() == "gea auth login --host https://h.example:3000/gitea"),
+            "{}",
+            seen[0]
+        );
+
+        // Nothing to warn about: no credential, or no upgrade.
+        for (base, auth, landed) in [
+            ("http://git.example.org", Auth::None, "https://git.example.org/api/v1/user"),
+            ("https://git.example.org", Auth::token("t"), "https://git.example.org/api/v1/u2"),
+            ("http://git.example.org", Auth::token("t"), "https://other.example/api/v1/user"),
+        ] {
+            let (c, seen) = warned(base, auth, landed);
+            c.value(Request::get("/user")).await.unwrap();
+            assert!(seen.lock().unwrap().is_empty(), "{base} -> {landed}");
+        }
+    }
 
     /// Bug this prevents: `--sudo` under the query style dropped from every request sent to a
     /// URL rather than built from parts — a release asset on the web root, a `Link` page — so

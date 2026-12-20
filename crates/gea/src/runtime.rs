@@ -196,7 +196,10 @@ impl Runtime {
             .retry(retry_policy(globals))
             // A wait nobody announced reads as a hang, and the user reaches for Ctrl-C in the
             // middle of a retry that was about to succeed.
-            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)));
+            .on_wait(|n: &WaitNotice| support::warn(&wait_line(n)))
+            // A warning the client gives as it carries on, such as an `http://` instance that
+            // redirects to `https://`, with the fix it names.
+            .on_warning(move |w: &Error| exit::warn(w, color));
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
             // or `$GITEA_TOKEN` — which is the whole difference between an actionable auth

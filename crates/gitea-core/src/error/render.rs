@@ -1680,6 +1680,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
             .todo(Line::text("a newer gea applies them: ").and_cmd("gea upgrade"))
             .todo(Line::text("or delete them from ").and_literal(path.display().to_string())),
+        Warning { fix: WarningFix::SaveAsHttps { host }, .. } => a
+            .todo(Line::text("save the host as https, so no request crosses plain http:"))
+            .todo(
+                Line::text("")
+                    .and_cmd(format!("gea auth login --host {}", crate::dry_run::shell_word(host))),
+            ),
 
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
@@ -3415,6 +3421,7 @@ mod tests {
             LogInAs { .. } => "LogInAs",
             Unset(_) => "Unset",
             UpgradeOrDelete { .. } => "UpgradeOrDelete",
+            SaveAsHttps { .. } => "SaveAsHttps",
         }
     }
 
@@ -3442,6 +3449,7 @@ mod tests {
             LogInAs { asked: "alice".into(), host: "git.example.org".into() },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
+            SaveAsHttps { host: "https://git.example.org".into() },
         ]
     }
 
@@ -3451,7 +3459,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 8, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 9, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.

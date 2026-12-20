@@ -410,6 +410,9 @@ pub enum WarningFix {
     /// `config.toml` at `path` holds keys this build does not know: a newer gea applies them,
     /// and deleting them from the file drops them.
     UpgradeOrDelete { path: PathBuf },
+    /// The instance is saved under `http://` and redirects to `https://`: logging in to `host`,
+    /// its `https://` address, sends every request there directly.
+    SaveAsHttps { host: String },
 }
 
 /// A single field-level complaint from a 422 response.
