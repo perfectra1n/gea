@@ -86,11 +86,15 @@ impl FromStr for RepoSlug {
 
 impl RepoSlug {
     /// `owner/name` from its two parts as written, a `.git` suffix dropped from the name. Both
-    /// must be there once it is: `o/.git` and `/r` name no repository.
+    /// must be there once it is: `o/.git` and `/r` name no repository. Neither may be `.` or
+    /// `..`, which a URL drops or climbs out of: `repos/o/..` is `repos`, another route.
     fn from_parts(owner: &str, name: &str) -> Result<Self, &'static str> {
         let name = name.trim_end_matches(".git");
         if owner.is_empty() || name.is_empty() {
             return Err("owner and name must both be present");
+        }
+        if [owner, name].iter().any(|p| matches!(*p, "." | "..")) {
+            return Err("`.` and `..` are no owner or repository name");
         }
         Ok(Self::new(owner, name))
     }
@@ -178,6 +182,26 @@ impl FromStr for RepoRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `-R ../r` or `-R o/..` accepted as a repository. A URL drops a `.` or
+    /// `..` segment, so `repos/o/..` reaches `repos`, another route, with the user's write.
+    #[test]
+    fn a_dot_segment_is_no_owner_or_name() {
+        for s in ["./r", "../r", "o/.", "o/..", "o/..git", "o/...git", "./.."] {
+            let err = s.parse::<RepoSlug>().unwrap_err();
+            assert!(err.reason.contains("`.` and `..`"), "{s}: {err}");
+            let err = s.parse::<RepoRef>().unwrap_err();
+            assert!(err.reason.contains("`.` and `..`"), "{s}: {err}");
+        }
+        for s in ["git.example.org/o/..", "https://git.example.org/sub/./.git"] {
+            assert!(s.parse::<RepoRef>().is_err(), "{s}");
+        }
+        // A dot inside a name is a name.
+        for s in ["o/.r", "o/r.", ".o/..r", "o/.github"] {
+            assert!(s.parse::<RepoSlug>().is_ok(), "{s}");
+            assert!(s.parse::<RepoRef>().is_ok(), "{s}");
+        }
+    }
 
     #[test]
     fn plain_slug() {
