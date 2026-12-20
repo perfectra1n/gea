@@ -247,8 +247,13 @@ fn insecure_note(entry: &HostEntry) -> Option<String> {
     (!entry.settings.insecure.is_verify()).then(|| {
         format!(
             "note: {host} skips certificate checks in gea (insecure), but git's configuration is \
-             not changed to: that would reach every program using it. Trust the CA instead: gea \
-             config set ca_file /path/to/ca.pem --host {host}, then run this again",
+             not changed to: that would reach every program using it. Trust the CA instead: {}, \
+             then run this again",
+            gitea_core::error::render::command(
+                "config set ca_file /path/to/ca.pem",
+                Some(entry.name.as_str()),
+                None
+            ),
             host = entry.name
         )
     })

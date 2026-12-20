@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::Args as ClapArgs;
 use gitea_core::config::{Grant, HeaderSpec, HostEntry, HostKey, InstanceKey};
 use gitea_core::dry_run::shell_word;
+use gitea_core::error::render::command;
 use gitea_core::error::{ErrorKind, Result, TokenSource, WarningFix};
 use gitea_core::http::Connection;
 use gitea_core::types::Scope;
@@ -290,10 +291,13 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     let name =
         args.token_name.clone().unwrap_or_else(|| TokenName::generated(jiff::Timestamp::now()));
     let missing = format!(
-        "no password to create a token with: pipe one in (printf '%s' \"$PASS\" | gea auth \
-         login --host {} --with-password --create-token --login {}), or run this on a terminal",
-        shell_word(key.as_str()),
-        shell_word(&user)
+        "no password to create a token with: pipe one in (printf '%s' \"$PASS\" | {}), or run \
+         this on a terminal",
+        command(
+            &format!("auth login --with-password --create-token --login {}", shell_word(&user)),
+            Some(key.as_str()),
+            None
+        )
     );
     let ask = PasswordAsk { user: &user, may_prompt: target.interactive, missing: &missing };
     let password = mint::password(&ask, Then::Write)?;
@@ -304,11 +308,16 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     store_token(globals, args, setup, target, verified).map_err(|e| {
         // The token exists on the server whatever happened here; say how to remove it.
         e.with_hint(format!(
-            "a token named {name} now exists on {user}'s account; remove it with: gea user \
-             token delete {} --username {} --host {}",
-            shell_word(name.as_str()),
-            shell_word(&user),
-            shell_word(key.as_str())
+            "a token named {name} now exists on {user}'s account; remove it with: {}",
+            command(
+                &format!(
+                    "user token delete {} --username {}",
+                    shell_word(name.as_str()),
+                    shell_word(&user)
+                ),
+                Some(key.as_str()),
+                None
+            )
         ))
     })
 }
