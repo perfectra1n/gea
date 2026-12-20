@@ -578,6 +578,10 @@ pub fn headline(kind: &ErrorKind) -> String {
             1 => format!("1 workflow run failed for commit {}", sha.short()),
             n => format!("{n} workflow runs failed for commit {}", sha.short()),
         },
+        DoctorFailed { failed, total, .. } => {
+            let checks = if *total == 1 { "check" } else { "checks" };
+            format!("{failed} of {total} {checks} failed")
+        }
         CiPending { sha, pending, .. } => match pending.len() {
             0 | 1 => format!("CI is still running for commit {}", sha.short()),
             n => format!("{n} workflow runs are still running for commit {}", sha.short()),
@@ -2698,6 +2702,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
 
         // The loop knows what it waited on and how to resume; nothing has failed, so the one
         // remedy is to wait again, from where it stopped.
+        // The report above already carries each failed check's own fix; this only closes the loop.
+        DoctorFailed { rerun, .. } => a
+            .todo(Line::text("each failed check above names its fix."))
+            .todo(Line::step(1, reaching(ctx, rerun)).and_text("  (once they are fixed)")),
+
         StillPending { resume, .. } => a
             .todo(Line::text("nothing has failed yet; it needs more time."))
             .todo(Line::step(1, reaching(ctx, resume)).and_text("  (keep waiting)"))
@@ -3473,6 +3482,7 @@ mod tests {
             RunFailed { .. } => "RunFailed",
             RunHeadMismatch { .. } => "RunHeadMismatch",
             CiFailed { .. } => "CiFailed",
+            DoctorFailed { .. } => "DoctorFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
             StillPending { .. } => "StillPending",
@@ -4127,6 +4137,7 @@ mod tests {
                 remedy: AgitRemedy::Unrecognised,
                 stderr: String::new(),
             },
+            DoctorFailed { failed: 1, total: 11, rerun: command_with("doctor", &[], None, None) },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             TargetsFailed {

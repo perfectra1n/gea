@@ -93,8 +93,40 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut cmd = root();
     Emit::plain(globals).render_text(|out| {
         clap_complete::generate(clap_complete::Shell::from(args.shell), &mut cmd, "gea", out);
-        Ok(())
+        writeln!(out, "{}", marker(Kind::Static))
     })
+}
+
+/// Which kind of script `gea completion` wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A script that calls back into `gea` on each TAB.
+    Dynamic,
+    /// A self-contained script (`--static`).
+    Static,
+}
+
+impl Kind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Static => "static",
+        }
+    }
+}
+
+/// The comment every script ends with, `# gea <version> <kind> completion`: how `gea doctor`
+/// tells a script this version wrote from one an older version left behind. `#` starts a
+/// comment in every shell gea writes for.
+pub fn marker(kind: Kind) -> String {
+    format!("# gea {} {} completion", env!("CARGO_PKG_VERSION"), kind.as_str())
+}
+
+/// Whether `script` was written by this version of gea: its last non-empty line is a marker of
+/// either kind.
+pub fn is_current(script: &str) -> bool {
+    let last = script.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim);
+    last.is_some_and(|l| l == marker(Kind::Dynamic) || l == marker(Kind::Static))
 }
 
 /// The command tree completions are generated from, and the same tree `alias set` checks a new

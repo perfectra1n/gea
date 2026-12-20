@@ -182,16 +182,43 @@ impl Env for MapEnv {
 /// `$XDG_CONFIG_HOME` is honoured explicitly rather than left to `etcetera` so that it also
 /// works on Windows, where someone running under MSYS/Git-Bash may well have set it.
 pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
+    config_dir_from(env).map(|(dir, _)| dir)
+}
+
+/// What chose [`config_dir`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigDirSource {
+    /// `$GEA_CONFIG_DIR`.
+    GeaConfigDir,
+    /// `$XDG_CONFIG_HOME/gea`.
+    XdgConfigHome,
+    /// The platform's own configuration directory.
+    Platform,
+}
+
+impl ConfigDirSource {
+    /// `$GEA_CONFIG_DIR`, `$XDG_CONFIG_HOME`, `the platform default`: as a report names it.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::GeaConfigDir => "$GEA_CONFIG_DIR",
+            Self::XdgConfigHome => "$XDG_CONFIG_HOME",
+            Self::Platform => "the platform default",
+        }
+    }
+}
+
+/// [`config_dir`], and what chose it.
+pub fn config_dir_from(env: &dyn Env) -> Result<(PathBuf, ConfigDirSource)> {
     if let Some(dir) = env.get_os("GEA_CONFIG_DIR") {
-        return Ok(PathBuf::from(dir));
+        return Ok((PathBuf::from(dir), ConfigDirSource::GeaConfigDir));
     }
     if let Some(dir) = env.get_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(dir).join("gea"));
+        return Ok((PathBuf::from(dir).join("gea"), ConfigDirSource::XdgConfigHome));
     }
     let base = etcetera::choose_base_strategy().map_err(|e| {
         usage(format!("cannot locate a configuration directory ({e}); set GEA_CONFIG_DIR"))
     })?;
-    Ok(etcetera::BaseStrategy::config_dir(&base).join("gea"))
+    Ok((etcetera::BaseStrategy::config_dir(&base).join("gea"), ConfigDirSource::Platform))
 }
 
 /// The error for `text`, read from `path`, that the TOML parser refused with `e`: the file,

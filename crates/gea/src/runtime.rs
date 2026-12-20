@@ -250,6 +250,7 @@ impl Runtime {
                     &config,
                     hosts.get(&host),
                     Some(how.request_timeout),
+                    env,
                 )?;
                 warnings.extend(said.into_iter().map(|w| Error::new(ErrorKind::from(w))));
                 if let TlsPolicy::AcceptInvalidCerts(source) = conn.tls() {
@@ -407,6 +408,16 @@ impl Runtime {
     /// The credential this runtime's client sends, described; never its value.
     pub fn credential(&self) -> &CredentialState {
         &self.credential
+    }
+
+    /// The token scopes `auth login` recorded for this runtime's login (Gitea does not report
+    /// them), as `auth status` shows them; empty when none were recorded.
+    pub fn recorded_scopes(&self) -> Vec<String> {
+        let login = self
+            .login
+            .as_deref()
+            .and_then(|l| self.hosts.get(&self.host)?.logins.iter().find(|saved| saved.user == l));
+        login.map(|l| l.scopes.iter().map(ToString::to_string).collect()).unwrap_or_default()
     }
 
     /// The warnings a runtime that only looks kept instead of printing, handed over once.
@@ -709,13 +720,35 @@ impl Located {
 }
 
 /// Git in `--cwd` or the current directory, for a command that runs without a [`Runtime`] (`auth
-/// setup-git --local`): reads only. Under a test seam, the seam's fake.
+/// setup-git --local`, `gea doctor`): for reading, and behind [`DryRunGit`] like every other
+/// context while writes are withheld. Under a test seam, the seam's fake.
 pub fn work_dir_git() -> Box<dyn GitCtx> {
     #[cfg(test)]
     if let Some(seam) = testing::installed() {
         return Box::new((seam.git)());
     }
-    Box::new(checkout_git(crate::session::checkout_path(None).as_ref()))
+    let dir = crate::session::checkout_path(None);
+    guarded(checkout_git(dir.as_ref()), dir)
+}
+
+/// The terminal a command without a [`Runtime`] draws for: detected, then `--color` or the stored
+/// preference for `host` on top, as a runtime's.
+pub fn term_without_runtime(
+    globals: &GlobalOpts,
+    config: Option<&Config>,
+    host: Option<&HostKey>,
+) -> Term {
+    #[cfg(test)]
+    if let Some(term) = testing::drawn_for() {
+        return term;
+    }
+    match (config, host) {
+        (Some(c), Some(h)) => term_for(globals, c, h),
+        (Some(c), None) => {
+            apply_color(Term::detect(), globals.color.unwrap_or_else(|| c.color(None)))
+        }
+        (None, _) => apply_color(Term::detect(), globals.color.unwrap_or(ColorPref::Auto)),
+    }
 }
 
 /// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
@@ -933,8 +966,12 @@ fn spell_hosts(hosts: &Hosts) {
 
 /// Terminal detection, then the `--color` flag or the stored preference on top.
 fn term_for(globals: &GlobalOpts, config: &Config, host: &HostKey) -> Term {
-    let mut term = Term::detect();
     let pref = globals.color.unwrap_or_else(|| config.color(Some(host.as_str())));
+    apply_color(Term::detect(), pref)
+}
+
+/// `pref` on top of a detected terminal.
+fn apply_color(mut term: Term, pref: ColorPref) -> Term {
     match pref {
         ColorPref::Always => term.color = true,
         ColorPref::Never => term.color = false,
@@ -1026,7 +1063,18 @@ pub fn connection_unsaid(
     config: &Config,
     entry: Option<&HostEntry>,
 ) -> Result<(Connection, Vec<ConnectionWarning>)> {
-    resolve_connection(globals, config, entry, None)
+    resolve_connection(globals, config, entry, None, SYS_ENV)
+}
+
+/// [`connection_unsaid`] with header variables read from `env`: for `gea doctor`, which reads the
+/// environment it is handed so a test can hand it one.
+pub fn connection_for(
+    globals: &GlobalOpts,
+    config: &Config,
+    entry: Option<&HostEntry>,
+    env: &dyn Env,
+) -> Result<(Connection, Vec<ConnectionWarning>)> {
+    resolve_connection(globals, config, entry, None, env)
 }
 
 /// [`connection_unsaid`], its stall timeout no longer than `cap` when one is given: what a
@@ -1036,6 +1084,7 @@ fn resolve_connection(
     config: &Config,
     entry: Option<&HostEntry>,
     cap: Option<Duration>,
+    env: &dyn Env,
 ) -> Result<(Connection, Vec<ConnectionWarning>)> {
     let host = entry.map(|e| &e.name);
     let configured = config.http_timeout(host.map(HostKey::as_str));
@@ -1050,7 +1099,7 @@ fn resolve_connection(
         settings: entry.map(|e| &e.settings),
         timeout,
     };
-    Connection::resolve(spec, SYS_ENV)
+    Connection::resolve(spec, env)
 }
 
 /// The certificate-checks-off warning, once per process per [`InsecureSource`].
@@ -1165,6 +1214,11 @@ pub mod testing {
     /// [`clear`]: an `editor`, a `prompt = "disabled"`.
     pub fn configure(key: &'static str, value: &str) {
         SETTINGS.with(|c| c.borrow_mut().push((key, value.to_owned())));
+    }
+
+    /// The terminal [`draw_for`] set, if any.
+    pub(super) fn drawn_for() -> Option<Term> {
+        TERM.with(|t| *t.borrow())
     }
 
     pub(super) fn installed() -> Option<Seam> {

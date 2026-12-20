@@ -32,6 +32,7 @@ pub mod completion;
 pub mod config;
 pub mod deploy_key;
 pub mod diff_view;
+pub mod doctor;
 #[cfg(test)]
 mod dry_run_tests;
 pub mod git_hook;
@@ -94,6 +95,9 @@ pub enum Porcelain {
     /// Generate a shell completion script
     #[command(name = "completion")]
     Completion(completion::Args),
+    /// Check that gea is set up to work here
+    #[command(name = "doctor")]
+    Doctor(doctor::Args),
     /// Replace this gea with the newest release
     #[command(name = "upgrade", long_about = upgrade::LONG_HELP)]
     Upgrade(upgrade::Args),
@@ -229,6 +233,7 @@ impl Porcelain {
             Self::Config(a) => config::run(globals, a),
             Self::Alias(a) => alias::run(globals, a),
             Self::Completion(a) => completion::run(globals, a),
+            Self::Doctor(a) => doctor::run(globals, a),
             Self::Upgrade(a) => upgrade::run(globals, a),
             Self::Status(a) => status::run(globals, a),
             Self::Repo(a) => repo::run(globals, a),

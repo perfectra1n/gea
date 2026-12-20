@@ -198,6 +198,7 @@ impl std::error::Error for Error {
             | RunFailed { .. }
             | RunHeadMismatch { .. }
             | CiFailed { .. }
+            | DoctorFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
             | StillPending { .. }
@@ -1327,6 +1328,18 @@ pub enum ErrorKind {
         /// The runs that failed, one entry per workflow.
         failed: Vec<FailedRun>,
     },
+    /// `gea doctor` found at least one check that failed. The report, with each check's fix, is
+    /// already on stdout; this carries the exit code (1, as for failed status checks) and says
+    /// how many.
+    DoctorFailed {
+        /// The checks that failed.
+        failed: usize,
+        /// The checks that ran, skipped ones included.
+        total: usize,
+        /// `gea doctor` again, with the flags that chose the host and repository, to run once
+        /// the failed checks are fixed.
+        rerun: render::Command,
+    },
     /// Gitea Actions, for one commit, has not finished, and nothing has failed yet.
     ///
     /// The `gea ci` counterpart to [`ErrorKind::ChecksPending`], and it exits 8 for the same
@@ -1717,6 +1730,7 @@ impl ErrorKind {
             | RunFailed { .. }
             | RunHeadMismatch { .. }
             | CiFailed { .. }
+            | DoctorFailed { .. }
             | GitFailed { .. }
             | AgitRefused { .. } => 1,
             // Some of several targets failed: the exit class they share, so a script that
@@ -1853,6 +1867,7 @@ impl ErrorKind {
             | RunFailed { .. }
             | RunHeadMismatch { .. }
             | CiFailed { .. }
+            | DoctorFailed { .. }
             | CiPending { .. }
             | CiNoRuns { .. }
             | StillPending { .. }

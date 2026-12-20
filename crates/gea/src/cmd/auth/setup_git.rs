@@ -127,6 +127,31 @@ const EMPTY: &str = "^$";
 const ANY_GEA: &str =
     r"^!('([^']|'\\'')*[/\]gea(\.exe)?'|[^' ]*[/\]gea(\.exe)?) auth git-credential$";
 
+/// Whether `value`, a `credential.helper` entry, is a gea's: what [`ANY_GEA`] matches, read the
+/// same way here for `gea doctor`, which asks whether git will call gea for a host.
+pub(crate) fn is_gea_helper(value: &str) -> bool {
+    let Some(program) =
+        value.strip_prefix('!').and_then(|v| v.strip_suffix(" auth git-credential"))
+    else {
+        return false;
+    };
+    let path = match program.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')) {
+        // Quoted: anything but a lone quote, which is written `'\''`.
+        Some(quoted) => {
+            let unquoted = quoted.replace(r"'\''", "");
+            if unquoted.contains('\'') {
+                return false;
+            }
+            quoted.replace(r"'\''", "'")
+        }
+        // Bare: no quote or space anywhere.
+        None if !program.contains(['\'', ' ']) => program.to_owned(),
+        None => return false,
+    };
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    path.len() > name.len() && matches!(name, "gea" | "gea.exe")
+}
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
         return Err(support::usage("--all configures every host; drop --host"));
@@ -648,6 +673,12 @@ mod tests {
         ];
         for value in kept.iter().chain(&gone) {
             assert!(git(&["--add", key, value]).status.success());
+        }
+        for value in &kept {
+            assert!(!is_gea_helper(value), "{value} is not gea's");
+        }
+        for value in &gone {
+            assert!(is_gea_helper(value), "{value} is gea's");
         }
         assert!(git(&["--unset-all", key, ANY_GEA]).status.success());
         let left = String::from_utf8(git(&["--get-all", key]).stdout).unwrap();

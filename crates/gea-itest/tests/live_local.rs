@@ -1468,6 +1468,99 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
     assert!(!cfg.exists("config.toml"), "completion wrote a configuration file");
 }
 
+// ------------------------------------------------------------------------------------ doctor
+
+/// Every file of a directory and its bytes: what "nothing was written" is checked against.
+fn files_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            out.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+        }
+    }
+    out
+}
+
+/// The row of a `gea doctor --json` report named `name`.
+fn doctor_row(run: &Run, name: &str) -> serde_json::Value {
+    run.json()
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == name).cloned())
+        .unwrap_or_else(|| panic!("no {name} row in {}", run.stdout))
+}
+
+/// `gea doctor` in a checkout of a real repository: the instance, the account and the
+/// repository pass; a rejected token fails the account with the way out, without printing it;
+/// another saved host is never contacted; and a dry run writes nothing.
+#[test]
+fn doctor_reports_a_healthy_checkout_and_a_broken_token() {
+    let inst = instance_or_skip!();
+    cover!(porcelain: ["doctor"], hits: ["getVersion", "userGetCurrent", "repoGet"]);
+
+    let repo = TestRepo::create_initialized(inst, "doctor");
+    let work = Scratch::new("doctor");
+    let dir = work.path().join("checkout");
+    repo.clone_to(&dir);
+    let cfg = Config::new("doctor");
+    login(inst, &cfg, &inst.token);
+    // The host comes from hosts.toml and the checkout, as a user's would.
+    let mut env = cfg.env();
+    env.extend([("GEA_HOST", ""), ("GEA_TOKEN", "")]);
+
+    let human = inst.gea_env(&dir, &env, ["doctor"]);
+    human.assert_ok("gea doctor in a healthy checkout");
+    for word in ["instance", "account", "repository", &repo.slug()] {
+        human.assert_says(word);
+    }
+    let report = inst.gea_env(&dir, &env, ["doctor", "--json", "name,status"]);
+    report.assert_ok("gea doctor --json");
+    for name in ["instance", "account", "repository", "host"] {
+        assert_eq!(doctor_row(&report, name)["status"], "ok", "{name}: {}", report.stdout);
+    }
+    assert!(!report.stdout.contains("\"failed\""), "{}", report.stdout);
+
+    // A rejected token from the environment, the CI pattern (GEA_HOST and GEA_TOKEN, nothing
+    // saved): the account fails, naming the variable, and the token itself appears nowhere.
+    let bogus = "bogus-doctor-token-5f0e";
+    let rejected =
+        inst.gea_env(&dir, &[("GEA_TOKEN", bogus)], ["doctor", "--json", "name,status,fix"]);
+    rejected.assert_code(1, "gea doctor with a rejected token");
+    let account = doctor_row(&rejected, "account");
+    assert_eq!(account["status"], "failed", "{}", rejected.stdout);
+    assert!(account["fix"].as_str().is_some_and(|f| f.contains("GEA_TOKEN")), "{account}");
+    no_token_anywhere(&rejected, bogus, "gea doctor with a rejected token");
+
+    // Another saved host nothing listens on: never contacted, never named.
+    let hosts = cfg.dir.join("hosts.toml");
+    let mut text = cfg.read("hosts.toml");
+    text.push_str("\n[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n");
+    std::fs::write(&hosts, text).expect("add a second host");
+    let two = inst.gea_env(&dir, &env, ["doctor"]);
+    two.assert_ok("gea doctor with a second, unreachable host saved");
+    assert!(
+        !two.stdout.contains("127.0.0.1:9") && !two.stderr.contains("127.0.0.1:9"),
+        "{}",
+        two.stdout
+    );
+
+    // A dry run writes nothing, and reports nothing withheld.
+    let before = files_of(&cfg.dir);
+    let dry = inst.gea_env(&dir, &env, ["--dry-run", "doctor"]);
+    dry.assert_ok("gea --dry-run doctor");
+    assert!(!dry.stderr.contains("Dry run"), "{}", dry.stderr);
+    assert_eq!(files_of(&cfg.dir), before, "gea --dry-run doctor changed the configuration");
+
+    // Offline, against the unreachable host: nothing is asked of it.
+    let offline = inst.gea_env(
+        &dir,
+        &env,
+        ["doctor", "--offline", "--host", "127.0.0.1:9", "--json", "name,status"],
+    );
+    offline.assert_ok("gea doctor --offline on an unreachable host");
+    assert_eq!(doctor_row(&offline, "instance")["status"], "skipped", "{}", offline.stdout);
+}
+
 // ----------------------------------------------------------------------------------- upgrade
 
 /// A release server on loopback for `gea upgrade`: fixed responses by path, and a record of

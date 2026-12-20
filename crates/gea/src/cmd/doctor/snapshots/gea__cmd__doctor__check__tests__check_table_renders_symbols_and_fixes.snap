@@ -1,0 +1,16 @@
+---
+source: crates/gea/src/cmd/doctor/check.rs
+expression: "format!(\"--- tty ---\\n{}--- piped ---\\n{}\", tty.render_to_string(),\npiped.render_to_string())"
+---
+--- tty ---
+✓  gea         gea 0.2.6 (gitea-api 1.25.0) at /usr/local/bin/gea
+!  config      hosts.toml can be read by other users
+               → chmod 600 /home/u/.config/gea/hosts.toml
+✗  account     the token was refused
+               → gea auth login --host forge.test
+-  repository  the account check failed
+--- piped ---
+ok	gea	gea 0.2.6 (gitea-api 1.25.0) at /usr/local/bin/gea	
+warning	config	hosts.toml can be read by other users	chmod 600 /home/u/.config/gea/hosts.toml
+failed	account	the token was refused	gea auth login --host forge.test
+skipped	repository	the account check failed

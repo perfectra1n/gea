@@ -26,7 +26,7 @@ pub(crate) mod login;
 pub(crate) mod logout;
 pub(crate) mod mint;
 pub(crate) mod probe;
-mod setup_git;
+pub(crate) mod setup_git;
 mod ssh_login;
 pub(crate) mod status;
 mod switch;

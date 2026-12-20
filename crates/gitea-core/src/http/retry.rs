@@ -285,6 +285,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | RunFailed { .. }
         | RunHeadMismatch { .. }
         | CiFailed { .. }
+        | DoctorFailed { .. }
         | CiPending { .. }
         | CiNoRuns { .. }
         | StillPending { .. }

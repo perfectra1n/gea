@@ -291,7 +291,7 @@ pub(crate) fn fill_limits(t: &mut Table, settings: &GeneralApiSettings) {
 
 /// Which server software a `/version` string came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Flavour {
+pub(crate) enum Flavour {
     /// A plain Gitea version, e.g. `1.27.3`.
     Gitea,
     /// Forgejo, which appends the Gitea API version it tracks: `11.0.1+gitea-1.22.0`. Carries
@@ -302,7 +302,7 @@ enum Flavour {
 }
 
 impl Flavour {
-    fn detect(version: &str) -> Self {
+    pub(crate) fn detect(version: &str) -> Self {
         let v = version.trim();
         if v.is_empty() {
             return Self::Unknown;
@@ -321,7 +321,7 @@ impl Flavour {
         }
     }
 
-    fn describe(&self, version: &str) -> String {
+    pub(crate) fn describe(&self, version: &str) -> String {
         match self {
             Self::Gitea => format!("gitea {}", version.trim()),
             Self::Forgejo { gitea } => {
