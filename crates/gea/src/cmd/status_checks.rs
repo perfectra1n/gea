@@ -137,32 +137,35 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// error the user cannot act on. A caller that needs the commit to exist checks that first.
 ///
 /// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
-/// passes a commit whose failed check is on the second. The walk ends on an empty page, or a page
-/// with nothing new (a server that ignores `page`), never on a short one: an instance whose
+/// passes a commit whose failed check is on the second. The walk ends on an empty page, a page
+/// with nothing new (a server that ignores `page`), once the route's `x-total-count` statuses were
+/// read, or on a short page after a full one. A short page alone is not the end: an instance whose
 /// `max_response_items` is below the page size asked for clamps every page without saying so, and
-/// finding out would cost the `/settings/api` probe, which is dearer than the empty page. The
-/// body's `total_count` is the size of the page it came with, so it cannot end the walk either;
-/// and when more than one page held statuses, its
-/// `state` and `total_count` are recomputed over all of them ([`combined_state`]).
+/// only a page that came back full shows the size is honoured (asking `/settings/api` would cost
+/// more than the page it saves). The body's `total_count` is the size of the page it came with, so
+/// it cannot end the walk; when more than one page held statuses, its `state` and `total_count`
+/// are recomputed over all of them ([`combined_state`]).
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
-    let ops = api.repo();
+    let full = usize::try_from(support::PAGE_SIZE).unwrap_or(usize::MAX);
     let mut first: Option<CombinedStatus> = None;
     let mut statuses: Vec<CommitStatus> = Vec::new();
     let mut pages = 0_u32;
+    let mut honoured = false;
     let walked = support::envelope(
         None,
         async |page| {
             let query = gitea_client::query::RepoGetCombinedStatusByRefQuery::default()
                 .with_limit(support::PAGE_SIZE)
                 .with_page(page);
-            let mut got = ops
-                .get_combined_status_by_ref(&slug.owner, &slug.name, sha.as_str(), &query)
-                .await?;
+            let (mut got, info) =
+                api.combined_status_page(&slug.owner, &slug.name, sha.as_str(), &query).await?;
             let items = std::mem::take(&mut got.statuses);
             first.get_or_insert(got);
-            Ok((items, i64::MAX))
+            let total = info.total_count.and_then(|n| i64::try_from(n).ok()).unwrap_or(i64::MAX);
+            Ok((items, total))
         },
         |items| {
+            let got = items.len();
             let before = statuses.len();
             for item in items {
                 if !statuses.iter().any(|s| s.id == item.id) {
@@ -170,9 +173,17 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
                 }
             }
             if statuses.len() == before {
+                return ControlFlow::Break(());
+            }
+            pages += 1;
+            // A full page shows the size asked for is honoured; after one, a short page is the
+            // last.
+            if got >= full {
+                honoured = true;
+                ControlFlow::Continue(())
+            } else if honoured {
                 ControlFlow::Break(())
             } else {
-                pages += 1;
                 ControlFlow::Continue(())
             }
         },
@@ -540,6 +551,61 @@ mod tests {
         assert_eq!(verdict(&got), Verdict::Failed);
         assert_eq!((got.state, got.total_count), (CommitStatusState::Failure, 2), "--json agrees");
         assert_eq!(t::calls(&fake, "GET", &path).len(), 3, "until an empty page");
+    }
+
+    /// A page of `n` statuses with ids from `from`, as the status route's body for `sha`.
+    fn statuses_page(sha: &str, from: usize, n: usize) -> String {
+        let items: Vec<String> = (from..from + n)
+            .map(|i| format!(r#"{{"id":{i},"context":"c{i}","status":"success"}}"#))
+            .collect();
+        format!(r#"{{"sha":"{sha}","state":"success","statuses":[{}]}}"#, items.join(","))
+    }
+
+    /// Bug this prevents: every commit costing two requests, the second only to find an empty
+    /// page. The route's `x-total-count` says when every status was read.
+    #[tokio::test]
+    async fn the_total_ends_the_walk_without_an_empty_page() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let body = statuses_page(sha.as_str(), 1, 2);
+        let fake = std::sync::Arc::new(t::on(
+            t::transport(),
+            "GET",
+            &path,
+            Canned::json(200, body).with_header("x-total-count", "2"),
+        ));
+        let api = t::api_at(t::EXAMPLE, fake.clone());
+        let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
+        assert_eq!(got.statuses.len(), 2);
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 1);
+    }
+
+    /// Without a total, a short page ends the walk only once a full page showed the page size is
+    /// honoured: a server that clamps it returns short pages that are not the last (see
+    /// `every_page_of_statuses_is_read`).
+    #[tokio::test]
+    async fn a_short_page_after_a_full_one_ends_the_walk() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::http::transport::Canned;
+        let sha = sha();
+        let path = format!("/api/v1/repos/them/proj/commits/{sha}/status");
+        let id = sha.to_string();
+        let full = usize::try_from(support::PAGE_SIZE).expect("a page size");
+        let fake = std::sync::Arc::new(t::on_fn(t::transport(), "GET", &path, move |c| {
+            let page = c.query_param("page").and_then(|p| p.parse::<usize>().ok()).unwrap_or(1);
+            let body = match page {
+                1 => statuses_page(&id, 1, full),
+                2 => statuses_page(&id, full + 1, 3),
+                _ => statuses_page(&id, 0, 0),
+            };
+            Canned::json(200, body)
+        }));
+        let api = t::api_at(t::EXAMPLE, fake.clone());
+        let got = combined(&api, &RepoSlug::new("them", "proj"), &sha).await.expect("a status");
+        assert_eq!(got.statuses.len(), full + 3);
+        assert_eq!(t::calls(&fake, "GET", &path).len(), 2);
     }
 
     /// Bug this prevents: a 404 on page 2 read as "this commit has no checks", throwing away the

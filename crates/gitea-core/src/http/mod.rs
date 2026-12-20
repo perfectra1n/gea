@@ -794,6 +794,17 @@ impl Client {
         ItemStream::new(self.clone(), req, paging)
     }
 
+    /// One document whose collection is paged inside it (a commit's combined status), plus what
+    /// the page's headers said about the collection (`x-total-count`, `Link`). `returned` is
+    /// left 0: what the page held is the caller's to count inside the document.
+    pub async fn json_paged<T: DeserializeOwned>(&self, req: Request) -> Result<(T, PageInfo)> {
+        let resp = self.send(&req, None).await?;
+        let (_, headers, body) = resp.into_parts();
+        let bytes = collect(body).await?;
+        let doc: T = self.decode(&req, &bytes)?;
+        Ok((doc, PageInfo::from_headers(&headers, 0)))
+    }
+
     /// One page, plus what its headers said. The `_page` half of the generated pair, for callers
     /// that want to drive pagination themselves or read `x-total-count`.
     pub async fn page<T: DeserializeOwned>(&self, req: Request) -> Result<(Vec<T>, PageInfo)> {
