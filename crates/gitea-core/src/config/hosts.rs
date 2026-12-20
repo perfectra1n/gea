@@ -439,7 +439,6 @@ impl HostEntry {
         })
     }
 
-    /// The REST base, e.g. `https://example.org/gitea/api/v1`.
     /// What a printed `--host` must say for this host, when its saved name will not do: the
     /// whole address, for a host whose name alone a later run would read with another scheme —
     /// a plain-http one off localhost, as `GEA_HOST=http://…` adopts or `http://` saves. `None`
@@ -450,6 +449,7 @@ impl HostEntry {
         (scheme(&self.url).as_deref() != Some(named)).then(|| self.url.clone())
     }
 
+    /// The REST base, e.g. `https://example.org/gitea/api/v1`.
     pub fn api_base(&self) -> String {
         format!("{}/api/v1", self.url.trim_end_matches('/'))
     }
