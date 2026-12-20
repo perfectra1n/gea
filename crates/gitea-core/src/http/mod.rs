@@ -964,13 +964,23 @@ impl Client {
         format!("{prefix}{}", req.path)
     }
 
+    /// What an error about `req` knows of it. The path carries the request's query, a secret in
+    /// it masked: a remedy that reads the resource back (see
+    /// [`read_back`](crate::error::read_back)) has to ask for what the request asked for, and a
+    /// filtered read without its filter lists something else.
     fn ctx(&self, req: &Request, status: Option<u16>) -> RequestCtx {
-        let path = self.wire_path(req);
+        let wire = self.wire_path(req);
+        let path = if req.query.is_empty() {
+            wire.clone()
+        } else {
+            let qs = encode::query_string(req.query.iter().map(|(k, v)| (k.as_ref(), v.as_str())));
+            redact::url(&format!("{wire}?{qs}")).into_owned()
+        };
         RequestCtx {
             host: Some(self.inner.host.clone()),
             login: self.inner.login.clone(),
             method: Some(req.method.to_string()),
-            repo: classify::repo_slug_of(&path),
+            repo: classify::repo_slug_of(&wire),
             path: Some(path),
             status,
             token_source: self.inner.token_source.clone(),
@@ -993,14 +1003,11 @@ impl Client {
     /// The context for an error about `req` as a whole, such as a listing that never ended:
     /// what [`Error::with_ctx`] attaches when the request itself was answered and what failed
     /// is the command's walk over it. Its path carries the request's query, a secret in it
-    /// masked, so a remedy that repeats the request asks for the same thing.
+    /// masked, so a remedy that repeats the request asks for the same thing — as every error
+    /// about a request does. A pagination walk passes the collection as it was asked for,
+    /// without the `page` and `limit` the walk added.
     pub fn request_ctx(&self, req: &Request) -> RequestCtx {
-        let mut ctx = self.ctx(req, None);
-        if !req.query.is_empty() {
-            let qs = encode::query_string(req.query.iter().map(|(k, v)| (k.as_ref(), v.as_str())));
-            ctx.path = ctx.path.map(|p| redact::url(&format!("{p}?{qs}")).into_owned());
-        }
-        ctx
+        self.ctx(req, None)
     }
 
     async fn error_from(
@@ -1844,6 +1851,41 @@ mod tests {
         let e = c.value(Request::get("/user")).await.unwrap_err();
         assert_eq!(e.ctx.path.as_deref(), Some("/gitea/api/v1/user"));
         assert!(matches!(e.kind(), ErrorKind::NotAuthenticated { .. }));
+    }
+
+    /// Bug this prevents: a failed filtered read reporting its path without its query, so the
+    /// remedy's read-back (`gea api repos/o/r/issues`) listed something other than what failed.
+    /// An answered request and one that never got an answer both carry the query, its secret
+    /// masked.
+    #[tokio::test]
+    async fn an_error_about_a_request_carries_its_query() {
+        let c = client(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/repos/o/r/issues",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let req =
+            Request::get("/repos/o/r/issues").query("state", "closed").query("token", "s3cret");
+        let e = c.value(req).await.unwrap_err();
+        let path = e.ctx.path.as_deref().unwrap_or_default();
+        assert!(path.starts_with("/api/v1/repos/o/r/issues?state=closed&token="), "{path}");
+        assert!(!path.contains("s3cret"), "{path}");
+        assert_eq!(e.ctx.repo.as_deref(), Some("o/r"));
+
+        struct Down;
+        impl transport::Transport for Down {
+            fn execute(&self, _: HttpRequest) -> futures::future::BoxFuture<'_, Result<Response>> {
+                Box::pin(async { Err(Error::new(ErrorKind::Io(std::io::Error::other("down")))) })
+            }
+        }
+        let c = Client::builder("https://git.example.org", Auth::token("tok"))
+            .transport(Arc::new(Down))
+            .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let e =
+            c.value(Request::get("/repos/o/r/issues").query("state", "closed")).await.unwrap_err();
+        assert_eq!(e.ctx.path.as_deref(), Some("/api/v1/repos/o/r/issues?state=closed"), "{e:?}");
     }
 
     // ------------------------------------------------------------------------ web_bytes
