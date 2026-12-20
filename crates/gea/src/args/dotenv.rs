@@ -24,6 +24,8 @@ pub struct Entry {
 /// Read `text` as a dotenv file.
 pub fn parse_dotenv(text: &str) -> Result<DotEnv, Refusal> {
     let mut pairs = Vec::new();
+    // A byte-order mark some editors save the file with is not part of its first name.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -104,6 +106,19 @@ fn trailing(after: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a file saved with a byte-order mark (as some Windows editors do)
+    /// naming its first variable `\u{feff}TOKEN`, which Gitea refuses or sets under a name
+    /// nobody can type.
+    #[test]
+    fn a_leading_byte_order_mark_is_not_part_of_the_first_name() {
+        let DotEnv(pairs) = parse_dotenv("\u{feff}TOKEN=abc\nNEXT=1\n").unwrap();
+        assert_eq!(pairs[0].name, "TOKEN");
+        assert_eq!(pairs[0].line, 1);
+        assert_eq!(pairs[1].name, "NEXT");
+        // Only a leading one: elsewhere it is the text's own.
+        assert!(parse_dotenv("A=1\n\u{feff}B=2\n").is_ok_and(|DotEnv(p)| p[1].name != "B"));
+    }
 
     #[test]
     fn dotenv_parses_quotes_exports_comments_and_refuses_bad_lines() {
