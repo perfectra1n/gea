@@ -11,6 +11,7 @@
 
 pub mod classify;
 pub mod compat;
+mod read_back;
 pub mod render;
 
 use std::fmt;

@@ -24,6 +24,7 @@ use std::fmt::Write as _;
 
 use anstyle::{AnsiColor, Style};
 
+use super::read_back::{ReadBack, read_back};
 use super::{
     AgitRemedy, Attempt, CallbackFailure, CredentialKind, Error, ErrorKind, FailedCheck, FailedRun,
     FetchFailure, FieldError, KeyringCause, Phase, RemoteCandidate, RequestCtx, Resource,
@@ -96,6 +97,35 @@ enum Frag {
     Literal(String),
 }
 
+/// The body of a numbered step: a command, which is what a step is unless it says otherwise,
+/// or prose for a step no command performs.
+enum Step {
+    Cmd(String),
+    Prose(String),
+}
+
+impl From<String> for Step {
+    fn from(cmd: String) -> Self {
+        Step::Cmd(cmd)
+    }
+}
+
+impl From<&str> for Step {
+    fn from(cmd: &str) -> Self {
+        Step::Cmd(cmd.to_owned())
+    }
+}
+
+impl Step {
+    /// The command with `flags` appended; prose as it is.
+    fn with_flags(self, flags: &str) -> Self {
+        match self {
+            Step::Cmd(c) => Step::Cmd(format!("{c} {flags}")),
+            prose @ Step::Prose(_) => prose,
+        }
+    }
+}
+
 /// One line of the "what to do" section.
 struct Line {
     frags: Vec<Frag>,
@@ -108,9 +138,14 @@ impl Line {
         Self { frags: vec![Frag::Plain(s.into())], hang: 0 }
     }
 
-    /// A numbered bullet whose body is a command: `1. gea auth login --host x`.
-    fn step(n: usize, cmd: impl Into<String>) -> Self {
-        Self { frags: vec![Frag::Plain(format!("{n}. ")), Frag::Cmd(cmd.into())], hang: 0 }
+    /// A numbered bullet whose body is a command, `1. gea auth login --host x`, or where no
+    /// command applies, what to do instead.
+    fn step(n: usize, body: impl Into<Step>) -> Self {
+        let body = match body.into() {
+            Step::Cmd(c) => Frag::Cmd(c),
+            Step::Prose(p) => Frag::Plain(p),
+        };
+        Self { frags: vec![Frag::Plain(format!("{n}. ")), body], hang: 0 }
     }
 
     fn note(s: impl Into<String>) -> Self {
@@ -551,11 +586,19 @@ fn credential_relevant(kind: &ErrorKind) -> bool {
     )
 }
 
-/// The `gea api …` command that reads what the failed request was for: a `GET` of the same
-/// path, whatever its method was. What "read the current state" and "check whether it went
+/// The step that reads what the failed request was for: a `GET`, whatever its method was, of
+/// its path or, for an action route such as `runs/5/rerun`, of the resource it acted on (see
+/// [`read_back`](super::read_back)). Where nothing in the API reads it, the step says to check
+/// the resource and names no command. What "read the current state" and "check whether it went
 /// through" mean: repeating a `DELETE` to find out would send it again.
-fn api_command(ctx: &RequestCtx) -> String {
-    api_request(ctx, None)
+fn api_command(ctx: &RequestCtx) -> Step {
+    let Some(path) = ctx.path.as_deref() else {
+        return Step::Cmd(api_request(ctx, None));
+    };
+    match read_back(ctx.method.as_deref(), api_rel(path)) {
+        ReadBack::Path(rel) => Step::Cmd(api_words(ctx, &rel, None)),
+        ReadBack::Unreadable => Step::Prose("check the resource the request acted on".to_owned()),
+    }
 }
 
 /// The `gea api …` command equivalent to the request that failed, its method included: what
@@ -571,7 +614,16 @@ fn api_request(ctx: &RequestCtx, method: Option<&str>) -> String {
     let Some(path) = ctx.path.as_deref() else {
         return "gea auth status".to_owned();
     };
-    let rel = path.split_once("/api/v1/").map_or(path, |(_, r)| r).trim_start_matches('/');
+    api_words(ctx, api_rel(path), method)
+}
+
+/// A request path relative to `/api/v1/`, as `gea api` takes it.
+fn api_rel(path: &str) -> &str {
+    path.split_once("/api/v1/").map_or(path, |(_, r)| r).trim_start_matches('/')
+}
+
+/// `gea api [-X method] <rel>` on the instance the request ran against.
+fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> String {
     let rel = crate::dry_run::shell_word(rel);
     let words = match method {
         Some("GET") | None => format!("api {rel}"),
@@ -1743,12 +1795,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
             .todo(
                 Line::text("1. inspect the response headers: ")
-                    .and_cmd(format!("{} -i", api_command(ctx)))
+                    .and_cmd(format!("{} -i", api_request(ctx, None)))
                     .hang(3),
             )
             .todo(
                 Line::text("2. request a limited number of items: ")
-                    .and_cmd(format!("{} --limit 500", api_command(ctx)))
+                    .and_cmd(format!("{} --limit 500", api_request(ctx, None)))
                     .hang(3),
             )
             .todo(Line::text("3. report unexpected pagination behavior to the server or proxy administrator"))
@@ -1802,7 +1854,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("status", status.to_string())
             .fact("body", quoted(body_excerpt))
             .todo(Line::text("inspect the response for details."))
-            .todo(Line::step(1, format!("{} -i", api_command(ctx))).and_text("  (read it, headers included)"))
+            .todo(Line::step(1, api_command(ctx).with_flags("-i")).and_text("  (read it, headers included)"))
             .todo(
                 Line::text(
                     "2. check the server and reverse proxy logs",
@@ -4323,10 +4375,66 @@ mod tests {
                     Color::Never,
                 );
                 assert!(
-                    text.contains("1. gea api repos/o/r/actions/runs/5/rerun"),
+                    text.contains("1. gea api repos/o/r/actions/runs/5 "),
                     "{name} after {method}: {text}"
                 );
+                assert!(!text.contains("gea api repos/o/r/actions/runs/5/rerun"), "{name}: {text}");
             }
+        }
+    }
+
+    /// Bug this prevents: "read the current state" after a refused `pulls/12/merge` or a
+    /// cancelled `…/dispatches` advising `gea api` of the action's own path, which takes only a
+    /// write and answers a `GET` with 404 or 405. The read goes to the resource acted on, and
+    /// where nothing reads that, the step says to check it and names no command.
+    #[test]
+    fn a_read_after_an_action_reads_what_it_acted_on() {
+        let kinds = || {
+            [
+                ErrorKind::Cancelled,
+                ErrorKind::Conflict { server_message: "busy".into() },
+                ErrorKind::StateConflict {
+                    resource: None,
+                    state: None,
+                    server_message: "x".into(),
+                },
+                ErrorKind::Decode {
+                    pointer: "/id".into(),
+                    expected: "integer".into(),
+                    body_excerpt: "{}".into(),
+                },
+                ErrorKind::UnexpectedStatus { status: 418, body_excerpt: "teapot".into() },
+            ]
+        };
+        let rendered = |method: &str, path: &str, kind: ErrorKind| {
+            let ctx = RequestCtx {
+                method: Some(method.into()),
+                path: Some(format!("/api/v1/{path}")),
+                ..ctx()
+            };
+            render(&Error { kind: Box::new(kind), ctx: Box::new(ctx) }, Color::Never)
+        };
+        for (method, path, read) in [
+            ("POST", "repos/o/r/pulls/12/merge", "repos/o/r/pulls/12"),
+            (
+                "POST",
+                "repos/o/r/actions/workflows/ci.yml/dispatches",
+                "repos/o/r/actions/workflows/ci.yml",
+            ),
+            ("POST", "repos/o/r/actions/runs/5/jobs/9/rerun", "repos/o/r/actions/runs/5"),
+            ("POST", "repos/o/r/transfer/accept", "repos/o/r"),
+            ("POST", "repos/o/r/issues/5/stopwatch/stop", "repos/o/r/issues/5"),
+            ("PATCH", "repos/o/r/issues/5", "repos/o/r/issues/5"),
+        ] {
+            for kind in kinds() {
+                let text = rendered(method, path, kind);
+                assert!(text.contains(&format!("1. gea api {read} ")), "{method} {path}: {text}");
+            }
+        }
+        for kind in kinds() {
+            let text = rendered("POST", "repos/o/r/pulls/comments/4/resolve", kind);
+            assert!(text.contains("1. check the resource the request acted on  ("), "{text}");
+            assert!(!text.contains("gea api"), "{text}");
         }
     }
 

@@ -11,6 +11,6 @@ error: operation unavailable in the current state of pull request 4212
 
 what to do:
   the current state prevents this operation. Check the server message above.
-  1. gea api repos/perf3ct/gea/pulls/4212/merge  (read the current state)
+  1. gea api repos/perf3ct/gea/pulls/4212  (read the current state)
   2. resolve the reported state conflict, then retry
   note: changing token scopes does not resolve a state conflict.
