@@ -1107,10 +1107,13 @@ fn badges_can_be_listed_and_detached_but_only_existing_ones_attached() {
 
     // With a badge defined (straight in the database: no route makes one), the round trip.
     let slug = inst.unique_repo_name("gea-badge");
-    if let Err(why) = inst.define_badge(&slug) {
-        eprintln!("skipping the attach round trip: {why}");
+    // Only an instance this harness started can be written to; one it attached to skips the
+    // round trip, and a failed write on its own container fails the test.
+    if !inst.started_here() {
+        eprintln!("skipping the attach round trip: the instance was not started by this harness");
         return;
     }
+    inst.define_badge(&slug).expect("defining a badge in the instance's database");
     inst.gea(["admin", "user", "badge", "add", &user.name, &slug])
         .assert_ok("gea admin user badge add");
     // Gitea refuses a second attach with a 500 ("user badge already exists"); gea reads the

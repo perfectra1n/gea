@@ -455,8 +455,9 @@ impl Instance {
 
     /// Define a badge with `slug` on the instance, which no API route can do (badges are made in
     /// the site administration UI): a row written straight into the container's SQLite database.
-    /// `Err` when we attached to an instance rather than starting one, or the write failed; the
-    /// caller skips what needs the badge.
+    /// `Err` when we attached to an instance rather than starting one ([`Instance::started_here`]
+    /// says which), or the write failed. `.timeout` makes SQLite wait for Gitea's own writes
+    /// rather than fail at once on a busy database.
     pub fn define_badge(&self, slug: &str) -> Result<(), String> {
         if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(format!("{slug:?}: a test badge slug is ASCII letters, digits and '-'"));
@@ -465,7 +466,13 @@ impl Instance {
             "INSERT OR IGNORE INTO badge (slug, description, image_url) \
              VALUES ('{slug}', 'gea test badge', 'https://example.invalid/{slug}.png');"
         );
-        self.exec(&["sqlite3", "/data/gitea/gitea.db", &sql]).map(drop)
+        self.exec(&["sqlite3", "-cmd", ".timeout 5000", "/data/gitea/gitea.db", &sql]).map(drop)
+    }
+
+    /// Whether this harness started the instance's container (so it can `docker exec` into it),
+    /// rather than attaching to one named by `GEA_TEST_HOST`.
+    pub fn started_here(&self) -> bool {
+        self.container.is_some()
     }
 
     /// Run something in the container as the `git` user.

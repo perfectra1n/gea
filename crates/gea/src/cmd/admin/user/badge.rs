@@ -18,6 +18,7 @@ use gitea_core::http::{Request, encode};
 use serde::Deserialize;
 
 use crate::args::{UserArg, YesArg};
+use crate::cmd::support::resolve::{Matching, pick};
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::output::table::defang_line;
 
@@ -136,7 +137,7 @@ async fn add(api: &Api, emit: &mut Emit, args: &ChangeArgs) -> Result<()> {
     let username = args.username.resolve(api).await?;
     let worn = worn(api, &username).await?;
     let (already, new): (Vec<&String>, Vec<&String>) =
-        args.slugs.iter().partition(|slug| worn.iter().any(|b| b.slug.eq_ignore_ascii_case(slug)));
+        once_each(&args.slugs).into_iter().partition(|slug| wearing(&worn, slug).is_some());
     if !already.is_empty() {
         support::warn(&format!("note: {username} already wears {}", join(&already)));
     }
@@ -169,8 +170,9 @@ async fn remove(
     let mut attached: Vec<&String> = Vec::new();
     let mut absent: Vec<&String> = Vec::new();
     for slug in slugs {
-        match worn.iter().find(|b| b.slug.eq_ignore_ascii_case(slug)) {
-            Some(badge) => attached.push(&badge.slug),
+        match wearing(&worn, slug) {
+            Some(badge) if !attached.contains(&&badge.slug) => attached.push(&badge.slug),
+            Some(_) => {}
             None => absent.push(slug),
         }
     }
@@ -192,6 +194,25 @@ async fn remove(
     api.admin().delete_user_badges(username, &body(&attached_owned)).await?;
     emit.done(&format!("detached {} from {username}", join(&attached)));
     Ok(())
+}
+
+/// The worn badge `slug` names: the one spelled exactly so, else the one equal ignoring case.
+/// Slugs are case-sensitive on SQLite and PostgreSQL, so `helper` and `Helper` may be two badges,
+/// and case is ignored only when nothing matches exactly (several such matches name none).
+fn wearing<'a>(worn: &'a [Badge], slug: &str) -> Option<&'a Badge> {
+    pick(worn, slug, |b| b.slug.as_str(), Matching::IgnoreCase).ok()
+}
+
+/// `slugs` with each named once, in order: a repeat, exact or in other ASCII case, is dropped
+/// (Gitea refuses a second attach of one badge in the same request).
+fn once_each(slugs: &[String]) -> Vec<&String> {
+    let mut out: Vec<&String> = Vec::new();
+    for slug in slugs {
+        if !out.iter().any(|s| s.eq_ignore_ascii_case(slug)) {
+            out.push(slug);
+        }
+    }
+    out
 }
 
 /// Slugs as a reader sees them: defanged, comma-separated.
@@ -290,6 +311,48 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(t::calls(&fake, "POST", "/api/v1/admin/users/ada/badges").len(), 1);
+    }
+
+    /// Bug this prevents: a slug typed twice (or twice in different case) sent twice in one
+    /// request, which Gitea refuses with a 500 once the first copy is attached.
+    #[test]
+    fn add_sends_each_slug_once() {
+        for argv in [["early", "early"], ["early", "EARLY"]] {
+            let fake = Arc::new(t::on(
+                wearing("[]"),
+                "POST",
+                "/api/v1/admin/users/ada/badges",
+                t::empty(),
+            ));
+            let mut full = vec!["admin", "user", "badge", "add", "ada"];
+            full.extend(argv);
+            let (result, _) = t::run_captured(&full, Arc::clone(&fake), t::checkout);
+            result.unwrap();
+            assert_eq!(
+                t::body(&fake, "POST", "/api/v1/admin/users/ada/badges"),
+                serde_json::json!({"badge_slugs": ["early"]}),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// Slugs are case-sensitive on SQLite and PostgreSQL, so `helper` and `Helper` can be two
+    /// badges: an exact match wins, and case is ignored only when nothing matches exactly.
+    #[test]
+    fn an_exact_slug_wins_over_one_in_other_case() {
+        let both = r#"[{"ID":1,"Slug":"helper"},{"ID":2,"Slug":"Helper"}]"#;
+        let fake =
+            Arc::new(t::on(wearing(both), "DELETE", "/api/v1/admin/users/ada/badges", t::empty()));
+        let (result, _) = t::run_captured(
+            &["admin", "user", "badge", "remove", "ada", "Helper", "--yes"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            t::body(&fake, "DELETE", "/api/v1/admin/users/ada/badges"),
+            serde_json::json!({"badge_slugs": ["Helper"]})
+        );
     }
 
     /// Bug this prevents: `badge list` printing empty rows, and `remove` never finding a worn
