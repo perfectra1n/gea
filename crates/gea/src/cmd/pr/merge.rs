@@ -394,9 +394,8 @@ fn merge_body(strategy: &Strategy) -> Option<MergePullRequestOption> {
 /// `gea api -X DELETE 'repos/{owner}/{repo}/branches/<head>'`, with the `--host` and `-R` typed:
 /// `gea api` fills in `{owner}` and `{repo}` from the repository the command resolves, which
 /// those flags make the one this merge was asked about.
-fn delete_head(globals: &GlobalOpts) -> String {
-    let path = gitea_core::dry_run::shell_word("repos/{owner}/{repo}/branches/<head>");
-    common::typed_command(globals, &format!("api -X DELETE {path}"))
+fn delete_head(globals: &GlobalOpts) -> gitea_core::error::render::Command {
+    common::typed_command(globals, "api -X DELETE").operand("repos/{owner}/{repo}/branches/<head>")
 }
 
 /// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused

@@ -209,7 +209,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let at = Opening { api: &api, slug: &found.slug, git, remote: &remote, pr, milestone };
 
     // What finishes a kept backport, reaching this pull request's repository from anywhere.
-    let resume = found.command(rt.host(), "pr backport --continue");
+    let resume = found.command(rt.host(), "pr backport --continue").to_string();
     let mut opened = Vec::new();
     let mut failed = Vec::new();
     for (i, to) in targets.iter().enumerate() {

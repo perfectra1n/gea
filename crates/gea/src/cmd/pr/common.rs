@@ -27,6 +27,7 @@
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
+use gitea_core::error::render::{self, Command};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_core::{Error, ErrorKind, Result};
@@ -73,20 +74,21 @@ impl Found {
     /// `gea <words> --host <saved name> -R owner/name`: a command a hint or a refusal names next
     /// for this pull request, through the shared builder, so it reaches the pull request's
     /// repository on `host` (the instance the command runs against) from wherever it is pasted;
-    /// one named by URL can live anywhere. `words` are pasted as given.
-    pub fn command(&self, host: &HostKey, words: &str) -> String {
-        gitea_core::error::render::command(words, Some(&host.to_string()), Some(&self.slug))
+    /// one named by URL can live anywhere. `words` are pasted as given; a value the user or the
+    /// server named goes in through [`Command::flag_value`] or [`Command::operand`], which quote it.
+    pub fn command(&self, host: &HostKey, words: &str) -> Command {
+        render::command_with(words, &[], Some(&host.to_string()), Some(&self.slug))
     }
 }
 
 /// `gea <words>` with the `--host` and `-R` typed on this command line, through the shared
 /// builder: what a refusal made before the runtime exists names, when nothing but those flags
 /// says where the pull request is. Pasted where this command ran, it resolves the same
-/// repository. `words` are pasted as given.
-pub fn typed_command(globals: &GlobalOpts, words: &str) -> String {
+/// repository. `words` are pasted as given, as in [`Found::command`].
+pub fn typed_command(globals: &GlobalOpts, words: &str) -> Command {
     let repo = globals.repo.as_ref();
     let host = globals.host.as_deref().or_else(|| repo.and_then(|r| r.host.as_deref()));
-    gitea_core::error::render::command(words, host, repo.map(|r| &r.slug))
+    render::command_with(words, &[], host, repo.map(|r| &r.slug))
 }
 
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and

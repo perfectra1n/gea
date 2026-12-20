@@ -495,8 +495,9 @@ async fn new_commits(api: &Api, slug: &RepoSlug, from: &str, to: &str) -> Vec<St
 
 /// The sentence for a [`RemoteHead::RuleProtected`] branch.
 pub fn rule_protected(branch: &str, host: &HostKey, slug: &RepoSlug) -> String {
-    let view = gitea_core::error::render::command(
-        &format!("branch view {}", gitea_core::dry_run::shell_word(branch)),
+    let view = gitea_core::error::render::command_with(
+        "branch view",
+        &[branch],
         Some(&host.to_string()),
         Some(slug),
     );

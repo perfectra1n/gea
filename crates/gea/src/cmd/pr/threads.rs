@@ -477,13 +477,13 @@ pub(crate) fn targets(
         refs.insert(0, named);
     }
     if refs.is_empty() {
-        let words = match positional {
-            Some(pr) => format!("pr threads {}", gitea_core::dry_run::shell_word(pr)),
-            None => "pr threads".to_owned(),
+        let list = common::typed_command(globals, "pr threads");
+        let list = match positional {
+            Some(pr) => list.operand(pr),
+            None => list,
         };
         return Err(support::usage(format!(
-            "name the comment with {flag}, or pass a comment URL; `{}` lists the ids",
-            common::typed_command(globals, &words)
+            "name the comment with {flag}, or pass a comment URL; `{list}` lists the ids"
         )));
     }
     Ok(Named { selector, refs })
