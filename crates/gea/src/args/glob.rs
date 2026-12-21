@@ -16,7 +16,8 @@ const GLOB_META: &[char] = &['*', '?', '[', '{'];
 /// * a **directory** (`docs/`, with the trailing slash) matches only what is under it;
 /// * a **glob** (anything with `* ? [ {`) matches the whole path, `*` stopping at `/` and `**`
 ///   crossing it (`src/**/mod.rs`); a glob with no `/` in it matches the file name at any
-///   depth, as `.gitignore` reads one, so `*.rs` is every Rust file. A glob that matches a
+///   depth, as `.gitignore` reads one, so `*.rs` is every Rust file, and a leading `/` (or
+///   `./`) anchors it to the root instead, as in `.gitignore`: `/*.rs` is the root's only. A glob that matches a
 ///   directory matches everything under it, as a name does (`packages/*` is every file in every
 ///   package); with a trailing slash (`packages/*/`, or on one brace alternative as in
 ///   `{docs/,src/}`) it matches only directories.
@@ -98,8 +99,11 @@ impl FromStr for PathGlob {
     type Err = Refusal;
 
     fn from_str(raw: &str) -> Result<Self, Refusal> {
-        // A leading `./` or `/` names the repository root, which every path is relative to.
-        let pattern = raw.trim_start_matches("./").trim_start_matches('/');
+        // A leading `./` or `/` names the repository root, which every path is relative to; on a
+        // glob it anchors it there, as `.gitignore` reads one (`/*.rs` is a root file only).
+        let trimmed = raw.trim_start_matches("./");
+        let anchored = trimmed.starts_with('/') || trimmed.len() < raw.len();
+        let pattern = trimmed.trim_start_matches('/');
         if pattern.is_empty() {
             return Err(Refusal::new(
                 "the path pattern is empty; pass a file, a directory/ or a glob such as '*.rs'",
@@ -119,7 +123,7 @@ impl FromStr for PathGlob {
                     let dir_only = alt.ends_with('/');
                     let alt = alt.trim_end_matches('/').to_owned();
                     let glob = Glob::new(&alt).map_err(refused)?;
-                    let file_name_only = !alt.contains('/');
+                    let file_name_only = !anchored && !alt.contains('/');
                     Ok(Alternative { glob, file_name_only, literal: alt, dir_only })
                 })
                 .collect::<Result<Vec<_>, Refusal>>()?;
@@ -213,6 +217,18 @@ mod tests {
         assert!(mixed.matches("target/debug/x"));
         assert!(mixed.matches("Cargo.lock"));
         assert!(!mixed.matches("target"), "target/ is a directory only");
+    }
+
+    /// Bug this prevents: `/*.rs` matching a Rust file at any depth, its leading `/` dropped,
+    /// though `.gitignore` reads a leading `/` as "from the root". It anchors the glob there.
+    #[test]
+    fn a_leading_slash_anchors_a_glob_to_the_root() {
+        assert!(glob("/*.rs").matches("main.rs"));
+        assert!(!glob("/*.rs").matches("src/main.rs"), "anchored to the root");
+        assert!(glob("*.rs").matches("src/main.rs"), "unanchored, any depth");
+        assert!(!glob("/build*/").matches("src/build-out/x.o"));
+        assert!(glob("/build*/").matches("build-out/x.o"));
+        assert!(glob("/{a,b}.txt").matches("b.txt") && !glob("/{a,b}.txt").matches("d/b.txt"));
     }
 
     #[test]
