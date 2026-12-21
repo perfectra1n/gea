@@ -543,7 +543,10 @@ fn message_from(read: support::TitleBody, subject: Option<&String>) -> Message {
 
 /// The subject Gitea writes when none is given and the repository has no merge message
 /// template: `<title> (#N)` for a squash, and its `Merge pull request` line for every other
-/// style, naming a fork's head as `owner/repo:branch` as Gitea does.
+/// style. A fork's head is named as Gitea's `GetDefaultMergeMessage` names it: by the head
+/// repository's full name, `owner/repo:branch` (`HeadRepo.FullName()`, not the head user's
+/// login), and `<deleted>:branch` once that repository is gone, which the API shows as a head
+/// with no repository and a `repo_id` of -1.
 fn default_subject(pr: &PullRequest, style: &MergeStyle) -> String {
     let branch = |side: Option<&gitea_model::PrBranchInfo>| {
         side.map_or_else(String::new, |b| b.r#ref.clone())
@@ -556,6 +559,9 @@ fn default_subject(pr: &PullRequest, style: &MergeStyle) -> String {
     };
     let head = match (repo(pr.head.as_ref()), repo(pr.base.as_ref())) {
         (Some(head), Some(base)) if head != base => format!("{head}:{}", branch(pr.head.as_ref())),
+        (None, _) if pr.head.as_ref().is_some_and(|h| h.repo_id == -1) => {
+            format!("<deleted>:{}", branch(pr.head.as_ref()))
+        }
         _ => branch(pr.head.as_ref()),
     };
     format!(
@@ -1369,6 +1375,15 @@ mod tests {
         assert_eq!(
             default_subject(&fork, &MergeStyle::Merge),
             "Merge pull request 'Add it' (#5) from alice/r:feat into main"
+        );
+        // A fork deleted since: the API gives its head no repository and a repo_id of -1, and
+        // Gitea's message says `<deleted>:branch`.
+        let mut gone = fork.clone();
+        let head = gone.head.as_mut().unwrap();
+        (head.repo, head.repo_id) = (None, -1);
+        assert_eq!(
+            default_subject(&gone, &MergeStyle::Merge),
+            "Merge pull request 'Add it' (#5) from <deleted>:feat into main"
         );
     }
 
