@@ -1055,7 +1055,14 @@ pub fn landed_commits(
     head: &str,
 ) -> Result<Vec<String>> {
     let parents = git.stdout_of(&["rev-list", "--parents", "--max-count=1", merge])?;
-    if parents.split_whitespace().count() > 2 {
+    let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
+    // A merge commit merged the pull request only when its second parent is the head and its
+    // first is not (the base's tip): a fast-forward whose last commit is the pull request's own
+    // `git merge main` has two parents too, and `M^1..M` would be the base's commits.
+    if let [base, second] = parents[..]
+        && second == head
+        && base != head
+    {
         let merged = git.stdout_of(&[
             "rev-list",
             "--reverse",
@@ -1167,7 +1174,7 @@ mod tests {
     /// base already had is dropped); a squash, itself.
     #[test]
     fn landed_commits_for_merge_squash_and_rebase_styles() {
-        let merge = FakeGit::repo().with_response(out("M P1 P2")).with_response(out("c1\nc2"));
+        let merge = FakeGit::repo().with_response(out("M B1 H")).with_response(out("c1\nc2"));
         assert_eq!(landed_commits(&merge, "M", "B", "H").unwrap(), ["c1", "c2"]);
 
         let squash = FakeGit::repo()
@@ -1187,6 +1194,23 @@ mod tests {
         // No merge base to compare with: the commit alone.
         let bare = FakeGit::repo().with_response(out("S P1"));
         assert_eq!(landed_commits(&bare, "S", "", "H").unwrap(), ["S"]);
+    }
+
+    /// Bug this prevents: a fast-forward-only merge whose last commit is the pull request's own
+    /// `git merge main` taken for a merge commit, so the backport was whatever `M^1..M` held:
+    /// the base's commits, not the pull request's. Only a commit whose second parent is the pull
+    /// request's head (and whose first is not) merged it; any other is matched as a
+    /// fast-forward or rebase is.
+    #[test]
+    fn a_fast_forwarded_merge_of_the_base_is_not_a_merge_commit() {
+        let pulled = "commit c1\nal 1 one\ncommit c2\nal 2 two";
+        let git = FakeGit::repo()
+            .with_response(out("M c2 main")) // M = git merge main, the head itself
+            .with_response(out(pulled))
+            .with_response(out(pulled));
+        assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1", "c2"]);
+        let lines = git.command_lines().join("\n");
+        assert!(!lines.contains("M^1..M"), "{lines}");
     }
 
     /// Bug this prevents: a fast-forward merge of c1, c2, M (a merge of the base into the
