@@ -207,6 +207,15 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     let target = format!("{remote}/{branch}");
     let tip = support::fetch_remote_tip(git, remote, branch, false)?
         .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
+    // A branch that only lags fast-forwards; edits to tracked files in the way are said as
+    // such, before git's refusal could read as a divergence.
+    let lags = git.is_ancestor(&format!("refs/heads/{branch}"), &tip)?;
+    if lags && !git.tracked_clean()? {
+        return Err(usage(format!(
+            "{branch} is behind {target}, but this work tree has uncommitted changes to tracked \
+             files; commit or stash them, then sync again"
+        )));
+    }
     if support::in_the_way(git.merge_ff_only(&tip), "fast-forward")? {
         return Ok(format!("Fast-forwarded {branch} to {target}"));
     }
@@ -313,6 +322,25 @@ mod tests {
         let e = move_branch(&FakeGit::repo().with_branch("main"), "upstream", "main", true)
             .unwrap_err();
         assert!(e.to_string().contains("no branch main"), "{e}");
+    }
+
+    /// Bug this prevents: a branch behind its remote with uncommitted changes to tracked files
+    /// reported as diverged ("it has commits … does not", pass -f), when git only refused to
+    /// fast-forward over the edits. They are named as what they are, before any merge.
+    #[test]
+    fn uncommitted_changes_are_not_a_divergence() {
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
+            .with_ancestor("refs/heads/main", "tip")
+            .with_status(" M src/lib.rs\n");
+        let e = move_branch(&git, "upstream", "main", false).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("uncommitted") && !said.contains("has commits"), "{said}");
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("merge --ff-only")), "no merge");
     }
 
     /// Bug this prevents: an up-to-date fork being reported as "synced", which reads as if
