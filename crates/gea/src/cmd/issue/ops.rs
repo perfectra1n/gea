@@ -2035,7 +2035,6 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("--remove-deadline"));
     }
 
-    /// A draft saved before the deadline and ref existed still recovers.
     /// Bug this prevents: the `--recover` retry printed without the `--login` and `--sudo` the
     /// failed create ran with, so pasted it filed the issue as the default account.
     #[test]
@@ -2054,6 +2053,7 @@ mod tests {
         );
     }
 
+    /// A draft saved before the deadline and ref existed still recovers.
     #[test]
     fn a_recovered_draft_without_deadline_still_parses() {
         let draft: Draft = serde_json::from_str(r#"{"title":"t","body":"b"}"#).unwrap();

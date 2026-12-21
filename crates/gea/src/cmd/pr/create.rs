@@ -1046,7 +1046,6 @@ mod tests {
         assert!(shown.contains("non-fast-forward"), "{shown}");
     }
 
-    /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
     /// Bug this prevents: `pr edit 0` printed after an AGit push whose pull request could not be
     /// read back (a default one, numbered 0). The number the push's reply named is used, and
     /// with neither known the note says `NUMBER`.
@@ -1063,6 +1062,7 @@ mod tests {
         crate::cmd::support::testing::assert_pasteable(&said);
     }
 
+    /// The note names a command that pastes, as the caller who opened the pull request.
     #[test]
     fn agit_leftovers_say_a_command_that_pastes() {
         let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
@@ -1076,6 +1076,7 @@ mod tests {
         crate::cmd::support::testing::assert_pasteable(&said);
     }
 
+    /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
     #[test]
     fn agit_and_an_explicit_head_are_mutually_exclusive() {
         #[derive(clap::Parser)]
