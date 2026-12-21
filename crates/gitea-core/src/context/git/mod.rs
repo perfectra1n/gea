@@ -453,6 +453,22 @@ pub trait GitCtx {
             .collect())
     }
 
+    /// The worktree of this clone `branch` is checked out in, the main one included, if any: its
+    /// path, from `git worktree list --porcelain`. What a refusal over a branch git will not check
+    /// out twice names.
+    fn worktree_of(&self, branch: &str) -> Result<Option<PathBuf>> {
+        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
+        let mut path = None;
+        for line in out.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if line.strip_prefix("branch refs/heads/") == Some(branch) {
+                return Ok(path);
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether a cherry-pick is stopped in this work tree: one commit's (`CHERRY_PICK_HEAD`), or
     /// a sequence's, which a pick that stopped before it began a commit (an untracked file in
     /// the way) leaves with no `CHERRY_PICK_HEAD` at all, only the `sequencer` directory.

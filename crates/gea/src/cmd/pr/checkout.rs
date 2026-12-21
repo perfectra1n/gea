@@ -124,6 +124,7 @@ fn checkout(
         support::note(rt.term(), &crate::output::table::defang_line(&said));
         return post(rt, rt.git_in(path).as_ref(), args);
     }
+    refuse_checked_out_elsewhere(git, &branch, index)?;
     update_branch(git, remote, pr, &branch, args.force, &again)?;
     track(rt, git, remote, slug, pr, &branch)?;
     support::in_the_way(git.checkout(&Checkout::Rev(branch.clone())), "checkout")?;
@@ -344,6 +345,22 @@ fn fetch_head_commit(
          the commit the server reports for #{} is not in this checkout after fetching",
         pr.number.get()
     )))
+}
+
+/// git checks a branch out in one worktree at a time, and fetching into one checked out in
+/// another would move that worktree under it. So a `branch` checked out in another worktree (not
+/// this one, whose branch is brought up in place) is refused before anything is fetched, naming
+/// that worktree and the ways round it.
+fn refuse_checked_out_elsewhere(git: &dyn GitCtx, branch: &str, index: i64) -> Result<()> {
+    if git.current_branch()?.as_deref() == Some(branch) {
+        return Ok(());
+    }
+    let Some(path) = git.worktree_of(branch)? else { return Ok(()) };
+    Err(usage(crate::output::table::defang_line(&format!(
+        "{branch} is checked out in the worktree at {}; check out #{index} there, or here with \
+         --detach, under another name with -b <name>, or into a new worktree with --worktree <path>",
+        path.display()
+    ))))
 }
 
 /// Fetching over an existing branch that has diverged loses commits. So the head is fetched
@@ -584,6 +601,26 @@ mod tests {
     /// On `feature`, whose pull request's head `fresh` is ahead of it.
     fn current_feature() -> gitea_core::context::git::FakeGit {
         diverged_feature().with_ancestor("feature", "fresh^{commit}")
+    }
+
+    /// Bug this prevents: plain `pr checkout 42` with `feature` checked out in another worktree
+    /// failing on git's own refusal mid-way. It is a usage error before anything is fetched,
+    /// naming that worktree and the three ways round it. The branch checked out here is not
+    /// "elsewhere": that one is fast-forwarded in place.
+    #[test]
+    fn a_branch_checked_out_in_another_worktree_is_refused_naming_it() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_worktree_branch("feature");
+        let e = refuse_checked_out_elsewhere(&git, "feature", 42).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = e.to_string();
+        for part in ["/fake/feature", "--detach", "-b <name>", "--worktree"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(git.command_lines().iter().all(|l| !l.starts_with("fetch")));
+        refuse_checked_out_elsewhere(&git, "main", 42).expect("checked out here");
+        refuse_checked_out_elsewhere(&git, "other", 42).expect("checked out nowhere");
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.

@@ -403,6 +403,11 @@ mod tests {
         git_ok(&root, &["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
         let git = GitCli::in_dir(&root);
         assert_eq!(git.checked_out_branches().unwrap(), ["main", "feature/x"]);
+        // And where each is: what a refusal names.
+        let at = |b: &str| git.worktree_of(b).unwrap().map(|p| p.canonicalize().unwrap());
+        assert_eq!(at("feature/x"), Some(other.canonicalize().unwrap()));
+        assert_eq!(at("main"), Some(root.canonicalize().unwrap()));
+        assert_eq!(at("feature"), None, "a prefix of a checked-out branch is not one");
     }
 
     #[test]
