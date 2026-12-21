@@ -266,6 +266,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             Ok(Outcome::Picked) => match finish(&at, to, &branch).await {
                 Ok(made) => opened.push(made),
                 Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+                // The server's branch of that name is not this backport's: `--continue` could
+                // never push over it either.
+                Err(e) if rejected_push(&e) => {
+                    failed.push((to.clone(), server_differs(&e, &branch, &remote)));
+                }
                 Err(e) => {
                     failed.push((to.clone(), unfinished(&e, &branch, &resume)));
                     kept.push(Kept { to: to.clone(), branch, state: BackportState::Picked });
@@ -468,6 +473,27 @@ fn failure(
     Error::new(ErrorKind::TargetsFailed { phase: TargetsPhase::Act, failed, total, retry })
 }
 
+/// Whether `err` is git refusing a push as not a fast-forward: the server's branch of that name
+/// has commits the backport does not, so it is somebody else's.
+fn rejected_push(err: &Error) -> bool {
+    matches!(err.kind(), ErrorKind::GitFailed { stderr, .. }
+        if stderr.contains("non-fast-forward") || stderr.contains("(fetch first)"))
+}
+
+/// A target whose push [`rejected_push`]: the server's `branch` differs from the backport, and
+/// what to do about it, never `--continue`, which would be refused the same way.
+fn server_differs(err: &Error, branch: &str, remote: &str) -> StepFailure {
+    StepFailure::new(
+        defang_line(&format!(
+            "{remote} already has a branch {branch} that is not this backport, so it was not \
+             pushed; backport again under another name with --branch <name>, or delete the \
+             server's branch with `{}` if it is not needed",
+            support::git_hint(&["push", remote, "--delete", branch])
+        )),
+        err,
+    )
+}
+
 /// A target picked cleanly whose push or pull request then failed (`err`): its branch is kept,
 /// recorded `picked`, and `--continue --branch` finishes it.
 fn unfinished(err: &Error, branch: &str, resume: &Command) -> StepFailure {
@@ -597,6 +623,16 @@ impl Job<'_> {
         let last = self.picks.last().map_or("", String::as_str);
         if git.is_ancestor(last, &onto)? {
             return Ok(Started::AlreadyThere);
+        }
+        // A branch of the name on the server is somebody else's (this clone has none to be the
+        // backport's): found now, before the pick, not by the push after it.
+        if git.ls_remote_ref(self.remote, &format!("refs/heads/{branch}"))?.is_some() {
+            return Err(usage(defang_line(&format!(
+                "{} already has a branch {branch}; choose another name with --branch <name>, or \
+                 delete it there with `{}` if it is not needed",
+                self.remote,
+                support::git_hint(&["push", self.remote, "--delete", branch])
+            ))));
         }
         let worktree = worktree_path(git, branch)?;
         // At the target's commit, not its branch, which may be checked out elsewhere.
@@ -983,6 +1019,10 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     let at = Opening { api, slug: &found.slug, git, remote: &remote, pr: &found.pr, milestone };
     let opened = match finish(&at, &to, &branch).await {
         Ok(opened) => opened,
+        Err(e) if rejected_push(&e) => {
+            let differs = server_differs(&e, &branch, &remote);
+            return Err(e.with_hint(differs.reason));
+        }
         Err(e) => {
             // The pick in the worktree is finished: recorded so, so a later `--continue` pushes
             // the branch even with that worktree gone. Not for a dry run's withheld push, which
@@ -1662,6 +1702,41 @@ mod tests {
     /// refusing to overwrite a file) leaves the sequence in progress with no `CHERRY_PICK_HEAD`,
     /// and its branch behind, so the next run refused with "branch already exists". Any failure
     /// once the worktree exists undoes it all, with `--keep` too: aborted, removed, deleted.
+    /// Bug this prevents: a backport branch name already taken *on the server* found only by
+    /// the push, after the pick, which was then rejected and pointed at `--continue`, which
+    /// could never push it either. The remote is asked first, and a name taken there is refused
+    /// up front with `--branch`; a push rejected as not a fast-forward says the server's branch
+    /// differs, with the ways out, never `--continue`.
+    #[test]
+    fn a_branch_name_taken_on_the_server_is_refused_up_front() {
+        let picks = vec!["c1".to_owned()];
+        let git = FakeGit::repo()
+            .with_advertised("refs/heads/backport-42-release-1", "theirs")
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}");
+        let e = job(&git, &picks).start().expect_err("taken on the server");
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("--branch") && said.contains("backport-42-release-1"), "{said}");
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("worktree add")), "nothing made");
+
+        let push = Error::new(ErrorKind::GitFailed {
+            command: "git push origin refs/heads/b:refs/heads/b".to_owned(),
+            stderr: " ! [rejected]        b -> b (non-fast-forward)\nerror: failed to push"
+                .to_owned(),
+            status: Some(1),
+        });
+        assert!(rejected_push(&push));
+        let failure = server_differs(&push, "b", "origin");
+        assert!(!failure.reason.contains("--continue"), "{}", failure.reason);
+        assert!(
+            failure.reason.contains("--branch")
+                && failure.reason.contains("git push origin --delete b"),
+            "{}",
+            failure.reason
+        );
+    }
+
     /// Bug this prevents: a worktree outside `gea/backport` (recorded elsewhere, by an older
     /// gea or by hand) removed, then every empty directory above it deleted on the way up,
     /// directories that were never gea's. Only `gea/backport`'s own empty directories go.
