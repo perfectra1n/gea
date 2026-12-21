@@ -70,7 +70,7 @@ const KEYS: [&str; 8] =
 /// Where a backport is in its life, recorded as `branch.<name>.gea-backport-state` until its pull
 /// request is open: what `--continue` may do with it when its worktree is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackportState {
+pub enum BackportState {
     /// The worktree exists and its cherry-pick may be unfinished: the branch is not the
     /// backport yet.
     Picking,
@@ -183,7 +183,7 @@ pub enum Outcome {
     /// The target already has the change; nothing was left behind.
     AlreadyThere,
     /// `branch` is already this target's backport, unfinished: `--continue --branch` finishes it.
-    Unfinished { branch: String },
+    Unfinished { branch: String, state: BackportState },
     /// The cherry-pick stopped at conflicts in `files`; `kept` says whether it is still in
     /// progress on `branch`, in the worktree at `worktree`.
     Conflict { branch: String, worktree: String, files: Vec<String>, kept: bool },
@@ -255,12 +255,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                     kept.push(Kept { to: to.clone(), branch });
                 }
             },
-            Ok(Outcome::Unfinished { branch }) => {
+            Ok(Outcome::Unfinished { branch, state }) => {
                 let finish = continue_on(&resume, &branch);
-                let said = format!(
-                    "{branch} is already an unfinished backport; finish it with `{finish}`"
-                );
-                failed.push((to.clone(), conflicted(defang_line(&said))));
+                let said = already_unfinished(&branch, state, &finish);
+                failed.push((to.clone(), conflicted(said)));
                 kept.push(Kept { to: to.clone(), branch });
             }
             Ok(Outcome::AlreadyThere) => {
@@ -379,6 +377,23 @@ fn report(
 struct Kept {
     to: String,
     branch: String,
+}
+
+/// What a target whose backport branch is already an unfinished backport says, by its state: one
+/// still `picking` has its cherry-pick (its conflicts) to finish in its worktree before `finish`
+/// (`--continue --branch`) can push it; one `picked` only needs `finish`.
+fn already_unfinished(branch: &str, state: BackportState, finish: &Command) -> String {
+    defang_line(&match state {
+        BackportState::Picking => format!(
+            "{branch} is already a backport whose cherry-pick is unfinished, with conflicts still \
+             to resolve; resolve them in its worktree, `git cherry-pick --continue`, then finish \
+             it with `{finish}`"
+        ),
+        BackportState::Picked => format!(
+            "{branch} is already a picked backport whose pull request is not open yet; finish it \
+             with `{finish}`"
+        ),
+    })
 }
 
 /// `resume` (`gea pr backport --continue`, reaching the pull request, with `-m`) for `branch`.
@@ -515,7 +530,9 @@ impl Job<'_> {
     fn run(&self, open: impl Fn(&Path) -> Box<dyn GitCtx>, keep: bool) -> Result<Outcome> {
         match self.start()? {
             Started::AlreadyThere => Ok(Outcome::AlreadyThere),
-            Started::Unfinished => Ok(Outcome::Unfinished { branch: self.branch.to_owned() }),
+            Started::Unfinished(state) => {
+                Ok(Outcome::Unfinished { branch: self.branch.to_owned(), state })
+            }
             Started::At { onto, worktree } => {
                 let tree = open(Path::new(&worktree));
                 self.pick_in(tree.as_ref(), &worktree, &onto, keep)
@@ -533,7 +550,9 @@ impl Job<'_> {
             // target) is kept for `--continue`; any other, another backport's included, is in the
             // way.
             if self.is_this_backport(branch)? {
-                return Ok(Started::Unfinished);
+                // Recorded, so read: anything but `picked` is not picked.
+                let state = BackportState::of(git, branch)?.unwrap_or(BackportState::Picking);
+                return Ok(Started::Unfinished(state));
             }
             return Err(usage(format!(
                 "branch {branch} already exists; choose another with --branch, or delete it \
@@ -651,8 +670,8 @@ impl Job<'_> {
 enum Started {
     /// The target already has the change; nothing was made.
     AlreadyThere,
-    /// The branch is already this target's backport, unfinished; nothing was made.
-    Unfinished,
+    /// The branch is already this target's backport, unfinished, in this state; nothing was made.
+    Unfinished(BackportState),
     /// The backport branch, from `onto`, checked out in the worktree at `worktree`.
     At { onto: String, worktree: String },
 }
@@ -1225,7 +1244,9 @@ mod tests {
     fn pick(job: &Job<'_>, git: &FakeGit, keep: bool) -> Result<Outcome> {
         match job.start()? {
             Started::AlreadyThere => Ok(Outcome::AlreadyThere),
-            Started::Unfinished => Ok(Outcome::Unfinished { branch: job.branch.to_owned() }),
+            Started::Unfinished(state) => {
+                Ok(Outcome::Unfinished { branch: job.branch.to_owned(), state })
+            }
             Started::At { onto, worktree } => job.pick_in(git, &worktree, &onto, keep),
         }
     }
@@ -1451,7 +1472,11 @@ mod tests {
         assert_eq!(state, Some(BackportState::Picked));
         assert_eq!(live_worktree(&git, recorded), None, "removed, and pruned");
         let again = job.run(open, false).unwrap();
-        assert_eq!(again, Outcome::Unfinished { branch: "backport-42-release-1".to_owned() });
+        let state = BackportState::Picked;
+        assert_eq!(
+            again,
+            Outcome::Unfinished { branch: "backport-42-release-1".to_owned(), state }
+        );
 
         // A conflict kept with --keep: the worktree stays, with the pick in progress there.
         std::fs::write(clone.join("a"), "on release\n").unwrap();
@@ -1649,7 +1674,11 @@ mod tests {
         // This job's unfinished backport is not refused: it is kept, for `--continue`.
         let open = |_: &Path| -> Box<dyn GitCtx> { Box::new(FakeGit::repo()) };
         let outcome = job(&kept_for("42", "release/1"), &picks).run(open, false).unwrap();
-        assert_eq!(outcome, Outcome::Unfinished { branch: "backport-42-release-1".to_owned() });
+        let state = BackportState::Picked;
+        assert_eq!(
+            outcome,
+            Outcome::Unfinished { branch: "backport-42-release-1".to_owned(), state }
+        );
         // Another pull request's backport (`--branch` reused), or another target's, is in the
         // way: refused, and never pointed at that backport's `--continue`.
         for other in [kept_for("7", "release/1"), kept_for("42", "release/2")] {
@@ -1983,6 +2012,23 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("release/1"), "{err}");
         assert_eq!(fake.call_count(), 0);
+    }
+
+    /// Bug this prevents: every unfinished backport said "finish it with --continue", though one
+    /// still `picking` has conflicts to resolve first, where `--continue` only refuses. The
+    /// headline and the advice follow the recorded state.
+    #[test]
+    fn an_unfinished_backport_is_worded_by_its_state() {
+        let finish = resume_cmd().flag_value("--branch", "b");
+        let picking = already_unfinished("b", BackportState::Picking, &finish);
+        assert!(
+            picking.contains("conflicts") && picking.contains("cherry-pick --continue"),
+            "{picking}"
+        );
+        assert!(picking.contains(&finish.to_string()), "{picking}");
+        let picked = already_unfinished("b", BackportState::Picked, &finish);
+        assert!(!picked.contains("conflicts") && picked.contains("not open yet"), "{picked}");
+        assert!(picked.contains(&finish.to_string()), "{picked}");
     }
 
     /// A title is the author's text: the opened pull request's URL line is defanged, and so is a
