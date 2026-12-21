@@ -372,6 +372,15 @@ impl GitCtx for FakeGit {
                     self.status.lines().filter(|l| !l.starts_with("??")).collect();
                 return Ok(GitOutput::success().with_stdout(tracked.join("\n")));
             }
+            // git checks a branch out in one worktree at a time.
+            ["checkout", "--no-overwrite-ignore", rev]
+                if self.worktree_branches.iter().any(|b| b == rev) =>
+            {
+                return Ok(GitOutput::failure(
+                    128,
+                    format!("fatal: '{rev}' is already used by worktree at '/fake/{rev}'"),
+                ));
+            }
             ["checkout", "--no-overwrite-ignore", ..] if !self.in_the_way.is_empty() => {
                 return Ok(self.refused("checkout"));
             }

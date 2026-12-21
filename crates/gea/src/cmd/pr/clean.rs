@@ -258,6 +258,16 @@ fn kept(branch: &str, why: &KeptBecause, n: i64) -> Error {
                 defang_line(&paths.join(", "))
             ),
         ),
+        KeptBecause::BaseElsewhere { base, path } => (
+            "checked out",
+            format!(
+                "{branch} is checked out, and the base branch {} is checked out in the worktree at \
+                 {}, which git will not check out twice, so nothing was deleted; switch away here \
+                 (`git switch --detach`) and run again",
+                defang_line(base),
+                defang_line(path)
+            ),
+        ),
         KeptBecause::Refused => (
             "not deletable",
             format!("git refused to delete {branch}, so nothing was deleted on the server"),
@@ -424,6 +434,24 @@ mod tests {
         assert!(!deleted(&git, "wip"), "it tracks origin/wip, not topic");
         // By name it is the head's whatever it tracks, and by commit with no upstream it is a
         // renamed copy: both are still pruned (the tests above and below).
+    }
+
+    /// Bug this prevents: on the merged branch, with the base checked out in another worktree,
+    /// the refusal guessed "uncommitted changes?". git will not check out a branch twice; the
+    /// refusal now says where the base is checked out.
+    #[tokio::test]
+    async fn a_base_checked_out_in_another_worktree_is_named() {
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_worktree_branch("main")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        let fake = server();
+        let err = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("/fake/main") && !said.contains("uncommitted"), "{said}");
+        assert!(!deleted(&git, "topic"));
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing was deleted");
     }
 
     #[tokio::test]

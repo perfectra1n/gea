@@ -57,6 +57,9 @@ pub enum KeptBecause {
     /// It is checked out, and switching to the base branch would overwrite these untracked or
     /// ignored files, so git refused.
     InTheWay(Vec<String>),
+    /// It is checked out, and the base branch is checked out in the worktree at `path`, which git
+    /// will not check out a second time.
+    BaseElsewhere { base: String, path: String },
     /// git refused the delete.
     Refused,
 }
@@ -207,7 +210,13 @@ pub fn prune(git: &dyn GitCtx, found: &common::Found, remote: Option<&str>, by: 
             return kept(KeptBecause::OnIt);
         }
         if let Err(e) = git.checkout(&Checkout::Rev(base.clone())) {
-            let why = in_the_way(&e).map_or(KeptBecause::OnIt, KeptBecause::InTheWay);
+            let why = match (in_the_way(&e), git.worktree_of(&base)) {
+                (Some(paths), _) => KeptBecause::InTheWay(paths),
+                (None, Ok(Some(path))) => {
+                    KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
+                }
+                (None, _) => KeptBecause::OnIt,
+            };
             return kept(why);
         }
         switched_to = Some(base);
@@ -249,6 +258,14 @@ pub fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote:
                  untracked or ignored files ({}), so it was kept; move them aside, switch away, \
                  and delete it with `git branch -D {branch}`",
                 paths.join(", ")
+            )),
+        ),
+        Pruned::Kept { branch, why: KeptBecause::BaseElsewhere { base, path } } => support::note(
+            term,
+            &crate::output::table::defang_line(&format!(
+                "you are on {branch}, which was merged; {base} is checked out in the worktree at \
+                 {path}, so this one could not switch to it and {branch} was kept; switch away \
+                 (`git switch --detach`) and delete it with `git branch -D {branch}`"
             )),
         ),
         Pruned::Kept { why: KeptBecause::Refused, .. } | Pruned::NothingLocal => {}
