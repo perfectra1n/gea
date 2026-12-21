@@ -65,13 +65,17 @@ pub struct LocalRow {
     pub checks: Option<&'static str>,
 }
 
+/// [`rows`]: the rows, and a note for each open pull request whose checks could not be read.
+pub struct Listed {
+    pub rows: Vec<LocalRow>,
+    pub notes: Vec<String>,
+}
+
 /// The rows for this clone's branches in `slug`, at most `limit` of them.
-pub async fn rows(
-    git: &dyn GitCtx,
-    api: &Api,
-    slug: &RepoSlug,
-    limit: usize,
-) -> Result<Vec<LocalRow>> {
+///
+/// A pull request whose checks cannot be read keeps its row, with the checks unknown (`None`)
+/// and a note saying why, rather than failing the whole list.
+pub async fn rows(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, limit: usize) -> Result<Listed> {
     let branches = git.local_branches()?;
     let current = git.current_branch().ok().flatten();
     let prs = pull_requests(api, slug).await?;
@@ -80,7 +84,7 @@ pub async fn rows(
         .take(limit)
         .map(|b| row(b, current.as_deref(), matching(slug, b, &prs)))
         .collect();
-    let checks: Vec<Option<&'static str>> =
+    let checks: Vec<Result<Option<&'static str>>> =
         futures::stream::iter(rows.iter().map(|r| async move {
             let open = matches!(r.state, Some("open" | "draft"));
             match r.head_sha.as_deref().map(str::parse::<CommitSha>) {
@@ -91,12 +95,22 @@ pub async fn rows(
             }
         }))
         .buffered(4)
-        .try_collect()
-        .await?;
+        .collect()
+        .await;
+    let mut notes = Vec::new();
     for (row, checks) in rows.iter_mut().zip(checks) {
-        row.checks = checks;
+        row.checks = checks.unwrap_or_else(|e| {
+            let why = e.to_string();
+            let why = why.lines().next().unwrap_or_default();
+            let n = row.number.unwrap_or_default();
+            notes.push(defang_line(&format!(
+                "the checks of #{n} ({}) could not be read: {why}",
+                row.branch
+            )));
+            None
+        });
     }
-    Ok(rows)
+    Ok(Listed { rows, notes })
 }
 
 /// The open pull requests, then the most recently closed ones.
@@ -228,7 +242,38 @@ mod tests {
 
     async fn listed() -> Vec<LocalRow> {
         let api = testing::api(server());
-        rows(&git(), &api, &RepoSlug::new("o", "r"), 30).await.unwrap()
+        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), 30).await.unwrap();
+        assert!(listed.notes.is_empty(), "{:?}", listed.notes);
+        listed.rows
+    }
+
+    /// Bug this prevents: one pull request whose checks could not be read failed the whole list.
+    /// That row's checks are unknown (null) and a note says why; the other rows are as they were.
+    #[tokio::test]
+    async fn checks_that_cannot_be_read_leave_that_row_unknown() {
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
+            testing::paged(c, if c.query_param("state") == Some("open") { OPEN } else { CLOSED })
+        });
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/commits/2222222222222222222222222222222222222222/status",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        ));
+        // `feature`'s status route is not answered: the read fails.
+        let api = testing::api(fake);
+        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), 30).await.unwrap();
+        let checks: Vec<_> = listed.rows.iter().map(|r| (r.branch.as_str(), r.checks)).collect();
+        assert_eq!(
+            checks,
+            [("feature", None), ("pr/4", Some("none")), ("done", None), ("orphan", None)]
+        );
+        assert_eq!(listed.notes.len(), 1, "{:?}", listed.notes);
+        assert!(
+            listed.notes[0].contains("#3") && listed.notes[0].contains("feature"),
+            "{:?}",
+            listed.notes
+        );
     }
 
     #[tokio::test]

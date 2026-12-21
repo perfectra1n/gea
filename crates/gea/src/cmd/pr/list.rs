@@ -205,7 +205,11 @@ async fn local(
     limit: usize,
     emit: &mut Emit,
 ) -> Result<()> {
-    let rows = super::local::rows(rt.git(), api, slug, limit).await?;
+    let super::local::Listed { rows, notes } =
+        super::local::rows(rt.git(), api, slug, limit).await?;
+    for note in &notes {
+        support::note(rt.term(), note);
+    }
     if emit.machine() {
         return emit.json(&rows);
     }
