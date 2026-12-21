@@ -164,6 +164,13 @@ impl Args {
         if self.branch.is_some() && self.to.len() > 1 {
             return Err(usage("--branch names one branch, so it takes exactly one --to"));
         }
+        // Each target once: a second pass over the same branch would only meet the first one's
+        // backport branch.
+        if let Some((_, again)) =
+            self.to.iter().enumerate().find(|(i, t)| self.to[..*i].contains(t))
+        {
+            return Err(usage(defang_line(&format!("--to {again} is given more than once"))));
+        }
         Ok(())
     }
 }
@@ -1882,6 +1889,18 @@ mod tests {
         let argv = ["pr", "backport", "42", "--to", "a", "--to", "b", "--branch", "x"];
         let err = testing::run_argv(&argv, fake.clone(), testing::checkout).expect_err("two --to");
         assert_eq!(err.exit_code(), 2);
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    /// Bug this prevents: `--to release/1 --to release/1` backporting to the same branch twice,
+    /// the second run meeting the first one's backport branch. Refused before anything is asked.
+    #[test]
+    fn a_repeated_target_is_refused() {
+        let fake = Arc::new(testing::transport());
+        let argv = ["pr", "backport", "42", "--to", "release/1", "--to", "b", "--to", "release/1"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).expect_err("twice");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("release/1"), "{err}");
         assert_eq!(fake.call_count(), 0);
     }
 
