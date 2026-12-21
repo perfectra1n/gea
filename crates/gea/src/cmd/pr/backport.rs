@@ -518,9 +518,10 @@ impl Job<'_> {
         let git = self.git;
         let branch = self.branch;
         if git.rev_exists(&format!("refs/heads/{branch}"))? {
-            // A branch with a backport recorded on it is this target's, kept for `--continue`;
-            // any other is in the way.
-            if BackportState::of(git, branch)?.is_some() {
+            // A branch with this job's backport recorded on it (this pull request, to this
+            // target) is kept for `--continue`; any other, another backport's included, is in the
+            // way.
+            if self.is_this_backport(branch)? {
                 return Ok(Started::Unfinished);
             }
             return Err(usage(format!(
@@ -538,6 +539,15 @@ impl Job<'_> {
         // At the target's commit, not its branch, which may be checked out elsewhere.
         git.run(&["worktree", "add", "--quiet", "-b", branch, &worktree, &onto])?;
         Ok(Started::At { onto, worktree })
+    }
+
+    /// Whether `branch` holds this job's unfinished backport: a recorded state, and the pull
+    /// request and target recorded on it are this job's.
+    fn is_this_backport(&self, branch: &str) -> Result<bool> {
+        let get = |key: &str| self.git.config_get(&format!("branch.{branch}.{key}"));
+        Ok(BackportState::of(self.git, branch)?.is_some()
+            && get(KEY_NUMBER)?.as_deref() == Some(self.number.to_string().as_str())
+            && get(KEY_TARGET)?.as_deref() == Some(self.to))
     }
 
     /// Record what `--continue` needs and cherry-pick, in the worktree `tree` at `worktree`.
@@ -1598,13 +1608,25 @@ mod tests {
         let e = job(&plain, &picks).start().expect_err("exists");
         assert!(e.to_string().contains("git branch -D backport-42-release-1"), "{e}");
         assert!(!e.to_string().contains("--continue"), "not a backport: {e}");
-        let kept = FakeGit::repo()
-            .with_rev("refs/heads/backport-42-release-1")
-            .with_config(&format!("branch.backport-42-release-1.{KEY_STATE}"), "picked");
-        // An unfinished backport's branch is not refused: it is kept, for `--continue`.
+        let key = |k: &str| format!("branch.backport-42-release-1.{k}");
+        let kept_for = |number: &str, target: &str| {
+            FakeGit::repo()
+                .with_rev("refs/heads/backport-42-release-1")
+                .with_config(&key(KEY_STATE), "picked")
+                .with_config(&key(KEY_NUMBER), number)
+                .with_config(&key(KEY_TARGET), target)
+        };
+        // This job's unfinished backport is not refused: it is kept, for `--continue`.
         let open = |_: &Path| -> Box<dyn GitCtx> { Box::new(FakeGit::repo()) };
-        let outcome = job(&kept, &picks).run(open, false).unwrap();
+        let outcome = job(&kept_for("42", "release/1"), &picks).run(open, false).unwrap();
         assert_eq!(outcome, Outcome::Unfinished { branch: "backport-42-release-1".to_owned() });
+        // Another pull request's backport (`--branch` reused), or another target's, is in the
+        // way: refused, and never pointed at that backport's `--continue`.
+        for other in [kept_for("7", "release/1"), kept_for("42", "release/2")] {
+            let e = job(&other, &picks).start().expect_err("another backport");
+            assert!(e.to_string().contains("already exists"), "{e}");
+            assert!(!e.to_string().contains("--continue"), "{e}");
+        }
     }
 
     /// Bug this prevents: on Windows, `canonicalize` answering a `\\?\` verbatim path, which
