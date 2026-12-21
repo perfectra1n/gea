@@ -100,7 +100,16 @@ pub async fn rows(
     let mut rows: Vec<LocalRow> = branches
         .iter()
         .take(limit)
-        .map(|b| row(b, current.as_deref(), recorded_pr(b).or_else(|| matching(slug, b, &prs))))
+        .map(|b| {
+            let by_commit = |b: &LocalBranch, pr: &PullRequest| {
+                super::cleanup::commit_match_is_the_heads(git, b, pr)
+            };
+            row(
+                b,
+                current.as_deref(),
+                recorded_pr(b).or_else(|| matching(slug, b, &prs, &by_commit)),
+            )
+        })
         .collect();
     let checks: Vec<Result<Option<&'static str>>> =
         futures::stream::iter(rows.iter().map(|r| async move {
@@ -150,12 +159,14 @@ async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
 /// repository, then by commit anywhere (a fork's `patch-1`, checked out under another name) —
 /// so an old closed pull request of the same name never hides an open one. Never by commit for
 /// the pull request's base or the default branch ([`super::cleanup::protected`]), whose tip is
-/// the head commit after a fast-forward merge, and by name for one of those only while the pull
-/// request is open ([`super::cleanup::protected_name`]).
+/// the head commit after a fast-forward merge, nor for a branch `commit_is_the_heads` rules out
+/// (one cut from the updated base: [`super::cleanup::commit_match_is_the_heads`]), and by name
+/// for one of those only while the pull request is open ([`super::cleanup::protected_name`]).
 fn matching<'a>(
     slug: &RepoSlug,
     branch: &LocalBranch,
     prs: &'a [PullRequest],
+    commit_is_the_heads: &dyn Fn(&LocalBranch, &PullRequest) -> bool,
 ) -> Option<&'a PullRequest> {
     // A branch named like the pull request's base or default branch is its head by name only
     // while it is open (git-flow's `develop` → `main`): a merged one whose head was `main` is not
@@ -167,6 +178,7 @@ fn matching<'a>(
     let by_commit = |pr: &&PullRequest| {
         pr.head.as_ref().is_some_and(|h| !h.sha.is_empty() && h.sha == branch.tip)
             && !super::cleanup::protected(branch, pr)
+            && commit_is_the_heads(branch, pr)
     };
     let open = |pr: &&PullRequest| PrState::from(*pr).is_open();
     let (opened, closed): (Vec<&PullRequest>, Vec<&PullRequest>) = prs.iter().partition(open);
@@ -445,6 +457,37 @@ mod tests {
         assert_eq!(listed.rows[0].number, Some(10));
     }
 
+    /// Bug this prevents: `next-thing`, cut from `main` after #1 was fast-forwarded into it,
+    /// listed as #1's branch because its tip is #1's head. A commit-only match that the base
+    /// already contains, on a branch not tracking the head, is no match.
+    #[tokio::test]
+    async fn a_branch_cut_from_the_updated_base_is_not_labelled_with_the_pull_request() {
+        let tip = "3333333333333333333333333333333333333333";
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("main", tip, Some("origin"))
+            .with_local_branch("next-thing", tip, None)
+            .with_ancestor(tip, "refs/heads/main");
+        let closed = r#"[{"number":1,"title":"old","state":"closed","merged":true,
+            "head":{"ref":"done","sha":"3333333333333333333333333333333333333333","repo":{"full_name":"o/r"}},
+            "base":{"ref":"main","repo":{"full_name":"o/r"}}}]"#;
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| {
+                testing::paged(
+                    c,
+                    if c.query_param("state") == Some("open") { "[]" } else { closed },
+                )
+            },
+        ));
+        let api = testing::api(fake);
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let next = listed.rows.iter().find(|r| r.branch == "next-thing").expect("listed");
+        assert_eq!(next.number, None, "{next:?}");
+    }
+
     /// A clone with 35 branches, none with a pull request.
     fn many_branches() -> FakeGit {
         (0..35).fold(git_in_o_r(), |g, i| {
@@ -504,10 +547,10 @@ mod tests {
             remote: Some("origin".into()),
             upstream: Some("main".into()),
         };
-        assert!(matching(&slug, &main, std::slice::from_ref(&pr)).is_none());
+        assert!(matching(&slug, &main, std::slice::from_ref(&pr), &|_, _| true).is_none());
         let copy = LocalBranch { name: "review".into(), upstream: None, remote: None, ..main };
         assert_eq!(
-            matching(&slug, &copy, std::slice::from_ref(&pr)).map(|p| p.number.get()),
+            matching(&slug, &copy, std::slice::from_ref(&pr), &|_, _| true).map(|p| p.number.get()),
             Some(9)
         );
     }
@@ -525,11 +568,13 @@ mod tests {
         let branch =
             LocalBranch { name: "patch-1".into(), tip: tip.into(), remote: None, upstream: None };
         let mut prs = [closed, fork];
-        let hit = matching(&RepoSlug::new("o", "r"), &branch, &prs).map(|p| p.number.get());
+        let hit =
+            matching(&RepoSlug::new("o", "r"), &branch, &prs, &|_, _| true).map(|p| p.number.get());
         assert_eq!(hit, Some(8));
         // A draft is open too, and wins the same way.
         prs[1].draft = true;
-        let hit = matching(&RepoSlug::new("o", "r"), &branch, &prs).map(|p| p.number.get());
+        let hit =
+            matching(&RepoSlug::new("o", "r"), &branch, &prs, &|_, _| true).map(|p| p.number.get());
         assert_eq!(hit, Some(8), "an open draft by commit beats a closed one by name");
     }
 }

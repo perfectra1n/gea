@@ -139,12 +139,31 @@ fn recorded_for(git: &dyn GitCtx, found: &common::Found) -> Option<String> {
         })
 }
 
+/// Whether `branch`, whose tip is the pull request's head commit, is the head's by that commit:
+/// it tracks the head branch, or the base does not have that commit yet. After a fast-forward
+/// or rebase merge the base's tip *is* the head commit, so a branch cut from the updated base
+/// (`git switch -c next-thing` on `main`) has it too and is not the pull request's. The base is
+/// read as the merge commit and as the local base branch, whichever is here. Shared by `pr
+/// clean` and `pr list --local`.
+pub fn commit_match_is_the_heads(git: &dyn GitCtx, branch: &LocalBranch, pr: &PullRequest) -> bool {
+    let Some(head) = pr.head.as_ref() else { return false };
+    if branch.upstream.as_deref() == Some(head.r#ref.as_str()) && !head.r#ref.is_empty() {
+        return true;
+    }
+    let has = |rev: &str| git.is_ancestor(&head.sha, rev).unwrap_or(false);
+    let base = pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default();
+    let in_base = (!pr.merge_commit_sha.is_empty() && has(&pr.merge_commit_sha))
+        || (!base.is_empty() && has(&format!("refs/heads/{base}")));
+    !in_base
+}
+
 /// The local branch the pull request's head would have under `by`, if one exists.
 ///
 /// The branch `pr checkout` recorded for it ([`record_checkout`]) comes first; then the branch
 /// named after a head in this repository. Only failing that,
 /// under [`Match::HeadSha`], a branch whose tip is the head commit, never the base or default
-/// branch ([`protected`]).
+/// branch ([`protected`]) nor one the base already has that commit for
+/// ([`commit_match_is_the_heads`]).
 pub fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<String> {
     // The branch `pr checkout` made for it, recorded so: whatever its name or upstream.
     if let Some(name) = recorded_for(git, found) {
@@ -172,8 +191,10 @@ pub fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<
     let branches = git.local_branches().unwrap_or_default();
     // The current branch first, so a renamed branch you are on wins over a stray copy.
     let current = git.current_branch().ok().flatten();
-    let mut hits: Vec<_> =
-        branches.iter().filter(|b| b.tip == head.sha && !protected(b, pr)).collect();
+    let mut hits: Vec<_> = branches
+        .iter()
+        .filter(|b| b.tip == head.sha && !protected(b, pr) && commit_match_is_the_heads(git, b, pr))
+        .collect();
     hits.sort_by_key(|b| Some(&b.name) != current.as_ref());
     hits.first().map(|hit| hit.name.clone())
 }

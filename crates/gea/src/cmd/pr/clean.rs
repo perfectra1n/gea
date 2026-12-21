@@ -512,6 +512,29 @@ mod tests {
         assert!(deleted(&git, "pr/7"), "{:?}", git.command_lines());
     }
 
+    /// Bug this prevents: after a fast-forward merge, `git switch -c next-thing` from the updated
+    /// `main` is at the merged head commit, and `pr clean` deleted it as #7's. A branch found by
+    /// commit alone that does not track the head branch is not taken when the base already has
+    /// that commit: there it is just where the base is.
+    #[tokio::test]
+    async fn a_branch_cut_from_the_updated_base_is_not_the_pull_requests() {
+        let git = merged_checkout()
+            .with_local_branch("main", HEAD, Some("origin"))
+            .with_local_branch("next-thing", HEAD, None)
+            .with_ancestor("refs/heads/next-thing", HEAD)
+            .with_ancestor(HEAD, "refs/heads/main");
+        let fake = server();
+        clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(!deleted(&git, "next-thing"), "{:?}", git.command_lines());
+        // Tracking the head branch, it is the head's copy all the same.
+        let tracking = merged_checkout()
+            .with_tracking_branch("mine", HEAD, "origin", "topic")
+            .with_ancestor("refs/heads/mine", HEAD)
+            .with_ancestor(HEAD, "refs/heads/main");
+        clean(&tracking, &server(), &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(deleted(&tracking, "mine"), "{:?}", tracking.command_lines());
+    }
+
     #[tokio::test]
     async fn clean_finds_the_branch_by_head_sha_even_when_renamed() {
         let git = merged_checkout()
