@@ -137,6 +137,37 @@ mod tests {
         assert_eq!(testing::calls(&fake, "DELETE", "/api/v1/repos/o/r/issues/5").len(), 1);
     }
 
+    /// `pr delete 5 6 --json` prints one document, an array in the order typed, not one object
+    /// per pull request; one target typed prints its object alone.
+    #[test]
+    fn several_deletions_print_one_array() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/6",
+            Canned::json(200, pr(6, "other")),
+        );
+        let fake = testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/6", testing::empty());
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            Canned::json(200, pr(5, "feature")),
+        );
+        let fake =
+            Arc::new(testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/5", testing::empty()));
+        let argv = ["pr", "delete", "5", "6", "-R", "o/r", "--yes", "--json", "number"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&out).expect("one JSON document");
+        assert_eq!(doc, serde_json::json!([{"number": 5}, {"number": 6}]));
+        let argv = ["pr", "delete", "5", "-R", "o/r", "--yes", "--json", "number"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        result.unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&out).expect("one JSON document");
+        assert_eq!(doc, serde_json::json!({"number": 5}));
+    }
+
     /// The same pull request named twice (a number and its branch) is deleted once.
     #[test]
     fn one_pull_request_named_twice_is_deleted_once() {
