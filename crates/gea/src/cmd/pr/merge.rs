@@ -125,16 +125,16 @@ pub struct Args {
     pub commit: Option<AbbrevSha>,
 }
 
-/// What the merge request asks the server to do, resolved and checked before any request.
-///
-/// Three shapes. Two because Gitea's merge handler has two paths (`routers/api/v1/repo/pull.go`,
-/// `MergePullRequest`): a real merge is checked, can be scheduled with `--auto`, and deletes the
-/// head branch itself with `-d` (retargeting pull requests stacked on it first), while
 /// `-s manually-merged` with no `--commit`. `BASE` stands for the base branch, which is not
 /// known before the pull request is read.
 const NEEDS_COMMIT: &str = "-s manually-merged needs --commit: the commit on the base branch \
      that already contains the change; `git rev-parse origin/BASE` prints it";
 
+/// What the merge request asks the server to do, resolved and checked before any request.
+///
+/// Three shapes. Two because Gitea's merge handler has two paths (`routers/api/v1/repo/pull.go`,
+/// `MergePullRequest`): a real merge is checked, can be scheduled with `--auto`, and deletes the
+/// head branch itself with `-d` (retargeting pull requests stacked on it first), while
 /// `manually-merged` skips every check, records the pull request as merged by the commit in
 /// `merge_commit_id`, and returns — before the auto-merge schedule and before the branch deletion
 /// and its retargeting, reading neither the merge commit's subject nor its body (there is no merge
