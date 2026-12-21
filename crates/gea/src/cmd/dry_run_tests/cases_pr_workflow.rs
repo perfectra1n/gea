@@ -10,6 +10,33 @@ const REVIEW: &str = r#"{"id":9,"state":"PENDING","user":{"login":"me"}}"#;
 
 const MERGED_PR: &str = r#"{"number":5,"title":"t","state":"closed","merged":true,"merge_commit_sha":"m","merge_base":"b","html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def"}}"#;
 
+/// What `pr clean 5` reads: the merged pull request, no open one using its head, and where
+/// `refs/pull/5/head` was left.
+const CLEAN_READS: &[(&str, &str)] = &[
+    ("/api/v1/repos/o/r/pulls/5", MERGED_PR),
+    ("/api/v1/repos/o/r/pulls", "[]"),
+    (
+        "/api/v1/repos/o/r/git/refs/pull/5/head",
+        r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#,
+    ),
+];
+
+/// #5's head branch `feature` here, at its merged head, with `main` checked out.
+fn merged_feature_elsewhere() -> gitea_core::context::git::FakeGit {
+    gitea_core::context::git::FakeGit::repo()
+        .with_branch("main")
+        .with_remote("origin", "https://forge.test/o/r.git")
+        .with_local_branch("feature", "abc", Some("origin"))
+        .with_rev("refs/heads/feature")
+        .with_rev("abc^{commit}")
+        .with_ancestor("refs/heads/feature", "abc")
+}
+
+/// [`merged_feature_elsewhere`], on `feature`.
+fn merged_feature_checked_out() -> gitea_core::context::git::FakeGit {
+    merged_feature_elsewhere().with_branch("feature")
+}
+
 pub const CASES: &[Case] = &[
     Case {
         argv: &["pr", "review", "5", "-R", "o/r", "--pending", "-b", "draft"],
@@ -62,6 +89,18 @@ pub const CASES: &[Case] = &[
             ),
         ],
         git: checkout,
+    },
+    // Its local branch is here, merged, and not checked out: the first write is its delete.
+    Case {
+        argv: &["pr", "clean", "5", "-R", "o/r"],
+        reads: CLEAN_READS,
+        git: merged_feature_elsewhere,
+    },
+    // On its local branch: the first write is the switch to the base.
+    Case {
+        argv: &["pr", "clean", "5", "-R", "o/r"],
+        reads: CLEAN_READS,
+        git: merged_feature_checked_out,
     },
     // The first write is the backport branch, started from the fetched target.
     Case {

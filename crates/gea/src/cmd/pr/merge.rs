@@ -1137,7 +1137,10 @@ mod tests {
         );
         assert!(!deleted(&git), "not verified, so kept: {:?}", git.command_lines());
 
-        assert!(!head_commit_available(&git, &merged_pr().pr, None), "no remote to fetch from");
+        assert!(
+            !head_commit_available(&git, &merged_pr().pr, None).unwrap(),
+            "no remote to fetch from"
+        );
     }
 
     /// Bug this prevents: `pr merge -d` on a fork's pull request force-deleting the local branch

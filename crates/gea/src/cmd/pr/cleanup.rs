@@ -187,18 +187,23 @@ pub async fn claimed_elsewhere(
 /// The head commit is fetched from `remote` (as `refs/pull/<n>/head`) when this clone does not
 /// have it. A branch that is checked out is left for the base branch first. Nothing is switched or
 /// deleted when the branch is kept.
-pub fn prune(git: &dyn GitCtx, found: &common::Found, remote: Option<&str>, by: Match) -> Pruned {
+pub fn prune(
+    git: &dyn GitCtx,
+    found: &common::Found,
+    remote: Option<&str>,
+    by: Match,
+) -> Result<Pruned> {
     let pr = &found.pr;
-    let Some(branch) = find_local(git, found, by) else { return Pruned::NothingLocal };
-    let Some(head) = pr.head.as_ref() else { return Pruned::NothingLocal };
-    let kept = |why| Pruned::Kept { branch: branch.clone(), why };
+    let Some(branch) = find_local(git, found, by) else { return Ok(Pruned::NothingLocal) };
+    let Some(head) = pr.head.as_ref() else { return Ok(Pruned::NothingLocal) };
+    let kept = |why| Ok(Pruned::Kept { branch: branch.clone(), why });
     // Not a clone of this repository at all (no remote points at it) and without the head
     // commit: there is nothing to compare against, and the same-named branch here is most likely
     // unrelated.
-    if remote.is_none() && !head_commit_available(git, pr, None) {
-        return Pruned::NothingLocal;
+    if remote.is_none() && !head_commit_available(git, pr, None)? {
+        return Ok(Pruned::NothingLocal);
     }
-    if !head_commit_available(git, pr, remote) {
+    if !head_commit_available(git, pr, remote)? {
         return kept(KeptBecause::HeadUnavailable);
     }
     if !git.is_ancestor(&format!("refs/heads/{branch}"), &head.sha).unwrap_or(false) {
@@ -213,6 +218,10 @@ pub fn prune(git: &dyn GitCtx, found: &common::Found, remote: Option<&str>, by: 
             return kept(KeptBecause::OnIt);
         }
         if let Err(e) = git.checkout(&Checkout::Rev(base.clone())) {
+            // A dry run's withheld switch is what the preview stops at, not a refusal.
+            if gitea_core::dry_run::withheld(&e) {
+                return Err(e);
+            }
             let why = match (in_the_way(&e), git.worktree_of(&base)) {
                 (Some(paths), _) => KeptBecause::InTheWay(paths),
                 (None, Ok(Some(path))) => {
@@ -224,17 +233,20 @@ pub fn prune(git: &dyn GitCtx, found: &common::Found, remote: Option<&str>, by: 
         }
         switched_to = Some(base);
     }
-    if git.delete_branch(&branch, true).unwrap_or(false) {
-        Pruned::Deleted { branch, switched_to }
-    } else {
-        kept(KeptBecause::Refused)
+    match git.delete_branch(&branch, true) {
+        Ok(true) => Ok(Pruned::Deleted { branch, switched_to }),
+        Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
+        Ok(false) | Err(_) => kept(KeptBecause::Refused),
     }
 }
 
 /// [`prune`] by name, said the way `pr merge -d` says it: notes and warnings, never a failure,
 /// because the merge it follows succeeded.
 pub fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Option<&str>) {
-    match after_merge(&prune(git, found, remote, Match::Name)) {
+    // Only a dry run's withheld write comes back as an error, and the merge before it stopped
+    // the preview already.
+    let Ok(pruned) = prune(git, found, remote, Match::Name) else { return };
+    match after_merge(&pruned) {
         Some((Level::Warn, said)) => support::warn(&said),
         Some((Level::Note, said)) => support::note(term, &said),
         None => {}
@@ -305,17 +317,28 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
 /// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
 /// it is not. `<sha>^{commit}` rather than the bare id, because `rev-parse --verify` accepts any
 /// well-formed full id without looking for the object.
-pub fn head_commit_available(git: &dyn GitCtx, pr: &PullRequest, remote: Option<&str>) -> bool {
+///
+/// A fetch that fails is "not available"; one a dry run withheld is returned, the write the
+/// preview stops at.
+pub fn head_commit_available(
+    git: &dyn GitCtx,
+    pr: &PullRequest,
+    remote: Option<&str>,
+) -> Result<bool> {
     let Some(sha) = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|s| !s.is_empty()) else {
-        return false;
+        return Ok(false);
     };
     let present = || git.rev_exists(&format!("{sha}^{{commit}}")).unwrap_or(false);
     if present() {
-        return true;
+        return Ok(true);
     }
-    let Some(remote) = remote else { return false };
+    let Some(remote) = remote else { return Ok(false) };
     let pull_ref = format!("refs/pull/{}/head", pr.number.get());
-    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref).quiet()).is_ok() && present()
+    match git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref).quiet()) {
+        Ok(()) => Ok(present()),
+        Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The commit the pull request's head was at when it was merged or closed: `refs/pull/N/head`,
@@ -819,10 +842,10 @@ mod tests {
         let git = with_head(FakeGit::repo())
             .with_local_branch("my-review", HEAD, None)
             .with_ancestor("refs/heads/my-review", HEAD);
-        let pruned = prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha);
+        let pruned = prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha).unwrap();
         assert_eq!(pruned, Pruned::Deleted { branch: "my-review".to_owned(), switched_to: None });
         assert_eq!(
-            prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha),
+            prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha).unwrap(),
             Pruned::NothingLocal
         );
     }
@@ -831,7 +854,7 @@ mod tests {
     fn by_name_a_forks_namesake_is_not_ours() {
         let git = with_head(FakeGit::repo()).with_rev("refs/heads/topic");
         assert_eq!(
-            prune(&git, &found("alice/proj"), Some("origin"), Match::Name),
+            prune(&git, &found("alice/proj"), Some("origin"), Match::Name).unwrap(),
             Pruned::NothingLocal
         );
     }
@@ -840,7 +863,7 @@ mod tests {
     fn unpushed_commits_keep_the_branch() {
         let git = with_head(FakeGit::repo()).with_rev("refs/heads/topic");
         assert_eq!(
-            prune(&git, &found("them/proj"), Some("origin"), Match::Name),
+            prune(&git, &found("them/proj"), Some("origin"), Match::Name).unwrap(),
             Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Unpushed }
         );
         assert!(git.action_starting_with(&["branch", "-D"]).is_none());
@@ -852,7 +875,7 @@ mod tests {
             .with_rev("refs/heads/topic")
             .with_ancestor("refs/heads/topic", HEAD);
         assert_eq!(
-            prune(&git, &found("them/proj"), Some("origin"), Match::Name),
+            prune(&git, &found("them/proj"), Some("origin"), Match::Name).unwrap(),
             Pruned::Deleted { branch: "topic".to_owned(), switched_to: Some("main".to_owned()) }
         );
     }
@@ -888,7 +911,7 @@ mod tests {
             .with_tracking_branch("stable", HEAD, "origin", "main")
             .with_local_branch("trunk", HEAD, None)
             .with_ancestor("refs/heads/main", HEAD);
-        assert_eq!(prune(&git, &pr, Some("origin"), Match::HeadSha), Pruned::NothingLocal);
+        assert_eq!(prune(&git, &pr, Some("origin"), Match::HeadSha).unwrap(), Pruned::NothingLocal);
         assert!(git.action_starting_with(&["branch", "-D"]).is_none(), "main is untouched");
 
         let git = with_head(FakeGit::repo())
@@ -896,7 +919,7 @@ mod tests {
             .with_local_branch("review", HEAD, None)
             .with_ancestor("refs/heads/review", HEAD);
         assert_eq!(
-            prune(&git, &pr, Some("origin"), Match::HeadSha),
+            prune(&git, &pr, Some("origin"), Match::HeadSha).unwrap(),
             Pruned::Deleted { branch: "review".to_owned(), switched_to: None }
         );
     }
@@ -909,7 +932,7 @@ mod tests {
             .with_rev("refs/heads/topic")
             .with_ancestor("refs/heads/topic", HEAD);
         assert_eq!(
-            prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha),
+            prune(&git, &found("them/proj"), Some("origin"), Match::HeadSha).unwrap(),
             Pruned::Deleted { branch: "topic".to_owned(), switched_to: None }
         );
     }

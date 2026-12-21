@@ -113,7 +113,7 @@ async fn tidy(
             support::note(term, &defang_line(&said));
             None
         }
-        None => Some(cleanup::prune(git, found, remote, by)),
+        None => Some(cleanup::prune(git, found, remote, by)?),
     };
     match &pruned {
         None => {}
