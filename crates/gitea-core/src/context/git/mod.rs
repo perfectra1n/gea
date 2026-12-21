@@ -604,12 +604,26 @@ fn message_records(out: &str) -> Vec<CommitMessage> {
 /// tab-indented line. With `--no-overwrite-ignore` that includes ignored files, which git would
 /// otherwise replace without a word. `None` when git stopped for another reason, or for
 /// another reason as well: refused over local changes too, moving the files aside would not be
-/// enough, and git's own error says both.
+/// enough, and git's own error says both. Files git would *remove* are
+/// [`files_git_would_remove`]'s.
 pub fn files_in_the_way(stderr: &str) -> Option<Vec<String>> {
+    refused_files(stderr, "untracked working tree files would be overwritten by")
+}
+
+/// The untracked files git refused to *remove* (a branch that deletes a directory an
+/// untracked file sits in): "The following untracked working tree files would be removed by
+/// …". `None` otherwise, or when local changes stopped it too.
+pub fn files_git_would_remove(stderr: &str) -> Option<Vec<String>> {
+    refused_files(stderr, "untracked working tree files would be removed by")
+}
+
+/// The tab-indented paths under git's refusal line containing `marker`, when that is the whole
+/// of why it stopped.
+fn refused_files(stderr: &str, marker: &str) -> Option<Vec<String>> {
     if stderr.contains("Your local changes to the following files would be overwritten") {
         return None;
     }
-    let mut lines = stderr.lines().skip_while(|l| !l.contains("untracked working tree files"));
+    let mut lines = stderr.lines().skip_while(|l| !l.contains(marker));
     lines.next()?;
     let paths: Vec<String> = lines.map_while(|l| l.strip_prefix('\t')).map(str::to_owned).collect();
     (!paths.is_empty()).then_some(paths)
@@ -620,6 +634,14 @@ pub fn files_in_the_way(stderr: &str) -> Option<Vec<String>> {
 pub fn in_the_way(err: &Error) -> Option<Vec<String>> {
     match err.kind() {
         ErrorKind::GitFailed { stderr, .. } => files_in_the_way(stderr),
+        _ => None,
+    }
+}
+
+/// [`files_git_would_remove`] for a failed git command.
+pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
+    match err.kind() {
+        ErrorKind::GitFailed { stderr, .. } => files_git_would_remove(stderr),
         _ => None,
     }
 }

@@ -555,6 +555,14 @@ fn files_in_the_way_reads_gits_refusal() {
                 overwritten by checkout:\n\tconfig/local.toml\nPlease move or remove them before \
                 you switch branches.\nAborting\n";
     assert!(files_in_the_way(both).is_none(), "local changes are in the refusal too");
+    // Files git would *remove* (a tracked directory where an untracked file sits) are their own
+    // refusal, not ones it would overwrite.
+    let removed = "error: The following untracked working tree files would be removed by \
+                   checkout:\n\told/file\nPlease move or remove them before you switch \
+                   branches.\nAborting\n";
+    assert!(files_in_the_way(removed).is_none(), "not overwritten");
+    assert_eq!(files_git_would_remove(removed).unwrap(), ["old/file"]);
+    assert!(files_git_would_remove(said).is_none());
 
     let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
     let e = git.merge_ff_only("origin/main").expect_err("not a divergence");

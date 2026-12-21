@@ -122,7 +122,9 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
             status: out.code,
         })
     };
-    if gitea_core::context::git::files_in_the_way(&out.stderr).is_some() {
+    if gitea_core::context::git::files_in_the_way(&out.stderr).is_some()
+        || gitea_core::context::git::files_git_would_remove(&out.stderr).is_some()
+    {
         return in_the_way(Err(failure()), "fast-forward");
     }
     if !git.is_ancestor(&format!("refs/heads/{branch}"), target)? {
@@ -138,9 +140,19 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
 /// fast-forwards run with `--no-overwrite-ignore`) as a usage error that names them and says
 /// what to do. `what` is git's word for the move: `checkout`, `fast-forward`. Any other
 /// failure is returned as it was.
+///
+/// Files git would *remove* instead (a tracked directory going where an untracked file sits) are
+/// said as such: the {what} would remove them.
 pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
     moved.map_err(|err| {
-        let Some(paths) = gitea_core::context::git::in_the_way(&err) else { return err };
+        let (paths, does, which) = match (
+            gitea_core::context::git::in_the_way(&err),
+            gitea_core::context::git::removed_in_the_way(&err),
+        ) {
+            (Some(paths), _) => (paths, "overwrite", "untracked or ignored"),
+            (None, Some(paths)) => (paths, "remove", "untracked"),
+            (None, None) => return err,
+        };
         const SHOWN: usize = 5;
         let mut list: Vec<String> = paths.iter().take(SHOWN).map(|p| defang_line(p)).collect();
         if paths.len() > SHOWN {
@@ -148,8 +160,8 @@ pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
         }
         let (s, them) = if paths.len() == 1 { ("", "it") } else { ("s", "them") };
         super::usage(format!(
-            "the {what} would overwrite {} untracked or ignored file{s} you have locally: {}; \
-             move {them} aside (or delete {them}), then run the command again",
+            "the {what} would {does} {} {which} file{s} you have locally: {}; move {them} aside \
+             (or delete {them}), then run the command again",
             paths.len(),
             list.join(", ")
         ))
@@ -217,6 +229,24 @@ mod tests {
             .with_status(" M a\n")
             .with_diverged_branch();
         assert_eq!(fast_forward_to(&dirty, "main", "tip").unwrap(), Forwarded::Uncommitted);
+    }
+
+    /// Files git would remove are said as removed, not as overwritten.
+    #[test]
+    fn files_git_would_remove_are_said_as_removed() {
+        let err = gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
+            command: "git checkout x".to_owned(),
+            stderr: "error: The following untracked working tree files would be removed by \
+                     checkout:\n\told/file\nAborting"
+                .to_owned(),
+            status: Some(1),
+        });
+        let e = in_the_way::<()>(Err(err), "checkout").unwrap_err();
+        let said = e.to_string();
+        assert!(
+            said.contains("would remove 1 untracked file") && said.contains("old/file"),
+            "{said}"
+        );
     }
 
     /// Bug this prevents: a hint naming a branch, a remote or a path pasted into `git …` as typed,
