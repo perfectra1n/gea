@@ -379,10 +379,16 @@ pub fn select<'a>(
     Ok(picked)
 }
 
-/// A `-p` pattern compiled as a glob, when it is one (see [`glob::is_glob`]) and compiles; any
-/// other pattern is a name.
-fn as_glob(pattern: &str) -> Option<Glob> {
-    glob::is_glob(pattern).then(|| Glob::new(pattern).ok()).flatten()
+/// A `-p` pattern compiled as a glob when it is one (see [`glob::is_glob`]); `None` for a name.
+/// A glob that does not compile (an unclosed `[`) is a usage error saying why, as `--path`
+/// refuses one, rather than a name that silently matches nothing.
+fn as_glob(pattern: &str) -> Result<Option<Glob>> {
+    if !glob::is_glob(pattern) {
+        return Ok(None);
+    }
+    Glob::new(pattern)
+        .map(Some)
+        .map_err(|why| support::usage(format!("{pattern:?} is not a glob: {why}")))
 }
 
 /// [`select`]'s picking, before the check for two of one name: what the patterns pick together.
@@ -404,7 +410,7 @@ fn pick<'a>(
     for pattern in patterns {
         match resolve::pick(items, pattern, |a| a.name.as_str(), Matching::IgnoreCase) {
             Ok(one) => named.push(one),
-            Err(Miss::None { .. }) => globs.extend(as_glob(pattern)),
+            Err(Miss::None { .. }) => globs.extend(as_glob(pattern)?),
             Err(Miss::Ambiguous { hits }) => return Err(ambiguous(holder, pattern, hits)),
         }
     }
@@ -708,6 +714,12 @@ mod tests {
         // nothing, its brackets read as a class first. It is a name first, ignoring case.
         let picked = select(&RELEASE, &items, &["Report[1].PDF".to_owned()]).unwrap();
         assert_eq!(names(picked), ["report[1].pdf"]);
+        // Bug this prevents: a glob that does not compile taken for a name, so `-p 'gea-[ab.zip'`
+        // said only that nothing matched. It is refused with why.
+        let e = select(&RELEASE, &items, &["gea-[ab.zip".to_owned()]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("\"gea-[ab.zip\" is not a glob"), "{e}");
+        assert!(e.to_string().contains("'[' with no ']'"), "{e}");
     }
 
     /// Bug this prevents: a server-chosen name escaping `-D/--dir`. `browser_download_url` and
