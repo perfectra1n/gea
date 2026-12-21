@@ -52,7 +52,9 @@ gitea_model::open_enum! {
 }
 
 gitea_model::open_enum! {
-    /// How `GET /repos/{owner}/{repo}/pulls` orders pull requests.
+    /// How `GET /repos/{owner}/{repo}/pulls` orders pull requests. Given none, Gitea orders
+    /// newest first by creation, which no value names; the `default` below only fills the
+    /// macro's slot and is never sent.
     pub enum PrSort {
         "oldest" => Oldest,
         "recentupdate" => RecentUpdate,

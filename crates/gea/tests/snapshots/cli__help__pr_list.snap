@@ -41,8 +41,8 @@ Options:
           Only pull requests nobody is assigned to
 
       --sort <ORDER>
-          Order: recentupdate (default), oldest, recentclose, leastupdate, mostcomment, leastcomment
-          or priority
+          Order: oldest, recentupdate, recentclose, leastupdate, mostcomment, leastcomment or
+          priority (default: newest first)
 
   -L <N>
           Maximum number of pull requests. The long form is the global `--limit`

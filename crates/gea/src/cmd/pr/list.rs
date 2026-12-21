@@ -96,8 +96,8 @@ pub struct Args {
     #[arg(long, conflicts_with = "assignee")]
     pub no_assignee: bool,
 
-    /// Order: recentupdate (default), oldest, recentclose, leastupdate, mostcomment,
-    /// leastcomment or priority
+    /// Order: oldest, recentupdate, recentclose, leastupdate, mostcomment, leastcomment or
+    /// priority (default: newest first)
     #[arg(long, value_name = "ORDER", value_parser = open_enum::<PrSort>(),
           hide_possible_values = true)]
     pub sort: Option<PrSort>,
@@ -340,6 +340,19 @@ pub(crate) fn table(prs: &[PullRequest], term: &Term) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--sort`'s help naming `recentupdate` the default, when Gitea's pull
+    /// request list, given no sort, orders newest first by creation (`applySorts`' default).
+    #[test]
+    fn the_sort_help_names_the_real_default() {
+        use clap::CommandFactory;
+        let root = crate::cli::Cli::command();
+        let list = root.find_subcommand("pr").and_then(|pr| pr.find_subcommand("list")).unwrap();
+        let sort = list.get_arguments().find(|a| a.get_id() == "sort").unwrap();
+        let help = sort.get_help().map(ToString::to_string).unwrap_or_default();
+        assert!(!help.contains("recentupdate (default)"), "{help}");
+        assert!(help.contains("newest first"), "{help}");
+    }
 
     /// Bug this prevents: `GEA_REPO=other/repo gea pr list --local` matching this clone's
     /// branches against another repository's pull requests. Only a repository the checkout
