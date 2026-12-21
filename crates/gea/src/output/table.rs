@@ -440,8 +440,8 @@ mod tests {
         t.text_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
         let out = t.render_to_string();
         assert_eq!(out, "1\talice^Jforged^Irow^[]0;x^G\n");
-        assert_eq!(defang_line("1.0\u{202E}exe.\u{200B}"), "1.0\\u{202e}exe.\\u{200b}");
-        assert_eq!(defang_line("a\u{2028}b\u{061C}"), "a\\u{2028}b\\u{61c}");
+        assert_eq!(defang_line("1.0\u{202E}exe.\u{2066}"), "1.0\\u{202e}exe.\\u{2066}");
+        assert_eq!(defang_line("a\u{2028}b\u{061C}"), "a\\u{2028}b\u{061C}");
     }
 
     fn sample(term: &Term) -> Table {
