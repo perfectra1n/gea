@@ -2117,23 +2117,30 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         InsecureRedirectRefused { from, to } => a
             .fact("from", from)
             .fact("to", to)
+            // `to` is a fact, never a suggestion: it came over a connection nobody verified, and
+            // a `--host` naming it would send the user's token to whoever chose it.
             .todo(Line::text(
-                "the instance sent this request to another host — usually object storage or a \
-                 CDN serving the file directly (Gitea's SERVE_DIRECT). Under \
-                 --insecure-skip-tls-verify that host's certificate cannot be checked, so the \
-                 redirect is not followed.",
+                "the server redirected this request to another host — usually object storage \
+                 or a CDN serving the file directly (Gitea's SERVE_DIRECT). With certificate \
+                 checks off (--insecure-skip-tls-verify, or the host's insecure setting) that \
+                 host cannot be verified, so the redirect is not followed and nothing was sent \
+                 there.",
             ))
             .todo(
                 Line::text(
-                    "1. add the instance's CA certificate to the system trust store and drop \
-                     the flag, so every host is verified",
+                    "1. trust the instance's CA certificate (the system trust store, or `gea \
+                     config set ca_file`) and turn the checks back on, so every host is verified",
                 )
                 .hang(3),
             )
             .todo(
-                Line::step(2, format!("gea --host {to} api version"))
-                    .and_text("  (if that is the instance itself, use its address directly)"),
-            ),
+                Line::step(2, here(ctx, None, "api version", None))
+                    .and_text("  (check it connects with checks on)"),
+            )
+            .todo(Line::note(
+                "the redirect's address was not verified, so gea does not suggest it as a host. \
+                 Use it only if whoever runs the instance confirms it is theirs.",
+            )),
 
         RedirectRefused { reason: RedirectRefusal::TooMany { limit }, location } => a
             .fact("last to", location)
@@ -5906,6 +5913,24 @@ mod tests {
             s_client_command("[2001:db8::1]"),
             "openssl s_client -connect [2001:db8::1]:443 </dev/null | head -20"
         );
+    }
+
+    /// Bug this prevents: the advice suggesting `--host <where the redirect pointed>`. That
+    /// address came over a connection nobody verified, and running it would send the user's
+    /// token (`$GEA_TOKEN` included) to whoever chose it.
+    #[test]
+    fn an_insecure_redirect_never_suggests_its_target_as_a_host() {
+        let out = snap(
+            ErrorKind::InsecureRedirectRefused {
+                from: "https://git.example.org:443".into(),
+                to: "https://elsewhere.example:443".into(),
+            },
+            RequestCtx::default(),
+        );
+        let (_, todo) = out.split_once("what to do:").expect("advice");
+        assert!(!todo.contains("elsewhere.example"), "{out}");
+        assert!(!out.contains("--host https://elsewhere"), "{out}");
+        assert!(todo.contains("redirected"), "{out}");
     }
 
     #[test]
