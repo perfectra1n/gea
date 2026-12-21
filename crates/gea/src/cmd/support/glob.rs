@@ -64,8 +64,9 @@ impl Glob {
     }
 }
 
-/// `{a,b}` expanded into every combination, nested braces included; `\{` stays literal.
-fn expand(pattern: &str) -> Result<Vec<String>, String> {
+/// `{a,b}` expanded into every combination, nested braces included; `\{` stays literal. For a
+/// caller that treats each alternative by its own shape (whether it has a `/`, say).
+pub fn expand(pattern: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = pattern.chars().collect();
     let Some((open, close)) = outer_braces(&chars)? else { return Ok(vec![pattern.to_owned()]) };
     let prefix: String = chars[..open].iter().collect();

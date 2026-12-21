@@ -32,12 +32,35 @@ enum Shape {
     /// `literal` is the pattern as written, which also matches as a name: a path such as
     /// `app/[id]/page.tsx` contains glob characters and is still somebody's file.
     Glob {
-        glob: Glob,
+        /// Each brace alternative, with its own shape: `{docs/*.md,*.rs}` is a path from the
+        /// root and a file name at any depth.
+        alternatives: Vec<Alternative>,
         literal: String,
-        file_name_only: bool,
         /// Written with a trailing `/`: only a directory, never the path itself, matches.
         dir_only: bool,
     },
+}
+
+/// One brace alternative of a [`Shape::Glob`].
+#[derive(Debug, Clone)]
+struct Alternative {
+    glob: Glob,
+    /// It has no `/`, so it matches a file name at any depth, as `.gitignore` reads one.
+    file_name_only: bool,
+    literal: String,
+}
+
+impl Alternative {
+    /// Whether `candidate` (a path, or a directory above one) matches.
+    fn matches(&self, candidate: &str) -> bool {
+        let subject = if self.file_name_only {
+            candidate.rsplit('/').next().unwrap_or(candidate)
+        } else {
+            candidate
+        };
+        (self.file_name_only && subject == self.literal)
+            || self.glob.matches(subject, Separator::Slash)
+    }
 }
 
 impl PathGlob {
@@ -46,7 +69,7 @@ impl PathGlob {
         match &self.shape {
             Shape::Name(name) => named(path, name),
             Shape::Dir(dir) => path.starts_with(dir.as_str()),
-            Shape::Glob { glob, literal, file_name_only, dir_only } => {
+            Shape::Glob { alternatives, literal, dir_only } => {
                 if named(path, literal) {
                     return true;
                 }
@@ -54,15 +77,7 @@ impl PathGlob {
                 // match: a glob matching any of them matches `path`.
                 let dirs = path.match_indices('/').map(|(i, _)| &path[..i]);
                 let own = (!*dir_only).then_some(path);
-                dirs.chain(own).any(|candidate| {
-                    let subject = if *file_name_only {
-                        candidate.rsplit('/').next().unwrap_or(candidate)
-                    } else {
-                        candidate
-                    };
-                    (*file_name_only && subject == literal)
-                        || glob.matches(subject, Separator::Slash)
-                })
+                dirs.chain(own).any(|candidate| alternatives.iter().any(|a| a.matches(candidate)))
             }
         }
     }
@@ -88,12 +103,18 @@ impl FromStr for PathGlob {
             // As a name, `app/[id]/` is the directory `app/[id]`; as a glob, `packages/*/` is
             // `packages/*` matched against directories only.
             let bare = pattern.trim_end_matches('/');
-            let glob = Glob::new(bare)
-                .map_err(|why| Refusal::new(format!("{raw:?} is not a glob: {why}")))?;
+            let refused = |why: String| Refusal::new(format!("{raw:?} is not a glob: {why}"));
+            let alternatives = crate::cmd::support::glob::expand(bare)
+                .map_err(refused)?
+                .into_iter()
+                .map(|alt| {
+                    let glob = Glob::new(&alt).map_err(refused)?;
+                    Ok(Alternative { glob, file_name_only: !alt.contains('/'), literal: alt })
+                })
+                .collect::<Result<Vec<_>, Refusal>>()?;
             Shape::Glob {
-                glob,
+                alternatives,
                 literal: bare.to_owned(),
-                file_name_only: !bare.contains('/'),
                 dir_only: bare.len() < pattern.len(),
             }
         } else if pattern.ends_with('/') {
@@ -126,6 +147,17 @@ mod tests {
         assert!(glob("docs").matches("docs/x.md"));
         assert!(!glob("doc").matches("docs/x.md"), "a prefix of a name is not the name");
         assert!(glob("./src/main.rs").matches("src/main.rs"));
+    }
+
+    /// Bug this prevents: `{docs/*.md,*.rs}` judged as a whole to contain a `/`, so its `*.rs`
+    /// alternative matched only at the root and missed `src/main.rs`. Each alternative is read
+    /// on its own: one with no `/` matches the file name at any depth.
+    #[test]
+    fn each_brace_alternative_has_its_own_shape() {
+        let g = glob("{docs/*.md,*.rs}");
+        assert!(g.matches("src/main.rs"));
+        assert!(g.matches("docs/a.md"));
+        assert!(!g.matches("src/a.md"), "docs/*.md is a path from the root");
     }
 
     #[test]
