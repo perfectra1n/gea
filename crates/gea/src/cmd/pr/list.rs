@@ -89,7 +89,7 @@ pub struct Args {
     pub milestone: Option<String>,
 
     /// Only drafts
-    #[arg(short = 'd', long)]
+    #[arg(short = 'd', long, conflicts_with = "web")]
     pub draft: bool,
 
     /// Only pull requests nobody is assigned to
@@ -161,6 +161,14 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         if let Some(title) = &args.milestone {
             let id = support::resolve::milestone_id(&api, &slug, title, IdFallback::Accept).await?;
             query.push(("milestone", id.get().to_string()));
+        }
+        // The page reads `sort` with the API's values, and `assignee=(none)`; it has no draft
+        // filter, which is why `--draft` conflicts with `--web`.
+        if let Some(sort) = &args.sort {
+            query.push(("sort", sort.as_str().to_owned()));
+        }
+        if args.no_assignee {
+            query.push(("assignee", "(none)".to_owned()));
         }
         let url = support::WebUrl::root(rt).repo(&slug)?.segment("pulls")?.query(&query);
         return support::Interact::of(rt).open(&url);
@@ -352,6 +360,31 @@ pub(crate) fn table(prs: &[PullRequest], term: &Term) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `pr list --web --sort oldest --no-assignee` opening the default page
+    /// as if it were the answer. Gitea's pull request page reads `sort` and `assignee=(none)`,
+    /// so both are carried; it has no draft filter, so `--draft` with `--web` is refused.
+    #[test]
+    fn web_carries_the_sort_and_no_assignee_and_refuses_draft() {
+        use crate::cmd::support::testing;
+        let fake = std::sync::Arc::new(testing::transport());
+        let (result, out) = testing::run_captured(
+            &["pr", "list", "-w", "--sort", "oldest", "--no-assignee", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            out,
+            "https://forge.test/o/r/pulls?state=open&sort=oldest&assignee=%28none%29\n"
+        );
+        assert_eq!(fake.call_count(), 0);
+        use clap::CommandFactory;
+        let e = crate::cli::Cli::command()
+            .try_get_matches_from(["gea", "pr", "list", "-w", "-d"])
+            .expect_err("--draft cannot be carried");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 
     /// Bug this prevents: `--sort`'s help naming `recentupdate` the default, when Gitea's pull
     /// request list, given no sort, orders newest first by creation (`applySorts`' default).
