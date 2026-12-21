@@ -179,12 +179,7 @@ async fn execute(
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
     let resp = request(rt, m, &path, body).await?;
-    // The body is written first even on a failure when `-i` asked for it, so the user sees what
-    // the server said rather than only that it said no.
-    let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
-    if shown {
-        write_response(rt.term(), globals, args, &triad, &resp)?;
-    }
+    write_outcome(rt.term(), globals, args, &triad, &resp)?;
     classify(&resp, &path)
 }
 
@@ -335,6 +330,24 @@ fn substitute(path: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> 
     Ok(path.replace("{owner}", &repo.slug.owner).replace("{repo}", &repo.slug.name))
 }
 
+/// What a response leaves on `--output`'s file or stdout. The body is written first even on a
+/// failure when `-i` asked for it, so the user sees what the server said rather than only that it
+/// said no; otherwise a failure writes nothing, but still replaces `--output`'s file, so a
+/// script does not read an earlier run's answer as this one's.
+fn write_outcome(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    args: &WebArgs,
+    triad: &crate::cmd::support::machine::Triad,
+    resp: &WebResponse,
+) -> Result<()> {
+    if args.include || resp.status.is_success() || resp.status.is_redirection() {
+        write_response(term, globals, args, triad, resp)
+    } else {
+        crate::cmd::support::Emit::plain(globals).bind(term).nothing()
+    }
+}
+
 /// The response, on `--output`'s file or stdout: as it came under `-i`, through the
 /// `--json`/`--jq`/`--template` pipeline when it is JSON, verbatim otherwise. `term` is the
 /// terminal the command runs on; a file is drawn for as a pipe is.
@@ -430,6 +443,25 @@ mod tests {
         written.unwrap();
         assert_eq!(printed.text(), "", "nothing reaches stdout when --output names a file");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}\n");
+    }
+
+    /// Bug this prevents: a refused request leaving an earlier run's response in `--output`'s
+    /// file, so a script that reads it after a 404 takes the old answer for this one.
+    #[test]
+    fn a_failed_request_still_replaces_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let resp = WebResponse {
+            status: "404".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"not found"),
+        };
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let term = crate::output::Term::piped();
+        write_outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     fn args(target: &[&str]) -> WebArgs {
