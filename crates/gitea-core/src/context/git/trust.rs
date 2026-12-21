@@ -436,7 +436,7 @@ impl TrustedRoots {
     /// Whether `url` is under one of the roots, as git's `http.<url>` matching would find it:
     /// the same scheme, host and port, and a path under the root's. Hosts compare as git's
     /// urlmatch compares them: case aside, exactly — `h.` is not `h` to git, so not here either,
-    /// whatever [`same_host_name`] says about learning. Userinfo is ignored, as git ignores it
+    /// whatever learning makes of the dot. Userinfo is ignored, as git ignores it
     /// when the root names none.
     pub fn covers(&self, url: &str) -> bool {
         let Ok(url) = reqwest::Url::parse(url) else { return false };
