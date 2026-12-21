@@ -1060,28 +1060,42 @@ pub fn landed_commits(
 ) -> Result<Vec<String>> {
     let parents = git.stdout_of(&["rev-list", "--parents", "--max-count=1", merge])?;
     let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
-    // A merge commit merged the pull request only when its second parent is the head and its
-    // first is not (the base's tip): a fast-forward whose last commit is the pull request's own
-    // `git merge main` has two parents too, and `M^1..M` would be the base's commits.
+    let is_merge = parents.len() > 1;
+    // A merge commit that is not the head itself (a fast-forward whose last commit is the pull
+    // request's own `git merge main` is the head, and is matched below). Its second parent is the
+    // pull request's head for a plain merge (`M^1..M`), or the rebased head for a rebase-merge
+    // onto a base that had moved (`M^1..M^2`); either way only the non-merge commits are picked,
+    // since a merge commit cannot be cherry-picked whole without `-m`.
     if let [base, second] = parents[..]
-        && second == head
+        && merge != head
         && base != head
     {
-        let merged = git.stdout_of(&[
-            "rev-list",
-            "--reverse",
-            "--no-merges",
-            &format!("{merge}^1..{merge}"),
-        ])?;
+        let range = if second == head {
+            format!("{merge}^1..{merge}")
+        } else {
+            format!("{merge}^1..{merge}^2")
+        };
+        let merged = git.stdout_of(&["rev-list", "--reverse", "--no-merges", &range])?;
         let commits: Vec<String> = merged.lines().map(str::to_owned).collect();
         if commits.is_empty() {
             return Err(usage(format!(
-                "could not list the commits the merge commit {merge} merged"
+                "could not list the commits the merge commit {merge} merged ({range} has none \
+                 but merges)"
             )));
         }
         return Ok(commits);
     }
-    let just_merge = || Ok(vec![merge.to_owned()]);
+    // The fallback is the commit that landed, picked whole: never a merge commit.
+    let just_merge = || {
+        if is_merge {
+            return Err(usage(format!(
+                "{merge} is a merge commit, and which of its commits the pull request landed \
+                 could not be told apart, so there is no safe set to cherry-pick; backport the \
+                 commits yourself"
+            )));
+        }
+        Ok(vec![merge.to_owned()])
+    };
     if merge_base.is_empty() {
         return just_merge();
     }
@@ -1198,6 +1212,40 @@ mod tests {
         // No merge base to compare with: the commit alone.
         let bare = FakeGit::repo().with_response(out("S P1"));
         assert_eq!(landed_commits(&bare, "S", "", "H").unwrap(), ["S"]);
+    }
+
+    /// Bug this prevents: a rebase-merge (the branch rebased onto a base that had moved, then a
+    /// merge commit) matched as a fast-forward, walking the base's first-parent line, which
+    /// holds none of the rebased commits. Its second parent is the rebased head, not the pull
+    /// request's: the commits are `M^1..M^2`'s, merges left out. A plain merge (second parent
+    /// the head) still takes `M^1..M`.
+    #[test]
+    fn a_rebase_merge_takes_the_rebased_commits() {
+        let git = FakeGit::repo().with_response(out("M B1 R2")).with_response(out("r1\nr2"));
+        assert_eq!(landed_commits(&git, "M", "B", "H").unwrap(), ["r1", "r2"]);
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("rev-list --reverse --no-merges M^1..M^2"), "{lines}");
+
+        let plain = FakeGit::repo().with_response(out("M B1 H")).with_response(out("c1\nc2"));
+        assert_eq!(landed_commits(&plain, "M", "B", "H").unwrap(), ["c1", "c2"]);
+        let lines = plain.command_lines().join("\n");
+        assert!(lines.contains("rev-list --reverse --no-merges M^1..M"), "{lines}");
+        assert!(!lines.contains("M^1..M^2"), "{lines}");
+    }
+
+    /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
+    /// where the only answer left would be the merge commit itself, the backport is refused.
+    #[test]
+    fn a_merge_commit_is_never_the_pick() {
+        // The head is a merge of the base, fast-forwarded, with no other commit to match.
+        let git = FakeGit::repo()
+            .with_response(out("M c1 main"))
+            .with_response(out("commit M\nal 1 merge main"));
+        let e = landed_commits(&git, "M", "B", "M").expect_err("only a merge commit");
+        assert!(e.to_string().contains("merge commit"), "{e}");
+        // No merge base to compare with, and a merge commit: refused too.
+        let bare = FakeGit::repo().with_response(out("M c1 main"));
+        assert!(landed_commits(&bare, "M", "", "M").is_err());
     }
 
     /// Bug this prevents: a fast-forward-only merge whose last commit is the pull request's own
