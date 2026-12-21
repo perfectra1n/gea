@@ -623,6 +623,26 @@ fn the_credential_helper_answers_from_the_jobs_environment() {
     }
 }
 
+/// Bug this prevents: a global flag after the command words of `gea schema`, `gea man` or
+/// `gea help` taken as one more word, so `gea schema issue list --jq …` looked for a command
+/// called `issue list --jq …` and `gea man pr create --output FILE` for one called
+/// `pr create --output FILE`. Flags are flags wherever they stand.
+#[test]
+fn a_flag_after_the_command_words_is_a_flag() {
+    let dir = tmp();
+    cmd(dir.path())
+        .args(["schema", "issue", "list", "--jq", ".commands[].command"])
+        .assert()
+        .success()
+        .stdout("gea issue list\n");
+    for argv in [&["man", "issue", "list"][..], &["help", "environment"]] {
+        let file = dir.path().join(format!("{}.out", argv[0]));
+        cmd(dir.path()).args(argv).arg("--output").arg(&file).assert().success().stdout("");
+        let written = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(!written.is_empty(), "{argv:?}: nothing written to --output");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // The JSON report owns stdout, against a stub instance that answers the reads.
 
