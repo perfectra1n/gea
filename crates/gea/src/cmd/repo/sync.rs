@@ -177,7 +177,9 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     // refused by git unless forced, which is the behaviour we want and is why `--force` is threaded
     // through rather than always passed.
     git.fetch(
-        &FetchSpec::new(&remote).with_refspec(format!("{branch}:{branch}")).forced(args.force),
+        &FetchSpec::new(&remote)
+            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
+            .forced(args.force),
     )?;
     support::note(rt.term(), &format!("Updated local {branch} from {remote}/{branch}"));
     Ok(())

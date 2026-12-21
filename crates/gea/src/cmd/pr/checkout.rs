@@ -247,14 +247,17 @@ fn update_branch(
 ) -> Result<()> {
     let index = pr.number.get();
     let pull_ref = format!("refs/pull/{index}/head");
+    // Named fully wherever git reads it as a revision: a tag of the same name would otherwise
+    // answer for it.
+    let full = format!("refs/heads/{branch}");
     if git.current_branch()?.as_deref() == Some(branch) {
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
-        if git.is_ancestor(&head, branch)? && git.is_ancestor(branch, &head)? {
+        if git.is_ancestor(&head, &full)? && git.is_ancestor(&full, &head)? {
             // Already the pull request's head: nothing to do, whatever the working tree holds.
             return Ok(());
         }
         // A branch that only lags the head fast-forwards, `-f` or not: `-f` is for history.
-        let lags = git.is_ancestor(branch, &head)?;
+        let lags = git.is_ancestor(&full, &head)?;
         if force && !lags {
             // `-f` is about the branch's history, not the files being edited: a change or an
             // untracked file stops it. An ignored file the head tracks is git's to refuse.
@@ -284,12 +287,12 @@ fn update_branch(
         }
         return Err(diverged(branch, index));
     }
-    let exists = git.rev_exists(&format!("refs/heads/{branch}"))?;
+    let exists = git.rev_exists(&full)?;
     if exists && !force {
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         guard_existing_branch(git, branch, &head, index)?;
     }
-    let refspec = format!("{pull_ref}:{branch}");
+    let refspec = format!("{pull_ref}:{full}");
     git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(force || exists))
 }
 
@@ -368,7 +371,7 @@ fn refuse_checked_out_elsewhere(git: &dyn GitCtx, branch: &str, index: i64) -> R
 /// first (objects only, into no ref) and the branch compared with it by commit id; refusing and
 /// naming the two ways out beats either silently discarding work or silently doing nothing.
 fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64) -> Result<()> {
-    if git.is_ancestor(branch, head)? {
+    if git.is_ancestor(&format!("refs/heads/{branch}"), head)? {
         return Ok(());
     }
     Err(diverged(branch, index))
@@ -560,7 +563,7 @@ mod tests {
         let git = FakeGit::repo()
             .with_advertised(pull, "fresh")
             .with_rev("fresh^{commit}")
-            .with_ancestor("feature", "fresh^{commit}");
+            .with_ancestor("refs/heads/feature", "fresh^{commit}");
         let head = fetch_head_commit(&git, "origin", pull, &with_sha("stale"), AGAIN).unwrap();
         assert_eq!(head, "fresh^{commit}", "the advertised commit, not the API's");
         guard_existing_branch(&git, "feature", &head, 5).expect("behind the real head: fine");
@@ -635,7 +638,7 @@ mod tests {
 
     /// On `feature`, whose pull request's head `fresh` is ahead of it.
     fn current_feature() -> gitea_core::context::git::FakeGit {
-        diverged_feature().with_ancestor("feature", "fresh^{commit}")
+        diverged_feature().with_ancestor("refs/heads/feature", "fresh^{commit}")
     }
 
     /// Bug this prevents: plain `pr checkout 42` with `feature` checked out in another worktree
@@ -656,6 +659,26 @@ mod tests {
         assert!(git.command_lines().iter().all(|l| !l.starts_with("fetch")));
         refuse_checked_out_elsewhere(&git, "main", 42).expect("checked out here");
         refuse_checked_out_elsewhere(&git, "other", 42).expect("checked out nowhere");
+    }
+
+    /// Bug this prevents: a tag named like the branch (`feature`) answering for it in the
+    /// ancestry checks, so the branch was judged by the tag's commit. The branch is named as
+    /// `refs/heads/feature`, here and in the refspec that writes it.
+    #[test]
+    fn the_branch_is_named_fully_where_a_tag_could_shadow_it() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_rev("refs/heads/feature")
+            .with_advertised("refs/pull/42/head", "fresh")
+            .with_rev("fresh^{commit}")
+            .with_ancestor("refs/heads/feature", "fresh^{commit}");
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(
+            lines.contains("merge-base --is-ancestor refs/heads/feature fresh^{commit}"),
+            "{lines}"
+        );
+        assert!(lines.contains("refs/pull/42/head:refs/heads/feature"), "{lines}");
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
@@ -716,8 +739,9 @@ mod tests {
     /// the pull request's head refused because of a dirty tree. Nothing to do is success.
     #[test]
     fn a_branch_already_at_the_head_is_up_to_date_whatever_the_tree() {
-        let git =
-            current_feature().with_ancestor("fresh^{commit}", "feature").with_status(" M f.txt\n");
+        let git = current_feature()
+            .with_ancestor("fresh^{commit}", "refs/heads/feature")
+            .with_status(" M f.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         assert!(!git.command_lines().join("\n").contains("merge --ff-only"));
     }

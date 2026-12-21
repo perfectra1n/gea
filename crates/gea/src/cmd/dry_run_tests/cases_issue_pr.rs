@@ -27,7 +27,7 @@ fn on_the_head_branch() -> gitea_core::context::git::FakeGit {
     checkout()
         .with_advertised("refs/pull/5/head", "abc")
         .with_rev("abc^{commit}")
-        .with_ancestor("feature", "abc^{commit}")
+        .with_ancestor("refs/heads/feature", "abc^{commit}")
 }
 
 pub const CASES: &[Case] = &[
