@@ -258,6 +258,7 @@ mod tests {
             let git = FakeGit::repo()
                 .with_branch("main")
                 .with_advertised("refs/heads/main", "tip")
+                .with_rev("tip^{commit}")
                 .with_in_the_way(&["local.toml"]);
             let e = move_branch(&git, "upstream", "main", force).expect_err("in the way");
             assert_eq!(e.exit_code(), 2);
@@ -267,6 +268,7 @@ mod tests {
         let git = FakeGit::repo()
             .with_branch("main")
             .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
             .with_diverged_branch();
         assert_eq!(
             move_branch(&git, "upstream", "main", true).unwrap(),
@@ -285,7 +287,10 @@ mod tests {
     fn the_checked_out_branch_moves_to_the_tip_the_remote_advertises() {
         use gitea_core::context::git::FakeGit;
         let tip = "c".repeat(40);
-        let git = FakeGit::repo().with_branch("main").with_advertised("refs/heads/main", &tip);
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", &tip)
+            .with_rev(&format!("{tip}^{{commit}}"));
         assert_eq!(
             move_branch(&git, "upstream", "main", false).unwrap(),
             "Fast-forwarded main to upstream/main"
@@ -298,6 +303,7 @@ mod tests {
         let git = FakeGit::repo()
             .with_branch("main")
             .with_advertised("refs/heads/main", &tip)
+            .with_rev(&format!("{tip}^{{commit}}"))
             .with_diverged_branch();
         move_branch(&git, "upstream", "main", true).unwrap();
         let lines = git.command_lines().join("\n");

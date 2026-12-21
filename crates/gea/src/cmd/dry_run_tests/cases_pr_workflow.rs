@@ -134,8 +134,11 @@ fn backport_clone() -> gitea_core::context::git::FakeGit {
     use gitea_core::context::git::GitOutput;
     checkout()
         .with_advertised("refs/heads/main", "b")
+        .with_rev("b^{commit}")
         .with_advertised("refs/pull/5/head", "h")
+        .with_rev("h^{commit}")
         .with_advertised("refs/heads/release", "r")
+        .with_rev("r^{commit}")
         .with_response(GitOutput::success().with_stdout("m p1 p2".to_owned()))
         .with_response(GitOutput::success().with_stdout("c1".to_owned()))
 }

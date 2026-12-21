@@ -87,7 +87,7 @@ pub use page::{
 };
 pub use poll::{Interval, Outage, Resume, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
-pub use tree_moves::{fetch_remote_tip, git_hint, in_the_way};
+pub use tree_moves::{fetch_ref_commit, fetch_remote_tip, git_hint, in_the_way};
 pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;
 

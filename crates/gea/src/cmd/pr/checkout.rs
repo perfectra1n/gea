@@ -315,28 +315,19 @@ fn fetch_head_commit(
     pr: &PullRequest,
     again: &str,
 ) -> Result<String> {
-    let fetch = || git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref));
-    let present = |id: &str| {
-        let commit = format!("{id}^{{commit}}");
-        git.rev_exists(&commit).map(|ok| ok.then_some(commit))
-    };
-    let advertised = git.ls_remote_ref(remote, pull_ref)?;
-    fetch()?;
-    if let Some(id) = advertised {
-        if let Some(commit) = present(&id)? {
-            return Ok(commit);
+    match support::fetch_ref_commit(git, remote, pull_ref, false) {
+        Ok(Some(id)) => return Ok(format!("{id}^{{commit}}")),
+        Ok(None) => {}
+        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+        Err(_) => {
+            return Err(usage(format!(
+                "could not resolve the pull request's head commit (it may have just been \
+                 force-pushed); retry `{again}`"
+            )));
         }
-        if let Some(id) = git.ls_remote_ref(remote, pull_ref)? {
-            fetch()?;
-            if let Some(commit) = present(&id)? {
-                return Ok(commit);
-            }
-        }
-        return Err(usage(format!(
-            "could not resolve the pull request's head commit (it may have just been \
-             force-pushed); retry `{again}`"
-        )));
     }
+    // Not advertised: fetched by name all the same, for the API's id to be checked against.
+    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref))?;
     let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
     if let Some(sha) = from_api {
         let commit = format!("{sha}^{{commit}}");

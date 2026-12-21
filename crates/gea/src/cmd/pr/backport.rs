@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::{FetchSpec, GitCtx, PushSpec};
+use gitea_core::context::git::{GitCtx, PushSpec};
 use gitea_core::error::render::{self, Command};
 use gitea_core::error::{StepFailure, TargetsPhase};
 use gitea_core::types::RepoSlug;
@@ -502,14 +502,11 @@ async fn milestone(
     }
 }
 
-/// What `refname` is at on `remote` (`ls-remote`), fetched into this clone. Named by id rather
-/// than through `FETCH_HEAD`, which a dry run's fetch does not write.
+/// What `refname` is at on `remote`, fetched into this clone and checked to be here
+/// ([`support::fetch_ref_commit`]).
 fn fetch_tip(git: &dyn GitCtx, remote: &str, refname: &str) -> Result<String> {
-    let id = git
-        .ls_remote_ref(remote, refname)?
-        .ok_or_else(|| usage(format!("{remote} has no {refname}")))?;
-    git.fetch(&FetchSpec::new(remote).with_refspec(refname).quiet())?;
-    Ok(id)
+    support::fetch_ref_commit(git, remote, refname, true)?
+        .ok_or_else(|| usage(format!("{remote} has no {refname}")))
 }
 
 /// Whether a cherry-pick stopped on a commit (a conflict, or nothing to commit), which is what
@@ -1350,6 +1347,7 @@ mod tests {
         FakeGit::repo()
             .with_branch("main")
             .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
             .with_rev("CHERRY_PICK_HEAD")
             .with_response(GitOutput::success()) // fetch
             .with_response(GitOutput::success()) // worktree add
@@ -1392,6 +1390,7 @@ mod tests {
         let clean = FakeGit::repo()
             .with_branch("main")
             .with_advertised("refs/heads/release/2", "onto2")
+            .with_rev("onto2^{commit}")
             .with_response(GitOutput::success()) // fetch
             .with_response(GitOutput::success()) // worktree add
             .with_response(GitOutput::success()) // cherry-pick
@@ -1426,6 +1425,7 @@ mod tests {
             let git = FakeGit::repo()
                 .with_branch("main")
                 .with_advertised("refs/heads/release/1", "onto")
+                .with_rev("onto^{commit}")
                 .with_response(GitOutput::success()) // fetch
                 .with_response(GitOutput::success()) // worktree add
                 .with_response(GitOutput::failure(
@@ -2056,7 +2056,9 @@ mod tests {
             .with_branch("main")
             .with_remote("origin", "https://forge.test/o/r.git")
             .with_advertised("refs/heads/main", "b")
+            .with_rev("b^{commit}")
             .with_advertised("refs/pull/42/head", "h1")
+            .with_rev("h1^{commit}")
             .with_response(out("m1 b1 h1")) // the merge commit's parents
             .with_response(out("c1")) // what it landed
     }

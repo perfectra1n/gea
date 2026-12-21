@@ -509,6 +509,7 @@ mod tests {
     async fn on_the_branch_switches_to_base_and_fast_forwards() {
         let git = merged_checkout()
             .with_advertised("refs/heads/main", "basetip")
+            .with_rev("basetip^{commit}")
             .with_branch("topic")
             .with_rev("refs/heads/topic")
             .with_ancestor("refs/heads/topic", HEAD);
@@ -544,7 +545,11 @@ mod tests {
     /// it", which would refuse the same way.
     #[test]
     fn a_fast_forward_refused_for_files_names_them() {
-        let advertised = || FakeGit::repo().with_advertised("refs/heads/main", "basetip");
+        let advertised = || {
+            FakeGit::repo()
+                .with_advertised("refs/heads/main", "basetip")
+                .with_rev("basetip^{commit}")
+        };
         let git = advertised().with_in_the_way(&["local.toml"]);
         assert_eq!(
             cleanup::fast_forward(&git, "main", "origin"),

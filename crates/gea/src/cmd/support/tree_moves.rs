@@ -18,22 +18,49 @@ pub fn git_hint(args: &[&str]) -> String {
     out
 }
 
-/// The commit `remote` has for its branch `branch`, as `ls-remote` names it, fetched into this
-/// clone so that a fast-forward or reset can move to it by id. Not `<remote>/<branch>`, which a
-/// single-branch clone or a narrowed fetch refspec never updates, nor `FETCH_HEAD`, which a dry
-/// run's fetch does not write. `None` when the remote has no such branch. Shared by `pr clean`
-/// (bringing the base up) and `repo sync`.
+/// How many times [`fetch_ref_commit`] asks for a ref and fetches it before giving up on one
+/// that keeps moving.
+pub const FETCH_ATTEMPTS: usize = 3;
+
+/// The commit `remote` has for `refname`, as `ls-remote` names it, fetched into this clone and
+/// checked to be here (`<id>^{commit}`), so a merge, reset or cherry-pick can use it by id. Not
+/// `<remote>/<branch>`, which a single-branch clone or a narrowed fetch refspec never updates,
+/// nor `FETCH_HEAD`, which a dry run's fetch does not write; and not a fetch by id, which Gitea's
+/// `uploadpack.allowReachableSHA1InWant` (often off) would refuse.
+///
+/// A ref force-pushed between the `ls-remote` and the fetch leaves the advertised commit missing:
+/// it is asked for again and fetched again, up to [`FETCH_ATTEMPTS`] times, then refused as
+/// moving. `None` when the remote has no such ref. The one way pr checkout, pr clean, pr backport
+/// and repo sync bring a remote commit here.
+pub fn fetch_ref_commit(
+    git: &dyn GitCtx,
+    remote: &str,
+    refname: &str,
+    quiet: bool,
+) -> Result<Option<String>> {
+    for _ in 0..FETCH_ATTEMPTS {
+        let Some(tip) = git.ls_remote_ref(remote, refname)? else { return Ok(None) };
+        let spec = FetchSpec::new(remote).with_refspec(refname);
+        git.fetch(&if quiet { spec.quiet() } else { spec })?;
+        if git.rev_exists(&format!("{tip}^{{commit}}"))? {
+            return Ok(Some(tip));
+        }
+    }
+    Err(gitea_core::error::usage(format!(
+        "{refname} on {remote} moved while it was being fetched ({FETCH_ATTEMPTS} times); it may \
+         be being force-pushed, so run this again in a moment"
+    )))
+}
+
+/// [`fetch_ref_commit`] for the branch `branch`. Shared by `pr clean` (bringing the base up) and
+/// `repo sync`.
 pub fn fetch_remote_tip(
     git: &dyn GitCtx,
     remote: &str,
     branch: &str,
     quiet: bool,
 ) -> Result<Option<String>> {
-    let refname = format!("refs/heads/{branch}");
-    let Some(tip) = git.ls_remote_ref(remote, &refname)? else { return Ok(None) };
-    let spec = FetchSpec::new(remote).with_refspec(refname);
-    git.fetch(&if quiet { spec.quiet() } else { spec })?;
-    Ok(Some(tip))
+    fetch_ref_commit(git, remote, &format!("refs/heads/{branch}"), quiet)
 }
 
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
@@ -61,6 +88,36 @@ pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a ref force-pushed between `ls-remote` and the fetch, so the id gea
+    /// went on to merge, reset to or cherry-pick onto was one the clone never received. The
+    /// commit is checked after the fetch; one that is missing is asked for again and fetched
+    /// again, a bounded number of times, then refused saying it moved.
+    #[test]
+    fn a_ref_that_moves_under_the_fetch_is_asked_for_again() {
+        use gitea_core::context::git::FakeGit;
+        let raced = FakeGit::repo()
+            .with_advertised("refs/heads/main", "gone")
+            .with_advertised("refs/heads/main", "new")
+            .with_rev("new^{commit}");
+        assert_eq!(
+            fetch_ref_commit(&raced, "origin", "refs/heads/main", true).unwrap().as_deref(),
+            Some("new")
+        );
+        let lines = raced.command_lines();
+        assert_eq!(lines.iter().filter(|l| l.starts_with("ls-remote")).count(), 2, "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("fetch")).count(), 2, "{lines:?}");
+
+        let lost = FakeGit::repo().with_advertised("refs/heads/main", "never-here");
+        let e = fetch_ref_commit(&lost, "origin", "refs/heads/main", true).unwrap_err();
+        assert!(e.to_string().contains("moved"), "{e}");
+        let fetches = lost.command_lines().iter().filter(|l| l.starts_with("fetch")).count();
+        assert_eq!(fetches, FETCH_ATTEMPTS, "bounded");
+
+        let none = FakeGit::repo();
+        assert_eq!(fetch_ref_commit(&none, "origin", "refs/heads/main", true).unwrap(), None);
+        assert!(!none.command_lines().iter().any(|l| l.starts_with("fetch")), "nothing to fetch");
+    }
 
     /// Bug this prevents: a hint naming a branch, a remote or a path pasted into `git …` as typed,
     /// so a branch called `x;curl${IFS}e|sh` printed a command that runs a download when copied.
