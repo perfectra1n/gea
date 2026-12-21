@@ -131,9 +131,29 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     let at = Checked { host: rt.host(), slug: &found.slug, sha: &last.sha, subject: subject() };
     let shown = status_checks::present(rt, emit, &last.status, at);
+    after_watch(shown, ended, || timed_out(args, &found, rt.host(), waited_of(ended)))
+}
+
+/// How long a watch that `ended` waited (zero when it settled).
+fn waited_of(ended: Ended) -> std::time::Duration {
     match ended {
-        Ended::Settled => shown,
-        Ended::TimedOut(waited) => Err(timed_out(args, &found, rt.host(), waited)),
+        Ended::TimedOut(waited) => waited,
+        Ended::Settled => std::time::Duration::ZERO,
+    }
+}
+
+/// The answer once the last state is `shown`: as it is when the watch settled; when it timed
+/// out, the timeout, which replaces the pending verdict a timeout leaves, but never a failure
+/// to show the state (stdout gone, say), which comes through as it is.
+fn after_watch(
+    shown: Result<()>,
+    ended: Ended,
+    timed_out: impl FnOnce() -> gitea_core::Error,
+) -> Result<()> {
+    match (ended, shown) {
+        (Ended::Settled, shown) => shown,
+        (Ended::TimedOut(_), Err(e)) if e.exit_code() != status_checks::EXIT_PENDING => Err(e),
+        (Ended::TimedOut(_), _) => Err(timed_out()),
     }
 }
 
@@ -385,6 +405,23 @@ mod tests {
                 .is_empty(),
             "no checks are read when none is required"
         );
+    }
+
+    /// Bug this prevents: a watch that timed out returning "still pending" even when showing
+    /// the last state failed for another reason (stdout gone, say), which was then lost. A
+    /// failure to show comes through; only the pending verdict a timeout expects is replaced
+    /// by the timeout.
+    #[test]
+    fn a_timed_out_watch_keeps_a_failure_to_show() {
+        use gitea_core::ErrorKind;
+        let waited = std::time::Duration::from_secs(60);
+        let timeout = || gitea_core::Error::new(ErrorKind::Cancelled);
+        let broken = gitea_core::error::usage("could not write");
+        let e = after_watch(Err(broken), Ended::TimedOut(waited), timeout).unwrap_err();
+        assert!(e.to_string().contains("could not write"), "{e}");
+        let e = after_watch(Ok(()), Ended::TimedOut(waited), timeout).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "the timeout: {e:?}");
+        assert!(after_watch(Ok(()), Ended::Settled, timeout).is_ok());
     }
 
     /// Bug this prevents: `pr checks --required --json` on a base that requires nothing printing
