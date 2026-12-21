@@ -18,7 +18,8 @@ const GLOB_META: &[char] = &['*', '?', '[', '{'];
 ///   crossing it (`src/**/mod.rs`); a glob with no `/` in it matches the file name at any
 ///   depth, as `.gitignore` reads one, so `*.rs` is every Rust file. A glob that matches a
 ///   directory matches everything under it, as a name does (`packages/*` is every file in every
-///   package); with a trailing slash (`packages/*/`) it matches only directories.
+///   package); with a trailing slash (`packages/*/`, or on one brace alternative as in
+///   `{docs/,src/}`) it matches only directories.
 #[derive(Debug, Clone)]
 pub struct PathGlob {
     raw: String,
@@ -48,6 +49,9 @@ struct Alternative {
     /// It has no `/`, so it matches a file name at any depth, as `.gitignore` reads one.
     file_name_only: bool,
     literal: String,
+    /// Written with a trailing `/` (`{docs/,src/}`), or the whole pattern was: only a directory,
+    /// never the path itself, matches.
+    dir_only: bool,
 }
 
 impl Alternative {
@@ -73,11 +77,11 @@ impl PathGlob {
                 if named(path, literal) {
                     return true;
                 }
-                // The directories above `path`, then `path` itself unless only a directory may
-                // match: a glob matching any of them matches `path`.
-                let dirs = path.match_indices('/').map(|(i, _)| &path[..i]);
-                let own = (!*dir_only).then_some(path);
-                dirs.chain(own).any(|candidate| alternatives.iter().any(|a| a.matches(candidate)))
+                // The directories above `path`, then `path` itself for the alternatives that are
+                // not directories only: a glob matching any of them matches `path`.
+                let mut dirs = path.match_indices('/').map(|(i, _)| &path[..i]);
+                dirs.any(|dir| alternatives.iter().any(|a| a.matches(dir)))
+                    || (!*dir_only && alternatives.iter().any(|a| !a.dir_only && a.matches(path)))
             }
         }
     }
@@ -108,8 +112,13 @@ impl FromStr for PathGlob {
                 .map_err(refused)?
                 .into_iter()
                 .map(|alt| {
+                    // An alternative's own trailing `/` makes it a directory, as one on the whole
+                    // pattern does.
+                    let dir_only = alt.ends_with('/');
+                    let alt = alt.trim_end_matches('/').to_owned();
                     let glob = Glob::new(&alt).map_err(refused)?;
-                    Ok(Alternative { glob, file_name_only: !alt.contains('/'), literal: alt })
+                    let file_name_only = !alt.contains('/');
+                    Ok(Alternative { glob, file_name_only, literal: alt, dir_only })
                 })
                 .collect::<Result<Vec<_>, Refusal>>()?;
             Shape::Glob {
@@ -185,6 +194,23 @@ mod tests {
         assert!(glob("build*/").matches("src/build-out/x.o"), "a name glob at any depth");
         assert!(!glob("build*/").matches("src/build.rs"));
         assert!(!glob("src/*.rs").matches("lib/src/a.rs"), "a path glob is from the root");
+    }
+
+    /// Bug this prevents: `{docs/,src/}` matching nothing, its alternatives keeping their
+    /// trailing `/`, which no path ends in. Each alternative written with one is the directory
+    /// form, as `docs/` alone is: only what is under it matches.
+    #[test]
+    fn a_brace_alternative_with_a_trailing_slash_is_a_directory() {
+        let g = glob("{docs/,src/}");
+        assert!(g.matches("docs/a.md"));
+        assert!(g.matches("src/deep/x.rs"));
+        assert!(!g.matches("docs"), "a file named docs is no directory");
+        assert!(!g.matches("README.md"));
+        // One alternative a directory, the other not.
+        let mixed = glob("{target/,*.lock}");
+        assert!(mixed.matches("target/debug/x"));
+        assert!(mixed.matches("Cargo.lock"));
+        assert!(!mixed.matches("target"), "target/ is a directory only");
     }
 
     #[test]

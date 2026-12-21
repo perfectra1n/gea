@@ -869,6 +869,17 @@ diff --git a/with space.txt b/with space.txt
         files(MIXED).into_iter().filter(|d| f.keeps(d)).map(|d| d.new_path.into_owned()).collect()
     }
 
+    /// Brace alternatives written as directories, in `--path` and in `--exclude`.
+    #[test]
+    fn brace_directory_alternatives_filter_both_ways() {
+        assert_eq!(kept(&filter(&["{docs/,src/}"], &[])), ["src/a.rs", "docs/new.md"]);
+        let all = kept(&filter(&[], &[]));
+        let rest = kept(&filter(&[], &["{docs/,src/}"]));
+        assert_eq!(rest.len(), all.len() - 2, "{rest:?}");
+        assert!(!rest.iter().any(|p| p.starts_with("docs/") || p.starts_with("src/")), "{rest:?}");
+        assert_eq!(kept(&filter(&[], &["{target/,vendor/}"])), all, "nothing under either");
+    }
+
     #[test]
     fn path_filter_matches_file_dir_and_glob() {
         assert_eq!(kept(&filter(&["src/a.rs"], &[])), ["src/a.rs"]);
