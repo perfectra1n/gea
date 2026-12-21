@@ -461,6 +461,82 @@ fn no_input_stops_git_asking_for_a_password() {
     }
 }
 
+/// Bug this prevents: git's password prompt switched off whenever gea's own streams were not a
+/// terminal. git asks on `/dev/tty` or through an askpass program, which is how an IDE
+/// authenticates a push, so only an explicit refusal (`--no-input`, a dry run, …) may stop it: a
+/// piped stdout leaves an inherited askpass program in place.
+#[cfg(unix)]
+#[test]
+fn a_piped_gea_leaves_git_its_askpass_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = asks_for_a_password();
+    let dir = tmp();
+    let marker = dir.path().join("asked");
+    let askpass = dir.path().join("askpass.sh");
+    std::fs::write(&askpass, format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()))
+        .unwrap();
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let out = cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ASKPASS", &askpass)
+        .env_remove("GIT_TERMINAL_PROMPT")
+        .env_remove("GEA_PROMPT_DISABLED")
+        .args(["--cwd"])
+        .arg(&work)
+        .args(["repo", "clone", "o/r"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("runs");
+    assert!(!out.status.success(), "the clone cannot succeed");
+    assert!(
+        marker.exists(),
+        "git did not run the inherited askpass program: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Bug this prevents: `--no-input` stopping git's own prompts but not ssh's, which asks for a
+/// passphrase or a host key on `/dev/tty`. The ssh git runs gets `-o BatchMode=yes`, added to the
+/// command the user configured rather than replacing it.
+#[cfg(unix)]
+#[test]
+fn no_input_makes_the_users_ssh_command_non_interactive() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = asks_for_a_password();
+    let dir = tmp();
+    let bin = dir.path().join("my bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = dir.path().join("ssh-args");
+    let ssh = bin.join("ssh");
+    std::fs::write(&ssh, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", log.display()))
+        .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let _ = cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_SSH_COMMAND", format!("'{}' -o User=configured", ssh.display()))
+        .env_remove("GIT_SSH")
+        .env_remove("GIT_SSH_VARIANT")
+        .args(["--no-input", "--cwd"])
+        .arg(&work)
+        .args(["repo", "clone", "o/r", "--ssh"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("runs");
+    let said = std::fs::read_to_string(&log).expect("git ran the configured ssh command");
+    assert!(said.contains("-o BatchMode=yes"), "{said}");
+    assert!(said.contains("-o User=configured"), "the user's own options are kept: {said}");
+}
+
 /// A loopback instance that answers every request with `{}` and keeps each request's head, so a
 /// test can see which credential reached it.
 fn recording_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {

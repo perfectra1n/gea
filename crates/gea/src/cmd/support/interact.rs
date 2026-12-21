@@ -99,6 +99,10 @@ pub enum Asking {
     Question,
     /// An editor: needs no terminal at all (a GUI editor runs without one; see [`editor_stdio`]).
     Editor,
+    /// A prompt from the git gea runs: git asks on `/dev/tty` or through an askpass program (how
+    /// an IDE answers it), never on gea's streams, so it is refused only explicitly, whatever
+    /// gea's stdin and stdout are.
+    Git,
 }
 
 /// The one decision behind every prompt and every editor: why the person may not be asked, if
@@ -1242,6 +1246,7 @@ mod tests {
         }
         assert_eq!(refusal(Asking::Editor, true), Some(Why::Config));
         assert_eq!(refusal(Asking::Question, true), Some(Why::Config));
+        assert_eq!(refusal(Asking::Git, true), Some(Why::Config));
         crate::session::adopt_host_prompt(Prompt::Disabled);
         let e = editor_allowed().unwrap_err();
         assert!(e.to_string().contains("prompt = \"disabled\""), "{e}");
@@ -1249,9 +1254,11 @@ mod tests {
         if !streams_are_terminals() {
             assert_eq!(refusal(Asking::Question, false), Some(Why::NotATerminal));
             assert_eq!(refusal(Asking::Editor, false), None, "an editor needs no terminal");
+            assert_eq!(refusal(Asking::Git, false), None, "git asks on /dev/tty or by askpass");
         }
         crate::session::begin(&crate::global::GlobalOpts { no_input: true, ..Default::default() });
         assert_eq!(refusal(Asking::Editor, false), Some(Why::NoInput));
+        assert_eq!(refusal(Asking::Git, false), Some(Why::NoInput));
         // A refusal quotes the real reason, not an assumed missing terminal.
         assert_eq!(why_not_asked(None), "--no-input was given");
         crate::session::begin(&crate::global::GlobalOpts::default());

@@ -30,6 +30,98 @@ pub struct GitCli {
 /// and `SSH_ASKPASS` removed as well, for the ssh git runs, which reads `SSH_ASKPASS` itself.
 const NO_PROMPT_ARGS: [&str; 2] = ["-c", "core.askPass="];
 
+/// What git would otherwise ssh with, as read from its environment and configuration: the inputs
+/// to [`batch_ssh_command`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SshSetting {
+    /// `GIT_SSH_COMMAND`, a command line.
+    command_env: Option<String>,
+    /// `GIT_SSH`, a program.
+    program_env: Option<String>,
+    /// `core.sshCommand`, a command line.
+    command_config: Option<String>,
+    /// `GIT_SSH_VARIANT`, else `ssh.variant`.
+    variant: Option<String>,
+}
+
+/// The ssh command line a git that may not prompt runs, as `GIT_SSH_COMMAND`: the one git would
+/// have run, with `-o BatchMode=yes` right after the program, so ssh never asks for a passphrase,
+/// a password or a host key on `/dev/tty` and fails instead. Built on what the user configured, in
+/// git's own order (`GIT_SSH_COMMAND`, `GIT_SSH`, `core.sshCommand`, `ssh`), never in its place.
+///
+/// `None`, leaving git's setting alone, when that ssh is not OpenSSH: `-o` means nothing to plink
+/// or a "simple" ssh. The variant is `GIT_SSH_VARIANT` or `ssh.variant` when one is set to
+/// anything but `auto`, and otherwise the program's name, as git works it out.
+fn batch_ssh_command(ssh: &SshSetting) -> Option<String> {
+    let set = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
+    let command = set(&ssh.command_env)
+        .or_else(|| set(&ssh.program_env).map(|p| crate::dry_run::shell_word(&p)))
+        .or_else(|| set(&ssh.command_config))
+        .unwrap_or_else(|| "ssh".to_owned());
+    let (program, end) = first_word(&command);
+    let openssh = match ssh.variant.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("auto") => {
+            v.eq_ignore_ascii_case("ssh")
+        }
+        _ => {
+            let name = program.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+            matches!(name.as_str(), "ssh" | "ssh.exe")
+        }
+    };
+    openssh.then(|| format!("{} -o BatchMode=yes{}", &command[..end], &command[end..]))
+}
+
+/// The first word of a shell command line, unquoted, and the byte offset just past it.
+fn first_word(command: &str) -> (String, usize) {
+    let start = command.len() - command.trim_start().len();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    for (i, c) in command[start..].char_indices() {
+        match (quote, c) {
+            (None, c) if c.is_whitespace() => return (word, start + i),
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (_, c) => word.push(c),
+        }
+    }
+    (word, command.len())
+}
+
+/// What git ssh-es with from here: its environment, and `core.sshCommand` and `ssh.variant` from
+/// the configuration a git in `cwd` reads. A configuration that cannot be read is no setting.
+fn ssh_setting(cwd: Option<&Path>) -> SshSetting {
+    let var = |name: &str| std::env::var(name).ok();
+    let mut setting = SshSetting {
+        command_env: var("GIT_SSH_COMMAND"),
+        program_env: var("GIT_SSH"),
+        command_config: None,
+        variant: var("GIT_SSH_VARIANT"),
+    };
+    let mut git = Command::new("git");
+    if let Some(dir) = cwd {
+        git.current_dir(dir);
+    }
+    let read = git
+        .args(["config", "--get-regexp", r"^(core\.sshcommand|ssh\.variant)$"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(out) = read {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "core.sshcommand" => setting.command_config = Some(value.to_owned()),
+                "ssh.variant" if setting.variant.is_none() => {
+                    setting.variant = Some(value.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    setting
+}
+
 impl GitCli {
     pub fn new() -> Self {
         Self::default()
@@ -42,7 +134,8 @@ impl GitCli {
 
     /// Ask `may_prompt` as each git process starts, and when it says no, run git so that it
     /// cannot prompt either: `GIT_TERMINAL_PROMPT=0`, an empty `GIT_ASKPASS` and `core.askPass`,
-    /// and no `SSH_ASKPASS`. git asks on `/dev/tty` whatever its stdin is, so without this a
+    /// no `SSH_ASKPASS`, and an OpenSSH that runs with `-o BatchMode=yes`, added to the ssh
+    /// command the user configured. git asks on `/dev/tty` whatever its stdin is, so without this a
     /// command told not to prompt (`--no-input`) still hangs on a password git wants. Asked late
     /// rather than read once, so a setting learned after this context was made (a host's
     /// `prompt = "disabled"`) holds too.
@@ -164,6 +257,9 @@ impl GitCli {
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_ASKPASS", "")
                 .env_remove("SSH_ASKPASS");
+            if let Some(ssh) = batch_ssh_command(&ssh_setting(self.cwd.as_deref())) {
+                cmd.env("GIT_SSH_COMMAND", ssh);
+            }
         }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -486,6 +582,55 @@ mod tests {
         for git in [GitCli::new(), GitCli::new().prompting_when(|| true)] {
             assert_eq!(args_of(&git), ["fetch", "origin"]);
             assert!(env_of(&git).is_empty());
+        }
+    }
+
+    /// Bug this prevents: `--no-input` stopping git's prompts but not ssh's passphrase or
+    /// host-key prompt on `/dev/tty`. OpenSSH gets `-o BatchMode=yes` right after the program, on
+    /// the command the user configured in git's order of precedence; an ssh that is not OpenSSH is
+    /// left alone, since `-o` means nothing to it.
+    #[test]
+    fn a_git_that_may_not_prompt_runs_its_own_ssh_in_batch_mode() {
+        let s = |command_env: Option<&str>,
+                 program_env: Option<&str>,
+                 command_config: Option<&str>,
+                 variant: Option<&str>| SshSetting {
+            command_env: command_env.map(str::to_owned),
+            program_env: program_env.map(str::to_owned),
+            command_config: command_config.map(str::to_owned),
+            variant: variant.map(str::to_owned),
+        };
+        for (setting, want) in [
+            (s(None, None, None, None), Some("ssh -o BatchMode=yes")),
+            (s(Some(""), None, None, None), Some("ssh -o BatchMode=yes")),
+            (
+                s(Some("ssh -i ~/.ssh/k"), None, None, None),
+                Some("ssh -o BatchMode=yes -i ~/.ssh/k"),
+            ),
+            (
+                s(Some("'/my bin/ssh' -o User=x"), None, Some("ssh -p 2"), None),
+                Some("'/my bin/ssh' -o BatchMode=yes -o User=x"),
+            ),
+            (
+                s(None, Some("/usr/bin/ssh"), Some("ssh -p 2"), None),
+                Some("/usr/bin/ssh -o BatchMode=yes"),
+            ),
+            (s(None, None, Some("ssh -p 2"), None), Some("ssh -o BatchMode=yes -p 2")),
+            (
+                s(None, None, Some("C:\\bin\\ssh.exe -v"), None),
+                Some("C:\\bin\\ssh.exe -o BatchMode=yes -v"),
+            ),
+            (
+                s(Some("my-wrapper --x"), None, None, Some("ssh")),
+                Some("my-wrapper -o BatchMode=yes --x"),
+            ),
+            (s(Some("my-wrapper --x"), None, None, None), None),
+            (s(None, Some("plink"), None, None), None),
+            (s(Some("ssh"), None, None, Some("plink")), None),
+            (s(Some("ssh"), None, None, Some("simple")), None),
+            (s(Some("ssh"), None, None, Some("auto")), Some("ssh -o BatchMode=yes")),
+        ] {
+            assert_eq!(batch_ssh_command(&setting).as_deref(), want, "{setting:?}");
         }
     }
 

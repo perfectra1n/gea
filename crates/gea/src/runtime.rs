@@ -921,8 +921,10 @@ pub fn term_without_runtime(
 /// reading: [`guarded`] is what makes one fit to hand to a command.
 ///
 /// Every git gea runs is made here, so every one asks gea's own gate before it may prompt: when
-/// gea cannot ask (`--no-input`, `GEA_PROMPT_DISABLED`, a dry run, `prompt = "disabled"`, no
-/// terminal), git cannot either. See [`GitCli::prompting_when`].
+/// prompting is refused outright (`--no-input`, `GEA_PROMPT_DISABLED`, a dry run,
+/// `prompt = "disabled"`, a command that only looks), git cannot prompt either. gea's own streams
+/// not being a terminal is no refusal for git, which asks on `/dev/tty` or through an askpass
+/// program. See [`GitCli::prompting_when`].
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
     let cli = match dir {
         Some(dir) => GitCli::in_dir(dir.as_path()),
@@ -931,9 +933,10 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
     cli.prompting_when(git_may_prompt)
 }
 
-/// Whether a git process may ask the person at the keyboard: whenever gea itself may.
+/// Whether a git process may ask the person at the keyboard: unless prompting is refused outright
+/// ([`Asking::Git`](crate::cmd::support::interact::Asking::Git)).
 fn git_may_prompt() -> bool {
-    crate::cmd::support::interact::refusal(crate::cmd::support::interact::Asking::Question, false)
+    crate::cmd::support::interact::refusal(crate::cmd::support::interact::Asking::Git, false)
         .is_none()
 }
 
