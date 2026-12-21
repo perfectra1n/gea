@@ -95,10 +95,30 @@ impl InstanceRoot {
         &self.0
     }
 
-    /// The root's host name, lowercased.
+    /// The root's host name, as [`same_host_name`] compares it.
     fn host(&self) -> Option<String> {
-        reqwest::Url::parse(&self.0).ok()?.host_str().map(str::to_ascii_lowercase)
+        reqwest::Url::parse(&self.0).ok()?.host_str().map(same_host_name)
     }
+}
+
+/// `host` as two spellings of one host compare: lowercased, and without the trailing `.` of
+/// a fully qualified name (`git.example.org.` is `git.example.org`).
+fn same_host_name(host: &str) -> String {
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
+/// What [`TrustedRoots::learn_from_clone_url`] did with a clone URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Learned {
+    /// Nothing to learn or to say: git keeps its defaults, the URL is not `http(s)` or does not
+    /// end in the repository, or the root was known already.
+    Nothing,
+    /// The root joined the set.
+    Root,
+    /// Refused with certificate checks off: the URL names another host than the configured
+    /// instance's, so git keeps checking that host's certificate, and may fail on it. Worth
+    /// telling the user, with both names.
+    OtherHost { clone_host: String, instance_host: String },
 }
 
 /// An instance's TLS settings as git needs them.
@@ -240,9 +260,8 @@ impl TrustedRoots {
         if tls.is_default() {
             return Self::default();
         }
-        let home = reqwest::Url::parse(instance_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        let home =
+            reqwest::Url::parse(instance_url).ok().and_then(|u| u.host_str().map(same_host_name));
         let roots = Self { tls: Arc::new(tls), home: Arc::new(home), roots: Arc::default() };
         if let Some(root) = InstanceRoot::from_instance_url(instance_url) {
             roots.add(root);
@@ -261,12 +280,36 @@ impl TrustedRoots {
     /// Learn the instance's `ROOT_URL` root from a repository the API returned. A no-op on an
     /// empty set, where git keeps its defaults and there is nothing to extend, and for a clone
     /// URL on any host name but the configured instance's: see the module docs.
-    pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) {
-        let Some(home) = self.home.as_deref() else { return };
-        let Some(root) = InstanceRoot::from_clone_url(clone_url, full_name) else { return };
-        if root.host().as_deref() == Some(home) && !self.lock().is_empty() {
-            self.add(root);
+    pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) -> Learned {
+        let Some(home) = self.home.as_deref() else { return Learned::Nothing };
+        if self.lock().is_empty() {
+            return Learned::Nothing;
         }
+        // Parsed for its host alone first: a wildcard host is never a root, and still another
+        // host to report.
+        let Some(clone_host) = reqwest::Url::parse(clone_url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .and_then(|u| u.host_str().map(same_host_name))
+        else {
+            return Learned::Nothing;
+        };
+        if clone_host != home {
+            return if self.tls.insecure.is_verify() {
+                Learned::Nothing
+            } else {
+                Learned::OtherHost { clone_host, instance_host: home.to_owned() }
+            };
+        }
+        let Some(root) = InstanceRoot::from_clone_url(clone_url, full_name) else {
+            return Learned::Nothing;
+        };
+        let mut roots = self.lock();
+        if roots.contains(&root) {
+            return Learned::Nothing;
+        }
+        roots.push(root);
+        Learned::Root
     }
 
     /// Whether git runs with certificate checks off for some root, and so follows no redirect
@@ -397,6 +440,62 @@ mod tests {
         let wild = TrustedRoots::for_instance("https://*.org", insecure());
         wild.learn_from_clone_url("https://*.org/them/proj.git", "them/proj");
         assert!(wild.git_args().is_empty(), "{:?}", wild.git_args());
+    }
+
+    /// Bug this prevents: `git.example.org.` and `git.example.org` — the same host, the fully
+    /// qualified spelling ending in the root's dot — compared as two, so `ROOT_URL` written
+    /// either way was refused; and a learned root's CA and client certificate withheld.
+    #[test]
+    fn a_trailing_dot_on_either_host_is_the_same_host() {
+        let tls = GitTls {
+            insecure: Insecure::SkipVerification,
+            client_cert: Some("/c.pem".into()),
+            ..GitTls::default()
+        };
+        let dotted = TrustedRoots::for_instance("https://git.example.org.", tls.clone());
+        assert_eq!(
+            dotted.learn_from_clone_url("https://git.example.org:3000/them/proj.git", "them/proj"),
+            Learned::Root
+        );
+        let plain = TrustedRoots::for_instance("https://git.example.org", tls);
+        assert_eq!(
+            plain.learn_from_clone_url("https://git.example.org.:3000/them/proj.git", "them/proj"),
+            Learned::Root
+        );
+        for roots in [dotted, plain] {
+            let args = settings(&roots);
+            assert_eq!(args.iter().filter(|a| a.contains(".sslCert=")).count(), 2, "{args:?}");
+        }
+    }
+
+    /// What the caller is told, so it can say so: a clone URL on another host with checks off
+    /// is refused out loud; with checks on, or on the instance's host, there is nothing to say.
+    #[test]
+    fn learning_says_when_it_refused_another_host_with_checks_off() {
+        let off = TrustedRoots::for_instance("https://git.example.org", insecure());
+        assert_eq!(
+            off.learn_from_clone_url("https://GIT.internal:3000/them/proj.git", "them/proj"),
+            Learned::OtherHost {
+                clone_host: "git.internal".into(),
+                instance_host: "git.example.org".into()
+            }
+        );
+        assert_eq!(
+            off.learn_from_clone_url("git@git.internal:them/proj.git", "them/proj"),
+            Learned::Nothing,
+            "an SSH clone URL says nothing about HTTPS"
+        );
+        let ca = GitTls { ca_file: Some("/ca.pem".into()), ..GitTls::default() };
+        let on = TrustedRoots::for_instance("https://git.example.org", ca);
+        assert_eq!(
+            on.learn_from_clone_url("https://git.internal/them/proj.git", "them/proj"),
+            Learned::Nothing
+        );
+        assert_eq!(
+            TrustedRoots::default()
+                .learn_from_clone_url("https://git.internal/them/proj.git", "them/proj"),
+            Learned::Nothing
+        );
     }
 
     /// A port or path prefix of its own on the instance's host is still learned: that is what
