@@ -471,6 +471,35 @@ mod output_contract {
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }
 
+    /// Bug this prevents: `pr diff --name-only --allow-escape-sequences` defanging the names
+    /// anyway, because the line went through the human-view filter the flag is there to opt
+    /// out of. Without the flag a name is still shown in caret notation.
+    #[test]
+    fn name_only_honours_allow_escape_sequences() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5", Canned::json(200, PR));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/5/files",
+            t::one_page(r#"[{"filename":"a\u001b]0;x\u0007b","status":"modified"}]"#),
+        );
+        let fake = Arc::new(fake);
+        let run = |argv: &[&str]| {
+            let (result, out) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            result.unwrap();
+            out
+        };
+        let argv = ["pr", "diff", "5", "--name-only"];
+        assert_eq!(run(&argv), "a^[]0;x^Gb\n");
+        assert_eq!(run(&[&argv[..], &["--allow-escape-sequences"]].concat()), "a\x1b]0;x\x07b\n");
+    }
+
     /// Bug this prevents: `gea pr diff --name-only` for a pull request that changes no file
     /// leaving an earlier run's names in `--output`'s file, read by a script as this one's.
     #[test]
