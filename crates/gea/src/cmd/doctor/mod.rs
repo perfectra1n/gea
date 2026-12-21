@@ -135,17 +135,22 @@ fn collect(
         offline::host(local),
         offline::connection(globals, local),
     ];
-    checks.extend(if args.offline {
-        online::skipped("--offline")
+    let warnings = if args.offline {
+        checks.extend(online::skipped("--offline"));
+        Vec::new()
     } else if local.selected().is_none() {
-        online::skipped("no host selected")
+        checks.extend(online::skipped("no host selected"));
+        Vec::new()
     } else {
-        online::checks(globals)
-    });
+        let (online, warnings) = online::checks(globals);
+        checks.extend(online);
+        warnings
+    };
     checks.push(offline::git(local.git.as_ref(), local));
     checks.extend(offline::ssh(local.git.as_ref(), local));
     checks.push(offline::completion(&machine.completions));
     checks.sort_by_key(|c| c.name);
+    online::absorb(&mut checks, &warnings);
     checks
 }
 

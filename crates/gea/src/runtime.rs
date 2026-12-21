@@ -1230,6 +1230,13 @@ pub mod testing {
         static TERM: RefCell<Option<Term>> = const { RefCell::new(None) };
         static SETTINGS: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
         static CREDENTIAL: RefCell<Option<CredentialState>> = const { RefCell::new(None) };
+        static WARNINGS: RefCell<Vec<Error>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Have the next runtime this thread builds keep `warning`, as a runtime that only looks
+    /// keeps what it would have printed.
+    pub fn warn(warning: Error) {
+        WARNINGS.with(|w| w.borrow_mut().push(warning));
     }
 
     /// Have the next runtime this thread builds describe its credential as `state` (a seam's
@@ -1249,6 +1256,7 @@ pub mod testing {
         TERM.with(|t| *t.borrow_mut() = None);
         SETTINGS.with(|c| c.borrow_mut().clear());
         CREDENTIAL.with(|c| *c.borrow_mut() = None);
+        WARNINGS.with(|w| w.borrow_mut().clear());
     }
 
     /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:
@@ -1382,7 +1390,7 @@ pub mod testing {
             source: HostSource::Active,
             login: Some("tester".to_owned()),
             credential,
-            warnings: Vec::new(),
+            warnings: WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut())),
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git,

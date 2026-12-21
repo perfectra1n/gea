@@ -467,18 +467,13 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
 }
 
 /// Whether the SSH endpoint `endpoint` (`host[:port]`) plausibly belongs to the instance at
-/// `host`: the same host, or names sharing their last two labels (`ssh.example.org` and
-/// `git.example.org`). A single-label name (an `~/.ssh/config` alias, `work-forge`) is
-/// plausible too, being nobody else's. Anything else (`github.com` for `git.example.org`) gets
-/// no `ssh_host` fix, since pointing the instance at another site would break it.
+/// `host`: the same host, or a single-label name (an `~/.ssh/config` alias, `work-forge`), which
+/// is nobody else's. Names merely sharing a domain are not taken for it: without the public
+/// suffix list, `a.co.uk` and `b.co.uk` would look like one site, and pointing the instance's
+/// `ssh_host` at another site would break it.
 fn same_site(endpoint: &str, host: &str) -> bool {
-    let name = endpoint.rsplit_once(':').map_or(endpoint, |(h, _)| h).to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    if name == host || !name.contains('.') {
-        return true;
-    }
-    let tail = |s: &str| -> Vec<String> { s.rsplit('.').take(2).map(str::to_owned).collect() };
-    host.contains('.') && tail(&name) == tail(&host)
+    let name = endpoint.rsplit_once(':').map_or(endpoint, |(h, _)| h);
+    name.eq_ignore_ascii_case(host) || !name.contains('.')
 }
 
 // --------------------------------------------------------------------------------- completion
@@ -682,12 +677,12 @@ mod tests {
     fn ssh_remote_on_an_unknown_endpoint_suggests_ssh_host() {
         let dir = tempfile::tempdir().unwrap();
         let env = MapEnv::new();
-        let git = FakeGit::repo().with_remote("origin", "git@ssh.forge.test:o/r.git");
+        let git = FakeGit::repo().with_remote("origin", "git@work-forge:o/r.git");
         let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
         let c = ssh(l.git.as_ref(), &l).expect("an SSH remote is reported");
         assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
         let fix = c.fix.unwrap().to_string();
-        assert!(fix.contains("config set ssh_host ssh.forge.test"), "{fix}");
+        assert!(fix.contains("config set ssh_host work-forge"), "{fix}");
         assert!(fix.contains("--host forge.test"), "{fix}");
     }
 
@@ -723,11 +718,26 @@ mod tests {
         assert!(c.fix.is_none(), "{c:?}");
     }
 
+    /// An endpoint on a neighbouring name is still reported, but given no fix: it may be the
+    /// instance's, and it may as well be someone else's.
+    #[test]
+    fn a_neighbouring_endpoint_warns_with_no_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo().with_remote("origin", "git@ssh.forge.test:o/r.git");
+        let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        let c = ssh(l.git.as_ref(), &l).expect("reported");
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.fix.is_none(), "{c:?}");
+    }
+
     #[test]
     fn an_endpoint_is_the_instances_only_when_it_plausibly_is() {
-        assert!(same_site("ssh.forge.test", "forge.test"));
-        assert!(same_site("ssh.example.org:2222", "git.example.org"));
+        assert!(same_site("forge.test:2222", "forge.test"));
         assert!(same_site("work-forge", "git.example.org"));
+        // A shared domain is not enough: a public suffix makes strangers look like neighbours.
+        assert!(!same_site("ssh.example.org", "git.example.org"));
+        assert!(!same_site("evil.co.uk", "forge.co.uk"));
         assert!(!same_site("github.com", "git.example.org"));
         assert!(!same_site("ssh.elsewhere.example", "forge.test"));
     }

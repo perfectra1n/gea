@@ -117,8 +117,8 @@ fn require_signin_instance_answers_signed_in_only() {
 
 #[test]
 fn expired_oauth_is_reported_not_refreshed() {
-    let fake =
-        Arc::new(t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION)));
+    let fake = t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION));
+    let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, REPO)));
     seam::credential(CredentialState::Oauth {
         source: gitea_core::error::TokenSource::Keyring { entry: "gea:tester@forge.test".into() },
         expires_at: jiff::Timestamp::UNIX_EPOCH,
@@ -191,4 +191,100 @@ fn the_human_report_has_a_mark_a_name_and_a_fix() {
     let cells: Vec<&str> = account.split('\t').collect();
     assert_eq!(cells.first(), Some(&"failed"), "{out}");
     assert!(cells.get(3).is_some_and(|f| f.starts_with("gea ")), "{out}");
+}
+
+/// Bug this prevents: a checkout whose remote is on a host gea does not know reported as "not
+/// in a checkout", hiding the remedy every command here would print.
+#[test]
+fn a_checkout_whose_repository_cannot_be_resolved_fails_with_the_remedy() {
+    let fake = t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION));
+    let fake = Arc::new(t::on(fake, "GET", "/api/v1/user", Canned::json(200, USER)));
+    fn elsewhere() -> gitea_core::context::git::FakeGit {
+        gitea_core::context::git::FakeGit::repo()
+            .with_remote("origin", "https://other.example/o/r.git")
+    }
+    let (result, out) =
+        run_captured(&["doctor", "--json", "name,status,detail,fix"], fake, elsewhere);
+    assert_eq!(result.expect_err("failed").exit_code(), 1);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let repo = v.as_array().unwrap().iter().find(|c| c["name"] == "repository").unwrap();
+    assert_eq!(repo["status"], "failed", "{out}");
+    assert!(repo["detail"].as_str().unwrap().contains("other.example"), "{out}");
+    assert!(repo["fix"].as_str().is_some_and(|f| f.starts_with("gea ")), "{out}");
+}
+
+/// A refreshable OAuth session past its expiry still lets the repository be asked about; a
+/// refusal of the lapsed token is a warning, not a failure the next command would not have.
+#[test]
+fn an_expired_refreshable_session_still_checks_the_repository() {
+    let fake = t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION));
+    let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, REPO)));
+    seam::credential(CredentialState::Oauth {
+        source: gitea_core::error::TokenSource::Keyring { entry: "gea:tester@forge.test".into() },
+        expires_at: jiff::Timestamp::UNIX_EPOCH,
+        refreshable: true,
+    });
+    let (result, out) =
+        run_captured(&["doctor", "--json", "name,status"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(status_of(&statuses(&out), "repository"), "ok", "{out}");
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/o/r").len(), 1);
+
+    let fake = t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION));
+    let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(401, "{}")));
+    seam::credential(CredentialState::Oauth {
+        source: gitea_core::error::TokenSource::Keyring { entry: "gea:tester@forge.test".into() },
+        expires_at: jiff::Timestamp::UNIX_EPOCH,
+        refreshable: true,
+    });
+    let (result, out) = run_captured(&["doctor", "--json", "name,status"], fake, t::checkout);
+    result.unwrap();
+    assert_eq!(status_of(&statuses(&out), "repository"), "warning", "{out}");
+}
+
+/// What the runtime would have warned about (a keyring that would not answer) is reported, on
+/// the account check, with the warning's own fix; a warning a check already states is not said
+/// twice.
+#[test]
+fn the_runtimes_warnings_are_reported() {
+    use gitea_core::error::{Error, ErrorKind};
+    seam::warn(Error::new(ErrorKind::KeyringUnavailable {
+        cause: gitea_core::error::KeyringCause::NoBackend,
+    }));
+    let (result, out) = run_captured(
+        &["doctor", "--json", "name,status,detail,fix"],
+        Arc::new(healthy()),
+        t::checkout,
+    );
+    result.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let account = v.as_array().unwrap().iter().find(|c| c["name"] == "account").unwrap();
+    assert_eq!(account["status"], "warning", "{out}");
+    assert!(account["detail"].as_str().unwrap().contains("keyring"), "{out}");
+
+    let mut checks =
+        vec![super::check::Check::ok(super::check::CheckName::Account, "fine; already said")];
+    let said = Error::new(ErrorKind::Usage("already said".into()));
+    super::online::absorb(&mut checks, &[said]);
+    assert_eq!(checks[0].status, super::check::Status::Ok);
+}
+
+/// A token from the environment is not filed under the saved login, so its account being
+/// another name is no warning.
+#[test]
+fn an_environment_tokens_account_is_not_compared_with_the_saved_login() {
+    let fake = t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION));
+    let other = r#"{"id":2,"login":"ci-bot","is_admin":false}"#;
+    let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, other));
+    let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, REPO)));
+    seam::credential(CredentialState::Token {
+        source: gitea_core::error::TokenSource::Env { var: "GEA_TOKEN".into() },
+    });
+    let (result, out) =
+        run_captured(&["doctor", "--json", "name,status"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(status_of(&statuses(&out), "account"), "ok", "{out}");
+    // The same account from the keyring is a mismatch worth saying.
+    let (_, out) = run_captured(&["doctor", "--json", "name,status"], fake, t::checkout);
+    assert_eq!(status_of(&statuses(&out), "account"), "warning", "{out}");
 }

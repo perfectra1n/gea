@@ -29,21 +29,37 @@ pub fn skipped(why: &str) -> [Check; 3] {
     [CheckName::Instance, CheckName::Account, CheckName::Repository].map(|n| Check::skipped(n, why))
 }
 
-/// The three checks, against the host a command here would use. Requests go out through a
-/// runtime that only looks ([`Runtime::inspect`]): one attempt each, nothing written.
-pub fn checks(globals: &GlobalOpts) -> [Check; 3] {
-    let rt = match Runtime::inspect(globals, how()) {
+/// What the account check leaves the repository check to work with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Usable {
+    /// The credential works (or there is none to check, which the account check failed on).
+    Yes,
+    /// An OAuth access token past its expiry that the next command renews: the repository is
+    /// still worth asking about, though the server may refuse the lapsed token.
+    UntilRenewed,
+    No,
+}
+
+/// The three checks, against the host a command here would use, and what the runtime would have
+/// warned about (for [`absorb`]). Requests go out through a runtime that only looks
+/// ([`Runtime::inspect`]): one attempt each, nothing written.
+pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Error>) {
+    let mut rt = match Runtime::inspect(globals, how()) {
         Ok(rt) => rt,
         Err(e) => {
             let [_, account, repository] = skipped("the instance check failed");
-            return [Check::from_error(CheckName::Instance, None, &e), account, repository];
+            return (
+                [Check::from_error(CheckName::Instance, None, &e), account, repository],
+                Vec::new(),
+            );
         }
     };
-    crate::runtime::block_on_value(async {
+    let warnings = rt.take_warnings();
+    let checks = crate::runtime::block_on_value(async {
         let instance = instance(&rt).await;
         let (account, usable) = match instance.status {
             Status::Failed => {
-                (Check::skipped(CheckName::Account, "the instance did not answer"), false)
+                (Check::skipped(CheckName::Account, "the instance did not answer"), Usable::No)
             }
             Status::Ok | Status::Warning | Status::Skipped => account(&rt).await,
         };
@@ -51,11 +67,41 @@ pub fn checks(globals: &GlobalOpts) -> [Check; 3] {
             (_, Status::Failed) => {
                 Check::skipped(CheckName::Repository, "the instance did not answer")
             }
-            (false, _) => Check::skipped(CheckName::Repository, "the account check did not pass"),
-            (true, _) => repository(&rt, globals).await,
+            (Usable::No, _) => {
+                Check::skipped(CheckName::Repository, "the account check did not pass")
+            }
+            (Usable::Yes | Usable::UntilRenewed, _) => repository(&rt, globals, usable).await,
         };
         [instance, account, repository]
-    })
+    });
+    (checks, warnings)
+}
+
+/// Add to the report what the runtime warned about and no check already says: a keyring that
+/// would not answer, say. It goes on the account check (the connection check when the account was
+/// skipped), which becomes a warning if it was ok, with the warning's own fix.
+pub fn absorb(checks: &mut [Check], warnings: &[Error]) {
+    for warning in warnings {
+        let headline = render::error_headline(warning);
+        if checks.iter().any(|c| c.detail.contains(&headline)) {
+            continue;
+        }
+        let target = match checks.iter().position(|c| c.name == CheckName::Account) {
+            Some(i) if checks[i].status != Status::Skipped => Some(i),
+            _ => checks.iter().position(|c| c.name == CheckName::Connection),
+        };
+        let Some(check) = target.and_then(|i| checks.get_mut(i)) else { continue };
+        check.detail = match check.status {
+            Status::Skipped => headline,
+            Status::Ok | Status::Warning | Status::Failed => {
+                format!("{}; {headline}", check.detail)
+            }
+        };
+        if matches!(check.status, Status::Ok | Status::Skipped) {
+            check.status = Status::Warning;
+            check.fix = Fix::from_error(warning);
+        }
+    }
 }
 
 /// `fut`, or a timeout naming `host` once [`REQUEST_TIMEOUT`] has passed.
@@ -121,22 +167,23 @@ fn major_minor(v: &str) -> Option<(u64, u64)> {
 
 /// The credential, read as stored (an OAuth session is reported, never renewed), then
 /// `GET /user`; and whether the credential can be used for the repository check.
-async fn account(rt: &Runtime) -> (Check, bool) {
+async fn account(rt: &Runtime) -> (Check, Usable) {
     let host = rt.host().to_string();
     let source = match rt.credential() {
         CredentialState::None => {
             let e = Error::new(ErrorKind::NotAuthenticated { host: host.clone() });
-            return (Check::from_error(CheckName::Account, None, &e), false);
+            return (Check::from_error(CheckName::Account, None, &e), Usable::No);
         }
         CredentialState::Unusable { reason, fix, .. } => {
             let check =
                 Check::failed(CheckName::Account, reason.clone(), fix.clone().map(Fix::rendered));
-            return (check, false);
+            return (check, Usable::No);
         }
         CredentialState::Oauth { expires_at, refreshable, .. }
             if *expires_at <= jiff::Timestamp::now() =>
         {
-            return (expired(&host, *refreshable), false);
+            let usable = if *refreshable { Usable::UntilRenewed } else { Usable::No };
+            return (expired(&host, *refreshable), usable);
         }
         other => other.source().cloned(),
     };
@@ -158,7 +205,10 @@ async fn account(rt: &Runtime) -> (Check, bool) {
             if found.is_admin {
                 detail.push_str(" · site admin");
             }
-            let check = match rt.login() {
+            // A token from the environment is not filed under the saved login, so a different
+            // account behind it says nothing about the saved one.
+            let from_env = matches!(source, Some(TokenSource::Env { .. }));
+            let check = match rt.login().filter(|_| !from_env) {
                 Some(saved) if !crate::cmd::support::resolve::same_name_ci(saved, &found.login) => {
                     Check::warning(
                         CheckName::Account,
@@ -171,7 +221,7 @@ async fn account(rt: &Runtime) -> (Check, bool) {
                 }
                 Some(_) | None => Check::ok(CheckName::Account, detail),
             };
-            (check, true)
+            (check, Usable::Yes)
         }
         Err(e) => {
             let mut check = Check::from_error(CheckName::Account, Some(&from), &e);
@@ -181,7 +231,7 @@ async fn account(rt: &Runtime) -> (Check, bool) {
                 check.fix = Some(Fix::shell(&["unset", var]));
                 check.detail.push_str(&format!("; export a valid token in ${var}, or unset it"));
             }
-            (check, false)
+            (check, Usable::No)
         }
     }
 }
@@ -204,16 +254,20 @@ fn expired(host: &str, refreshable: bool) -> Check {
     )
 }
 
-/// The repository a command here would act on, `GET /repos/{owner}/{repo}`.
-async fn repository(rt: &Runtime, globals: &GlobalOpts) -> Check {
+/// The repository a command here would act on, `GET /repos/{owner}/{repo}`. Skipped only when
+/// nothing names one (no `-R`, no `$GEA_REPO`, no work tree); a checkout whose repository cannot
+/// be resolved (its remote on a host gea does not know) fails with the remedy a command here
+/// would print.
+async fn repository(rt: &Runtime, globals: &GlobalOpts, usable: Usable) -> Check {
     let ctx = match rt.repo(globals) {
         Ok(ctx) => ctx,
-        Err(_) => {
+        Err(_) if names_no_repository(rt, globals) => {
             return Check::skipped(
                 CheckName::Repository,
                 format!("none: not in a checkout of a repository on {}", rt.host()),
             );
         }
+        Err(e) => return Check::from_error(CheckName::Repository, None, &e),
     };
     let slug = &ctx.slug;
     let api = crate::cmd::support::api(rt);
@@ -249,9 +303,28 @@ async fn repository(rt: &Runtime, globals: &GlobalOpts) -> Check {
                 None => Check::ok(CheckName::Repository, detail),
             }
         }
+        // The access token has lapsed and nothing renews it here: the server's refusal says
+        // nothing about the repository.
+        Err(e) if usable == Usable::UntilRenewed && matches!(e.ctx.status, Some(401 | 403)) => {
+            Check::warning(
+                CheckName::Repository,
+                format!(
+                    "{slug} (via {}) not checked: the expired access token renews on the next command",
+                    ctx.source
+                ),
+                None,
+            )
+        }
         // A missing repository is the client's own `RepoNotFound`, with the remedy that names it.
         Err(e) => Check::from_error(CheckName::Repository, None, &e),
     }
+}
+
+/// Whether nothing names a repository here: no `-R`, no `$GEA_REPO`/`$GITEA_REPO`, and no work
+/// tree to read a remote from.
+fn names_no_repository(rt: &Runtime, globals: &GlobalOpts) -> bool {
+    let env_repo = ["GEA_REPO", "GITEA_REPO"].iter().any(|v| crate::env::var(v).is_some());
+    globals.repo.is_none() && !env_repo && matches!(rt.git().git_dir(), Ok(None))
 }
 
 /// `gea doctor` again, with the flags that chose the host and repository.
