@@ -49,7 +49,8 @@ pub struct Args {
     #[arg(value_name = "PR")]
     pub pr: Option<PrSelector>,
 
-    /// Local branch name. Defaults to the pull request's head branch, or `pr/<number>`
+    /// Local branch name. Defaults to the head branch of a pull request from this repository,
+    /// otherwise (a fork's, an AGit one, or a head named like the base) `pr/<number>`
     #[arg(short = 'b', long, value_name = "NAME")]
     pub branch: Option<String>,
 
@@ -108,7 +109,7 @@ fn checkout(
         return post(rt, git, args);
     }
 
-    let branch = local_branch(args, pr);
+    let branch = local_branch(args, slug, pr);
     if let Some(path) = &args.worktree {
         let placed = into_worktree(git, remote, pr, &branch, args.force, &again, path)?;
         let said = match placed {
@@ -392,16 +393,20 @@ fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
 ///
 /// `pr/<number>` is the fallback for a fork's or an AGit pull request, where the head branch name is
 /// either somebody else's or does not exist. It is also collision-proof, which a contributor's
-/// `patch-1` very much is not.
-pub(crate) fn local_branch(args: &Args, pr: &PullRequest) -> String {
+/// `patch-1` very much is not: a fork's `main` taken for the local `main` would move it onto the
+/// fork's unmerged commits. A head in this repository named like the base or the default branch
+/// ([`super::cleanup::protected_name`]) is `pr/<number>` too; only `-b` names one of those.
+pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> String {
     if let Some(name) = &args.branch {
         return name.clone();
     }
     let index = pr.number.get();
     match pr.head.as_ref() {
-        // AGit pull requests have no usable head branch name.
         Some(head)
-            if !common::is_agit(pr) && !head.r#ref.is_empty() && !head.r#ref.contains('/') =>
+            if common::head_in_repo(slug, pr)
+                && !head.r#ref.is_empty()
+                && !head.r#ref.contains('/')
+                && !super::cleanup::protected_name(&head.r#ref, pr) =>
         {
             head.r#ref.clone()
         }
@@ -461,19 +466,49 @@ mod tests {
         }
     }
 
+    /// The repository the pull requests above are into.
+    fn base() -> RepoSlug {
+        RepoSlug::new("them", "proj")
+    }
+
     #[test]
     fn the_local_branch_is_the_head_branch_when_there_is_one() {
-        assert_eq!(local_branch(&args(&["gea"]), &pr("tabs", Some("them/proj"), 0)), "tabs");
-        assert_eq!(local_branch(&args(&["gea", "-b", "mine"]), &pr("tabs", None, 0)), "mine");
+        let at = |words: &[&str], p: &PullRequest| local_branch(&args(words), &base(), p);
+        assert_eq!(at(&["gea"], &pr("tabs", Some("them/proj"), 0)), "tabs");
+        assert_eq!(at(&["gea", "-b", "mine"], &pr("tabs", None, 0)), "mine");
+    }
+
+    /// Bug this prevents: a fork's pull request from its own `main` checked out as the local
+    /// `main`, which the checkout then fast-forwarded onto the fork's unmerged commits. A fork's
+    /// head branch name is somebody else's: it is `pr/<number>`. So is a head named like the base
+    /// or the default branch, even in this repository; only `-b` names one of those.
+    #[test]
+    fn a_forks_head_or_a_protected_name_is_never_the_local_branch() {
+        let at = |words: &[&str], p: &PullRequest| local_branch(&args(words), &base(), p);
+        assert_eq!(at(&["gea"], &pr("main", Some("alice/proj"), 0)), "pr/42");
+        assert_eq!(at(&["gea"], &pr("patch-1", Some("alice/proj"), 0)), "pr/42");
+        assert_eq!(at(&["gea"], &pr("tabs", None, 0)), "pr/42", "a deleted fork");
+        let mut into_main = pr("main", Some("them/proj"), 0);
+        into_main.base = Some(PrBranchInfo { r#ref: "main".to_owned(), ..PrBranchInfo::default() });
+        assert_eq!(at(&["gea"], &into_main), "pr/42", "named like the base");
+        let mut default = pr("trunk", Some("them/proj"), 0);
+        default.base = Some(PrBranchInfo {
+            r#ref: "release".to_owned(),
+            repo: Some(Repository { default_branch: "trunk".to_owned(), ..Repository::default() }),
+            ..PrBranchInfo::default()
+        });
+        assert_eq!(at(&["gea"], &default), "pr/42", "named like the default branch");
+        assert_eq!(at(&["gea", "-b", "main"], &into_main), "main", "-b is what was asked for");
     }
 
     /// Bug this prevents: naming a local branch after an AGit pull request's internal ref, which is
     /// not a branch name and would make `git checkout` fail with a confusing message.
     #[test]
     fn an_agit_pull_request_gets_a_pr_number_branch() {
-        assert_eq!(local_branch(&args(&["gea"]), &pr("", None, 1)), "pr/42");
+        assert_eq!(local_branch(&args(&["gea"]), &base(), &pr("", None, 1)), "pr/42");
         // A head "ref" with a slash in it is not a branch we should reuse either.
-        assert_eq!(local_branch(&args(&["gea"]), &pr("refs/pull/42/head", None, 0)), "pr/42");
+        let named_like_a_ref = pr("refs/pull/42/head", Some("them/proj"), 0);
+        assert_eq!(local_branch(&args(&["gea"]), &base(), &named_like_a_ref), "pr/42");
     }
 
     /// Bug this prevents: configuring `git push` for a branch fetched from `refs/pull/<n>/head`,
