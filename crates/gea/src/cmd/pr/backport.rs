@@ -716,7 +716,7 @@ fn worktree_path(git: &dyn GitCtx, branch: &str) -> Result<String> {
         } else {
             format!(
                 "{shown} is left over from an earlier backport, and git no longer knows it as a \
-                 worktree; run `git worktree prune`, remove the directory, and run again"
+                 worktree; remove the directory and run again"
             )
         }));
     }
@@ -962,13 +962,15 @@ fn requested_milestone(typed: Option<&str>, recorded: Option<String>) -> Option<
 }
 
 /// The recorded worktree, if it is still there. One already removed (after a clean pick, or by
-/// hand) leaves the branch, which still pushes; git is told the directory is gone.
+/// hand) leaves the branch, which still pushes; git is told that this worktree's directory is
+/// gone (`worktree remove --force` drops the record of a missing one), never a global
+/// `worktree prune`, which would forget every other missing worktree of the clone too.
 fn live_worktree(git: &dyn GitCtx, recorded: Option<String>) -> Option<String> {
     let dir = recorded?;
     if Path::new(&dir).is_dir() {
         return Some(dir);
     }
-    let _ = git.try_run(&["worktree", "prune"]);
+    let _ = git.try_run(&["worktree", "remove", "--force", &dir]);
     None
 }
 
@@ -1780,7 +1782,8 @@ mod tests {
 
     /// Bug this prevents: an earlier backport's leftover directory stopping `worktree add` with
     /// git's own "already exists". One git still knows is named with `git worktree remove`; one
-    /// it has forgotten, with `git worktree prune` and removing the directory.
+    /// it has forgotten, by removing the directory: nothing tells it to `git worktree prune`,
+    /// which would forget every missing worktree of the clone, not only this one.
     #[test]
     fn a_leftover_worktree_directory_is_named_with_how_to_clear_it() {
         let (_scratch, git) = real_clone();
@@ -1791,7 +1794,20 @@ mod tests {
         let orphan = worktree_path(&git, "backport-42-release-2").unwrap();
         std::fs::create_dir_all(&orphan).unwrap();
         let unknown = worktree_path(&git, "backport-42-release-2").expect_err("there");
-        assert!(unknown.to_string().contains("git worktree prune"), "{unknown}");
+        assert!(!unknown.to_string().contains("worktree prune"), "{unknown}");
+        assert!(unknown.to_string().contains("remove the directory"), "{unknown}");
+    }
+
+    /// Bug this prevents: `--continue` after its worktree was removed by hand running a global
+    /// `git worktree prune`, forgetting every other missing worktree of the clone as well. Only
+    /// this backport's own record is removed.
+    #[test]
+    fn a_gone_worktree_forgets_only_its_own_record() {
+        let git = FakeGit::repo();
+        assert_eq!(live_worktree(&git, Some("/gone/backport-42".to_owned())), None);
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("worktree remove --force /gone/backport-42"), "{lines}");
+        assert!(!lines.contains("worktree prune"), "{lines}");
     }
 
     /// A conflict kept with `--keep` is a partial success: exit 1 (not a usage error), naming
