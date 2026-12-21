@@ -213,7 +213,9 @@ say "installed $INSTALL_DIR/gea"
 
 # --- completions -------------------------------------------------------------
 # The release archives already carry these; anyone untarring by hand never finds
-# them, which is most of the reason this script exists.
+# them, which is most of the reason this script exists. The scripts call `gea`
+# back on each TAB, so they complete values from the configuration and the
+# instance as well as commands and flags.
 
 if [ "${GEA_NO_COMPLETIONS:-0}" != "1" ] && [ -d "$TMP/$STAGE/completions" ]; then
     data="${XDG_DATA_HOME:-$HOME/.local/share}"

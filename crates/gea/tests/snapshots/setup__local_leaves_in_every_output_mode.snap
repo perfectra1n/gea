@@ -20,11 +20,11 @@ expansion
 -> Some(0)
 
 == gea config list --json key,value
-[{"key":"browser","value":""},{"key":"color","value":"auto"},{"key":"credential_store","value":"keyring"},{"key":"editor","value":"hx"},{"key":"git_protocol","value":"https"},{"key":"http_timeout","value":"0"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"enabled"}]
+[{"key":"api_completion","value":"enabled"},{"key":"browser","value":""},{"key":"color","value":"auto"},{"key":"credential_store","value":"keyring"},{"key":"editor","value":"hx"},{"key":"git_protocol","value":"https"},{"key":"http_timeout","value":"0"},{"key":"oauth_client_id","value":""},{"key":"pager","value":""},{"key":"prompt","value":"enabled"}]
 -> Some(0)
 
 == gea config list --jq .[0].key
-browser
+api_completion
 -> Some(0)
 
 == gea config list --json

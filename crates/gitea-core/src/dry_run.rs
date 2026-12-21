@@ -368,6 +368,10 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
         self.inner.git_dir()
     }
 
+    fn git_version(&self) -> Option<GitVersion> {
+        self.inner.git_version()
+    }
+
     fn remotes(&self) -> Result<Vec<Remote>> {
         self.inner.remotes()
     }
@@ -662,6 +666,7 @@ const READ_FORMS: &[ReadForm] = &[
         positionals: Positionals::Any,
     },
     ReadForm { sub: "var", flags: &[], positionals: Positionals::Any },
+    ReadForm { sub: "version", flags: &[], positionals: Positionals::AtMost(0) },
     ReadForm {
         sub: "branch",
         flags: &[
@@ -1137,6 +1142,8 @@ mod tests {
             &["fetch", "--quiet", "origin", "main"],
             &["ls-remote", "origin", "refs/pull/5/head"],
             &["tag", "--list", "v*"],
+            &["version"],
+            &["config", "--get-urlmatch", "credential.helper", "https://h/"],
             // How `GitCli` carries `--insecure-skip-tls-verify`'s trusted roots, should they ever
             // reach an argv: git's own options, skipped before the subcommand is classified.
             &["-c", "http.https://h/.sslVerify=false", "fetch", "origin", "main"],
@@ -1186,6 +1193,7 @@ mod tests {
             &["tag", "v1"],
             &["worktree", "list", "--frob"],
             &["symbolic-ref", "--delete", "HEAD"],
+            &["version", "--build-options", "x"],
         ];
         for argv in reads {
             assert!(git_reads_only(&os(argv)), "{argv:?} reads");

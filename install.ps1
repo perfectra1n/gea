@@ -121,6 +121,7 @@ try {
 
     # PowerShell completions are loaded from the profile, and rewriting someone's
     # profile is a bigger intrusion than appending to PATH -- so this one prints.
+    # The script calls gea back on each TAB, so it needs gea on PATH.
     $comp = Join-Path $tmp "$stage\completions\gea.powershell"
     if (Test-Path $comp) {
         $dest = Join-Path $InstallDir 'gea.completion.ps1'

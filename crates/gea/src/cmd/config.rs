@@ -52,9 +52,9 @@ pub struct Args {
 const LONG_HELP: &str = "\
 Read and write gea configuration.
 
-Preferences live in config.toml: browser, color, credential_store, editor,
-git_protocol, http_timeout, oauth_client_id, pager, prompt. Each may be set
-globally or, with --host, for one instance only.
+Preferences live in config.toml: api_completion, browser, color,
+credential_store, editor, git_protocol, http_timeout, oauth_client_id, pager,
+prompt. Each may be set globally or, with --host, for one instance only.
 
 Instance settings live on the host's entry in hosts.toml and always need --host:
   ca_file      PEM CA certificate(s) to trust for the instance, beside the system's
@@ -74,6 +74,9 @@ never printed: `config get headers` shows <set>, or the $NAME they come from.
 
 git_protocol (https or ssh, default https) is the URL repo clone, repo fork
 and repo create give the remotes they add; --ssh or --https overrides it.
+
+api_completion (enabled or disabled, default enabled) is whether shell completion
+may ask the instance for values such as issue numbers and labels.
 
 http_timeout is how long a connection may stall, waiting for the next byte,
 before a request fails: 30s, 2m, or 0 for no limit (the default). A transfer

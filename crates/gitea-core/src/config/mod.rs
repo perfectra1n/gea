@@ -182,16 +182,43 @@ impl Env for MapEnv {
 /// `$XDG_CONFIG_HOME` is honoured explicitly rather than left to `etcetera` so that it also
 /// works on Windows, where someone running under MSYS/Git-Bash may well have set it.
 pub fn config_dir(env: &dyn Env) -> Result<PathBuf> {
+    config_dir_from(env).map(|(dir, _)| dir)
+}
+
+/// What chose [`config_dir`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigDirSource {
+    /// `$GEA_CONFIG_DIR`.
+    GeaConfigDir,
+    /// `$XDG_CONFIG_HOME/gea`.
+    XdgConfigHome,
+    /// The platform's own configuration directory.
+    Platform,
+}
+
+impl ConfigDirSource {
+    /// `$GEA_CONFIG_DIR`, `$XDG_CONFIG_HOME`, `the platform default`: as a report names it.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::GeaConfigDir => "$GEA_CONFIG_DIR",
+            Self::XdgConfigHome => "$XDG_CONFIG_HOME",
+            Self::Platform => "the platform default",
+        }
+    }
+}
+
+/// [`config_dir`], and what chose it.
+pub fn config_dir_from(env: &dyn Env) -> Result<(PathBuf, ConfigDirSource)> {
     if let Some(dir) = env.get_os("GEA_CONFIG_DIR") {
-        return Ok(PathBuf::from(dir));
+        return Ok((PathBuf::from(dir), ConfigDirSource::GeaConfigDir));
     }
     if let Some(dir) = env.get_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(dir).join("gea"));
+        return Ok((PathBuf::from(dir).join("gea"), ConfigDirSource::XdgConfigHome));
     }
     let base = etcetera::choose_base_strategy().map_err(|e| {
         usage(format!("cannot locate a configuration directory ({e}); set GEA_CONFIG_DIR"))
     })?;
-    Ok(etcetera::BaseStrategy::config_dir(&base).join("gea"))
+    Ok((etcetera::BaseStrategy::config_dir(&base).join("gea"), ConfigDirSource::Platform))
 }
 
 /// The error for `text`, read from `path`, that the TOML parser refused with `e`: the file,
@@ -386,7 +413,18 @@ pub enum GitProtocol {
     Ssh,
 }
 
+/// Whether shell completion may ask the instance for values (issue numbers, labels, branches):
+/// the `api_completion` preference. Values from `hosts.toml`, `config.toml` and git complete
+/// either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApiCompletion {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
 str_enum!(Prompt, Enabled => "enabled", Disabled => "disabled");
+str_enum!(ApiCompletion, Enabled => "enabled", Disabled => "disabled");
 str_enum!(GitProtocol, Https => "https", Ssh => "ssh");
 str_enum!(ColorPref, Auto => "auto", Always => "always", Never => "never");
 
@@ -396,6 +434,7 @@ str_enum!(ColorPref, Auto => "auto", Always => "always", Never => "never");
 /// [`Config::aliases`] / [`Config::set_alias`] instead of `config set`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PrefKey {
+    ApiCompletion,
     Browser,
     Color,
     CredentialStore,
@@ -410,6 +449,7 @@ pub enum PrefKey {
 impl PrefKey {
     /// Every preference, in the order `config list` shows them.
     pub const ALL: &'static [Self] = &[
+        Self::ApiCompletion,
         Self::Browser,
         Self::Color,
         Self::CredentialStore,
@@ -423,6 +463,7 @@ impl PrefKey {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ApiCompletion => "api_completion",
             Self::Browser => "browser",
             Self::Color => "color",
             Self::CredentialStore => "credential_store",
@@ -445,6 +486,7 @@ impl std::fmt::Display for PrefKey {
 /// Recognized preference keys, following `gh`'s vocabulary wherever `gh` has one: the names of
 /// [`PrefKey::ALL`], for callers that want strings.
 pub const KEYS: &[&str] = &[
+    "api_completion",
     "browser",
     "color",
     "credential_store",
@@ -717,6 +759,11 @@ impl Config {
         self.parsed(host, "prompt")
     }
 
+    /// Whether shell completion may ask `host` for values. Default: [`ApiCompletion::Enabled`].
+    pub fn api_completion(&self, host: Option<&str>) -> ApiCompletion {
+        self.parsed(host, "api_completion")
+    }
+
     pub fn browser(&self, host: Option<&str>) -> Option<String> {
         self.string(host, "browser")
     }
@@ -835,6 +882,10 @@ fn check_value(key: &'static str, value: &str) -> Result<String> {
         "prompt" => {
             value.parse::<Prompt>().map(|v| v.as_str().to_owned()).map_err(|()| bad(Prompt::VALUES))
         }
+        "api_completion" => value
+            .parse::<ApiCompletion>()
+            .map(|v| v.as_str().to_owned())
+            .map_err(|()| bad(ApiCompletion::VALUES)),
         "color" => value
             .parse::<ColorPref>()
             .map(|v| v.as_str().to_owned())
@@ -857,6 +908,7 @@ fn check_value(key: &'static str, value: &str) -> Result<String> {
 fn default_for(key: &str) -> String {
     match key {
         "prompt" => Prompt::default().as_str().to_owned(),
+        "api_completion" => ApiCompletion::default().as_str().to_owned(),
         "color" => ColorPref::default().as_str().to_owned(),
         "credential_store" => CredentialStore::default().as_str().to_owned(),
         "git_protocol" => GitProtocol::default().as_str().to_owned(),

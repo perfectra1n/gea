@@ -1,0 +1,349 @@
+---
+source: crates/gea/src/cmd/completion/sources/tests.rs
+expression: "lines.join(\"\\n\")"
+---
+                                   g:host                 Host Id
+                                   g:login                Login Id
+                                   g:repo                 Repo Type
+                                   g:json                 Fields Id
+                                   g:csv                  Fields Id
+alias delete                       names                  Alias Under
+status                             exclude                Repo Under
+status                             org                    Owner ValueName
+repo create                        from_template          Repo Under
+repo create                        team                   Team Id
+repo clone                         repo                   Repo Type
+repo fork                          repo                   Repo Type
+repo fork                          org                    Org ValueName
+repo view                          repo                   Repo Type
+repo view                          ref                    Revision Id
+repo list                          owner                  Owner ValueName
+repo delete                        repo                   Repo Type
+repo edit                          repo                   Repo Type
+repo edit                          default_branch         Branch Under
+repo archive                       repo                   Repo Type
+repo unarchive                     repo                   Repo Type
+repo sync                          destination            Repo Type
+repo sync                          branch                 Branch Id
+repo sync                          source                 Repo Under
+repo set-default                   repo                   Repo Type
+repo activity                      repo                   Repo Type
+pr create                          base                   Branch Id
+pr create                          head                   Branch Id
+pr create                          assignee               User Type
+pr create                          label                  Label Id
+pr create                          milestone              Milestone Id
+pr create                          reviewer               User Type
+pr create                          projects               Project Id
+pr create                          remote                 Remote Id
+pr list                            base                   Branch Id
+pr list                            head                   Branch Id
+pr list                            assignee               User Type
+pr list                            author                 User Type
+pr list                            label                  Label Id
+pr view                            pr                     Pull Type
+pr checkout                        pr                     Pull Type
+pr diff                            pr                     Pull Type
+pr merge                           pr                     Pull Type
+pr close                           prs                    Pull Type
+pr reopen                          prs                    Pull Type
+pr ready                           pr                     Pull Type
+pr review                          pr                     Pull Type
+pr comment                         pr                     Pull Type
+pr edit                            pr                     Pull Type
+pr edit                            base                   Branch Id
+pr edit                            add_label              Label Id
+pr edit                            remove_label           Label Id
+pr edit                            add_assignee           User Type
+pr edit                            remove_assignee        User Type
+pr edit                            milestone              Milestone Id
+pr edit                            add_project            Project Id
+pr edit                            remove_project         Project Id
+pr edit                            add_blocked_by         Issue Id
+pr edit                            remove_blocked_by      Issue Id
+pr edit                            add_blocks             Issue Id
+pr edit                            remove_blocks          Issue Id
+pr status                          pr                     Pull Type
+pr checks                          pr                     Pull Type
+pr files                           pr                     Pull Type
+pr threads                         pr                     Pull Type
+pr reply                           pr                     Pull Id
+pr resolve                         pr                     Pull Id
+pr unresolve                       pr                     Pull Id
+pr lock                            pr                     Pull Type
+pr unlock                          pr                     Pull Type
+pr timeline                        pr                     Pull Type
+pr attachment list                 pr                     Pull Type
+pr attachment upload               pr                     Pull Type
+pr attachment download             pr                     Pull Type
+pr attachment edit                 pr                     Pull Type
+pr attachment delete               pr                     Pull Type
+issue create                       assignee               User Type
+issue create                       label                  Label Id
+issue create                       milestone              Milestone Id
+issue create                       projects               Project Id
+issue create                       blocked_by             Issue Id
+issue create                       blocks                 Issue Id
+issue list                         assignee               User Type
+issue list                         author                 User Type
+issue list                         mention                User Type
+issue list                         label                  Label Id
+issue list                         milestone              Milestone Id
+issue view                         number                 Issue Under
+issue close                        numbers                Issue Under
+issue reopen                       numbers                Issue Under
+issue comment                      number                 Issue Under
+issue edit                         number                 Issue Under
+issue edit                         add_label              Label Id
+issue edit                         remove_label           Label Id
+issue edit                         add_assignee           User Type
+issue edit                         remove_assignee        User Type
+issue edit                         milestone              Milestone Id
+issue edit                         add_project            Project Id
+issue edit                         remove_project         Project Id
+issue edit                         add_blocked_by         Issue Id
+issue edit                         remove_blocked_by      Issue Id
+issue edit                         add_blocks             Issue Id
+issue edit                         remove_blocks          Issue Id
+issue delete                       numbers                Issue Under
+issue pin                          number                 Issue Under
+issue unpin                        number                 Issue Under
+issue lock                         numbers                Issue Under
+issue unlock                       numbers                Issue Under
+issue timeline                     number                 Issue Under
+issue attachment list              number                 Issue Under
+issue attachment upload            number                 Issue Under
+issue attachment download          number                 Issue Under
+issue attachment edit              number                 Issue Under
+issue attachment delete            number                 Issue Under
+issue depends list                 number                 Issue Under
+issue depends add                  number                 Issue Under
+issue depends add                  blocked_by             Issue Id
+issue depends add                  blocks                 Issue Id
+issue depends remove               number                 Issue Under
+issue depends remove               blocked_by             Issue Id
+issue depends remove               blocks                 Issue Id
+label list                         org                    Org ValueName
+label create                       org                    Org ValueName
+label edit                         name                   Label Under
+label edit                         org                    Org ValueName
+label delete                       names                  Label Under
+label delete                       org                    Org ValueName
+label clone                        source                 Repo Under
+label clone                        org                    Org ValueName
+label export                       org                    Org ValueName
+label import                       org                    Org ValueName
+milestone edit                     title                  Milestone Under
+milestone close                    title                  Milestone Under
+milestone reopen                   title                  Milestone Under
+milestone delete                   title                  Milestone Under
+milestone issues                   title                  Milestone Under
+milestone view                     title                  Milestone Under
+milestone issue add                title                  Milestone Under
+milestone issue add                numbers                Issue Under
+milestone issue remove             title                  Milestone Under
+milestone issue remove             numbers                Issue Under
+project list                       owner                  Org ValueName
+project view                       title                  Project Under
+project view                       owner                  Org ValueName
+project create                     owner                  Org ValueName
+project edit                       title                  Project Under
+project edit                       owner                  Org ValueName
+project close                      titles                 Project Under
+project close                      owner                  Org ValueName
+project reopen                     titles                 Project Under
+project reopen                     owner                  Org ValueName
+project delete                     titles                 Project Under
+project delete                     owner                  Org ValueName
+project column add                 project                Project Id
+project column add                 owner                  Org ValueName
+project column edit                project                Project Id
+project column edit                owner                  Org ValueName
+project column move                project                Project Id
+project column move                owner                  Org ValueName
+project column delete              project                Project Id
+project column delete              owner                  Org ValueName
+project card add                   issue                  Issue Id
+project card add                   project                Project Id
+project card add                   owner                  Org ValueName
+project card move                  issue                  Issue Id
+project card move                  project                Project Id
+project card move                  owner                  Org ValueName
+project card remove                issue                  Issue Id
+project card remove                project                Project Id
+project card remove                owner                  Org ValueName
+release create                     tag                    Tag Under
+release create                     target                 Revision Id
+release view                       tag                    Release Under
+release edit                       tag                    Release Under
+release edit                       new_tag                Tag Under
+release delete                     tags                   Release Under
+release upload                     tag                    Release Under
+release download                   tag                    Release Under
+release delete-asset               tag                    Release Under
+release edit-asset                 tag                    Release Under
+run list                           workflow               Workflow Id
+run list                           branch                 Branch Id
+run list                           commit                 Revision Id
+run list                           user                   User Type
+run view                           run                    Run Id
+run rerun                          run                    Run Id
+run cancel                         run                    Run Id
+run delete                         run                    Run Id
+run logs                           run                    Run Id
+run watch                          run                    Run Id
+run jobs                           run                    Run Id
+run artifacts                      run                    Run Id
+run download                       run                    Run Id
+run runners                        org                    Org ValueName
+runner list                        org                    Org ValueName
+runner view                        org                    Org ValueName
+runner enable                      org                    Org ValueName
+runner disable                     org                    Org ValueName
+runner delete                      org                    Org ValueName
+runner token                       org                    Org ValueName
+branch view                        branch                 Branch Id
+branch create                      source                 Revision Under
+branch rename                      from                   Branch Under
+branch delete                      branches               Branch Id
+branch protect                     branches               Branch Id
+branch protect                     add_pusher             Principal Type
+branch protect                     remove_pusher          Principal Type
+branch unprotect                   rules                  Branch Under
+branch protection view             rule                   Branch Under
+commit list                        rev                    Revision Type
+commit list                        not                    Revision Type
+commit view                        rev                    Revision Type
+commit diff                        rev                    Revision Type
+commit compare                     refs                   Revision Id
+commit status                      rev                    Revision Type
+ci                                 target                 Revision Under
+ci                                 workflow               Workflow Id
+ci status                          target                 Revision Under
+ci status                          workflow               Workflow Id
+ci logs                            target                 Revision Under
+ci logs                            workflow               Workflow Id
+ci watch                           target                 Revision Under
+ci watch                           workflow               Workflow Id
+ci rerun                           target                 Revision Under
+ci rerun                           workflow               Workflow Id
+workflow list                      git_ref                Revision Id
+workflow view                      git_ref                Revision Id
+workflow run                       git_ref                Revision Id
+secret list                        org                    Org ValueName
+secret set                         name                   Secret Under
+secret set                         org                    Org ValueName
+secret delete                      name                   Secret Under
+secret delete                      org                    Org ValueName
+secret get                         name                   Secret Under
+variable list                      org                    Org ValueName
+variable get                       name                   Variable Under
+variable get                       org                    Org ValueName
+variable view                      name                   Variable Under
+variable view                      org                    Org ValueName
+variable set                       name                   Variable Under
+variable set                       org                    Org ValueName
+variable delete                    name                   Variable Under
+variable delete                    org                    Org ValueName
+org list                           user                   User Type
+org view                           org                    Org ValueName
+org edit                           org                    Org ValueName
+org delete                         org                    Org ValueName
+org member list                    org                    Org ValueName
+org member add                     org                    Org ValueName
+org member add                     user                   User Type
+org member add                     team                   Team Id
+org member remove                  org                    Org ValueName
+org member remove                  user                   User Type
+org member publicize               org                    Org ValueName
+org member publicize               user                   User Type
+org member conceal                 org                    Org ValueName
+org member conceal                 user                   User Type
+tag view                           tag                    Tag Under
+tag create                         target                 Revision Type
+tag delete                         tags                   Tag Under
+tag protect                        add_allowed            Principal Type
+tag protect                        remove_allowed         Principal Type
+team list                          org                    Org ValueName
+team view                          org                    Org ValueName
+team view                          team                   Team Id
+team create                        org                    Org ValueName
+team edit                          org                    Org ValueName
+team edit                          team                   Team Id
+team delete                        org                    Org ValueName
+team delete                        team                   Team Id
+team member list                   org                    Org ValueName
+team member list                   team                   Team Id
+team member add                    org                    Org ValueName
+team member add                    team                   Team Id
+team member add                    user                   User Type
+team member remove                 org                    Org ValueName
+team member remove                 team                   Team Id
+team member remove                 user                   User Type
+team repo list                     org                    Org ValueName
+team repo list                     team                   Team Id
+team repo add                      org                    Org ValueName
+team repo add                      team                   Team Id
+team repo add                      repo                   Repo Type
+team repo remove                   org                    Org ValueName
+team repo remove                   team                   Team Id
+team repo remove                   repo                   Repo Type
+user view                          user                   User Type
+user ssh-key list                  user                   User Type
+user gpg-key list                  user                   User Type
+user token list                    username               User Type
+user token create                  username               User Type
+user token delete                  username               User Type
+user follow                        user                   User Type
+user unfollow                      user                   User Type
+user star                          repo                   Repo Type
+user unstar                        repo                   Repo Type
+user stars                         user                   User Type
+user watch                         repo                   Repo Type
+user unwatch                       repo                   Repo Type
+search repos                       owner                  Owner ValueName
+search issues                      labels                 Label Id
+search issues                      owner                  Owner ValueName
+search issues                      milestones             Milestone Id
+search issues                      author                 User Type
+search issues                      team                   Team Id
+search prs                         labels                 Label Id
+search prs                         owner                  Owner ValueName
+search prs                         milestones             Milestone Id
+search prs                         author                 User Type
+search prs                         team                   Team Id
+browse                             branch                 Branch Id
+activity                           owner                  Owner Under
+activity                           team                   TeamRef Type
+times add                          issue                  Issue Id
+times add                          user                   User Type
+times list                         issue                  Issue Id
+times list                         user                   User Type
+times delete                       issue                  Issue Id
+times reset                        issue                  Issue Id
+stopwatch start                    issue                  Issue Id
+stopwatch stop                     issue                  Issue Id
+stopwatch cancel                   issue                  Issue Id
+mirror delete                      remote                 PushMirror Under
+package list                       owner                  Owner ValueName
+package view                       owner                  Owner ValueName
+package files                      owner                  Owner ValueName
+package versions                   owner                  Owner ValueName
+package link                       repo                   Repo Id
+package link                       owner                  Owner ValueName
+package unlink                     owner                  Owner ValueName
+package upload                     owner                  Owner ValueName
+package delete                     owner                  Owner ValueName
+webhook test                       ref                    Revision Id
+reaction list                      issue                  Issue Id
+reaction add                       issue                  Issue Id
+reaction remove                    issue                  Issue Id
+block list                         org                    Org Id
+block add                          user                   User Type
+block add                          org                    Org Id
+block remove                       user                   User Type
+block remove                       org                    Org Id
+admin repo create                  owner                  Owner ValueName
+help                               words                  HelpTopic Under
+schema                             command                HelpTopic Under
+man                                command                HelpTopic Under

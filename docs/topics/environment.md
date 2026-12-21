@@ -80,6 +80,8 @@ Two kinds of variable are the exception, because for them empty is an answer:
     GEA_ERROR_FORMAT         how failures are reported on stderr: text or json
     GEA_NO_COMPAT_NOTES      switch: hide notes about values newer than this build
     GEA_CONTAINER            switch, set by the container image: `gea upgrade` says to pull
+    GEA_COMPLETE             set by the scripts `gea completion` prints, to ask gea for the
+                             completions of a command line; not for setting by hand
     XDG_CONFIG_HOME          the configuration directory's parent, when GEA_CONFIG_DIR is unset
     XDG_DATA_HOME            where `gea upgrade` installs shell completions
     NO_COLOR                 no colour

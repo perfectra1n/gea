@@ -1,0 +1,987 @@
+//! The checks that need no network: each a small function over what was read from disk, the
+//! environment and git, so a test hands it exactly the state it is about.
+
+use std::path::{Path, PathBuf};
+
+use gitea_core::config::{Config, ConfigDirSource, Env, GitProtocol, HostEntry, Hosts, Origin};
+use gitea_core::context::GitCtx;
+use gitea_core::context::remote_url::{self, Resolution};
+use gitea_core::error::render::{self, Command};
+use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::http::TlsPolicy;
+
+use super::check::{Check, CheckName, Fix};
+use crate::global::GlobalOpts;
+use crate::runtime::Selection;
+
+/// Everything the local checks read, read once.
+pub struct Local<'a> {
+    pub env: &'a dyn Env,
+    /// The configuration directory and what chose it.
+    pub dir: Result<(PathBuf, ConfigDirSource)>,
+    pub config: Result<Config>,
+    /// `hosts.toml`, once `config.toml` loaded (it names the directory).
+    pub hosts: Option<Result<Hosts>>,
+    /// What loading `hosts.toml` warned about.
+    pub hosts_warnings: Vec<Error>,
+    /// The host and repository a command here would use, once both files loaded.
+    pub selection: Option<Result<Selection>>,
+    /// git in `--cwd` or here, withholding any write.
+    pub git: Box<dyn GitCtx>,
+    /// The remote repository resolution would read the repository from, when it names a host
+    /// no saved host is: what a command needing the repository here would stop on.
+    pub unresolved_remote: Option<String>,
+}
+
+impl<'a> Local<'a> {
+    /// Read the configuration and work out the selection, as `Runtime::new` would, without a
+    /// credential.
+    pub fn load(globals: &GlobalOpts, env: &'a dyn Env) -> Self {
+        let git = crate::runtime::work_dir_git();
+        let dir = gitea_core::config::config_dir_from(env);
+        let config = load_config(env);
+        let mut hosts = config.as_ref().ok().map(load_hosts);
+        let hosts_warnings = match &mut hosts {
+            Some(Ok(h)) => h.take_warnings().into_iter().map(Error::new).collect(),
+            Some(Err(_)) | None => Vec::new(),
+        };
+        let selection = match &mut hosts {
+            Some(Ok(h)) => Some(crate::runtime::locate(globals, h, git.as_ref(), env)),
+            Some(Err(_)) | None => None,
+        };
+        let resolved =
+            selection.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.repo.is_some());
+        let unresolved_remote = match (&hosts, resolved) {
+            (Some(Ok(h)), false) => unresolved_remote(globals, h, git.as_ref(), env),
+            _ => None,
+        };
+        Self { env, dir, config, hosts, hosts_warnings, selection, git, unresolved_remote }
+    }
+
+    /// `hosts.toml`, when it loaded.
+    pub fn hosts(&self) -> Option<&Hosts> {
+        self.hosts.as_ref().and_then(|h| h.as_ref().ok())
+    }
+
+    /// The selection, when there is one.
+    pub fn selected(&self) -> Option<&Selection> {
+        self.selection.as_ref().and_then(|s| s.as_ref().ok())
+    }
+
+    /// The selected host's entry, when it has one.
+    pub fn entry(&self) -> Option<&HostEntry> {
+        self.hosts()?.get(&self.selected()?.host)
+    }
+}
+
+/// The remote repository resolution stops on because its host is no saved host's, if it does.
+fn unresolved_remote(
+    globals: &GlobalOpts,
+    hosts: &Hosts,
+    git: &dyn GitCtx,
+    env: &dyn Env,
+) -> Option<String> {
+    let options = crate::runtime::resolve_options(globals);
+    match gitea_core::context::resolve_repo(&options, hosts, git, env) {
+        Err(e) => match e.kind() {
+            ErrorKind::RemoteHostUnknown { remote, .. } => Some(remote.clone()),
+            _ => None,
+        },
+        Ok(_) => None,
+    }
+}
+
+fn load_config(env: &dyn Env) -> Result<Config> {
+    #[cfg(test)]
+    if crate::runtime::testing::active() {
+        return crate::runtime::testing::config().map(|(c, _)| c);
+    }
+    Config::load(env)
+}
+
+fn load_hosts(config: &Config) -> Result<Hosts> {
+    #[cfg(test)]
+    if crate::runtime::testing::active() {
+        return crate::runtime::testing::config().map(|(_, h)| h);
+    }
+    Hosts::load_at(&config.hosts_path())
+}
+
+// ---------------------------------------------------------------------------------------- gea
+
+/// This executable, and whether `gea` on `PATH` is this one: completion scripts and the git
+/// credential helper call `gea` by name (or by the path `auth setup-git` wrote).
+pub fn gea(exe: Option<&Path>, on_path: Option<&Path>) -> Check {
+    let version =
+        format!("gea {} (gitea-api {})", env!("CARGO_PKG_VERSION"), crate::spec_version());
+    let Some(exe) = exe else {
+        return Check::ok(CheckName::Gea, version);
+    };
+    let detail = format!("{version} at {}", exe.display());
+    match on_path {
+        Some(found) if same_file(found, exe) => Check::ok(CheckName::Gea, detail),
+        // No command fixes the order of PATH; the detail names both files, the one shell
+        // completion and git run first.
+        Some(found) => Check::warning(
+            CheckName::Gea,
+            format!("`gea` on PATH is {}, not this one ({detail})", found.display()),
+            None,
+        ),
+        None => Check::warning(
+            CheckName::Gea,
+            format!("no `gea` on PATH, which shell completion runs ({detail})"),
+            None,
+        ),
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The first `gea` on `path` a shell would run: a file that is executable (the execute bit on
+/// Unix), tried on Windows with each of `pathext`'s extensions (`PATHEXT`, or cmd.exe's default
+/// when it is unset), as cmd.exe and PowerShell look a command up.
+pub fn find_on_path(path: Option<std::ffi::OsString>, pathext: Option<String>) -> Option<PathBuf> {
+    use is_executable::IsExecutable;
+    let names = command_names(cfg!(windows), pathext.as_deref());
+    std::env::split_paths(&path?)
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)).collect::<Vec<_>>())
+        .find(|p| p.is_file() && p.is_executable())
+}
+
+/// The file names `gea` is looked up as: `gea` itself, and on Windows `gea` with each extension
+/// of `pathext` (`.COM;.EXE;.BAT;.CMD` when unset or empty).
+fn command_names(windows: bool, pathext: Option<&str>) -> Vec<String> {
+    if !windows {
+        return vec!["gea".to_owned()];
+    }
+    let exts = pathext.filter(|p| !p.trim().is_empty()).unwrap_or(".COM;.EXE;.BAT;.CMD");
+    exts.split(';')
+        .map(str::trim)
+        .filter(|e| e.starts_with('.') && e.len() > 1)
+        .map(|e| format!("gea{}", e.to_ascii_lowercase()))
+        .collect()
+}
+
+// ------------------------------------------------------------------------------------- config
+
+/// `config.toml` and `hosts.toml`: where they are, that they parse, and what loading them warned.
+pub fn config(local: &Local<'_>) -> Check {
+    let (dir, source) = match &local.dir {
+        Ok(d) => d,
+        Err(e) => return Check::from_error(CheckName::Config, None, e),
+    };
+    let broken = |e: &Error| {
+        let mut c = Check::from_error(CheckName::Config, None, e);
+        c.fix = c.fix.or_else(|| Some(Fix::gea(Command::new("config path"))));
+        c
+    };
+    if let Err(e) = &local.config {
+        return broken(e);
+    }
+    if let Some(Err(e)) = &local.hosts {
+        return broken(e);
+    }
+    let detail = format!("{} (from {})", dir.display(), source.describe());
+    // An alias a command of the same name now hides never runs: said with the rest, its fix
+    // both steps (save it under a free name, then remove it).
+    let aliases = local.config.as_ref().map(Config::aliases).unwrap_or_default();
+    let hidden: Vec<(Error, Option<Fix>)> = local
+        .config
+        .as_ref()
+        .map(crate::cmd::alias::shadowed)
+        .unwrap_or_default()
+        .iter()
+        .map(|(name, expansion)| {
+            let fix = Fix::all([
+                Fix::gea(
+                    Command::new("alias set")
+                        .operand(&crate::cmd::alias::free_name(&aliases, name))
+                        .operand(expansion),
+                ),
+                Fix::gea(Command::new("alias delete").operand(name)),
+            ]);
+            (crate::cmd::alias::shadow_warning(&aliases, name, expansion), fix)
+        })
+        .collect();
+    let warnings: Vec<(&Error, Option<Fix>)> = local
+        .hosts_warnings
+        .iter()
+        .map(|e| (e, Fix::from_error(e)))
+        .chain(hidden.iter().map(|(e, f)| (e, f.clone())))
+        .collect();
+    // Every problem, with every fix, as the other checks report them.
+    if warnings.is_empty() {
+        return Check::ok(CheckName::Config, detail);
+    }
+    let said: Vec<String> = warnings.iter().map(|(e, _)| render::error_headline(e)).collect();
+    let fix = Fix::all(warnings.iter().filter_map(|(_, f)| f.clone()));
+    Check::warning(CheckName::Config, format!("{detail}: {}", said.join("; ")), fix)
+}
+
+// -------------------------------------------------------------------------------- environment
+
+/// The variables gea reads for a host, a token, a repository, a login and its configuration, in
+/// the order a report lists them. `gt`'s spellings are found through the environment's own
+/// fallback, and named as found.
+const READ: &[&str] = &[
+    "GEA_HOST",
+    "GITEA_HOST",
+    "GEA_TOKEN",
+    "GITEA_TOKEN",
+    "GEA_REPO",
+    "GITEA_REPO",
+    "GEA_USER",
+    "GITEA_USER",
+    "GEA_CONFIG_DIR",
+    "GEA_CREDENTIAL_STORE",
+    "GEA_ERROR_FORMAT",
+    "GEA_PROMPT_DISABLED",
+    "GITEA_INSTANCE_URL",
+];
+
+/// Proxy variables, reported with any password removed.
+const PROXIES: &[&str] =
+    &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+
+/// The variables that are set (names only; a proxy's address without its credentials), and the
+/// combinations that will not do what they look like.
+pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
+    let mut set: Vec<String> = READ.iter().filter_map(|k| env.lookup(k)).map(|v| v.name).collect();
+    set.dedup();
+    let proxies: Vec<String> = PROXIES
+        .iter()
+        .filter_map(|k| {
+            env.get(k).map(|v| format!("{k}={}", gitea_core::http::redact::without_credentials(&v)))
+        })
+        .collect();
+    let mut detail = match set.as_slice() {
+        [] => "none of the variables gea reads are set".to_owned(),
+        names => format!("set: {}", names.join(", ")),
+    };
+    if !proxies.is_empty() {
+        detail.push_str(&format!("; proxy: {}", proxies.join(", ")));
+    }
+
+    // Every problem, each with its fix where it has one: fixing the first only to meet the
+    // second on the next run is a slower way to the same place.
+    let mut problems: Vec<(String, Option<Fix>)> = Vec::new();
+    if let (Some(a), Some(b)) = (env.get("GEA_TOKEN"), env.get("GITEA_TOKEN"))
+        && a != b
+    {
+        problems.push((
+            "GEA_TOKEN and GITEA_TOKEN differ, and gea sends GEA_TOKEN's".to_owned(),
+            Some(Fix::unset("GITEA_TOKEN")),
+        ));
+    }
+    if let Some(found) = ["GEA_HOST", "GITEA_HOST"].iter().find_map(|k| env.lookup(k)) {
+        let saved = hosts.is_some_and(|h| matches!(h.resolve(&found.value), Ok(Some(_))));
+        let token = gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| env.get(v).is_some());
+        if !saved && !token {
+            let fix = render::command_with("auth login", &[], Some(&found.value), None);
+            problems.push((
+                format!(
+                    "${} names a host hosts.toml does not save, and no token is set",
+                    found.name
+                ),
+                Some(Fix::gea(fix)),
+            ));
+        }
+    }
+    if let Some(value) = env.lookup("GEA_ERROR_FORMAT")
+        && value.value.parse::<crate::exit::ErrorFormat>().is_err()
+    {
+        problems.push((
+            format!("${} is neither text nor json", value.name),
+            Some(Fix::unset(&value.name)),
+        ));
+    }
+    if problems.is_empty() {
+        return Check::ok(CheckName::Environment, detail);
+    }
+    let said: Vec<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+    let fix = Fix::all(problems.iter().filter_map(|(_, f)| f.clone()));
+    Check::warning(CheckName::Environment, format!("{detail}; {}", said.join("; ")), fix)
+}
+
+// ------------------------------------------------------------------------------------- host
+
+/// Which host a command here would use, and why.
+pub fn host(local: &Local<'_>) -> Check {
+    match &local.selection {
+        Some(Ok(s)) => Check::ok(CheckName::Host, format!("{} ({})", s.host, s.source.describe())),
+        Some(Err(e)) => Check::from_error(CheckName::Host, None, e),
+        // `config` already failed, and said why.
+        None => Check::skipped(CheckName::Host, "the configuration did not load"),
+    }
+}
+
+// ------------------------------------------------------------------------------- connection
+
+/// The selected host's connection settings, read as a command would read them, through the one
+/// constructor every client uses ([`crate::runtime::connection_for`]).
+pub fn connection(globals: &GlobalOpts, local: &Local<'_>) -> Check {
+    let (Some(selected), Ok(config)) = (local.selected(), &local.config) else {
+        return Check::skipped(CheckName::Connection, "no host selected");
+    };
+    let entry = local.entry();
+    let host = selected.host.as_str();
+    let timeout = config.http_timeout(Some(host)).get();
+    let settings = entry.map(|e| &e.settings);
+    let mut said: Vec<String> = Vec::new();
+    if let Some(s) = settings {
+        if let Some(ca) = &s.ca_file {
+            said.push(format!("ca_file {}", ca.as_path().display()));
+        }
+        if let Some(cert) = &s.client_cert {
+            said.push(format!("client_cert {}", cert.as_path().display()));
+        }
+        let headers: Vec<String> = s.headers.iter().map(|(k, _)| k.to_string()).collect();
+        if !headers.is_empty() {
+            said.push(format!("headers {}", headers.join(", ")));
+        }
+    }
+    if let Some(t) = timeout {
+        said.push(format!("http_timeout {}s", t.as_secs()));
+    }
+    let insecure = globals.insecure_skip_tls_verify
+        || settings.is_some_and(|s| s.insecure == gitea_core::config::Insecure::SkipVerification);
+    if said.is_empty() && !insecure {
+        return Check::skipped(CheckName::Connection, format!("no connection settings for {host}"));
+    }
+
+    let (conn, warnings) = match crate::runtime::connection_for(globals, config, entry, local.env) {
+        Ok(found) => found,
+        Err(e) => return Check::from_error(CheckName::Connection, None, &e),
+    };
+    let detail = match said.as_slice() {
+        [] => host.to_owned(),
+        parts => format!("{host}: {}", parts.join("; ")),
+    };
+    if let Some(w) = warnings.into_iter().next() {
+        let e = Error::new(ErrorKind::from(w));
+        return Check::warning(
+            CheckName::Connection,
+            format!("{detail}; {}", render::error_headline(&e)),
+            Fix::from_error(&e),
+        );
+    }
+    if let TlsPolicy::AcceptInvalidCerts(source) = conn.tls() {
+        let e = Error::new(ErrorKind::TlsVerificationDisabled { source: source.clone() });
+        return Check::warning(
+            CheckName::Connection,
+            format!("{detail}; {}", render::error_headline(&e)),
+            Fix::from_error(&e),
+        );
+    }
+    Check::ok(CheckName::Connection, detail)
+}
+
+// ---------------------------------------------------------------------------------------- git
+
+/// git itself, and whether it calls gea for the selected host's credentials.
+pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
+    let version = match git.stdout_of(&["version"]) {
+        Ok(v) => v.trim().to_owned(),
+        Err(e) => {
+            return Check::failed(
+                CheckName::Git,
+                format!("git could not be run: {}", render::error_headline(&e)),
+                None,
+            );
+        }
+    };
+    let Some(entry) = local.entry().filter(|e| e.origin == Origin::File) else {
+        return Check::ok(CheckName::Git, version);
+    };
+    let setup =
+        || Fix::gea(render::command_with("auth setup-git", &[], Some(entry.name.as_str()), None));
+    let helper = git.try_run(&["config", "--get-urlmatch", "credential.helper", &entry.url]);
+    match helper {
+        Ok(out) if out.ok => {
+            if let Some(path) = crate::cmd::auth::setup_git::gea_helper_path(out.stdout.trim()) {
+                helper_check(&version, &entry.url, &path, setup())
+            } else {
+                // Never the value: a helper written inline can carry a password.
+                Check::warning(
+                    CheckName::Git,
+                    format!("{version}; another credential helper answers for {}", entry.url),
+                    Some(setup()),
+                )
+            }
+        }
+        Ok(_) => Check::warning(
+            CheckName::Git,
+            format!("{version}; no credential helper is set for {}", entry.url),
+            Some(setup()),
+        ),
+        Err(e) => Check::from_error(CheckName::Git, Some(&version), &e),
+    }
+}
+
+/// gea is git's credential helper for `url`, by way of `path`: fine while `path` is an
+/// executable file, and a warning when it has gone (gea moved, an old build deleted), since git
+/// would then fail every clone, fetch and push of the instance's repositories.
+fn helper_check(version: &str, url: &str, path: &Path, setup: Fix) -> Check {
+    use is_executable::IsExecutable;
+    if path.is_file() && path.is_executable() {
+        return Check::ok(
+            CheckName::Git,
+            format!("{version}; gea is the credential helper for {url}"),
+        );
+    }
+    Check::warning(
+        CheckName::Git,
+        format!(
+            "{version}; git's credential helper for {url} runs {}, which is not an executable \
+             file",
+            path.display()
+        ),
+        Some(setup),
+    )
+}
+
+// ---------------------------------------------------------------------------------------- ssh
+
+/// Where SSH remotes connect: each SSH remote of the checkout, matched as repository resolution
+/// matches it, and, with `git_protocol = ssh`, how the remotes gea writes will connect. `None`
+/// when SSH plays no part here.
+///
+/// An SSH remote on a host gea does not know (a GitHub upstream beside the instance's origin) is
+/// no problem in itself: it is a warning only when no SSH remote reaches a saved host, or when it
+/// is the remote repository resolution would read the repository from.
+pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
+    let hosts = local.hosts()?;
+    let targets = hosts.remote_targets();
+    let remotes = git.remotes().unwrap_or_default();
+    let mut matched: Vec<String> = Vec::new();
+    let mut unknown: Vec<(String, String)> = Vec::new();
+    for remote in &remotes {
+        let Some(url) = remote.fetch.as_deref() else { continue };
+        if !remote_url::parse(url).is_some_and(|u| u.is_ssh_like()) {
+            continue;
+        }
+        match remote_url::resolve(url, &targets) {
+            Resolution::Matched { host, .. } | Resolution::NotARepoPath { host, .. } => {
+                matched.push(format!("remote {:?} reaches {host}", remote.name));
+            }
+            Resolution::UnknownHost { url } => unknown.push((remote.name.clone(), url.authority())),
+            Resolution::Unparseable => {}
+        }
+    }
+    let blocking = unknown
+        .iter()
+        .find(|(name, _)| local.unresolved_remote.as_deref() == Some(name.as_str()))
+        .or_else(|| unknown.first().filter(|_| matched.is_empty()));
+    if let Some((name, endpoint)) = blocking {
+        let fix = local.selected().filter(|s| same_site(endpoint, s.host.host())).map(|s| {
+            Fix::gea(
+                render::command_with("config set ssh_host", &[endpoint], None, None)
+                    .with_host(s.host.as_str()),
+            )
+        });
+        let mut detail = format!(
+            "remote {name:?} connects over SSH to {endpoint}, which no saved host's ssh_host names"
+        );
+        if !matched.is_empty() {
+            detail.push_str(&format!("; {}", matched.join("; ")));
+        }
+        return Some(Check::warning(CheckName::Ssh, detail, fix));
+    }
+    if !matched.is_empty() {
+        return Some(Check::ok(CheckName::Ssh, matched.join("; ")));
+    }
+    let selected = local.selected()?;
+    let config = local.config.as_ref().ok()?;
+    if config.git_protocol(Some(selected.host.as_str())) != GitProtocol::Ssh {
+        return None;
+    }
+    let to = local
+        .entry()
+        .and_then(|e| e.settings.ssh_host.as_ref())
+        .map_or_else(|| format!("{} on port 22", selected.host), |a| format!("{a} (ssh_host)"));
+    Some(Check::ok(
+        CheckName::Ssh,
+        format!("remotes gea writes for {} connect to {to}", selected.host),
+    ))
+}
+
+/// Whether the SSH endpoint `endpoint` (`host[:port]`) plausibly belongs to the instance at
+/// `host`: the same host, or a single-label name (an `~/.ssh/config` alias, `work-forge`), which
+/// is nobody else's. Names merely sharing a domain are not taken for it: without the public
+/// suffix list, `a.co.uk` and `b.co.uk` would look like one site, and pointing the instance's
+/// `ssh_host` at another site would break it.
+fn same_site(endpoint: &str, host: &str) -> bool {
+    let name = match endpoint.strip_prefix('[') {
+        // An IPv6 literal, `[::1]:22`: the address is what the brackets hold.
+        Some(rest) => rest.split_once(']').map_or(rest, |(addr, _)| addr),
+        None => endpoint.rsplit_once(':').map_or(endpoint, |(h, _)| h),
+    };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if name.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    // An alias is one plain label: `localhost`, an address, anything with `:` or brackets is a
+    // machine of its own, not a name the instance goes by.
+    let plain = !name.is_empty() && !name.contains(['.', ':', '[', ']']);
+    plain && !name.eq_ignore_ascii_case("localhost") && name.parse::<std::net::IpAddr>().is_err()
+}
+
+// --------------------------------------------------------------------------------- completion
+
+/// The installed completion scripts, each judged by the marker on its last line: one this
+/// version wrote is current, anything else describes another command tree.
+pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) -> Check {
+    if files.is_empty() {
+        return Check::skipped(
+            CheckName::Completion,
+            "no completion script where the installers put one; see gea completion --help",
+        );
+    }
+    // Every script that needs writing again: one gea cannot read (it is written as the default
+    // kind), and every stale one, each with the command that writes it.
+    let mut problems: Vec<String> = Vec::new();
+    let mut fixes: Vec<Fix> = Vec::new();
+    for (shell, path, text) in files {
+        let problem = match text.as_deref() {
+            None => format!("cannot read {}", path.display()),
+            Some(t) if crate::cmd::completion::is_current(t) => continue,
+            Some(_) => format!("{} was written by another version of gea", path.display()),
+        };
+        problems.push(problem);
+        let command = Fix::shell(&regenerate(program, shell, text.as_deref()));
+        fixes.push(match shell.as_str() {
+            "powershell" => command.to_file_powershell(path),
+            _ => command.to_file(path),
+        });
+    }
+    if !problems.is_empty() {
+        return Check::warning(CheckName::Completion, problems.join("; "), Fix::all(fixes));
+    }
+    let listed: Vec<String> = files.iter().map(|(_, p, _)| p.display().to_string()).collect();
+    Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
+}
+
+/// `<program> completion <shell>`, with `--static` when the installed script is a static one (or
+/// one with no marker, which only a gea writing static scripts left).
+fn regenerate<'a>(program: &'a str, shell: &'a str, installed: Option<&str>) -> Vec<&'a str> {
+    // A script that cannot be read is written as the default kind.
+    let kind =
+        installed.map_or(crate::cmd::completion::Kind::Dynamic, crate::cmd::completion::kind_of);
+    let mut words = vec![program];
+    words.extend(crate::cmd::completion::regenerate_args(shell, kind));
+    words
+}
+
+/// The program a completion script is written with: `gea`, or this executable's path when the
+/// `gea` on `PATH` is another file (or there is none), so the fix writes this version's script.
+pub fn program(exe: Option<&Path>, on_path: Option<&Path>) -> String {
+    match (exe, on_path) {
+        (Some(exe), Some(found)) if same_file(found, exe) => "gea".to_owned(),
+        (Some(exe), _) => exe.to_string_lossy().into_owned(),
+        (None, _) => "gea".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitea_core::config::MapEnv;
+    use gitea_core::context::git::FakeGit;
+
+    fn hosts_file(dir: &Path, text: &str) -> Hosts {
+        let path = dir.join("hosts.toml");
+        std::fs::write(&path, text).unwrap();
+        Hosts::load_at(&path).unwrap()
+    }
+
+    fn local<'a>(env: &'a dyn Env, hosts: Hosts, git: FakeGit, globals: &GlobalOpts) -> Local<'a> {
+        let mut hosts = hosts;
+        let selection = Some(crate::runtime::locate(globals, &mut hosts, &git, env));
+        Local {
+            env,
+            dir: Ok((PathBuf::from("/cfg"), ConfigDirSource::GeaConfigDir)),
+            config: Ok(Config::empty_at(Path::new("/nonexistent/gea-test"))),
+            hosts: Some(Ok(hosts)),
+            hosts_warnings: Vec::new(),
+            selection,
+            git: Box::new(git),
+            unresolved_remote: None,
+        }
+    }
+
+    const ONE: &str =
+        "active = \"forge.test\"\n[[hosts]]\nname = \"forge.test\"\nurl = \"https://forge.test\"\n";
+
+    #[test]
+    fn config_reports_a_parse_error_with_its_line_and_keeps_going() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "pager = \n").unwrap();
+        let env = MapEnv::new();
+        let l = Local {
+            env: &env,
+            dir: Ok((dir.path().to_owned(), ConfigDirSource::GeaConfigDir)),
+            config: Config::load_from_dir(dir.path()),
+            hosts: None,
+            hosts_warnings: Vec::new(),
+            selection: None,
+            git: Box::new(FakeGit::repo()),
+            unresolved_remote: None,
+        };
+        let c = config(&l);
+        assert_eq!(c.status, super::super::check::Status::Failed);
+        assert!(c.detail.contains("line 1"), "{}", c.detail);
+        assert!(c.fix.is_some(), "{c:?}");
+        // The checks after it still run: the host one says why it has nothing to say.
+        assert_eq!(host(&l).status, super::super::check::Status::Skipped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosts_toml_readable_by_others_is_a_warning_with_chmod_fix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(&path, ONE).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let env = MapEnv::new();
+        let mut l =
+            local(&env, Hosts::empty_at(&path), FakeGit::not_a_repo(), &GlobalOpts::default());
+        l.hosts_warnings = hosts.take_warnings().into_iter().map(Error::new).collect();
+        let c = config(&l);
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        let fix = c.fix.expect("a fix").to_string();
+        assert!(fix.starts_with("chmod 600"), "{fix}");
+    }
+
+    #[test]
+    fn two_disagreeing_token_variables_warn_without_showing_either() {
+        let env = MapEnv::new().with("GEA_TOKEN", "secret-one").with("GITEA_TOKEN", "secret-two");
+        let c = environment(&env, None);
+        assert_eq!(c.status, super::super::check::Status::Warning);
+        assert!(c.detail.contains("GEA_TOKEN") && c.detail.contains("GITEA_TOKEN"), "{}", c.detail);
+        assert!(!c.detail.contains("secret"), "{}", c.detail);
+        assert_eq!(c.fix.unwrap().to_string(), "unset GITEA_TOKEN");
+    }
+
+    /// Every problem is reported, with every fix, not only the first.
+    #[test]
+    fn every_environment_problem_is_reported() {
+        let env = MapEnv::new()
+            .with("GEA_TOKEN", "one")
+            .with("GITEA_TOKEN", "two")
+            .with("GEA_ERROR_FORMAT", "yaml");
+        let c = environment(&env, None);
+        assert_eq!(c.status, super::super::check::Status::Warning);
+        assert!(
+            c.detail.contains("differ") && c.detail.contains("neither text nor json"),
+            "{}",
+            c.detail
+        );
+        assert_eq!(c.fix.unwrap().to_string(), "unset GITEA_TOKEN; unset GEA_ERROR_FORMAT");
+    }
+
+    #[test]
+    fn a_proxy_is_named_without_its_password() {
+        let env = MapEnv::new().with("HTTPS_PROXY", "http://user:hunter2@proxy.example:3128");
+        let c = environment(&env, None);
+        assert!(c.detail.contains("proxy.example:3128"), "{}", c.detail);
+        assert!(!c.detail.contains("hunter2"), "{}", c.detail);
+    }
+
+    #[test]
+    fn an_unknown_gea_host_with_no_token_suggests_logging_in() {
+        let env = MapEnv::new().with("GEA_HOST", "other.example");
+        let c = environment(&env, None);
+        assert_eq!(c.status, super::super::check::Status::Warning);
+        assert!(c.fix.unwrap().to_string().contains("auth login --host other.example"));
+    }
+
+    #[test]
+    fn no_host_skips_the_host_checks_but_still_checks_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let hosts = Hosts::empty_at(&dir.path().join("hosts.toml"));
+        let git = FakeGit::not_a_repo().with_version("git version 2.45.1");
+        let l = local(&env, hosts, git, &GlobalOpts::default());
+        let h = host(&l);
+        assert_eq!(h.status, super::super::check::Status::Failed);
+        assert!(h.fix.unwrap().to_string().contains("gea auth login"));
+        assert_eq!(
+            connection(&GlobalOpts::default(), &l).status,
+            super::super::check::Status::Skipped
+        );
+        let g = git_check(&l);
+        assert_eq!(g.status, super::super::check::Status::Ok, "{g:?}");
+    }
+
+    #[test]
+    fn an_unset_header_variable_warns_and_names_only_the_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{ONE}headers = {{ \"X-Proxy-Auth\" = \"$PROXY_SECRET\" }}\n");
+        let env = MapEnv::new();
+        let l = local(
+            &env,
+            hosts_file(dir.path(), &text),
+            FakeGit::not_a_repo(),
+            &GlobalOpts::default(),
+        );
+        let c = connection(&GlobalOpts::default(), &l);
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.detail.to_lowercase().contains("x-proxy-auth"), "{}", c.detail);
+        assert!(c.fix.is_some());
+    }
+
+    #[test]
+    fn a_header_value_never_reaches_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{ONE}headers = {{ \"X-Token\" = \"literal-secret-value\" }}\n");
+        let env = MapEnv::new();
+        let l = local(
+            &env,
+            hosts_file(dir.path(), &text),
+            FakeGit::not_a_repo(),
+            &GlobalOpts::default(),
+        );
+        let c = connection(&GlobalOpts::default(), &l);
+        assert_eq!(c.status, super::super::check::Status::Ok, "{c:?}");
+        assert!(!c.detail.contains("literal-secret-value"), "{}", c.detail);
+    }
+
+    #[test]
+    fn git_without_gea_as_helper_suggests_setup_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::not_a_repo().with_version("git version 2.45.1");
+        let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        let c = git_check(&l);
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.fix.unwrap().to_string().contains("gea auth setup-git --host forge.test"));
+    }
+
+    /// Bug this prevents: a helper entry naming a gea that has since moved or been deleted
+    /// reported as fine, while git fails every push to the instance.
+    #[test]
+    fn a_helper_naming_a_missing_gea_warns_with_setup_git() {
+        let setup = Fix::shell(&["gea", "auth", "setup-git", "--host", "forge.test"]);
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone/gea");
+        let c = helper_check("git version 2.45", "https://forge.test", &gone, setup.clone());
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.detail.contains("gone/gea"), "{}", c.detail);
+        assert_eq!(c.fix, Some(setup.clone()));
+        let exe = std::env::current_exe().unwrap();
+        let c = helper_check("git version 2.45", "https://forge.test", &exe, setup);
+        assert_eq!(c.status, super::super::check::Status::Ok, "{c:?}");
+    }
+
+    fn git_check(l: &Local<'_>) -> Check {
+        git(l.git.as_ref(), l)
+    }
+
+    #[test]
+    fn ssh_remote_on_an_unknown_endpoint_suggests_ssh_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo().with_remote("origin", "git@work-forge:o/r.git");
+        let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        let c = ssh(l.git.as_ref(), &l).expect("an SSH remote is reported");
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        let fix = c.fix.unwrap().to_string();
+        assert!(fix.contains("config set ssh_host work-forge"), "{fix}");
+        assert!(fix.contains("--host forge.test"), "{fix}");
+    }
+
+    /// Bug this prevents: a GitHub upstream beside the instance's origin reported as a problem,
+    /// with a fix that would point the instance's `ssh_host` at github.com.
+    #[test]
+    fn an_ssh_remote_on_another_site_beside_one_that_matches_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@forge.test:o/r.git")
+            .with_remote("upstream", "git@github.com:them/r.git");
+        let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        let c = ssh(l.git.as_ref(), &l).expect("SSH remotes are reported");
+        assert_eq!(c.status, super::super::check::Status::Ok, "{c:?}");
+        assert!(c.detail.contains("\"origin\" reaches forge.test"), "{}", c.detail);
+    }
+
+    /// The unknown remote is the one resolution would use: a warning, naming the matched ones
+    /// too, and no fix that would send the instance's SSH traffic to another site.
+    #[test]
+    fn the_remote_resolution_would_use_warns_and_offers_no_fix_for_another_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@github.com:them/r.git")
+            .with_remote("mirror", "git@forge.test:o/r.git");
+        let mut l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        l.unresolved_remote = Some("origin".to_owned());
+        let c = ssh(l.git.as_ref(), &l).expect("reported");
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.detail.contains("github.com") && c.detail.contains("\"mirror\""), "{}", c.detail);
+        assert!(c.fix.is_none(), "{c:?}");
+    }
+
+    /// An endpoint on a neighbouring name is still reported, but given no fix: it may be the
+    /// instance's, and it may as well be someone else's.
+    #[test]
+    fn a_neighbouring_endpoint_warns_with_no_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo().with_remote("origin", "git@ssh.forge.test:o/r.git");
+        let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        let c = ssh(l.git.as_ref(), &l).expect("reported");
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.fix.is_none(), "{c:?}");
+    }
+
+    #[test]
+    fn an_endpoint_is_the_instances_only_when_it_plausibly_is() {
+        assert!(same_site("forge.test:2222", "forge.test"));
+        assert!(same_site("work-forge", "git.example.org"));
+        assert!(same_site("[::1]:22", "[::1]"));
+        // Not aliases: a machine of their own.
+        assert!(!same_site("localhost", "git.example.org"));
+        assert!(!same_site("[::1]:22", "git.example.org"));
+        assert!(!same_site("[fe80::1]", "git.example.org"));
+        // A shared domain is not enough: a public suffix makes strangers look like neighbours.
+        assert!(!same_site("ssh.example.org", "git.example.org"));
+        assert!(!same_site("evil.co.uk", "forge.co.uk"));
+        assert!(!same_site("github.com", "git.example.org"));
+        assert!(!same_site("ssh.elsewhere.example", "forge.test"));
+    }
+
+    #[test]
+    fn no_ssh_remote_and_https_protocol_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo().with_remote("origin", "https://forge.test/o/r.git");
+        let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        assert!(ssh(l.git.as_ref(), &l).is_none());
+    }
+
+    #[test]
+    fn a_completion_file_from_an_older_version_warns_with_the_regenerate_command() {
+        let path = PathBuf::from("/home/u/.local/share/bash-completion/completions/gea");
+        let old = Some("complete -F _gea gea\n# gea 0.0.1 dynamic completion\n".to_owned());
+        let c = completion(&[("bash".to_owned(), path.clone(), old)], "gea");
+        assert_eq!(c.status, super::super::check::Status::Warning);
+        let fix = c.fix.unwrap().to_string();
+        assert!(fix.contains("gea completion bash >"), "{fix}");
+        let now = Some(format!(
+            "script\n{}\n",
+            crate::cmd::completion::marker(crate::cmd::completion::Kind::Dynamic)
+        ));
+        assert_eq!(
+            completion(&[("bash".to_owned(), path, now)], "gea").status,
+            super::super::check::Status::Ok
+        );
+        assert_eq!(completion(&[], "gea").status, super::super::check::Status::Skipped);
+        let old = || Some("x\n# gea 0.0.1 dynamic completion\n".to_owned());
+        let both = completion(
+            &[
+                ("bash".to_owned(), PathBuf::from("/b/gea"), old()),
+                ("fish".to_owned(), PathBuf::from("/f/gea.fish"), old()),
+            ],
+            "gea",
+        );
+        assert!(
+            both.detail.contains("/b/gea") && both.detail.contains("/f/gea.fish"),
+            "{}",
+            both.detail
+        );
+        assert_eq!(
+            both.fix.unwrap().to_string(),
+            "gea completion bash > /b/gea; gea completion fish > /f/gea.fish"
+        );
+        // PowerShell 5.1 has no `&&`, and its `>` writes UTF-16: the fix pipes to Set-Content.
+        let ps = completion(
+            &[("powershell".to_owned(), PathBuf::from("C:/gea/gea.completion.ps1"), old())],
+            "gea",
+        );
+        assert_eq!(
+            ps.fix.unwrap().to_string(),
+            "gea completion powershell | Set-Content -Encoding utf8 'C:/gea/gea.completion.ps1'"
+        );
+        // No marker: written by a gea that wrote only static scripts, regenerated as one.
+        let unmarked = completion(
+            &[(
+                "bash".to_owned(),
+                PathBuf::from("/b/gea"),
+                Some("complete -F _gea gea\n".to_owned()),
+            )],
+            "gea",
+        );
+        assert_eq!(unmarked.fix.unwrap().to_string(), "gea completion bash --static > /b/gea");
+        let static_old = Some("x\n# gea 0.0.1 static completion\n".to_owned());
+        let c = completion(&[("zsh".to_owned(), PathBuf::from("/f/_gea"), static_old)], "gea");
+        assert_eq!(c.fix.unwrap().to_string(), "gea completion zsh --static > /f/_gea");
+        // A script gea cannot read is its own problem, written again as the default kind.
+        let c = completion(&[("bash".to_owned(), PathBuf::from("/b/gea"), None)], "gea");
+        assert_eq!(c.detail, "cannot read /b/gea");
+        assert_eq!(c.fix.unwrap().to_string(), "gea completion bash > /b/gea");
+        // When `gea` on PATH is another file, the fix runs this one, by its quoted path.
+        let c =
+            completion(&[("bash".to_owned(), PathBuf::from("/b/gea"), None)], "/opt/my gea/gea");
+        assert_eq!(c.fix.unwrap().to_string(), "'/opt/my gea/gea' completion bash > /b/gea");
+    }
+
+    #[test]
+    fn the_completion_fix_runs_this_gea_when_path_has_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        assert_eq!(program(Some(&a), Some(&a)), "gea");
+        assert_eq!(program(Some(&a), Some(&b)), a.to_string_lossy());
+        assert_eq!(program(Some(&a), None), a.to_string_lossy());
+        assert_eq!(program(None, None), "gea");
+    }
+
+    #[test]
+    fn windows_looks_gea_up_with_each_pathext_extension() {
+        assert_eq!(command_names(false, Some(".EXE")), ["gea"]);
+        assert_eq!(command_names(true, Some(".EXE;.CMD")), ["gea.exe", "gea.cmd"]);
+        assert_eq!(command_names(true, None), ["gea.com", "gea.exe", "gea.bat", "gea.cmd"]);
+        assert_eq!(command_names(true, Some(" ")).len(), 4);
+    }
+
+    /// Bug this prevents: a stray non-executable file named `gea` (a download, a note) taken
+    /// for the `gea` a shell would run.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_path_without_the_execute_bit_is_not_gea() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let plain = first.path().join("gea");
+        std::fs::write(&plain, "").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exe = second.path().join("gea");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(find_on_path(Some(path), None), Some(exe));
+        let only_plain = std::env::join_paths([first.path()]).unwrap();
+        assert_eq!(find_on_path(Some(only_plain), None), None);
+    }
+
+    #[test]
+    fn gea_on_path_that_is_another_file_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        assert_eq!(gea(Some(&a), Some(&a)).status, super::super::check::Status::Ok);
+        assert_eq!(gea(Some(&a), Some(&b)).status, super::super::check::Status::Warning);
+        assert_eq!(gea(Some(&a), None).status, super::super::check::Status::Warning);
+    }
+}

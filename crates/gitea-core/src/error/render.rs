@@ -326,6 +326,20 @@ impl Advice {
     }
 }
 
+/// The first runnable command in the "what to do" section [`render`] gives `err`, as text, or
+/// `None` when no step of it is a command (or the error has no such section).
+///
+/// What a report that lists several problems at once (`gea doctor`) offers as each one's fix, so
+/// that it and the failing command it stands in for always say the same thing.
+pub fn first_remedy(err: &Error) -> Option<String> {
+    advise(&err.kind, &err.ctx).todo.iter().find_map(|line| {
+        line.frags.iter().find_map(|f| match f {
+            Frag::Cmd(c) => Some(c.clone()),
+            Frag::Plain(_) | Frag::Url(_) | Frag::Literal(_) => None,
+        })
+    })
+}
+
 /// [`headline`] for `err`, which knows what its kind alone does not: whether a server answered.
 /// A resource `gea` found missing itself, in a list it read, says no HTTP status.
 ///
@@ -415,6 +429,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         NoHostConfigured => "no Gitea host configured".to_owned(),
         UnknownHost { given, .. } => format!("host {given} is not configured"),
         NotAuthenticated { host } => format!("you are not logged in to {host}"),
+        UnknownLogin { host, login, .. } => format!("{host} has no login {login}"),
         WebSessionMissing { host } => format!("no web session for {host}"),
         WebSessionExpired { host } => format!("your web session for {host} has expired"),
         WebLoginFailed { host, .. } => format!("{host} rejected the sign-in"),
@@ -564,6 +579,10 @@ pub fn headline(kind: &ErrorKind) -> String {
             1 => format!("1 workflow run failed for commit {}", sha.short()),
             n => format!("{n} workflow runs failed for commit {}", sha.short()),
         },
+        DoctorFailed { failed, total, .. } => {
+            let checks = if *total == 1 { "check" } else { "checks" };
+            format!("{failed} of {total} {checks} failed")
+        }
         CiPending { sha, pending, .. } => match pending.len() {
             0 | 1 => format!("CI is still running for commit {}", sha.short()),
             n => format!("{n} workflow runs are still running for commit {}", sha.short()),
@@ -1618,6 +1637,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "git.example.org and www.git.example.org are separate hosts.",
             )),
 
+        UnknownLogin { host, login, known } => {
+            let a = a.fact("logins", if known.is_empty() { "none".to_owned() } else { known.join(", ") });
+            a.todo(Line::step(1, here(ctx, Some(host), "auth login", None)).and_text(format!("  (and log in as {login})")))
+                .todo(Line::note("or pick one of the logins above with --login"))
+        }
+
         NotAuthenticated { host } => a
             .fact("host", host)
             .todo(Line::text("this endpoint requires authentication."))
@@ -2015,6 +2040,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             Line::text("replace it with ")
                 .and_cmd(command_with("alias import --clobber", &[file], None, None)),
         ),
+        Warning { fix: WarningFix::RenameAlias { name, to, expansion }, .. } => a
+            .todo(Line::text("save it under another name, then remove this one:"))
+            .todo(Line::step(1, command_with("alias set", &[to, expansion], None, None)))
+            .todo(Line::step(2, command_with("alias delete", &[name], None, None))),
         Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
             // `-` is stdin, which `alias import` takes as its operand, not a flag to put `--`
             // ahead of.
@@ -2681,6 +2710,11 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "no CI result yet returns exit code 8, as pending CI does.",
             ))
         }
+
+        // The report above already carries each failed check's own fix; this only closes the loop.
+        DoctorFailed { rerun, .. } => a
+            .todo(Line::text("each failed check above names its fix."))
+            .todo(Line::step(1, reaching(ctx, rerun)).and_text("  (once they are fixed)")),
 
         // The loop knows what it waited on and how to resume; nothing has failed, so the one
         // remedy is to wait again, from where it stopped.
@@ -3418,6 +3452,7 @@ mod tests {
             NoHostConfigured => "NoHostConfigured",
             UnknownHost { .. } => "UnknownHost",
             NotAuthenticated { .. } => "NotAuthenticated",
+            UnknownLogin { .. } => "UnknownLogin",
             WebSessionMissing { .. } => "WebSessionMissing",
             WebSessionExpired { .. } => "WebSessionExpired",
             WebLoginFailed { .. } => "WebLoginFailed",
@@ -3459,6 +3494,7 @@ mod tests {
             RunFailed { .. } => "RunFailed",
             RunHeadMismatch { .. } => "RunHeadMismatch",
             CiFailed { .. } => "CiFailed",
+            DoctorFailed { .. } => "DoctorFailed",
             CiPending { .. } => "CiPending",
             CiNoRuns { .. } => "CiNoRuns",
             StillPending { .. } => "StillPending",
@@ -3644,6 +3680,11 @@ mod tests {
             NoHostConfigured,
             UnknownHost { given: "codeberg.org".into(), known: vec!["git.example.org".into()] },
             NotAuthenticated { host: "git.example.org".into() },
+            UnknownLogin {
+                host: "git.example.org".into(),
+                login: "bob".into(),
+                known: vec!["perf3ct".into()],
+            },
             WebSessionMissing { host: "git.example.org".into() },
             WebSessionExpired { host: "git.example.org".into() },
             // Both shapes: the server's message is the useful half when there is one, and its
@@ -4113,6 +4154,7 @@ mod tests {
                 remedy: AgitRemedy::Unrecognised,
                 stderr: String::new(),
             },
+            DoctorFailed { failed: 1, total: 11, rerun: command_with("doctor", &[], None, None) },
             UpdateAvailable { current: "0.3.4".into(), latest: "0.3.5".into() },
             Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")),
             TargetsFailed {
@@ -4159,6 +4201,7 @@ mod tests {
             LogOut(_) => "LogOut",
             RemoveCredentialsOrEntry { .. } => "RemoveCredentialsOrEntry",
             ReplaceAlias { .. } => "ReplaceAlias",
+            RenameAlias { .. } => "RenameAlias",
             CorrectAlias { .. } => "CorrectAlias",
             LogInAs { .. } => "LogInAs",
             SavedAs { .. } => "SavedAs",
@@ -4193,6 +4236,11 @@ mod tests {
                 ],
             },
             ReplaceAlias { file: "my aliases.toml".into() },
+            RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
             CorrectAlias { name: "co".into(), file: "-".into() },
             LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
@@ -4220,7 +4268,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 16, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -4553,6 +4601,15 @@ mod tests {
             WarningFix::ReplaceAlias { file: "-".into() },
             "  stdin is read once: save the same input to a file, then replace it with\n  \
              gea alias import --clobber aliases.toml",
+        );
+        ends(
+            WarningFix::RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
+            "  save it under another name, then remove this one:\n  \
+             1. gea alias set doctor-alias 'pr list'\n  2. gea alias delete doctor",
         );
         ends(
             WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },

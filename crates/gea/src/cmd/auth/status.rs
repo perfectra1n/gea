@@ -317,7 +317,7 @@ async fn check_all(pending: Vec<Pending>) -> Vec<Row> {
                 check,
             } = p;
             let outcome = match check {
-                Ok(client) => common::whoami(&client).await.map(|u| u.is_admin),
+                Ok(client) => super::probe::account(&client).await.map(|p| p.is_admin),
                 Err(e) => Err(e),
             };
             Row {

@@ -997,11 +997,13 @@ fn issues_and_prs_join_and_leave_boards_by_title() {
     cover!(porcelain: ["issue create", "issue edit", "pr create", "pr edit"]);
     let repo = TestRepo::create_initialized(inst, "boardflags");
     enable_projects(&repo);
+    // A title no other test uses: `-p` also looks at the owner's boards, and
+    // `drive_project_lifecycle` makes a "Roadmap" one for the test user while this runs.
     let slug = repo.slug();
-    inst.gea(["project", "create", "Roadmap", "--from-template", "basic-kanban", "-R", &slug])
-        .assert_ok("gea project create Roadmap");
+    inst.gea(["project", "create", "Flags-board", "--from-template", "basic-kanban", "-R", &slug])
+        .assert_ok("gea project create Flags-board");
     let on_board = |n: i64| -> Option<String> {
-        cards_by_column(inst, &repo, "Roadmap")
+        cards_by_column(inst, &repo, "Flags-board")
             .into_iter()
             .find(|(_, cards)| cards.contains(&n))
             .map(|(column, _)| column)
@@ -1009,19 +1011,29 @@ fn issues_and_prs_join_and_leave_boards_by_title() {
 
     let issue = inst
         .gea([
-            "issue", "create", "--title", "planned", "-b", "", "-p", "Roadmap", "-R", &slug,
-            "--json", "number",
+            "issue",
+            "create",
+            "--title",
+            "planned",
+            "-b",
+            "",
+            "-p",
+            "Flags-board",
+            "-R",
+            &slug,
+            "--json",
+            "number",
         ])
-        .assert_ok("gea issue create -p Roadmap")
+        .assert_ok("gea issue create -p Flags-board")
         .json()["number"]
         .as_i64()
         .expect("a number");
     assert!(on_board(issue).is_some(), "the new issue is not on the board");
 
-    inst.gea(["issue", "edit", &issue.to_string(), "--remove-project", "Roadmap", "-R", &slug])
+    inst.gea(["issue", "edit", &issue.to_string(), "--remove-project", "Flags-board", "-R", &slug])
         .assert_ok("gea issue edit --remove-project");
     assert_eq!(on_board(issue), None, "the issue is still on the board");
-    inst.gea(["issue", "edit", &issue.to_string(), "--add-project", "Roadmap", "-R", &slug])
+    inst.gea(["issue", "edit", &issue.to_string(), "--add-project", "Flags-board", "-R", &slug])
         .assert_ok("gea issue edit --add-project");
     assert!(on_board(issue).is_some(), "--add-project did not put it back");
 
@@ -1033,18 +1045,32 @@ fn issues_and_prs_join_and_leave_boards_by_title() {
     assert!((200..300).contains(&code), "{body}");
     let pr = inst
         .gea([
-            "pr", "create", "--title", "boarded", "-b", "", "-H", "boarded", "-B", "main", "-p",
-            "Roadmap", "-R", &slug, "--json", "number",
+            "pr",
+            "create",
+            "--title",
+            "boarded",
+            "-b",
+            "",
+            "-H",
+            "boarded",
+            "-B",
+            "main",
+            "-p",
+            "Flags-board",
+            "-R",
+            &slug,
+            "--json",
+            "number",
         ])
-        .assert_ok("gea pr create -p Roadmap")
+        .assert_ok("gea pr create -p Flags-board")
         .json()["number"]
         .as_i64()
         .expect("a number");
     assert!(on_board(pr).is_some(), "the new pull request is not on the board");
-    inst.gea(["pr", "edit", &pr.to_string(), "--remove-project", "Roadmap", "-R", &slug])
+    inst.gea(["pr", "edit", &pr.to_string(), "--remove-project", "Flags-board", "-R", &slug])
         .assert_ok("gea pr edit --remove-project");
     assert_eq!(on_board(pr), None);
-    inst.gea(["pr", "edit", &pr.to_string(), "--add-project", "Roadmap", "-R", &slug])
+    inst.gea(["pr", "edit", &pr.to_string(), "--add-project", "Flags-board", "-R", &slug])
         .assert_ok("gea pr edit --add-project");
     assert!(on_board(pr).is_some(), "pr edit --add-project did not put it on the board");
 

@@ -254,6 +254,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         NoHostConfigured
         | UnknownHost { .. }
         | NotAuthenticated { .. }
+        | UnknownLogin { .. }
         | WebSessionMissing { .. }
         | WebSessionExpired { .. }
         | WebLoginFailed { .. }
@@ -285,6 +286,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         | RunFailed { .. }
         | RunHeadMismatch { .. }
         | CiFailed { .. }
+        | DoctorFailed { .. }
         | CiPending { .. }
         | CiNoRuns { .. }
         | StillPending { .. }
