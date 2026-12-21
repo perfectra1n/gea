@@ -144,6 +144,9 @@ fn track(
     branch: &str,
 ) -> Result<()> {
     let index = pr.number.get();
+    // Found again by `pr clean`, `pr merge -d` and `pr list --local` whatever it is named and
+    // tracks (`pr/N` tracking a `develop` that is the default branch).
+    super::cleanup::record_checkout(git, branch, slug, pr.number)?;
     if common::head_in_repo(slug, pr) {
         let head = pr.head.as_ref().map(|h| h.r#ref.clone()).unwrap_or_default();
         if !head.is_empty() {

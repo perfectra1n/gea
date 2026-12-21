@@ -470,6 +470,32 @@ mod tests {
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing was deleted");
     }
 
+    /// Bug this prevents: git-flow's `develop` → `main`, checked out as `pr/7` (a head named
+    /// like the default branch is never the local branch's name) and tracking `develop`, never
+    /// found again: by name it is not `develop`, and by commit a branch tracking the default
+    /// branch is refused. `pr checkout` records the pull request on the branch it makes, and
+    /// that record is matched first.
+    #[tokio::test]
+    async fn a_branch_checkout_recorded_for_the_pull_request_is_found() {
+        let mut flow = found("o/r", "closed");
+        if let Some(head) = flow.pr.head.as_mut() {
+            head.r#ref = "develop".to_owned();
+        }
+        if let Some(base) = flow.pr.base.as_mut() {
+            base.repo =
+                Some(Repository { default_branch: "develop".to_owned(), ..Repository::default() });
+        }
+        let git = merged_checkout()
+            .with_tracking_branch("pr/7", HEAD, "origin", "develop")
+            .with_rev("refs/heads/pr/7")
+            .with_ancestor("refs/heads/pr/7", HEAD);
+        cleanup::record_checkout(&git, "pr/7", &flow.slug, flow.pr.number).unwrap();
+        assert_eq!(cleanup::find_local(&git, &flow, Match::HeadSha).as_deref(), Some("pr/7"));
+        assert_eq!(cleanup::find_local(&git, &flow, Match::Name).as_deref(), Some("pr/7"));
+        clean(&git, &server(), &flow, Match::HeadSha).await.unwrap();
+        assert!(deleted(&git, "pr/7"), "{:?}", git.command_lines());
+    }
+
     #[tokio::test]
     async fn clean_finds_the_branch_by_head_sha_even_when_renamed() {
         let git = merged_checkout()

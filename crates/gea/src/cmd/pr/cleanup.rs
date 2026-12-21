@@ -90,12 +90,61 @@ pub fn protected(branch: &LocalBranch, pr: &PullRequest) -> bool {
         || branch.upstream.as_deref().is_some_and(|up| protected_name(up, pr))
 }
 
+/// The key `pr checkout` records on the branch it makes for a pull request:
+/// `branch.<name>.gea-pr = owner/name#N`.
+const KEY_PR: &str = "gea-pr";
+
+/// Record on `branch` that `pr checkout` made it for `slug`'s #`number`, so it is found again
+/// whatever it is named (`pr/N`) and whatever it tracks (a head named like the default branch).
+pub fn record_checkout(
+    git: &dyn GitCtx,
+    branch: &str,
+    slug: &RepoSlug,
+    number: IssueIndex,
+) -> Result<()> {
+    git.config_set_local(&format!("branch.{branch}.{KEY_PR}"), &format!("{slug}#{number}"))
+}
+
+/// Every local branch's recorded pull request ([`record_checkout`]): `(branch, repository,
+/// number)`.
+pub fn recorded_checkouts(git: &dyn GitCtx) -> Vec<(String, RepoSlug, i64)> {
+    let pattern = format!(r"^branch\..*\.{KEY_PR}$");
+    git.config_get_regexp(&pattern)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let name = key.strip_prefix("branch.")?.strip_suffix(&format!(".{KEY_PR}"))?;
+            let (repo, number) = value.rsplit_once('#')?;
+            Some((name.to_owned(), repo.parse().ok()?, number.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The local branch `pr checkout` recorded for this pull request, if it still exists and is not
+/// the base or default branch itself.
+fn recorded_for(git: &dyn GitCtx, found: &common::Found) -> Option<String> {
+    let pr = &found.pr;
+    recorded_checkouts(git)
+        .into_iter()
+        .filter(|(_, repo, n)| repo.same_repo(&found.slug) && *n == pr.number.get())
+        .map(|(name, _, _)| name)
+        .find(|name| {
+            !protected_name(name, pr)
+                && git.rev_exists(&format!("refs/heads/{name}")).unwrap_or(false)
+        })
+}
+
 /// The local branch the pull request's head would have under `by`, if one exists.
 ///
-/// The name comes first: the branch named after a head in this repository. Only failing that,
+/// The branch `pr checkout` recorded for it ([`record_checkout`]) comes first; then the branch
+/// named after a head in this repository. Only failing that,
 /// under [`Match::HeadSha`], a branch whose tip is the head commit, never the base or default
 /// branch ([`protected`]).
 pub fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<String> {
+    // The branch `pr checkout` made for it, recorded so: whatever its name or upstream.
+    if let Some(name) = recorded_for(git, found) {
+        return Some(name);
+    }
     let pr = &found.pr;
     let head = pr.head.as_ref()?;
     // Only a head branch in this repository has a local namesake worth pruning by name. For a
@@ -139,7 +188,9 @@ pub async fn claimed_elsewhere(
     let (Some(name), Some(head)) = (find_local(git, found, by), pr.head.as_ref()) else {
         return Ok(None);
     };
-    if common::head_in_repo(&found.slug, pr) && head.r#ref == name {
+    if (common::head_in_repo(&found.slug, pr) && head.r#ref == name)
+        || recorded_for(git, found).as_deref() == Some(name.as_str())
+    {
         return Ok(None);
     }
     let n = pr.number;

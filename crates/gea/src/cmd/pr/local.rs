@@ -88,10 +88,19 @@ pub async fn rows(
     let limit = limit.unwrap_or(total);
     let current = git.current_branch().ok().flatten();
     let prs = pull_requests(api, slug).await?;
+    // A branch `pr checkout` made records its pull request: that is its match, whatever it is
+    // named or tracks.
+    let recorded = super::cleanup::recorded_checkouts(git);
+    let recorded_pr = |b: &LocalBranch| {
+        recorded
+            .iter()
+            .find(|(name, repo, _)| *name == b.name && repo.same_repo(slug))
+            .and_then(|(_, _, n)| prs.iter().find(|pr| pr.number.get() == *n))
+    };
     let mut rows: Vec<LocalRow> = branches
         .iter()
         .take(limit)
-        .map(|b| row(b, current.as_deref(), matching(slug, b, &prs)))
+        .map(|b| row(b, current.as_deref(), recorded_pr(b).or_else(|| matching(slug, b, &prs))))
         .collect();
     let checks: Vec<Result<Option<&'static str>>> =
         futures::stream::iter(rows.iter().map(|r| async move {
@@ -399,6 +408,41 @@ mod tests {
 
     fn git_in_o_r() -> FakeGit {
         git().with_remote("origin", "https://forge.test/o/r.git")
+    }
+
+    /// Bug this prevents: `pr/10`, which `pr checkout` made for git-flow's `develop` → `main`
+    /// and which tracks `develop`, listed with no pull request: not named after it, and moved
+    /// past its head. The pull request recorded on it is its match.
+    #[tokio::test]
+    async fn a_branch_checkout_recorded_shows_its_pull_request() {
+        let open = r#"[{"number":10,"title":"flow","state":"open",
+            "head":{"ref":"develop","sha":"8888888888888888888888888888888888888888","repo":{"full_name":"o/r"}},
+            "base":{"ref":"main","repo":{"full_name":"o/r","default_branch":"develop"}}}]"#;
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| {
+                testing::paged(c, if c.query_param("state") == Some("open") { open } else { "[]" })
+            },
+        ));
+        let git = FakeGit::repo().with_branch("main").with_tracking_branch(
+            "pr/10",
+            "9999999999999999999999999999999999999999",
+            "origin",
+            "develop",
+        );
+        super::super::cleanup::record_checkout(
+            &git,
+            "pr/10",
+            &RepoSlug::new("o", "r"),
+            gitea_core::types::ids::IssueIndex::new(10),
+        )
+        .unwrap();
+        let api = testing::api(fake);
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        assert_eq!(listed.rows[0].branch, "pr/10");
+        assert_eq!(listed.rows[0].number, Some(10));
     }
 
     /// A clone with 35 branches, none with a pull request.
