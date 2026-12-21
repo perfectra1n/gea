@@ -145,7 +145,13 @@ pub async fn run_submit(
     };
 
     let wants_words = needs_body(&event) && review.comments_count == 0;
-    let body = match args.body.read(rt, "", Ext::Markdown)? {
+    let read = args.body.read(rt, "", Ext::Markdown)?;
+    let read = if wants_words {
+        super::needed_words(read, super::flagged(&args.body), "review body")?
+    } else {
+        read
+    };
+    let body = match read {
         Some(b) => b,
         None if !wants_words => String::new(),
         None if support::can_prompt(rt) => {
@@ -255,9 +261,8 @@ pub async fn run_dismiss(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let from_editor =
-        args.reason.editor && args.reason.body.is_none() && args.reason.body_file.is_none();
-    let message = match reason_or_cancel(args.reason.read(rt, "", Ext::Markdown)?, from_editor)? {
+    let read = args.reason.read(rt, "", Ext::Markdown)?;
+    let message = match super::needed_words(read, super::flagged(&args.reason), "reason")? {
         Some(m) => m,
         None if support::can_prompt(rt) => {
             interact::ask(Needed::Flag("--body"), "Reason for dismissing", None)?
@@ -289,17 +294,6 @@ pub async fn run_dismiss(
     }
     support::note(rt.term(), &format!("Dismissed review {} on #{}", args.review, found.pr.number));
     Ok(())
-}
-
-/// The dismissal's reason as given: `None` when there is none to send yet (to be asked for), and
-/// cancelled when it came `from_editor` emptied, which is how an editor says "never mind", as
-/// `review submit -e` and `pr merge -e` read it.
-fn reason_or_cancel(read: Option<String>, from_editor: bool) -> Result<Option<String>> {
-    match read {
-        Some(m) if !m.trim().is_empty() => Ok(Some(m)),
-        Some(_) if from_editor => Err(Error::new(ErrorKind::Cancelled)),
-        Some(_) | None => Ok(None),
-    }
 }
 
 pub async fn run_undismiss(
@@ -425,6 +419,22 @@ mod tests {
         );
     }
 
+    /// An empty `-b` on a submit that needs words is a usage error, not a cancel; so is one on a
+    /// dismissal, which always needs a reason.
+    #[test]
+    fn an_empty_body_flag_on_submit_or_dismiss_is_a_usage_error() {
+        let bare = r#"[{"id":9,"state":"PENDING","user":{"login":"Me"}}]"#;
+        let f = fake(bare);
+        let e = run(&["pr", "review", "submit", "42", "-c", "-b", ""], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        assert!(e.to_string().contains("-b/--body"), "{e}");
+        let f = fake(MINE);
+        let e =
+            run(&["pr", "review", "dismiss", "42", "--review", "9", "-b", " "], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        assert!(e.to_string().contains("-b/--body"), "{e}");
+    }
+
     #[test]
     fn submit_with_two_pending_lists_both_ids() {
         let two = r#"[{"id":8,"state":"PENDING","user":{"login":"me"}},{"id":9,"state":"PENDING","user":{"login":"me"}}]"#;
@@ -482,15 +492,14 @@ mod tests {
     #[test]
     fn an_emptied_editor_cancels_a_dismissal() {
         use gitea_core::error::ErrorKind;
-        let e = super::reason_or_cancel(Some("  \n".to_owned()), true).unwrap_err();
+        let words = super::super::needed_words;
+        let e = words(Some("  \n".to_owned()), false, "reason").unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::Cancelled), "{e:?}");
-        assert_eq!(
-            super::reason_or_cancel(Some("why".to_owned()), true).unwrap().as_deref(),
-            Some("why")
-        );
-        // An empty -b is not an editor saying "never mind": the reason is still asked for.
-        assert_eq!(super::reason_or_cancel(Some(String::new()), false).unwrap(), None);
-        assert_eq!(super::reason_or_cancel(None, false).unwrap(), None);
+        assert_eq!(words(Some("why".to_owned()), false, "reason").unwrap().as_deref(), Some("why"));
+        // An empty -b or -F is not an editor saying "never mind": it is a usage error.
+        let e = words(Some(String::new()), true, "reason").unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(words(None, false, "reason").unwrap(), None);
     }
 
     #[test]

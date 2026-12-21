@@ -181,6 +181,30 @@ pub(crate) fn needs_body(event: &ReviewStateType) -> bool {
     )
 }
 
+/// Text that must have words (a review body that needs one, a dismissal's reason), as `-b`,
+/// `-F` or `-e` gave it: `Ok(Some)` with words, `Ok(None)` when none of them was given (to be
+/// asked for). Empty from `-b` or `-F` (`flagged`) is a usage error naming the three ways to give
+/// it; empty from the editor is "never mind", [`ErrorKind::Cancelled`], as an emptied prompt is.
+pub(crate) fn needed_words(
+    read: Option<String>,
+    flagged: bool,
+    what: &str,
+) -> Result<Option<String>> {
+    match read {
+        Some(text) if !text.trim().is_empty() => Ok(Some(text)),
+        Some(_) if flagged => Err(gitea_core::error::usage(format!(
+            "the {what} is empty; give it with -b/--body, -F/--body-file or -e/--editor"
+        ))),
+        Some(_) => Err(gitea_core::Error::new(gitea_core::error::ErrorKind::Cancelled)),
+        None => Ok(None),
+    }
+}
+
+/// Whether `-b` or `-F` was given, which an editor session does not override.
+pub(crate) fn flagged(body: &crate::cmd::support::BodyOpts) -> bool {
+    body.body.is_some() || body.body_file.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

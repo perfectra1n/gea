@@ -279,7 +279,13 @@ async fn send(
 fn body(rt: &Runtime, args: &Args, event: &ReviewStateType, no_comments: bool) -> Result<String> {
     let needs_body = needs_body(event) && no_comments;
     // The whole buffer: a review has no title for an editor's first line to become.
-    let body = match args.body.read(rt, "", Ext::Markdown)? {
+    let read = args.body.read(rt, "", Ext::Markdown)?;
+    let read = if needs_body {
+        super::needed_words(read, super::flagged(&args.body), "review body")?
+    } else {
+        read
+    };
+    let body = match read {
         Some(b) => b,
         None if !needs_body => String::new(),
         None if support::can_prompt(rt) => {
@@ -633,6 +639,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--body"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: `-b ''` (or an empty `-F` file) on a review that needs words read as
+    /// "never mind" and exiting as cancelled. Only an emptied editor or prompt cancels; an empty
+    /// flag is a usage error naming the ways to give the body.
+    #[test]
+    fn an_empty_body_flag_is_a_usage_error_not_a_cancel() {
+        let fake = fake();
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-c", "-b", "  "],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        let said = e.to_string();
+        assert!(said.contains("-b") && said.contains("-F") && said.contains("-e"), "{said}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
