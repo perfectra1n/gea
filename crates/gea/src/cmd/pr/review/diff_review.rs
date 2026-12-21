@@ -47,6 +47,8 @@ pub enum Mangled {
     Missing { line: usize },
     /// A comment above every line it could be about (a file header, a hunk header).
     Unanchored { line: usize },
+    /// A `###` line that is not one of the comments already on the pull request gea showed.
+    Stray { line: usize },
 }
 
 impl fmt::Display for Mangled {
@@ -64,6 +66,11 @@ impl fmt::Display for Mangled {
                 f,
                 "the comment on line {line} is not under a line of a file's changes (a +, - or \
                  context line)"
+            ),
+            Self::Stray { line } => write!(
+                f,
+                "line {line} starts with \"###\", which marks a comment already on the pull \
+                 request, but it is not one; write a comment as lines starting with \"# \""
             ),
         }
     }
@@ -187,9 +194,17 @@ fn is_on(comment: &PullReviewComment, anchor: &Anchor) -> bool {
     }
 }
 
-/// The comments added in `edited`, which [`annotate`] built from `diff`.
-pub fn parse(diff: &str, edited: &str) -> Result<Vec<LineComment>, Mangled> {
+/// The comments added in `edited`, which [`annotate`] built from `diff` as `shown`.
+///
+/// A `###` line is skipped only when `shown` has it (a comment already on the pull request);
+/// any other is refused ([`Mangled::Stray`]) rather than dropped without a word.
+pub fn parse(diff: &str, shown: &str, edited: &str) -> Result<Vec<LineComment>, Mangled> {
     let want = lines_of(diff);
+    let existing: std::collections::BTreeSet<&str> = shown
+        .lines()
+        .map(|l| l.trim_end_matches('\r').trim_end())
+        .filter(|l| l.starts_with("###"))
+        .collect();
     let mut next = 0;
     let mut out = Vec::new();
     // The comment being written: its anchor and its lines so far.
@@ -200,7 +215,10 @@ pub fn parse(diff: &str, edited: &str) -> Result<Vec<LineComment>, Mangled> {
         last = n;
         let line = line.trim_end_matches('\r');
         if line.starts_with("###") {
-            continue;
+            if existing.contains(line.trim_end()) {
+                continue;
+            }
+            return Err(Mangled::Stray { line: n });
         }
         if let Some(text) = line.strip_prefix('#') {
             if next == 0 {
@@ -226,7 +244,9 @@ pub fn parse(diff: &str, edited: &str) -> Result<Vec<LineComment>, Mangled> {
         }
     }
     close(&mut open, &mut out);
-    if next < want.len() {
+    // Whitespace-only diff lines at the very end (a blank context line) are what an editor
+    // trims with the buffer's trailing whitespace: not missing.
+    if want[next.min(want.len())..].iter().any(|l| !l.text.trim().is_empty()) {
         return Err(Mangled::Missing { line: last + 1 });
     }
     Ok(out)
@@ -301,7 +321,7 @@ deleted file mode 100644
         edited = edited.replace(" keep two\n", " keep two\n# on context\n");
         edited = edited.replace("-bye\n", "-bye\n# why delete?\n");
         assert_eq!(
-            parse(DIFF, &edited).unwrap(),
+            parse(DIFF, &seed(), &edited).unwrap(),
             [
                 c("src/a.rs", 11, Side::Old, "on the old line"),
                 c("src/a.rs", 11, Side::New, "on the new line"),
@@ -331,7 +351,7 @@ diff --git a/f b/f
             "-old\n\\ No newline at end of file\n# about old\n",
             1,
         );
-        let got = parse(diff, &edited).unwrap();
+        let got = parse(diff, diff, &edited).unwrap();
         let at: Vec<(i64, Side)> = got.iter().map(|c| (c.line, c.side)).collect();
         assert_eq!(at, [(1, Side::Old), (1, Side::New)], "{got:?}");
     }
@@ -340,7 +360,7 @@ diff --git a/f b/f
     fn multi_line_comments_join_and_hash_alone_is_blank() {
         let edited = with_after(" keep one", &["# first", "#", "# third", "#second-style"]);
         assert_eq!(
-            parse(DIFF, &edited).unwrap(),
+            parse(DIFF, &seed(), &edited).unwrap(),
             [c("src/a.rs", 10, Side::New, "first\n\nthird\nsecond-style")]
         );
     }
@@ -357,7 +377,7 @@ diff --git a/f b/f
         let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, &[existing]);
         assert!(seed.contains("+new line\n### bob: already said\n### twice\n"), "{seed}");
         assert!(seed.starts_with("# Reviewing o/r#42\n"), "{seed}");
-        assert_eq!(parse(DIFF, &seed).unwrap(), []);
+        assert_eq!(parse(DIFF, &seed, &seed).unwrap(), []);
     }
 
     #[test]
@@ -366,29 +386,58 @@ diff --git a/f b/f
         let help = seed.lines().take_while(|l| l.starts_with('#')).count();
         let edited = seed.replace("+new line", "+newer line");
         // `+new line` is the 8th line of the diff.
-        assert_eq!(parse(DIFF, &edited), Err(Mangled::Changed { line: help + 8 }));
+        assert_eq!(parse(DIFF, &seed, &edited), Err(Mangled::Changed { line: help + 8 }));
         let removed = seed.replace(" keep two\n", "");
-        assert!(matches!(parse(DIFF, &removed), Err(Mangled::Changed { .. })));
+        assert!(matches!(parse(DIFF, &seed, &removed), Err(Mangled::Changed { .. })));
         let cut = seed.replace("-bye\n", "");
-        assert!(matches!(parse(DIFF, &cut), Err(Mangled::Missing { .. })));
+        assert!(matches!(parse(DIFF, &seed, &cut), Err(Mangled::Missing { .. })));
         let header = with_after("@@ -10,4 +10,4 @@ fn main() {", &["# on a header"]);
-        assert!(matches!(parse(DIFF, &header), Err(Mangled::Unanchored { .. })));
+        assert!(matches!(parse(DIFF, &seed, &header), Err(Mangled::Unanchored { .. })));
     }
 
     #[test]
     fn crlf_editors_parse_the_same() {
         let lf = with_after("+new line", &["# nit", "# more"]);
         let crlf = lf.replace('\n', "\r\n");
-        assert_eq!(parse(DIFF, &crlf).unwrap(), parse(DIFF, &lf).unwrap());
-        assert_eq!(parse(DIFF, &crlf).unwrap(), [c("src/a.rs", 11, Side::New, "nit\nmore")]);
+        assert_eq!(parse(DIFF, &seed(), &crlf).unwrap(), parse(DIFF, &seed(), &lf).unwrap());
+        assert_eq!(
+            parse(DIFF, &seed(), &crlf).unwrap(),
+            [c("src/a.rs", 11, Side::New, "nit\nmore")]
+        );
     }
 
     #[test]
     fn no_comments_parses_to_empty() {
-        assert_eq!(parse(DIFF, &seed()).unwrap(), []);
+        assert_eq!(parse(DIFF, &seed(), &seed()).unwrap(), []);
         // An editor that strips trailing whitespace and adds a final blank line changes nothing.
         let tidied: String = seed().lines().map(|l| format!("{}\n", l.trim_end())).collect();
-        assert_eq!(parse(DIFF, &format!("{tidied}\n")).unwrap(), []);
+        assert_eq!(parse(DIFF, &seed(), &format!("{tidied}\n")).unwrap(), []);
+    }
+
+    /// Bug this prevents: a diff ending in a blank context line (` `), which an editor strips
+    /// with the buffer's trailing whitespace, refused as cut short. Whitespace-only diff lines
+    /// missing at the very end are not a change.
+    #[test]
+    fn trailing_blank_diff_lines_an_editor_trimmed_are_present() {
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n-a\n+b\n \n \n";
+        let edited = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n-a\n+b\n# nit\n";
+        assert_eq!(parse(diff, diff, edited).unwrap(), [c("f", 1, Side::New, "nit")]);
+        // A line with words in it is still missed.
+        let cut = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n-a\n";
+        assert!(matches!(parse(diff, diff, cut), Err(Mangled::Missing { .. })));
+    }
+
+    /// Bug this prevents: a `###` line the reviewer wrote (a Markdown heading, say) dropped
+    /// without a word, as if it were a comment already on the pull request. Only the `###` lines
+    /// gea showed are skipped; another is refused, naming its line, and nothing is sent.
+    #[test]
+    fn a_hash_hash_hash_line_gea_did_not_show_is_refused() {
+        let seed = seed();
+        let help = seed.lines().take_while(|l| l.starts_with('#')).count();
+        let edited = with_after("+new line", &["### Heading", "# body"]);
+        assert_eq!(parse(DIFF, &seed, &edited), Err(Mangled::Stray { line: help + 9 }));
+        let said = Mangled::Stray { line: 3 }.to_string();
+        assert!(said.contains("line 3") && said.contains("\"# \""), "{said}");
     }
 
     #[test]

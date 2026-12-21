@@ -380,7 +380,7 @@ async fn comments_on_diff(
         .collect();
     let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
     let edited = editor.edit(&seed, Ext::Diff)?;
-    match diff_review::parse(&diff, &edited) {
+    match diff_review::parse(&diff, &seed, &edited) {
         Ok(comments) => Ok(Edited { comments, text: edited, commit }),
         Err(refused) => {
             let kept = match keep(&edited) {
