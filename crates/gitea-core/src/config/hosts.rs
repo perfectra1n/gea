@@ -1267,7 +1267,12 @@ impl Hosts {
         let key = entry.name.clone();
         // The token must be for this host: one the environment issued for another instance
         // leaves this one "not configured", rather than adopted to be sent nothing.
-        if !super::secrets::EnvStore::new(env).serves(&key, self) {
+        let typed = flag.is_some().then(|| key.clone());
+        let store = super::secrets::EnvStore::new(env).typed_host(typed);
+        let served = store.check(&key, self, super::secrets::Slot::Api).is_some();
+        // Said, not swallowed: the host is then "not configured", and this is why.
+        self.warnings.extend(store.take_warnings());
+        if !served {
             return Ok(None);
         }
         // The login is unknown until we ask the API; the token carries its own identity.

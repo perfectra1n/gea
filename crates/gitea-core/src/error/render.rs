@@ -2084,6 +2084,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             Line::text("only the shell that set it can clear it: ")
                 .and_cmd(format!("unset {}", vars.join(" "))),
         ),
+        Warning { fix: WarningFix::NameTheInstance { var, host }, .. } => a.todo(
+            Line::text(format!("to send ${var} to {host}, name that instance for it: "))
+                .and_cmd(format!("export GEA_HOST={host}")),
+        ),
         Warning { fix: WarningFix::SetOneOf { var, values }, .. } => a.todo(
             Line::text("set it to one of the values gea reads: ")
                 .and_cmd(format!("export {var}=<{}>", values.join("|"))),
@@ -4233,6 +4237,7 @@ mod tests {
             SetAgain { .. } => "SetAgain",
             SetCertFirst { .. } => "SetCertFirst",
             NotConfigurable { .. } => "NotConfigurable",
+            NameTheInstance { .. } => "NameTheInstance",
         }
     }
 
@@ -4279,6 +4284,7 @@ mod tests {
                 header: "x-proxy".into(),
                 host: "git.example.org".into(),
             },
+            NameTheInstance { var: "GEA_TOKEN".into(), host: "git.example.org".into() },
         ]
     }
 
@@ -4288,7 +4294,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 16, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 17, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -4677,6 +4683,11 @@ mod tests {
                 values: vec!["keyring".into(), "file".into()],
             },
             "  set it to one of the values gea reads: export GEA_CREDENTIAL_STORE=<keyring|file>",
+        );
+        ends(
+            WarningFix::NameTheInstance { var: "GEA_TOKEN".into(), host: "git.example.org".into() },
+            "  to send $GEA_TOKEN to git.example.org, name that instance for it: \
+             export GEA_HOST=git.example.org",
         );
         ends(
             WarningFix::UpgradeOrDelete { path: PathBuf::from("/home/u/config.toml") },

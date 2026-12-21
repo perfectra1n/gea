@@ -189,8 +189,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         keys
     } else {
-        let key =
-            crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+        let key = common::resolve_host(globals, &mut setup)?;
         if setup.hosts.get(&key).is_some_and(active_login_signs) {
             return Err(support::usage(format!(
                 "the active login on {key} signs requests with an SSH key, and git over HTTPS \

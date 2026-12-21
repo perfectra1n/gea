@@ -29,11 +29,10 @@ or recordings. Piped output has no trailing newline.
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    let key = common::resolve_host(globals, &mut setup)?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
 
-    let mut creds = setup.credentials(Some(&key));
+    let mut creds = setup.credentials(Some(&key)).typed_host(common::typed_host(globals, &key));
     let token = creds.token(&mut setup.hosts, &key, &login)?;
     for kind in creds.take_warnings() {
         common::warn(&gitea_core::Error::new(kind));

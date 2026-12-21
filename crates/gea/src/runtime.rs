@@ -318,12 +318,25 @@ impl Runtime {
         let env: &'static dyn Env = SYS_ENV;
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
-        let warnings = hosts.take_warnings().into_iter().map(Error::new).collect();
         // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let selection = locate(globals, &mut hosts, &resolver, env)?;
+        let located = locate(globals, &mut hosts, &resolver, env);
+        // Taken after resolution, which adds its own (an environment token held back from a
+        // `--host` it is not for), and said even when resolution fails: they are often why.
+        let warnings: Vec<Error> = hosts.take_warnings().into_iter().map(Error::new).collect();
+        let selection = match located {
+            Ok(selection) => selection,
+            Err(e) => {
+                if !crate::session::inspecting() {
+                    for w in &warnings {
+                        exit::warn(w, exit::color());
+                    }
+                }
+                return Err(e);
+            }
+        };
         Ok(Staged { config, hosts, selection, warnings, resolver })
     }
 
@@ -362,9 +375,12 @@ impl Runtime {
             None => hosts.resolve_login(&host, None).ok(),
         };
 
+        // The host typed with `--host`, which the user's own environment token follows.
+        let typed = globals.host.is_some().then(|| host.clone());
         let mut creds = gitea_core::config::Credentials::new(env)
             .with_preference(config.credential_store(Some(host.as_str())))
-            .record_store(crate::session::withholding_log().is_none());
+            .record_store(crate::session::withholding_log().is_none())
+            .typed_host(typed.clone());
         let token = match &login {
             Some(l) => creds.token(&mut hosts, &host, l)?,
             // With no login recorded there is nothing in the keyring or in `hosts.toml` to
@@ -372,7 +388,7 @@ impl Runtime {
             // command that needs no credential. An environment token is not login-scoped, so
             // ask only for that.
             None => {
-                let store = EnvStore::new(env);
+                let store = EnvStore::new(env).typed_host(typed.clone());
                 let token = store.get(&host, "", Slot::Api, &hosts)?;
                 warnings.extend(store.take_warnings().into_iter().map(Error::new));
                 token

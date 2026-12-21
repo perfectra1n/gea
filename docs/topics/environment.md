@@ -98,12 +98,21 @@ Two kinds of variable are the exception, because for them empty is an answer:
 ## Which instance an environment token is for
 
 A token from GEA_TOKEN or GITEA_TOKEN (and a session from GEA_WEB_SESSION) is for the
-instance the environment names, when it names one: GEA_HOST or GITEA_HOST, else
-GITEA_INSTANCE_URL, else, inside Gitea Actions, GITEA_SERVER_URL. It is never sent to
-another instance, however that one was chosen (--host, the checkout's remote, hosts.toml's
-active host); that instance gets its own saved credential, or none. So a job on a runner
-whose hosts.toml saves a different instance cannot hand that instance the job's token.
-When the environment names no instance, the token is for whichever one the command uses.
+instance the environment names, when it names one, and is never sent to another:
+
+- GEA_HOST or GITEA_HOST pairs the token with that instance outright. This is the way to
+  say which instance a token is for: GEA_HOST=git.example.org GEA_TOKEN=… gea …
+- Failing those, GITEA_INSTANCE_URL, or inside Gitea Actions GITEA_SERVER_URL, names the
+  instance, and the token goes nowhere else: a job on a runner whose hosts.toml saves a
+  different instance cannot hand that instance its token. The one exception is your own
+  token: with GEA_TOKEN (not GITEA_TOKEN, which a CI platform may set for you), an
+  instance you type with --host gets it, since you paired the two yourself.
+- When the environment names no instance, the token is for whichever one the command uses.
+
+A token held back is never dropped silently: gea warns, naming the variable, the instance
+it is for and the variable that named it, and how to pair it with the host you meant. The
+host itself then gets its own saved credential, or none; an unsaved --host is reported as
+not configured.
 
 The git credential helper `gea auth setup-git` installs is stricter, since git runs it for
 any host it is configured for: it answers with an environment token only for the instance
@@ -111,7 +120,6 @@ the environment names, only when that instance has no saved login, and never for
 it cannot find. In a job with only GITEA_SERVER_URL and GITEA_TOKEN, `gea auth setup-git`
 configures the helper for the job's instance, and the helper gives git the token while it
 is set in git's environment. A bare GEA_TOKEN, naming no instance, is never given to git.
-An unsaved --host the environment's token is not for is reported as not configured.
 
 ## Instance settings
 

@@ -149,6 +149,9 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // other command: `auth setup-git` configures this helper for it. Never written down.
     if let Some((_, named)) = env_instance(env) {
         let _ = setup.hosts.adopt_env_host(Some(&named), env);
+        for kind in setup.hosts.take_warnings() {
+            crate::cmd::support::warn(&one_line(&kind));
+        }
     }
 
     // Every saved host on git's `host=` is a candidate, a root install among them, so a host
@@ -177,24 +180,30 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         // between saved logins, is not answered with a token that belongs to no login.
         Err(_) if globals.login.is_none() => {
             let entry = setup.hosts.get(&key)?;
-            let unsaved = entry.logins.is_empty() || entry.origin == Origin::Env;
-            let store = EnvStore::bound_only(env);
-            let named = store.names(&key, &setup.hosts);
-            for kind in store.take_warnings() {
-                common::warn(&gitea_core::Error::new(kind));
-            }
-            if !(unsaved && named) {
+            if !(entry.logins.is_empty() || entry.origin == Origin::Env) {
                 return None;
             }
-            let token = store.get(&key, "", Slot::Api, &setup.hosts).ok()??;
-            return Some((ENV_USERNAME.to_owned(), common::Credential::new(token)));
+            let store = EnvStore::bound_only(env);
+            let token = store.get(&key, "", Slot::Api, &setup.hosts);
+            for kind in store.take_warnings() {
+                crate::cmd::support::warn(&one_line(&kind));
+            }
+            return Some((ENV_USERNAME.to_owned(), common::Credential::new(token.ok()??)));
         }
         Err(_) => return None,
     };
     // A saved login whose stores hold nothing falls back to the environment, as every command
     // does, but only to a token the environment issued for this instance.
     let mut creds = setup.credentials(Some(&key)).env_bound_only();
-    let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
+    let token = creds.token(&mut setup.hosts, &key, &login);
+    // An environment token held back is said (one line, as git shows it); an unreachable
+    // keyring is the normal state of a CI runner and is not.
+    for kind in creds.take_warnings() {
+        if !matches!(kind, ErrorKind::KeyringUnavailable { .. }) {
+            crate::cmd::support::warn(&one_line(&kind));
+        }
+    }
+    let token = token.ok()??;
     let credential = common::Credential::new(token);
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a

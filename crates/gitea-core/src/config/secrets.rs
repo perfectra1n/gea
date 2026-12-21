@@ -615,13 +615,16 @@ pub struct EnvStore<'a> {
     /// Serve only the instance the environment names: with none named, no host at all. See
     /// [`EnvStore::bound_only`].
     bound_only: bool,
-    /// What [`EnvStore::serves`] could not decide quietly, for the caller to say.
+    /// The host the user typed with `--host`, if they did. See [`EnvStore::typed_host`].
+    typed_host: Option<HostKey>,
+    /// Why a token was held back, and what [`EnvStore::check`] could not decide quietly, for the
+    /// caller to say: a token the environment holds is never dropped in silence.
     warnings: RefCell<Vec<ErrorKind>>,
 }
 
 impl<'a> EnvStore<'a> {
     pub fn new(env: &'a dyn Env) -> Self {
-        Self { env, bound_only: false, warnings: RefCell::new(Vec::new()) }
+        Self { env, bound_only: false, typed_host: None, warnings: RefCell::new(Vec::new()) }
     }
 
     /// An environment token for the instance the environment names and nothing else: with no
@@ -632,29 +635,78 @@ impl<'a> EnvStore<'a> {
         Self { bound_only: true, ..Self::new(env) }
     }
 
-    /// Whether a token from the environment may be sent to `host`: when the environment names
-    /// `host` ([`env_instance`]), or names no instance at all and this store is not
-    /// [`bound_only`](EnvStore::bound_only). A named instance that cannot be read as a host binds
-    /// the token to nothing; one `hosts.toml` saves twice does too, with a warning saying so.
-    pub fn serves(&self, host: &HostKey, hosts: &Hosts) -> bool {
-        let Some((_, named)) = env_instance(self.env) else { return !self.bound_only };
-        match hosts.resolve(&named) {
+    /// The host the user typed with `--host`, so that their own token (`GEA_TOKEN`,
+    /// `GEA_WEB_SESSION`) follows it although a last-resort variable (`GITEA_INSTANCE_URL`,
+    /// Actions' `GITEA_SERVER_URL`) names another instance: typing `--host` with a token one
+    /// exported is a pairing the user made. Not `GITEA_TOKEN`, which a CI platform may set: it
+    /// stays with the instance the environment names. Nor past `GEA_HOST`/`GITEA_HOST`, which pair
+    /// a host with the environment's token explicitly.
+    #[must_use]
+    pub fn typed_host(mut self, host: Option<HostKey>) -> Self {
+        self.typed_host = host;
+        self
+    }
+
+    /// The environment's secret for `slot` when it may be sent to `host`, else `None` with a
+    /// warning saying why: the variable, the instance it is for and the variable that names that
+    /// instance. A token is for the instance `GEA_HOST`/`GITEA_HOST` names; failing those, the one
+    /// `GITEA_INSTANCE_URL` or Actions' `GITEA_SERVER_URL` names, unless the user typed `--host`
+    /// with a token of their own ([`EnvStore::typed_host`]); failing all of them, any host,
+    /// unless this store is [`bound_only`](EnvStore::bound_only). A named instance `hosts.toml`
+    /// saves twice binds the token to nothing, with that refusal as the warning.
+    pub fn check(&self, host: &HostKey, hosts: &Hosts, slot: Slot) -> Option<super::EnvValue> {
+        let vars = match slot {
+            Slot::Api => TOKEN_VARS,
+            Slot::Web => WEB_SESSION_VARS,
+        };
+        let found = vars.iter().find_map(|var| self.env.lookup(var))?;
+        let users_own = found.name.starts_with("GEA_");
+        let named = ["GEA_HOST", "GITEA_HOST"]
+            .into_iter()
+            .find_map(|var| self.env.get(var).map(|url| (var, url)))
+            .or_else(|| {
+                let typed = users_own && self.typed_host.as_ref() == Some(host);
+                env_fallback_instance(self.env).filter(|_| !typed)
+            });
+        let held = |problem: String| {
+            self.warnings.borrow_mut().push(ErrorKind::Warning {
+                problem,
+                fix: crate::error::WarningFix::NameTheInstance {
+                    var: found.name.clone(),
+                    host: host.to_string(),
+                },
+            });
+            None
+        };
+        let Some((by, url)) = named else {
+            if self.bound_only {
+                return held(format!(
+                    "${} names no instance, so the git credential helper does not give it to git \
+                     for {host}",
+                    found.name
+                ));
+            }
+            return Some(found);
+        };
+        let is_host = match hosts.resolve(&url) {
             Ok(Some(entry)) => entry.name == *host,
-            Ok(None) => HostKey::parse(&named).is_ok_and(|key| key == *host),
+            Ok(None) => HostKey::parse(&url).is_ok_and(|key| key == *host),
             Err(e) => {
                 self.warnings.borrow_mut().push(*e.kind);
-                false
+                return None;
             }
+        };
+        if is_host {
+            return Some(found);
         }
+        held(format!(
+            "${} is for {} (${by} names it), so gea did not send it to {host}",
+            found.name,
+            crate::http::redact::without_credentials(&url)
+        ))
     }
 
-    /// Whether the environment names `host` as its instance: [`EnvStore::serves`] for a
-    /// [`bound_only`](EnvStore::bound_only) store.
-    pub fn names(&self, host: &HostKey, hosts: &Hosts) -> bool {
-        env_instance(self.env).is_some() && self.serves(host, hosts)
-    }
-
-    /// The problems [`EnvStore::serves`] met, once each.
+    /// Why [`EnvStore::check`] held a token back, once each.
     pub fn take_warnings(&self) -> Vec<ErrorKind> {
         std::mem::take(&mut *self.warnings.borrow_mut())
     }
@@ -695,24 +747,13 @@ impl CredStore for EnvStore<'_> {
         slot: Slot,
         hosts: &Hosts,
     ) -> Result<Option<Token>> {
-        if !self.serves(host, hosts) {
-            return Ok(None);
-        }
-        let vars = match slot {
-            Slot::Api => TOKEN_VARS,
-            Slot::Web => WEB_SESSION_VARS,
-        };
-        for var in vars {
-            if let Some(found) = self.env.lookup(var) {
-                // Named by the variable actually set, which an aliasing environment may answer
-                // from another name: the 401 has to point at the variable the user exported.
-                let super::EnvValue { name, value: mut plain } = found;
-                let secret = SecretString::from(plain.as_str());
-                plain.zeroize();
-                return Ok(Some(Token::new(secret, TokenSource::Env { var: name })));
-            }
-        }
-        Ok(None)
+        let Some(found) = self.check(host, hosts, slot) else { return Ok(None) };
+        // Named by the variable actually set, which an aliasing environment may answer from
+        // another name: the 401 has to point at the variable the user exported.
+        let super::EnvValue { name, value: mut plain } = found;
+        let secret = SecretString::from(plain.as_str());
+        plain.zeroize();
+        Ok(Some(Token::new(secret, TokenSource::Env { var: name })))
     }
 
     fn set(
@@ -754,6 +795,8 @@ pub struct Credentials<'a> {
     env_bound_only: bool,
     /// Record in `hosts.toml` which store answered. See [`Credentials::record_store`].
     record_store: bool,
+    /// The host typed with `--host`, for the environment store ([`EnvStore::typed_host`]).
+    typed_host: Option<HostKey>,
     warnings: Vec<ErrorKind>,
 }
 
@@ -794,6 +837,7 @@ impl<'a> Credentials<'a> {
             insecure: false,
             env_bound_only: false,
             record_store: true,
+            typed_host: None,
             warnings,
         }
     }
@@ -816,8 +860,20 @@ impl<'a> Credentials<'a> {
         self
     }
 
+    /// The host the user typed with `--host`, if they did ([`EnvStore::typed_host`]).
+    #[must_use]
+    pub fn typed_host(mut self, host: Option<HostKey>) -> Self {
+        self.typed_host = host;
+        self
+    }
+
     fn env_store(&self) -> EnvStore<'a> {
-        if self.env_bound_only { EnvStore::bound_only(self.env) } else { EnvStore::new(self.env) }
+        let store = if self.env_bound_only {
+            EnvStore::bound_only(self.env)
+        } else {
+            EnvStore::new(self.env)
+        };
+        store.typed_host(self.typed_host.clone())
     }
 
     /// The `config.toml` `credential_store` preference. Loses to

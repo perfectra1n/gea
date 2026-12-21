@@ -357,11 +357,14 @@ fn the_compatibility_variables_select_the_host() {
         if actions {
             c.env("GITEA_ACTIONS", "true");
         }
+        // The token is for the instance the variable names, so the saved host goes without it,
+        // and says so.
         c.args(["api", "version"])
             .assert()
             .code(6)
-            .stderr(contains("127.0.0.2"))
-            .stderr(contains("127.0.0.1").not());
+            .stderr(contains("cannot connect to 127.0.0.2"))
+            .stderr(contains("cannot connect to 127.0.0.1").not())
+            .stderr(contains("so gea did not send it to 127.0.0.2:9"));
     }
     cmd(dir.path())
         .env("GITEA_HOST", NOWHERE)
@@ -785,6 +788,69 @@ fn no_credential_path_sends_the_environments_token_elsewhere() {
             "{logins:?}: the environment's token reached another instance: {heads:?}"
         );
     }
+}
+
+/// Bug this prevents: an environment token dropped in silence, and an explicit `--host` with the
+/// user's own `GEA_TOKEN` vetoed by a last-resort instance variable. A token is held back from a
+/// host it is not for with a warning naming the variable and the instance it is for. `--host`
+/// with `GEA_TOKEN` is the user's own pairing and is honoured unless `GEA_HOST`/`GITEA_HOST`
+/// names another instance; `GITEA_TOKEN`, which a CI platform may set, never follows a `--host`
+/// to an instance the environment did not name.
+#[test]
+fn an_environment_token_is_held_back_aloud_and_an_explicit_host_is_honoured() {
+    const TOKEN: &str = "an-environment-token-xyz";
+    let run = |dir: &std::path::Path, env: &[(&str, &str)], host: Option<&str>| {
+        let mut c = cmd(dir);
+        c.env_remove("GEA_CREDENTIAL_STORE");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        if let Some(h) = host {
+            c.args(["--host", h]);
+        }
+        c.args(["api", "user", "--no-retry"])
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .expect("runs")
+    };
+    let actions = |var: &'static str| {
+        vec![("GITEA_ACTIONS", "true"), ("GITEA_SERVER_URL", "https://ci.example"), (var, TOKEN)]
+    };
+
+    // A saved host, chosen by hosts.toml or by --host.
+    for (env, typed, sent) in [
+        (actions("GITEA_TOKEN"), false, false),
+        (actions("GITEA_TOKEN"), true, false),
+        (actions("GEA_TOKEN"), false, false),
+        (actions("GEA_TOKEN"), true, true),
+        (vec![("GEA_HOST", "https://ci.example"), ("GEA_TOKEN", TOKEN)], true, false),
+    ] {
+        let (other, seen) = recording_host();
+        let dir = tmp();
+        saved_active_host(dir.path(), &other, "");
+        let out = run(dir.path(), &env, typed.then_some(other.as_str()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let got = seen.lock().unwrap().iter().any(|h| h.contains(TOKEN));
+        assert_eq!(got, sent, "{env:?} typed={typed}: {stderr}");
+        if !sent {
+            let var = env.iter().find(|(k, _)| k.ends_with("_TOKEN")).unwrap().0;
+            assert!(
+                stderr.contains(&format!("${var}")) && stderr.contains("ci.example"),
+                "{env:?} typed={typed}: no warning naming the variable and its instance: {stderr}"
+            );
+        }
+    }
+
+    // An unsaved --host: adopted for the user's own GEA_TOKEN, refused aloud for GITEA_TOKEN.
+    let (unsaved, seen) = recording_host();
+    let dir = tmp();
+    let out = run(dir.path(), &actions("GEA_TOKEN"), Some(&unsaved));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(seen.lock().unwrap().iter().any(|h| h.contains(TOKEN)));
+    let out = run(dir.path(), &actions("GITEA_TOKEN"), Some(&unsaved));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is not configured"), "{stderr}");
+    assert!(stderr.contains("$GITEA_TOKEN") && stderr.contains("ci.example"), "{stderr}");
 }
 
 /// Bug this prevents: an endpoint written as a URL with backslashes (`https:\\u:pw@h\x`) passing

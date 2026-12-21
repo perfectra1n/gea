@@ -383,7 +383,7 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
 
     let mut rows = Vec::new();
     for (login, scopes) in logins {
-        let mut creds = setup.credentials(Some(key));
+        let mut creds = setup.credentials(Some(key)).typed_host(common::typed_host(globals, key));
         let store = creds.effective_store(&setup.hosts, key);
         let token = creds.token(&mut setup.hosts, key, &login);
         for kind in creds.take_warnings() {
@@ -392,7 +392,8 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
         // field's comment on `Pending`.
-        let mut web_creds = setup.credentials(Some(key));
+        let mut web_creds =
+            setup.credentials(Some(key)).typed_host(common::typed_host(globals, key));
         let web = web_creds
             .secret(&mut setup.hosts, key, &login, gitea_core::config::Slot::Web)
             .ok()
