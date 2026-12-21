@@ -46,6 +46,39 @@ impl GitCli {
         self.cwd.as_deref()
     }
 
+    /// `out`, with [`REDIRECT_HINT`] when it is a network command that failed while certificate
+    /// checks are off for the instance: git follows no redirect then
+    /// ([`super::trust::GitTls::settings_for`]), and its own words for one are only "The
+    /// requested URL returned error: 302", which says nothing of why.
+    ///
+    /// With git's output captured, only a failure that names a 3xx or a redirect gets it. With
+    /// the output on the terminal (`clone` and `fetch` show progress there), gea never sees what
+    /// git said, so the failed subcommand alone decides, and the hint says what to look for.
+    fn with_redirect_hint(&self, argv: &[OsString], mut out: GitOutput) -> GitOutput {
+        let network = subcommand(argv)
+            .is_some_and(|sub| ["clone", "fetch", "pull", "push", "ls-remote"].contains(&sub));
+        if out.ok || !network || !self.trusted.checks_off() {
+            return out;
+        }
+        let said = out.detail().to_ascii_lowercase();
+        let captured = !said.is_empty();
+        let redirected = said.contains("redirect")
+            || ["301", "302", "303", "307", "308"]
+                .iter()
+                .any(|code| said.contains(&format!("returned error: {code}")));
+        if captured && !redirected {
+            return out;
+        }
+        let lead = if captured {
+            "the server answered with a redirect"
+        } else {
+            "if git reported an HTTP 3xx (\"returned error: 302\") or a redirect, the server \
+             redirected"
+        };
+        out.hint = Some(format!("{lead}. {REDIRECT_HINT}"));
+        out
+    }
+
     fn command(&self, argv: &[OsString]) -> Command {
         let mut cmd = Command::new("git");
         if let Some(dir) = &self.cwd {
@@ -61,6 +94,30 @@ impl GitCli {
             .stdin(Stdio::null());
         cmd
     }
+}
+
+/// Why git stopped at a redirect, and what to do: the second half of
+/// [`GitCli::with_redirect_hint`]'s hint.
+const REDIRECT_HINT: &str = "Certificate checks are off for this instance, so git follows no \
+     redirect from it: one could lead to another host with checks still off. For a renamed or \
+     moved repository, point the remote at its new address (git remote set-url REMOTE NEW-URL). \
+     Otherwise trust the instance's CA (gea config set ca_file /path/to/ca.pem) and turn the \
+     checks back on, so redirects are followed and verified.";
+
+/// The git subcommand `argv` runs: its first word that is not a global option or the value of
+/// one (`-c key=value`, `-C dir`).
+fn subcommand(argv: &[OsString]) -> Option<&str> {
+    let mut words = argv.iter().filter_map(|a| a.to_str());
+    while let Some(word) = words.next() {
+        match word {
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" => {
+                words.next();
+            }
+            w if w.starts_with('-') => {}
+            w => return Some(w),
+        }
+    }
+    None
 }
 
 impl GitCtx for GitCli {
@@ -86,12 +143,16 @@ impl GitCtx for GitCli {
                 // stays in the user's own language; see the other arm.
                 cmd.env("LC_ALL", "C");
                 let out = cmd.output().map_err(spawn_error)?;
-                Ok(GitOutput {
-                    ok: out.status.success(),
-                    code: out.status.code(),
-                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                })
+                Ok(self.with_redirect_hint(
+                    argv,
+                    GitOutput {
+                        ok: out.status.success(),
+                        code: out.status.code(),
+                        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                        hint: None,
+                    },
+                ))
             }
             GitIo::Inherit => {
                 // Deliberately *not* `LC_ALL=C`: this is `clone` and `fetch`, whose progress
@@ -102,13 +163,17 @@ impl GitCtx for GitCli {
                     .stderr(Stdio::inherit())
                     .status()
                     .map_err(spawn_error)?;
-                Ok(GitOutput {
-                    ok: status.success(),
-                    code: status.code(),
-                    // Nothing was captured; git already printed it.
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
+                Ok(self.with_redirect_hint(
+                    argv,
+                    GitOutput {
+                        ok: status.success(),
+                        code: status.code(),
+                        // Nothing was captured; git already printed it.
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        hint: None,
+                    },
+                ))
             }
         }
     }
@@ -249,6 +314,17 @@ mod tests {
     /// Bug this prevents: `--insecure-skip-tls-verify` reaching the API client but not the
     /// `git clone`/`fetch`/`push` the same command runs. The roots precede the subcommand, or
     /// git reads them as the subcommand's own options; with none, nothing is added.
+    #[test]
+    fn the_subcommand_is_found_past_global_options() {
+        let argv = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(subcommand(&argv(&["clone", "u"])), Some("clone"));
+        assert_eq!(
+            subcommand(&argv(&["-c", "a=b", "-C", "d", "--no-pager", "fetch"])),
+            Some("fetch")
+        );
+        assert_eq!(subcommand(&argv(&["-c", "a=b"])), None);
+    }
+
     #[test]
     fn trusted_roots_reach_every_git_invocation_before_the_subcommand() {
         assert_eq!(args_of(&GitCli::new()), ["fetch", "origin"]);

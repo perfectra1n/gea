@@ -31,7 +31,9 @@
 //! git applies `sslVerify` to a request and to every redirect it leads to, on any host, and
 //! then asks the credential helper for the password of the host it landed on. So a root whose
 //! checks are off also gets `followRedirects=false`: git stops with the redirect's status instead
-//! of following it somewhere unverified. See [`GitTls::settings_for`].
+//! of following it somewhere unverified. git cannot limit redirects by host, so this stops a
+//! same-host one too (a renamed repository, `http` to `https`); a git command that fails that way
+//! carries a hint saying so. See [`GitTls::settings_for`].
 //!
 //! # Never a credential in argv
 //!
@@ -146,8 +148,12 @@ impl GitTls {
     /// first request's), and a user's `http.followRedirects=true` all of them. So a root whose
     /// checks are off also gets `followRedirects=false`, which, being the more specific match,
     /// outranks either: git stops at the redirect instead of following it somewhere unverified.
-    /// gea's own HTTP client refuses the same redirects under the same settings
-    /// ([`ErrorKind::InsecureRedirectRefused`](crate::ErrorKind::InsecureRedirectRefused)).
+    ///
+    /// That is stricter than gea's own HTTP client, which under the same settings still follows
+    /// a redirect within the instance and refuses only one that leaves it
+    /// ([`ErrorKind::InsecureRedirectRefused`](crate::ErrorKind::InsecureRedirectRefused)). git
+    /// has no setting that follows redirects by host, so it follows none: a renamed repository's
+    /// redirect, or `http` to `https`, fails too, and [`super::GitCli`] says why when it does.
     pub fn settings_for(&self, root: &InstanceRoot, home: bool) -> Vec<(String, String)> {
         let key = self.client_key.as_ref().or(self.client_cert.as_ref());
         let mut out = Vec::new();
@@ -261,6 +267,12 @@ impl TrustedRoots {
         if root.host().as_deref() == Some(home) && !self.lock().is_empty() {
             self.add(root);
         }
+    }
+
+    /// Whether git runs with certificate checks off for some root, and so follows no redirect
+    /// from it.
+    pub fn checks_off(&self) -> bool {
+        !self.tls.insecure.is_verify() && !self.lock().is_empty()
     }
 
     /// The `-c` arguments for a git process: per root, `sslVerify=false` and
@@ -561,5 +573,78 @@ mod tests {
             assert_eq!(hits, 0, "the redirect was followed ({user:?})");
             assert!(!asked.contains(&elsewhere_host), "{asked:?}");
         }
+    }
+
+    /// An instance at `127.0.0.1` that redirects every request to another port, which nothing
+    /// may reach. Answers the instance's port.
+    #[cfg(unix)]
+    fn redirecting_instance() -> u16 {
+        let (elsewhere, _) = serve(|_| {
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        });
+        serve(move |path| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{elsewhere}{path}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .0
+    }
+
+    /// The hint a failed git command carries, from a real git run by [`super::super::GitCli`].
+    #[cfg(unix)]
+    fn hint_after(roots: TrustedRoots, argv: &[&str], io: super::super::GitIo) -> Option<String> {
+        use super::super::GitCtx;
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let git = super::super::GitCli::in_dir(scratch.path()).with_trusted_roots(roots);
+        let argv: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+        let err = git.checked(&argv, io).expect_err("nothing here hosts a repository");
+        err.ctx.hint.clone()
+    }
+
+    /// Bug this prevents: with certificate checks off, a clone or fetch failing on a redirect
+    /// git no longer follows — a renamed repository, `http` to `https` — with nothing but git's
+    /// "returned error: 302" to go on. The hint says why and what to do, whether git's output
+    /// was captured or went straight to the terminal (where gea never sees it, and the failed
+    /// subcommand alone decides).
+    #[cfg(unix)]
+    #[test]
+    fn a_redirect_git_did_not_follow_says_why() {
+        use super::super::GitIo;
+        let instance = redirecting_instance();
+        let url = format!("http://127.0.0.1:{instance}/them/proj.git");
+        let off =
+            || TrustedRoots::for_instance(&format!("http://127.0.0.1:{instance}"), insecure());
+
+        let captured = hint_after(off(), &["ls-remote", &url], GitIo::Capture).expect("a hint");
+        assert!(captured.starts_with("the server answered with a redirect"), "{captured}");
+        assert!(captured.contains("git remote set-url"), "{captured}");
+        assert!(captured.contains("Certificate checks are off"), "{captured}");
+
+        let inherited = hint_after(off(), &["ls-remote", &url], GitIo::Inherit).expect("a hint");
+        assert!(inherited.contains("returned error: 302"), "{inherited}");
+        assert!(inherited.contains("git remote set-url"), "{inherited}");
+
+        // Checks on: git followed the redirect itself, and there is nothing to explain.
+        let on = TrustedRoots::for_instance(
+            &format!("http://127.0.0.1:{instance}"),
+            GitTls { ca_file: Some("/ca.pem".into()), ..GitTls::default() },
+        );
+        assert_eq!(hint_after(on, &["ls-remote", &url], GitIo::Capture), None);
+    }
+
+    /// Only a network command, and with git's words captured only a redirect, gets the hint.
+    #[cfg(unix)]
+    #[test]
+    fn other_git_failures_get_no_redirect_hint() {
+        use super::super::GitIo;
+        let (not_found, _) = serve(|_| {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        });
+        let root = format!("http://127.0.0.1:{not_found}");
+        let off = || TrustedRoots::for_instance(&root, insecure());
+        let url = format!("{root}/them/proj.git");
+        assert_eq!(hint_after(off(), &["ls-remote", &url], GitIo::Capture), None, "a 404");
+        assert_eq!(hint_after(off(), &["rev-parse", "HEAD"], GitIo::Inherit), None, "local");
     }
 }

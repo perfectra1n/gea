@@ -32,17 +32,20 @@ pub struct GitOutput {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// What gea knows about a failure that git's words do not say, for the error built from it
+    /// to carry as its hint: see [`super::GitCli`]'s redirect hint.
+    pub hint: Option<String>,
 }
 
 impl GitOutput {
     /// A successful run with no output — what a fake returns by default.
     pub fn success() -> Self {
-        Self { ok: true, code: Some(0), stdout: String::new(), stderr: String::new() }
+        Self { ok: true, code: Some(0), ..Self::default() }
     }
 
     /// A failed run whose reason is `stderr`.
     pub fn failure(code: i32, stderr: impl Into<String>) -> Self {
-        Self { ok: false, code: Some(code), stdout: String::new(), stderr: stderr.into() }
+        Self { ok: false, code: Some(code), stderr: stderr.into(), ..Self::default() }
     }
 
     #[must_use]

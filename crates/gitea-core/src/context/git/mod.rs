@@ -658,11 +658,15 @@ fn to_argv(args: &[&str]) -> Vec<OsString> {
 /// Both the argv and git's output go through [`scrub`]: a remote URL can carry an embedded
 /// credential, and this string is precisely the one that ends up in a bug report.
 pub(super) fn failed<S: AsRef<OsStr>>(args: &[S], out: &GitOutput) -> Error {
-    Error::new(ErrorKind::GitFailed {
+    let err = Error::new(ErrorKind::GitFailed {
         command: format!("git {}", scrub::argv(args)),
         stderr: scrub::text(out.detail()).into_owned(),
         status: out.code,
-    })
+    });
+    match &out.hint {
+        Some(hint) => err.with_hint(hint.clone()),
+        None => err,
+    }
 }
 
 #[cfg(test)]
