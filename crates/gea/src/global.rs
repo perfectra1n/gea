@@ -615,7 +615,9 @@ pub fn args(taken: &BTreeSet<String>) -> Vec<Arg> {
             .long_help(
                 "Do not verify the Gitea instance's TLS certificate, for this command only: its \
                  API and web routes, and git's clone, fetch and push of its repositories. \
-                 Other hosts are still verified. Not honoured by the git credential helper \
+                 Other hosts are still verified, and git follows no redirect from the instance \
+                 (unless your own git configuration sets http.<url>.followRedirects for a \
+                 longer URL under it). Not honoured by the git credential helper \
                  (which git runs, not gea) or by `gea upgrade`. Prefer adding the instance's CA \
                  certificate to the system trust store.",
             ),

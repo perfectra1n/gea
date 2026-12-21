@@ -83,10 +83,25 @@ impl InstanceRoot {
         }
         // `*` is legal in a URL's host (`%2A` decodes to it), and a wildcard to git's
         // `http.<url>` matching: `http.https://*.com/.sslVerify` would cover every `.com` host.
-        // It is git's only one; the path is matched by prefix, literally.
-        let host = parsed.host_str().filter(|h| !h.contains('*'))?;
+        // It is git's only one; the path is matched by prefix, literally. A host is a DNS name
+        // or an IP literal, so nothing else is let through either.
+        let host = parsed.host_str().filter(|h| {
+            h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+        })?;
         let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         let prefix = path_prefix.trim_matches('/');
+        // git reads `-c key=value` up to the first `=`, so a root holding one would end its key
+        // early and make the rest a value: `https://h/.proxy=http://evil/` turns
+        // `http.<root>.sslVerify=false` into a proxy setting. Only RFC 3986's unreserved
+        // characters and `/` make a root's path; anything else (`=`, `%`, `;`, quotes,
+        // whitespace) means no root, which leaves git's own, verifying, defaults in place.
+        if !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/'))
+        {
+            return None;
+        }
         let path = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
         Some(Self(format!("{}://{host}{port}/{path}", parsed.scheme())))
     }
@@ -167,7 +182,12 @@ impl GitTls {
     /// it. git's default, `followRedirects=initial`, follows exactly the redirect that matters (the
     /// first request's), and a user's `http.followRedirects=true` all of them. So a root whose
     /// checks are off also gets `followRedirects=false`, which, being the more specific match,
-    /// outranks either: git stops at the redirect instead of following it somewhere unverified.
+    /// outranks both: git stops at the redirect instead of following it somewhere unverified.
+    ///
+    /// Not absolutely. git ranks `http.<url>.*` settings by how much of the URL they match, so a
+    /// user's own `followRedirects` under a *longer* URL inside the root (`http.https://h/o/r.git
+    /// .followRedirects=true`) still wins for the URLs under it. That is the user's explicit
+    /// choice for that repository, and gea does not override it.
     ///
     /// That is stricter than gea's own HTTP client, which under the same settings still follows
     /// a redirect within the instance and refuses only one that leaves it
@@ -498,6 +518,65 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: git splitting `-c key=value` at the first `=`, so an unverified clone
+    /// URL whose path holds one — `https://h/.proxy=http://evil/o/n.git` — turned
+    /// `http.<root>.sslVerify=false` into `http.https://h/.proxy` = `http://evil/….sslVerify=false`:
+    /// a proxy for every request to the instance, chosen by whoever answered. A root holds only
+    /// characters that cannot end a `-c` key, or it is no root.
+    #[test]
+    fn a_root_never_holds_a_character_that_could_end_its_config_key() {
+        let on = TrustedRoots::for_instance("https://h", insecure());
+        let before = on.git_args();
+        for (url, name) in [
+            ("https://h/.proxy=http://evil/o/n.git", "o/n"),
+            ("https://h/a=b/o/n.git", "o/n"),
+            ("https://h/a%3Db/o/n.git", "o/n"),
+            ("https://h/a b/o/n.git", "o/n"),
+            ("https://h/a;b/o/n.git", "o/n"),
+            ("https://h/a'b/o/n.git", "o/n"),
+        ] {
+            assert_eq!(on.learn_from_clone_url(url, name), Learned::Nothing, "{url}");
+        }
+        assert_eq!(on.git_args(), before);
+        assert_eq!(root("https://h/x=y"), None, "nor as the configured instance");
+        assert_eq!(root("https://h/gitea/"), Some("https://h/gitea/".into()));
+        assert_eq!(root("https://h/my-git_1.0~x/"), Some("https://h/my-git_1.0~x/".into()));
+    }
+
+    /// The same, against a real git: every argument gea gives it sets exactly the key gea meant,
+    /// and nothing names a proxy whatever the clone URL said.
+    #[cfg(unix)]
+    #[test]
+    fn real_git_reads_every_setting_as_the_key_gea_meant() {
+        let tls = GitTls {
+            insecure: Insecure::SkipVerification,
+            ca_file: Some("/ca=x.pem".into()),
+            ..GitTls::default()
+        };
+        let on = TrustedRoots::for_instance("https://h/sub", tls);
+        on.learn_from_clone_url("https://h/.proxy=http://evil/o/n.git", "o/n");
+        on.learn_from_clone_url("https://h:3000/sub/o/n.git", "o/n");
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(on.git_args())
+            .args(["config", "--list", "--show-scope"])
+            .output()
+            .expect("git runs");
+        let listed = String::from_utf8_lossy(&out.stdout);
+        let ours: Vec<&str> = listed.lines().filter(|l| l.starts_with("command\t")).collect();
+        let expected = [
+            "command\thttp.https://h/sub/.sslverify=false",
+            "command\thttp.https://h/sub/.followredirects=false",
+            "command\thttp.https://h/sub/.sslcainfo=/ca=x.pem",
+            "command\thttp.https://h:3000/sub/.sslverify=false",
+            "command\thttp.https://h:3000/sub/.followredirects=false",
+            "command\thttp.https://h:3000/sub/.sslcainfo=/ca=x.pem",
+        ];
+        assert_eq!(ours, expected, "{listed}");
+        assert!(!listed.contains("proxy"), "{listed}");
+    }
+
     /// A port or path prefix of its own on the instance's host is still learned: that is what
     /// `ROOT_URL` behind a proxy looks like.
     #[test]
@@ -611,7 +690,8 @@ mod tests {
     /// the credential helper for that host's password to send it there. git's default
     /// (`followRedirects=initial`) follows exactly that first redirect, and a user's own
     /// `http.followRedirects=true` all of them; the per-root `false` outranks both, being the
-    /// more specific match.
+    /// more specific match (a user's setting under a longer URL would not be outranked; see
+    /// [`GitTls::settings_for`]).
     #[cfg(unix)]
     #[test]
     fn real_git_follows_no_redirect_off_a_root_with_checks_off() {
