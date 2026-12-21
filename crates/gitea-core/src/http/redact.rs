@@ -359,6 +359,36 @@ pub fn is_sensitive_header(name: &str) -> bool {
     SENSITIVE_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
+/// The exact names a credential is passed by in a query, for refusing an address that carries
+/// one: Gitea's own (`token`, `access_token`), the OAuth2 flow's, and the names other forges and
+/// storage servers take a secret by. Narrower than the masking on purpose ([`is_sensitive_query`]
+/// masks any name holding a credential word): a refusal stops a command, so it must not fire on
+/// a benign name such as `tokenizer`, while masking a benign value costs nothing.
+pub const CREDENTIAL_QUERY_NAMES: &[&str] = &[
+    "token",
+    "access_token",
+    "private_token",
+    "code",
+    "refresh_token",
+    "client_secret",
+    "code_verifier",
+    "auth_token",
+    "oauth_token",
+    "password",
+    "passwd",
+    "secret",
+    "key",
+    "api_key",
+    "apikey",
+];
+
+/// Whether a query parameter is, by its exact name, a credential: the refusal's rule
+/// ([`CREDENTIAL_QUERY_NAMES`]), compared ASCII-case-insensitively. Masking uses the broader
+/// [`is_sensitive_query`].
+pub fn is_credential_query_name(name: &str) -> bool {
+    CREDENTIAL_QUERY_NAMES.iter().any(|q| q.eq_ignore_ascii_case(name))
+}
+
 /// Whether a query parameter's value is masked: [`is_sensitive_name`], the rule a body key is
 /// masked by, or one of [`SENSITIVE_QUERY_NAMES`].
 pub fn is_sensitive_query(name: &str) -> bool {

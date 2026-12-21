@@ -223,14 +223,15 @@ pub fn gitea_repo_name(name: &str) -> bool {
 }
 
 /// Whether the query or the fragment names a credential (`?private_token=..`,
-/// `#access_token=..`, `?password=..`): Gitea stores the whole address. Read as the masking reads
-/// it ([`redact::url`]): from the first `?` or `#`, pairs split on `&`, `?` and `#`, each name
-/// percent-decoded, as the server reads it (`?%74oken=` is `token`).
+/// `#access_token=..`, `?password=..`) by one of the exact names
+/// ([`redact::is_credential_query_name`]): Gitea stores the whole address. Masking is broader.
+/// Read as the masking reads it ([`redact::url`]): from the first `?` or `#`, pairs split on `&`,
+/// `?` and `#`, each name percent-decoded, as the server reads it (`?%74oken=` is `token`).
 fn carries_credential_query(address: &str) -> bool {
     let Some(start) = address.find(['?', '#']) else { return false };
     address[start + 1..].split(['&', '?', '#']).any(|pair| {
         let key = pair.split_once('=').map_or(pair, |(key, _)| key);
-        redact::is_sensitive_query(&redact::percent_decoded(key))
+        redact::is_credential_query_name(&redact::percent_decoded(key))
     })
 }
 
@@ -444,6 +445,25 @@ mod tests {
         assert!(Userinfo.advice().contains("%40"), "{}", Userinfo.advice());
         assert!(Query.advice().contains("drop"), "{}", Query.advice());
         assert!(!Query.advice().contains("%40"), "{}", Query.advice());
+    }
+
+    /// Bug this prevents: an import address refused for a parameter whose name merely contains a
+    /// credential word (`tokenizer`, `secret_santa`, `keyword`), since the refusal shared the
+    /// masking's broad rule. Refusal takes the exact names a credential is passed by; masking
+    /// stays broad, so such a value is still hidden wherever it is printed.
+    #[test]
+    fn only_a_credential_name_refuses_an_address() {
+        for benign in ["tokenizer", "secret_santa", "keyword", "monkey", "passcode_hint"] {
+            let address = format!("https://h/o/r.git?{benign}=x");
+            assert!(!carries_credential_query(&address), "{address}");
+            assert!(address.parse::<CloneUrl>().is_ok(), "{address}");
+        }
+        for name in
+            ["token", "ACCESS_TOKEN", "private_token", "password", "api_key", "key", "%74oken"]
+        {
+            assert!(carries_credential_query(&format!("https://h/o/r.git?{name}=x")), "{name}");
+        }
+        assert!(redact::is_sensitive_query("tokenizer"), "masking stays broad");
     }
 
     /// Bug this prevents: a credential after `#` accepted into an import address, which the
