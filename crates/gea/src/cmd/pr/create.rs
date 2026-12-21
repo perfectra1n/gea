@@ -60,7 +60,7 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::LabelId;
+use gitea_core::types::ids::{IssueIndex, LabelId};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
@@ -263,15 +263,6 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
 
     let created = if args.agit {
-        if remote.is_some()
-            && (!args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some())
-        {
-            // Said once, plainly, rather than silently dropping the flags: AGit carries only
-            // the title and description, and the rest have to be applied afterwards, as the
-            // caller who opened it.
-            let identity = support::Identity::of(globals);
-            support::note(rt.term(), &agit_leftovers(rt.host(), &slug, &identity));
-        }
         agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
     } else {
         classic(rt, &api, args, &slug, &base, &draft).await
@@ -291,6 +282,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     if let Some(path) = recovery {
         let _ = std::fs::remove_file(path);
+    }
+    if args.agit
+        && (!args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some())
+    {
+        // Said once the pull request exists, plainly, rather than silently dropping the flags:
+        // AGit carries only the title and description, and the rest have to be applied to it
+        // afterwards, as the caller who opened it.
+        let identity = support::Identity::of(globals);
+        support::note(rt.term(), &agit_leftovers(rt.host(), &slug, pr.number, &identity));
     }
 
     let carried = follow_ups::carried(rt, globals, &slug);
@@ -685,22 +685,23 @@ async fn finish(
 
 // ------------------------------------------------------------------------------------------ AGit
 
-/// The note for flags an AGit push cannot carry: what to run once the pull request exists, its
-/// number standing as `NUMBER` since the server has not given one yet.
+/// The note for flags an AGit push cannot carry, once the push made pull request `n`: what to
+/// run to apply them.
 fn agit_leftovers(
     host: &gitea_core::config::HostKey,
     slug: &RepoSlug,
+    n: IssueIndex,
     identity: &support::Identity,
 ) -> String {
     let edit = identity.on(gitea_core::error::render::command_with(
-        "pr edit NUMBER",
+        &format!("pr edit {n}"),
         &[],
         Some(&host.to_string()),
         Some(slug),
     ));
     format!(
         "AGit push options carry only the title and description; apply assignees, labels and \
-         the milestone with `{edit}` once the pull request exists"
+         the milestone with `{edit}`"
     )
 }
 
@@ -1039,12 +1040,10 @@ mod tests {
         let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
         let globals = GlobalOpts { login: Some("ops".into()), ..GlobalOpts::default() };
         let identity = crate::cmd::support::Identity::of(&globals);
-        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"), &identity);
-        // As the caller who opened it: the pull request's author.
-        assert!(
-            said.contains("`gea pr edit NUMBER --host forge.test -R o/r --login ops`"),
-            "{said}"
-        );
+        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"), 12.into(), &identity);
+        // As the caller who opened it, the pull request's author, and by the number the push
+        // gave it: said only once the pull request exists.
+        assert!(said.contains("`gea pr edit 12 --host forge.test -R o/r --login ops`"), "{said}");
         crate::cmd::support::testing::assert_pasteable(&said);
     }
 
