@@ -207,17 +207,17 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     let target = format!("{remote}/{branch}");
     let tip = support::fetch_remote_tip(git, remote, branch, false)?
         .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
-    // A branch that only lags fast-forwards; edits to tracked files in the way are said as
-    // such, before git's refusal could read as a divergence.
-    let lags = git.is_ancestor(&format!("refs/heads/{branch}"), &tip)?;
-    if lags && !git.tracked_clean()? {
-        return Err(usage(format!(
-            "{branch} is behind {target}, but this work tree has uncommitted changes to tracked \
-             files; commit or stash them, then sync again"
-        )));
-    }
+    // The fast-forward first: git carries edits to files it does not touch across it.
     if support::in_the_way(git.merge_ff_only(&tip), "fast-forward")? {
         return Ok(format!("Fast-forwarded {branch} to {target}"));
+    }
+    // Refused. A branch that only lags was refused over the edits in its way, which are named
+    // as such rather than as a divergence.
+    if git.is_ancestor(&format!("refs/heads/{branch}"), &tip)? && !git.tracked_clean()? {
+        return Err(usage(format!(
+            "{branch} is behind {target}, but git will not fast-forward over the uncommitted \
+             changes to tracked files here; commit or stash them, then sync again"
+        )));
     }
     if !force {
         return Err(usage(format!(
@@ -325,22 +325,47 @@ mod tests {
     }
 
     /// Bug this prevents: a branch behind its remote with uncommitted changes to tracked files
-    /// reported as diverged ("it has commits … does not", pass -f), when git only refused to
-    /// fast-forward over the edits. They are named as what they are, before any merge.
+    /// reported as diverged ("it has commits … does not", pass -f) when git refused to
+    /// fast-forward over the edits; and, the other way, edits in a file the remote does not touch
+    /// refused when git would fast-forward over them and keep them. The fast-forward is tried
+    /// first; only when git refuses is the message picked, from the tree and the history.
     #[test]
-    fn uncommitted_changes_are_not_a_divergence() {
+    fn uncommitted_changes_are_named_only_when_they_stop_the_fast_forward() {
         use gitea_core::context::git::FakeGit;
-        let git = FakeGit::repo()
-            .with_branch("main")
-            .with_advertised("refs/heads/main", "tip")
-            .with_rev("tip^{commit}")
-            .with_ancestor("refs/heads/main", "tip")
-            .with_status(" M src/lib.rs\n");
+        let behind = || {
+            FakeGit::repo()
+                .with_branch("main")
+                .with_advertised("refs/heads/main", "tip")
+                .with_rev("tip^{commit}")
+                .with_ancestor("refs/heads/main", "tip")
+                .with_status(" M src/lib.rs\n")
+        };
+        // Edits git can carry over: fast-forwarded, the edit kept (no reset, no stash).
+        let git = behind();
+        assert_eq!(
+            move_branch(&git, "upstream", "main", false).unwrap(),
+            "Fast-forwarded main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("merge --ff-only --no-overwrite-ignore tip"), "{lines}");
+        assert!(!lines.contains("checkout") && !lines.contains("stash"), "{lines}");
+
+        // Edits git refuses to overwrite: named as such, not as a divergence.
+        let git = behind().with_diverged_branch();
         let e = move_branch(&git, "upstream", "main", false).unwrap_err();
         assert_eq!(e.exit_code(), 2);
         let said = e.to_string();
         assert!(said.contains("uncommitted") && !said.contains("has commits"), "{said}");
-        assert!(!git.command_lines().iter().any(|l| l.starts_with("merge --ff-only")), "no merge");
+
+        // A real divergence with a dirty tree is still a divergence.
+        let diverged = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
+            .with_status(" M src/lib.rs\n")
+            .with_diverged_branch();
+        let e = move_branch(&diverged, "upstream", "main", false).unwrap_err();
+        assert!(e.to_string().contains("has commits"), "{e}");
     }
 
     /// Bug this prevents: an up-to-date fork being reported as "synced", which reads as if
