@@ -421,6 +421,8 @@ fn endpoint_path(
     rt: &Runtime,
     globals: &GlobalOpts,
 ) -> Result<(String, Vec<(String, String)>)> {
+    // Read as the URL parser will, before anything judges it: `https:\\h\x` is a URL too.
+    let endpoint = &backslashes_as_slashes(endpoint);
     refuse_a_url(endpoint)?;
     let substituted = substitute(endpoint, rt, globals)?;
     let trimmed = substituted.trim();
@@ -433,6 +435,15 @@ fn endpoint_path(
     };
     let path = as_sent(path)?;
     Ok((strip_api_prefix(&path), query))
+}
+
+/// `endpoint` with every `\` in its path (in front of any `?`) read as the `/` a URL parser reads
+/// it as. The query is the query's own: a `\` there is encoded like any other byte.
+fn backslashes_as_slashes(endpoint: &str) -> String {
+    match endpoint.split_once('?') {
+        Some((path, query)) => format!("{}?{query}", path.replace('\\', "/")),
+        None => endpoint.replace('\\', "/"),
+    }
 }
 
 /// The endpoint's path as the URL parser will send it, so the dry run, `--debug` and the request

@@ -787,6 +787,24 @@ fn no_credential_path_sends_the_environments_token_elsewhere() {
     }
 }
 
+/// Bug this prevents: an endpoint written as a URL with backslashes (`https:\\u:pw@h\x`) passing
+/// the "is a URL" check, which looked for `//`, and its credentials printed. The path is read with
+/// `\` as `/` before that check, as a URL parser reads it.
+#[test]
+fn an_endpoint_written_as_a_url_with_backslashes_is_refused_masked() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args(["api", r"https:\\u:Qz8pw@h.example\api\v1\user", "--dry-run"])
+        .output()
+        .expect("runs");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("is a URL") && !said.contains("Qz8pw"), "{said}");
+}
+
 /// Bug this prevents: the credential helper handing a saved `https` instance's token to git asking
 /// over plain `http`, or over `https` on another port. The scheme and the effective port (443
 /// for https, 80 for http) must both be the saved instance's.
