@@ -32,7 +32,7 @@ Options:
           Only pull requests whose title or body contains this text
 
   -m, --milestone <TITLE>
-          Only pull requests in this milestone (its title; a numeric id is also accepted)
+          Only pull requests in this milestone (its title; or its id, as id:N)
 
   -d, --draft
           Only drafts

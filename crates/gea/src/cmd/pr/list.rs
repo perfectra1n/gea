@@ -15,7 +15,8 @@
 //!   kept here under the same scan bound as `-a` and `-S`.
 //!
 //! `-m/--milestone` and `--sort` are the server's own `milestone` and `sort` parameters. A
-//! milestone is a title, and only `pr` also takes its numeric id (as `pr edit -m` always has).
+//! milestone is a title, and only `pr` also takes its id (as `pr edit -m` always has): `id:N`, or
+//! digits no milestone has as its title.
 
 use clap::Args as ClapArgs;
 use futures::{StreamExt, TryStreamExt};
@@ -84,7 +85,7 @@ pub struct Args {
     #[arg(short = 'S', long, value_name = "TEXT")]
     pub search: Option<String>,
 
-    /// Only pull requests in this milestone (its title; a numeric id is also accepted)
+    /// Only pull requests in this milestone (its title; or its id, as id:N)
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
 
@@ -584,17 +585,43 @@ mod tests {
         assert_eq!(call.query_param("milestone"), Some("42"));
     }
 
-    /// WSQ D2: `pr` is the one group that still takes a milestone's numeric id, unchecked.
+    /// `pr` is the one group that also takes a milestone's id: `id:N` always, and bare digits
+    /// that no milestone has as its title.
     #[tokio::test]
     async fn numeric_milestone_is_accepted_on_pr_only() {
         use crate::cmd::support::testing;
         let fake = serving("[]");
         let (_, call) = listed_with(&fake, &["x", "--milestone", "7"]).await;
         assert_eq!(call.query_param("milestone"), Some("7"));
+        let fake = serving("[]");
+        let (_, call) = listed_with(&fake, &["x", "--milestone", "id:41"]).await;
+        assert_eq!(call.query_param("milestone"), Some("41"));
         assert!(
             testing::calls(&fake, "GET", "/api/v1/repos/o/r/milestones").is_empty(),
-            "an id is not looked up"
+            "id:N is not looked up"
         );
+    }
+
+    /// Bug this prevents: `-m 2025` read as the id 2025 when a milestone is titled `2025` (id
+    /// 3), filtering on a milestone nobody meant. Digits are a title first, an id only when no
+    /// title has them.
+    #[tokio::test]
+    async fn digits_that_are_a_title_name_that_milestone() {
+        use crate::cmd::support::testing;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            testing::one_page("[]"),
+        );
+        let fake = std::sync::Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":3,"title":"2025"}]"#),
+        ));
+        let (_, call) = listed_with(&fake, &["x", "-m", "2025"]).await;
+        assert_eq!(call.query_param("milestone"), Some("3"));
     }
 
     #[tokio::test]
