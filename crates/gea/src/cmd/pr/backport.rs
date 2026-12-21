@@ -268,14 +268,14 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
                 Err(e) => {
                     failed.push((to.clone(), unfinished(&e, &branch, &resume)));
-                    kept.push(Kept { to: to.clone(), branch });
+                    kept.push(Kept { to: to.clone(), branch, state: BackportState::Picked });
                 }
             },
             Ok(Outcome::Unfinished { branch, state }) => {
                 let finish = continue_on(&resume, &branch);
                 let said = already_unfinished(&branch, state, &finish);
                 failed.push((to.clone(), conflicted(said)));
-                kept.push(Kept { to: to.clone(), branch });
+                kept.push(Kept { to: to.clone(), branch, state });
             }
             Ok(Outcome::AlreadyThere) => {
                 support::note(
@@ -393,6 +393,8 @@ fn report(
 struct Kept {
     to: String,
     branch: String,
+    /// Where it is: a `picking` one still has conflicts to resolve before `--continue`.
+    state: BackportState,
 }
 
 /// What a target whose backport branch is already an unfinished backport says, by its state: one
@@ -434,7 +436,14 @@ fn failure(
 ) -> Error {
     let is_kept = |to: &String| kept.iter().any(|k| k.to == *to);
     if failed.iter().all(|(to, _)| is_kept(to)) {
-        let what = if total == 1 { "the backport was picked" } else { "every backport was picked" };
+        // Worded by state: one still `picking` is not picked, it has conflicts to resolve.
+        let picking = kept.iter().any(|k| k.state == BackportState::Picking);
+        let what = match (picking, total == 1) {
+            (true, true) => "the backport is unfinished, with conflicts still to resolve",
+            (true, false) => "a backport is unfinished, with conflicts still to resolve",
+            (false, true) => "the backport was picked",
+            (false, false) => "every backport was picked",
+        };
         return Error::new(ErrorKind::PartlyDone {
             what: what.to_owned(),
             done: opened.iter().map(|p| format!("opened {}", defang_line(&p.html_url))).collect(),
@@ -1951,7 +1960,11 @@ mod tests {
             status: Some(1),
         });
         let resume = resume_cmd();
-        let kept = |to: &str, branch: &str| Kept { to: to.to_owned(), branch: branch.to_owned() };
+        let kept = |to: &str, branch: &str| Kept {
+            to: to.to_owned(),
+            branch: branch.to_owned(),
+            state: BackportState::Picked,
+        };
 
         let all = vec![
             ("a".to_owned(), unfinished(&push, "backport-42-a", &resume)),
@@ -1994,6 +2007,31 @@ mod tests {
             said.contains("--continue --host h -R o/r -m 'v 1.0' --branch backport-42-a"),
             "{said}"
         );
+    }
+
+    /// Bug this prevents: a target kept still `picking` (conflicts to resolve) reported under
+    /// "the backport was picked", above advice to resolve them. The headline follows the state:
+    /// unfinished, with conflicts to resolve, while any kept target is still picking.
+    #[test]
+    fn a_kept_picking_backport_is_not_called_picked() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let argv = ["x", "42", "--to", "a"];
+        let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
+        let again = Again { n: 42, host: &HOST, slug: &SLUG, args: &args };
+        let resume = resume_cmd();
+        let picking = Kept {
+            to: "a".to_owned(),
+            branch: "backport-42-a".to_owned(),
+            state: BackportState::Picking,
+        };
+        let failed = vec![("a".to_owned(), conflicted("unfinished".to_owned()))];
+        let said = rendered(&failure(failed, 1, &again, &[picking], &resume, &[]));
+        assert!(!said.contains("was picked"), "{said}");
+        assert!(said.contains("unfinished") && said.contains("conflicts"), "{said}");
     }
 
     /// `-m` is recorded on the branch, so a bare `--continue` keeps it; one typed with
