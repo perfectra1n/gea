@@ -161,7 +161,14 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
             return None;
         }
     };
-    let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
+    // The host alone is not enough: git asking over plain http, or on another port, is not
+    // asking for the instance the token was saved for.
+    let protocol = request.get("protocol")?;
+    let entry = setup.hosts.get(&key)?;
+    if !entry.serves_origin(protocol, host) {
+        return None;
+    }
+    let url = entry.url.clone();
 
     let login = match setup.hosts.resolve_login(&key, globals.login.as_deref()) {
         Ok(login) => login,

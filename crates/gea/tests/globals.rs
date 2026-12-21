@@ -701,6 +701,131 @@ fn an_environment_token_never_reaches_an_instance_it_was_not_issued_for() {
     assert!(seen.lock().unwrap().iter().any(|h| h.contains(JOB_TOKEN)), "the job's own instance");
 }
 
+/// Bug this prevents: the environment's token reaching another instance by a path that picks a
+/// credential differently: a store forced with `GEA_CREDENTIAL_STORE`, or `auth status`, which
+/// checks every saved instance. Each one asks the same "is this token for this host" rule.
+#[test]
+fn no_credential_path_sends_the_environments_token_elsewhere() {
+    const ENV_TOKEN: &str = "the-environments-own-token";
+    for logins in ["", "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n"] {
+        let (other, seen) = recording_host();
+        let dir = tmp();
+        saved_active_host(dir.path(), &other, logins);
+        for store in ["env", "file", "keyring"] {
+            for argv in [&["api", "user", "--no-retry"][..], &["auth", "status"]] {
+                for named in [
+                    &[
+                        ("GITEA_ACTIONS", "true"),
+                        ("GITEA_SERVER_URL", NOWHERE),
+                        ("GITEA_TOKEN", ENV_TOKEN),
+                    ][..],
+                    &[("GEA_HOST", NOWHERE), ("GEA_TOKEN", ENV_TOKEN)],
+                ] {
+                    let mut c = cmd(dir.path());
+                    // No real keyring is reached: the session bus is one that does not exist.
+                    c.env("GEA_CREDENTIAL_STORE", store)
+                        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
+                    for (k, v) in named {
+                        c.env(k, v);
+                    }
+                    let _ = c
+                        .args(argv)
+                        .args(["--host", other.as_str()])
+                        .timeout(std::time::Duration::from_secs(60))
+                        .output()
+                        .expect("runs");
+                }
+            }
+        }
+        let heads = seen.lock().unwrap();
+        assert!(!heads.is_empty(), "{logins:?}: the other instance was asked");
+        assert!(
+            heads.iter().all(|h| !h.contains(ENV_TOKEN)),
+            "{logins:?}: the environment's token reached another instance: {heads:?}"
+        );
+    }
+}
+
+/// Bug this prevents: the credential helper handing a saved `https` instance's token to git asking
+/// over plain `http`, or over `https` on another port. The scheme and the effective port (443
+/// for https, 80 for http) must both be the saved instance's.
+#[test]
+fn the_credential_helper_matches_the_scheme_and_the_port() {
+    let dir = tmp();
+    let hosts = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+                 active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+                 [[hosts]]\nname = \"plain.example:3000\"\nurl = \"http://plain.example:3000\"\n\
+                 active_login = \"pl\"\n\n[[hosts.logins]]\nuser = \"pl\"\ntoken = \"pl-token\"\n";
+    let path = dir.path().join("hosts.toml");
+    std::fs::write(&path, hosts).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .env("GEA_CREDENTIAL_STORE", "file")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("{request}\n\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for request in [
+        "protocol=https\nhost=h.example",
+        "protocol=https\nhost=h.example:443",
+        "protocol=http\nhost=plain.example:3000",
+    ] {
+        assert!(get(request).contains("password="), "{request}: answered");
+    }
+    for request in [
+        "protocol=http\nhost=h.example",
+        "protocol=http\nhost=h.example:443",
+        "protocol=https\nhost=h.example:80",
+        "protocol=https\nhost=h.example:8443",
+        "protocol=https\nhost=plain.example:3000",
+        "protocol=http\nhost=plain.example",
+        "host=h.example",
+    ] {
+        assert_eq!(get(request), "", "{request}: answered");
+    }
+}
+
+/// Bug this prevents: `gea api` showing one path and sending another. A URL parser reads `\` as
+/// `/`, drops a tab or a line break, and resolves `.` and `..`, so `admin\actions\…` was reported
+/// (and judged) as one path and sent as another, and `repos/o/r/../../../x` left `/api/v1`. The
+/// endpoint is read as the parser will read it before anything sees it, and a dot segment or a
+/// control character is refused.
+#[test]
+fn an_api_endpoint_is_reported_as_it_is_sent() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .args(["api", "-X", "POST", r"repos\o\r\labels", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("would send POST https://127.0.0.1:9/api/v1/repos/o/r/labels"));
+    let (host, seen) = counting_host();
+    for endpoint in [
+        "repos/o/r/../../../../x",
+        r"a\..\..\..\x",
+        "repos/o/r/%2e%2e/x",
+        "repos/o/r/la\tbels",
+        "repos/o/r/la\nbels",
+    ] {
+        cmd(dir.path())
+            .env("GEA_HOST", &host)
+            .env("GEA_TOKEN", "t")
+            .args(["api", endpoint, "--no-retry"])
+            .assert()
+            .code(2);
+    }
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+}
+
 /// Bug this prevents: `gea auth setup-git` in a Gitea Actions job, with nothing but the job's
 /// environment, saying git would now authenticate, and then the helper answering git with nothing,
 /// so the push asked for a password. The helper answers from the environment as every other

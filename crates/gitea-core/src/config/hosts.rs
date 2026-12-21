@@ -476,6 +476,25 @@ impl HostEntry {
         self.extra.keys().chain(self.logins.iter().flat_map(|l| l.extra.keys())).map(String::as_str)
     }
 
+    /// Whether a request over `protocol` to `authority` (git's credential `protocol=` and
+    /// `host=`) goes where this instance is saved as being: the same scheme, `http` or `https`
+    /// only, and the same effective port (443 is https's when none is written, 80 http's). The
+    /// host itself is matched by [`Hosts::match_prefix`]. So a token saved for `https://h` is
+    /// never handed to `http://h` or to `https://h:80`, and one goes over plain http only to an
+    /// instance saved as `http://`.
+    pub fn serves_origin(&self, protocol: &str, authority: &str) -> bool {
+        let protocol = protocol.to_ascii_lowercase();
+        if !matches!(protocol.as_str(), "http" | "https") {
+            return false;
+        }
+        let Ok(saved) = url::Url::parse(&self.url) else { return false };
+        let Ok(asked) = url::Url::parse(&format!("{protocol}://{authority}/")) else {
+            return false;
+        };
+        saved.scheme() == asked.scheme()
+            && saved.port_or_known_default() == asked.port_or_known_default()
+    }
+
     /// The REST base, e.g. `https://example.org/gitea/api/v1`.
     pub fn api_base(&self) -> String {
         format!("{}/api/v1", self.url.trim_end_matches('/'))

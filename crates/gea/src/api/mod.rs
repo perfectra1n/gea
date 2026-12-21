@@ -427,11 +427,28 @@ fn endpoint_path(
     if trimmed.is_empty() {
         return Err(usage("the endpoint is empty; try `gea api version`".to_owned()));
     }
+    if trimmed.chars().any(char::is_control) {
+        return Err(usage(format!(
+            "{:?} holds a control character (a tab or a line break); a URL parser drops those, so              the request would go to another path than the one shown",
+            redact::typed(trimmed)
+        )));
+    }
     let (path, query) = match trimmed.split_once('?') {
         Some((path, qs)) => (path, split_query(qs)?),
         None => (trimmed, Vec::new()),
     };
-    Ok((strip_api_prefix(path), query))
+    let path = as_sent(path)?;
+    Ok((strip_api_prefix(&path), query))
+}
+
+/// The endpoint's path as the URL parser will send it, so the dry run, `--debug` and the request
+/// all name one path: a `\` is read as the `/` the parser reads it as, and a `.` or `..`
+/// segment, however spelled, is refused rather than resolved, since it would climb out of the
+/// route named (or out of `/api/v1`).
+fn as_sent(path: &str) -> Result<String> {
+    let path = path.replace('\\', "/");
+    encode::refuse_dots(&path)?;
+    Ok(path)
 }
 
 /// A usage error for an endpoint written as a URL (`https://host/api/v1/user`, `//host/…`).
