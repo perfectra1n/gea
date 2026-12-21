@@ -167,6 +167,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         if let Some(sort) = &args.sort {
             query.push(("sort", sort.as_str().to_owned()));
         }
+        // `(none)` is "no assignee" to Gitea 28's page (`applyAssigneeCondition`, and the link
+        // its own filter menu makes). Older releases read the parameter as a number, with `-1`
+        // for none; on one of those the page opens unfiltered by assignee.
         if args.no_assignee {
             query.push(("assignee", "(none)".to_owned()));
         }
