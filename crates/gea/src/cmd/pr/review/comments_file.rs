@@ -45,7 +45,9 @@ fn check(index: usize, raw: Raw) -> Result<LineComment> {
     if raw.body.trim().is_empty() {
         return Err(bad("the body is empty"));
     }
-    let (line, side) = match (raw.new_position, raw.old_position) {
+    // The API writes 0 for "no position": read it as absent before asking for exactly one.
+    let given = |p: Option<i64>| p.filter(|&n| n != 0);
+    let (line, side) = match (given(raw.new_position), given(raw.old_position)) {
         (Some(n), None) => (n, Side::New),
         (None, Some(o)) => (o, Side::Old),
         (Some(_), Some(_)) => return Err(bad("give new_position or old_position, not both")),
@@ -62,6 +64,21 @@ fn check(index: usize, raw: Raw) -> Result<LineComment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a comment with `"new_position": 3, "old_position": 0` (the API's own
+    /// shape, where 0 means "none") refused as giving both sides. A 0 is no position.
+    #[test]
+    fn a_zero_position_is_absent() {
+        let got =
+            parse(r#"[{"path":"a.rs","body":"x","new_position":3,"old_position":0}]"#).unwrap();
+        assert_eq!(got[0].side, Side::New);
+        let got =
+            parse(r#"[{"path":"a.rs","body":"x","new_position":0,"old_position":2}]"#).unwrap();
+        assert_eq!((got[0].line, got[0].side), (2, Side::Old));
+        let e =
+            parse(r#"[{"path":"a.rs","body":"x","new_position":0,"old_position":0}]"#).unwrap_err();
+        assert!(e.to_string().contains("give new_position"), "{e}");
+    }
 
     #[test]
     fn comments_file_parses_and_reports_the_bad_index() {
@@ -85,7 +102,8 @@ mod tests {
             (r#"[{"path":"a","body":"x","new_position":1,"old_position":2}]"#, 0, "not both"),
             (r#"[{"path":"","body":"x","new_position":1}]"#, 0, "path"),
             (r#"[{"path":"a","body":" ","new_position":1}]"#, 0, "body"),
-            (r#"[{"path":"a","body":"x","new_position":0}]"#, 0, "at least 1"),
+            (r#"[{"path":"a","body":"x","new_position":0}]"#, 0, "give new_position"),
+            (r#"[{"path":"a","body":"x","new_position":-1}]"#, 0, "at least 1"),
         ] {
             let e = parse(text).unwrap_err();
             assert_eq!(e.exit_code(), 2);
