@@ -105,15 +105,7 @@ pub async fn rows(
             };
             // The record wins while its pull request is open, or when no open one matches;
             // an open pull request always wins over a closed record.
-            let recorded = recorded_pr(b);
-            let open = |pr: &&PullRequest| PrState::from(*pr).is_open();
-            let chosen = match recorded {
-                Some(pr) if open(&pr) => Some(pr),
-                _ => match matching(slug, b, &prs, &by_commit) {
-                    Some(found) if open(&found) => Some(found),
-                    found => recorded.or(found),
-                },
-            };
+            let chosen = common::the_branchs(recorded_pr(b), matching(slug, b, &prs, &by_commit));
             row(b, current.as_deref(), chosen)
         })
         .collect();

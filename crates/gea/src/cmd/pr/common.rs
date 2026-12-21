@@ -132,10 +132,17 @@ async fn locate(
             rt.git(),
             "a pull request's number, URL or branch name",
         )?;
-        if let Some(found) = recorded_on(rt.git(), api, &slug, &branch).await? {
-            return Ok(found);
+        // [`the_branchs`]: a recorded pull request that is open needs no scan; otherwise the one
+        // the branch's name finds, open, wins over a closed record.
+        let recorded = recorded_on(rt.git(), api, &slug, &branch).await?.map(|f| f.pr);
+        if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
+            return Ok(Found { slug, pr: pr.clone() });
         }
-        let pr = by_branch(api, &slug, &branch).await?;
+        let pr = match (by_branch(api, &slug, &branch).await, recorded) {
+            (Ok(named), recorded) => the_branchs(recorded, Some(named)).unwrap_or_default(),
+            (Err(_), Some(recorded)) => recorded,
+            (Err(e), None) => return Err(e),
+        };
         return Ok(Found { slug, pr });
     };
     let (slug, index) = match selector.named() {
@@ -154,6 +161,23 @@ async fn locate(
     };
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
     Ok(Found { slug, pr })
+}
+
+/// Which pull request a local branch is: the one `pr checkout` `recorded` on it while that is
+/// open; else the one found by its name or commit (`matched`) while that is open; else the
+/// recorded one, else the matched one. The one rule for "this branch's pull request", which
+/// `pr view` and the rest (with no argument) and `pr list --local` both follow, so they never
+/// disagree: an open pull request always wins over a closed record.
+pub fn the_branchs<P: std::borrow::Borrow<PullRequest>>(
+    recorded: Option<P>,
+    matched: Option<P>,
+) -> Option<P> {
+    let open = |p: &P| PrState::from(p.borrow()).is_open();
+    match (recorded, matched) {
+        (Some(r), _) if open(&r) => Some(r),
+        (r, Some(m)) if open(&m) || r.is_none() => Some(m),
+        (r, _) => r,
+    }
 }
 
 /// The pull request `pr checkout` recorded on `branch` (`branch.<name>.gea-pr`), read under
@@ -414,6 +438,40 @@ mod tests {
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":7}"#);
         assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls").is_empty(), "no scan");
+    }
+
+    /// Bug this prevents: `feature`, recorded by `pr checkout` for #7, now closed, while #12 was
+    /// opened from the same branch: `pr view` showed #7. A recorded pull request counts only
+    /// while it is open, or when no open one has the branch, as `pr list --local` reads it.
+    #[test]
+    fn an_open_pull_request_wins_over_a_closed_recorded_one() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let closed = r#"{"number":7,"title":"old","state":"closed","head":{"ref":"feature","sha":"a","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let open = r#"{"number":12,"title":"new","state":"open","head":{"ref":"feature","sha":"b","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, closed),
+        );
+        let list = format!("[{open},{closed}]");
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", move |c| {
+            testing::paged(c, &list)
+        }));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.feature.gea-pr", "o/r#7")
+        };
+        let (result, out) = testing::run_captured(&["pr", "view", "--json", "number"], fake, git);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":12}"#);
     }
 
     /// Bug this prevents: the headline quoting prose as if it were a name, `there is no pull
