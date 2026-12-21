@@ -694,8 +694,29 @@ impl Job<'_> {
     fn undo(&self, tree: &dyn GitCtx, worktree: &str) {
         abort_pick(tree);
         remove_worktree(self.git, worktree);
-        let _ = self.git.delete_branch(self.branch, true);
+        let deleted = match self.git.delete_branch(self.branch, true) {
+            Ok(deleted) => deleted,
+            Err(e) if gitea_core::dry_run::withheld(&e) => return,
+            Err(_) => false,
+        };
+        // Forgotten whatever the delete did: a branch left behind must not read as an
+        // unfinished backport (`picking`) on the next run.
+        for key in KEYS {
+            let _ = self.git.config_unset_local(&format!("branch.{}.{key}", self.branch));
+        }
+        if !deleted {
+            support::warn(&undo_left(self.branch));
+        }
     }
+}
+
+/// The warning for a backport branch [`Job::undo`] could not delete.
+fn undo_left(branch: &str) -> String {
+    defang_line(&format!(
+        "warning: the backport was undone, but git would not delete its branch {branch}; delete \
+         it with `{}`",
+        support::git_hint(&["branch", "-D", branch])
+    ))
 }
 
 /// What [`Job::start`] made.
@@ -1547,6 +1568,27 @@ mod tests {
     /// refusing to overwrite a file) leaves the sequence in progress with no `CHERRY_PICK_HEAD`,
     /// and its branch behind, so the next run refused with "branch already exists". Any failure
     /// once the worktree exists undoes it all, with `--keep` too: aborted, removed, deleted.
+    /// Bug this prevents: an undo whose branch delete git refused leaving the branch recorded
+    /// `picking`, so a later run took it for an unfinished backport, and saying nothing. The
+    /// backport's record is forgotten whatever the delete did, and a refused delete is warned
+    /// about with the command that finishes the cleanup.
+    #[test]
+    fn an_undo_whose_delete_fails_forgets_the_backport_and_says_so() {
+        let picks = vec!["c1".to_owned()];
+        let git = FakeGit::repo()
+            .with_response(GitOutput::success()) // cherry-pick --abort
+            .with_response(GitOutput::success()) // worktree remove
+            .with_response(GitOutput::failure(1, "error: cannot delete")); // branch -D
+        job(&git, &picks).undo(&git, WORKTREE);
+        let lines = git.command_lines().join("\n");
+        for key in KEYS {
+            let unset = format!("config --local --unset branch.backport-42-release-1.{key}");
+            assert!(lines.contains(&unset), "{key}: {lines}");
+        }
+        let said = undo_left("backport-42-release-1");
+        assert!(said.contains("git branch -D backport-42-release-1"), "{said}");
+    }
+
     #[test]
     fn a_failure_in_the_worktree_undoes_the_backport() {
         let picks = vec!["c1".to_owned(), "c2".to_owned()];
