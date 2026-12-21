@@ -413,13 +413,16 @@ mod tests {
     #[tokio::test]
     async fn on_the_branch_switches_to_base_and_fast_forwards() {
         let git = merged_checkout()
+            .with_advertised("refs/heads/main", "basetip")
             .with_branch("topic")
             .with_rev("refs/heads/topic")
             .with_ancestor("refs/heads/topic", HEAD);
         clean(&git, &server(), &found("o/r", "closed"), Match::Name).await.unwrap();
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("checkout --no-overwrite-ignore main"), "{lines}");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore origin/main"), "{lines}");
+        // The commit the fetch brought, not `origin/main`, which a single-branch clone (or a
+        // narrowed refspec) never updates.
+        assert!(lines.contains("merge --ff-only --no-overwrite-ignore basetip"), "{lines}");
         assert!(deleted(&git, "topic"));
     }
 
@@ -446,19 +449,25 @@ mod tests {
     /// it", which would refuse the same way.
     #[test]
     fn a_fast_forward_refused_for_files_names_them() {
-        let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
+        let advertised = || FakeGit::repo().with_advertised("refs/heads/main", "basetip");
+        let git = advertised().with_in_the_way(&["local.toml"]);
         assert_eq!(
             cleanup::fast_forward(&git, "main", "origin"),
             cleanup::FastForward::InTheWay(vec!["local.toml".to_owned()])
         );
-        let diverged = FakeGit::repo().with_diverged_branch();
+        let diverged = advertised().with_diverged_branch();
         assert_eq!(
             cleanup::fast_forward(&diverged, "main", "origin"),
             cleanup::FastForward::Failed
         );
         assert_eq!(
-            cleanup::fast_forward(&FakeGit::repo(), "main", "origin"),
+            cleanup::fast_forward(&advertised(), "main", "origin"),
             cleanup::FastForward::Done
+        );
+        // The remote has no such branch any more: nothing to fast-forward to.
+        assert_eq!(
+            cleanup::fast_forward(&FakeGit::repo(), "main", "origin"),
+            cleanup::FastForward::Failed
         );
     }
 
