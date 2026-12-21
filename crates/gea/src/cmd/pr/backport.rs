@@ -510,9 +510,10 @@ fn fetch_tip(git: &dyn GitCtx, remote: &str, refname: &str) -> Result<String> {
         .ok_or_else(|| usage(format!("{remote} has no {refname}")))
 }
 
-/// Whether a cherry-pick stopped on a commit (a conflict, or nothing to commit), which is what
-/// [`Job::pick`] resolves or keeps. A sequence stopped before a commit began (an untracked file
-/// in the way) has no `CHERRY_PICK_HEAD`: it is a failure, aborted by the undo.
+/// Whether a cherry-pick stopped on a commit (a conflict, nothing to commit, or a commit git
+/// could not make), which [`Job::pick`] tells apart by the unmerged files and the index. A
+/// sequence stopped before a commit began (an untracked file in the way) has no
+/// `CHERRY_PICK_HEAD`: it is a failure, aborted by the undo.
 fn picking(git: &dyn GitCtx) -> bool {
     git.rev_exists("CHERRY_PICK_HEAD").unwrap_or(false)
 }
@@ -648,10 +649,20 @@ impl Job<'_> {
                 out = tree.try_run(&["cherry-pick", "--skip"])?;
                 continue;
             }
-            let files = tree
+            let files: Vec<String> = tree
                 .stdout_of(&["diff", "--name-only", "--diff-filter=U"])
                 .map(|f| f.lines().map(str::to_owned).collect())
                 .unwrap_or_default();
+            // Stopped with nothing in conflict and something to commit: git could not make the
+            // commit (no committer identity, a hook refusing it). Not a conflict to resolve:
+            // a failure in git's own words, undone by [`Job::pick_in`].
+            if files.is_empty() {
+                return Err(usage(format!(
+                    "could not cherry-pick to {}: {}",
+                    self.to,
+                    out.stderr.trim()
+                )));
+            }
             if !keep {
                 self.undo(tree, worktree);
             }
@@ -1384,6 +1395,32 @@ mod tests {
             .with_response(fail()) // cherry-pick
             .with_response(out("a.txt")) // unmerged files: not an empty pick
             .with_response(out("a.txt")) // the files, for the message
+    }
+
+    /// Bug this prevents: a pick that stopped with nothing in conflict and something to commit
+    /// (no committer identity, a hook refusing the commit) reported as a conflict "in" no
+    /// files, to be resolved. It is a failure, with git's own words, and undone.
+    #[test]
+    fn a_pick_stopped_without_a_conflict_is_a_failure_not_a_conflict() {
+        let picks = vec!["c1".to_owned()];
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_rev("CHERRY_PICK_HEAD")
+            .with_response(GitOutput::success()) // fetch
+            .with_response(GitOutput::success()) // worktree add
+            .with_response(GitOutput::failure(
+                128,
+                "Committer identity unknown\n\n*** Please tell me who you are.",
+            )) // cherry-pick
+            .with_response(out("")) // unmerged files: none
+            .with_response(GitOutput::failure(1, "")) // diff --cached --quiet: something staged
+            .with_response(out("")); // unmerged files, for the message: none
+        let e = pick(&job(&git, &picks), &git, true).expect_err("not a conflict");
+        let said = rendered(&e);
+        assert!(said.contains("Committer identity unknown"), "{said}");
+        assert!(!said.contains("conflict"), "{said}");
     }
 
     /// Bug this prevents: a backport made in the user's checkout, where the cherry-pick (which

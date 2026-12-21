@@ -328,14 +328,15 @@ mod tests {
         assert!(git.merge_ff_only("other").unwrap(), "a fast-forward");
     }
 
-    /// A cherry-pick of several commits that stops on an untracked file, before it began a
-    /// commit, leaves only the `sequencer` directory: no `CHERRY_PICK_HEAD`. It is still in
-    /// progress, and `cherry-pick --abort` ends it.
-    #[test]
-    fn a_sequence_stopped_before_its_commit_is_a_cherry_pick_in_progress() {
+    /// A repository on `main` with a branch `src` of two commits, `one` and `two`, each adding
+    /// that file; committer identity set in the repository, so a pick needs nothing from the
+    /// environment (CI has no global identity, and a pick git cannot commit stops elsewhere).
+    fn two_to_pick() -> tempfile::TempDir {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path();
         git_ok(root, &["init", "-q", "-b", "main"]);
+        git_ok(root, &["config", "user.name", "t"]);
+        git_ok(root, &["config", "user.email", "t@example.org"]);
         std::fs::write(root.join("a"), "a\n").expect("a");
         git_ok(root, &["add", "a"]);
         git_ok(root, &["commit", "-q", "-m", "a"]);
@@ -346,13 +347,37 @@ mod tests {
             git_ok(root, &["commit", "-q", "-m", name]);
         }
         git_ok(root, &["checkout", "-q", "main"]);
+        repo
+    }
+
+    /// A cherry-pick sequence is in progress however it stopped, whatever state files this git
+    /// leaves for it: before a commit began (an untracked file in the way, where git keeps only
+    /// the sequence), and on a commit (a conflict, where it keeps the commit being picked too).
+    /// Either way `cherry-pick --abort` ends it.
+    #[test]
+    fn a_stopped_cherry_pick_sequence_is_in_progress_however_it_stopped() {
+        // Stopped on an untracked file in the way of `two`.
+        let repo = two_to_pick();
+        let root = repo.path();
         std::fs::write(root.join("two"), "mine\n").expect("untracked, in the way");
         let git = GitCli::in_dir(root);
         assert!(!git.cherry_pick_in_progress().unwrap());
         let picked = git.try_run(&["cherry-pick", "src~1", "src"]).unwrap();
         assert!(!picked.ok, "stopped on two");
-        assert!(!git.rev_exists("CHERRY_PICK_HEAD").unwrap(), "no CHERRY_PICK_HEAD");
         assert!(git.cherry_pick_in_progress().unwrap(), "the sequence is in progress");
+        assert!(git.run(&["cherry-pick", "--abort"]).is_ok());
+        assert!(!git.cherry_pick_in_progress().unwrap());
+
+        // Stopped on a conflict in `two`.
+        let repo = two_to_pick();
+        let root = repo.path();
+        std::fs::write(root.join("two"), "mine\n").expect("a clashing file");
+        git_ok(root, &["add", "two"]);
+        git_ok(root, &["commit", "-q", "-m", "mine"]);
+        let git = GitCli::in_dir(root);
+        let picked = git.try_run(&["cherry-pick", "src~1", "src"]).unwrap();
+        assert!(!picked.ok, "stopped on two");
+        assert!(git.cherry_pick_in_progress().unwrap(), "the conflicted pick is in progress");
         assert!(git.run(&["cherry-pick", "--abort"]).is_ok());
         assert!(!git.cherry_pick_in_progress().unwrap());
     }
