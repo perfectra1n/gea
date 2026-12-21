@@ -299,7 +299,7 @@ pub fn guard_binary(mime: &str, term: &Term, dest: &Dest, force: bool) -> Result
     }
     Err(usage(format!(
         "refusing to write {mime} to the terminal; it would likely corrupt your session.\n\
-         redirect it with `--output <file>`, pipe it somewhere, or pass --force to override"
+         redirect it with `--output FILE`, pipe it somewhere, or pass --force to override"
     )))
 }
 

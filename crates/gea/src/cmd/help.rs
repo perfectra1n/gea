@@ -87,7 +87,7 @@ fn overview() -> String {
     for topic in Topic::ALL {
         text.push_str(&format!("  {:<12} {}\n", topic.name(), topic.summary()));
     }
-    text.push_str("\nRun `gea help <topic>` to read one, or `gea help <command>` for a command.\n");
+    text.push_str("\nRun `gea help TOPIC` to read one, or `gea help COMMAND` for a command.\n");
     text
 }
 
@@ -117,7 +117,7 @@ fn raw_help(words: &[String]) -> Result<String> {
     match crate::raw::root(group, leaf).try_get_matches_from(&argv) {
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => Ok(e.render().to_string()),
         _ => Err(support::usage(format!(
-            "no command `gea {}`; `gea raw search <words>` finds an operation",
+            "no command `gea {}`; `gea raw search WORDS` finds an operation",
             words.join(" ")
         ))),
     }
@@ -129,6 +129,12 @@ mod tests {
 
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Bug this prevents: `gea help <topic>` in the overview, which a shell reads as a redirect.
+    #[test]
+    fn the_overview_names_commands_that_paste() {
+        crate::cmd::support::testing::assert_pasteable(&overview());
     }
 
     #[test]

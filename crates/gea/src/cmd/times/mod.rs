@@ -477,8 +477,8 @@ fn no_results(args: &ListArgs) -> String {
         (false, None) => "this repository".to_owned(),
     };
     format!(
-        "No tracked time on {scope}. `gea times add <issue> <duration>` records some, and \
-         `gea stopwatch start <issue>` times it live."
+        "No tracked time on {scope}. `gea times add ISSUE DURATION` records some, and \
+         `gea stopwatch start ISSUE` times it live."
     )
 }
 

@@ -405,7 +405,7 @@ impl EditorStdio {
 fn editor_command(editor: &str, file: &std::path::Path) -> Result<std::process::Command> {
     if editor.trim().is_empty() {
         return Err(usage(
-            "no editor is configured; set GEA_EDITOR, or `gea config set editor <cmd>`; `gea help environment` lists the order",
+            "no editor is configured; set GEA_EDITOR, or `gea config set editor CMD`; `gea help environment` lists the order",
         ));
     }
     if cfg!(windows) {
@@ -716,7 +716,7 @@ pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
     };
     result.map_err(|e| {
         usage(format!(
-            "could not open a browser for {url}: {e}\nset one with `gea config set browser <cmd>`"
+            "could not open a browser for {url}: {e}\nset one with `gea config set browser CMD`"
         ))
     })
 }

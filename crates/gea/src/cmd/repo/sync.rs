@@ -154,12 +154,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
         Some(s) => s.complete(rt.host(), api, DefaultOwner::Me).await?,
         None => rt.repo(globals)?.slug.clone(),
     };
-    let remote = super::remote_for(rt, &base)?.ok_or_else(|| {
-        usage(format!(
-            "no git remote in this checkout points at {base}; add one with \
-             `git remote add upstream <url>`, or name the fork to sync on the server instead"
-        ))
-    })?;
+    let remote = super::remote_for(rt, &base)?.ok_or_else(|| no_remote(&base))?;
 
     let branch = match &args.branch {
         Some(b) => b.clone(),
@@ -242,10 +237,26 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     Ok(format!("Reset {branch} to {target}"))
 }
 
+/// No remote in this checkout points at `base`.
+fn no_remote(base: &RepoSlug) -> Error {
+    usage(format!(
+        "no git remote in this checkout points at {base}; add one with `{}`, or name the fork to \
+         sync on the server instead",
+        support::git_hint(&["remote", "add", "upstream", "URL"])
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cmd::support::testing;
+
+    /// Bug this prevents: `git remote add upstream <url>`, which a shell reads as a redirect.
+    #[test]
+    fn the_missing_remote_hint_pastes() {
+        let base: RepoSlug = "o/r".parse().unwrap();
+        testing::assert_pasteable(&no_remote(&base).to_string());
+    }
     use gitea_core::http::FakeTransport;
     use gitea_core::http::transport::Canned;
     use std::sync::Arc;

@@ -51,7 +51,7 @@ Choose a command:
   gea raw <group> <op>      commands generated from the API specification
   gea <noun> <verb>         common tasks such as pr list and repo clone
 
-`gea raw search <words>` finds an operation when you do not know its name.";
+`gea raw search WORDS` finds an operation when you do not know its name.";
 
 /// The Gitea release the vendored API description came from, e.g. `1.27.3`.
 ///

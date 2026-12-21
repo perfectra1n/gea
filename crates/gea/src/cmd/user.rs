@@ -519,7 +519,7 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
     if !armored.contains("BEGIN PGP PUBLIC KEY BLOCK") {
         return Err(support::usage(
             "that does not look like an armoured PGP public key; export one with \
-             `gpg --armor --export <key-id>`"
+             `gpg --armor --export KEY-ID`"
                 .to_owned(),
         ));
     }

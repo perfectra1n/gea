@@ -179,7 +179,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let mirrors = fetch(api, globals, slug).await?;
     let shown = Shown::counted("push mirrors").when_empty(format!(
-        "{slug} has no push mirrors. Add one with `gea mirror add <address>`. For a new pull mirror, use `gea repo create --mirror-from`."
+        "{slug} has no push mirrors. Add one with `gea mirror add ADDRESS`. For a new pull mirror, use `gea repo create --mirror-from`."
     ));
     emit.list(&mirrors, shown, |t| fill_list(t, &mirrors))?;
     if !emit.machine() && mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
@@ -283,7 +283,7 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
     if !do_pull && !do_push {
         return Err(support::usage(format!(
-            "{slug} has no mirrors to sync. Add a push mirror with `gea mirror add <address>`. Pull mirrors must be created with `gea repo create --mirror-from`."
+            "{slug} has no mirrors to sync. Add a push mirror with `gea mirror add ADDRESS`. Pull mirrors must be created with `gea repo create --mirror-from`."
         )));
     }
 
@@ -364,12 +364,12 @@ pub(crate) fn render_status(
         let _ = writeln!(
             o,
             "  Gitea can only make a repository a pull mirror when it is created:\n  \
-             `gea repo create <name> --mirror-from <url>`."
+             `gea repo create NAME --mirror-from URL`."
         );
     }
     let _ = writeln!(o);
     if mirrors.is_empty() {
-        let _ = writeln!(o, "push mirrors none  (`gea mirror add <address>`)");
+        let _ = writeln!(o, "push mirrors none  (`gea mirror add ADDRESS`)");
         return o;
     }
     let _ = writeln!(o, "push mirrors  {} (force push of every branch and tag)", mirrors.len());
