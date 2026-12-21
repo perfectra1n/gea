@@ -121,6 +121,61 @@ pub fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<
     hits.first().map(|hit| hit.name.clone())
 }
 
+/// Why the local branch [`find_local`] found by commit alone is somebody else's, to be kept with
+/// this note: it tracks another branch than the head, or it is another open pull request's head
+/// (by name in this repository, or by commit). `topic-b`, cut from `topic`'s tip, is at #7's
+/// head commit as much as `topic` is. `None` for a branch found by the head's name, which is the
+/// head's whatever it tracks, and for one nothing else claims.
+pub async fn claimed_elsewhere(
+    api: &Api,
+    git: &dyn GitCtx,
+    found: &common::Found,
+    by: Match,
+) -> Result<Option<String>> {
+    let pr = &found.pr;
+    let (Some(name), Some(head)) = (find_local(git, found, by), pr.head.as_ref()) else {
+        return Ok(None);
+    };
+    if common::head_in_repo(&found.slug, pr) && head.r#ref == name {
+        return Ok(None);
+    }
+    let n = pr.number;
+    let local = git.local_branches()?.into_iter().find(|b| b.name == name);
+    let delete = format!("delete it with `git branch -D {name}` if it is done with");
+    if let Some(local) = &local
+        && let Some(up) = local.upstream.as_deref()
+        && up != head.r#ref
+    {
+        let remote = local.remote.as_deref().unwrap_or(".");
+        return Ok(Some(format!(
+            "kept local branch {name}: it is at #{n}'s head commit, but it tracks {remote}/{up}, \
+             not {}; {delete}",
+            head.r#ref
+        )));
+    }
+    let tip = local.map(|b| b.tip).unwrap_or_default();
+    let others: Vec<String> = open_pull_requests(api, &found.slug)
+        .await?
+        .iter()
+        .filter(|other| other.number != n)
+        .filter(|other| {
+            other.head.as_ref().is_some_and(|h| {
+                (common::head_in_repo(&found.slug, other) && h.r#ref == name)
+                    || (!tip.is_empty() && h.sha == tip)
+            })
+        })
+        .map(|other| format!("#{}", other.number))
+        .collect();
+    if others.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "kept local branch {name}: it is at #{n}'s head commit, but it is also the head of open \
+         pull request {}; {delete}",
+        others.join(", ")
+    )))
+}
+
 /// Delete the pull request's local branch if everything on it reached the server.
 ///
 /// The head commit is fetched from `remote` (as `refs/pull/<n>/head`) when this clone does not

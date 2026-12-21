@@ -107,16 +107,24 @@ async fn tidy(
         }
         Inspected::Deletable(_) => {}
     }
-    let pruned = cleanup::prune(git, found, remote, by);
+    // A branch found by commit alone may be another pull request's: kept, with a note.
+    let pruned = match cleanup::claimed_elsewhere(api, git, found, by).await? {
+        Some(said) => {
+            support::note(term, &defang_line(&said));
+            None
+        }
+        None => Some(cleanup::prune(git, found, remote, by)),
+    };
     match &pruned {
-        Pruned::Kept { branch, why } => return Err(kept(branch, why, n.get())),
-        Pruned::NothingLocal => support::note(
+        None => {}
+        Some(Pruned::Kept { branch, why }) => return Err(kept(branch, why, n.get())),
+        Some(Pruned::NothingLocal) => support::note(
             term,
             &format!(
                 "no local branch belongs to #{n}, so only its branch on the server is cleaned up"
             ),
         ),
-        Pruned::Deleted { branch, switched_to } => {
+        Some(Pruned::Deleted { branch, switched_to }) => {
             if let Some(base) = switched_to {
                 let level =
                     remote.map_or(FastForward::Failed, |r| cleanup::fast_forward(git, base, r));
@@ -140,7 +148,7 @@ async fn tidy(
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
     if let Some(refused) = refusal(&done, host) {
         // It changed since the first look, while the local steps above ran; those stand.
-        if matches!(pruned, Pruned::Deleted { .. }) {
+        if matches!(pruned, Some(Pruned::Deleted { .. })) {
             support::note(term, "the server branch changed while the local branch was cleaned up");
         }
         return Err(refused);
@@ -384,6 +392,38 @@ mod tests {
         let fake = server();
         clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
         assert!(!deleted(&git, "mine"));
+    }
+
+    /// Bug this prevents: `topic-b`, cut from `topic`'s tip and the head of its own open pull
+    /// request, matched #7 by commit and was deleted. A branch found only by commit that is
+    /// another open pull request's head, or that tracks another branch, is kept with a note; the
+    /// server branch is still cleaned up.
+    #[tokio::test]
+    async fn a_branch_found_by_commit_that_is_someone_elses_is_kept() {
+        let open = r#"[{"number":8,"head":{"ref":"topic-b","sha":"abc0000000000000000000000000000000000000","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+        let git = merged_checkout()
+            .with_local_branch("topic-b", HEAD, None)
+            .with_ancestor("refs/heads/topic-b", HEAD);
+        let fake = stacked_on(HEAD, open);
+        clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(!deleted(&git, "topic-b"), "#8's head stays");
+        assert_eq!(testing::calls(&fake, "DELETE", BRANCH).len(), 1, "#7's server branch goes");
+        let api = testing::api_at("https://git.example.com", fake.clone());
+        let said = cleanup::claimed_elsewhere(&api, &git, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap()
+            .expect("kept");
+        assert!(said.contains("topic-b") && said.contains("#8"), "{said}");
+
+        // One tracking another branch is somebody's work started from the head, too.
+        let git = merged_checkout()
+            .with_tracking_branch("wip", HEAD, "origin", "wip")
+            .with_ancestor("refs/heads/wip", HEAD);
+        let fake = server();
+        clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(!deleted(&git, "wip"), "it tracks origin/wip, not topic");
+        // By name it is the head's whatever it tracks, and by commit with no upstream it is a
+        // renamed copy: both are still pruned (the tests above and below).
     }
 
     #[tokio::test]
