@@ -138,6 +138,19 @@ impl Fix {
         Self(quoted.join(" "))
     }
 
+    /// Clear the environment variable `var` in the shell the user runs gea from: `unset VAR`,
+    /// or on Windows, where that shell is PowerShell, `Remove-Item Env:VAR`.
+    pub fn unset(var: &str) -> Self {
+        Self::unset_on(var, cfg!(windows))
+    }
+
+    fn unset_on(var: &str, windows: bool) -> Self {
+        match windows {
+            true => Self(format!("Remove-Item Env:{var}")),
+            false => Self::shell(&["unset", var]),
+        }
+    }
+
     /// This command with its output written to `path`: `gea completion bash > path`.
     #[must_use]
     pub fn to_file(self, path: &std::path::Path) -> Self {
@@ -355,6 +368,12 @@ mod tests {
         let fix = Fix::from_error(&e).expect("a command");
         assert!(fix.as_str().starts_with("gea auth login"), "{fix}");
         assert!(fix.as_str().contains("forge.test"), "{fix}");
+    }
+
+    #[test]
+    fn an_unset_fix_is_the_one_the_platforms_shell_takes() {
+        assert_eq!(Fix::unset_on("GEA_TOKEN", false).as_str(), "unset GEA_TOKEN");
+        assert_eq!(Fix::unset_on("GEA_TOKEN", true).as_str(), "Remove-Item Env:GEA_TOKEN");
     }
 
     #[test]

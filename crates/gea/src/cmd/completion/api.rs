@@ -4,6 +4,13 @@
 //! `api_completion` is not `disabled` for it. Anything else — no repository here, a refusal, an
 //! error, a slow server — is no candidates, silently: completion's stderr lands on the prompt.
 //!
+//! Where a route filters on the server, the value typed so far goes with the request: `q` for
+//! repositories (`/repos/search`), users (`/users/search`) and branches, `name` for milestones.
+//! Everywhere else (issue and pull request numbers, labels, tags, releases, workflows, runs,
+//! boards, secrets, variables) the newest [`LIMIT`] are fetched and filtered here, so an older
+//! one is not offered. Issue numbers are not searched for: Gitea's issue `q` matches titles and
+//! bodies, not numbers.
+//!
 //! Nothing is cached and nothing is written. The requests go through [`Runtime::inspect_if`] on
 //! a worker thread, which decides from the configuration whether to ask at all before it reads a
 //! credential, sends every request at once, and hands each answer back as it arrives; whatever
@@ -271,13 +278,17 @@ fn plan(
             Some(org) => one(Some(format!("/orgs/{org}/labels")), none(), labels),
             None => one(in_repo("labels"), none(), labels),
         },
-        Source::Milestone => one(in_repo("milestones"), vec![("state", state.into())], |v| {
-            list(v, |i| Some(Item::new(text(i, "title"), text(i, "description"))))
-        }),
-        Source::Branch => one(in_repo("branches"), none(), branches),
+        Source::Milestone => {
+            let mut query = vec![("state", state.into())];
+            query.extend(typed("name", current));
+            one(in_repo("milestones"), query, |v| {
+                list(v, |i| Some(Item::new(text(i, "title"), text(i, "description"))))
+            })
+        }
+        Source::Branch => one(in_repo("branches"), typed("q", current), branches),
         Source::Tag => one(in_repo("tags"), none(), tags),
         Source::Revision => {
-            let mut plan = one(in_repo("branches"), none(), branches)?;
+            let mut plan = one(in_repo("branches"), typed("q", current), branches)?;
             plan.extend(one(in_repo("tags"), none(), tags)?);
             Some(plan)
         }
@@ -382,12 +393,19 @@ fn plan(
                 Some(plan)
             }
         },
+        // Nothing typed: your own repositories. A name typed: the instance's search for it (and
+        // for `owner/na`, for `na`, kept to that owner by the prefix filter). Just `owner/`: that
+        // owner's repositories.
         Source::Repo => match current.split_once('/') {
-            Some((owner, _)) => {
+            Some((owner, "")) => {
                 let owner = encode::seg(owner).ok()?;
                 Some(vec![(format!("/users/{owner}/repos"), none(), repos)])
             }
-            None => Some(vec![("/user/repos".to_owned(), none(), repos)]),
+            Some((_, name)) => {
+                Some(vec![("/repos/search".to_owned(), typed("q", name), searched_repos)])
+            }
+            None if current.is_empty() => Some(vec![("/user/repos".to_owned(), none(), repos)]),
+            None => Some(vec![("/repos/search".to_owned(), typed("q", current), searched_repos)]),
         },
         Source::PushMirror => one(in_repo("push_mirrors"), none(), |v| {
             // The address without any credentials it carries.
@@ -499,6 +517,20 @@ fn teams_of_org(v: &Value) -> Vec<Item> {
 /// A team's bare name, for a command whose organization is its own argument.
 fn bare_teams(v: &Value) -> Vec<Item> {
     list(v, |i| Some(Item::new(text(i, "name"), text(i, "description"))))
+}
+
+/// `GET /repos/search`'s repositories, inside its `data`.
+fn searched_repos(v: &Value) -> Vec<Item> {
+    repos(&v["data"])
+}
+
+/// `key=current` as a query, for a route that filters on the server; nothing when nothing is
+/// typed.
+fn typed(key: &'static str, current: &str) -> Vec<(&'static str, String)> {
+    match current.is_empty() {
+        true => Vec::new(),
+        false => vec![(key, current.to_owned())],
+    }
 }
 
 fn repos(v: &Value) -> Vec<Item> {

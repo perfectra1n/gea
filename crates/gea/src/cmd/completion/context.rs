@@ -85,19 +85,37 @@ fn values_of(m: &clap::ArgMatches) -> BTreeMap<String, Vec<String>> {
 }
 
 /// Expand a user alias in the command position the way running the line would, keeping the
-/// cursor on the same word: only the words before the cursor are expanded, so an alias still
-/// being typed is not, and the words from the cursor on follow the expansion. `expand` is
-/// [`crate::cmd::alias::expand`]; an error leaves the line as it was.
+/// cursor on the same word. The word under the cursor goes through the expansion as an argument
+/// of its own, so an alias with a placeholder (`co = 'pr checkout $1'`) takes it as its `$1` and
+/// `gea co <TAB>` completes what `pr checkout` takes there; the words after it follow. An alias
+/// still being typed is not expanded (it is the cursor's word). `expand` is
+/// [`crate::cmd::alias::expand`]'s quiet form; an error, or a cursor word that is not UTF-8,
+/// leaves the line as it was.
 pub fn expand_alias(
     words: Vec<OsString>,
     index: usize,
     expand: impl FnOnce(&[OsString]) -> Result<Vec<OsString>>,
 ) -> (Vec<OsString>, usize) {
-    let index = index.min(words.len());
-    let Ok(head) = expand(&words[..index]) else { return (words, index) };
-    let at = head.len();
-    let mut out = head;
-    out.extend(words[index..].iter().cloned());
+    /// What the cursor's word travels through the expansion as, to be found again after it.
+    const CURSOR: &str = "\u{1}gea-completion-cursor\u{1}";
+    let index = index.min(words.len().saturating_sub(1));
+    let Some(current) = words.get(index).and_then(|w| w.to_str()) else { return (words, index) };
+    let mut input = words[..index].to_vec();
+    input.push(OsString::from(CURSOR));
+    let Ok(expanded) = expand(&input) else { return (words, index) };
+    let mut out: Vec<OsString> = Vec::with_capacity(expanded.len() + words.len() - index);
+    let mut at = None;
+    for word in expanded {
+        match word.to_str().filter(|w| w.contains(CURSOR)) {
+            Some(w) => {
+                at = Some(out.len());
+                out.push(OsString::from(w.replace(CURSOR, current)));
+            }
+            None => out.push(word),
+        }
+    }
+    let Some(at) = at else { return (words, index) };
+    out.extend(words[index + 1..].iter().cloned());
     (out, at)
 }
 
@@ -175,6 +193,31 @@ mod tests {
         // The alias being typed is not expanded.
         let (line, at) = expand_alias(words(&["gea", "prs"]), 1, aliases);
         assert_eq!((line, at), (words(&["gea", "prs"]), 1));
+    }
+
+    /// Bug this prevents: `gea co <TAB>` for `co = 'pr checkout $1'` expanding to nothing (its
+    /// `$1` missing), so the pull request it takes did not complete. The cursor's word is the
+    /// `$1`.
+    #[test]
+    fn a_placeholder_alias_takes_the_cursor_word_as_its_argument() {
+        let co = |w: &[OsString]| -> Result<Vec<OsString>> {
+            match w {
+                [gea, co, arg, rest @ ..] if co == "co" => {
+                    let mut out = vec![gea.clone(), "pr".into(), "checkout".into(), arg.clone()];
+                    out.extend(rest.iter().cloned());
+                    Ok(out)
+                }
+                [_, co] if co == "co" => Err(gitea_core::error::usage("co needs $1")),
+                other => Ok(other.to_vec()),
+            }
+        };
+        let (line, at) = expand_alias(words(&["gea", "co", "4"]), 2, co);
+        assert_eq!(line, words(&["gea", "pr", "checkout", "4"]));
+        assert_eq!(at, 3);
+        // Words after the cursor follow the expansion.
+        let (line, at) = expand_alias(words(&["gea", "co", "", "--force"]), 2, co);
+        assert_eq!(line, words(&["gea", "pr", "checkout", "", "--force"]));
+        assert_eq!(at, 3);
     }
 
     #[test]

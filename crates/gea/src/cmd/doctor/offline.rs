@@ -187,19 +187,36 @@ pub fn config(local: &Local<'_>) -> Check {
         return broken(e);
     }
     let detail = format!("{} (from {})", dir.display(), source.describe());
-    // An alias a command of the same name now hides never runs: said with the rest.
-    let shadowed: Vec<Error> = local
+    // An alias a command of the same name now hides never runs: said with the rest, its fix
+    // both steps (save it under a free name, then remove it).
+    let aliases = local.config.as_ref().map(Config::aliases).unwrap_or_default();
+    let hidden: Vec<(Error, Option<Fix>)> = local
         .config
         .as_ref()
         .map(crate::cmd::alias::shadowed)
         .unwrap_or_default()
         .iter()
-        .map(|(name, expansion)| crate::cmd::alias::shadow_warning(name, expansion))
+        .map(|(name, expansion)| {
+            let fix = Fix::all([
+                Fix::gea(
+                    Command::new("alias set")
+                        .operand(&crate::cmd::alias::free_name(&aliases, name))
+                        .operand(expansion),
+                ),
+                Fix::gea(Command::new("alias delete").operand(name)),
+            ]);
+            (crate::cmd::alias::shadow_warning(&aliases, name, expansion), fix)
+        })
         .collect();
-    let warnings: Vec<&Error> = local.hosts_warnings.iter().chain(&shadowed).collect();
+    let warnings: Vec<(&Error, Option<Fix>)> = local
+        .hosts_warnings
+        .iter()
+        .map(|e| (e, Fix::from_error(e)))
+        .chain(hidden.iter().map(|(e, f)| (e, f.clone())))
+        .collect();
     match warnings.as_slice() {
         [] => Check::ok(CheckName::Config, detail),
-        [first, rest @ ..] => {
+        [(first, fix), rest @ ..] => {
             let more = match rest.len() {
                 0 => String::new(),
                 n => format!(" (and {n} more)"),
@@ -207,7 +224,7 @@ pub fn config(local: &Local<'_>) -> Check {
             Check::warning(
                 CheckName::Config,
                 format!("{detail}: {}{more}", render::error_headline(first)),
-                Fix::from_error(first),
+                fix.clone(),
             )
         }
     }
@@ -265,7 +282,7 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
     {
         problems.push((
             "GEA_TOKEN and GITEA_TOKEN differ, and gea sends GEA_TOKEN's".to_owned(),
-            Some(Fix::shell(&["unset", "GITEA_TOKEN"])),
+            Some(Fix::unset("GITEA_TOKEN")),
         ));
     }
     if let Some(found) = ["GEA_HOST", "GITEA_HOST"].iter().find_map(|k| env.lookup(k)) {
@@ -287,7 +304,7 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
     {
         problems.push((
             format!("${} is neither text nor json", value.name),
-            Some(Fix::shell(&["unset", &value.name])),
+            Some(Fix::unset(&value.name)),
         ));
     }
     if problems.is_empty() {

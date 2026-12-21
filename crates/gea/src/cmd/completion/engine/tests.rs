@@ -630,10 +630,14 @@ fn a_repository_typed_with_its_host_completes_on_that_host() {
     let fake = Arc::new(t::on(
         t::transport(),
         "GET",
-        "/api/v1/user/repos",
-        Canned::json(200, r#"[{"full_name":"o/r","description":"x"},{"full_name":"p/q"}]"#),
+        "/api/v1/repos/search",
+        Canned::json(
+            200,
+            r#"{"data":[{"full_name":"o/r","description":"x"},{"full_name":"p/q"}]}"#,
+        ),
     ));
     let found = tab(&["gea", "-R", "forge.test/o"], &fake);
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/search")[0].query_param("q"), Some("o"));
     assert!(found.contains(&"forge.test/o/r".to_owned()), "{found:?}");
     assert!(!found.iter().any(|f| f.contains("p/q")), "{found:?}");
     let before = fake.calls().len();
@@ -747,4 +751,48 @@ fn only_assignee_arguments_offer_the_repositorys_assignees() {
     let searched = t::calls(&fake, "GET", "/api/v1/users/search").len();
     assert_eq!(values(&["gea", "issue", "list", "--author", ""]), ["@me"]);
     assert_eq!(t::calls(&fake, "GET", "/api/v1/users/search").len(), searched);
+}
+
+/// Where a route filters on the server, the typed text goes with the request, so a match older
+/// than the newest 50 is still found: repositories and branches by `q`, milestones by `name`.
+#[test]
+fn typed_text_is_sent_where_the_server_filters() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/search",
+        Canned::json(200, r#"{"data":[{"full_name":"acme/widget"}]}"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/branches",
+        Canned::json(200, r#"[{"name":"feature-x"}]"#),
+    );
+    let fake = t::on(fake, "GET", "/api/v1/repos/o/r/tags", Canned::json(200, "[]"));
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/milestones",
+        Canned::json(200, r#"[{"title":"v1.0"}]"#),
+    ));
+    let last = |path: &str, key: &str| -> Option<String> {
+        t::calls(&fake, "GET", path).last().and_then(|c| c.query_param(key).map(str::to_owned))
+    };
+    assert_eq!(
+        tab(&["gea", "repo", "view", "wid"], &fake),
+        Vec::<String>::new(),
+        "prefix-filtered"
+    );
+    assert_eq!(last("/api/v1/repos/search", "q").as_deref(), Some("wid"));
+    tab(&["gea", "repo", "view", "acme/wid"], &fake);
+    assert_eq!(last("/api/v1/repos/search", "q").as_deref(), Some("wid"));
+    assert!(tab(&["gea", "repo", "view", "acme/wid"], &fake).contains(&"acme/widget".to_owned()));
+    tab(&["gea", "branch", "view", "feat"], &fake);
+    assert_eq!(last("/api/v1/repos/o/r/branches", "q").as_deref(), Some("feat"));
+    tab(&["gea", "issue", "edit", "7", "--milestone", "v1"], &fake);
+    assert_eq!(last("/api/v1/repos/o/r/milestones", "name").as_deref(), Some("v1"));
+    // Nothing typed, nothing sent.
+    tab(&["gea", "branch", "view", ""], &fake);
+    assert_eq!(last("/api/v1/repos/o/r/branches", "q"), None);
 }

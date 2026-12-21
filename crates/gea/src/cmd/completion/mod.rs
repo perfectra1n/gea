@@ -231,8 +231,12 @@ pub fn is_current(script: &str) -> bool {
 
 /// Which kind of script `script` is, by its marker, whichever version wrote it: so a `--static`
 /// script is regenerated as one. A script with no marker was written by a gea from before
-/// markers, which wrote only self-contained scripts, so it is a static one too: nobody moves to
-/// a script that runs gea (and may ask the instance) on every TAB without choosing it.
+/// markers, which wrote only self-contained scripts, so it is a static one too.
+///
+/// This holds for upgrades *from* this version on. An older gea running `gea upgrade` to this
+/// one regenerates with its own command line, `gea completion <shell>`, which now prints the
+/// dynamic script: that one upgrade moves a script to the dynamic kind, and
+/// `gea completion <shell> --static` puts the static one back.
 pub fn kind_of(script: &str) -> Kind {
     let last = last_line(script).unwrap_or_default();
     match last.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -309,17 +313,22 @@ fn raw_group_stubs() -> Command {
     raw
 }
 
-/// Every top-level word `gea` itself answers to, for `alias set`'s shadow check.
-pub fn command_names() -> Vec<String> {
-    let root = root();
-    let mut out = Vec::new();
-    for sc in root.get_subcommands() {
-        out.push(sc.get_name().to_owned());
-        out.extend(sc.get_all_aliases().map(str::to_owned));
-    }
-    out.sort();
-    out.dedup();
-    out
+/// Every top-level word `gea` itself answers to, for `alias set`'s shadow check and for telling
+/// an alias a later command hides from one that runs. Worked out once per process (it builds
+/// the command tree), and only when asked: never on a line whose first word is no alias.
+pub fn command_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let root = root();
+        let mut out = Vec::new();
+        for sc in root.get_subcommands() {
+            out.push(sc.get_name().to_owned());
+            out.extend(sc.get_all_aliases().map(str::to_owned));
+        }
+        out.sort();
+        out.dedup();
+        out
+    })
 }
 
 #[cfg(test)]

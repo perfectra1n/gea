@@ -754,9 +754,13 @@ fn checkout_repositories_on_another_host_carry_it() {
 #[test]
 fn an_alias_a_new_command_shadows_is_reported_and_not_expanded() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "[aliases]\ndoctor = \"pr list\"\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[aliases]\ndoctor = \"pr list\"\nd = \"doctor --offline\"\n",
+    )
+    .unwrap();
     let out = cmd(dir.path())
-        .args(["doctor", "--offline", "--json", "name,status,detail"])
+        .args(["doctor", "--offline", "--json", "name,status,detail,fix"])
         .output()
         .unwrap();
     let stderr = text(&out.stderr);
@@ -765,6 +769,17 @@ fn an_alias_a_new_command_shadows_is_reported_and_not_expanded() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor ran");
     let config = v.as_array().unwrap().iter().find(|c| c["name"] == "config").unwrap();
     assert!(config["detail"].as_str().unwrap().contains("alias doctor"), "{v}");
+    // Its fix is both steps: save it under a free name, then remove it.
+    assert_eq!(
+        config["fix"].as_str(),
+        Some("gea alias set doctor-alias 'pr list'; gea alias delete doctor"),
+        "{v}"
+    );
+    // Reached through another alias, the command still wins, and says so.
+    let out = cmd(dir.path()).args(["d", "--json", "name"]).output().unwrap();
+    assert!(text(&out.stderr).contains("the alias doctor is never used"), "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor ran");
+    assert!(v.as_array().unwrap().iter().any(|c| c["name"] == "instance"), "{v}");
 
     let out =
         cmd(dir.path()).env("GEA_COMPLETE", "fish").args(["--", "gea", "doc"]).output().unwrap();

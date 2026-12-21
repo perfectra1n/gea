@@ -2040,9 +2040,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             Line::text("replace it with ")
                 .and_cmd(command_with("alias import --clobber", &[file], None, None)),
         ),
-        Warning { fix: WarningFix::RenameAlias { name, expansion }, .. } => a
+        Warning { fix: WarningFix::RenameAlias { name, to, expansion }, .. } => a
             .todo(Line::text("save it under another name, then remove this one:"))
-            .todo(Line::step(1, command_with("alias set", &[&format!("{name}-alias"), expansion], None, None)))
+            .todo(Line::step(1, command_with("alias set", &[to, expansion], None, None)))
             .todo(Line::step(2, command_with("alias delete", &[name], None, None))),
         Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
             // `-` is stdin, which `alias import` takes as its operand, not a flag to put `--`
@@ -4236,7 +4236,11 @@ mod tests {
                 ],
             },
             ReplaceAlias { file: "my aliases.toml".into() },
-            RenameAlias { name: "doctor".into(), expansion: "pr list".into() },
+            RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
             CorrectAlias { name: "co".into(), file: "-".into() },
             LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
@@ -4599,7 +4603,11 @@ mod tests {
              gea alias import --clobber aliases.toml",
         );
         ends(
-            WarningFix::RenameAlias { name: "doctor".into(), expansion: "pr list".into() },
+            WarningFix::RenameAlias {
+                name: "doctor".into(),
+                to: "doctor-alias".into(),
+                expansion: "pr list".into(),
+            },
             "  save it under another name, then remove this one:\n  \
              1. gea alias set doctor-alias 'pr list'\n  2. gea alias delete doctor",
         );

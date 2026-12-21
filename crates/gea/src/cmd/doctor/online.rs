@@ -294,7 +294,7 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
             // A token from the environment outranks every saved one, so the way out is the
             // environment's: a valid value, or none so the saved login is used.
             if let Some(TokenSource::Env { var }) = &source {
-                check.fix = Some(Fix::shell(&["unset", var]));
+                check.fix = Some(Fix::unset(var));
                 check.detail.push_str(&format!("; export a valid token in ${var}, or unset it"));
             }
             (check, Usable::No)
