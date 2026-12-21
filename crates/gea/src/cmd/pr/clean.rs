@@ -263,8 +263,16 @@ fn kept(branch: &str, why: &KeptBecause, n: i64) -> Error {
         KeptBecause::OnIt => (
             "checked out",
             format!(
-                "{branch} is checked out and the base branch could not be checked out instead \
-                 (uncommitted changes?), so nothing was deleted; switch away and run again"
+                "{branch} is checked out and #{n} names no base branch to switch to, so nothing \
+                 was deleted; switch away and run again"
+            ),
+        ),
+        KeptBecause::SwitchRefused(said) => (
+            "checked out",
+            format!(
+                "{branch} is checked out and git refused the switch to the base branch ({}), so \
+                 nothing was deleted; switch away and run again",
+                defang_line(said)
             ),
         ),
         KeptBecause::InTheWay(paths) => (

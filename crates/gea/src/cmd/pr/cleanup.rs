@@ -57,8 +57,10 @@ pub enum KeptBecause {
     /// No remote here points at the repository and the head commit is not here: the branch,
     /// named like the head, could not be checked at all.
     NotChecked,
-    /// It is checked out, and switching to the base branch failed.
+    /// It is checked out, and there is no base branch to switch to.
     OnIt,
+    /// It is checked out, and git refused the switch to the base branch, in these words.
+    SwitchRefused(String),
     /// It is checked out, and switching to the base branch would overwrite these untracked or
     /// ignored files, so git refused.
     InTheWay(Vec<String>),
@@ -320,7 +322,7 @@ pub fn prune(
                 (None, Ok(Some(path))) => {
                     KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
                 }
-                (None, _) => KeptBecause::OnIt,
+                (None, _) => KeptBecause::SwitchRefused(git_said(&e)),
             };
             return kept(why);
         }
@@ -400,6 +402,14 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
                  request's head commit is not here, so it could not be checked against it"
             ),
         ),
+        Pruned::Kept { branch, why: KeptBecause::SwitchRefused(said) } => (
+            Level::Note,
+            format!(
+                "you are on {branch}, which was merged; git refused the switch to the base \
+                 ({said}), so it was kept; switch away and delete it with `{}`",
+                delete(branch)
+            ),
+        ),
         Pruned::Kept { branch, why: KeptBecause::OnIt } => (
             Level::Note,
             format!("you are on {branch}, which was merged; switch away to delete it locally"),
@@ -426,6 +436,18 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
         Pruned::Kept { why: KeptBecause::Refused, .. } | Pruned::NothingLocal => return None,
     };
     Some((level, crate::output::table::defang_line(&said)))
+}
+
+/// What git said when it refused, on one line: its stderr for a failed git command, else the
+/// error's own words.
+pub fn git_said(e: &gitea_core::Error) -> String {
+    let said = match e.kind() {
+        gitea_core::ErrorKind::GitFailed { stderr, .. } if !stderr.trim().is_empty() => {
+            stderr.clone()
+        }
+        _ => e.to_string(),
+    };
+    said.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
@@ -926,6 +948,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "my edit\n", "kept");
         assert!(matches!(pruned, Pruned::Kept { .. }), "{pruned:?}");
         assert_eq!(sh(&["branch", "--show-current"]), "topic");
+    }
+
+    /// Bug this prevents: a switch to the base git refused for its own reason (local changes,
+    /// say) reported as "uncommitted changes?", a guess. The refusal carries git's own words.
+    #[test]
+    fn a_refused_switch_says_what_git_said() {
+        use gitea_core::context::git::GitOutput;
+        let git = FakeGit::repo()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_rev(&format!("{HEAD}^{{commit}}"))
+            .with_ancestor("refs/heads/topic", HEAD)
+            .with_response(GitOutput::failure(
+                1,
+                "error: Your local changes to the following files would be overwritten by \
+                 checkout:\n\tsrc/x.rs\nPlease commit your changes or stash them before you \
+                 switch branches.\nAborting",
+            ));
+        let pruned = prune(&git, &found("them/proj"), Some("origin"), Match::Name).unwrap();
+        let Pruned::Kept { why: KeptBecause::SwitchRefused(said), .. } = &pruned else {
+            panic!("{pruned:?}")
+        };
+        assert!(said.contains("Your local changes") && said.contains("src/x.rs"), "{said}");
+        let (_, note) = after_merge(&pruned).expect("said");
+        assert!(note.contains("Your local changes") && !note.contains('?'), "{note}");
     }
 
     /// Bug this prevents: `pr clean` switching to the base and then failing to delete the
