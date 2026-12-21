@@ -586,12 +586,20 @@ impl Job<'_> {
     }
 
     /// Whether `branch` holds this job's unfinished backport: a recorded state, and the pull
-    /// request and target recorded on it are this job's.
+    /// request and target recorded on it are this job's, in this job's repository and on its
+    /// instance where those are recorded (a branch kept before they were has only the rest).
     fn is_this_backport(&self, branch: &str) -> Result<bool> {
         let get = |key: &str| self.git.config_get(&format!("branch.{branch}.{key}"));
+        let repo_is = |r: Option<String>| {
+            r.is_none_or(|r| r.parse::<RepoSlug>().is_ok_and(|r| r.same_repo(self.slug)))
+        };
+        let host_is =
+            |h: Option<String>| h.is_none_or(|h| HostKey::parse(&h).is_ok_and(|h| h == *self.host));
         Ok(BackportState::of(self.git, branch)?.is_some()
             && get(KEY_NUMBER)?.as_deref() == Some(self.number.to_string().as_str())
-            && get(KEY_TARGET)?.as_deref() == Some(self.to))
+            && get(KEY_TARGET)?.as_deref() == Some(self.to)
+            && repo_is(get(KEY_REPO)?)
+            && host_is(get(KEY_HOST)?))
     }
 
     /// Record what `--continue` needs and cherry-pick, in the worktree `tree` at `worktree`.
@@ -1817,7 +1825,19 @@ mod tests {
         );
         // Another pull request's backport (`--branch` reused), or another target's, is in the
         // way: refused, and never pointed at that backport's `--continue`.
-        for other in [kept_for("7", "release/1"), kept_for("42", "release/2")] {
+        // So is #42's backport to release/1 in another repository or on another instance (two
+        // clones' remotes in one checkout): the number and target alone do not make it this one.
+        let elsewhere = kept_for("42", "release/1").with_config(&key(KEY_REPO), "them/r");
+        let other_host = kept_for("42", "release/1")
+            .with_config(&key(KEY_REPO), "o/r")
+            .with_config(&key(KEY_HOST), "elsewhere.example");
+        let same = kept_for("42", "release/1")
+            .with_config(&key(KEY_REPO), "O/R")
+            .with_config(&key(KEY_HOST), "h");
+        assert!(matches!(job(&same, &picks).start(), Ok(Started::Unfinished(_))), "this one");
+        for other in
+            [kept_for("7", "release/1"), kept_for("42", "release/2"), elsewhere, other_host]
+        {
             let e = job(&other, &picks).start().expect_err("another backport");
             assert!(e.to_string().contains("already exists"), "{e}");
             assert!(!e.to_string().contains("--continue"), "{e}");
