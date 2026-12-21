@@ -20,6 +20,13 @@
 //! Applying the settings to (2) adds no trust the configuration had not already given: the API
 //! answer it comes from arrived over the very connection those settings were used for.
 //!
+//! # No redirects with certificate checks off
+//!
+//! git applies `sslVerify` to a request and to every redirect it leads to, on any host, and
+//! then asks the credential helper for the password of the host it landed on. So a root whose
+//! checks are off also gets `followRedirects=false`: git stops with the redirect's status instead
+//! of following it somewhere unverified. See [`GitTls::settings_for`].
+//!
 //! # Never a credential in argv
 //!
 //! A root is built from a parsed URL with userinfo, query and fragment removed, so a token
@@ -115,11 +122,22 @@ impl GitTls {
         self == &Self::default()
     }
 
-    /// The `http.<root>.<setting>` keys and values for one root: `sslVerify`, `sslCAInfo`,
-    /// `sslCert` and `sslKey`, as the settings ask. The CA and the client certificate go only to
-    /// a root on the configured instance's own host (`home`): a learned `ROOT_URL` root naming
-    /// another host gets no more than certificate checks off, so a client certificate is never
-    /// presented to, and a private CA never trusted for, a host the user did not configure.
+    /// The `http.<root>.<setting>` keys and values for one root: `sslVerify` and
+    /// `followRedirects` when certificate checks are off, then `sslCAInfo`, `sslCert` and
+    /// `sslKey`, as the settings ask. The CA and the client certificate go only to a root on the
+    /// configured instance's own host (`home`), so a client certificate is never presented to,
+    /// and a private CA never trusted for, a host the user did not configure.
+    ///
+    /// # No redirects with checks off
+    ///
+    /// git applies a URL's `sslVerify` to the whole request, redirects included, whatever host
+    /// they lead to — and then asks the credential helper for *that* host's password and sends
+    /// it. git's default, `followRedirects=initial`, follows exactly the redirect that matters (the
+    /// first request's), and a user's `http.followRedirects=true` all of them. So a root whose
+    /// checks are off also gets `followRedirects=false`, which, being the more specific match,
+    /// outranks either: git stops at the redirect instead of following it somewhere unverified.
+    /// gea's own HTTP client refuses the same redirects under the same settings
+    /// ([`ErrorKind::InsecureRedirectRefused`](crate::ErrorKind::InsecureRedirectRefused)).
     pub fn settings_for(&self, root: &InstanceRoot, home: bool) -> Vec<(String, String)> {
         let key = self.client_key.as_ref().or(self.client_cert.as_ref());
         let mut out = Vec::new();
@@ -128,6 +146,7 @@ impl GitTls {
         };
         if !self.insecure.is_verify() {
             set("sslVerify", "false".to_owned());
+            set("followRedirects", "false".to_owned());
         }
         if !home {
             return out;
@@ -234,8 +253,8 @@ impl TrustedRoots {
         }
     }
 
-    /// The `-c` arguments for a git process: per root, `sslVerify=false`, `sslCAInfo`, `sslCert`
-    /// and `sslKey`, as the settings ask.
+    /// The `-c` arguments for a git process: per root, `sslVerify=false` and
+    /// `followRedirects=false`, `sslCAInfo`, `sslCert` and `sslKey`, as the settings ask.
     pub fn git_args(&self) -> Vec<String> {
         let home = self.home.as_deref();
         self.lock()
@@ -306,23 +325,37 @@ mod tests {
     #[test]
     fn learning_widens_only_a_relaxation_already_in_effect_and_only_once() {
         let off = TrustedRoots::default();
-        off.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        off.learn_from_clone_url("https://git.example.org:3000/them/proj.git", "them/proj");
         assert!(off.git_args().is_empty(), "verification on: nothing learned");
 
         let on = TrustedRoots::for_instance("https://git.example.org/api/v1", insecure());
         let shared = on.clone();
-        on.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
-        on.learn_from_clone_url("https://int:3000/them/other.git", "them/other");
+        on.learn_from_clone_url("https://GIT.example.org:3000/them/proj.git", "them/proj");
+        on.learn_from_clone_url("https://git.example.org:3000/them/other.git", "them/other");
         assert_eq!(
-            shared.git_args(),
+            settings(&shared),
             [
-                "-c",
                 "http.https://git.example.org/.sslVerify=false",
-                "-c",
-                "http.https://int:3000/.sslVerify=false"
+                "http.https://git.example.org/.followRedirects=false",
+                "http.https://git.example.org:3000/.sslVerify=false",
+                "http.https://git.example.org:3000/.followRedirects=false",
             ],
-            "shared between clones, each root once"
+            "shared between clones, each root once, and never following a redirect"
         );
+    }
+
+    /// `-c key=value` pairs, without the `-c`.
+    fn settings(roots: &TrustedRoots) -> Vec<String> {
+        roots.git_args().into_iter().filter(|a| a != "-c").collect()
+    }
+
+    /// Redirects are left alone where certificate checks are on: a CA or client certificate
+    /// changes which certificates are trusted, not whether they are checked.
+    #[test]
+    fn a_root_with_checks_on_keeps_git_redirect_handling() {
+        let tls = GitTls { ca_file: Some("/ca.pem".into()), ..GitTls::default() };
+        let roots = TrustedRoots::for_instance("https://h", tls);
+        assert!(!roots.git_args().iter().any(|a| a.contains("followRedirects")));
     }
 
     #[test]
@@ -362,22 +395,102 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: a client certificate presented to, or a private CA trusted for, a host
-    /// the API merely named in a clone URL. Such a root gets certificate checks off when the
-    /// instance has them off (as before), and nothing else.
+    /// A plain-HTTP server on `127.0.0.1` answering every request with `reply(path)`, counting
+    /// the requests it served. Plain HTTP is enough: git reads `followRedirects` the same for
+    /// either scheme, and `sslVerify` is beside the point of what a redirect leads to.
+    #[cfg(unix)]
+    fn serve(
+        reply: impl Fn(&str) -> String + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let path = first.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let mut out = stream;
+                let _ = out.write_all(reply(&path).as_bytes());
+            }
+        });
+        (port, served)
+    }
+
+    /// Bug this prevents, against a real git: with certificate checks off for the instance,
+    /// git following the instance's redirect to another host — checks still off — and asking
+    /// the credential helper for that host's password to send it there. git's default
+    /// (`followRedirects=initial`) follows exactly that first redirect, and a user's own
+    /// `http.followRedirects=true` all of them; the per-root `false` outranks both, being the
+    /// more specific match.
+    #[cfg(unix)]
     #[test]
-    fn a_learned_root_on_another_host_gets_no_ca_or_client_cert() {
-        let tls = GitTls {
-            insecure: Insecure::SkipVerification,
-            ca_file: Some("/ca.pem".into()),
-            client_cert: Some("/c.pem".into()),
-            ..GitTls::default()
+    fn real_git_follows_no_redirect_off_a_root_with_checks_off() {
+        use std::sync::atomic::Ordering;
+        // `elsewhere` wants a password, which is where git asks the helper for one.
+        let (elsewhere, reached) = serve(|_| {
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned()
+        });
+        let (instance, _) = serve(move |path| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{elsewhere}{path}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let asked = scratch.path().join("asked");
+        let helper = format!(
+            "!f() {{ cat >> '{}'; echo username=u; echo password=p; }}; f",
+            asked.display()
+        );
+        let user_config = scratch.path().join("gitconfig");
+        let run = |gea: &[String], user: &str| {
+            std::fs::write(&user_config, user).expect("a user config");
+            let _ = std::fs::remove_file(&asked);
+            reached.store(0, Ordering::SeqCst);
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &user_config)
+                .env("HOME", scratch.path())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env_remove("GIT_ASKPASS")
+                .env_remove("SSH_ASKPASS")
+                .args(["-c", "credential.helper=", "-c", &format!("credential.helper={helper}")])
+                .args(gea)
+                .args(["ls-remote", &format!("http://127.0.0.1:{instance}/them/proj.git")])
+                .output()
+                .expect("git runs");
+            assert!(!out.status.success(), "no server here hosts a repository");
+            let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+            (reached.load(Ordering::SeqCst), asked)
         };
-        let roots = TrustedRoots::for_instance("https://h", tls);
-        roots.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
-        let args = roots.git_args();
-        let other: Vec<&String> = args.iter().filter(|a| a.contains("int:3000")).collect();
-        assert_eq!(other, ["http.https://int:3000/.sslVerify=false"], "{args:?}");
-        assert!(args.iter().any(|a| a == "http.https://h/.sslCert=/c.pem"), "{args:?}");
+        let elsewhere_host = format!("host=127.0.0.1:{elsewhere}");
+        let follow_all = "[http]\n\tfollowRedirects = true\n";
+
+        // The leak itself, so the test is known to see it: without gea's settings git follows
+        // the redirect and hands the other host's password over.
+        for user in ["", follow_all] {
+            let (hits, asked) = run(&[], user);
+            assert!(hits > 0, "git's own handling follows the redirect ({user:?})");
+            assert!(asked.contains(&elsewhere_host), "{asked:?}");
+        }
+
+        let roots = TrustedRoots::for_instance(&format!("http://127.0.0.1:{instance}"), insecure());
+        for user in ["", follow_all] {
+            let (hits, asked) = run(&roots.git_args(), user);
+            assert_eq!(hits, 0, "the redirect was followed ({user:?})");
+            assert!(!asked.contains(&elsewhere_host), "{asked:?}");
+        }
     }
 }

@@ -32,7 +32,8 @@ impl GitCli {
     }
 
     /// Run every command under `trusted`: each git process carries `-c http.<root>.…` for each
-    /// root in it (`sslVerify=false`, `sslCAInfo`, `sslCert`, `sslKey`), and nothing else changes.
+    /// root in it (`sslVerify=false` with `followRedirects=false`, `sslCAInfo`, `sslCert`,
+    /// `sslKey`), and nothing else changes.
     /// The settings live on that one process's command line and are never written to a
     /// configuration file.
     pub fn with_trusted_roots(mut self, trusted: TrustedRoots) -> Self {
@@ -260,7 +261,14 @@ mod tests {
         );
         assert_eq!(
             args_of(&GitCli::in_dir("/tmp").with_trusted_roots(roots)),
-            ["-c", "http.https://git.example.org/gitea/.sslVerify=false", "fetch", "origin"]
+            [
+                "-c",
+                "http.https://git.example.org/gitea/.sslVerify=false",
+                "-c",
+                "http.https://git.example.org/gitea/.followRedirects=false",
+                "fetch",
+                "origin"
+            ]
         );
     }
 
