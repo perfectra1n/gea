@@ -113,16 +113,10 @@ fn checkout(
     let branch = local_branch(args, slug, pr);
     if let Some(path) = &args.worktree {
         let placed = into_worktree(git, remote, pr, &branch, args.force, &again, path)?;
-        let said = match placed {
-            Placed::Branch => {
-                track(rt.term(), git, remote, slug, pr, &branch)?;
-                format!("worktree for #{index} at {path}")
-            }
-            Placed::Detached => format!(
-                "worktree for #{index} at {path}, detached at the pull request's head, because \
-                 {branch} is checked out in a work tree already"
-            ),
-        };
+        if placed == Placed::Branch {
+            track(rt.term(), git, remote, slug, pr, &branch)?;
+        }
+        let said = placed_note(index, path, &branch, &placed);
         support::note(rt.term(), &crate::output::table::defang_line(&said));
         return post(rt, rt.git_in(path).as_ref(), args);
     }
@@ -214,13 +208,27 @@ fn track(
 }
 
 /// Where [`into_worktree`] put the worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Placed {
     /// On `branch` (not detached), its ref brought to the pull request's head.
     Branch,
-    /// At the pull request's head commit, detached: `branch` is checked out in a work tree (this
-    /// one or another), and moving it would move that work tree.
-    Detached,
+    /// At the pull request's head commit, detached: `branch` is in use in the worktree at this
+    /// path (this one or another), checked out or held by a rebase or bisect, and moving it
+    /// would move that work tree under it.
+    Detached(std::path::PathBuf),
+}
+
+/// The note for the worktree [`into_worktree`] placed at `path` for #`index`.
+fn placed_note(index: impl std::fmt::Display, path: &str, branch: &str, placed: &Placed) -> String {
+    match placed {
+        Placed::Branch => format!("worktree for #{index} at {path}"),
+        Placed::Detached(at) => format!(
+            "worktree for #{index} at {path}, detached at the pull request's head, because \
+             {branch} is in use in the worktree at {} (checked out, or held by a rebase or \
+             bisect)",
+            at.display()
+        ),
+    }
 }
 
 /// `--worktree`: a worktree at `path` for the pull request, leaving this checkout as it is.
@@ -250,11 +258,11 @@ fn into_worktree(
             "{path} is already there and not an empty directory; choose another --worktree path"
         ))));
     }
-    if git.branch_in_use(branch)?.is_some() {
+    if let Some(at) = git.branch_in_use(branch)? {
         let pull_ref = format!("refs/pull/{}/head", pr.number.get());
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         git.worktree_add(Path::new(path), &head, true)?;
-        return Ok(Placed::Detached);
+        return Ok(Placed::Detached(at));
     }
     let before = git.ref_id(&format!("refs/heads/{branch}"))?;
     update_branch(git, remote, pr, branch, force, again)?;
@@ -1183,7 +1191,7 @@ mod tests {
             "../review",
         )
         .unwrap();
-        assert_eq!(placed, Placed::Detached);
+        assert_eq!(placed, Placed::Detached("/fake/feature".into()));
         let lines = git.command_lines();
         assert!(
             lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
@@ -1192,6 +1200,21 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.starts_with("fetch") && l.contains(":feature")),
             "{lines:?}"
+        );
+    }
+
+    /// Bug this prevents: "because feature is checked out in a work tree already", when a
+    /// rebase or bisect in some worktree was what held it, and with no word of which worktree.
+    /// The note covers all three and names the worktree.
+    #[test]
+    fn a_detached_worktree_says_where_the_branch_is_in_use() {
+        let said = placed_note(42, "../review", "feature", &Placed::Detached("/w/one".into()));
+        assert!(said.contains("detached at the pull request's head"), "{said}");
+        assert!(said.contains("feature is in use in the worktree at /w/one"), "{said}");
+        assert!(said.contains("checked out, or held by a rebase or bisect"), "{said}");
+        assert_eq!(
+            placed_note(42, "../review", "feature", &Placed::Branch),
+            "worktree for #42 at ../review"
         );
     }
 
@@ -1213,7 +1236,7 @@ mod tests {
                 "../review",
             )
             .unwrap();
-            assert_eq!(placed, Placed::Detached);
+            assert!(matches!(placed, Placed::Detached(_)), "{placed:?}");
             let lines = git.command_lines();
             assert!(
                 lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
