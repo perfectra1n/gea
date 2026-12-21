@@ -184,7 +184,11 @@ pub fn validate(args: &Args) -> Result<()> {
         &[
             ("--title", args.title.is_some()),
             ("-b/--body, -F/--body-file or -e/--editor", args.body.given()),
-            ("-f/--fill or --fill-first", args.fill || args.fill_first),
+            (
+                "-f/--fill, --fill-first or --fill-verbose",
+                args.fill || args.fill_first || args.fill_verbose,
+            ),
+            ("--no-maintainer-edit", args.no_maintainer_edit),
             ("-d/--draft", args.draft),
             ("-a/--assignee", !args.assignee.is_empty()),
             ("-l/--label", !args.label.is_empty()),
@@ -194,6 +198,7 @@ pub fn validate(args: &Args) -> Result<()> {
             ("-p/--project", !args.projects.projects.is_empty()),
             ("--recover", args.recover),
             ("--agit", args.agit),
+            ("--remote", args.remote.is_some()),
         ],
     )
 }
@@ -859,6 +864,45 @@ mod tests {
     use super::*;
     use gitea_core::ErrorKind;
     use gitea_core::context::git::{FakeGit, GitOutput, agit};
+
+    /// Bug this prevents: `pr create -w --fill-verbose` (or `--no-maintainer-edit`) opening the
+    /// compare page and dropping the flag. Every flag of `pr create` is tried with `-w`, read
+    /// from its own definition so a new flag cannot slip by: only `-B` and `-H`, which the page
+    /// carries, are accepted; every other is refused (by `-w`'s check, or by clap).
+    #[test]
+    fn web_refuses_every_flag_the_compare_page_cannot_carry() {
+        use clap::{CommandFactory, FromArgMatches};
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let carried = ["web", "base", "head"];
+        let cmd = Harness::command();
+        let mut tried = 0;
+        for arg in cmd.get_arguments() {
+            let id = arg.get_id().as_str();
+            if carried.contains(&id) || arg.is_positional() {
+                continue;
+            }
+            let flag = match (arg.get_long(), arg.get_short()) {
+                (Some(long), _) => format!("--{long}"),
+                (None, Some(short)) => format!("-{short}"),
+                (None, None) => continue,
+            };
+            let mut argv = vec!["gea".to_owned(), "-w".to_owned(), flag.clone()];
+            if arg.get_action().takes_values() {
+                argv.push(if id == "deadline" { "2026-01-01".to_owned() } else { "x".to_owned() });
+            }
+            tried += 1;
+            let Ok(matches) = Harness::command().try_get_matches_from(&argv) else {
+                continue; // refused by clap itself
+            };
+            let parsed = Harness::from_arg_matches(&matches).expect("parsed").args;
+            assert!(validate(&parsed).is_err(), "{flag} with -w was not refused");
+        }
+        assert!(tried > 15, "only {tried} flags tried");
+    }
 
     /// A branch typed on the command line reaches the compare page as it is, `/` and all; one
     /// with a `..` segment would climb out of the page and is refused.
