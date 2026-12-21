@@ -115,7 +115,10 @@ fn lines_of(diff: &str) -> Vec<DiffLine<'_>> {
                     anchor = Some(Anchor { path: path(), line: new, side: Side::New });
                     (old, new) = (old + 1, new + 1);
                 }
-                // `\ No newline at end of file`, and anything unforeseen: no anchor.
+                // `\ No newline at end of file` qualifies the line before it, so a comment under
+                // it is about that line.
+                Some('\\') => anchor = out.last().and_then(|l: &DiffLine<'_>| l.anchor.clone()),
+                // Anything unforeseen: no anchor.
                 Some(_) => {}
             }
         }
@@ -151,7 +154,10 @@ pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewC
     for line in lines_of(diff) {
         out.push_str(line.text);
         out.push('\n');
-        let Some(anchor) = &line.anchor else { continue };
+        // The marker shares the line before's anchor, whose comments are already shown.
+        let Some(anchor) = line.anchor.as_ref().filter(|_| !line.text.starts_with('\\')) else {
+            continue;
+        };
         for c in existing.iter().filter(|c| is_on(c, anchor)) {
             let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
             for (n, text) in c.body.lines().enumerate() {
@@ -303,6 +309,31 @@ deleted file mode 100644
                 c("gone.txt", 1, Side::Old, "why delete?"),
             ]
         );
+    }
+
+    /// Bug this prevents: a comment written under `\ No newline at end of file` refused as
+    /// "not under a line", though it is plainly about the line the marker qualifies. It lands
+    /// on that line.
+    #[test]
+    fn a_comment_under_no_newline_takes_the_line_before() {
+        let diff = "\
+diff --git a/f b/f
+--- a/f
++++ b/f
+@@ -1 +1 @@
+-old
+\\ No newline at end of file
++new
+\\ No newline at end of file
+";
+        let edited = format!("{diff}# about new\n").replacen(
+            "-old\n\\ No newline at end of file\n",
+            "-old\n\\ No newline at end of file\n# about old\n",
+            1,
+        );
+        let got = parse(diff, &edited).unwrap();
+        let at: Vec<(i64, Side)> = got.iter().map(|c| (c.line, c.side)).collect();
+        assert_eq!(at, [(1, Side::Old), (1, Side::New)], "{got:?}");
     }
 
     #[test]
