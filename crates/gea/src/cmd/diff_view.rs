@@ -413,17 +413,18 @@ fn scaled(added: usize, removed: usize, most: usize) -> (usize, usize) {
     (scale(added), scale(removed))
 }
 
-/// ` 3 files changed, 10 insertions(+), 2 deletions(-)`, leaving out a zero side as git does.
+/// ` 3 files changed, 10 insertions(+), 2 deletions(-)`, leaving out a zero side as git does,
+/// and, as git does, naming both at zero when nothing was added or removed (a pure rename).
 fn totals(files: &[FileDiff<'_>]) -> String {
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let added: usize = files.iter().map(|f| f.added).sum();
     let removed: usize = files.iter().map(|f| f.removed).sum();
     let mut line = format!(" {}", plural(files.len(), "file changed", "files changed"));
-    if added > 0 {
+    if added > 0 || removed == 0 {
         line.push_str(&format!(", {}", plural(added, "insertion(+)", "insertions(+)")));
     }
-    if removed > 0 {
+    if removed > 0 || added == 0 {
         line.push_str(&format!(", {}", plural(removed, "deletion(-)", "deletions(-)")));
     }
     line.push('\n');
@@ -906,6 +907,11 @@ diff --git a/with space.txt b/with space.txt
         insta::assert_snapshot!(out);
         let only_added = summarise(&files(MIXED)[1..2], Summary::Stat, &Term::piped(), false);
         assert!(only_added.ends_with(" 1 file changed, 1 insertion(+)\n"), "{only_added}");
+        // Nothing added or removed (a pure rename): git names both sides, at zero.
+        let renamed = &files(MIXED)[3..4];
+        assert_eq!((renamed[0].added, renamed[0].removed), (0, 0));
+        let out = summarise(renamed, Summary::Stat, &Term::piped(), false);
+        assert!(out.ends_with(" 1 file changed, 0 insertions(+), 0 deletions(-)\n"), "{out}");
     }
 
     #[test]
