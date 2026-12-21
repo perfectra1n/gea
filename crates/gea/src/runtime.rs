@@ -583,13 +583,14 @@ impl Runtime {
     }
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that git
-    /// reaches repositories by the address the instance names them with — which can differ from
-    /// the configured one — under the same TLS settings (certificate checks, CA, client
-    /// certificate). A no-op when there are none. Call it with the first repository a command
-    /// gets from the API, before running git.
+    /// reaches repositories by the address the instance names them with — another port, scheme
+    /// or path prefix than the configured one — under the same TLS settings (certificate checks,
+    /// CA, client certificate). A no-op when there are none. Call it with the first repository a
+    /// command gets from the API, before running git.
     ///
-    /// No new trust: the repository came over the API connection those settings were used for.
-    /// See [`TrustedRoots`].
+    /// Only on the configured instance's host name: with certificate checks off, the repository
+    /// came over a connection nobody verified, so a clone URL naming another host is not taken
+    /// as the instance. See [`TrustedRoots`].
     pub fn learn_instance_root(&self, repo: &gitea_model::Repository) {
         self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
     }

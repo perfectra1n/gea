@@ -17,8 +17,14 @@
 //!    it is derived from a `clone_url` the API returned, by removing the `owner/name.git` the
 //!    URL ends with.
 //!
-//! Applying the settings to (2) adds no trust the configuration had not already given: the API
-//! answer it comes from arrived over the very connection those settings were used for.
+//! (2) counts only on the **same host name** as (1); its port, scheme and path prefix may differ.
+//! Learning it is not free of trust: with certificate checks off, the API answer it comes from
+//! arrived over a connection whose certificate nobody checked, so whoever sits on that connection
+//! chooses the clone URL. Taking its word for another host would switch checks off there too —
+//! or, with a wildcard host such as `https://*.com`, for a whole domain — and git would then ask
+//! the credential helper for that host's password and send it. And the CA and client certificate
+//! belong to the configured host alone. So a clone URL on any other host name teaches nothing,
+//! and a host holding `*` (git's `http.<url>` wildcard for one name component) is never a root.
 //!
 //! # No redirects with certificate checks off
 //!
@@ -73,7 +79,10 @@ impl InstanceRoot {
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
         }
-        let host = parsed.host_str()?;
+        // `*` is legal in a URL's host (`%2A` decodes to it), and a wildcard to git's
+        // `http.<url>` matching: `http.https://*.com/.sslVerify` would cover every `.com` host.
+        // It is git's only one; the path is matched by prefix, literally.
+        let host = parsed.host_str().filter(|h| !h.contains('*'))?;
         let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         let prefix = path_prefix.trim_matches('/');
         let path = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
@@ -126,7 +135,8 @@ impl GitTls {
     /// `followRedirects` when certificate checks are off, then `sslCAInfo`, `sslCert` and
     /// `sslKey`, as the settings ask. The CA and the client certificate go only to a root on the
     /// configured instance's own host (`home`), so a client certificate is never presented to,
-    /// and a private CA never trusted for, a host the user did not configure.
+    /// and a private CA never trusted for, a host the user did not configure. [`TrustedRoots`]
+    /// learns no root on another host; `home` keeps that true for a root added by hand.
     ///
     /// # No redirects with checks off
     ///
@@ -243,12 +253,12 @@ impl TrustedRoots {
     }
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned. A no-op on an
-    /// empty set: with git's defaults there is nothing to extend.
+    /// empty set, where git keeps its defaults and there is nothing to extend, and for a clone
+    /// URL on any host name but the configured instance's: see the module docs.
     pub fn learn_from_clone_url(&self, clone_url: &str, full_name: &str) {
-        if self.lock().is_empty() {
-            return;
-        }
-        if let Some(root) = InstanceRoot::from_clone_url(clone_url, full_name) {
+        let Some(home) = self.home.as_deref() else { return };
+        let Some(root) = InstanceRoot::from_clone_url(clone_url, full_name) else { return };
+        if root.host().as_deref() == Some(home) && !self.lock().is_empty() {
             self.add(root);
         }
     }
@@ -349,6 +359,48 @@ mod tests {
         roots.git_args().into_iter().filter(|a| a != "-c").collect()
     }
 
+    /// Bug this prevents: an API answer that came over an unverified connection naming another
+    /// host — or a wildcard covering many — and git then skipping certificate checks there and
+    /// sending that host's stored password to whoever gave the answer.
+    #[test]
+    fn a_clone_url_on_another_host_is_never_trusted() {
+        let on = TrustedRoots::for_instance("https://git.example.org", insecure());
+        let before = on.git_args();
+        for url in [
+            "https://codeberg.org/them/proj.git",
+            "https://int:3000/them/proj.git",
+            "https://*.org/them/proj.git",
+            "https://*/them/proj.git",
+            "https://%2A.org/them/proj.git",
+            "https://*.example.org/them/proj.git",
+            "https://git.example.org.evil.test/them/proj.git",
+            "https://git.example.org@evil.test/them/proj.git",
+            "https://evil.test/git.example.org/them/proj.git",
+        ] {
+            on.learn_from_clone_url(url, "them/proj");
+        }
+        assert_eq!(on.git_args(), before);
+        assert_eq!(root("https://*.org"), None, "nor as the configured instance");
+        assert_eq!(root("https://git.*.org/sub"), None);
+        let wild = TrustedRoots::for_instance("https://*.org", insecure());
+        wild.learn_from_clone_url("https://*.org/them/proj.git", "them/proj");
+        assert!(wild.git_args().is_empty(), "{:?}", wild.git_args());
+    }
+
+    /// A port or path prefix of its own on the instance's host is still learned: that is what
+    /// `ROOT_URL` behind a proxy looks like.
+    #[test]
+    fn a_clone_url_on_the_instance_host_is_learned_whatever_its_port_or_prefix() {
+        let on = TrustedRoots::for_instance("https://git.example.org/api/v1", insecure());
+        on.learn_from_clone_url("http://git.example.org:3000/gitea/them/proj.git", "them/proj");
+        assert!(
+            settings(&on)
+                .contains(&"http.http://git.example.org:3000/gitea/.sslVerify=false".into()),
+            "{:?}",
+            on.git_args()
+        );
+    }
+
     /// Redirects are left alone where certificate checks are on: a CA or client certificate
     /// changes which certificates are trusted, not whether they are checked.
     #[test]
@@ -393,6 +445,23 @@ mod tests {
                 "http.https://h:3000/.sslKey=/c.pem",
             ]
         );
+    }
+
+    /// Bug this prevents: a client certificate presented to, a private CA trusted for, or
+    /// certificate checks skipped on, a host the API merely named in a clone URL.
+    #[test]
+    fn a_clone_url_on_another_host_gets_no_setting_at_all() {
+        let tls = GitTls {
+            insecure: Insecure::SkipVerification,
+            ca_file: Some("/ca.pem".into()),
+            client_cert: Some("/c.pem".into()),
+            ..GitTls::default()
+        };
+        let roots = TrustedRoots::for_instance("https://h", tls);
+        roots.learn_from_clone_url("https://int:3000/them/proj.git", "them/proj");
+        let args = roots.git_args();
+        assert!(!args.iter().any(|a| a.contains("int:3000")), "{args:?}");
+        assert!(args.iter().any(|a| a == "http.https://h/.sslCert=/c.pem"), "{args:?}");
     }
 
     /// A plain-HTTP server on `127.0.0.1` answering every request with `reply(path)`, counting
