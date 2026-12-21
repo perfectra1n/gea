@@ -480,8 +480,8 @@ fn no_results(args: &ListArgs, reach: support::Reach<'_>) -> String {
     };
     format!(
         "No tracked time on {scope}. `{}` records some, and `{}` times it live.",
-        reach.command("times add ISSUE DURATION"),
-        reach.command("stopwatch start ISSUE"),
+        reach.typed("times add ISSUE DURATION"),
+        reach.typed("stopwatch start ISSUE"),
     )
 }
 
@@ -549,7 +549,11 @@ mod tests {
     /// ran with, so pasted they recorded time, or started a stopwatch, as the default account.
     #[test]
     fn the_empty_hint_records_time_as_the_caller() {
-        let globals = GlobalOpts { login: Some("ops".into()), ..GlobalOpts::default() };
+        let globals = GlobalOpts {
+            login: Some("ops".into()),
+            repo: Some("o/r".parse().unwrap()),
+            ..GlobalOpts::default()
+        };
         let args = ListArgs {
             issue: None,
             all: false,
@@ -560,8 +564,9 @@ mod tests {
             total: false,
         };
         let said = no_results(&args, support::Reach::of(&globals));
-        assert!(said.contains("`gea times add ISSUE DURATION --login ops`"), "{said}");
-        assert!(said.contains("`gea stopwatch start ISSUE --login ops`"), "{said}");
+        // And in the repository typed with -R: an issue number means nothing elsewhere.
+        assert!(said.contains("`gea times add ISSUE DURATION -R o/r --login ops`"), "{said}");
+        assert!(said.contains("`gea stopwatch start ISSUE -R o/r --login ops`"), "{said}");
     }
     use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};

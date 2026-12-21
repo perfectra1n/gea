@@ -283,7 +283,7 @@ async fn status(api: &Api, reach: Reach<'_>, emit: &mut Emit) -> Result<()> {
         // should read the output, not the exit code.
         let none = Shown::counted("timers").when_empty(format!(
             "No timer running. `{}` starts one.",
-            reach.command("stopwatch start ISSUE")
+            reach.typed("stopwatch start ISSUE")
         ));
         return emit.list::<StopWatch>(&[], none, |_| {});
     };
@@ -341,6 +341,15 @@ impl Target {
     }
 }
 
+/// `stop` or `cancel` with nothing running, naming how to start one here: in the repository
+/// typed with `-R`, as this caller.
+fn nothing_running(reach: Reach<'_>) -> Error {
+    support::usage(format!(
+        "no stopwatch is running. Start one with `{}`.",
+        reach.typed("stopwatch start ISSUE")
+    ))
+}
+
 /// Resolve what to stop: the running stopwatch, or an explicitly named issue.
 ///
 /// The running stopwatch is preferred *and* supplies the repository, which is what makes
@@ -359,10 +368,7 @@ async fn target(
             issue: IssueIndex::new(w.issue_index),
             watch: Some(w),
         }),
-        (None, None) => Err(support::usage(format!(
-            "no stopwatch is running. Start one with `{}`.",
-            Reach::of(globals).command("stopwatch start ISSUE")
-        ))),
+        (None, None) => Err(nothing_running(Reach::of(globals))),
         (Some(index), w) => {
             let slug = rt.repo(globals)?.slug.clone();
             let watch = w.filter(|w| is_same(w, &slug, index));
@@ -422,6 +428,15 @@ mod tests {
             duration: "1h25m0s".to_owned(),
             created: None,
         }
+    }
+
+    /// Bug this prevents: the start hint without the `-R` typed, so an issue number pasted
+    /// with it named an issue of whatever repository the shell was in.
+    #[test]
+    fn nothing_running_names_the_typed_repository() {
+        let globals = GlobalOpts { repo: Some("o/r".parse().unwrap()), ..GlobalOpts::default() };
+        let said = nothing_running(Reach::of(&globals)).to_string();
+        assert!(said.contains("`gea stopwatch start ISSUE -R o/r`"), "{said}");
     }
 
     /// Bug this prevents — and the one the task singles out: `start` on a second issue failing
