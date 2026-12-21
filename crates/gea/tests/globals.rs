@@ -319,6 +319,97 @@ fn no_input_refuses_an_explicit_editor() {
         .stderr(contains("--no-input cannot be combined with --editor"));
 }
 
+/// A loopback instance that answers `GET /api/v1/repos/o/r` with a repository cloned from itself,
+/// and every git request with `401` and a Basic challenge: git asks for a password.
+fn asks_for_a_password() -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let repo = format!(
+        r#"{{"id":1,"name":"r","full_name":"o/r","owner":{{"login":"o"}},"fork":false,"clone_url":"{base}/o/r.git","ssh_url":"git@127.0.0.1:o/r.git","html_url":"{base}/o/r","default_branch":"main"}}"#
+    );
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let target = head.split_whitespace().nth(1).unwrap_or("/");
+            let reply = if target.starts_with("/api/v1/repos/o/r") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\n\r\n{repo}",
+                    repo.len()
+                )
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\
+                 WWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    base
+}
+
+/// Bug this prevents: `gea repo clone --no-input` hanging on a terminal, because git asks for a
+/// password on `/dev/tty` (or through an askpass program) whatever gea was told. When gea may not
+/// prompt, no git it runs may either: the clone fails at once and no askpass program is run.
+#[cfg(unix)]
+#[test]
+fn no_input_stops_git_asking_for_a_password() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = asks_for_a_password();
+    let dir = tmp();
+    let marker = dir.path().join("asked");
+    let askpass = dir.path().join("askpass.sh");
+    std::fs::write(&askpass, format!("#!/bin/sh\necho asked >> '{}'\necho x\n", marker.display()))
+        .unwrap();
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    for how in ["GIT_ASKPASS", "SSH_ASKPASS", "core.askPass"] {
+        let mut c = cmd(dir.path());
+        c.env("GEA_HOST", &host)
+            .env("GEA_TOKEN", "t")
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
+            .env_remove("GIT_TERMINAL_PROMPT")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+        match how {
+            "core.askPass" => {
+                c.env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "core.askPass")
+                    .env("GIT_CONFIG_VALUE_0", &askpass);
+            }
+            var => {
+                c.env(var, &askpass).env("SSH_ASKPASS_REQUIRE", "force");
+            }
+        }
+        let out = c
+            .args(["--no-input", "--cwd"])
+            .arg(&work)
+            .args(["repo", "clone", "o/r", how])
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .expect("runs");
+        assert!(!out.status.success(), "{how}: the clone cannot succeed");
+        assert!(
+            !marker.exists(),
+            "{how}: git ran the askpass program under --no-input: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // The JSON report owns stdout, against a stub instance that answers the reads.
 

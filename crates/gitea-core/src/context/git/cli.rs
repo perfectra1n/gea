@@ -19,7 +19,16 @@ pub struct GitCli {
     /// The instance roots git applies the instance's TLS settings to; empty is git's defaults.
     /// See [`TrustedRoots`].
     trusted: TrustedRoots,
+    /// Asked as each git process starts: whether the person at the keyboard may be asked for
+    /// something. `None` leaves git to prompt as it would. See [`GitCli::prompting_when`].
+    may_prompt: Option<fn() -> bool>,
 }
+
+/// What a git process that may not prompt runs under: no terminal prompt (`GIT_TERMINAL_PROMPT=0`)
+/// and no askpass program. git takes one from `GIT_ASKPASS`, then `core.askPass`, then
+/// `SSH_ASKPASS`, and an empty `GIT_ASKPASS` stops it looking further; `core.askPass` is emptied
+/// and `SSH_ASKPASS` removed as well, for the ssh git runs, which reads `SSH_ASKPASS` itself.
+const NO_PROMPT_ARGS: [&str; 2] = ["-c", "core.askPass="];
 
 impl GitCli {
     pub fn new() -> Self {
@@ -28,7 +37,18 @@ impl GitCli {
 
     /// Runs in `dir` instead of the current directory.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { cwd: Some(dir.into()), trusted: TrustedRoots::default() }
+        Self { cwd: Some(dir.into()), ..Self::default() }
+    }
+
+    /// Ask `may_prompt` as each git process starts, and when it says no, run git so that it
+    /// cannot prompt either: `GIT_TERMINAL_PROMPT=0`, an empty `GIT_ASKPASS` and `core.askPass`,
+    /// and no `SSH_ASKPASS`. git asks on `/dev/tty` whatever its stdin is, so without this a
+    /// command told not to prompt (`--no-input`) still hangs on a password git wants. Asked late
+    /// rather than read once, so a setting learned after this context was made (a host's
+    /// `prompt = "disabled"`) holds too.
+    pub fn prompting_when(mut self, may_prompt: fn() -> bool) -> Self {
+        self.may_prompt = Some(may_prompt);
+        self
     }
 
     /// Run every command under `trusted`: each git process carries `-c http.<root>.…` for each
@@ -139,6 +159,12 @@ impl GitCli {
             cmd.current_dir(dir);
         }
         cmd.args(self.trusted.git_args());
+        if self.may_prompt.is_some_and(|may| !may()) {
+            cmd.args(NO_PROMPT_ARGS)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "")
+                .env_remove("SSH_ASKPASS");
+        }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
             // `git status` and can make an `gea` invocation fail for no reason. Harmless on a
@@ -427,6 +453,40 @@ mod tests {
             Some("https://h/o/r.git")
         );
         assert_eq!(target(&argv(&["fetch"])), None);
+    }
+
+    /// Bug this prevents: `gea repo clone --no-input` hanging, because git asks for a password
+    /// on `/dev/tty` or through an askpass program whatever gea was told. A context whose gate
+    /// says no runs every git with neither; one whose gate says yes, or that has none, is git's
+    /// own.
+    #[test]
+    fn a_git_that_may_not_prompt_has_no_terminal_prompt_and_no_askpass() {
+        let argv = [OsString::from("fetch"), OsString::from("origin")];
+        let env_of = |git: &GitCli| -> Vec<(String, Option<String>)> {
+            git.command(&argv)
+                .get_envs()
+                .map(|(k, v)| {
+                    (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
+                })
+                .filter(|(k, _)| k.contains("ASKPASS") || k == "GIT_TERMINAL_PROMPT")
+                .collect()
+        };
+        let quiet = GitCli::new().prompting_when(|| false);
+        assert_eq!(args_of(&quiet), ["-c", "core.askPass=", "fetch", "origin"]);
+        let mut env = env_of(&quiet);
+        env.sort();
+        assert_eq!(
+            env,
+            [
+                ("GIT_ASKPASS".to_owned(), Some(String::new())),
+                ("GIT_TERMINAL_PROMPT".to_owned(), Some("0".to_owned())),
+                ("SSH_ASKPASS".to_owned(), None),
+            ]
+        );
+        for git in [GitCli::new(), GitCli::new().prompting_when(|| true)] {
+            assert_eq!(args_of(&git), ["fetch", "origin"]);
+            assert!(env_of(&git).is_empty());
+        }
     }
 
     /// `git` in `dir`, which must succeed.

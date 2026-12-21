@@ -908,11 +908,22 @@ pub fn term_without_runtime(
 
 /// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
 /// reading: [`guarded`] is what makes one fit to hand to a command.
+///
+/// Every git gea runs is made here, so every one asks gea's own gate before it may prompt: when
+/// gea cannot ask (`--no-input`, `GEA_PROMPT_DISABLED`, a dry run, `prompt = "disabled"`, no
+/// terminal), git cannot either. See [`GitCli::prompting_when`].
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
-    match dir {
+    let cli = match dir {
         Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
-    }
+    };
+    cli.prompting_when(git_may_prompt)
+}
+
+/// Whether a git process may ask the person at the keyboard: whenever gea itself may.
+fn git_may_prompt() -> bool {
+    crate::cmd::support::interact::refusal(crate::cmd::support::interact::Asking::Question, false)
+        .is_none()
 }
 
 /// A git context as commands get it: behind [`DryRunGit`] during a dry run (or in a runtime that
