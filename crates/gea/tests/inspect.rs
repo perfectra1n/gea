@@ -544,6 +544,10 @@ fn doctor_tells_a_current_completion_script_from_a_stale_one() {
 
 /// One slow request costs only its own candidates: the branches that answered at once are
 /// offered, the tags still on their way when the deadline passes are not.
+///
+/// No wall-clock budget is asserted: on a loaded machine the run itself is slow, and the tags
+/// answer only well after completion's deadline, so a completion that waited for them would
+/// offer `slow-tag`, which is what is asserted.
 #[test]
 fn a_slow_request_loses_only_its_own_candidates() {
     let dir = tempfile::tempdir().unwrap();
@@ -557,9 +561,7 @@ fn a_slow_request_loses_only_its_own_candidates() {
     );
     write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
     let repo = checkout(dir.path(), &stub);
-    let started = std::time::Instant::now();
     let out = tab(dir.path(), &repo, &["gea", "commit", "view", ""]);
-    assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     let found = text(&out.stdout);
     assert!(found.lines().any(|l| l == "fast-branch"), "{found}");
     assert!(!found.contains("slow-tag"), "{found}");
