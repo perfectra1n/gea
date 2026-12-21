@@ -510,14 +510,19 @@ struct BaseBranch<'a> {
 /// the stated 400 becomes a usage error, exit 2, like an id that is not a commit at all
 /// ([`full_commit`]).
 fn explain_manual_refusal(err: Error, commit: &CommitSha, base: &BaseBranch<'_>) -> Error {
-    let name = if base.name.is_empty() { "BASE" } else { base.name };
     let slug = base.slug;
-    let fix = match base.remote {
-        Some(remote) => format!(
-            "push the merge to {name} first, or pass the commit that did reach it (`{}`)",
+    // An unknown base is named as what it is, and gets no `rev-parse`: a placeholder in a
+    // command would be pasted as written.
+    let (on, to) = match base.name {
+        "" => ("the base branch".to_owned(), "the base branch".to_owned()),
+        name => (format!("{name}, the base branch"), name.to_owned()),
+    };
+    let fix = match (base.remote, base.name) {
+        (Some(remote), name) if !name.is_empty() => format!(
+            "push the merge to {to} first, or pass the commit that did reach it (`{}`)",
             support::git_hint(&["rev-parse", &format!("{remote}/{name}")])
         ),
-        None => format!("push the merge to {name} first, or pass the commit that did reach it"),
+        _ => format!("push the merge to {to} first, or pass the commit that did reach it"),
     };
     let rule = "a manual merge is recorded only by a commit the base branch already holds";
     match (err.ctx.status, err.kind()) {
@@ -528,7 +533,7 @@ fn explain_manual_refusal(err: Error, commit: &CommitSha, base: &BaseBranch<'_>)
         {
             err.with_hint(format!(
                 "{slug} gave no reason (HTTP 409). The likely cause is that --commit {commit} is \
-                 not on {name}, the base branch: {rule}. {}",
+                 not on {on}: {rule}. {}",
                 capitalised(&fix)
             ))
         }
@@ -537,7 +542,7 @@ fn explain_manual_refusal(err: Error, commit: &CommitSha, base: &BaseBranch<'_>)
             if m.contains("not found in base branch") =>
         {
             support::usage(format!(
-                "--commit {commit} is not on {name}, the base branch in {slug} (HTTP 400: {}). \
+                "--commit {commit} is not on {on} in {slug} (HTTP 400: {}). \
                  A manual merge is recorded only by a commit the base branch already holds: {fix}",
                 m.trim()
             ))
@@ -984,6 +989,34 @@ mod tests {
         assert!(!said.contains("rev-parse"), "{said}");
         assert!(!said.contains("origin/"), "{said}");
         assert!(said.contains("Push the merge to main first"), "{said}");
+    }
+
+    /// Bug this prevents: an unknown base branch printed as `BASE`, in a `git rev-parse
+    /// origin/BASE` that would be pasted as written.
+    #[tokio::test]
+    async fn an_unknown_base_gets_no_command() {
+        let t = Arc::new(testing::on(
+            testing::transport(),
+            "POST",
+            "/api/v1/repos/them/proj/pulls/7/merge",
+            Canned::json(400, r#"{"message":"commit not found in base branch"}"#),
+        ));
+        let commit: CommitSha = SHA.parse().expect("a full sha");
+        let body = merge_body(&Strategy::ManuallyMerged(commit.clone())).expect("a merge");
+        let err = testing::api_at(testing::EXAMPLE, t)
+            .repo()
+            .merge_pull_request("them", "proj", 7, &body)
+            .await
+            .expect_err("refused");
+        let slug: RepoSlug = "them/proj".parse().expect("a slug");
+        let base = BaseBranch { slug: &slug, name: "", remote: Some("origin") };
+        let said = gitea_core::error::render::render(
+            &explain_manual_refusal(err, &commit, &base),
+            gitea_core::error::render::Color::Never,
+        );
+        assert!(!said.contains("rev-parse"), "{said}");
+        assert!(!said.contains("BASE"), "{said}");
+        assert!(said.contains(&format!("{SHA} is not on the base branch")), "{said}");
     }
 
     /// Any other refusal keeps the server's own words.
