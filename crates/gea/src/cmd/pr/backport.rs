@@ -830,8 +830,14 @@ fn joined_dir(top: &Path, dir: &str) -> PathBuf {
 fn remove_worktree(git: &dyn GitCtx, worktree: &str) {
     match git.try_run(&["worktree", "remove", "--force", worktree]) {
         Ok(out) if out.ok => {
-            let top = Path::new(worktree).ancestors().find(|a| a.ends_with("gea/backport"));
-            let stop = top.and_then(Path::parent).and_then(Path::parent);
+            // The empty directories it leaves under `gea/backport` (a branch named `fix/x` makes
+            // `fix/`), up to and including `gea/` itself; a worktree outside it (recorded by an
+            // older gea, or by hand) has no directory above it that is gea's to remove.
+            let Some(top) = Path::new(worktree).ancestors().find(|a| a.ends_with("gea/backport"))
+            else {
+                return;
+            };
+            let stop = top.parent().and_then(Path::parent);
             for dir in Path::new(worktree).ancestors().skip(1) {
                 if Some(dir) == stop || std::fs::remove_dir(dir).is_err() {
                     break;
@@ -1656,6 +1662,20 @@ mod tests {
     /// refusing to overwrite a file) leaves the sequence in progress with no `CHERRY_PICK_HEAD`,
     /// and its branch behind, so the next run refused with "branch already exists". Any failure
     /// once the worktree exists undoes it all, with `--keep` too: aborted, removed, deleted.
+    /// Bug this prevents: a worktree outside `gea/backport` (recorded elsewhere, by an older
+    /// gea or by hand) removed, then every empty directory above it deleted on the way up,
+    /// directories that were never gea's. Only `gea/backport`'s own empty directories go.
+    #[test]
+    fn a_worktree_outside_gea_backport_leaves_its_parents_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let parent = scratch.path().join("mine").join("empty");
+        std::fs::create_dir_all(&parent).unwrap();
+        let worktree = parent.join("wt");
+        let git = FakeGit::repo(); // `worktree remove` succeeds
+        remove_worktree(&git, worktree.to_str().unwrap());
+        assert!(parent.is_dir(), "an empty directory that is not gea's stays");
+    }
+
     /// Bug this prevents: an undo whose branch delete git refused leaving the branch recorded
     /// `picking`, so a later run took it for an unfinished backport, and saying nothing. The
     /// backport's record is forgotten whatever the delete did, and a refused delete is warned
