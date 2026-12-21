@@ -77,10 +77,11 @@ pub fn protected_name(name: &str, pr: &PullRequest) -> bool {
     base == Some(name) || default == Some(name)
 }
 
-/// Whether the local `branch` must never be taken for the pull request's: [`protected_name`],
-/// or a branch tracking one. After a fast-forward-only (or rebase) merge the base's tip *is* the
-/// head commit, so a match by commit alone would find `main` and delete it. Shared by `pr clean`
-/// and `pr list --local`, by name and by commit alike.
+/// Whether the local `branch` must never be matched to the pull request by its commit:
+/// [`protected_name`], or a branch tracking one. After a fast-forward-only (or rebase) merge the
+/// base's tip *is* the head commit, so a match by commit alone would find `main` (or a copy of it
+/// under another name) and delete it. A match by the head's name uses [`protected_name`] alone.
+/// Shared by `pr clean` and `pr list --local`.
 pub fn protected(branch: &LocalBranch, pr: &PullRequest) -> bool {
     protected_name(&branch.name, pr)
         || branch.upstream.as_deref().is_some_and(|up| protected_name(up, pr))
@@ -99,12 +100,12 @@ pub fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<
     // `main`, say — is somebody else's work that merely shares the name.
     if common::head_in_repo(&found.slug, pr) {
         let branch = head.r#ref.as_str();
-        let branches = git.local_branches().unwrap_or_default();
-        let guarded = match branches.iter().find(|b| b.name == branch) {
-            Some(local) => protected(local, pr),
-            None => protected_name(branch, pr),
-        };
-        if !guarded && git.rev_exists(&format!("refs/heads/{branch}")).unwrap_or(false) {
+        // By name the branch *is* the head's, whatever it tracks: one started from the base
+        // (`git checkout -b topic origin/main`) tracks the base and is still the feature branch.
+        // Only the base and default branch themselves are never taken.
+        if !protected_name(branch, pr)
+            && git.rev_exists(&format!("refs/heads/{branch}")).unwrap_or(false)
+        {
             return Some(branch.to_owned());
         }
     }

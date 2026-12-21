@@ -107,7 +107,12 @@ async fn tidy(
     let pruned = cleanup::prune(git, found, remote, by);
     match &pruned {
         Pruned::Kept { branch, why } => return Err(kept(branch, why, n.get())),
-        Pruned::NothingLocal => support::note(term, &format!("no local branch belongs to #{n}")),
+        Pruned::NothingLocal => support::note(
+            term,
+            &format!(
+                "no local branch belongs to #{n}, so only its branch on the server is cleaned up"
+            ),
+        ),
         Pruned::Deleted { branch, switched_to } => {
             if let Some(base) = switched_to {
                 let level =
@@ -348,6 +353,26 @@ mod tests {
         FakeGit::repo()
             .with_remote("origin", "https://git.example.com/o/r.git")
             .with_rev(&format!("{HEAD}^{{commit}}"))
+    }
+
+    /// Bug this prevents: a feature branch started from the base (`git checkout -b topic
+    /// origin/main`, pushed without `-u`) tracks the base, and was taken for the base itself: kept
+    /// without a word while the server branch was deleted. A branch named after the head is the
+    /// head's, whatever it tracks; only the base and default branch by name are never taken.
+    #[tokio::test]
+    async fn a_head_branch_tracking_the_base_is_still_the_head() {
+        let git = merged_checkout()
+            .with_tracking_branch("topic", HEAD, "origin", "main")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD);
+        let fake = server();
+        clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap();
+        assert!(deleted(&git, "topic"), "{:?}", git.command_lines());
+        // By commit, a branch tracking the base is still never taken (it may be the base's copy).
+        let git = merged_checkout().with_tracking_branch("mine", HEAD, "origin", "main");
+        let fake = server();
+        clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(!deleted(&git, "mine"));
     }
 
     #[tokio::test]
