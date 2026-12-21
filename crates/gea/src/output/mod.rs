@@ -683,6 +683,67 @@ mod tests {
         );
     }
 
+    /// Bug this prevents: a command writing its answer through [`stdout`] itself, which is
+    /// stdout whatever `--output` says. `gea web … --output page.json` printed the response and
+    /// left the file unwritten, and so did `gea raw search`, `gea auth export --web` and the
+    /// web sign-in's confirmation. A command's output goes through the output facade
+    /// (`cmd::support::emit`), whose sink is `--output`'s file or stdout; only the places listed
+    /// here, each of which `--output` cannot apply to, call [`stdout`] themselves.
+    #[test]
+    fn only_the_output_facade_reaches_stdout_past_output() {
+        // (file, why `--output` does not apply to what it writes)
+        const EXEMPT: &[(&str, &str)] = &[
+            (
+                "cmd/support/emit.rs",
+                "the facade itself, and the bare --json field listing documented as stdout",
+            ),
+            ("raw.rs", "the bare --json field listing, documented as stdout like the facade's"),
+            ("cmd/completion/engine.rs", "the shell's completion protocol, which takes no flags"),
+            ("cmd/auth/git_credential.rs", "git's credential-helper protocol, which git reads"),
+        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs")
+                    || test_file
+                    || rel.starts_with("output/")
+                    || EXEMPT.iter().any(|(f, _)| *f == rel)
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.contains("output::stdout()") {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "write a command's output through cmd::support::Emit, so --output reaches it:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write
     /// to stderr).
     fn prints(code: &str) -> bool {

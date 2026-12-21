@@ -22,8 +22,6 @@
 //! into scrollback is how one ends up in a screen recording — and its warning goes to stderr,
 //! never stdout, so `| gh secret set` stays a clean pipe.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_core::config::{HostKey, Slot};
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -31,7 +29,7 @@ use gitea_core::web::{WebCredential, session};
 
 use crate::cmd::auth::common::{self, Setup, warn};
 use crate::cmd::auth::web_password;
-use crate::cmd::support::{self, usage};
+use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -65,11 +63,11 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 
     // A terminal is not a destination for this. `--force` is the flag that already means
     // "yes, really write that to my terminal" everywhere else in the tool.
-    if crate::output::tty::stdout_is_terminal() && !globals.force {
+    if globals.output.is_none() && crate::output::tty::stdout_is_terminal() && !globals.force {
         return Err(usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set GEA_WEB_SESSION`), \
-             redirect it, or pass --force if you really want it on screen.",
+             write it to a file with --output, or pass --force if you really want it on screen.",
             cred.user,
             cred.remember_expires_at.strftime("%Y-%m-%d")
         )));
@@ -83,10 +81,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
-    let mut out = crate::output::stdout();
-    writeln!(out, "{}", cred.to_export_json()?)?;
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals).line(&cred.to_export_json()?)
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
@@ -119,15 +114,11 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
     web_password::store(&mut setup, &key, &cred)?;
-    let mut out = crate::output::stdout();
-    writeln!(
-        out,
+    Emit::plain(globals).line(&format!(
         "✓ web session for {} on {key} imported; it lapses on {}",
         cred.user,
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    )?;
-    out.flush()?;
-    Ok(())
+    ))
 }
 
 /// `--web` is required rather than defaulted, so that a future second kind cannot silently

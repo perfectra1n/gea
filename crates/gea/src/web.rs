@@ -183,7 +183,7 @@ async fn execute(
     // the server said rather than only that it said no.
     let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
     if shown {
-        write_response(rt, globals, args, &triad, &resp)?;
+        write_response(rt.term(), globals, args, &triad, &resp)?;
     }
     classify(&resp, &path)
 }
@@ -335,14 +335,18 @@ fn substitute(path: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> 
     Ok(path.replace("{owner}", &repo.slug.owner).replace("{repo}", &repo.slug.name))
 }
 
+/// The response, on `--output`'s file or stdout: as it came under `-i`, through the
+/// `--json`/`--jq`/`--template` pipeline when it is JSON, verbatim otherwise. `term` is the
+/// terminal the command runs on; a file is drawn for as a pipe is.
 fn write_response(
-    rt: &Runtime,
+    term: &crate::output::Term,
     globals: &GlobalOpts,
     args: &WebArgs,
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<()> {
-    let mut out = crate::output::stdout();
+    let mut emit = crate::cmd::support::Emit::plain(globals).bind(term);
+    let mut out: Vec<u8> = Vec::new();
     if args.include {
         writeln!(out, "HTTP/1.1 {}", resp.status)?;
         for (name, value) in &resp.headers {
@@ -363,6 +367,8 @@ fn write_response(
     // Whether the answer is HTML is known only once it has come back; the request has been
     // sent by then, and the message says so rather than reading as a refusal to send it.
     if wants_pipeline && !looks_json {
+        // `-i` still shows the status and headers it asked for.
+        emit.render_text(|w| w.write_all(&out))?;
         return Err(usage(format!(
             "the request was sent ({}), but this route answered HTML, which --json, --jq and \
              --template cannot filter. Drop them, or use -i to see the response as it came.",
@@ -373,14 +379,11 @@ fn write_response(
     if looks_json {
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        triad.render(value, rt.term(), &mut out)?;
-        out.flush()?;
-        return Ok(());
+        triad.render(value, emit.term(), &mut out)?;
+    } else {
+        out.extend_from_slice(resp.text().as_bytes());
     }
-
-    out.write_all(resp.text().as_bytes())?;
-    out.flush()?;
-    Ok(())
+    emit.render_text(|w| w.write_all(&out))
 }
 
 /// Turn a non-success status into a failure, the way `gea api` does.
@@ -405,6 +408,29 @@ fn classify(resp: &WebResponse, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `gea web … --output page.json` printing the response on stdout and
+    /// leaving the file unwritten, because the response bypassed the output facade.
+    #[test]
+    fn the_response_goes_to_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(br#"{"ok":true}"#),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let printed = crate::output::capture::install();
+        let tty = crate::output::Term { tty: true, width: 80, color: true, hyperlinks: true };
+        let written = write_response(&tty, &globals, &args(&["o/r/projects"]), &triad, &resp);
+        crate::output::capture::release();
+        written.unwrap();
+        assert_eq!(printed.text(), "", "nothing reaches stdout when --output names a file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}\n");
+    }
 
     fn args(target: &[&str]) -> WebArgs {
         WebArgs {

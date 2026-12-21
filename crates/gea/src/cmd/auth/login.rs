@@ -267,6 +267,7 @@ fn login_with(
                 otp: globals.otp.as_deref(),
                 login: globals.login.as_deref(),
                 connection,
+                globals,
             },
         );
     }

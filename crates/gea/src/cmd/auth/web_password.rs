@@ -14,8 +14,6 @@
 //! the prompt (or stdin) straight into [`gitea_core::web::password`] and is dropped. Nothing
 //! in this file should ever read `let password = ...`.
 
-use std::io::Write;
-
 use gitea_core::config::{Grant, HostKey, Slot};
 use gitea_core::error::{Error, ErrorKind, Result};
 use gitea_core::http::Connection;
@@ -35,6 +33,8 @@ pub struct Ctx<'a> {
     pub login: Option<&'a str>,
     /// How to reach the instance; see [`crate::runtime::connection`].
     pub connection: Connection,
+    /// The global flags, for `--output`, which the confirmation is written to.
+    pub globals: &'a crate::global::GlobalOpts,
 }
 
 pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
@@ -56,11 +56,12 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     store(&mut setup, &ctx.key, &cred)?;
 
     let when = cred.remember_expires_at.strftime("%Y-%m-%d");
-    let mut out = crate::output::stdout();
-    writeln!(out, "✓ web session for {} on {} stored; it lapses on {when}", cred.user, ctx.key)?;
-    writeln!(out, "  renew it with `gea auth login --host {} --with-password`", ctx.key)?;
-    out.flush()?;
-    Ok(())
+    let mut out = crate::cmd::support::Emit::plain(ctx.globals);
+    out.line(&format!(
+        "✓ web session for {} on {} stored; it lapses on {when}",
+        cred.user, ctx.key
+    ))?;
+    out.line(&format!("  renew it with `gea auth login --host {} --with-password`", ctx.key))
 }
 
 /// The two legs of a sign-in, with the second only when Gitea asks for it.

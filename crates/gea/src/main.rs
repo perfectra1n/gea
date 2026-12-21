@@ -113,7 +113,7 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
         .subcommand()
         .expect("`raw` sets subcommand_required, so clap has already refused a bare invocation");
     if group_name == "search" {
-        return search(group_matches);
+        return search(&[group_matches, raw_matches, &matches]);
     }
     let (command_name, leaf_matches) =
         group_matches.subcommand().expect("each group sets subcommand_required");
@@ -136,14 +136,18 @@ fn layer2(argv: &[OsString], group: Option<&str>, leaf: Option<&str>) -> Result<
 }
 
 /// `gea raw search <words>`: the answer to "506 commands are undiscoverable".
-fn search(m: &clap::ArgMatches) -> Result<(), Fail> {
-    use std::io::Write;
+///
+/// `chain` is the search's matches, then `raw`'s, then the root's: the global flags may appear
+/// at any of the three, and `--output` names where the answer goes.
+fn search(chain: &[&clap::ArgMatches]) -> Result<(), Fail> {
+    let m = chain[0];
+    let globals = GlobalOpts::from_chain(chain);
     let terms: Vec<String> =
         m.get_many::<String>("terms").map(|v| v.cloned().collect()).unwrap_or_default();
     let hits = gea_raw::search::search(OPS, &terms, gea_raw::search::DEFAULT_LIMIT);
     let text = gea_raw::search::render(&hits, &terms);
-    let mut out = gea::output::stdout();
-    out.write_all(text.as_bytes()).map_err(|e| Fail::from(gitea_core::Error::from(e)))?;
-    out.flush().map_err(|e| Fail::from(gitea_core::Error::from(e)))?;
-    Ok(())
+    gea::cmd::support::Emit::plain(&globals)
+        .bind(&gea::output::Term::detect())
+        .text(&text)
+        .map_err(Fail::from)
 }
