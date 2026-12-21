@@ -281,6 +281,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 failed.push((to.clone(), conflicted(said)));
             }
             Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+            // The only target: its error, kind, exit code and hint as they are, is the answer.
+            Err(e) if targets.len() == 1 => return Err(e),
             Err(e) => failed.push((to.clone(), StepFailure::new(e.to_string(), &e))),
         }
     }
@@ -386,9 +388,11 @@ fn continue_on(resume: &Command, branch: &str) -> Command {
 
 /// The error for the targets that failed. When every one is kept (picked, its push or pull request
 /// failed, or already an unfinished backport), what is left is to finish them: a partial success
-/// whose next steps are their `--continue --branch` commands. Otherwise the one target's reason,
-/// or each target's with the command that backports those again, with this run's other flags;
-/// the kept ones are left out of it, their reasons naming their `--continue`.
+/// whose next steps are their `--continue --branch` commands. Otherwise the one target's conflict
+/// (a lone target's error is returned as it is, before this), or each target's reason with the
+/// command that backports those again, with this run's other flags, exiting as
+/// [`ErrorKind::TargetsFailed`] does for every several-target command; the kept ones are left out
+/// of it, their reasons naming their `--continue`.
 fn failure(
     failed: Vec<(String, StepFailure)>,
     total: usize,
@@ -1861,6 +1865,35 @@ mod tests {
             "{err}"
         );
         assert_eq!(fake.call_count(), 0);
+    }
+
+    /// A clone whose `origin` has `main` and #42's head, and no target branch at all.
+    fn clone_without_targets() -> FakeGit {
+        FakeGit::repo()
+            .with_branch("main")
+            .with_remote("origin", "https://forge.test/o/r.git")
+            .with_advertised("refs/heads/main", "b")
+            .with_advertised("refs/pull/42/head", "h1")
+            .with_response(out("m1 b1 h1")) // the merge commit's parents
+            .with_response(out("c1")) // what it landed
+    }
+
+    /// Bug this prevents: one target failing came back as a generic conflict (exit 1), its own
+    /// kind, exit code and hint lost. With one target the target's error is the command's. With
+    /// several, the combined error exits as every other several-target command does: the code
+    /// they share, a usage refusal being 1 once anything was attempted.
+    #[test]
+    fn one_targets_failure_is_the_commands_own_error() {
+        let argv = ["pr", "backport", "42", "--to", "release/1", "--yes"];
+        let err = testing::run_argv(&argv, server(), clone_without_targets).expect_err("no target");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(matches!(err.kind(), ErrorKind::Usage { .. }), "{:?}", err.kind());
+        assert!(err.to_string().contains("refs/heads/release/1"), "{err}");
+
+        let argv = ["pr", "backport", "42", "--to", "release/1", "--to", "release/2", "--yes"];
+        let err = testing::run_argv(&argv, server(), clone_without_targets).expect_err("neither");
+        assert!(matches!(err.kind(), ErrorKind::TargetsFailed { .. }), "{:?}", err.kind());
+        assert_eq!(err.exit_code(), 1, "{err}");
     }
 
     #[test]
