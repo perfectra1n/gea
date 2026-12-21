@@ -262,11 +262,20 @@ fn the_runtimes_warnings_are_reported() {
     assert_eq!(account["status"], "warning", "{out}");
     assert!(account["detail"].as_str().unwrap().contains("keyring"), "{out}");
 
+    use crate::runtime::{About, Warned};
+    let warned = |about, headline: &str| Warned { about, headline: headline.into(), remedy: None };
     let mut checks =
         vec![super::check::Check::ok(super::check::CheckName::Account, "fine; already said")];
-    let said = Error::new(ErrorKind::Usage("already said".into()));
-    super::online::absorb(&mut checks, &[said]);
+    super::online::absorb(&mut checks, &[warned(About::Credential, "already said")]);
     assert_eq!(checks[0].status, super::check::Status::Ok);
+    // What the local checks read themselves (`hosts.toml`, the connection) is theirs: never
+    // moved onto the account row, whatever it says.
+    super::online::absorb(&mut checks, &[warned(About::Local, "hosts.toml can be read by others")]);
+    assert_eq!(checks[0].status, super::check::Status::Ok);
+    assert!(!checks[0].detail.contains("hosts.toml"));
+    // The client's, as it carried on, are reported.
+    super::online::absorb(&mut checks, &[warned(About::Client, "http://h redirects to https://h")]);
+    assert_eq!(checks[0].status, super::check::Status::Warning);
 }
 
 /// A token from the environment is not filed under the saved login, so its account being

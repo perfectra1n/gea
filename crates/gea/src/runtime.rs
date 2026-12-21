@@ -96,9 +96,57 @@ pub struct Runtime {
     /// otherwise. Still a cell rather than a plain field because resolution legitimately fails
     /// on a command that needs no repository, and that must not fail the command.
     repo: OnceCell<RepoContext>,
-    /// What [`Runtime::inspect`] would have warned about, kept for [`Runtime::take_warnings`]
-    /// instead of printed. Always empty for [`Runtime::new`], which prints them.
-    warnings: Vec<Error>,
+    /// What [`Runtime::inspect`] would have warned about, building it and since (the client's
+    /// warnings as it carries on), kept for [`Runtime::take_warnings`] instead of printed.
+    /// Always empty for [`Runtime::new`], which prints them.
+    warnings: Kept,
+}
+
+/// Warnings a runtime that only looks keeps instead of printing, shared with its client, which
+/// adds to them as it carries on.
+#[derive(Debug, Clone, Default)]
+pub struct Kept(std::sync::Arc<std::sync::Mutex<Vec<Warned>>>);
+
+/// One kept warning, as a report needs it: what it is about, its headline and its first remedy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warned {
+    pub about: About,
+    pub headline: String,
+    pub remedy: Option<String>,
+}
+
+/// What a kept warning is about, and so who reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum About {
+    /// `hosts.toml` or the connection settings: what `gea doctor`'s local checks read themselves.
+    Local,
+    /// Finding or using the credential (a keyring that would not answer).
+    Credential,
+    /// The client, as it carried on (an `http://` instance that redirects to `https://`).
+    Client,
+}
+
+impl Kept {
+    /// Keep `warning`, about `about`.
+    pub fn keep(&self, about: About, warning: &Error) {
+        let warned = Warned {
+            about,
+            headline: render::error_headline(warning),
+            remedy: render::first_remedy(warning),
+        };
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(warned);
+    }
+
+    /// A client's warning sink that keeps what it is given, about `about`.
+    pub fn sink(&self, about: About) -> impl Fn(&Error) + Send + Sync + 'static {
+        let kept = self.clone();
+        move |warning: &Error| kept.keep(about, warning)
+    }
+
+    /// Everything kept so far, handed over once.
+    pub fn take(&self) -> Vec<Warned> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 /// Why [`locate`] chose the host it did: what `gea doctor` reports, and what shell completion
@@ -302,6 +350,9 @@ impl Runtime {
                 conn
             }
         };
+        // Everything so far (`hosts.toml`'s warnings, the connection's) `gea doctor`'s own local
+        // checks report; what follows is the credential's.
+        let local = warnings.len();
 
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `gea api version` needs no credential, and a 401 from the server carries a
@@ -357,6 +408,7 @@ impl Runtime {
         }
 
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+        let kept = Kept::default();
         let mut builder = client_builder(&entry.url, http_creds, &conn);
         builder = match mode {
             Mode::Command => {
@@ -370,8 +422,9 @@ impl Runtime {
                     // that redirects to `https://`, with the fix it names.
                     .on_warning(move |w: &Error| exit::warn(w, color))
             }
-            // Nothing is printed: a completion's stderr lands on the user's prompt.
-            Mode::Inspect(how) => builder.retry(how.retry),
+            // Nothing is printed: a completion's stderr lands on the user's prompt. What the
+            // client warns about as it carries on is kept with the rest.
+            Mode::Inspect(how) => builder.retry(how.retry).on_warning(kept.sink(About::Client)),
         };
         if let Some(source) = token_source.clone() {
             // So a 401 can say *which* token was rejected — the keyring entry, `hosts.toml`,
@@ -393,7 +446,7 @@ impl Runtime {
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let Selection { source, repo: resolved, .. } = selection;
-        let mut rt = Self {
+        let rt = Self {
             config,
             hosts,
             host,
@@ -407,7 +460,7 @@ impl Runtime {
             connection: conn,
             trusted,
             repo: seeded(resolved),
-            warnings: Vec::new(),
+            warnings: kept,
         };
 
         match mode {
@@ -417,7 +470,12 @@ impl Runtime {
                     exit::warn(warning, color);
                 }
             }
-            Mode::Inspect(_) => rt.warnings = warnings,
+            Mode::Inspect(_) => {
+                for (i, warning) in warnings.iter().enumerate() {
+                    rt.warnings
+                        .keep(if i < local { About::Local } else { About::Credential }, warning);
+                }
+            }
         }
         if rt.debug && matches!(mode, Mode::Command) {
             rt.trace(&format!(
@@ -467,9 +525,10 @@ impl Runtime {
         login.map(|l| l.scopes.iter().map(ToString::to_string).collect()).unwrap_or_default()
     }
 
-    /// The warnings a runtime that only looks kept instead of printing, handed over once.
-    pub fn take_warnings(&mut self) -> Vec<Error> {
-        std::mem::take(&mut self.warnings)
+    /// The warnings a runtime that only looks kept instead of printing, building it and since,
+    /// handed over once: call it after the requests whose warnings should be among them.
+    pub fn take_warnings(&self) -> Vec<Warned> {
+        self.warnings.take()
     }
 
     pub fn client(&self) -> &Client {
@@ -1404,8 +1463,13 @@ pub mod testing {
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+        let kept = Kept::default();
+        for warning in WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+            kept.keep(About::Credential, &warning);
+        }
         let client =
             client_builder(BASE, Credentials::new(Auth::token("t")), &Connection::default())
+                .on_warning(kept.sink(About::Client))
                 .transport(seam.transport)
                 .retry(RetryPolicy::none())
                 .probe_404(false)
@@ -1427,7 +1491,7 @@ pub mod testing {
             source: HostSource::Active,
             login: Some("tester".to_owned()),
             credential,
-            warnings: WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut())),
+            warnings: kept,
             client,
             term: TERM.with(|t| *t.borrow()).unwrap_or_else(Term::piped),
             git,
@@ -1675,6 +1739,31 @@ mod tests {
         assert!(line.contains("git.example.org"), "{line}");
         assert!(line.contains("rate limited"), "{line}");
         assert!(line.contains("attempt 2 of 3"), "{line}");
+    }
+
+    /// Bug this prevents: what the client warns about while only looking (an `http://` instance
+    /// answering from `https://`) dropped instead of reported. It is kept, about the client.
+    #[test]
+    fn a_kept_client_warning_reaches_take_warnings() {
+        use gitea_core::http::Request;
+        use gitea_core::http::transport::{Canned, FakeTransport};
+        let kept = Kept::default();
+        let t = FakeTransport::new().fallback(
+            Canned::json(200, "{}")
+                .with_redirect_to("https://git.example.org/api/v1/user".to_owned()),
+        );
+        let client = Client::builder("http://git.example.org", Auth::token("t"))
+            .transport(std::sync::Arc::new(t))
+            .on_warning(kept.sink(About::Client))
+            .build()
+            .unwrap();
+        block_on_value(client.value(Request::get("/user"))).unwrap();
+        let taken = kept.take();
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0].about, About::Client);
+        assert!(taken[0].headline.contains("redirects to https://git.example.org"), "{taken:?}");
+        assert!(taken[0].remedy.is_some());
+        assert!(kept.take().is_empty(), "handed over once");
     }
 
     /// `locate` says why it chose its host, for each of the places a host can come from.

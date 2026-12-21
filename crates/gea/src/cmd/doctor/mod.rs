@@ -109,7 +109,7 @@ impl Machine {
         let completions = crate::cmd::upgrade::completions::installed(&host, &exe_dir)
             .into_iter()
             .map(|f| {
-                let text = std::fs::read_to_string(&f.path).ok();
+                let text = crate::cmd::completion::read_script(&f.path);
                 (f.shell.to_owned(), f.path, text)
             })
             .collect();

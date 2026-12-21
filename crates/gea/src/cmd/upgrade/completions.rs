@@ -59,8 +59,8 @@ pub fn refresh(binary: &Path, files: &[Installed]) -> Vec<(Installed, Result<(),
 
 fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
     // The kind the installed script is, read from its marker: a `--static` one stays static.
-    let installed = std::fs::read_to_string(&file.path).ok();
-    let kind = installed.as_deref().and_then(crate::cmd::completion::kind_of);
+    let installed = crate::cmd::completion::read_script(&file.path).unwrap_or_default();
+    let kind = crate::cmd::completion::kind_of(&installed);
     let output = Command::new(binary)
         .args(crate::cmd::completion::regenerate_args(file.shell, kind))
         .stdin(Stdio::null())
@@ -166,8 +166,12 @@ mod tests {
         let results = refresh(&bin, &installed(&host(root), root));
         assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish --static\n");
-        // A dynamic one, or one with no marker, gets the default.
+        // One with no marker was written by a gea that wrote only static scripts: static too.
         std::fs::write(&fish, "old\n").unwrap();
+        refresh(&bin, &installed(&host(root), root));
+        assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish --static\n");
+        // A dynamic one stays dynamic.
+        std::fs::write(&fish, "x\n# gea 0.0.1 dynamic completion\n").unwrap();
         refresh(&bin, &installed(&host(root), root));
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish\n");
     }

@@ -13,7 +13,7 @@ use super::check::{Check, CheckName, Fix, Status};
 use crate::cmd::auth::{common, probe};
 use crate::cmd::nodeinfo::Flavour;
 use crate::global::GlobalOpts;
-use crate::runtime::{CredentialState, Inspect, Runtime};
+use crate::runtime::{About, CredentialState, Inspect, Runtime, Warned};
 
 /// The longest any one request may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,12 +43,11 @@ enum Usable {
 /// The three checks, against the host a command here would use, and what the runtime would have
 /// warned about (for [`absorb`]). Requests go out through a runtime that only looks
 /// ([`Runtime::inspect`]): one attempt each, nothing written.
-pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Error>) {
-    let mut rt = match Runtime::inspect(globals, how()) {
+pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Warned>) {
+    let rt = match Runtime::inspect(globals, how()) {
         Ok(rt) => rt,
         Err(e) => return (unbuilt(globals, &e), Vec::new()),
     };
-    let warnings = rt.take_warnings();
     let checks = crate::runtime::block_on_value(async {
         let instance = instance(&rt).await;
         let (account, usable) = match instance.status {
@@ -68,7 +67,8 @@ pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Error>) {
         };
         [instance, account, repository]
     });
-    (checks, warnings)
+    // After the requests: the client's own warnings are among them.
+    (checks, rt.take_warnings())
 }
 
 /// What a failure to build the runtime is about, and so which check reports it.
@@ -135,12 +135,14 @@ fn anonymous_instance(globals: &GlobalOpts) -> Check {
 }
 
 /// Add to the report what the runtime warned about and no check already says: a keyring that
-/// would not answer, say. It goes on the account check (the connection check when the account was
-/// skipped), which becomes a warning if it was ok, with the warning's own fix.
-pub fn absorb(checks: &mut [Check], warnings: &[Error]) {
-    for warning in warnings {
-        let headline = render::error_headline(warning);
-        if checks.iter().any(|c| c.detail.contains(&headline)) {
+/// would not answer, an `http://` instance that redirects to `https://`. What the local checks
+/// read themselves (`hosts.toml`, the connection settings) is theirs and left out. It goes on the
+/// account check (the connection check when the account was skipped), which becomes a warning if
+/// it was ok, with the warning's own fix.
+pub fn absorb(checks: &mut [Check], warnings: &[Warned]) {
+    for warning in warnings.iter().filter(|w| w.about != About::Local) {
+        let headline = &warning.headline;
+        if checks.iter().any(|c| c.detail.contains(headline.as_str())) {
             continue;
         }
         let target = match checks.iter().position(|c| c.name == CheckName::Account) {
@@ -149,14 +151,14 @@ pub fn absorb(checks: &mut [Check], warnings: &[Error]) {
         };
         let Some(check) = target.and_then(|i| checks.get_mut(i)) else { continue };
         check.detail = match check.status {
-            Status::Skipped => headline,
+            Status::Skipped => headline.clone(),
             Status::Ok | Status::Warning | Status::Failed => {
                 format!("{}; {headline}", check.detail)
             }
         };
         if matches!(check.status, Status::Ok | Status::Skipped) {
             check.status = Status::Warning;
-            check.fix = Fix::from_error(warning);
+            check.fix = warning.remedy.clone().map(Fix::rendered);
         }
     }
 }

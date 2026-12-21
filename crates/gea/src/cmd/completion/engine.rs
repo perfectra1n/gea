@@ -77,8 +77,8 @@ pub struct Protocol {
     pub bash: Option<BashLine>,
 }
 
-/// What bash knows about the line that its words lose: `COMP_LINE`, `COMP_POINT` (a byte
-/// offset) and `COMP_WORDBREAKS`. `COMP_WORDS` splits `localhost:3000` and `--flag=value` into
+/// What bash knows about the line that its words lose: `COMP_LINE`, `COMP_POINT` (a count of
+/// characters) and `COMP_WORDBREAKS`. `COMP_WORDS` splits `localhost:3000` and `--flag=value` into
 /// three words each, and readline replaces only the part of the word after its last break
 /// character, so gea reads the words from the line itself ([`BashLine::words`]) and hands back
 /// each candidate without the part already typed before that break ([`BashLine::already_typed`]).
@@ -105,9 +105,19 @@ impl BashLine {
         self.read().words
     }
 
+    /// The line up to the cursor. `COMP_POINT` counts characters, not bytes, in a multibyte
+    /// locale (bash 4.3 and later), so it is counted in characters here; past the end, it is the
+    /// whole line.
+    fn typed(&self) -> &str {
+        match self.line.char_indices().nth(self.point) {
+            Some((at, _)) => &self.line[..at],
+            None => &self.line,
+        }
+    }
+
     /// [`BashLine::words`], and where in the last word a quote opened that is still open.
     fn read(&self) -> Read {
-        let typed = self.line.get(..self.point).unwrap_or(&self.line);
+        let typed = self.typed();
         let mut words = Vec::new();
         let mut word = String::new();
         let mut quote: Option<(char, usize)> = None;

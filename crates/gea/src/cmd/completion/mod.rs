@@ -230,25 +230,44 @@ pub fn is_current(script: &str) -> bool {
 }
 
 /// Which kind of script `script` is, by its marker, whichever version wrote it: so a `--static`
-/// script is regenerated as one. `None` when it carries no marker (one written before markers,
-/// which is regenerated as the default).
-pub fn kind_of(script: &str) -> Option<Kind> {
-    let words: Vec<&str> = last_line(script)?.split_whitespace().collect();
-    match words.as_slice() {
-        ["#", "gea", _, "static", "completion"] => Some(Kind::Static),
-        ["#", "gea", _, "dynamic", "completion"] => Some(Kind::Dynamic),
-        _ => None,
+/// script is regenerated as one. A script with no marker was written by a gea from before
+/// markers, which wrote only self-contained scripts, so it is a static one too: nobody moves to
+/// a script that runs gea (and may ask the instance) on every TAB without choosing it.
+pub fn kind_of(script: &str) -> Kind {
+    let last = last_line(script).unwrap_or_default();
+    match last.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["#", "gea", _, "dynamic", "completion"] => Kind::Dynamic,
+        _ => Kind::Static,
     }
 }
 
 /// The arguments that regenerate a script of `kind` for `shell`: `completion <shell>`, with
 /// `--static` for a static one.
-pub fn regenerate_args(shell: &str, kind: Option<Kind>) -> Vec<&str> {
+pub fn regenerate_args(shell: &str, kind: Kind) -> Vec<&str> {
     let mut args = vec!["completion", shell];
-    if kind == Some(Kind::Static) {
+    if kind == Kind::Static {
         args.push("--static");
     }
     args
+}
+
+/// An installed completion script's text, whatever it was saved as: UTF-8 (a BOM dropped), or
+/// UTF-16 when it starts with one's BOM — which is what PowerShell 5.1's `>` writes. `None` when
+/// it cannot be read or decoded.
+pub fn read_script(path: &std::path::Path) -> Option<String> {
+    decode(&std::fs::read(path).ok()?)
+}
+
+fn decode(bytes: &[u8]) -> Option<String> {
+    let units = |rest: &[u8], unit: fn([u8; 2]) -> u16| -> Vec<u16> {
+        rest.as_chunks::<2>().0.iter().map(|&pair| unit(pair)).collect()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16(&units(rest, u16::from_le_bytes)).ok(),
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16(&units(rest, u16::from_be_bytes)).ok(),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        all => String::from_utf8(all.to_vec()).ok(),
+    }
 }
 
 fn last_line(script: &str) -> Option<&str> {
@@ -436,12 +455,31 @@ mod tests {
     /// `gea upgrade` or by the doctor's fix.
     #[test]
     fn a_scripts_kind_is_read_back_from_its_marker_whatever_version_wrote_it() {
-        assert_eq!(kind_of(&script(Shell::Bash, false)), Some(Kind::Static));
-        assert_eq!(kind_of(&script(Shell::Bash, true)), Some(Kind::Dynamic));
-        assert_eq!(kind_of("x\n# gea 0.0.1 static completion\n"), Some(Kind::Static));
-        assert_eq!(kind_of("complete -F _gea gea\n"), None);
-        assert_eq!(regenerate_args("zsh", Some(Kind::Static)), ["completion", "zsh", "--static"]);
-        assert_eq!(regenerate_args("zsh", None), ["completion", "zsh"]);
+        assert_eq!(kind_of(&script(Shell::Bash, false)), Kind::Static);
+        assert_eq!(kind_of(&script(Shell::Bash, true)), Kind::Dynamic);
+        assert_eq!(kind_of("x\n# gea 0.0.1 static completion\n"), Kind::Static);
+        assert_eq!(kind_of("x\n# gea 0.0.1 dynamic completion\n"), Kind::Dynamic);
+        // Written before markers, by a gea that wrote only static scripts.
+        assert_eq!(kind_of("complete -F _gea gea\n"), Kind::Static);
+        assert_eq!(regenerate_args("zsh", Kind::Static), ["completion", "zsh", "--static"]);
+        assert_eq!(regenerate_args("zsh", Kind::Dynamic), ["completion", "zsh"]);
+    }
+
+    /// Bug this prevents: a script PowerShell 5.1 saved (`>` writes UTF-16 with a BOM) read as
+    /// unreadable, and so as stale for ever.
+    #[test]
+    fn a_script_saved_as_utf16_is_read() {
+        let text = format!("x\n{}\n", marker(Kind::Dynamic));
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode(&le).as_deref(), Some(text.as_str()));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(decode(&be).as_deref(), Some(text.as_str()));
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend(text.as_bytes());
+        assert_eq!(decode(&bom).as_deref(), Some(text.as_str()));
+        assert!(decode(&[0xFF, 0xFE, 0x00, 0xD8]).is_none(), "a lone surrogate");
     }
 
     #[test]

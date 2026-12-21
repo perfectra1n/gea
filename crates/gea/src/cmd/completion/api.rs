@@ -256,9 +256,11 @@ fn plan(
                 list(v, |i| Some(Item::new(number(i)?, text(i, "title"))))
             })
         }
-        Source::Pull => one(in_repo("pulls"), vec![("state", state.into())], |v| {
-            list(v, |i| Some(Item::new(number(i)?, text(i, "title"))))
-        }),
+        // A merged pull request is closed too, and cannot be reopened.
+        Source::Pull => {
+            let read: Read = if scope.leaf == "pr reopen" { unmerged_pulls } else { pulls };
+            one(in_repo("pulls"), vec![("state", state.into())], read)
+        }
         // An organization's labels with `--org` (`label edit NAME --org acme`), else the
         // repository's.
         Source::Label => match &org {
@@ -405,6 +407,18 @@ fn number(v: &Value) -> Option<String> {
 
 fn number_at(v: &Value, key: &str) -> Option<String> {
     v[key].as_u64().map(|n| n.to_string())
+}
+
+fn pulls(v: &Value) -> Vec<Item> {
+    list(v, |i| Some(Item::new(number(i)?, text(i, "title"))))
+}
+
+/// The pull requests in `v` that were closed without being merged.
+fn unmerged_pulls(v: &Value) -> Vec<Item> {
+    list(v, |i| match i["merged"].as_bool() {
+        Some(true) => None,
+        Some(false) | None => Some(Item::new(number(i)?, text(i, "title"))),
+    })
 }
 
 fn boards(v: &Value) -> Vec<Item> {

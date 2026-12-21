@@ -544,7 +544,7 @@ fn bash_words_are_read_from_the_line_not_split_at_its_break_characters() {
     assert_eq!(bash("gea x 'good fi").words(), ["gea", "x", "good fi"]);
     assert_eq!(bash(r#"gea x a\ b "c d" e"#).words(), ["gea", "x", "a b", "c d", "e"]);
     let mut cut = bash("gea issue view 12");
-    cut.point = "gea issue".len();
+    cut.point = "gea issue".chars().count();
     assert_eq!(cut.words(), ["gea", "issue"]);
     assert_eq!(bash("").already_typed("localhost:30", None), "localhost:");
     assert_eq!(bash("").already_typed("--json=a", None), "--json=");
@@ -686,4 +686,18 @@ fn an_owner_completes_you_your_orgs_and_matching_users() {
     let found = tab(&["gea", "repo", "list", "ad"], &fake);
     assert_eq!(found, ["ada", "adam"]);
     assert_eq!(t::calls(&fake, "GET", "/api/v1/users/search")[0].query_param("q"), Some("ad"));
+}
+
+/// Bug this prevents: `pr reopen <TAB>` offering merged pull requests, which are closed too and
+/// cannot be reopened.
+#[test]
+fn pr_reopen_offers_no_merged_pull_request() {
+    let body = r#"[{"number":3,"title":"closed","merged":false},{"number":4,"title":"merged","merged":true}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls", Canned::json(200, body)));
+    let values = |line: &[&str]| -> Vec<String> {
+        tab(line, &fake).into_iter().filter(|v| !v.starts_with('-')).collect()
+    };
+    assert_eq!(values(&["gea", "pr", "reopen", ""]), ["3"]);
+    assert_eq!(values(&["gea", "pr", "view", ""]), ["3", "4"]);
 }

@@ -145,11 +145,20 @@ impl Fix {
         Self(format!("{} > {path}", self.0))
     }
 
-    /// Several fixes as one command line, run in turn while each succeeds (`a && b`); `None`
-    /// when there are none.
+    /// Several fixes as one command line, run in turn (`a; b`): `;` separates commands in every
+    /// shell gea writes for, PowerShell 5.1 included, which has no `&&`. `None` when there are
+    /// none.
     pub fn all(fixes: impl IntoIterator<Item = Fix>) -> Option<Self> {
         let parts: Vec<String> = fixes.into_iter().map(|f| f.0).collect();
-        (!parts.is_empty()).then(|| Self(parts.join(" && ")))
+        (!parts.is_empty()).then(|| Self(parts.join("; ")))
+    }
+
+    /// This PowerShell pipeline's output saved to `path` as UTF-8, which is what the script must
+    /// be: `… | Set-Content -Encoding utf8 'path'`. PowerShell 5.1's `>` writes UTF-16.
+    #[must_use]
+    pub fn to_file_powershell(self, path: &std::path::Path) -> Self {
+        let path = path.to_string_lossy().replace('\'', "''");
+        Self(format!("{} | Set-Content -Encoding utf8 '{path}'", self.0))
     }
 
     /// A command gea's error renderer already wrote out ([`render::first_remedy`]), kept from

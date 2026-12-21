@@ -527,7 +527,12 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)]) -> Check {
         .iter()
         .filter(|(_, _, text)| !text.as_deref().is_some_and(crate::cmd::completion::is_current))
         .map(|(shell, path, text)| {
-            (path, Fix::shell(&regenerate(shell, text.as_deref())).to_file(path))
+            let command = Fix::shell(&regenerate(shell, text.as_deref()));
+            let fix = match shell.as_str() {
+                "powershell" => command.to_file_powershell(path),
+                _ => command.to_file(path),
+            };
+            (path, fix)
         })
         .collect();
     if !stale.is_empty() {
@@ -543,9 +548,10 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)]) -> Check {
     Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
 }
 
-/// `gea completion <shell>`, with `--static` when the installed script is a static one.
+/// `gea completion <shell>`, with `--static` when the installed script is a static one (or one
+/// with no marker, which only a gea writing static scripts left).
 fn regenerate<'a>(shell: &'a str, installed: Option<&str>) -> Vec<&'a str> {
-    let kind = installed.and_then(crate::cmd::completion::kind_of);
+    let kind = crate::cmd::completion::kind_of(installed.unwrap_or_default());
     let mut words = vec!["gea"];
     words.extend(crate::cmd::completion::regenerate_args(shell, kind));
     words
@@ -647,7 +653,7 @@ mod tests {
             "{}",
             c.detail
         );
-        assert_eq!(c.fix.unwrap().to_string(), "unset GITEA_TOKEN && unset GEA_ERROR_FORMAT");
+        assert_eq!(c.fix.unwrap().to_string(), "unset GITEA_TOKEN; unset GEA_ERROR_FORMAT");
     }
 
     #[test]
@@ -860,8 +866,25 @@ mod tests {
         );
         assert_eq!(
             both.fix.unwrap().to_string(),
-            "gea completion bash > /b/gea && gea completion fish > /f/gea.fish"
+            "gea completion bash > /b/gea; gea completion fish > /f/gea.fish"
         );
+        // PowerShell 5.1 has no `&&`, and its `>` writes UTF-16: the fix pipes to Set-Content.
+        let ps = completion(&[(
+            "powershell".to_owned(),
+            PathBuf::from("C:/gea/gea.completion.ps1"),
+            old(),
+        )]);
+        assert_eq!(
+            ps.fix.unwrap().to_string(),
+            "gea completion powershell | Set-Content -Encoding utf8 'C:/gea/gea.completion.ps1'"
+        );
+        // No marker: written by a gea that wrote only static scripts, regenerated as one.
+        let unmarked = completion(&[(
+            "bash".to_owned(),
+            PathBuf::from("/b/gea"),
+            Some("complete -F _gea gea\n".to_owned()),
+        )]);
+        assert_eq!(unmarked.fix.unwrap().to_string(), "gea completion bash --static > /b/gea");
         let static_old = Some("x\n# gea 0.0.1 static completion\n".to_owned());
         let c = completion(&[("zsh".to_owned(), PathBuf::from("/f/_gea"), static_old)]);
         assert_eq!(c.fix.unwrap().to_string(), "gea completion zsh --static > /f/_gea");
