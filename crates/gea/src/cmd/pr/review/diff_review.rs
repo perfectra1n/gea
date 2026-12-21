@@ -31,8 +31,8 @@ use super::create::{LineComment, Side};
 /// diff.
 pub const HELP: &str = "\
 # Write a comment on the lines below the diff line it is about, each starting with \"# \".
-# A \"#\" alone is a blank line in the comment. Lines starting \"###\" are comments already on
-# the pull request; they are not sent again.
+# A \"#\" alone is a blank line in the comment, and an empty line is ignored. Lines starting
+# \"###\" are comments already on the pull request; they are not sent again.
 # Do not change, add or remove the diff's own lines: the comments would land on the wrong
 # lines, so an edited diff is refused (what you wrote is kept). Lines above the diff, like
 # these, are ignored.
@@ -286,6 +286,8 @@ pub fn parse(diff: &str, shown: &str, edited: &str) -> Result<Vec<LineComment>, 
         close(&mut open, &mut out);
         match want.get(next) {
             Some(expected) if expected.text.trim_end() == line.trim_end() => next += 1,
+            // A blank line typed between a comment and the diff is neither: skipped.
+            Some(_) if line.trim().is_empty() => {}
             // Blank lines an editor leaves after the end are not a change.
             None if line.trim().is_empty() => {}
             _ => return Err(Mangled::Changed { line: n }),
@@ -410,6 +412,20 @@ diff --git a/f b/f
         assert_eq!(
             parse(DIFF, &seed(), &edited).unwrap(),
             [c("src/a.rs", 10, Side::New, "first\n\nthird\nsecond-style")]
+        );
+    }
+
+    /// Bug this prevents: a blank line typed between a comment and the next diff line refused
+    /// as a changed diff line. A blank line is no diff line and no comment: it is skipped, and
+    /// it ends the comment above it.
+    #[test]
+    fn a_blank_line_between_a_comment_and_the_diff_is_tolerated() {
+        let edited = with_after(" keep one", &["# first", "", "  "]);
+        assert_eq!(parse(DIFF, &seed(), &edited).unwrap(), [c("src/a.rs", 10, Side::New, "first")]);
+        let edited = with_after("-old line", &["", "# on the old line"]);
+        assert_eq!(
+            parse(DIFF, &seed(), &edited).unwrap(),
+            [c("src/a.rs", 11, Side::Old, "on the old line")]
         );
     }
 
