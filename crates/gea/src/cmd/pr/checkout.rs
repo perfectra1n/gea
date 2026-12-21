@@ -310,7 +310,8 @@ fn update_branch(
 /// the two (a force-push raced the fetch): it is asked once more and fetched again, and if it
 /// still cannot be had the command says so — never a divergence claim about a commit it does not
 /// have. A server that advertises no such ref (AGit, an odd proxy) falls back to the API's id,
-/// but only once the fetch has made that commit present.
+/// never fetching the ref it does not have: used when it is here already, or once the head
+/// branch (for a head in the repository `remote` points at) has brought it.
 fn fetch_head_commit(
     git: &dyn GitCtx,
     remote: &str,
@@ -329,18 +330,30 @@ fn fetch_head_commit(
             )));
         }
     }
-    // Not advertised: fetched by name all the same, for the API's id to be checked against.
-    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref))?;
-    let from_api = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
+    // Not advertised, so not fetched by that name: the API's commit, if it is here already or
+    // the head branch, in the repository `remote` points at, brings it.
+    let head = pr.head.as_ref();
+    let from_api = head.map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
     if let Some(sha) = from_api {
         let commit = format!("{sha}^{{commit}}");
         if git.rev_exists(&commit)? {
             return Ok(commit);
         }
+        let name = |side: Option<&gitea_model::PrBranchInfo>| {
+            side.and_then(|b| b.repo.as_ref()).map(|r| r.full_name.to_lowercase())
+        };
+        let in_base = name(head).is_some() && name(head) == name(pr.base.as_ref());
+        if let Some(branch) = head.map(|h| h.r#ref.as_str()).filter(|b| in_base && !b.is_empty()) {
+            let refname = format!("refs/heads/{branch}");
+            git.fetch(&FetchSpec::new(remote).with_refspec(refname))?;
+            if git.rev_exists(&commit)? {
+                return Ok(commit);
+            }
+        }
     }
     Err(usage(format!(
         "could not resolve the pull request's head commit: {remote} advertises no {pull_ref}, and \
-         the commit the server reports for #{} is not in this checkout after fetching",
+         the commit the server reports for #{} is not in this checkout and could not be fetched",
         pr.number.get()
     )))
 }
@@ -636,6 +649,36 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// Bug this prevents: a remote that advertises no `refs/pull/N/head` fetched by that name
+    /// anyway, a fetch that can only fail and stopped the checkout with git's "couldn't find
+    /// remote ref". The API's commit is used: present already, or fetched through the head
+    /// branch when the head is in this repository; otherwise a clear refusal.
+    #[test]
+    fn an_unadvertised_head_is_never_fetched_by_its_pull_ref() {
+        use gitea_core::context::git::FakeGit;
+        let pull = "refs/pull/5/head";
+        let mut same_repo = with_sha("apisha");
+        let repo = |full: &str| {
+            Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
+        };
+        same_repo.head.as_mut().unwrap().repo = repo("o/r");
+        same_repo.base = Some(PrBranchInfo {
+            r#ref: "main".to_owned(),
+            repo: repo("o/r"),
+            ..Default::default()
+        });
+        let git = FakeGit::repo();
+        let e = fetch_head_commit(&git, "origin", pull, &same_repo, AGAIN).unwrap_err();
+        assert!(e.to_string().contains("could not resolve"), "{e}");
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("fetch origin refs/heads/feature"), "{lines}");
+        assert!(!lines.contains(&format!("fetch origin {pull}")), "{lines}");
+
+        let present = FakeGit::repo().with_rev("apisha^{commit}");
+        fetch_head_commit(&present, "origin", pull, &with_sha("apisha"), AGAIN).unwrap();
+        assert!(!present.command_lines().iter().any(|l| l.starts_with("fetch")), "already here");
     }
 
     #[test]
