@@ -546,10 +546,36 @@ fn bash_words_are_read_from_the_line_not_split_at_its_break_characters() {
     let mut cut = bash("gea issue view 12");
     cut.point = "gea issue".len();
     assert_eq!(cut.words(), ["gea", "issue"]);
-    assert_eq!(bash("").already_typed("localhost:30"), "localhost:");
-    assert_eq!(bash("").already_typed("--json=a"), "--json=");
-    assert_eq!(bash("").already_typed("ada@ex"), "ada@");
-    assert_eq!(bash("").already_typed("plain"), "");
+    assert_eq!(bash("").already_typed("localhost:30", None), "localhost:");
+    assert_eq!(bash("").already_typed("--json=a", None), "--json=");
+    assert_eq!(bash("").already_typed("ada@ex", None), "ada@");
+    assert_eq!(bash("").already_typed("plain", None), "");
+}
+
+/// Bug this prevents: `"kind:b<TAB>` taken as broken at the `:`, so `kind:` was stripped from
+/// candidates readline then inserted inside the quote, giving `"kind:bug` as `"bug`. Inside an
+/// open quote readline keeps only what came before the quote.
+#[test]
+fn bash_keeps_nothing_inside_an_open_quote() {
+    let line = bash(r#"gea issue edit 7 --add-label "kind:b"#);
+    let read = line.read();
+    assert_eq!(read.words.last().map(String::as_str), Some("kind:b"));
+    assert_eq!(read.open_at, Some(0));
+    assert_eq!(line.already_typed("kind:b", read.open_at), "");
+    let line = bash(r#"gea issue list --json="num"#);
+    let read = line.read();
+    assert_eq!(line.already_typed(read.words.last().unwrap(), read.open_at), "--json=");
+    // A closed quote is no longer open.
+    assert_eq!(bash(r#"gea x "a:b""#).read().open_at, None);
+}
+
+/// Inside double quotes bash keeps a backslash unless it escapes `$`, a backtick, `"`, `\` or a
+/// newline.
+#[test]
+fn bash_keeps_a_backslash_inside_double_quotes_unless_it_escapes() {
+    assert_eq!(bash(r#"gea x "a\b""#).words(), ["gea", "x", r"a\b"]);
+    assert_eq!(bash(r#"gea x "a\$b\"c""#).words(), ["gea", "x", r#"a$b"c"#]);
+    assert_eq!(bash(r"gea x a\b").words(), ["gea", "x", "ab"]);
 }
 
 /// Bug this prevents: `--json=num<TAB>` in bash read as `--json`, `=`, `num`, and a candidate
@@ -577,4 +603,87 @@ fn bash_completes_after_a_break_character_as_readline_inserts_it() {
     assert_eq!(String::from_utf8(out).unwrap(), "number");
     // A value after `:` keeps only what follows it; nothing here starts with `forge.test:o`.
     assert_eq!(String::from_utf8(out2).unwrap(), "");
+}
+
+/// Bug this prevents: `-R host/owner<TAB>` completing nothing. A saved host typed first is
+/// looked up there and given back on each candidate; a host `hosts.toml` does not save is asked
+/// nothing.
+#[test]
+fn a_repository_typed_with_its_host_completes_on_that_host() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/user/repos",
+        Canned::json(200, r#"[{"full_name":"o/r","description":"x"},{"full_name":"p/q"}]"#),
+    ));
+    let found = tab(&["gea", "-R", "forge.test/o"], &fake);
+    assert!(found.contains(&"forge.test/o/r".to_owned()), "{found:?}");
+    assert!(!found.iter().any(|f| f.contains("p/q")), "{found:?}");
+    let before = fake.calls().len();
+    let found = tab(&["gea", "-R", "localhost:3000/o"], &fake);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(fake.calls().len(), before, "an unsaved host was asked");
+}
+
+/// Putting an issue on a board offers the repository's boards and its owner's; `gea project
+/// --owner X` offers X's alone.
+#[test]
+fn boards_come_from_the_repository_and_its_owner() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/projects",
+        Canned::json(200, r#"[{"title":"Repo board"}]"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/users/o/projects",
+        Canned::json(200, r#"[{"title":"Owner board"}]"#),
+    );
+    let fake = t::on(fake, "GET", "/api/v1/orgs/o/projects", Canned::json(404, "{}"));
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/orgs/acme/projects",
+        Canned::json(200, r#"[{"title":"Acme board"}]"#),
+    ));
+    let values = |line: &[&str]| -> Vec<String> {
+        tab(line, &fake).into_iter().filter(|v| !v.starts_with('-')).collect()
+    };
+    let found = values(&["gea", "issue", "edit", "7", "--add-project", ""]);
+    assert!(
+        found.contains(&"Repo board".to_owned()) && found.contains(&"Owner board".to_owned()),
+        "{found:?}"
+    );
+    assert_eq!(values(&["gea", "project", "view", ""]), ["Repo board"]);
+    assert_eq!(values(&["gea", "project", "view", "--owner", "acme", ""]), ["Acme board"]);
+}
+
+/// An owner is offered as the signed-in user, the user's organizations, and once something is
+/// typed, the users whose names match.
+#[test]
+fn an_owner_completes_you_your_orgs_and_matching_users() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/user/orgs",
+        Canned::json(200, r#"[{"username":"acme"}]"#),
+    );
+    let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"tester"}"#));
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/users/search",
+        Canned::json(200, r#"{"data":[{"login":"ada"},{"login":"adam"}]}"#),
+    ));
+    let found = tab(&["gea", "repo", "list", ""], &fake);
+    assert!(
+        found.contains(&"acme".to_owned()) && found.contains(&"tester".to_owned()),
+        "{found:?}"
+    );
+    assert!(t::calls(&fake, "GET", "/api/v1/users/search").is_empty(), "searched for nothing");
+    let found = tab(&["gea", "repo", "list", "ad"], &fake);
+    assert_eq!(found, ["ada", "adam"]);
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/users/search")[0].query_param("q"), Some("ad"));
 }

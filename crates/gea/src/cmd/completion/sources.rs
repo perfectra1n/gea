@@ -15,7 +15,7 @@ use std::sync::Arc;
 use clap::builder::StyledStr;
 use clap::{Arg, Command};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
-use gitea_core::config::{Config, Hosts};
+use gitea_core::config::{Config, Hosts, Origin};
 
 use super::context::Context;
 use crate::args::{PrSelector, Principal, RepoArg, RevArg, TeamRef, UserArg};
@@ -409,8 +409,8 @@ fn candidates(source: Source, ctx: &Context, id: &str, current: &str) -> Vec<Com
     };
     let items = match source.is_instance() {
         true => {
-            let mut items = local_part(source);
-            items.extend(super::api::fetch(ctx, source, last));
+            let mut items = local_part(source, ctx);
+            items.extend(instance_items(source, ctx, last));
             items
         }
         false => local(source, ctx),
@@ -433,6 +433,62 @@ fn candidates(source: Source, ctx: &Context, id: &str, current: &str) -> Vec<Com
             }
         })
         .collect()
+}
+
+/// `source`'s values from the instance. A repository typed with its host first
+/// (`localhost:3000/o<TAB>`, as `-R` takes it) is looked up on that host when `hosts.toml` saves
+/// it, and each candidate given the host back; a host it does not save is asked nothing.
+fn instance_items(source: Source, ctx: &Context, current: &str) -> Vec<Item> {
+    if source != Source::Repo {
+        return super::api::fetch(ctx, source, current);
+    }
+    match host_prefix(current) {
+        HostPrefix::None => super::api::fetch(ctx, source, current),
+        HostPrefix::Unsaved => Vec::new(),
+        HostPrefix::Saved { name, typed } => {
+            let mut on_host = ctx.clone();
+            on_host.globals.host = Some(name);
+            on_host.globals.repo = None;
+            let rest = current.get(typed.len()..).unwrap_or("");
+            super::api::fetch(&on_host, source, rest)
+                .into_iter()
+                .map(|i| Item { value: format!("{typed}{}", i.value), help: i.help })
+                .collect()
+        }
+    }
+}
+
+/// What the first segment of a repository being typed is.
+#[derive(Debug, PartialEq, Eq)]
+enum HostPrefix {
+    /// No host: `owner/name`, or `owner` alone.
+    None,
+    /// A host `hosts.toml` saves, as `name`; `typed` is the segment as typed, with its `/`.
+    Saved { name: String, typed: String },
+    /// Something that can only be a host (it has a `:` or a `.` and a second `/` follows, or a
+    /// port), which `hosts.toml` does not save.
+    Unsaved,
+}
+
+/// [`HostPrefix`] of `current`: a first segment naming a saved host, before a `/`.
+fn host_prefix(current: &str) -> HostPrefix {
+    let Some((first, rest)) = current.split_once('/') else { return HostPrefix::None };
+    let saved = configuration().and_then(|(_, hosts)| {
+        hosts
+            .resolve(first)
+            .ok()
+            .flatten()
+            .filter(|e| e.origin == Origin::File)
+            .map(|e| e.name.to_string())
+    });
+    match saved {
+        Some(name) => HostPrefix::Saved { name, typed: format!("{first}/") },
+        // A port, or a second `/` after a dotted name, says host: an owner has neither.
+        None if first.contains(':') || (first.contains('.') && rest.contains('/')) => {
+            HostPrefix::Unsaved
+        }
+        None => HostPrefix::None,
+    }
 }
 
 /// `config.toml` and `hosts.toml`, read the way commands read them; `None` when either will not.
@@ -529,7 +585,7 @@ fn local(source: Source, ctx: &Context) -> Vec<Item> {
         | Source::Run
         | Source::Secret
         | Source::Variable
-        | Source::Project => local_part(source),
+        | Source::Project => local_part(source, ctx),
     }
 }
 
@@ -546,9 +602,9 @@ pub fn alias_items() -> Vec<Item> {
 
 /// What an instance source can offer before asking the instance: the checkout's own
 /// repositories, local branches, `@me`.
-fn local_part(source: Source) -> Vec<Item> {
+fn local_part(source: Source, ctx: &Context) -> Vec<Item> {
     match source {
-        Source::Repo => checkout_repos(),
+        Source::Repo => checkout_repos(ctx),
         Source::Branch | Source::Revision => local_branches(),
         Source::User | Source::Principal => vec![Item::new("@me", "you")],
         Source::Host
@@ -579,17 +635,28 @@ fn remotes() -> Vec<gitea_core::context::git::Remote> {
     crate::runtime::work_dir_git().remotes().unwrap_or_default()
 }
 
-/// `owner/name` of each remote of the checkout that is on a saved host.
-fn checkout_repos() -> Vec<Item> {
-    let Some((_, hosts)) = configuration() else { return Vec::new() };
+/// Each remote of the checkout that is on a saved host: `owner/name` on the host the command
+/// would use, `host/owner/name` (the host as saved, as `-R` takes it) on any other.
+fn checkout_repos(ctx: &Context) -> Vec<Item> {
+    let Some((_, mut hosts)) = configuration() else { return Vec::new() };
+    let git = crate::runtime::work_dir_git();
+    let selected =
+        crate::runtime::locate(&ctx.globals, &mut hosts, git.as_ref(), &crate::env::PROCESS)
+            .ok()
+            .map(|s| s.host);
     let targets = hosts.remote_targets();
-    remotes()
+    git.remotes()
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|r| {
             let url = r.fetch.as_deref()?;
             match gitea_core::context::remote_url::resolve(url, &targets) {
                 gitea_core::context::remote_url::Resolution::Matched { slug, host } => {
-                    Some(Item::new(slug.to_string(), format!("remote {} on {host}", r.name)))
+                    let value = match selected.as_ref() == Some(host) {
+                        true => slug.to_string(),
+                        false => format!("{host}/{slug}"),
+                    };
+                    Some(Item::new(value, format!("remote {} on {host}", r.name)))
                 }
                 _ => None,
             }

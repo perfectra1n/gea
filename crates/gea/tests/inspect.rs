@@ -715,3 +715,35 @@ fn login_completes_for_the_host_the_command_would_use() {
     assert!(found.lines().any(|l| l.starts_with("other-login")), "{found}");
     assert!(!found.contains("perf3ct"), "{found}");
 }
+
+/// The checkout's remotes are offered as `-R` takes them: `owner/name` on the host the command
+/// would use, `host/owner/name` on another saved host.
+#[test]
+fn checkout_repositories_on_another_host_carry_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Stub::healthy();
+    let second = Stub::healthy();
+    write_hosts(dir.path(), &first, &[host_entry(&first, PLANTED), host_entry(&second, PLANTED)]);
+    let repo = checkout(dir.path(), &first);
+    let git = std::process::Command::new("git")
+        .args(["remote", "add", "upstream", &format!("{}/them/r.git", second.base)])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(git.success());
+    std::fs::write(dir.path().join("config.toml"), "api_completion = \"disabled\"\n").unwrap();
+    let out = cmd(dir.path())
+        .current_dir(&repo)
+        .env("GEA_COMPLETE", "fish")
+        .args(["--", "gea", "repo", "view", ""])
+        .output()
+        .unwrap();
+    let found: Vec<String> =
+        text(&out.stdout).lines().map(|l| l.split('\t').next().unwrap_or("").to_owned()).collect();
+    // Resolution prefers `upstream`, so its host is the one the command would use: its
+    // repository is bare, and `origin`'s carries its host.
+    assert!(found.contains(&"them/r".to_owned()), "{found:?}");
+    assert!(found.contains(&format!("{}/o/r", first.name())), "{found:?}");
+}

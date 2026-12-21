@@ -98,20 +98,33 @@ impl BashLine {
     }
 
     /// The words up to the cursor, as the shell will read them when the line runs: split at
-    /// unquoted whitespace, quotes and backslashes removed; an unclosed quote runs to the cursor.
-    /// The last word is the one being completed, empty after a space.
+    /// unquoted whitespace, quotes removed, a backslash taking the next character (inside double
+    /// quotes only before `$`, `` ` ``, `"`, `\\` or a newline, as bash reads it); an unclosed
+    /// quote runs to the cursor. The last word is the one being completed, empty after a space.
     pub fn words(&self) -> Vec<String> {
+        self.read().words
+    }
+
+    /// [`BashLine::words`], and where in the last word a quote opened that is still open.
+    fn read(&self) -> Read {
         let typed = self.line.get(..self.point).unwrap_or(&self.line);
         let mut words = Vec::new();
         let mut word = String::new();
-        let mut quote: Option<char> = None;
-        let mut chars = typed.chars();
+        let mut quote: Option<(char, usize)> = None;
+        let mut chars = typed.chars().peekable();
         while let Some(c) = chars.next() {
-            match (quote, c) {
+            match (quote.map(|(q, _)| q), c) {
                 (Some(q), c) if c == q => quote = None,
-                (Some('"'), '\\') | (None, '\\') => word.extend(chars.next()),
+                (Some('"'), '\\') => match chars.peek() {
+                    Some(&next) if matches!(next, '$' | '`' | '"' | '\\' | '\n') => {
+                        word.push(next);
+                        chars.next();
+                    }
+                    _ => word.push('\\'),
+                },
+                (None, '\\') => word.extend(chars.next()),
                 (Some(_), c) => word.push(c),
-                (None, '\'' | '"') => quote = Some(c),
+                (None, '\'' | '"') => quote = Some((c, word.len())),
                 (None, c) if c.is_whitespace() => {
                     if !word.is_empty() {
                         words.push(std::mem::take(&mut word));
@@ -121,12 +134,17 @@ impl BashLine {
             }
         }
         words.push(word);
-        words
+        Read { words, open_at: quote.map(|(_, at)| at) }
     }
 
-    /// The part of the word being completed that readline keeps: up to and including its last
-    /// break character (`localhost:` of `localhost:30`), which every candidate must start with.
-    pub fn already_typed<'a>(&self, current: &'a str) -> &'a str {
+    /// The part of the word being completed that readline keeps, which every candidate must start
+    /// with: up to and including its last break character (`localhost:` of `localhost:30`), or,
+    /// when the word is inside a quote still open, what came before that quote (readline does not
+    /// break inside one: `"kind:b` keeps nothing).
+    fn already_typed<'a>(&self, current: &'a str, open_at: Option<usize>) -> &'a str {
+        if let Some(at) = open_at {
+            return current.get(..at).unwrap_or("");
+        }
         let breaks =
             |c: char| !c.is_whitespace() && c != '"' && c != '\'' && self.wordbreaks.contains(c);
         match current.rfind(breaks) {
@@ -146,6 +164,12 @@ impl Protocol {
     }
 }
 
+/// bash's line, read: the words, and where a still-open quote began in the last one.
+struct Read {
+    words: Vec<String>,
+    open_at: Option<usize>,
+}
+
 /// Answer for `argv` (`gea -- <words>`, as the script runs it) into `out`. With no words, the
 /// registration script itself, so `source <(GEA_COMPLETE=bash gea)` works too.
 pub fn respond(
@@ -163,9 +187,10 @@ pub fn respond(
         return super::write_dynamic(shell, out);
     }
     if let (Shell::Bash, Some(line)) = (shell, &protocol.bash) {
-        let words = line.words();
+        let Read { words, open_at } = line.read();
         let index = words.len() - 1;
-        let typed = line.already_typed(words.last().map_or("", String::as_str)).to_owned();
+        let current = words.last().map_or("", String::as_str);
+        let typed = line.already_typed(current, open_at).to_owned();
         let words = words.into_iter().map(OsString::from).collect();
         let found = complete(shell, words, index, cwd)
             .into_iter()

@@ -41,6 +41,10 @@ pub struct Scope {
     /// The organization a bare team name is in, when the line names one: `--org` (or `ORG`),
     /// `--owner`, or the owner of the `OWNER/NAME` a repository is being created as.
     pub team_org: Option<String>,
+    /// `--owner`: whose boards a `gea project` command acts on.
+    pub owner: Option<String>,
+    /// The command, as typed after `gea` (`"issue edit"`).
+    pub leaf: String,
 }
 
 impl Scope {
@@ -48,7 +52,14 @@ impl Scope {
         let org = ctx.value("org").map(str::to_owned);
         let created = ctx.value("name").and_then(|n| n.split_once('/')).map(|(o, _)| o.to_owned());
         let team_org = org.clone().or_else(|| ctx.value("owner").map(str::to_owned)).or(created);
-        Self { org, user: ctx.value("user").is_some(), state: State::for_leaf(&ctx.leaf), team_org }
+        Self {
+            org,
+            user: ctx.value("user").is_some(),
+            state: State::for_leaf(&ctx.leaf),
+            team_org,
+            owner: ctx.value("owner").map(str::to_owned),
+            leaf: ctx.leaf.clone(),
+        }
     }
 }
 
@@ -293,9 +304,29 @@ fn plan(
             };
             one(path, none(), |v| list(v, |i| Some(Item::new(text(i, "name"), ""))))
         }
-        Source::Project => one(in_repo("projects"), vec![("state", state.into())], |v| {
-            list(v, |i| Some(Item::new(text(i, "title"), text(i, "description"))))
-        }),
+        // `gea project … --owner X` acts on X's boards; without it on the repository's. Putting
+        // an issue on a board (`-p`, `--add-project`) takes the repository's and its owner's.
+        // Whether an owner is a user or an organization is not known without asking, so both
+        // owner routes are asked; the one that does not apply answers 404, which offers nothing.
+        Source::Project => {
+            let owner_boards = |owner: &str| -> Option<Vec<Ask>> {
+                let owner = encode::seg(owner).ok()?;
+                let query = || vec![("state", state.into())];
+                Some(vec![
+                    (format!("/orgs/{owner}/projects"), query(), boards as Read),
+                    (format!("/users/{owner}/projects"), query(), boards as Read),
+                ])
+            };
+            match (&scope.owner, scope.leaf.starts_with("project")) {
+                (Some(owner), _) => owner_boards(owner),
+                (None, true) => one(in_repo("projects"), vec![("state", state.into())], boards),
+                (None, false) => {
+                    let mut plan = one(in_repo("projects"), vec![("state", state.into())], boards)?;
+                    plan.extend(repo.and_then(|r| owner_boards(&r.slug.owner)).unwrap_or_default());
+                    Some(plan)
+                }
+            }
+        }
         Source::User => match repo {
             Some(_) => one(in_repo("assignees"), none(), users),
             None if !current.is_empty() => Some(vec![(
@@ -305,7 +336,21 @@ fn plan(
             )]),
             None => None,
         },
-        Source::Org | Source::Owner => Some(vec![("/user/orgs".to_owned(), none(), orgs)]),
+        Source::Org => Some(vec![("/user/orgs".to_owned(), none(), orgs)]),
+        // An owner may be a user: the signed-in one, and once something is typed, the users
+        // whose names match it, beside the user's organizations.
+        Source::Owner => {
+            let mut plan: Vec<Ask> =
+                vec![("/user/orgs".to_owned(), none(), orgs), ("/user".to_owned(), none(), me)];
+            if !current.is_empty() {
+                plan.push((
+                    "/users/search".to_owned(),
+                    vec![("q", current.to_owned())],
+                    found_users,
+                ));
+            }
+            Some(plan)
+        }
         // A bare team name, in the organization the line names, else the repository's owner;
         // with neither there is nothing to list.
         Source::Team => {
@@ -360,6 +405,20 @@ fn number(v: &Value) -> Option<String> {
 
 fn number_at(v: &Value, key: &str) -> Option<String> {
     v[key].as_u64().map(|n| n.to_string())
+}
+
+fn boards(v: &Value) -> Vec<Item> {
+    list(v, |i| Some(Item::new(text(i, "title"), text(i, "description"))))
+}
+
+/// The signed-in user, from `GET /user`.
+fn me(v: &Value) -> Vec<Item> {
+    vec![Item::new(text(v, "login"), "you")]
+}
+
+/// `GET /users/search`'s users, inside its `data`.
+fn found_users(v: &Value) -> Vec<Item> {
+    users(&v["data"])
 }
 
 fn labels(v: &Value) -> Vec<Item> {
