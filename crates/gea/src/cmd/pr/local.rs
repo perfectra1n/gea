@@ -93,7 +93,14 @@ pub async fn rows(
         let here = branches.remove(at);
         branches.insert(0, here);
     }
-    let prs = pull_requests(api, slug).await?;
+    let (prs, capped) = pull_requests(api, slug).await?;
+    let mut notes = Vec::new();
+    if capped {
+        notes.push(format!(
+            "only the {OPEN_SCAN} most recently updated open pull requests were matched; a branch \
+             of an older one shows none"
+        ));
+    }
     // A branch `pr checkout` made records its pull request: its match, whatever it is named or
     // tracks, unless that pull request is closed and an open one matches.
     let recorded = super::cleanup::recorded_checkouts(git);
@@ -115,6 +122,19 @@ pub async fn rows(
             row(b, current.as_deref(), chosen)
         })
         .collect();
+    // The branch you are on, matched to nothing in what was read, is looked up as `pr view`
+    // looks it up, so the two agree on it at least. One lookup, for that branch alone.
+    if let (Some(first), Some(here)) = (rows.first_mut(), current.as_deref())
+        && first.branch == here
+        && first.number.is_none()
+        && let Some(pr) = common::branch_pr(api, slug, here).await?
+        // Under the by-name rule `matching` keeps: a branch named like the base or default
+        // branch is a pull request's only while that is open.
+        && (PrState::from(&pr).is_open() || !super::cleanup::protected_name(here, &pr))
+        && let Some(b) = branches.first()
+    {
+        *first = row(b, current.as_deref(), Some(&pr));
+    }
     let checks: Vec<Result<Option<&'static str>>> =
         futures::stream::iter(rows.iter().map(|r| async move {
             let open = matches!(r.state, Some("open" | "draft"));
@@ -128,7 +148,6 @@ pub async fn rows(
         .buffered(4)
         .collect()
         .await;
-    let mut notes = Vec::new();
     for (row, checks) in rows.iter_mut().zip(checks) {
         row.checks = checks.unwrap_or_else(|e| {
             let why = e.to_string();
@@ -144,8 +163,9 @@ pub async fn rows(
     Ok(Listed { rows, notes, total })
 }
 
-/// The open pull requests, then the most recently closed ones.
-async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
+/// The open pull requests, then the most recently closed ones; and whether the open ones reached
+/// [`OPEN_SCAN`], so that some may be missing.
+async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<(Vec<PullRequest>, bool)> {
     let list = |state: StateFilter, take: usize| {
         let query = gitea_client::query::RepoListPullRequestsQuery::default()
             .with_state(state.as_query())
@@ -156,7 +176,8 @@ async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
         list(StateFilter::Open, OPEN_SCAN),
         list(StateFilter::Closed, CLOSED_SCAN)
     )?;
-    Ok(open.into_iter().chain(closed).collect())
+    let capped = open.len() >= OPEN_SCAN;
+    Ok((open.into_iter().chain(closed).collect(), capped))
 }
 
 /// `branch`'s pull request. Open ones first, then closed; within each, by name in this
@@ -559,6 +580,59 @@ mod tests {
         let names: Vec<_> = listed.rows.iter().map(|r| r.branch.as_str()).collect();
         assert_eq!(names, ["zz", "aa"]);
         assert_eq!(listed.total, 3);
+    }
+
+    /// Bug this prevents: `pr list --local` showing the current branch with no pull request
+    /// while `pr view` found one, an older pull request past the newest closed ones this list
+    /// reads. The current branch, unmatched, is looked up as `pr view` looks it up.
+    #[tokio::test]
+    async fn the_current_branch_is_looked_up_as_pr_view_does() {
+        let older = r#"[{"number":2,"title":"old","state":"closed","head":{"ref":"old","sha":"9999999999999999999999999999999999999999","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}]"#;
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| {
+                testing::paged(c, if c.query_param("state") == Some("all") { older } else { "[]" })
+            },
+        ));
+        let git = FakeGit::repo().with_branch("old").with_local_branch(
+            "old",
+            "1212121212121212121212121212121212121212",
+            None,
+        );
+        let api = testing::api(fake);
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        assert_eq!(listed.rows[0].number, Some(2), "{:?}", listed.rows[0]);
+    }
+
+    /// The open pull requests are read only up to a bound; when that bound is reached, a note
+    /// says some may be missing.
+    #[tokio::test]
+    async fn a_capped_open_scan_is_noted() {
+        let many: String = format!(
+            "[{}]",
+            (1..=OPEN_SCAN)
+                .map(|n| format!(r#"{{"number":{n},"title":"t","state":"open","head":{{"ref":"h{n}","sha":"s","repo":{{"full_name":"o/r"}}}}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| {
+                testing::paged(c, if c.query_param("state") == Some("open") { &many } else { "[]" })
+            },
+        ));
+        let git = FakeGit::repo().with_branch("x").with_local_branch("other", "1", None);
+        let api = testing::api(fake);
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        assert!(
+            listed.notes.iter().any(|n| n.contains(&OPEN_SCAN.to_string())),
+            "{:?}",
+            listed.notes
+        );
     }
 
     /// A clone with 35 branches, none with a pull request.

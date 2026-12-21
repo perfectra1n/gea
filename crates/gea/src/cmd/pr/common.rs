@@ -211,6 +211,20 @@ async fn recorded_on(
     Ok(names.then(|| Found { slug: slug.clone(), pr }))
 }
 
+/// [`by_branch`] for a caller that has an answer without one: `None` when no pull request has
+/// `branch` as its head; any other failure is returned.
+pub(crate) async fn branch_pr(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+) -> Result<Option<PullRequest>> {
+    match by_branch(api, slug, branch).await {
+        Ok(pr) => Ok(Some(pr)),
+        Err(e) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The pull request whose head branch is `branch`, open or closed, from this repository or a
 /// fork: see [`resolve::pr_for_branch`].
 async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
