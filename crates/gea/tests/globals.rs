@@ -555,6 +555,74 @@ fn an_environment_token_never_reaches_an_instance_it_was_not_issued_for() {
     assert!(seen.lock().unwrap().iter().any(|h| h.contains(JOB_TOKEN)), "the job's own instance");
 }
 
+/// Bug this prevents: `gea auth setup-git` in a Gitea Actions job, with nothing but the job's
+/// environment, saying git would now authenticate, and then the helper answering git with nothing,
+/// so the push asked for a password. The helper answers from the environment as every other
+/// command does: for the instance the environment names, and no other.
+#[test]
+fn the_credential_helper_answers_from_the_jobs_environment() {
+    const JOB_TOKEN: &str = "the-jobs-own-token";
+    let dir = tmp();
+    let job = |c: &mut Command| {
+        c.env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GITEA_ACTIONS", "true")
+            .env("GITEA_SERVER_URL", "http://127.0.0.1:9")
+            .env("GITEA_TOKEN", JOB_TOKEN);
+    };
+    let mut setup = cmd(dir.path());
+    job(&mut setup);
+    setup
+        .args(["auth", "setup-git"])
+        .assert()
+        .success()
+        .stderr(contains("git gets the token in $GITEA_TOKEN, and only while it is set"));
+
+    // git itself, through the helper setup-git configured.
+    let fill = |host: &str| {
+        let mut git = std::process::Command::new("git");
+        git.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("GEA_CONFIG_DIR", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GITEA_ACTIONS", "true")
+            .env("GITEA_SERVER_URL", "http://127.0.0.1:9")
+            .env("GITEA_TOKEN", JOB_TOKEN)
+            .args(["credential", "fill"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = git.spawn().expect("git runs");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            write!(stdin, "protocol=http\nhost={host}\npath=o/r.git\n\n").unwrap();
+        }
+        child.wait_with_output().expect("git finishes")
+    };
+    let out = fill("127.0.0.1:9");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains(&format!("password={JOB_TOKEN}\n")), "{said}");
+
+    // Asked about another instance, the helper says nothing.
+    for request in
+        ["protocol=http\nhost=127.0.0.1:10\n\n", "protocol=https\nhost=other.example\n\n"]
+    {
+        let mut c = cmd(dir.path());
+        job(&mut c);
+        c.args(["auth", "git-credential", "get"])
+            .write_stdin(request)
+            .assert()
+            .success()
+            .stdout("");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // The JSON report owns stdout, against a stub instance that answers the reads.
 

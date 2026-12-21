@@ -27,6 +27,8 @@ use gitea_core::ErrorKind;
 use gitea_core::Result;
 use gitea_core::error::TlsProblem;
 
+use gitea_core::config::secrets::{CredStore, EnvStore, Slot, env_instance};
+
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
 
@@ -140,6 +142,13 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
+    let env = common::env();
+    // The instance the environment names, with a token there for it (a Gitea Actions job's
+    // `GITEA_SERVER_URL` and `GITEA_TOKEN`), is a candidate like a saved one, as it is for every
+    // other command: `auth setup-git` configures this helper for it. Never written down.
+    if let Some((_, named)) = env_instance(env) {
+        let _ = setup.hosts.adopt_env_host(Some(&named), env);
+    }
 
     // Every saved host on git's `host=` is a candidate, a root install among them, so a host
     // that matches nothing here is not saved. One saved under two names is answered with nothing,
@@ -153,7 +162,12 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     };
     let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
 
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;
+    let Ok(login) = setup.hosts.resolve_login(&key, globals.login.as_deref()) else {
+        // No login saved for the instance: the environment's token, if it is for this instance
+        // (see `EnvStore`), as a command run here would send it.
+        let token = EnvStore::new(env).get(&key, "", Slot::Api, &setup.hosts).ok()??;
+        return Some((ENV_USERNAME.to_owned(), common::Credential::new(token)));
+    };
     let mut creds = setup.credentials(Some(&key));
     let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
     let credential = common::Credential::new(token);
@@ -213,6 +227,11 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // session that cannot be renewed again.
     Some((login, credential))
 }
+
+/// The username answered with a token from the environment, which names no account. Gitea reads
+/// the token from the password and ignores the name; this is the name such a token is
+/// conventionally sent with.
+const ENV_USERNAME: &str = "x-access-token";
 
 /// Said when the helper's OAuth refresh fails on the instance's certificate.
 ///

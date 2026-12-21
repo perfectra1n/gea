@@ -216,6 +216,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let (steps, left) = stale_only(plan(entry, &helper, mode), |k| read_all(k, &scope));
             let notes: Vec<String> = insecure_note(entry)
                 .into_iter()
+                .chain(env_note(entry))
                 .chain(ca_note(entry))
                 .chain(left.iter().map(|key| left_note(key, entry, &scope)))
                 .collect();
@@ -360,6 +361,21 @@ fn insecure_note(entry: &HostEntry) -> Option<String> {
                 None
             ),
             host = entry.name
+        )
+    })
+}
+
+/// What to say about an instance known only from the environment (a Gitea Actions job's): the
+/// helper answers git with the environment's token, so only while git runs with it set.
+fn env_note(entry: &HostEntry) -> Option<String> {
+    (entry.origin == gitea_core::config::Origin::Env).then(|| {
+        let var = gitea_core::config::secrets::TOKEN_VARS
+            .iter()
+            .find(|v| common::env().get(v).is_some())
+            .unwrap_or(&"GITEA_TOKEN");
+        format!(
+            "note: {} is not saved; git gets the token in ${var}, and only while it is set",
+            entry.name
         )
     })
 }
