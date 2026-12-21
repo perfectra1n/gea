@@ -120,11 +120,29 @@ impl Pushed {
         });
         assert!(
             logged.is_some(),
-            "no job log of {} ever held {}\nrunner logs:\n{}",
+            "no job log of {} ever held {}\njobs, as they finished:\n{}\nrunner logs:\n{}",
             self.sha,
             missing.join(", "),
+            self.job_report(runs),
             runner.logs()
         );
+    }
+
+    /// Each of `runs`' jobs with its status, conclusion and the end of its log: what a failure
+    /// that is about a job rather than about gea needs, to say which.
+    fn job_report(&self, runs: &[Value]) -> String {
+        let mut out = String::new();
+        for job in runs.iter().flat_map(|run| self.jobs(id_of(run))) {
+            let (code, log) =
+                self.repo.api("GET", &format!("actions/jobs/{}/logs", job["id"]), None);
+            let lines: Vec<&str> = log.lines().collect();
+            let tail = lines[lines.len().saturating_sub(15)..].join("\n    ");
+            out.push_str(&format!(
+                "  job {} {}: {} {} (log: HTTP {code})\n    {tail}\n",
+                job["id"], job["name"], job["status"], job["conclusion"]
+            ));
+        }
+        out
     }
 
     /// The run as the API has it now.
