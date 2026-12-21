@@ -105,6 +105,19 @@ pub fn numbered(call: &RecordedCall, first: &str, empty: &str) -> Canned {
     }
 }
 
+/// Every command `said` quotes (between backticks) pastes into a shell as it is: no
+/// `<placeholder>`, which a shell reads as a redirect. A known value is filled in; an unknown one
+/// is a bare word such as `BRANCH` or `URL`.
+#[track_caller]
+pub fn assert_pasteable(said: &str) {
+    for quoted in said.split('`').skip(1).step_by(2) {
+        assert!(
+            !quoted.contains('<') && !quoted.contains('>'),
+            "a shell reads <…> as a redirect: `{quoted}` in {said}"
+        );
+    }
+}
+
 /// A canned JSON page that the paginator can *terminate* on.
 ///
 /// A bare `Canned::json` repeats for ever, and `http::paginate` deliberately refuses to treat a

@@ -89,7 +89,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
             found
                 .command(rt.host(), "pr create --agit")
                 .flag_value("-B", pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default())
-                .flag("--topic <t> --force-push")
+                .flag("--topic TOPIC --force-push")
         )));
     }
     let state = PrState::from(pr);
@@ -186,6 +186,9 @@ mod tests {
                 .expect_err("AGit has no head branch");
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("AGit"), "{err}");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("--topic TOPIC --force-push"), "{said}");
+        t::assert_pasteable(&said);
         assert!(t::calls(&fake, "POST", UPDATE).is_empty());
     }
 

@@ -78,9 +78,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
     let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten().ok_or_else(|| {
         usage(format!(
             "no git remote in this checkout points at {}, and that is where \
-                 refs/pull/{}/head lives; add one with `git remote add upstream <url>`",
+                 refs/pull/{}/head lives; add one with `{}`",
             found.slug,
-            found.index()
+            found.index(),
+            crate::output::table::defang_line(&common::add_remote(&found.pr))
         ))
     })?;
     checkout(rt, args, &remote, &found.slug, &found.pr)

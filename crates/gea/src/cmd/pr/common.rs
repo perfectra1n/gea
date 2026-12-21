@@ -333,6 +333,20 @@ fn no_pull_request_for(slug: &RepoSlug, branch: &str, capped: bool) -> Error {
     .with_hint(hint)
 }
 
+/// `git remote add upstream <the base repository's clone URL>`, quoted to paste: the way out
+/// when no remote in the checkout names the pull request's repository. `URL` stands for a URL
+/// the server did not send.
+pub fn add_remote(pr: &PullRequest) -> String {
+    let url = pr
+        .base
+        .as_ref()
+        .and_then(|b| b.repo.as_ref())
+        .map(|r| r.clone_url.as_str())
+        .filter(|u| !u.is_empty())
+        .unwrap_or("URL");
+    support::git_hint(&["remote", "add", "upstream", url])
+}
+
 /// Whether the pull request arrived over AGit, with no branch in any repository.
 ///
 /// Gitea's API has no field for this. What it does is blank the head's `label` (the branch
@@ -679,6 +693,22 @@ mod tests {
         let (result, out) = testing::run_captured(&argv, Arc::new(fake), testing::checkout);
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":3}"#);
+    }
+
+    /// Bug this prevents: `git remote add upstream <url>` in the hint for a checkout with no
+    /// remote for the repository, which a shell reads as a redirect. The repository's clone URL
+    /// is filled in; with none known, a bare word stands for it.
+    #[test]
+    fn the_add_a_remote_hint_names_the_url() {
+        let pr: gitea_model::PullRequest = serde_json::from_str(
+            r#"{"number":7,"base":{"ref":"main","repo":{"full_name":"o/r","clone_url":"https://forge.test/o/r.git"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(super::add_remote(&pr), "git remote add upstream https://forge.test/o/r.git");
+        assert_eq!(
+            super::add_remote(&gitea_model::PullRequest::default()),
+            "git remote add upstream URL"
+        );
     }
 
     /// Bug this prevents: a failed scan (a 502, say) read as "no pull request has this

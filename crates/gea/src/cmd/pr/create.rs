@@ -676,6 +676,17 @@ async fn finish(
 
 // ------------------------------------------------------------------------------------------ AGit
 
+/// The note for flags an AGit push cannot carry: what to run once the pull request exists, its
+/// number standing as `NUMBER` since the server has not given one yet.
+fn agit_leftovers(host: &gitea_core::config::HostKey, slug: &RepoSlug) -> String {
+    let edit =
+        gitea_core::error::render::command("pr edit NUMBER", Some(&host.to_string()), Some(slug));
+    format!(
+        "AGit push options carry only the title and description; apply assignees, labels and \
+         the milestone with `{edit}` once the pull request exists"
+    )
+}
+
 async fn agit(
     rt: &Runtime,
     api: &Api,
@@ -703,18 +714,7 @@ async fn agit(
     if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
         // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
         // and description, and the rest have to be applied afterwards.
-        let edit = gitea_core::error::render::command(
-            "pr edit <number>",
-            Some(&rt.host().to_string()),
-            Some(slug),
-        );
-        support::note(
-            rt.term(),
-            &format!(
-                "AGit push options carry only the title and description; apply assignees, labels \
-                 and the milestone with `{edit}` once the pull request exists"
-            ),
-        );
+        support::note(rt.term(), &agit_leftovers(rt.host(), slug));
     }
 
     // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
@@ -1023,6 +1023,14 @@ mod tests {
     }
 
     /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
+    #[test]
+    fn agit_leftovers_say_a_command_that_pastes() {
+        let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
+        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"));
+        assert!(said.contains("`gea pr edit NUMBER --host forge.test -R o/r`"), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
     #[test]
     fn agit_and_an_explicit_head_are_mutually_exclusive() {
         #[derive(clap::Parser)]

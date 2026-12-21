@@ -219,7 +219,7 @@ impl Strategy<AbbrevSha> {
                 "-d does not apply to -s manually-merged: Gitea deletes no branch on that \
                  path, and deleting it from here would close any pull request based on it; \
                  drop -d, retarget those, then delete the head yourself with \
-                 `git push origin --delete <head>` or `{}`",
+                 `git push origin --delete BRANCH` or `{}`",
                 delete_head(globals)
             ))
         } else if args.admin || args.match_head_commit.is_some() {
@@ -399,11 +399,11 @@ fn merge_body(strategy: &Strategy) -> Option<MergePullRequestOption> {
     }
 }
 
-/// `gea api -X DELETE 'repos/{owner}/{repo}/branches/<head>'`, with the `--host` and `-R` typed:
+/// `gea api -X DELETE 'repos/{owner}/{repo}/branches/BRANCH'`, with the `--host` and `-R` typed:
 /// `gea api` fills in `{owner}` and `{repo}` from the repository the command resolves, which
 /// those flags make the one this merge was asked about.
 fn delete_head(globals: &GlobalOpts) -> gitea_core::error::render::Command {
-    common::typed_command(globals, "api -X DELETE").operand("repos/{owner}/{repo}/branches/<head>")
+    common::typed_command(globals, "api -X DELETE").operand("repos/{owner}/{repo}/branches/BRANCH")
 }
 
 /// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused
@@ -1030,7 +1030,8 @@ mod tests {
         .expect_err("no deletion on the manual path");
         assert_eq!(err.exit_code(), 2);
         let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
-        assert!(m.contains("git push origin --delete"), "{m}");
+        assert!(m.contains("`git push origin --delete BRANCH`"), "{m}");
+        crate::cmd::support::testing::assert_pasteable(m);
         // The `gea api` alternative reaches the repository the merge was asked about.
         let typed = GlobalOpts {
             host: Some("work".to_owned()),
@@ -1048,7 +1049,7 @@ mod tests {
         let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
         assert!(
             m.contains(
-                "`gea api -X DELETE 'repos/{owner}/{repo}/branches/<head>' --host work -R o/r`"
+                "`gea api -X DELETE 'repos/{owner}/{repo}/branches/BRANCH' --host work -R o/r`"
             ),
             "{m}"
         );

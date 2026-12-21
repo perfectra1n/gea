@@ -751,9 +751,15 @@ pub fn in_use(branch: &str, host: &HostKey, slug: &RepoSlug, by: &[UsedBy], rule
         ));
     }
     let mut steps = Vec::new();
-    if by.iter().any(|u| u.how == Use::Base) {
+    let based: Vec<&UsedBy> = by.iter().filter(|u| u.how == Use::Base).collect();
+    if !based.is_empty() {
+        // The one pull request's number when there is one; the new base is the user's choice.
+        let number = match based.as_slice() {
+            [one] => one.number.to_string(),
+            _ => "NUMBER".to_owned(),
+        };
         let retarget = gitea_core::error::render::command(
-            "pr edit <number> --base <branch>",
+            &format!("pr edit {number} --base BASE"),
             Some(&host.to_string()),
             Some(slug),
         );

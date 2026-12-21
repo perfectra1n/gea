@@ -220,7 +220,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if !pr.merged || pr.merge_commit_sha.is_empty() {
         return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
     }
-    let remote = remote_of(rt, &found.slug)?;
+    let remote = remote_of(rt, &found)?;
     let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
     fetch_tip(git, &remote, &format!("refs/heads/{base}"))?;
     let head = fetch_tip(git, &remote, &format!("refs/pull/{n}/head"))?;
@@ -508,11 +508,12 @@ fn conflicted(said: String) -> StepFailure {
 }
 
 /// The base repository's remote in this clone, which the backports are fetched from and pushed to.
-fn remote_of(rt: &Runtime, slug: &RepoSlug) -> Result<String> {
-    crate::cmd::repo::remote_for(rt, slug)?.ok_or_else(|| {
+fn remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
+    crate::cmd::repo::remote_for(rt, &found.slug)?.ok_or_else(|| {
         usage(format!(
-            "no git remote in this checkout points at {slug}; add one with `git remote add \
-             upstream <url>`"
+            "no git remote in this checkout points at {}; add one with `{}`",
+            found.slug,
+            defang_line(&common::add_remote(&found.pr))
         ))
     })
 }
@@ -1009,7 +1010,7 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             common::find(rt, globals, api, Some(&selector)).await?
         }
     };
-    let remote = remote_of(rt, &found.slug)?;
+    let remote = remote_of(rt, &found)?;
     support::confirm(
         args.yes,
         Action::Fragment(&format!("push {branch} to {remote} and open its pull request")),
