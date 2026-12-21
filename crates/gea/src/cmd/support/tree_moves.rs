@@ -22,6 +22,33 @@ pub fn git_hint(args: &[&str]) -> String {
 /// that keeps moving.
 pub const FETCH_ATTEMPTS: usize = 3;
 
+/// What [`fetch_ref_commit`] found on the remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteCommit {
+    /// The ref's commit, fetched and here.
+    At(String),
+    /// The remote has no such ref.
+    NoRef,
+    /// The ref moved between each `ls-remote` and its fetch, [`FETCH_ATTEMPTS`] times: it is
+    /// being force-pushed.
+    Moving,
+}
+
+impl RemoteCommit {
+    /// The commit, `None` for no such ref, and a ref that kept moving as the usage error that
+    /// says so.
+    pub fn found(self, remote: &str, refname: &str) -> Result<Option<String>> {
+        match self {
+            Self::At(id) => Ok(Some(id)),
+            Self::NoRef => Ok(None),
+            Self::Moving => Err(gitea_core::error::usage(format!(
+                "{refname} on {remote} moved while it was being fetched ({FETCH_ATTEMPTS} times); \
+                 it may be being force-pushed, so run this again in a moment"
+            ))),
+        }
+    }
+}
+
 /// The commit `remote` has for `refname`, as `ls-remote` names it, fetched into this clone and
 /// checked to be here (`<id>^{commit}`), so a merge, reset or cherry-pick can use it by id. Not
 /// `<remote>/<branch>`, which a single-branch clone or a narrowed fetch refspec never updates,
@@ -29,38 +56,37 @@ pub const FETCH_ATTEMPTS: usize = 3;
 /// `uploadpack.allowReachableSHA1InWant` (often off) would refuse.
 ///
 /// A ref force-pushed between the `ls-remote` and the fetch leaves the advertised commit missing:
-/// it is asked for again and fetched again, up to [`FETCH_ATTEMPTS`] times, then refused as
-/// moving. `None` when the remote has no such ref. The one way pr checkout, pr clean, pr backport
-/// and repo sync bring a remote commit here.
+/// it is asked for again and fetched again, up to [`FETCH_ATTEMPTS`] times, then answered as
+/// [`RemoteCommit::Moving`]. Every error (a refused login, the network, no such remote) is git's
+/// own, returned as it is. The one way pr checkout, pr clean, pr backport and repo sync bring a
+/// remote commit here.
 pub fn fetch_ref_commit(
     git: &dyn GitCtx,
     remote: &str,
     refname: &str,
     quiet: bool,
-) -> Result<Option<String>> {
+) -> Result<RemoteCommit> {
     for _ in 0..FETCH_ATTEMPTS {
-        let Some(tip) = git.ls_remote_ref(remote, refname)? else { return Ok(None) };
+        let Some(tip) = git.ls_remote_ref(remote, refname)? else { return Ok(RemoteCommit::NoRef) };
         let spec = FetchSpec::new(remote).with_refspec(refname);
         git.fetch(&if quiet { spec.quiet() } else { spec })?;
         if git.rev_exists(&format!("{tip}^{{commit}}"))? {
-            return Ok(Some(tip));
+            return Ok(RemoteCommit::At(tip));
         }
     }
-    Err(gitea_core::error::usage(format!(
-        "{refname} on {remote} moved while it was being fetched ({FETCH_ATTEMPTS} times); it may \
-         be being force-pushed, so run this again in a moment"
-    )))
+    Ok(RemoteCommit::Moving)
 }
 
-/// [`fetch_ref_commit`] for the branch `branch`. Shared by `pr clean` (bringing the base up) and
-/// `repo sync`.
+/// [`fetch_ref_commit`] for the branch `branch`, a branch that kept moving refused. Shared by
+/// `pr clean` (bringing the base up) and `repo sync`.
 pub fn fetch_remote_tip(
     git: &dyn GitCtx,
     remote: &str,
     branch: &str,
     quiet: bool,
 ) -> Result<Option<String>> {
-    fetch_ref_commit(git, remote, &format!("refs/heads/{branch}"), quiet)
+    let refname = format!("refs/heads/{branch}");
+    fetch_ref_commit(git, remote, &refname, quiet)?.found(remote, &refname)
 }
 
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
@@ -101,21 +127,26 @@ mod tests {
             .with_advertised("refs/heads/main", "new")
             .with_rev("new^{commit}");
         assert_eq!(
-            fetch_ref_commit(&raced, "origin", "refs/heads/main", true).unwrap().as_deref(),
-            Some("new")
+            fetch_ref_commit(&raced, "origin", "refs/heads/main", true).unwrap(),
+            RemoteCommit::At("new".to_owned())
         );
         let lines = raced.command_lines();
         assert_eq!(lines.iter().filter(|l| l.starts_with("ls-remote")).count(), 2, "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.starts_with("fetch")).count(), 2, "{lines:?}");
 
         let lost = FakeGit::repo().with_advertised("refs/heads/main", "never-here");
-        let e = fetch_ref_commit(&lost, "origin", "refs/heads/main", true).unwrap_err();
+        let moving = fetch_ref_commit(&lost, "origin", "refs/heads/main", true).unwrap();
+        assert_eq!(moving, RemoteCommit::Moving);
+        let e = moving.found("origin", "refs/heads/main").unwrap_err();
         assert!(e.to_string().contains("moved"), "{e}");
         let fetches = lost.command_lines().iter().filter(|l| l.starts_with("fetch")).count();
         assert_eq!(fetches, FETCH_ATTEMPTS, "bounded");
 
         let none = FakeGit::repo();
-        assert_eq!(fetch_ref_commit(&none, "origin", "refs/heads/main", true).unwrap(), None);
+        assert_eq!(
+            fetch_ref_commit(&none, "origin", "refs/heads/main", true).unwrap(),
+            RemoteCommit::NoRef
+        );
         assert!(!none.command_lines().iter().any(|l| l.starts_with("fetch")), "nothing to fetch");
     }
 

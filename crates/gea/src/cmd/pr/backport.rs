@@ -506,6 +506,7 @@ async fn milestone(
 /// ([`support::fetch_ref_commit`]).
 fn fetch_tip(git: &dyn GitCtx, remote: &str, refname: &str) -> Result<String> {
     support::fetch_ref_commit(git, remote, refname, true)?
+        .found(remote, refname)?
         .ok_or_else(|| usage(format!("{remote} has no {refname}")))
 }
 

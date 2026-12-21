@@ -317,11 +317,11 @@ fn fetch_head_commit(
     pr: &PullRequest,
     again: &str,
 ) -> Result<String> {
-    match support::fetch_ref_commit(git, remote, pull_ref, false) {
-        Ok(Some(id)) => return Ok(format!("{id}^{{commit}}")),
-        Ok(None) => {}
-        Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-        Err(_) => {
+    // Only a head that kept moving is called force-pushed; any other failure is git's own.
+    match support::fetch_ref_commit(git, remote, pull_ref, false)? {
+        support::RemoteCommit::At(id) => return Ok(format!("{id}^{{commit}}")),
+        support::RemoteCommit::NoRef => {}
+        support::RemoteCommit::Moving => {
             return Err(usage(format!(
                 "could not resolve the pull request's head commit (it may have just been \
                  force-pushed); retry `{again}`"
@@ -593,6 +593,28 @@ mod tests {
             !e.to_string().contains("diverged") && !e.to_string().contains("has commits"),
             "{e}"
         );
+    }
+
+    /// Bug this prevents: every failure of the head's fetch (a refused login, a network error, a
+    /// remote gone) reported as "it may have just been force-pushed", with exit 2. Only a ref
+    /// that kept moving says that; any other failure is git's own, with its exit code.
+    #[test]
+    fn only_a_moving_head_is_called_force_pushed() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let pull = "refs/pull/5/head";
+        let refused =
+            FakeGit::repo().with_advertised(pull, "fresh").with_response(GitOutput::failure(
+                128,
+                "fatal: Authentication failed for 'https://forge.test/o/r.git/'",
+            ));
+        let e = fetch_head_commit(&refused, "origin", pull, &with_sha("api"), AGAIN).unwrap_err();
+        assert!(
+            e.to_string().contains("Authentication failed")
+                || format!("{e:?}").contains("Authentication failed"),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains("force-pushed"), "{e}");
+        assert_ne!(e.exit_code(), 2, "git's own failure, not a usage error");
     }
 
     /// No advertised ref (AGit): the API's commit, but only if the fetch made it present; if not,
