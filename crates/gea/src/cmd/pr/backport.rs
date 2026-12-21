@@ -856,13 +856,11 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     let number: i64 = get(KEY_NUMBER).and_then(|n| n.parse().ok()).ok_or_else(not_one)?;
     let (Some(to), Some(onto)) = (get(KEY_TARGET), get(KEY_ONTO)) else { return Err(not_one()) };
     let worktree = live_worktree(git, get(KEY_WORKTREE));
-    match &worktree {
-        Some(dir) => ready_to_push(git, &branch, Some((dir, rt.git_in(dir).as_ref())))?,
-        None => ready_to_push(git, &branch, None)?,
-    }
-    let added =
-        git.stdout_of(&["rev-list", "--max-count=1", &format!("{onto}..refs/heads/{branch}")])?;
-    if added.is_empty() {
+    let has_commits = match &worktree {
+        Some(dir) => ready_to_push(git, &branch, &onto, Some((dir, rt.git_in(dir).as_ref())))?,
+        None => ready_to_push(git, &branch, &onto, None)?,
+    };
+    if !has_commits {
         // Its cherry-pick was undone (or never made): what is kept is only in the way of a fresh
         // run, which would meet this branch again. Say how to drop it and start over.
         let slug = get(KEY_REPO).and_then(|r| r.parse::<RepoSlug>().ok());
@@ -925,7 +923,19 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
 /// must be finished, which makes the backport `picked`. Without one, only a backport recorded
 /// `picked` is pushed: a `picking` one lost the worktree holding its unfinished pick, and the
 /// branch is not the backport.
-fn ready_to_push(git: &dyn GitCtx, branch: &str, tree: Option<(&str, &dyn GitCtx)>) -> Result<()> {
+///
+/// Answers whether the branch has commits beyond `onto`; `picked` is recorded only then, so a
+/// pick undone in its worktree is never taken for a finished one later.
+fn ready_to_push(
+    git: &dyn GitCtx,
+    branch: &str,
+    onto: &str,
+    tree: Option<(&str, &dyn GitCtx)>,
+) -> Result<bool> {
+    let has_commits = || -> Result<bool> {
+        let range = format!("{onto}..refs/heads/{branch}");
+        Ok(!git.stdout_of(&["rev-list", "--max-count=1", &range])?.is_empty())
+    };
     if let Some((dir, tree)) = tree {
         // The pick is the worktree's: one still stopped there is the user's to finish first.
         if tree.cherry_pick_in_progress()? {
@@ -934,10 +944,14 @@ fn ready_to_push(git: &dyn GitCtx, branch: &str, tree: Option<(&str, &dyn GitCtx
                  them and run `git cherry-pick --continue`, then run this again"
             )));
         }
-        return BackportState::Picked.record(git, branch);
+        let has = has_commits()?;
+        if has {
+            BackportState::Picked.record(git, branch)?;
+        }
+        return Ok(has);
     }
     match BackportState::of(git, branch)? {
-        Some(BackportState::Picked) => Ok(()),
+        Some(BackportState::Picked) => has_commits(),
         Some(BackportState::Picking) | None => {
             let key = format!("branch.{branch}.{KEY_STATE}");
             Err(usage(defang_line(&format!(
@@ -1599,8 +1613,16 @@ mod tests {
         sh(tree, &["add", "a"]);
         sh(tree, &["-c", "core.editor=true", "cherry-pick", "--continue"]);
         assert!(!GitCli::in_dir(tree).cherry_pick_in_progress().unwrap());
-        ready_to_push(&git, "backport-42-release-2", Some((&worktree, &GitCli::in_dir(tree))))
-            .unwrap();
+        let onto = git.config_get(&format!("branch.backport-42-release-2.{KEY_ONTO}")).unwrap();
+        let onto = onto.expect("recorded");
+        let has = ready_to_push(
+            &git,
+            "backport-42-release-2",
+            &onto,
+            Some((&worktree, &GitCli::in_dir(tree))),
+        )
+        .unwrap();
+        assert!(has, "the resolved pick is on the branch");
         let state = BackportState::of(&git, "backport-42-release-2").unwrap();
         assert_eq!(state, Some(BackportState::Picked), "--continue finished the pick");
         assert_eq!(
@@ -1628,18 +1650,22 @@ mod tests {
     fn continue_pushes_without_a_worktree_only_a_finished_pick() {
         let key = format!("branch.b.{KEY_STATE}");
         let picking = FakeGit::repo().with_config(&key, "picking");
-        let e = ready_to_push(&picking, "b", None).expect_err("half picked");
+        let e = ready_to_push(&picking, "b", "onto", None).expect_err("half picked");
         assert!(rendered(&e).contains("git config branch.b.gea-backport-state picked"), "{e}");
         assert!(
             e.to_string().contains("Start over") && e.to_string().contains("git branch -D b"),
             "{e}"
         );
-        assert!(ready_to_push(&FakeGit::repo(), "b", None).is_err(), "no state: not picked");
-        let picked = FakeGit::repo().with_config(&key, "picked");
-        ready_to_push(&picked, "b", None).unwrap();
+        assert!(
+            ready_to_push(&FakeGit::repo(), "b", "onto", None).is_err(),
+            "no state: not picked"
+        );
+        let picked = FakeGit::repo().with_config(&key, "picked").with_response(out("c1"));
+        assert!(ready_to_push(&picked, "b", "onto", None).unwrap());
         // The worktree is there, and the user finished its pick.
         let tree = FakeGit::repo();
-        ready_to_push(&picking, "b", Some(("/w/b", &tree))).unwrap();
+        let picking = picking.with_response(out("c1"));
+        assert!(ready_to_push(&picking, "b", "onto", Some(("/w/b", &tree))).unwrap());
         assert!(
             picking.command_lines().iter().any(|l| l == &format!("config --local {key} picked")),
             "{:?}",
@@ -1647,7 +1673,24 @@ mod tests {
         );
         // Still stopped there: the user's to finish first.
         let stopped = FakeGit::repo().with_rev("CHERRY_PICK_HEAD");
-        assert!(ready_to_push(&picking, "b", Some(("/w/b", &stopped))).is_err());
+        assert!(ready_to_push(&picking, "b", "onto", Some(("/w/b", &stopped))).is_err());
+    }
+
+    /// Bug this prevents: a backport whose pick was aborted in its worktree recorded `picked`
+    /// by `--continue` before it found the branch empty, so the next `--continue` (its worktree
+    /// gone) took the empty branch for a finished backport. `picked` is recorded only once the
+    /// branch has commits beyond its target.
+    #[test]
+    fn an_empty_pick_is_never_recorded_picked() {
+        let key = format!("branch.b.{KEY_STATE}");
+        let picking = FakeGit::repo().with_config(&key, "picking").with_response(out(""));
+        let tree = FakeGit::repo();
+        assert!(!ready_to_push(&picking, "b", "onto", Some(("/w/b", &tree))).unwrap());
+        assert!(
+            !picking.command_lines().iter().any(|l| l.starts_with("config --local")),
+            "{:?}",
+            picking.command_lines()
+        );
     }
 
     fn resume_cmd() -> Command {
