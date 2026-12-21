@@ -206,6 +206,38 @@ fn a_dry_run_writes_nothing_to_hosts_toml() {
     );
 }
 
+/// Bug this prevents: a dry run that renews an OAuth session writing the store bookkeeping it
+/// had withheld along with the renewed token. Saving the token is the one write a dry run makes,
+/// since the old one may be spent; it is the only thing that changes in `hosts.toml`.
+#[test]
+fn a_dry_run_that_renews_a_session_saves_only_the_session() {
+    let (server, _) = recording_host_answering(
+        r#"{"access_token":"renewed-access","token_type":"bearer","expires_in":3600,"refresh_token":"renewed-refresh"}"#,
+    );
+    let dir = tmp();
+    let soon = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
+    let blob = format!(
+        r#"{{"v":1,"kind":"oauth2","access_token":"old-access","refresh_token":"old-refresh","expires_at":"{soon}","client_id":"c","token_endpoint":"{server}/login/oauth/access_token"}}"#
+    );
+    saved_active_host(
+        dir.path(),
+        &server,
+        &format!(
+            "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\nkind = \"oauth2\"\ntoken = '{blob}'\n"
+        ),
+    );
+    let out = cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .args(["api", "-X", "DELETE", "repos/o/r", "--dry-run"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(saved.contains("renewed-refresh"), "the renewed session is saved: {saved}");
+    assert!(!saved.contains("credential_store"), "the withheld bookkeeping is not: {saved}");
+}
+
 #[test]
 fn bare_csv_lists_the_same_fields_as_bare_json() {
     let dir = tmp();
@@ -610,6 +642,13 @@ fn an_unsaved_host_the_token_is_not_for_is_not_configured() {
 /// A loopback instance that answers every request with `{}` and keeps each request's head, so a
 /// test can see which credential reached it.
 fn recording_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    recording_host_answering("{}")
+}
+
+/// [`recording_host`], answering every request with `body`.
+fn recording_host_answering(
+    body: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let base = format!("http://{}", listener.local_addr().expect("an address"));
@@ -628,9 +667,11 @@ fn recording_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
                 head.push_str(&line);
             }
             heads.lock().unwrap().push(head);
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
-                  Content-Length: 2\r\n\r\n{}",
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
             );
         }
     });

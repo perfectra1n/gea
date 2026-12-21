@@ -67,6 +67,7 @@ impl Setup {
     pub fn credentials(&self, host: Option<&HostKey>) -> Credentials<'static> {
         Credentials::new(env())
             .with_preference(self.config.credential_store(host.map(HostKey::as_str)))
+            .record_store(crate::session::withholding_log().is_none())
     }
 }
 

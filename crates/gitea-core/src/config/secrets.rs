@@ -752,6 +752,8 @@ pub struct Credentials<'a> {
     insecure: bool,
     /// Read the environment through [`EnvStore::bound_only`]. See [`Credentials::env_bound_only`].
     env_bound_only: bool,
+    /// Record in `hosts.toml` which store answered. See [`Credentials::record_store`].
+    record_store: bool,
     warnings: Vec<ErrorKind>,
 }
 
@@ -791,8 +793,19 @@ impl<'a> Credentials<'a> {
             preference: CredentialStore::default(),
             insecure: false,
             env_bound_only: false,
+            record_store: true,
             warnings,
         }
+    }
+
+    /// Whether to note in `hosts.toml` which store answered (`credential_store`), as reading and
+    /// storing a credential do by default. Off for a dry run, which writes nothing to the
+    /// configuration: a credential it must renew is then stored with no bookkeeping beside it,
+    /// and none is left pending for a later save.
+    #[must_use]
+    pub fn record_store(mut self, yes: bool) -> Self {
+        self.record_store = yes;
+        self
     }
 
     /// Take a token from the environment only for the instance the environment names
@@ -950,7 +963,7 @@ impl<'a> Credentials<'a> {
         // into `hosts.toml`, and every later run — with that variable now unset — would consult
         // only the environment, find nothing, and report "you are not logged in" while the
         // token sat in the file one line below. Found exactly that way.
-        let may_cache = self.forced.is_none() && !self.insecure;
+        let may_cache = self.record_store && self.forced.is_none() && !self.insecure;
 
         for kind in self.read_order(hosts, host) {
             let got = if kind == CredentialStore::Env {
@@ -1041,7 +1054,9 @@ impl<'a> Credentials<'a> {
             let wrote = self.set_in(CredentialStore::Keyring, host, login, slot, token, hosts);
             match wrote {
                 Ok(source) => {
-                    hosts.set_cached_store(host, CredentialStore::Keyring);
+                    if self.record_store {
+                        hosts.set_cached_store(host, CredentialStore::Keyring);
+                    }
                     hosts.save_if_dirty()?;
                     return Ok(source);
                 }
@@ -1062,7 +1077,9 @@ impl<'a> Credentials<'a> {
             CredentialStore::File
         };
         let source = self.set_in(kind, host, login, slot, token, hosts)?;
-        hosts.set_cached_store(host, kind);
+        if self.record_store {
+            hosts.set_cached_store(host, kind);
+        }
         hosts.save_if_dirty()?;
         Ok(source)
     }

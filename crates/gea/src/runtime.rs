@@ -363,7 +363,8 @@ impl Runtime {
         };
 
         let mut creds = gitea_core::config::Credentials::new(env)
-            .with_preference(config.credential_store(Some(host.as_str())));
+            .with_preference(config.credential_store(Some(host.as_str())))
+            .record_store(crate::session::withholding_log().is_none());
         let token = match &login {
             Some(l) => creds.token(&mut hosts, &host, l)?,
             // With no login recorded there is nothing in the keyring or in `hosts.toml` to
@@ -683,7 +684,8 @@ impl Runtime {
             return Ok(None);
         };
         let mut creds = gitea_core::config::Credentials::new(SYS_ENV)
-            .with_preference(self.config.credential_store(Some(self.host.as_str())));
+            .with_preference(self.config.credential_store(Some(self.host.as_str())))
+            .record_store(crate::session::withholding_log().is_none());
         let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
         for kind in creds.take_warnings() {
             exit::warn(&Error::new(kind), exit::color());
@@ -706,7 +708,8 @@ impl Runtime {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;
         let mut creds = gitea_core::config::Credentials::new(SYS_ENV)
-            .with_preference(self.config.credential_store(Some(self.host.as_str())));
+            .with_preference(self.config.credential_store(Some(self.host.as_str())))
+            .record_store(crate::session::withholding_log().is_none());
         let doc = cred.to_json()?;
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
         // write, not a wrong one, but the convention (see `Credentials::secret` above) is that
