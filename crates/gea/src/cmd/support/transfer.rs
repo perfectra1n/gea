@@ -396,23 +396,20 @@ fn pick<'a>(
     if patterns.is_empty() {
         return Ok(items.iter().collect());
     }
-    let globs: Vec<(&str, Glob)> =
-        patterns.iter().filter_map(|p| Some((p.as_str(), as_glob(p)?))).collect();
-    let is_glob = |p: &str| globs.iter().any(|(g, _)| *g == p);
-    // Each name by the rule every lookup by name follows: ignoring case, an exact match winning.
+    // Every pattern is a name first, by the rule every lookup by name follows: ignoring case,
+    // an exact match winning. So `-p 'Report[1].PDF'` finds `report[1].pdf` as a name would,
+    // before its brackets are read as a class. A glob is tried only when it names nothing.
     let mut named: Vec<&Attachment> = Vec::new();
-    for name in patterns.iter().filter(|p| !is_glob(p.as_str())) {
-        match resolve::pick(items, name, |a| a.name.as_str(), Matching::IgnoreCase) {
+    let mut globs: Vec<Glob> = Vec::new();
+    for pattern in patterns {
+        match resolve::pick(items, pattern, |a| a.name.as_str(), Matching::IgnoreCase) {
             Ok(one) => named.push(one),
-            Err(Miss::None { .. }) => {}
-            Err(Miss::Ambiguous { hits }) => return Err(ambiguous(holder, name, hits)),
+            Err(Miss::None { .. }) => globs.extend(as_glob(pattern)),
+            Err(Miss::Ambiguous { hits }) => return Err(ambiguous(holder, pattern, hits)),
         }
     }
-    // A name is one segment, so no separator is special; a glob also matches the name it is
-    // written as (`report[1].pdf`).
-    let globbed = |a: &Attachment| {
-        globs.iter().any(|(raw, g)| *raw == a.name || g.matches(&a.name, Separator::None))
-    };
+    // A name is one segment, so no separator is special.
+    let globbed = |a: &Attachment| globs.iter().any(|g| g.matches(&a.name, Separator::None));
     let picked: Vec<&Attachment> =
         items.iter().filter(|a| named.iter().any(|n| std::ptr::eq(*n, *a)) || globbed(a)).collect();
     if !picked.is_empty() {
@@ -420,7 +417,7 @@ fn pick<'a>(
     }
     // One name alone gets the lookup convention's own refusal.
     if let [only] = patterns
-        && !is_glob(only.as_str())
+        && !glob::is_glob(only)
     {
         let known = items.iter().map(|a| a.name.as_str()).collect();
         let (noun, place, at) = (holder.noun, &holder.name, holder.collection);
@@ -706,6 +703,10 @@ mod tests {
         let picked = select(&RELEASE, &items, &["*.{deb,rpm}".to_owned()]).unwrap();
         assert_eq!(names(picked), ["gea.deb", "gea.rpm"]);
         let picked = select(&RELEASE, &items, &["report[1].pdf".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["report[1].pdf"]);
+        // Bug this prevents: a name with glob characters typed in another case matching
+        // nothing, its brackets read as a class first. It is a name first, ignoring case.
+        let picked = select(&RELEASE, &items, &["Report[1].PDF".to_owned()]).unwrap();
         assert_eq!(names(picked), ["report[1].pdf"]);
     }
 
