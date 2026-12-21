@@ -164,6 +164,22 @@ impl Args {
         if self.branch.is_some() && self.to.len() > 1 {
             return Err(usage("--branch names one branch, so it takes exactly one --to"));
         }
+        // Two targets whose default backport branches are one (`release/1.2`, `release-1.2`):
+        // the second would meet the first's branch. `--branch` takes one target, so there is no
+        // naming them apart in one run.
+        if self.branch.is_none() {
+            let default = |t: &RefName| t.as_str().replace('/', "-");
+            if let Some((a, b)) = self.to.iter().enumerate().find_map(|(i, b)| {
+                self.to[..i].iter().find(|a| default(a) == default(b) && a != &b).map(|a| (a, b))
+            }) {
+                return Err(usage(defang_line(&format!(
+                    "--to {a} and --to {b} would both be backported on the branch \
+                     backport-<number>-{}; backport to them in two runs, naming one's branch with \
+                     --branch",
+                    default(a)
+                ))));
+            }
+        }
         // Each target once: a second pass over the same branch would only meet the first one's
         // backport branch.
         if let Some((_, again)) =
@@ -2029,6 +2045,21 @@ mod tests {
         let picked = already_unfinished("b", BackportState::Picked, &finish);
         assert!(!picked.contains("conflicts") && picked.contains("not open yet"), "{picked}");
         assert!(picked.contains(&finish.to_string()), "{picked}");
+    }
+
+    /// Bug this prevents: `--to release/1.2 --to release-1.2` making both backports on one
+    /// branch, `backport-42-release-1.2`, the second meeting the first. Refused before anything
+    /// is asked (the number is not known yet), naming both targets.
+    #[test]
+    fn targets_whose_default_branches_collide_are_refused() {
+        let fake = Arc::new(testing::transport());
+        let argv = ["pr", "backport", "42", "--to", "release/1.2", "--to", "release-1.2"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).expect_err("collide");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let said = err.to_string();
+        assert!(said.contains("release/1.2") && said.contains("release-1.2"), "{said}");
+        assert!(said.contains("backport-<number>-release-1.2"), "{said}");
+        assert_eq!(fake.call_count(), 0);
     }
 
     /// A title is the author's text: the opened pull request's URL line is defanged, and so is a
