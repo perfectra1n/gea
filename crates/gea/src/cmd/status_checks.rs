@@ -171,6 +171,12 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on. A caller that needs the commit to exist checks that first.
 ///
+/// That reading, a bare 404 included (the client classifies one under `/repos/{owner}/{repo}` as
+/// a missing repository, unprobed), is only sound once the repository is known to exist: every
+/// caller has read something in it first (`pr checks` and `pr status` the pull request, `pr
+/// list --local` the pull request list, `commit status` the commit itself), so a repository
+/// that is not there fails there, never here as "no checks". A new caller must do the same.
+///
 /// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
 /// passes a commit whose failed check is on the second. The walk ends on an empty page, a page
 /// with nothing new (a server that ignores `page`), once the route's `x-total-count` statuses were
