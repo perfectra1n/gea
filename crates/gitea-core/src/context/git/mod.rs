@@ -294,12 +294,6 @@ pub trait GitCtx {
             .collect())
     }
 
-    /// Subject and body of the *first* commit in `<range>` — `--fill-first`: the first record,
-    /// empty message or not.
-    fn first_commit_message(&self, range: &str) -> Result<Option<CommitMessage>> {
-        Ok(self.commit_records(range)?.into_iter().next())
-    }
-
     /// Subject and body of every commit in `<range>`, oldest first — `--fill-verbose`, which has
     /// nothing to say for a commit with an empty message, and leaves it out.
     fn commit_messages(&self, range: &str) -> Result<Vec<CommitMessage>> {
@@ -311,7 +305,7 @@ pub trait GitCtx {
     }
 
     /// Every commit in `<range>`, oldest first, one record each, an empty message kept: what the
-    /// three readings above choose from.
+    /// two readings above, and `--fill-first`, choose from.
     fn commit_records(&self, range: &str) -> Result<Vec<CommitMessage>> {
         Ok(message_records(&self.log_messages(range)?))
     }

@@ -360,19 +360,6 @@ fn commit_subjects_are_oldest_first() {
     assert!(git.actions()[0].line().contains("--reverse"));
 }
 
-/// Bug this prevents: `--fill-first` taking the *last* commit's message, or gluing the
-/// subject and body into one title.
-#[test]
-fn first_commit_message_splits_subject_from_body() {
-    let git = FakeGit::repo().with_log(
-        "origin/main..HEAD",
-        &[("add the thing", "why the thing\nis needed"), ("later commit", "")],
-    );
-    let message = git.first_commit_message("origin/main..HEAD").unwrap().expect("a commit");
-    assert_eq!(message.subject, "add the thing");
-    assert_eq!(message.body, "why the thing\nis needed");
-}
-
 /// `--fill-verbose` reads every message, oldest first, each split like the first one.
 #[test]
 fn commit_messages_are_every_message_oldest_first() {
@@ -392,29 +379,16 @@ fn commit_messages_are_every_message_oldest_first() {
 #[test]
 fn a_subject_is_the_whole_first_paragraph() {
     let git = FakeGit::repo().with_log("r", &[("line one\nline two", "the body")]);
-    let first = git.first_commit_message("r").unwrap().expect("a commit");
+    let first = git.commit_records("r").unwrap().into_iter().next().expect("a commit");
     assert_eq!(first.subject, "line one line two");
     assert_eq!(first.body, "the body");
     assert_eq!(git.commit_subjects("r").unwrap(), ["line one line two"]);
 }
 
-/// Bug this prevents: `--fill-first` on a branch whose first commit has an empty message taking
-/// the second commit's message for the first's, since empty messages were dropped before the
-/// first was taken. The first commit is the first record, empty or not; only the list of every
-/// message leaves empty ones out.
 #[test]
-fn the_first_commit_is_the_first_even_with_an_empty_message() {
-    let git = FakeGit::repo().with_log("origin/main..HEAD", &[("", ""), ("second", "why")]);
-    let first = git.first_commit_message("origin/main..HEAD").unwrap().expect("a commit");
-    assert_eq!((first.subject.as_str(), first.body.as_str()), ("", ""));
-    let all = git.commit_messages("origin/main..HEAD").unwrap();
-    assert_eq!(all.len(), 1, "{all:?}");
-}
-
-#[test]
-fn an_empty_range_has_no_first_commit() {
+fn an_empty_range_has_no_commits() {
     let git = FakeGit::repo().with_log("origin/main..HEAD", &[]);
-    assert_eq!(git.first_commit_message("origin/main..HEAD").unwrap(), None);
+    assert!(git.commit_records("origin/main..HEAD").unwrap().is_empty());
     assert!(git.commit_subjects("origin/main..HEAD").unwrap().is_empty());
 }
 
