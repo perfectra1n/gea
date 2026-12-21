@@ -156,8 +156,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// and shipped in a release archive works wherever gea is installed), ending with [`marker`].
 pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
     shell.env_completer().write_registration(VAR, "gea", "gea", "gea", out)?;
+    if shell == Shell::Zsh {
+        // Installed as `_gea` on `fpath`, the file is autoloaded as the function `_gea` on the
+        // first TAB, and running it only defines and registers the completer: without this the
+        // first TAB of every shell would complete nothing. Sourced instead, `funcstack[1]` is not
+        // `_gea` and nothing runs.
+        writeln!(out, "{ZSH_AUTOLOAD}")?;
+    }
     writeln!(out, "{}", marker(Kind::Dynamic))
 }
+
+/// The zsh script's last line of code: complete at once when the file runs as the autoloaded
+/// `_gea`. The function name is the one clap's zsh registration defines for `gea`.
+const ZSH_AUTOLOAD: &str =
+    r#"if [ "$funcstack[1]" = "_gea" ]; then _clap_dynamic_completer_gea "$@"; fi"#;
 
 /// clap's self-contained script over [`root`], ending with [`marker`].
 fn write_static(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
@@ -361,7 +373,16 @@ mod tests {
             assert!(is_current(&text));
             assert!(seen.insert(text), "{shell:?}'s script is another shell's");
         }
-        assert!(script(Shell::Zsh, true).starts_with("#compdef gea"));
+        let zsh = script(Shell::Zsh, true);
+        assert!(zsh.starts_with("#compdef gea"));
+        // Autoloaded from fpath, the first TAB completes too: the funcstack check calls the
+        // completer the registration defines, after it is defined.
+        let defined = zsh.find("function _clap_dynamic_completer_gea()").expect("the completer");
+        let called = zsh.find(ZSH_AUTOLOAD).expect("the autoload call");
+        assert!(called > defined, "{zsh}");
+        for other in [Shell::Bash, Shell::Fish, Shell::PowerShell, Shell::Elvish] {
+            assert!(!script(other, true).contains("funcstack"), "{other:?}");
+        }
         // The protocol the engine reads back: bash and zsh pass the cursor this way.
         assert!(script(Shell::Bash, true).contains("_CLAP_COMPLETE_INDEX"));
         assert!(script(Shell::Zsh, true).contains("_CLAP_COMPLETE_INDEX"));

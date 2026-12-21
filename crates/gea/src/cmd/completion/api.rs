@@ -30,17 +30,53 @@ pub const LIMIT: usize = 50;
 /// The longest a TAB waits for the instance, the credential lookup included.
 pub const DEADLINE: Duration = Duration::from_millis(1500);
 
-/// The scope the line names for an organization- or user-level source: `--org ORG` (or a
-/// group's own `ORG` positional, `team view ORG <TAB>`), or `--user`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What the line asks for beyond the repository: the scope of an organization- or user-level
+/// source (`--org ORG`, or a group's own `ORG` positional as in `team view ORG <TAB>`, or
+/// `--user`), and the state of the issues, pull requests or milestones its command acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub org: Option<String>,
     pub user: bool,
+    pub state: State,
 }
 
 impl Scope {
     fn of(ctx: &Context) -> Self {
-        Self { org: ctx.value("org").map(str::to_owned), user: ctx.value("user").is_some() }
+        Self {
+            org: ctx.value("org").map(str::to_owned),
+            user: ctx.value("user").is_some(),
+            state: State::for_leaf(&ctx.leaf),
+        }
+    }
+}
+
+/// Which issues, pull requests or milestones a command can act on, as the list routes' `state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Only open ones: closing, merging, marking ready, reviewing, checking out.
+    Open,
+    /// Only closed ones: reopening.
+    Closed,
+    /// Either: viewing, editing, commenting, and everything else.
+    All,
+}
+
+impl State {
+    /// The state the command at `leaf` (`"issue reopen"`) acts on.
+    pub fn for_leaf(leaf: &str) -> Self {
+        match leaf.rsplit(' ').next().unwrap_or_default() {
+            "reopen" => Self::Closed,
+            "close" | "merge" | "ready" | "review" | "checkout" => Self::Open,
+            _ => Self::All,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::All => "all",
+        }
     }
 }
 
@@ -160,6 +196,7 @@ fn plan(
     scope: &Scope,
 ) -> Option<Vec<Ask>> {
     let org = scope.org.as_deref().and_then(|o| encode::seg(o).ok());
+    let state = scope.state.as_str();
     let in_repo = |tail: &str| -> Option<String> {
         let r = repo?;
         let owner = encode::seg(&r.slug.owner).ok()?;
@@ -172,11 +209,11 @@ fn plan(
     };
     match source {
         Source::Issue => {
-            one(in_repo("issues"), vec![("state", "open".into()), ("type", "issues".into())], |v| {
+            one(in_repo("issues"), vec![("state", state.into()), ("type", "issues".into())], |v| {
                 list(v, |i| Some(Item::new(number(i)?, text(i, "title"))))
             })
         }
-        Source::Pull => one(in_repo("pulls"), vec![("state", "open".into())], |v| {
+        Source::Pull => one(in_repo("pulls"), vec![("state", state.into())], |v| {
             list(v, |i| Some(Item::new(number(i)?, text(i, "title"))))
         }),
         // An organization's labels with `--org` (`label edit NAME --org acme`), else the
@@ -185,7 +222,7 @@ fn plan(
             Some(org) => one(Some(format!("/orgs/{org}/labels")), none(), labels),
             None => one(in_repo("labels"), none(), labels),
         },
-        Source::Milestone => one(in_repo("milestones"), vec![("state", "open".into())], |v| {
+        Source::Milestone => one(in_repo("milestones"), vec![("state", state.into())], |v| {
             list(v, |i| Some(Item::new(text(i, "title"), text(i, "description"))))
         }),
         Source::Branch => one(in_repo("branches"), none(), branches),
@@ -224,7 +261,7 @@ fn plan(
             };
             one(path, none(), |v| list(v, |i| Some(Item::new(text(i, "name"), ""))))
         }
-        Source::Project => one(in_repo("projects"), vec![("state", "open".into())], |v| {
+        Source::Project => one(in_repo("projects"), vec![("state", state.into())], |v| {
             list(v, |i| Some(Item::new(text(i, "title"), text(i, "description"))))
         }),
         Source::User => match repo {

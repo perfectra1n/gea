@@ -298,6 +298,20 @@ pub fn source_for(path: &str, arg: &Arg) -> Option<Source> {
         .or_else(|| IDS.iter().find(|(i, _)| *i == id).map(|(_, s)| *s))
 }
 
+/// Arguments that name a checkout (a clone's directory, a worktree, `--source`), which git reads
+/// relative to `--cwd` (`session::checkout_path`), so they complete from there: `(command, id)`.
+const CHECKOUT_PATHS: &[(&str, &str)] =
+    &[("repo clone", "directory"), ("repo create", "source"), ("pr checkout", "worktree")];
+
+/// The completer for a checkout path: directories, from `--cwd` when the line gives one.
+fn checkout_path_completer(ctx: &Context) -> ArgValueCompleter {
+    let completer = clap_complete::engine::PathCompleter::dir();
+    match ctx.globals.cwd.as_ref() {
+        Some(cwd) => ArgValueCompleter::new(completer.current_dir(cwd.path())),
+        None => ArgValueCompleter::new(completer),
+    }
+}
+
 /// Attach a completer to every argument of `cmd` and its subcommands that has a source. `gea
 /// raw`'s generated leaves are left as clap completes them: their flags are path and body
 /// parameters (`--repo` is a name there, not `owner/name`), which the instance completes worse
@@ -308,6 +322,9 @@ pub fn annotate(cmd: Command, ctx: &Arc<Context>) -> Command {
 
 fn walk(cmd: Command, path: &str, ctx: &Arc<Context>) -> Command {
     let cmd = cmd.mut_args(|arg| match source_for(path, &arg) {
+        None if CHECKOUT_PATHS.iter().any(|(p, id)| *p == path && arg.get_id() == *id) => {
+            arg.add(checkout_path_completer(ctx))
+        }
         Some(source) => {
             let ctx = Arc::clone(ctx);
             let id = arg.get_id().as_str().to_owned();

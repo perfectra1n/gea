@@ -44,18 +44,26 @@ pub fn requested() -> Option<std::ffi::OsString> {
 }
 
 /// Answer the completion request for the shell named `name` (what [`requested`] returned), on
-/// stdout. `main` exits 0 afterwards, whatever happened: a failure is no candidates.
-pub fn answer(name: &std::ffi::OsStr, argv: &[OsString]) {
+/// stdout. A failure to complete is no candidates, and exit 0; a shell gea writes no scripts for
+/// is a usage error, as clap's engine makes it: an answer in the wrong format would be worse, and
+/// a variable set by mistake must not make every command silently do nothing.
+pub fn answer(name: &std::ffi::OsStr, argv: &[OsString]) -> gitea_core::Result<()> {
+    let Some(shell) = name.to_str().and_then(Shell::from_name) else {
+        let names: Vec<&str> =
+            <Shell as clap::ValueEnum>::value_variants().iter().map(|s| s.as_str()).collect();
+        return Err(gitea_core::error::usage(format!(
+            "{VAR}={:?} names no shell gea completes for; expected one of {}, or unset it",
+            name.to_string_lossy(),
+            names.join(", ")
+        )));
+    };
     // A panic's message would land on the user's prompt.
     std::panic::set_hook(Box::new(|_| {}));
-    // A shell gea does not know gets nothing: an answer in the wrong format is worse.
-    if let Some(shell) = name.to_str().and_then(Shell::from_name) {
-        let protocol = Protocol::from_env();
-        let cwd = std::env::current_dir().ok();
-        let mut out = crate::output::stdout();
-        let _ =
-            respond(shell, argv, &protocol, cwd.as_deref(), &mut out).and_then(|()| out.flush());
-    }
+    let protocol = Protocol::from_env();
+    let cwd = std::env::current_dir().ok();
+    let mut out = crate::output::stdout();
+    let _ = respond(shell, argv, &protocol, cwd.as_deref(), &mut out).and_then(|()| out.flush());
+    Ok(())
 }
 
 /// What clap's scripts pass besides the words.
@@ -119,6 +127,9 @@ pub fn complete(
     crate::session::begin(&ctx.globals);
     crate::session::begin_inspect();
     let mut tree = sources::annotate(tree, &ctx).add(SubcommandCandidates::new(aliases));
+    // Files a command reads or writes stay relative to the shell's directory, `--cwd` or not
+    // (`docs/porcelain-conventions.md`); only a path naming a checkout follows `--cwd`, which
+    // `sources` completes itself.
     clap_complete::engine::complete(&mut tree, words, index, cwd).unwrap_or_default()
 }
 
@@ -146,20 +157,32 @@ fn aliases() -> Vec<CompletionCandidate> {
 
 /// `value` as `shell`'s script must be handed it, or `None` when it cannot be offered.
 ///
-/// bash and elvish insert a candidate verbatim, so one a shell would split or expand (`good first
-/// issue`) would arrive broken: it is dropped. PowerShell inserts the completion text verbatim
-/// too, but reads a word in single quotes literally, so anything it would not read as one plain
-/// word — a space, a `,` (an array), a leading `@` (splatting), a `$`, a quote — is offered
-/// single-quoted, a `'` inside doubled. zsh's and fish's scripts quote what they insert.
+/// bash and elvish insert a candidate verbatim, so one the shell would split or expand when the
+/// line runs would arrive as something else: it is dropped ([`splits_or_expands`]). Anything
+/// else is offered as it is, non-ASCII names (`größe`, `feature/café`) included. PowerShell
+/// inserts the completion text verbatim too, but reads a word in single quotes literally, so
+/// anything it would not read as one plain word — a space, a `,` (an array), a leading `@`
+/// (splatting), a `$`, a quote — is offered single-quoted, a `'` inside doubled. zsh's and
+/// fish's scripts quote what they insert.
 fn for_shell(shell: Shell, value: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     match shell {
         Shell::Zsh | Shell::Fish => Some(Cow::Borrowed(value)),
-        Shell::Bash | Shell::Elvish => {
-            (gitea_core::dry_run::shell_word(value) == value).then_some(Cow::Borrowed(value))
-        }
+        Shell::Bash | Shell::Elvish => (!splits_or_expands(value)).then_some(Cow::Borrowed(value)),
         Shell::PowerShell => Some(powershell_word(value)),
     }
+}
+
+/// Whether bash (or elvish) would read `value`, inserted bare, as anything but itself: it splits
+/// on whitespace, takes quotes, `\` and `` ` ``, expands `$`, `!` (history), globs (`*?[`) and
+/// braces (`{a,b}`), and ends or redirects a command at `;|&<>()`. At the start of a word, `~` is
+/// a home directory and `#` begins a comment, so a value starting with either is dropped too; in
+/// the middle of a word both are literal (`feature#2` is one word).
+fn splits_or_expands(value: &str) -> bool {
+    const SPECIAL: &str = "'\"\\`$!*?[]{};|&<>()";
+    value.is_empty()
+        || value.starts_with(['~', '#'])
+        || value.chars().any(|c| c.is_whitespace() || c.is_control() || SPECIAL.contains(c))
 }
 
 /// `value` as one PowerShell word: bare when PowerShell reads it as itself, else single-quoted.

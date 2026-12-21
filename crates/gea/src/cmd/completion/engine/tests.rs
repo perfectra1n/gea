@@ -85,11 +85,46 @@ fn issue_numbers_complete_with_titles() {
     assert!(found.contains(&("7".to_owned(), "Fix the widget".to_owned())), "{found:?}");
     let calls = t::calls(&fake, "GET", "/api/v1/repos/o/r/issues");
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].query_param("state"), Some("open"));
+    assert_eq!(calls[0].query_param("state"), Some("all"), "view works on a closed issue too");
     assert_eq!(calls[0].query_param("limit"), Some("50"));
     // A prefix narrows them.
     let found = tab(&["gea", "issue", "view", "1"], &fake);
     assert_eq!(found, ["12"]);
+}
+
+/// Bug this prevents: `issue reopen <TAB>` offering only open issues, none of which it can reopen.
+#[test]
+fn each_command_lists_the_state_it_acts_on() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/issues",
+        Canned::json(200, ISSUES),
+    ));
+    let fake_pr =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls", Canned::json(200, "[]")));
+    let fake_ms = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/milestones",
+        Canned::json(200, "[]"),
+    ));
+    let state = |fake: &Arc<FakeTransport>, line: &[&str], path: &str| -> String {
+        let before = t::calls(fake, "GET", path).len();
+        tab(line, fake);
+        let calls = t::calls(fake, "GET", path);
+        assert_eq!(calls.len(), before + 1, "{line:?}");
+        calls.last().and_then(|c| c.query_param("state")).unwrap_or_default().to_owned()
+    };
+    assert_eq!(state(&fake, &["gea", "issue", "reopen", ""], "/api/v1/repos/o/r/issues"), "closed");
+    assert_eq!(state(&fake, &["gea", "issue", "close", ""], "/api/v1/repos/o/r/issues"), "open");
+    assert_eq!(state(&fake, &["gea", "issue", "comment", ""], "/api/v1/repos/o/r/issues"), "all");
+    assert_eq!(state(&fake_pr, &["gea", "pr", "reopen", ""], "/api/v1/repos/o/r/pulls"), "closed");
+    assert_eq!(state(&fake_pr, &["gea", "pr", "merge", ""], "/api/v1/repos/o/r/pulls"), "open");
+    assert_eq!(
+        state(&fake_ms, &["gea", "milestone", "reopen", ""], "/api/v1/repos/o/r/milestones"),
+        "closed"
+    );
 }
 
 #[test]
@@ -301,6 +336,61 @@ fn labels_with_spaces_and_colons_survive_zsh_fish_and_powershell_and_are_dropped
     assert_eq!(written(Shell::Elvish, &found), "kind:bug\nplain");
 }
 
+/// Bug this prevents: every non-ASCII name (`größe`, `feature/café`) dropped for bash and
+/// elvish, along with names that are perfectly safe there. Only what the shell would split or
+/// expand is dropped.
+#[test]
+fn bash_drops_only_what_it_would_split_or_expand() {
+    for safe in
+        ["größe", "feature/café", "kind:bug", "v1.2.3", "a=b", "x@y", "feature#2", "a~b", "50%"]
+    {
+        assert!(!splits_or_expands(safe), "{safe} was dropped");
+        assert_eq!(for_shell(Shell::Bash, safe).as_deref(), Some(safe));
+        assert_eq!(for_shell(Shell::Elvish, safe).as_deref(), Some(safe));
+    }
+    for broken in [
+        "good first",
+        "tab\there",
+        "it's",
+        "\"q\"",
+        "a\\b",
+        "`x`",
+        "$HOME",
+        "!x",
+        "*",
+        "a?",
+        "[a]",
+        "{a,b}",
+        "a;b",
+        "a|b",
+        "a&b",
+        "<a",
+        "a>",
+        "(a)",
+        "~user",
+        "#comment",
+        "",
+    ] {
+        assert!(splits_or_expands(broken), "{broken:?} was kept");
+        assert!(for_shell(Shell::Bash, broken).is_none(), "{broken:?}");
+    }
+}
+
+/// A path naming a checkout completes from `--cwd`, as git will read it; a file the command reads
+/// stays relative to the shell's directory.
+#[test]
+fn a_checkout_path_completes_from_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("only-in-cwd")).unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let found =
+        tab(&["gea", "--cwd", &cwd, "pr", "checkout", "7", "--worktree", "only"], &silent());
+    assert_eq!(found, ["only-in-cwd/"]);
+    // Without `--cwd`, the shell's directory (here the crate's), where it does not exist.
+    let found = tab(&["gea", "pr", "checkout", "7", "--worktree", "only"], &silent());
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// PowerShell reads a leading `@` as splatting and a `,` as an array: such a value is offered
 /// single-quoted, a quote inside doubled, never bare.
 #[test]
@@ -334,6 +424,14 @@ fn bash_reads_the_cursor_from_the_protocol() {
     let text = String::from_utf8(out).unwrap();
     let found: Vec<&str> = text.split('\u{b}').collect();
     assert!(found.contains(&"view") && found.contains(&"list"), "{found:?}");
+}
+
+#[test]
+fn an_unknown_shell_is_a_usage_error() {
+    let e = answer(std::ffi::OsStr::new("tcsh"), &words(&["gea", "--", "gea", ""]))
+        .expect_err("refused");
+    assert_eq!(e.exit_code(), 2);
+    assert!(e.to_string().contains("GEA_COMPLETE") && e.to_string().contains("bash"), "{e}");
 }
 
 #[test]

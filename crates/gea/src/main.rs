@@ -34,8 +34,9 @@ fn main() -> ExitCode {
     // before alias expansion, so nothing else is on that path. See `cmd::completion::engine`.
     if let Some(shell) = gea::cmd::completion::engine::requested() {
         forget_completion_request();
-        gea::cmd::completion::engine::answer(&shell, &argv);
-        return ExitCode::SUCCESS;
+        return exit::report(
+            gea::cmd::completion::engine::answer(&shell, &argv).map_err(Fail::from),
+        );
     }
     exit::report(dispatch(&argv))
 }

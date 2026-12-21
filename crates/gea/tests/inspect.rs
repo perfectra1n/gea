@@ -497,13 +497,15 @@ fn a_slow_server_yields_offline_candidates_within_the_deadline() {
     assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
 }
 
-/// An unknown shell gets nothing, and exits 0.
+/// An unknown shell is refused, as clap's engine refuses it: a variable set by mistake must not
+/// make every command silently do nothing.
 #[test]
-fn an_unknown_shell_answers_nothing_and_exits_0() {
+fn an_unknown_shell_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let out = cmd(dir.path()).env("GEA_COMPLETE", "tcsh").args(["--", "gea", ""]).output().unwrap();
-    assert!(out.status.success());
-    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(text(&out.stderr).contains("GEA_COMPLETE"), "{}", text(&out.stderr));
     // `0` and empty are "not completing": the command runs as usual.
     let out = cmd(dir.path()).env("GEA_COMPLETE", "0").arg("--version").output().unwrap();
     assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
