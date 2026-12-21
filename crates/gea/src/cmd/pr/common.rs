@@ -83,16 +83,6 @@ impl Found {
     }
 }
 
-/// `gea <words>` with the `--host` and `-R` typed on this command line, through the shared
-/// builder: what a refusal made before the runtime exists names, when nothing but those flags
-/// says where the pull request is. Pasted where this command ran, it resolves the same
-/// repository. `words` are pasted as given, as in [`Found::command`].
-pub fn typed_command(globals: &GlobalOpts, words: &str) -> Command {
-    let repo = globals.repo.as_ref();
-    let host = globals.host.as_deref().or_else(|| repo.and_then(|r| r.host.as_deref()));
-    render::command_with(words, &[], host, repo.map(|r| &r.slug))
-}
-
 /// Resolve the selector. See the module docs for the four shapes.
 ///
 /// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so

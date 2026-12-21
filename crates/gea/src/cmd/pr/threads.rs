@@ -477,7 +477,7 @@ pub(crate) fn targets(
         refs.insert(0, named);
     }
     if refs.is_empty() {
-        let list = common::typed_command(globals, "pr threads");
+        let list = support::Reach::of(globals).typed("pr threads");
         let list = match positional {
             Some(pr) => list.operand(pr),
             None => list,

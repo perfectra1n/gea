@@ -30,6 +30,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
+use gitea_core::error::render;
 use gitea_core::error::{Error, Result};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
@@ -159,7 +160,7 @@ async fn start(
             );
             return report(emit, &running);
         }
-        return Err(already_running(&running));
+        return Err(already_running(rt.host().as_str(), &running));
     }
 
     api.issue()
@@ -188,13 +189,15 @@ async fn start(
 ///
 /// The taxonomy has no variant for "the instance's state makes this impossible, and here is what
 /// to do about it"; one would be worth adding.
-fn already_running(running: &StopWatch) -> Error {
+fn already_running(host: &str, running: &StopWatch) -> Error {
+    let on = |words: &str| render::command(words, Some(host), None);
     usage(format!(
         "a stopwatch is already running on {} ({} so far), and Gitea allows only one at a \
-         time. Stop it and record the time with `gea stopwatch stop`, or discard it with \
-         `gea stopwatch cancel`.",
+         time. Stop it and record the time with `{}`, or discard it with `{}`.",
         label(running),
-        elapsed(running)
+        elapsed(running),
+        on("stopwatch stop"),
+        on("stopwatch cancel"),
     ))
 }
 
@@ -221,10 +224,15 @@ async fn stop(
             support::note(
                 rt.term(),
                 &format!(
-                    "Stopped {} and recorded {}. View with `gea times list {}`.",
+                    "Stopped {} and recorded {}. View with `{}`.",
                     label(w),
                     elapsed(w),
-                    w.issue_index
+                    render::command_with(
+                        "times list",
+                        &[&w.issue_index.to_string()],
+                        Some(rt.host().as_str()),
+                        Some(&RepoSlug::new(&w.repo_owner_name, &w.repo_name)),
+                    )
                 ),
             );
             report(emit, w)
@@ -277,7 +285,7 @@ async fn status(api: &Api, emit: &mut Emit) -> Result<()> {
         // `[]` for a machine, a note for a human. A shell script asking "am I timing anything?"
         // should read the output, not the exit code.
         let none = Shown::counted("timers")
-            .when_empty("No timer running. `gea stopwatch start <issue>` starts one.");
+            .when_empty("No timer running. `gea stopwatch start ISSUE` starts one.");
         return emit.list::<StopWatch>(&[], none, |_| {});
     };
     emit.one_text(&w, |term| render_status(term, &w))
@@ -352,7 +360,7 @@ async fn target(
             watch: Some(w),
         }),
         (None, None) => Err(support::usage(
-            "no stopwatch is running. Start one with `gea stopwatch start <issue>`.",
+            "no stopwatch is running. Start one with `gea stopwatch start ISSUE`.",
         )),
         (Some(index), w) => {
             let slug = rt.repo(globals)?.slug.clone();
@@ -420,12 +428,13 @@ mod tests {
     /// The message must name it, and must name both ways out.
     #[test]
     fn starting_a_second_timer_names_the_issue_already_being_timed() {
-        let e = already_running(&watch("them", "proj", 42, 5_100));
+        let e = already_running("forge.test", &watch("them", "proj", 42, 5_100));
         let msg = e.to_string();
         assert!(msg.contains("them/proj#42"), "{msg}");
         assert!(msg.contains("1h 25m"), "the elapsed time is part of the decision: {msg}");
-        assert!(msg.contains("gea stopwatch stop"), "{msg}");
-        assert!(msg.contains("gea stopwatch cancel"), "{msg}");
+        // Pasted anywhere, they reach the instance the timer runs on.
+        assert!(msg.contains("gea stopwatch stop --host forge.test"), "{msg}");
+        assert!(msg.contains("gea stopwatch cancel --host forge.test"), "{msg}");
         // A usage error, so the message itself is the headline; see `already_running`.
         assert_eq!(e.exit_code(), 2);
     }

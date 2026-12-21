@@ -130,6 +130,11 @@ pub struct Args {
 /// Three shapes. Two because Gitea's merge handler has two paths (`routers/api/v1/repo/pull.go`,
 /// `MergePullRequest`): a real merge is checked, can be scheduled with `--auto`, and deletes the
 /// head branch itself with `-d` (retargeting pull requests stacked on it first), while
+/// `-s manually-merged` with no `--commit`. `BASE` stands for the base branch, which is not
+/// known before the pull request is read.
+const NEEDS_COMMIT: &str = "-s manually-merged needs --commit: the commit on the base branch \
+     that already contains the change; `git rev-parse origin/BASE` prints it";
+
 /// `manually-merged` skips every check, records the pull request as merged by the commit in
 /// `merge_commit_id`, and returns — before the auto-merge schedule and before the branch deletion
 /// and its retargeting, reading neither the merge commit's subject nor its body (there is no merge
@@ -236,10 +241,7 @@ impl Strategy<AbbrevSha> {
         }
         match &args.commit {
             Some(commit) => Ok(Self::ManuallyMerged(commit.clone())),
-            None => Err(support::usage(
-                "-s manually-merged needs --commit: the commit on the base branch that already \
-                 contains the change; `git rev-parse origin/<base>` prints it",
-            )),
+            None => Err(support::usage(NEEDS_COMMIT)),
         }
     }
 
@@ -403,7 +405,9 @@ fn merge_body(strategy: &Strategy) -> Option<MergePullRequestOption> {
 /// `gea api` fills in `{owner}` and `{repo}` from the repository the command resolves, which
 /// those flags make the one this merge was asked about.
 fn delete_head(globals: &GlobalOpts) -> gitea_core::error::render::Command {
-    common::typed_command(globals, "api -X DELETE").operand("repos/{owner}/{repo}/branches/BRANCH")
+    support::Reach::of(globals)
+        .typed("api -X DELETE")
+        .operand("repos/{owner}/{repo}/branches/BRANCH")
 }
 
 /// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused
@@ -620,6 +624,12 @@ pub(crate) fn style_of(args: &Args) -> MergeStyle {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: `origin/<base>` in a hint, which a shell reads as a redirect.
+    #[test]
+    fn the_missing_commit_hint_pastes() {
+        crate::cmd::support::testing::assert_pasteable(super::NEEDS_COMMIT);
+    }
+
     use super::super::cleanup::head_commit_available;
     use std::sync::Arc;
 

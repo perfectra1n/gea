@@ -218,11 +218,16 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         Err(e) => {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
+                let shown = path.display().to_string();
+                let retry = gitea_core::error::render::command_with(
+                    "issue create",
+                    &[],
+                    Some(cx.host()),
+                    cx.repo().ok(),
+                )
+                .flag_value("--recover", &shown);
                 support::warn(&format!(
-                    "the issue was not created; your draft is at {} — retry with `gea issue \
-                     create --recover {}`",
-                    path.display(),
-                    path.display()
+                    "the issue was not created; your draft is at {shown} — retry with `{retry}`"
                 ));
             }
             return Err(e);

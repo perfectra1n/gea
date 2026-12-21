@@ -283,6 +283,17 @@ impl<'a> Reach<'a> {
         self.build(words, Who::Caller)
     }
 
+    /// [`Reach::command`] in the repository typed with `-R` too: what a refusal made before the
+    /// runtime exists names, when nothing but the flags typed says where the command acts.
+    /// Pasted where this command ran, it reaches the same instance and repository.
+    pub fn typed(&self, words: &str) -> Command {
+        let cmd = self.command(words);
+        match &self.globals.repo {
+            Some(repo) => cmd.with_repo(&repo.slug),
+            None => cmd,
+        }
+    }
+
     /// `gea <words>` for someone else to run: the same instance, but none of this command's
     /// identity flags, since `--login` names one of the caller's saved accounts and `--sudo`
     /// would act as whoever the caller named, not as the one asked to run it.

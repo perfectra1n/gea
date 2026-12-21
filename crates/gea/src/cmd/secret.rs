@@ -164,7 +164,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     };
     // Refused before the runtime: it needs no host and no network to be wrong.
     if let Cmd::Get(a) = &args.command {
-        return Err(cannot_read(&a.name));
+        return Err(cannot_read(globals, &a.name));
     }
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
@@ -172,7 +172,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::List(a) => list(rt, emit, globals, &api, a).await,
             Cmd::Set(a) => set(rt, globals, &api, a).await,
             Cmd::Delete(a) => delete(rt, globals, &api, a).await,
-            Cmd::Get(a) => Err(cannot_read(&a.name)),
+            Cmd::Get(a) => Err(cannot_read(globals, &a.name)),
         }
     })
 }
@@ -187,10 +187,15 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
     }
 }
 
-/// The one honest answer to `gea secret get`.
-fn cannot_read(name: &str) -> Error {
+/// The one honest answer to `gea secret get`, answered before the runtime: the commands it names
+/// carry the `--host` and `-R` typed.
+fn cannot_read(globals: &GlobalOpts, name: &str) -> Error {
     usage(format!(
-        "secret {name} cannot be read back. Use `gea secret list` to list names or `gea secret set {name}` to replace it. Workflows access it as ${{{{ secrets.{name} }}}}. Use `gea variable` for readable values."
+        "secret {name} cannot be read back. Use `{}` to list names or `{}` to replace it. \
+         Workflows access it as ${{{{ secrets.{name} }}}}. Use `gea variable` for readable \
+         values.",
+        support::Reach::of(globals).typed("secret list"),
+        support::Reach::of(globals).typed("secret set").operand(name),
     ))
 }
 
@@ -606,12 +611,20 @@ mod tests {
     /// `secret get` must explain rather than 404, and must point at the two things that do work.
     #[test]
     fn get_explains_that_secrets_cannot_be_read() {
-        let e = cannot_read("TOKEN");
+        let e = cannot_read(&GlobalOpts::default(), "TOKEN");
         assert_eq!(e.exit_code(), 2);
         let msg = e.to_string();
         assert!(msg.contains("cannot be read back"), "{msg}");
         assert!(msg.contains("gea secret list"), "{msg}");
         assert!(msg.contains("gea variable"), "{msg}");
+        // Bug this prevents: the commands named without the `--host` and `-R` typed.
+        let typed = GlobalOpts {
+            host: Some("forge.test".into()),
+            repo: Some("o/r".parse().unwrap()),
+            ..GlobalOpts::default()
+        };
+        let msg = cannot_read(&typed, "TOKEN").to_string();
+        assert!(msg.contains("`gea secret set TOKEN --host forge.test -R o/r`"), "{msg}");
     }
 
     /// `list --user` must say the route does not exist rather than print an empty table that
