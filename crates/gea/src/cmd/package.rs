@@ -11,7 +11,7 @@
 //! consequences:
 //!
 //! * deleting the repository does not delete its packages, and they keep counting against the
-//!   owner's quota (see [`crate::cmd::quota`]);
+//!   owner's quota;
 //! * `gea package list` has to decide *whose* packages to list. It infers the owner from the
 //!   repository when there is one, because a checkout of `acme/thing` almost always means "the
 //!   packages `acme` publishes" — and says which owner it used, so the inference is never silent.

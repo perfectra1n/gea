@@ -304,7 +304,7 @@ where
 
 /// Read values back as strings for the query string.
 ///
-/// The `ValueTy` → `T` mapping must match [`crate::build`]'s value parsers exactly, because
+/// The `ValueTy` → `T` mapping must match [`crate::build()`]'s value parsers exactly, because
 /// clap panics on a type mismatch. Both live in one small function each for that reason.
 fn matched_strings(m: &ArgMatches, id: &str, ty: ValueTy) -> Vec<String> {
     match ty {

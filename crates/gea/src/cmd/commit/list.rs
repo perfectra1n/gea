@@ -117,7 +117,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
 
 /// Whether a 404 from the history of a path means no commit touched it: a resource 404, or, once
 /// the repository is known to exist (`reached`), one the client could not tell from a missing
-/// repository ([`Error::answered_not_found`]).
+/// repository ([`gitea_core::Error::answered_not_found`]).
 fn no_history(e: &gitea_core::Error, reached: bool) -> bool {
     e.not_found() == Some(NotFound::Object) || (reached && e.answered_not_found())
 }

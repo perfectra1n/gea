@@ -60,7 +60,7 @@ use crate::global::GlobalOpts;
 use crate::oauth_refresh;
 use crate::output::Term;
 
-/// The process environment, as a `'static` so [`Credentials`] and [`resolve_repo`] can both
+/// The process environment, as a `'static` so [`Credentials`](gitea_core::config::Credentials) and [`resolve_repo`] can both
 /// borrow it for the life of the program — with gea's compatibility fallbacks applied, see
 /// [`crate::env`].
 ///
@@ -1039,7 +1039,7 @@ fn named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> Option<HostSource> {
         .map(|found| HostSource::Env(found.name))
 }
 
-/// The resolution inputs, in one place, so [`client_host`] and [`Runtime::repo`] cannot ask
+/// The resolution inputs, in one place, so the host the client talks to and [`Runtime::repo`] cannot ask
 /// subtly different questions and get different answers.
 pub fn resolve_options(globals: &GlobalOpts) -> ResolveOptions<'_> {
     ResolveOptions {

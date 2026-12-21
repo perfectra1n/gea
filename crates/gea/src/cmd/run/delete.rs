@@ -30,7 +30,7 @@ pub(super) async fn delete(
 /// Resolved before the prompt, so what is confirmed is the run that will go — by its id and its
 /// number, whichever of the two the user typed. [`Fallback::Never`], because `--yes` skips that
 /// prompt: `gea run delete 6442 --yes` run a second time, after 6442 is gone, would otherwise
-/// delete the unrelated run numbered #6442. Split from [`delete`] (with the report passed in) so
+/// delete the unrelated run numbered #6442. Split from [`delete()`] (with the report passed in) so
 /// a `FakeTransport` test can assert no `DELETE` is ever sent for such an id.
 pub(super) async fn delete_runs(
     api: &Api,

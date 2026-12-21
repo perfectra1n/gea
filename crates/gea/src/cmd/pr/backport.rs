@@ -615,7 +615,7 @@ fn fetch_tip(git: &dyn GitCtx, remote: &str, refname: &str) -> Result<String> {
 }
 
 /// Whether a cherry-pick stopped on a commit (a conflict, nothing to commit, or a commit git
-/// could not make), which [`Job::pick`] tells apart by the unmerged files and the index. A
+/// could not make), which [`Job::picked`] tells apart by the unmerged files and the index. A
 /// sequence stopped before a commit began (an untracked file in the way) has no
 /// `CHERRY_PICK_HEAD`: it is a failure, aborted by the undo.
 fn picking(git: &dyn GitCtx) -> bool {

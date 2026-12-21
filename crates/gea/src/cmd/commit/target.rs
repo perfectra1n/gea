@@ -82,7 +82,7 @@ pub async fn resolve(
 }
 
 /// The `sha=` a list route takes for `rev`: the REF as typed (no extra request), or `None` (the
-/// server's default branch) outside a checkout. "Here" is resolved as [`resolve`] resolves it:
+/// server's default branch) outside a checkout. "Here" is resolved as [`resolve()`] resolves it:
 /// a branch must exist on the server (an unpushed one is "branch X not found", not an empty
 /// list), with the same note when local `HEAD` differs; it is listed by name, which is its tip.
 pub async fn list_from(

@@ -28,7 +28,7 @@ use crate::cmd::support::interact::{Action, Needed};
 use crate::cmd::support::{self, Emit, Ext};
 use crate::runtime::Runtime;
 
-/// `-b/--body`, `-F/--body-file` and `-e/--editor` for a comment. Unlike [`BodyOpts`], `-e`
+/// `-b/--body`, `-F/--body-file` and `-e/--editor` for a comment. Unlike [`BodyOpts`](crate::cmd::support::BodyOpts), `-e`
 /// may be given with `-b` or `-F`, whose text then seeds the editor: a draft to finish there.
 /// The buffer is the comment whole; a comment has no title for its first line to become.
 #[derive(Debug, Clone, Default, ClapArgs)]
