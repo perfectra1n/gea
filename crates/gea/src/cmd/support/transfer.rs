@@ -381,7 +381,8 @@ pub fn select<'a>(
 
 /// A `-p` pattern compiled as a glob when it is one (see [`glob::is_glob`]); `None` for a name.
 /// A glob that does not compile (an unclosed `[`) is a usage error saying why, as `--path`
-/// refuses one, rather than a name that silently matches nothing.
+/// refuses one, rather than a name that silently matches nothing; [`pick`] reports it when the
+/// patterns pick nothing between them.
 fn as_glob(pattern: &str) -> Result<Option<Glob>> {
     if !glob::is_glob(pattern) {
         return Ok(None);
@@ -407,10 +408,16 @@ fn pick<'a>(
     // before its brackets are read as a class. A glob is tried only when it names nothing.
     let mut named: Vec<&Attachment> = Vec::new();
     let mut globs: Vec<Glob> = Vec::new();
+    // A glob that does not compile is said only when nothing at all is picked: with another
+    // pattern picking something, it is no more a failure than a name that picks nothing.
+    let mut broken = None;
     for pattern in patterns {
         match resolve::pick(items, pattern, |a| a.name.as_str(), Matching::IgnoreCase) {
             Ok(one) => named.push(one),
-            Err(Miss::None { .. }) => globs.extend(as_glob(pattern)?),
+            Err(Miss::None { .. }) => match as_glob(pattern) {
+                Ok(glob) => globs.extend(glob),
+                Err(e) => broken = broken.or(Some(e)),
+            },
             Err(Miss::Ambiguous { hits }) => return Err(ambiguous(holder, pattern, hits)),
         }
     }
@@ -420,6 +427,9 @@ fn pick<'a>(
         items.iter().filter(|a| named.iter().any(|n| std::ptr::eq(*n, *a)) || globbed(a)).collect();
     if !picked.is_empty() {
         return Ok(picked);
+    }
+    if let Some(e) = broken {
+        return Err(e);
     }
     // One name alone gets the lookup convention's own refusal.
     if let [only] = patterns
@@ -720,6 +730,13 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("\"gea-[ab.zip\" is not a glob"), "{e}");
         assert!(e.to_string().contains("'[' with no ']'"), "{e}");
+        // Bug this prevents: a broken glob failing the download though another pattern picked
+        // something. It is said only when nothing at all is picked.
+        let pats = ["gea-[ab.zip".to_owned(), "*.deb".to_owned()];
+        assert_eq!(names(select(&RELEASE, &items, &pats).unwrap()), ["gea.deb"]);
+        let pats = ["gea-[ab.zip".to_owned(), "*.exe".to_owned()];
+        let e = select(&RELEASE, &items, &pats).unwrap_err();
+        assert!(e.to_string().contains("is not a glob"), "{e}");
     }
 
     /// Bug this prevents: a server-chosen name escaping `-D/--dir`. `browser_download_url` and
