@@ -114,7 +114,7 @@ fn checkout(
         let placed = into_worktree(git, remote, pr, &branch, args.force, &again, path)?;
         let said = match placed {
             Placed::Branch => {
-                track(rt, git, remote, slug, pr, &branch)?;
+                track(rt.term(), git, remote, slug, pr, &branch)?;
                 format!("worktree for #{index} at {path}")
             }
             Placed::Detached => format!(
@@ -128,10 +128,25 @@ fn checkout(
     refuse_checked_out_elsewhere(git, &branch, index)?;
     let before = git.ref_id(&format!("refs/heads/{branch}"))?;
     update_branch(git, remote, pr, &branch, args.force, &again)?;
-    track(rt, git, remote, slug, pr, &branch)?;
-    switch_to(git, &branch, before.as_deref())?;
+    place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     post(rt, git, args)
+}
+
+/// Check out `branch` ([`switch_to`]), then give it its upstream and record ([`track`]): only
+/// once it is checked out, so a refused switch leaves the branch as it was configured, with
+/// only its move to undo.
+fn place(
+    term: &crate::output::Term,
+    git: &dyn GitCtx,
+    remote: &str,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    branch: &str,
+    before: Option<&str>,
+) -> Result<()> {
+    switch_to(git, branch, before)?;
+    track(term, git, remote, slug, pr, branch)
 }
 
 /// Check out `branch`, which [`update_branch`] has just moved from `before` (`None`: made new).
@@ -157,7 +172,7 @@ fn switch_to(git: &dyn GitCtx, branch: &str, before: Option<&str>) -> Result<()>
 /// Make `branch` track the pull request's head branch, for a pull request whose head branch is in
 /// the base repository (see the module docs); for another, say why `git push` is not set up.
 fn track(
-    rt: &Runtime,
+    term: &crate::output::Term,
     git: &dyn GitCtx,
     remote: &str,
     slug: &RepoSlug,
@@ -176,7 +191,7 @@ fn track(
         }
     } else {
         support::note(
-            rt.term(),
+            term,
             &format!(
                 "#{index} comes from {}; `git push` is not configured, because refs/pull/{index}/head \
                  is read-only",
@@ -808,6 +823,30 @@ mod tests {
         assert!(render(&e).contains("git branch -D feature"), "{}", render(&e));
         let fine = gitea_core::context::git::FakeGit::repo();
         switch_to(&fine, "feature", Some("0ld")).unwrap();
+    }
+
+    /// Bug this prevents: the branch's upstream rewritten for the pull request before a switch
+    /// to it that git then refused, leaving it reconfigured with nothing checked out. The switch
+    /// comes first; only a branch now checked out gets its upstream and record.
+    #[test]
+    fn a_refused_switch_leaves_the_branch_configuration_alone() {
+        let git = gitea_core::context::git::FakeGit::repo().with_in_the_way(&["local.toml"]);
+        let slug = RepoSlug::new("them", "proj");
+        let pr = pr("tabs", Some("them/proj"), 0);
+        let e = place(&testing_term(), &git, "origin", &slug, &pr, "tabs", Some("0ld"))
+            .expect_err("refused");
+        assert!(e.to_string().contains("local.toml"), "{e}");
+        assert!(git.config_snapshot().is_empty(), "{:?}", git.config_snapshot());
+        let fine = gitea_core::context::git::FakeGit::repo();
+        place(&testing_term(), &fine, "origin", &slug, &pr, "tabs", Some("0ld")).unwrap();
+        assert_eq!(
+            fine.config_snapshot().get("branch.tabs.merge").map(String::as_str),
+            Some("refs/heads/tabs")
+        );
+    }
+
+    fn testing_term() -> crate::output::Term {
+        crate::cmd::support::testing::term()
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
