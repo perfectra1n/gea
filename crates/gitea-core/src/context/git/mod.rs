@@ -589,8 +589,11 @@ fn message_records(out: &str) -> Vec<CommitMessage> {
     records
         .into_iter()
         .map(|message| {
-            let message = message.trim();
-            let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
+            // The subject is the first paragraph, its lines joined by spaces, as `%s` reads it;
+            // the body is everything after the first blank line.
+            let message = message.trim().replace("\r\n", "\n");
+            let (subject, body) = message.split_once("\n\n").unwrap_or((&message, ""));
+            let subject = subject.lines().map(str::trim).collect::<Vec<_>>().join(" ");
             CommitMessage { subject: subject.trim().to_owned(), body: body.trim().to_owned() }
         })
         .collect()

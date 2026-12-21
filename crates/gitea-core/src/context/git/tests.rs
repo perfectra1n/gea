@@ -387,6 +387,17 @@ fn commit_messages_are_every_message_oldest_first() {
     assert!(git.commit_messages("nothing..HEAD").unwrap().is_empty());
 }
 
+/// A subject is the message's first paragraph, its lines joined by spaces, as git's `%s` reads
+/// it; the body is what follows the first blank line.
+#[test]
+fn a_subject_is_the_whole_first_paragraph() {
+    let git = FakeGit::repo().with_log("r", &[("line one\nline two", "the body")]);
+    let first = git.first_commit_message("r").unwrap().expect("a commit");
+    assert_eq!(first.subject, "line one line two");
+    assert_eq!(first.body, "the body");
+    assert_eq!(git.commit_subjects("r").unwrap(), ["line one line two"]);
+}
+
 /// Bug this prevents: `--fill-first` on a branch whose first commit has an empty message taking
 /// the second commit's message for the first's, since empty messages were dropped before the
 /// first was taken. The first commit is the first record, empty or not; only the list of every
