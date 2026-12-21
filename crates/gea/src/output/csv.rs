@@ -9,11 +9,13 @@
 //! nested value has no CSV form, and JSON is the one a reader can parse back out of the cell.
 //!
 //! A string cell that a spreadsheet would run as a formula is written with a leading `'`: one
-//! starting with `=`, `@`, a tab or a carriage return, and one starting with `+` or `-` that goes
-//! on to call something (see [`defuse`]). Issue titles and branch names come from other people,
-//! and `=HYPERLINK(…)` in a title should be text when the export is opened, not a link someone
-//! else chose (OWASP's "CSV injection"). A reaction (`+1`, `-1`), a negative number or a branch
-//! called `-fix-branch` is left as it is.
+//! starting with `=`, `@`, a tab, a carriage return or a line feed, and one starting with `+` or
+//! `-` that goes on to call something (see [`defuse`]). Issue titles and branch names come from
+//! other people, and `=HYPERLINK(…)` in a title should be text when the export is opened, not a
+//! link someone else chose (OWASP's "CSV injection"). A reaction (`+1`, `-1`), a negative number
+//! or a branch called `-fix-branch` is left as it is.
+//!
+//! A row whose only cell is empty is written `""`, not as a blank line, which many readers skip.
 
 use std::io::Write;
 
@@ -77,13 +79,15 @@ fn cell(v: Option<&Value>) -> String {
 
 /// A string a spreadsheet would run as a formula, made text with a leading `'`.
 ///
-/// `=`, `@`, a tab and a carriage return always start one. `+` and `-` start arithmetic as often
+/// `=`, `@`, a tab, a carriage return and a line feed always start one: OWASP's list, with the
+/// line feed a spreadsheet may trim from the front as it trims a carriage return. `+` and `-`
+/// start arithmetic as often
 /// as a formula, and the data is full of them — `+1`, `-1`, `-5`, `-fix-branch` — so a cell
 /// starting with one is defused only when the rest could do harm: a call (`+SUM(A1)`), a
 /// comparison or assignment (`=`), a reference to another sheet or a DDE target (`!`, `|`), or
 /// an `@` function. Plain arithmetic on literals runs no code and reaches nothing.
 fn defuse(s: &str) -> String {
-    let always = s.starts_with(['=', '@', '\t', '\r']);
+    let always = s.starts_with(['=', '@', '\t', '\r', '\n']);
     let signed_call =
         s.strip_prefix(['+', '-']).is_some_and(|rest| rest.contains(['(', '=', '!', '|', '@']));
     if always || signed_call { format!("'{s}") } else { s.to_owned() }
@@ -93,8 +97,9 @@ fn write_row<'a>(
     out: &mut impl Write,
     cells: impl Iterator<Item = &'a str>,
 ) -> std::io::Result<()> {
-    let line: Vec<String> = cells.map(quote).collect();
-    writeln!(out, "{}", line.join(","))
+    let line = cells.map(quote).collect::<Vec<String>>().join(",");
+    // A row of one empty cell would be a blank line, which many readers skip as no row at all.
+    if line.is_empty() { writeln!(out, "\"\"") } else { writeln!(out, "{line}") }
 }
 
 /// Quote a cell only when it must be: it holds a separator, a quote, or a line break.
@@ -168,6 +173,30 @@ mod tests {
         ] {
             assert_eq!(defuse(formula), format!("'{formula}"), "{formula:?}");
         }
+    }
+
+    /// Bug this prevents: a cell starting with a line feed left live. OWASP's list of characters
+    /// that start a formula is `=`, `+`, `-`, `@`, tab and carriage return, and a spreadsheet that
+    /// trims a leading line break reads what follows it as the cell's start; a leading `\n` is
+    /// defused like a leading `\r`.
+    #[test]
+    fn a_cell_starting_with_a_line_break_is_written_as_text() {
+        for formula in ["\n=1+1", "\n", "\r\n=HYPERLINK(\"x\")"] {
+            assert_eq!(defuse(formula), format!("'{formula}"), "{formula:?}");
+        }
+        assert_eq!(csv(json!([{"title": "\n=1+1"}]), &["title"]), "title\n\"'\n=1+1\"\n");
+    }
+
+    /// Bug this prevents: a row whose one cell is empty written as a blank line, which many CSV
+    /// readers skip, so the export lost a row. An empty row is one quoted empty cell.
+    #[test]
+    fn a_row_of_one_empty_cell_is_not_a_blank_line() {
+        assert_eq!(
+            csv(json!([{"body": ""}, {"body": null}, {"body": "x"}, {}]), &["body"]),
+            "body\n\"\"\n\"\"\nx\n\"\"\n"
+        );
+        // With two columns the separator already keeps the row; an empty cell stays bare there.
+        assert_eq!(csv(json!([{"a": "", "b": ""}]), &["a", "b"]), "a,b\n,\n");
     }
 
     #[test]
