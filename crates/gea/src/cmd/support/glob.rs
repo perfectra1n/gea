@@ -192,11 +192,16 @@ fn tokens(pattern: &str) -> Result<Vec<Token>, String> {
                 while chars.get(i) == Some(&'*') {
                     i += 1;
                 }
+                // `**` only as a whole path component: before a `/` it is any run of
+                // directories, at the end anything below; inside a component (`a**`, `**x`) it is
+                // a plain `*`, as `.gitignore` reads it.
                 if at_start && chars.get(i) == Some(&'/') {
                     out.push(Token::Dirs);
                     i += 1;
-                } else {
+                } else if at_start && i == chars.len() {
                     out.push(Token::Globstar);
+                } else {
+                    out.push(Token::Star);
                 }
             }
             '*' => {
@@ -320,6 +325,23 @@ impl<'a> Matcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `a**` crossing `/` in a path, as `**` does only as a whole path
+    /// component (`src/**`, `**/mod.rs`, `a/**/b`); elsewhere it is a plain `*`, as in
+    /// `.gitignore`.
+    #[test]
+    fn a_double_star_inside_a_component_is_a_single_star_in_a_path() {
+        let g = Glob::new("src/a**/x.rs").unwrap();
+        assert!(g.matches("src/ab/x.rs", Separator::Slash));
+        assert!(!g.matches("src/a/b/x.rs", Separator::Slash), "does not cross /");
+        let g = Glob::new("**x.rs").unwrap();
+        assert!(g.matches("ax.rs", Separator::Slash) && !g.matches("d/ax.rs", Separator::Slash));
+        assert!(Glob::new("src/**").unwrap().matches("src/a/b", Separator::Slash));
+        assert!(Glob::new("**/mod.rs").unwrap().matches("a/b/mod.rs", Separator::Slash));
+        assert!(Glob::new("a/**/b").unwrap().matches("a/x/y/b", Separator::Slash));
+        // In a context every wildcard crosses `/` anyway.
+        assert!(Glob::new("ci/a**").unwrap().matches("ci/ab/c", Separator::None));
+    }
 
     /// Bug this prevents: `[^x]` negated in a required status context, though Gitea's gobwas
     /// glob negates a class only with `!`; there `^` is one of the class's characters. In a path
