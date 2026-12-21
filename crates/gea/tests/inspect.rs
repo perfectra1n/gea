@@ -531,3 +531,114 @@ fn doctor_tells_a_current_completion_script_from_a_stale_one() {
     assert_eq!(stale["status"], "warning", "{stale}");
     assert!(stale["fix"].as_str().unwrap().starts_with("gea completion bash > "), "{stale}");
 }
+
+/// One slow request costs only its own candidates: the branches that answered at once are
+/// offered, the tags still on their way when the deadline passes are not.
+#[test]
+fn a_slow_request_loses_only_its_own_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start_slow(
+        &[
+            ("/api/v1/repos/o/r/branches", 200, r#"[{"name":"fast-branch"}]"#),
+            ("/api/v1/repos/o/r/tags", 200, r#"[{"name":"slow-tag"}]"#),
+        ],
+        &["/api/v1/repos/o/r/tags"],
+        Duration::from_secs(8),
+    );
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let repo = checkout(dir.path(), &stub);
+    let started = std::time::Instant::now();
+    let out = tab(dir.path(), &repo, &["gea", "commit", "view", ""]);
+    assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
+    let found = text(&out.stdout);
+    assert!(found.lines().any(|l| l == "fast-branch"), "{found}");
+    assert!(!found.contains("slow-tag"), "{found}");
+}
+
+/// Bug this prevents: every TAB reading the keyring (a D-Bus round trip, perhaps a dialog) on a
+/// line that was never going to ask the instance. With `api_completion` off, the credential is
+/// not looked for at all; with it on, it is (which is what shows the test can tell).
+#[cfg(unix)]
+#[test]
+fn completion_reads_no_credential_when_it_will_not_ask() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    let entry = host_entry(&stub, PLANTED).replace("token = '", "# token = '");
+    write_hosts(
+        dir.path(),
+        &stub,
+        &[entry.replace("credential_store = \"file\"", "credential_store = \"keyring\"")],
+    );
+    let repo = checkout(dir.path(), &stub);
+    // A session bus that counts who knocks and answers nobody.
+    let socket = dir.path().join("bus");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let knocks = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&knocks);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::mem::forget(stream);
+        }
+    });
+    let bus = format!("unix:path={}", socket.display());
+    let run = |disabled: bool| {
+        let config = if disabled { "api_completion = \"disabled\"\n" } else { "" };
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let mut c = cmd(dir.path());
+        c.current_dir(&repo)
+            .env_remove("GEA_CREDENTIAL_STORE")
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+            .env("GEA_COMPLETE", "fish")
+            .args(["--", "gea", "issue", "view", ""]);
+        c.output().unwrap()
+    };
+    let out = run(true);
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert_eq!(knocks.load(Ordering::SeqCst), 0, "the keyring was read with api_completion off");
+    run(false);
+    assert!(knocks.load(Ordering::SeqCst) > 0, "the test cannot see a keyring read");
+}
+
+/// Bug this prevents: a program completion runs (git) inheriting `GEA_COMPLETE`, so a `gea` it
+/// started would answer as a completion engine instead of running.
+#[cfg(unix)]
+#[test]
+fn programs_completion_runs_do_not_inherit_the_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let repo = checkout(dir.path(), &stub);
+    let real_git = String::from_utf8(
+        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let seen = dir.path().join("seen");
+    let shim = bin.join("git");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\necho \"[${{GEA_COMPLETE-unset}}]\" >> '{}'\nexec '{}' \"$@\"\n",
+            seen.display(),
+            real_git.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out = cmd(dir.path())
+        .current_dir(&repo)
+        .env("PATH", path)
+        .env("GEA_COMPLETE", "fish")
+        .args(["--", "gea", "branch", "view", ""])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let calls = std::fs::read_to_string(&seen).unwrap_or_default();
+    assert!(!calls.is_empty(), "completion ran no git, so the test proves nothing");
+    assert!(calls.lines().all(|l| l == "[unset]"), "{calls}");
+}

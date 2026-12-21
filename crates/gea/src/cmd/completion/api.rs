@@ -4,11 +4,15 @@
 //! `api_completion` is not `disabled` for it. Anything else — no repository here, a refusal, an
 //! error, a slow server — is no candidates, silently: completion's stderr lands on the prompt.
 //!
-//! Nothing is cached and nothing is written. The requests go through [`Runtime::inspect`] on a
-//! worker thread, which is abandoned at the deadline; the process exits right after printing.
+//! Nothing is cached and nothing is written. The requests go through [`Runtime::inspect_if`] on
+//! a worker thread, which decides from the configuration whether to ask at all before it reads a
+//! credential, sends every request at once, and hands each answer back as it arrives; whatever
+//! has not arrived at the deadline is left behind, and the process exits right after printing.
+//! The credential is found as commands find it, through the store `hosts.toml` records as the one
+//! that answered last (read, never rewritten here), so a TAB does not probe the keyring afresh.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gitea_core::config::{ApiCompletion, Origin};
 use gitea_core::context::RepoContext;
@@ -18,7 +22,7 @@ use serde_json::Value;
 use super::context::Context;
 use super::sources::{Item, Source};
 use crate::global::GlobalOpts;
-use crate::runtime::{CredentialState, Inspect, Runtime};
+use crate::runtime::{CredentialState, Inspect, Runtime, Staged};
 
 /// The most candidates one source offers, and the page size it asks for.
 pub const LIMIT: usize = 50;
@@ -26,78 +30,119 @@ pub const LIMIT: usize = 50;
 /// The longest a TAB waits for the instance, the credential lookup included.
 pub const DEADLINE: Duration = Duration::from_millis(1500);
 
-/// `source`'s values from the instance, for the value typed so far, `current`.
+/// The scope the line names for an organization- or user-level source: `--org ORG` (or a
+/// group's own `ORG` positional, `team view ORG <TAB>`), or `--user`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub org: Option<String>,
+    pub user: bool,
+}
+
+impl Scope {
+    fn of(ctx: &Context) -> Self {
+        Self { org: ctx.value("org").map(str::to_owned), user: ctx.value("user").is_some() }
+    }
+}
+
+/// `source`'s values from the instance, for the value typed so far, `current`: whatever has
+/// arrived by [`DEADLINE`]. Each request's answer is sent back as it comes, so one slow request
+/// loses only its own candidates.
 pub fn fetch(ctx: &Context, source: Source, current: &str) -> Vec<Item> {
     let globals = ctx.globals.clone();
     let typed = current.to_owned();
-    // The organization the line names: `--org`, or a group's own `ORG` (`team view ORG <TAB>`).
-    let org = ctx.value("org").map(str::to_owned);
-    let (tx, rx) = mpsc::channel();
+    let scope = Scope::of(ctx);
+    let (tx, rx) = mpsc::channel::<Vec<Item>>();
     #[cfg(test)]
     let seam = crate::runtime::testing::snapshot();
+    let started = Instant::now();
     let worker = std::thread::Builder::new().name("gea-complete".into()).spawn(move || {
         #[cfg(test)]
         seam.restore();
         // The session is the worker's own (it is per thread): `--cwd`, then only looking.
         crate::session::begin(&globals);
-        let items = ask(&globals, source, &typed, org.as_deref());
-        let _ = tx.send(items);
+        ask(&globals, source, &typed, &scope, &tx);
     });
     if worker.is_err() {
         return Vec::new();
     }
-    rx.recv_timeout(DEADLINE).unwrap_or_default()
+    let mut items = Vec::new();
+    while let Some(left) = DEADLINE.checked_sub(started.elapsed()) {
+        match rx.recv_timeout(left) {
+            Ok(more) => items.extend(more),
+            // Every request answered, or the deadline passed.
+            Err(_) => break,
+        }
+    }
+    items
 }
 
-/// The worker's whole job: a runtime that only looks, the checks that decide whether the
-/// instance may be asked at all, then the one request.
-fn ask(globals: &GlobalOpts, source: Source, current: &str, org: Option<&str>) -> Vec<Item> {
+/// The worker's whole job: decide from the configuration alone whether the instance may be
+/// asked, and only then read the credential (the keyring, perhaps) and send the requests, all at
+/// once, each one's candidates sent to `tx` as it answers.
+fn ask(
+    globals: &GlobalOpts,
+    source: Source,
+    current: &str,
+    scope: &Scope,
+    tx: &mpsc::Sender<Vec<Item>>,
+) {
     let how = Inspect { request_timeout: DEADLINE, retry: RetryPolicy::none() };
-    let Ok(rt) = Runtime::inspect(globals, how) else { return Vec::new() };
-    if !may_ask(&rt, globals) {
-        return Vec::new();
+    let gate = |staged: &Staged| may_ask(staged, globals);
+    let Ok(Some(rt)) = Runtime::inspect_if(globals, how, gate) else { return };
+    if !has_credential(rt.credential()) {
+        return;
     }
     let repo = rt.repo(globals).ok().filter(|r| &r.host == rt.host()).cloned();
-    let Some(plan) = plan(source, current, repo.as_ref(), org) else { return Vec::new() };
-    crate::runtime::block_on_value(async move {
-        let mut items = Vec::new();
-        for (path, query, read) in plan {
-            let mut req = Request::get(path).query("limit", LIMIT);
-            for (k, v) in query {
-                req = req.query(k, v);
-            }
-            if let Ok(v) = rt.client().value(req).await {
-                items.extend(read(&v));
+    let Some(plan) = plan(source, current, repo.as_ref(), scope) else { return };
+    crate::runtime::block_on_value(async {
+        use futures::StreamExt;
+        let mut pending: futures::stream::FuturesUnordered<_> = plan
+            .into_iter()
+            .map(|(path, query, read)| {
+                let mut req = Request::get(path).query("limit", LIMIT);
+                for (k, v) in query {
+                    req = req.query(k, v);
+                }
+                let client = rt.client();
+                async move { client.value(req).await.map(|v| read(&v)) }
+            })
+            .collect();
+        while let Some(answer) = pending.next().await {
+            if let Ok(items) = answer
+                && tx.send(items).is_err()
+            {
+                return;
             }
         }
-        items
-    })
+    });
 }
 
-/// Whether the instance may be asked: a host the line did not invent, a credential to ask with,
-/// and `api_completion` not turned off for it.
-fn may_ask(rt: &Runtime, globals: &GlobalOpts) -> bool {
-    // A host typed on the line (`--host`, or inside `-R`) must be one `hosts.toml` saves: a
-    // half-typed name is not an instance to send a token to. The environment's host is adopted
-    // as every command adopts it.
-    let typed = globals.host.is_some() || globals.repo.as_ref().is_some_and(|r| r.host.is_some());
-    if typed && rt.host_origin() != Some(Origin::File) {
+/// Whether the instance may be asked, from `config.toml`, `hosts.toml` and the selection alone,
+/// before any credential is read: a host the line did not invent, and `api_completion` not turned
+/// off for it.
+fn may_ask(staged: &Staged, globals: &GlobalOpts) -> bool {
+    let host = &staged.selection.host;
+    let saved = |name: &str| matches!(staged.hosts.resolve(name), Ok(Some(e)) if e.origin == Origin::File && &e.name == host);
+    // A host typed on the line (`--host`, or inside `-R`) must be the selected one, and saved in
+    // `hosts.toml`: a half-typed name is not an instance to send a token to. The environment's
+    // host is adopted as every command adopts it.
+    if globals.host.as_deref().is_some_and(|h| !saved(h)) {
         return false;
     }
-    // `-R host/owner/name` on a host that is not the one selected asks nothing of either.
-    if globals.repo.as_ref().is_some_and(|r| r.host.is_some())
-        && !rt.repo(globals).is_ok_and(|c| &c.host == rt.host())
-    {
+    if globals.repo.as_ref().and_then(|r| r.host.as_deref()).is_some_and(|h| !saved(h)) {
         return false;
     }
-    let has_credential = match rt.credential() {
+    staged.config.api_completion(Some(host.as_str())) != ApiCompletion::Disabled
+}
+
+/// Whether there is a credential to ask with.
+fn has_credential(state: &CredentialState) -> bool {
+    match state {
         CredentialState::None | CredentialState::Unusable { .. } => false,
         CredentialState::Token { .. }
         | CredentialState::Oauth { .. }
         | CredentialState::Signed { .. } => true,
-    };
-    has_credential
-        && rt.config().api_completion(Some(rt.host().as_str())) != ApiCompletion::Disabled
+    }
 }
 
 /// How one response becomes candidates.
@@ -112,9 +157,9 @@ fn plan(
     source: Source,
     current: &str,
     repo: Option<&RepoContext>,
-    org: Option<&str>,
+    scope: &Scope,
 ) -> Option<Vec<Ask>> {
-    let org = org.and_then(|o| encode::seg(o).ok());
+    let org = scope.org.as_deref().and_then(|o| encode::seg(o).ok());
     let in_repo = |tail: &str| -> Option<String> {
         let r = repo?;
         let owner = encode::seg(&r.slug.owner).ok()?;
@@ -134,13 +179,12 @@ fn plan(
         Source::Pull => one(in_repo("pulls"), vec![("state", "open".into())], |v| {
             list(v, |i| Some(Item::new(number(i)?, text(i, "title"))))
         }),
-        Source::Label => {
-            let mut plan = one(in_repo("labels"), none(), labels)?;
-            if let Some(org) = repo.and_then(|r| encode::seg(&r.slug.owner).ok()) {
-                plan.push((format!("/orgs/{org}/labels"), none(), labels));
-            }
-            Some(plan)
-        }
+        // An organization's labels with `--org` (`label edit NAME --org acme`), else the
+        // repository's.
+        Source::Label => match &org {
+            Some(org) => one(Some(format!("/orgs/{org}/labels")), none(), labels),
+            None => one(in_repo("labels"), none(), labels),
+        },
         Source::Milestone => one(in_repo("milestones"), vec![("state", "open".into())], |v| {
             list(v, |i| Some(Item::new(text(i, "title"), text(i, "description"))))
         }),
@@ -167,11 +211,16 @@ fn plan(
                 Some(Item::new(number_at(i, "id")?, help))
             })
         }),
+        // The scope the line gives, and never another: an organization's with `--org`, the
+        // user's with `--user` (Gitea lists user variables but not user secrets, so those offer
+        // nothing), else the repository's.
         Source::Secret | Source::Variable => {
             let kind = if source == Source::Secret { "secrets" } else { "variables" };
-            let path = match &org {
-                Some(org) => Some(format!("/orgs/{org}/actions/{kind}")),
-                None => in_repo(&format!("actions/{kind}")),
+            let path = match (&org, scope.user, source) {
+                (Some(org), _, _) => Some(format!("/orgs/{org}/actions/{kind}")),
+                (None, true, Source::Variable) => Some("/user/actions/variables".to_owned()),
+                (None, true, _) => None,
+                (None, false, _) => in_repo(&format!("actions/{kind}")),
             };
             one(path, none(), |v| list(v, |i| Some(Item::new(text(i, "name"), ""))))
         }

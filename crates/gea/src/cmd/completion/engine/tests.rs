@@ -105,7 +105,7 @@ fn numbers_already_on_the_line_are_not_offered_again() {
 }
 
 #[test]
-fn labels_include_org_labels_for_an_org_owner() {
+fn labels_come_from_the_repository_or_the_org_the_line_names() {
     let fake = t::on(
         t::transport(),
         "GET",
@@ -115,22 +115,50 @@ fn labels_include_org_labels_for_an_org_owner() {
     let fake = Arc::new(t::on(
         fake,
         "GET",
-        "/api/v1/orgs/o/labels",
+        "/api/v1/orgs/acme/labels",
         Canned::json(200, r#"[{"name":"org-wide","description":""}]"#),
     ));
-    let found = tab(&["gea", "issue", "edit", "7", "--add-label", ""], &fake);
-    assert!(
-        found.contains(&"kind/bug".to_owned()) && found.contains(&"org-wide".to_owned()),
-        "{found:?}"
-    );
-    // An owner that is a user: the org route's 404 costs nothing.
-    let fake = Arc::new(t::on(
+    assert_eq!(tab(&["gea", "issue", "edit", "7", "--add-label", ""], &fake), ["kind/bug"]);
+    // No guess at whether the owner is an organization: only the repository was asked.
+    assert!(fake.calls().iter().all(|c| !c.path.contains("/orgs/")), "{:?}", fake.calls());
+    let values: Vec<String> = tab(&["gea", "label", "edit", "--org", "acme", ""], &fake)
+        .into_iter()
+        .filter(|v| !v.starts_with('-'))
+        .collect();
+    assert_eq!(values, ["org-wide"]);
+}
+
+/// Secrets and variables come from the scope the line names, and never the repository's in its
+/// place: `--user` secrets cannot be listed, so they offer nothing.
+#[test]
+fn secrets_and_variables_respect_org_and_user() {
+    let fake = t::on(
         t::transport(),
         "GET",
-        "/api/v1/repos/o/r/labels",
-        Canned::json(200, r#"[{"name":"kind/bug"}]"#),
+        "/api/v1/repos/o/r/actions/secrets",
+        Canned::json(200, r#"[{"name":"REPO_S"}]"#),
+    );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/orgs/acme/actions/secrets",
+        Canned::json(200, r#"[{"name":"ORG_S"}]"#),
+    );
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/user/actions/variables",
+        Canned::json(200, r#"[{"name":"USER_V"}]"#),
     ));
-    assert_eq!(tab(&["gea", "issue", "edit", "7", "--add-label", ""], &fake), ["kind/bug"]);
+    let values = |line: &[&str]| -> Vec<String> {
+        tab(line, &fake).into_iter().filter(|v| !v.starts_with('-')).collect()
+    };
+    assert_eq!(values(&["gea", "secret", "delete", ""]), ["REPO_S"]);
+    assert_eq!(values(&["gea", "secret", "delete", "--org", "acme", ""]), ["ORG_S"]);
+    let before = fake.calls().len();
+    assert!(values(&["gea", "secret", "delete", "--user", ""]).is_empty());
+    assert_eq!(fake.calls().len(), before, "--user secrets asked for something");
+    assert_eq!(values(&["gea", "variable", "delete", "--user", ""]), ["USER_V"]);
 }
 
 #[test]
@@ -260,7 +288,7 @@ fn written(shell: Shell, found: &[CompletionCandidate]) -> String {
 }
 
 #[test]
-fn labels_with_spaces_and_colons_survive_zsh_and_fish_and_are_dropped_for_bash() {
+fn labels_with_spaces_and_colons_survive_zsh_fish_and_powershell_and_are_dropped_for_bash() {
     let found = [
         CompletionCandidate::new("good first issue").help(Some("easy".into())),
         CompletionCandidate::new("kind:bug"),
@@ -269,8 +297,21 @@ fn labels_with_spaces_and_colons_survive_zsh_and_fish_and_are_dropped_for_bash()
     assert_eq!(written(Shell::Bash, &found), "kind:bug\nplain");
     assert_eq!(written(Shell::Zsh, &found), "good first issue:easy\nkind\\:bug\nplain");
     assert_eq!(written(Shell::Fish, &found), "good first issue\teasy\nkind:bug\nplain\n");
-    assert_eq!(written(Shell::PowerShell, &found), "kind:bug\nplain\n");
+    assert_eq!(written(Shell::PowerShell, &found), "'good first issue'\teasy\nkind:bug\nplain\n");
     assert_eq!(written(Shell::Elvish, &found), "kind:bug\nplain");
+}
+
+/// PowerShell reads a leading `@` as splatting and a `,` as an array: such a value is offered
+/// single-quoted, a quote inside doubled, never bare.
+#[test]
+fn powershell_gets_splat_and_array_values_single_quoted() {
+    assert_eq!(powershell_word("plain-name_1.2"), "plain-name_1.2");
+    assert_eq!(powershell_word("ada@example.org"), "ada@example.org");
+    assert_eq!(powershell_word("@me"), "'@me'");
+    assert_eq!(powershell_word("number,title"), "'number,title'");
+    assert_eq!(powershell_word("it's"), "'it''s'");
+    assert_eq!(powershell_word("$HOME"), "'$HOME'");
+    assert_eq!(powershell_word("--help"), "--help");
 }
 
 #[test]
@@ -296,9 +337,9 @@ fn bash_reads_the_cursor_from_the_protocol() {
 }
 
 #[test]
-fn answer_is_false_without_the_variable() {
+fn no_request_without_the_variable() {
     if std::env::var_os(VAR).is_none() {
-        assert!(!answer(&words(&["gea", "--version"])));
+        assert!(requested().is_none());
     }
 }
 

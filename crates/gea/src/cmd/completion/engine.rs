@@ -36,13 +36,16 @@ use clap_complete::engine::{CompletionCandidate, SubcommandCandidates};
 use super::context::{self, Context};
 use super::{Shell, VAR, sources};
 
-/// Answer a completion request when [`VAR`] asks for one, and say whether it did. Called first
-/// in `main`; when it returns `true`, `main` exits 0 without doing anything else.
-pub fn answer(argv: &[OsString]) -> bool {
-    let Some(name) = std::env::var_os(VAR) else { return false };
-    if name.is_empty() || name == "0" {
-        return false;
-    }
+/// The shell a completion request names, when [`VAR`] makes one: `None` (one `var_os`, at
+/// once) when it is unset, empty or `0`, which is every run that is not a TAB.
+pub fn requested() -> Option<std::ffi::OsString> {
+    let name = std::env::var_os(VAR)?;
+    (!name.is_empty() && name != "0").then_some(name)
+}
+
+/// Answer the completion request for the shell named `name` (what [`requested`] returned), on
+/// stdout. `main` exits 0 afterwards, whatever happened: a failure is no candidates.
+pub fn answer(name: &std::ffi::OsStr, argv: &[OsString]) {
     // A panic's message would land on the user's prompt.
     std::panic::set_hook(Box::new(|_| {}));
     // A shell gea does not know gets nothing: an answer in the wrong format is worse.
@@ -53,7 +56,6 @@ pub fn answer(argv: &[OsString]) -> bool {
         let _ =
             respond(shell, argv, &protocol, cwd.as_deref(), &mut out).and_then(|()| out.flush());
     }
-    true
 }
 
 /// What clap's scripts pass besides the words.
@@ -142,15 +144,32 @@ fn aliases() -> Vec<CompletionCandidate> {
         .collect()
 }
 
-/// Whether `shell`'s script can offer `value` as it is. bash, PowerShell and elvish insert a
-/// candidate verbatim, so one a shell would split or expand (`good first issue`) would arrive
-/// broken: it is dropped. zsh's and fish's scripts quote what they insert.
-fn offerable(shell: Shell, value: &str) -> bool {
+/// `value` as `shell`'s script must be handed it, or `None` when it cannot be offered.
+///
+/// bash and elvish insert a candidate verbatim, so one a shell would split or expand (`good first
+/// issue`) would arrive broken: it is dropped. PowerShell inserts the completion text verbatim
+/// too, but reads a word in single quotes literally, so anything it would not read as one plain
+/// word — a space, a `,` (an array), a leading `@` (splatting), a `$`, a quote — is offered
+/// single-quoted, a `'` inside doubled. zsh's and fish's scripts quote what they insert.
+fn for_shell(shell: Shell, value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
     match shell {
-        Shell::Zsh | Shell::Fish => true,
-        Shell::Bash | Shell::PowerShell | Shell::Elvish => {
-            gitea_core::dry_run::shell_word(value) == value
+        Shell::Zsh | Shell::Fish => Some(Cow::Borrowed(value)),
+        Shell::Bash | Shell::Elvish => {
+            (gitea_core::dry_run::shell_word(value) == value).then_some(Cow::Borrowed(value))
         }
+        Shell::PowerShell => Some(powershell_word(value)),
+    }
+}
+
+/// `value` as one PowerShell word: bare when PowerShell reads it as itself, else single-quoted.
+fn powershell_word(value: &str) -> std::borrow::Cow<'_, str> {
+    let plain = !value.is_empty()
+        && !value.starts_with(['@', '#', '<', '>'])
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=+%@".contains(c));
+    match plain {
+        true => std::borrow::Cow::Borrowed(value),
+        false => std::borrow::Cow::Owned(format!("'{}'", value.replace('\'', "''"))),
     }
 }
 
@@ -163,10 +182,10 @@ fn write(
 ) -> std::io::Result<()> {
     let ifs = protocol.ifs.as_deref().unwrap_or("\n");
     let kept = found.iter().filter_map(|c| {
-        let value = c.get_value().to_str()?;
+        let value = for_shell(shell, c.get_value().to_str()?)?;
         let help =
             c.get_help().map(|h| h.to_string().lines().next().unwrap_or_default().to_owned());
-        offerable(shell, value).then_some((value, help))
+        Some((value, help))
     });
     for (i, (value, help)) in kept.enumerate() {
         match shell {

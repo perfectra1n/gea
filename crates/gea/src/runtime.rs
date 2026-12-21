@@ -182,6 +182,18 @@ impl CredentialState {
     }
 }
 
+/// What a runtime is built from before any credential is read: what a [`Runtime::inspect_if`]
+/// gate decides on.
+pub struct Staged {
+    pub config: Config,
+    pub hosts: Hosts,
+    pub selection: Selection,
+    /// What loading `hosts.toml` warned about.
+    warnings: Vec<Error>,
+    /// git where the selection was worked out.
+    resolver: GitCli,
+}
+
 /// What a runtime that only looks ([`Runtime::inspect`]) may spend on the instance.
 #[derive(Debug, Clone, Copy)]
 pub struct Inspect {
@@ -207,7 +219,7 @@ impl Runtime {
         if let Some(seam) = testing::installed() {
             return testing::runtime(seam);
         }
-        Self::build(globals, Mode::Command)
+        Self::build(globals, Self::stage(globals)?, Mode::Command)
     }
 
     /// A runtime that only looks, for `gea doctor` and shell completion: the host, login and
@@ -224,22 +236,52 @@ impl Runtime {
         if let Some(seam) = testing::installed() {
             return testing::runtime(seam);
         }
-        Self::build(globals, Mode::Inspect(how))
+        Self::build(globals, Self::stage(globals)?, Mode::Inspect(how))
     }
 
-    fn build(globals: &GlobalOpts, mode: Mode) -> Result<Self> {
-        let env: &'static dyn Env = SYS_ENV;
-        let mut warnings: Vec<Error> = Vec::new();
+    /// [`Runtime::inspect`], if `gate` lets it go on once the configuration and the selection
+    /// are known, and before any credential is read: `Ok(None)` when it does not. For shell
+    /// completion, which decides from `config.toml` and `hosts.toml` alone whether it will ask
+    /// the instance anything, and must not touch the keyring on a TAB that will not.
+    pub fn inspect_if(
+        globals: &GlobalOpts,
+        how: Inspect,
+        gate: impl FnOnce(&Staged) -> bool,
+    ) -> Result<Option<Self>> {
+        crate::session::begin_inspect();
+        #[cfg(test)]
+        if let Some(seam) = testing::installed() {
+            let staged = testing::staged()?;
+            return match gate(&staged) {
+                true => testing::runtime(seam).map(Some),
+                false => Ok(None),
+            };
+        }
+        let staged = Self::stage(globals)?;
+        if !gate(&staged) {
+            return Ok(None);
+        }
+        Self::build(globals, staged, Mode::Inspect(how)).map(Some)
+    }
 
+    /// The configuration, `hosts.toml` and the selection: everything a runtime is built from
+    /// that reads no credential.
+    fn stage(globals: &GlobalOpts) -> Result<Staged> {
+        let env: &'static dyn Env = SYS_ENV;
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
-        warnings.extend(hosts.take_warnings().into_iter().map(Error::new));
-
+        let warnings = hosts.take_warnings().into_iter().map(Error::new).collect();
         // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
         let selection = locate(globals, &mut hosts, &resolver, env)?;
+        Ok(Staged { config, hosts, selection, warnings, resolver })
+    }
+
+    fn build(globals: &GlobalOpts, staged: Staged, mode: Mode) -> Result<Self> {
+        let env: &'static dyn Env = SYS_ENV;
+        let Staged { config, mut hosts, selection, mut warnings, resolver } = staged;
         let host = selection.host.clone();
         // Before any request, the OAuth refresh's included: it reaches the instance too.
         let conn = match mode {
@@ -912,7 +954,7 @@ fn named_explicitly(globals: &GlobalOpts, env: &dyn Env) -> Option<HostSource> {
 
 /// The resolution inputs, in one place, so [`client_host`] and [`Runtime::repo`] cannot ask
 /// subtly different questions and get different answers.
-fn resolve_options(globals: &GlobalOpts) -> ResolveOptions<'_> {
+pub fn resolve_options(globals: &GlobalOpts) -> ResolveOptions<'_> {
     ResolveOptions {
         repo: globals.repo.as_ref(),
         host: globals.host.as_deref(),
@@ -1301,6 +1343,16 @@ pub mod testing {
     /// Whether a seam is installed on this thread.
     pub fn active() -> bool {
         installed().is_some()
+    }
+
+    /// What a seam runtime is built from, for a [`Runtime::inspect_if`] gate: [`config`], and
+    /// the active host selected without a repository.
+    pub(super) fn staged() -> Result<Staged> {
+        let (config, hosts) = config()?;
+        let host =
+            hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+        let selection = Selection { host, source: HostSource::Active, repo: None };
+        Ok(Staged { config, hosts, selection, warnings: Vec::new(), resolver: GitCli::default() })
     }
 
     pub(super) fn runtime(seam: Seam) -> Result<Runtime> {

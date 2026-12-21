@@ -71,9 +71,11 @@ fn quiet(mut globals: GlobalOpts) -> GlobalOpts {
     globals
 }
 
-/// Each argument of `m` the line gave, with its values as typed.
+/// Each argument of `m` the line gave, with its values as typed: a default the line did not
+/// type is not a value it gave (`pr list --state <TAB>` has typed no state, whatever the default).
 fn values_of(m: &clap::ArgMatches) -> BTreeMap<String, Vec<String>> {
     m.ids()
+        .filter(|id| m.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine))
         .filter_map(|id| {
             let raw = m.try_get_raw(id.as_str()).ok().flatten()?;
             let values: Vec<String> = raw.filter_map(|v| v.to_str().map(str::to_owned)).collect();
@@ -140,6 +142,22 @@ mod tests {
         let line = words(&["gea", "issue", "close", "3", "4", ""]);
         let ctx = Context::read(Shell::Bash, line, 5, &super::super::root());
         assert_eq!(ctx.given("numbers"), ["3", "4"]);
+    }
+
+    /// Bug this prevents: an argument's default read as a value the line gave, so it was left
+    /// out of the candidates as "already given" (or read as the organization to complete in).
+    #[test]
+    fn a_default_is_not_a_value_the_line_gave() {
+        let tree = clap::Command::new("gea").subcommand(
+            clap::Command::new("x")
+                .arg(clap::Arg::new("org").long("org").default_value("acme"))
+                .arg(clap::Arg::new("name").index(1).num_args(0..)),
+        );
+        let ctx = Context::read(Shell::Bash, words(&["gea", "x", "a", ""]), 3, &tree);
+        assert_eq!(ctx.value("org"), None);
+        assert_eq!(ctx.given("name"), ["a"]);
+        let ctx = Context::read(Shell::Bash, words(&["gea", "x", "--org", "o", ""]), 4, &tree);
+        assert_eq!(ctx.value("org"), Some("o"));
     }
 
     #[test]

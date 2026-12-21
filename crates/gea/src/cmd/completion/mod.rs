@@ -194,8 +194,34 @@ pub fn marker(kind: Kind) -> String {
 /// Whether `script` was written by this version of gea: its last non-empty line is a marker of
 /// either kind.
 pub fn is_current(script: &str) -> bool {
-    let last = script.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim);
+    let last = last_line(script);
     last.is_some_and(|l| l == marker(Kind::Dynamic) || l == marker(Kind::Static))
+}
+
+/// Which kind of script `script` is, by its marker, whichever version wrote it: so a `--static`
+/// script is regenerated as one. `None` when it carries no marker (one written before markers,
+/// which is regenerated as the default).
+pub fn kind_of(script: &str) -> Option<Kind> {
+    let words: Vec<&str> = last_line(script)?.split_whitespace().collect();
+    match words.as_slice() {
+        ["#", "gea", _, "static", "completion"] => Some(Kind::Static),
+        ["#", "gea", _, "dynamic", "completion"] => Some(Kind::Dynamic),
+        _ => None,
+    }
+}
+
+/// The arguments that regenerate a script of `kind` for `shell`: `completion <shell>`, with
+/// `--static` for a static one.
+pub fn regenerate_args(shell: &str, kind: Option<Kind>) -> Vec<&str> {
+    let mut args = vec!["completion", shell];
+    if kind == Some(Kind::Static) {
+        args.push("--static");
+    }
+    args
+}
+
+fn last_line(script: &str) -> Option<&str> {
+    script.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim)
 }
 
 /// The command tree completions are generated from, and the same tree `alias set` checks a new
@@ -360,6 +386,18 @@ mod tests {
         assert!(!is_current("complete -F _gea gea\n"));
         assert!(!is_current("x\n# gea 0.0.1 dynamic completion\n"));
         assert!(is_current(&format!("x\n{}\n\n", marker(Kind::Static))));
+    }
+
+    /// Bug this prevents: a `--static` script someone chose replaced with the dynamic one by
+    /// `gea upgrade` or by the doctor's fix.
+    #[test]
+    fn a_scripts_kind_is_read_back_from_its_marker_whatever_version_wrote_it() {
+        assert_eq!(kind_of(&script(Shell::Bash, false)), Some(Kind::Static));
+        assert_eq!(kind_of(&script(Shell::Bash, true)), Some(Kind::Dynamic));
+        assert_eq!(kind_of("x\n# gea 0.0.1 static completion\n"), Some(Kind::Static));
+        assert_eq!(kind_of("complete -F _gea gea\n"), None);
+        assert_eq!(regenerate_args("zsh", Some(Kind::Static)), ["completion", "zsh", "--static"]);
+        assert_eq!(regenerate_args("zsh", None), ["completion", "zsh"]);
     }
 
     #[test]
