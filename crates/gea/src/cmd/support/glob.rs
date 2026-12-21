@@ -1,4 +1,5 @@
-//! Shell-style globs: `*`, `**`, `?`, `[a-z]`, `[!a-z]`, `{a,b}` and `\` escapes.
+//! Shell-style globs: `*`, `**`, `?`, `[a-z]`, `[!a-z]` (`[^a-z]` too, in a path), `{a,b}` and `\`
+//! escapes.
 //!
 //! Hand-written instead of the `globset` crate, which brought the whole `regex` engine into the
 //! release binary (about 400 KiB) for patterns this short. Two callers read globs two ways:
@@ -32,9 +33,12 @@ enum Token {
     Globstar,
     /// `**/`: nothing, or any run of whole directories (in a context, `**` then `/`).
     Dirs,
-    /// `[...]`: inclusive ranges, negated with `!` or `^`.
+    /// `[...]`: inclusive ranges, negated with `!`, or with `^` in a path only.
     Class {
         negated: bool,
+        /// It began with `^`, which negates it in a path; Gitea's gobwas glob negates only with
+        /// `!`, so in a context the `^` is one of its characters instead.
+        caret: bool,
         ranges: Vec<(char, char)>,
     },
 }
@@ -216,9 +220,10 @@ fn tokens(pattern: &str) -> Result<Vec<Token>, String> {
 
 /// The members between `[` and `]`.
 fn class(body: &[char]) -> Token {
-    let (negated, body) = match body.first() {
-        Some('!' | '^') => (true, &body[1..]),
-        _ => (false, body),
+    let (negated, caret, body) = match body.first() {
+        Some('!') => (true, false, &body[1..]),
+        Some('^') => (true, true, &body[1..]),
+        _ => (false, false, body),
     };
     // Each member with whether it was escaped: only an unescaped `-` makes a range, so `[a\-z]`
     // is the three characters `a`, `-` and `z`.
@@ -241,7 +246,7 @@ fn class(body: &[char]) -> Token {
             }
         }
     }
-    Token::Class { negated, ranges }
+    Token::Class { negated, caret, ranges }
 }
 
 /// The memoised walk of one token sequence over one text.
@@ -285,10 +290,15 @@ impl<'a> Matcher<'a> {
         match token {
             Token::Literal(c) => here == Some(*c) && self.at(t + 1, i + 1),
             Token::One => here.is_some_and(|c| self.crossable(c)) && self.at(t + 1, i + 1),
-            Token::Class { negated, ranges } => {
+            Token::Class { negated, caret, ranges } => {
                 let Some(c) = here else { return false };
-                let inside = ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c));
-                inside != *negated && self.crossable(c) && self.at(t + 1, i + 1)
+                let mut inside = ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c));
+                let mut negated = *negated;
+                if *caret && self.sep == Separator::None {
+                    // gobwas: `^` is a member, not a negation.
+                    (inside, negated) = (inside || c == '^', false);
+                }
+                inside != negated && self.crossable(c) && self.at(t + 1, i + 1)
             }
             Token::Star => {
                 // Zero characters, or one more and stay on the star.
@@ -310,6 +320,21 @@ impl<'a> Matcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `[^x]` negated in a required status context, though Gitea's gobwas
+    /// glob negates a class only with `!`; there `^` is one of the class's characters. In a path
+    /// (`pr diff --path`) both negate, as a shell's do.
+    #[test]
+    fn a_caret_negates_a_class_in_a_path_but_not_in_a_context() {
+        let g = Glob::new("ci/[^x]").unwrap();
+        assert!(g.matches("ci/x", Separator::None), "x is in the class");
+        assert!(g.matches("ci/^", Separator::None), "so is ^");
+        assert!(!g.matches("ci/y", Separator::None));
+        assert!(g.matches("ci/y", Separator::Slash), "negated in a path");
+        assert!(!g.matches("ci/x", Separator::Slash));
+        let bang = Glob::new("ci/[!x]").unwrap();
+        assert!(bang.matches("ci/y", Separator::None) && !bang.matches("ci/x", Separator::None));
+    }
 
     /// Bug this prevents: a `,` inside a class split the alternatives, so `{a[,]b,c}` became
     /// `a[`, `]b` and `c`. A class is one piece, its commas included.
