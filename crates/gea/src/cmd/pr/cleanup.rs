@@ -300,8 +300,9 @@ pub async fn frozen_head(api: &Api, slug: &RepoSlug, number: IssueIndex) -> Resu
         .await
     {
         Ok(refs) => refs,
-        // Gitea answers 404 when no ref matches.
-        Err(e) if e.is_not_found() => return Ok(None),
+        // Gitea answers 404 when no ref matches, which an unprobed request reads as the
+        // repository missing: both are "no ref", as at the other call sites.
+        Err(e) if e.is_not_found() || support::resolve::is_missing(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
     Ok(refs.into_iter().find(|r| r.r#ref == name).and_then(|r| r.object).map(|o| o.sha))
@@ -719,6 +720,28 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
+
+    /// Bug this prevents: a 404 for `refs/pull/N/head` that the client reads as the repository
+    /// missing (unprobed), not as the ref missing, failing `pr clean` and `pr close -d` instead
+    /// of meaning "no ref", as every other such call site reads it.
+    #[tokio::test]
+    async fn a_missing_frozen_ref_is_none_however_the_404_reads() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/them/proj/git/refs/pull/7/head",
+            Canned::json(404, r#"{"message":"Not Found"}"#),
+        );
+        let api = testing::api(Arc::new(fake));
+        let slug = RepoSlug::new("them", "proj");
+        assert_eq!(frozen_head(&api, &slug, IssueIndex::new(7)).await.unwrap(), None);
+    }
 
     fn found(head_repo: &str) -> common::Found {
         let repo = |full: &str| Repository { full_name: full.to_owned(), ..Repository::default() };
