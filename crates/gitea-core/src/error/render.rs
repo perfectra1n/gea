@@ -2114,33 +2114,45 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .to_string(),
             )),
 
-        InsecureRedirectRefused { from, to } => a
-            .fact("from", from)
-            .fact("to", to)
+        InsecureRedirectRefused { from, to, source } => {
             // `to` is a fact, never a suggestion: it came over a connection nobody verified, and
             // a `--host` naming it would send the user's token to whoever chose it.
-            .todo(Line::text(
-                "the server redirected this request to another host — usually object storage \
-                 or a CDN serving the file directly (Gitea's SERVE_DIRECT). With certificate \
-                 checks off (--insecure-skip-tls-verify, or the host's insecure setting) that \
-                 host cannot be verified, so the redirect is not followed and nothing was sent \
-                 there.",
-            ))
-            .todo(
-                Line::text(
-                    "1. trust the instance's CA certificate (the system trust store, or `gea \
-                     config set ca_file`) and turn the checks back on, so every host is verified",
-                )
-                .hang(3),
-            )
-            .todo(
-                Line::step(2, here(ctx, None, "api version", None))
-                    .and_text("  (check it connects with checks on)"),
-            )
-            .todo(Line::note(
+            let why = match source {
+                InsecureSource::Flag => "--insecure-skip-tls-verify",
+                InsecureSource::Setting { .. } => "the host's insecure setting",
+            };
+            let a = a.fact("from", from).fact("to", to).todo(Line::text(format!(
+                "the server redirected this request to another host — usually object storage or \
+                 a CDN serving the file directly (Gitea's SERVE_DIRECT). With certificate checks \
+                 off ({why}) that host cannot be verified, so the redirect is not followed and \
+                 nothing was sent there."
+            )));
+            let a = match source {
+                InsecureSource::Flag => a
+                    .todo(
+                        Line::text(
+                            "1. trust the instance's CA certificate (the system trust store, or \
+                             `gea config set ca_file`), so every host is verified",
+                        )
+                        .hang(3),
+                    )
+                    .todo(
+                        Line::step(2, here(ctx, None, "api version", None))
+                            .and_text("  (without the flag: check it connects with checks on)"),
+                    ),
+                InsecureSource::Setting { host } => a
+                    .todo(Line::text("trust the instance's CA instead, then turn the setting off:"))
+                    .todo(Line::step(
+                        1,
+                        command("config set ca_file /path/to/ca.pem", Some(host.as_str()), None),
+                    ))
+                    .todo(Line::step(2, command("config unset insecure", Some(host.as_str()), None))),
+            };
+            a.todo(Line::note(
                 "the redirect's address was not verified, so gea does not suggest it as a host. \
                  Use it only if whoever runs the instance confirms it is theirs.",
-            )),
+            ))
+        }
 
         RedirectRefused { reason: RedirectRefusal::TooMany { limit }, location } => a
             .fact("last to", location)
@@ -3797,6 +3809,7 @@ mod tests {
             InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+                source: InsecureSource::Flag,
             },
             RedirectRefused {
                 reason: RedirectRefusal::TooMany { limit: 10 },
@@ -5924,6 +5937,7 @@ mod tests {
             ErrorKind::InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+                source: InsecureSource::Flag,
             },
             RequestCtx::default(),
         );
@@ -5933,12 +5947,32 @@ mod tests {
         assert!(todo.contains("redirected"), "{out}");
     }
 
+    /// Bug this prevents: checks off because of the host's stored `insecure` setting, and the
+    /// advice speaking only of the flag, with a check step it said would run with checks on —
+    /// which, with the setting still stored, it would not.
+    #[test]
+    fn an_insecure_redirect_from_the_stored_setting_names_how_to_unset_it() {
+        let host: crate::config::HostKey = "git.example.org".parse().expect("a host");
+        let out = snap(
+            ErrorKind::InsecureRedirectRefused {
+                from: "https://git.example.org:443".into(),
+                to: "https://elsewhere.example:443".into(),
+                source: InsecureSource::Setting { host },
+            },
+            RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() },
+        );
+        assert!(out.contains("gea config unset insecure --host git.example.org"), "{out}");
+        assert!(!out.contains("with checks on"), "{out}");
+        assert!(!out.contains("--insecure-skip-tls-verify"), "{out}");
+    }
+
     #[test]
     fn snapshot_insecure_redirect_refused() {
         insta::assert_snapshot!(snap(
             ErrorKind::InsecureRedirectRefused {
                 from: "https://git.example.org:443".into(),
                 to: "https://elsewhere.example:443".into(),
+                source: InsecureSource::Flag,
             },
             RequestCtx::default()
         ));
