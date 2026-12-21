@@ -229,9 +229,12 @@ pub fn empty_note(term: &Term, what: &str) {
 /// `writeln!` with the result discarded rather than `eprintln!`: `eprintln!` *panics* when the
 /// write fails, so `gea issue list 2>&1 | head -1` would abort the process on `EPIPE` instead
 /// of printing a table. A note is advisory; failing to deliver it is not worth a crash.
+///
+/// [Made inert](crate::output::table::inert), as a human view is: a note often names something
+/// the server sent.
 pub fn note(term: &Term, message: &str) {
     if term.tty {
-        let _ = writeln!(std::io::stderr(), "{message}");
+        let _ = writeln!(std::io::stderr(), "{}", crate::output::table::inert(message));
     }
 }
 
@@ -248,9 +251,10 @@ pub fn note(term: &Term, message: &str) {
 /// and gating the only explanation on a TTY makes it a silent failure in precisely the situation
 /// where it matters.
 ///
-/// Same discarded `writeln!` as `note`, for the same reason: `eprintln!` panics on `EPIPE`.
+/// Same discarded `writeln!` as `note`, for the same reason: `eprintln!` panics on `EPIPE`; and
+/// made inert as a note is.
 pub fn warn(message: &str) {
-    let _ = writeln!(std::io::stderr(), "{message}");
+    let _ = writeln!(std::io::stderr(), "{}", crate::output::table::inert(message));
 }
 
 /// How a `gea` command printed in a hint or a retry reaches the instance and the identity this

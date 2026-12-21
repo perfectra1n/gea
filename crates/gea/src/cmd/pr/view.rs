@@ -9,6 +9,7 @@ use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::color::{paint, style_by_name};
+use crate::output::table::{defang_block, defang_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -89,7 +90,7 @@ fn render_comments(comments: &[gitea_model::Comment], term: &crate::output::Term
     }
     let mut out = String::new();
     for comment in comments {
-        let who = comment.user.as_ref().map(|u| u.login.clone()).unwrap_or_default();
+        let who = comment.user.as_ref().map(|u| defang_line(&u.login)).unwrap_or_default();
         let when = support::render::ago(comment.created_at.as_ref(), Blank::Empty);
         out.push('\n');
         out.push_str(&paint(term, bold, &who));
@@ -97,7 +98,7 @@ fn render_comments(comments: &[gitea_model::Comment], term: &crate::output::Term
         let id = format!("(comment {})", comment.id);
         let meta = if when.is_empty() { id } else { format!("{when} {id}") };
         out.push_str(&paint(term, dim, &format!(" • {meta}\n")));
-        for line in comment.body.lines() {
+        for line in defang_block(&comment.body).lines() {
             out.push_str(&format!("  {line}\n"));
         }
     }
@@ -129,6 +130,40 @@ mod tests {
             }),
             html_url: "https://git.example.org/them/proj/pulls/42".to_owned(),
             ..PullRequest::default()
+        }
+    }
+
+    /// **Security.** Bug this prevents: a title, a description, a name or a comment escaping
+    /// into the terminal as it was sent, so a pull request could retitle the window, clear the
+    /// screen or hide text. The description and comments keep their lines.
+    #[test]
+    fn server_text_reaches_the_terminal_defanged() {
+        let h = testing::HOSTILE;
+        let who = || Some(User { login: format!("eve{h}"), ..User::default() });
+        let hostile = PullRequest {
+            title: format!("title{h}"),
+            body: format!("first line\nsecond{h}"),
+            user: who(),
+            labels: vec![gitea_model::Label { name: format!("bug{h}"), ..Default::default() }],
+            assignees: vec![User { login: format!("bob{h}"), ..User::default() }],
+            milestone: Some(gitea_model::Milestone {
+                title: format!("1.0{h}"),
+                ..Default::default()
+            }),
+            html_url: format!("https://git.example.org/o/r/pulls/42{h}"),
+            ..pr()
+        };
+        let comment = Comment {
+            id: CommentId::new(7),
+            user: who(),
+            body: format!("one\ntwo{h}"),
+            ..Comment::default()
+        };
+        for term in [testing::plain_tty(), Term::piped()] {
+            let mut out = common::detail(&hostile, &term, true);
+            out.push_str(&render_comments(std::slice::from_ref(&comment), &term));
+            testing::assert_inert(&out);
+            assert!(out.contains("first line\n") && out.contains("one\n"), "{out}");
         }
     }
 

@@ -330,7 +330,7 @@ impl Emit {
             return self.json(value);
         }
         let text = human(&self.term);
-        self.write_bytes(text.as_bytes())
+        self.write_human(&text)
     }
 
     /// [`Emit::one`] for a view the command assembled itself as a [`Value`].
@@ -434,7 +434,7 @@ impl Emit {
     ) -> Result<()> {
         if !self.machine() {
             let line = human(&self.term);
-            return self.write_bytes(format!("{line}\n").as_bytes());
+            return self.write_human(&format!("{line}\n"));
         }
         let value = super::to_value(item)?;
         let header = if std::mem::replace(&mut self.streaming, true) {
@@ -457,10 +457,11 @@ impl Emit {
                 self.machine_flag
             )));
         }
-        self.write_bytes(format!("{text}\n").as_bytes())
+        self.write_human(&format!("{text}\n"))
     }
 
-    /// Text that is not a JSON document (job logs, a page's markdown), written **verbatim**.
+    /// Text that is not a JSON document (a page's markdown, a report), written **verbatim** into
+    /// a pipe or a file, and [made inert](output::table::inert) on a terminal.
     ///
     /// No newline is added: log text already ends with one, and a byte appended to a file
     /// someone redirected would corrupt a byte-for-byte comparison. Refused under machine
@@ -475,11 +476,39 @@ impl Emit {
         &mut self,
         render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<()> {
+        self.plain_text(true, render)
+    }
+
+    /// [`Emit::render_text`] for text the command has already made safe for the terminal in its
+    /// own way, because it lets the user ask for the escape sequences in it
+    /// (`--allow-escape-sequences` on a diff or a job log). Written as it is everywhere.
+    pub fn render_screened(
+        &mut self,
+        render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.plain_text(false, render)
+    }
+
+    /// [`Emit::render_screened`] for a string.
+    pub fn screened(&mut self, body: &str) -> Result<()> {
+        self.render_screened(|out| out.write_all(body.as_bytes()))
+    }
+
+    fn plain_text(
+        &mut self,
+        guard: bool,
+        render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<()> {
         if self.machine() {
             return Err(usage(format!(
                 "this command returns plain text, so {} has nothing to work on; drop it",
                 self.machine_flag
             )));
+        }
+        if guard && self.term.tty {
+            let mut text = Vec::new();
+            render(&mut text)?;
+            return self.write_human(&String::from_utf8_lossy(&text));
         }
         let mut dest = self.dest.borrow_mut();
         let out = open(&mut dest)?;
@@ -519,11 +548,14 @@ impl Emit {
     }
 
     fn write_table(&mut self, table: &Table) -> Result<()> {
-        let mut dest = self.dest.borrow_mut();
-        let mut out = open(&mut dest)?;
-        table.render(&mut out)?;
-        out.flush()?;
-        Ok(())
+        self.write_human(&table.render_to_string())
+    }
+
+    /// A human view, [made inert](output::table::inert): whatever server text a renderer let
+    /// through raw, nothing but what gea draws itself acts on the terminal (or on the `less -R`
+    /// a pipe leads to).
+    fn write_human(&mut self, text: &str) -> Result<()> {
+        self.write_bytes(output::table::inert(text).as_bytes())
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -965,6 +997,33 @@ mod tests {
         })
         .unwrap();
         assert!(buf.text().starts_with("Showing 2 entries\n"), "{}", buf.text());
+    }
+
+    /// **Security.** Bug this prevents: a renderer that forgot to defang server text letting
+    /// it reprogram the terminal. Every human view is made inert on its way out, a pipe
+    /// included (it may lead to `less -R`); text written verbatim stays verbatim in a pipe; and
+    /// text a command screened itself, for `--allow-escape-sequences`, is written as it is.
+    #[test]
+    fn human_output_is_made_inert_on_its_way_out() {
+        let hostile = "a\x1b]0;owned\x07b\n";
+        let inert = "a^[]0;owned^Gb\n";
+        let g = GlobalOpts::default();
+        let tty = Term { tty: true, width: 80, color: false, hyperlinks: false };
+        let run = |term: &Term, write: &dyn Fn(&mut Emit) -> Result<()>| {
+            let (mut e, buf) = ready(&g, FieldTable::Ignored, term);
+            write(&mut e).unwrap();
+            buf.text()
+        };
+        for term in [tty, Term::piped()] {
+            assert_eq!(run(&term, &|e| e.one_text(&json!({}), |_| hostile.to_owned())), inert);
+            assert_eq!(run(&term, &|e| e.line(hostile.trim_end())), inert);
+            assert_eq!(run(&term, &|e| e.record(&json!({}), |_| hostile.trim_end().into())), inert);
+            let table = run(&term, &|e| e.one(&json!({}), |t| _ = t.row([hostile.trim_end()])));
+            super::super::testing::assert_inert(&table);
+            assert_eq!(run(&term, &|e| e.screened(hostile)), hostile);
+        }
+        assert_eq!(run(&tty, &|e| e.text(hostile)), inert);
+        assert_eq!(run(&Term::piped(), &|e| e.text(hostile)), hostile);
     }
 
     /// Bug this prevents: printing the human table *and* the machine output, which is what

@@ -63,7 +63,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         support::empty_note(rt.term(), "changed files");
     }
     let drawn = *emit.term();
-    emit.text(&table(&files, &drawn, args.allow_escape_sequences))
+    emit.screened(&table(&files, &drawn, args.allow_escape_sequences))
 }
 
 /// How many files to list.

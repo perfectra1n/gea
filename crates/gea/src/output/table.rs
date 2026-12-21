@@ -286,9 +286,11 @@ pub fn defang_line(text: &str) -> String {
     escape(text, Keep::Nothing)
 }
 
-/// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message):
-/// control characters become caret notation, but `\t`, `\n` and `\r` survive, because a diff of
-/// a file containing tabs has to remain one, and none of the three can reprogram a terminal.
+/// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message, a
+/// description): control characters become caret notation, but `\t` and `\n` survive, and `\r`
+/// does as part of a `\r\n` line ending, because a diff of a file containing tabs has to remain
+/// one. A `\r` of its own does not: it returns the cursor to the start of the line, so what
+/// follows it overwrites what came before.
 pub fn defang_block(text: &str) -> String {
     escape(text, Keep::Layout)
 }
@@ -298,7 +300,7 @@ pub fn defang_block(text: &str) -> String {
 enum Keep {
     /// None: the text is one cell.
     Nothing,
-    /// `\t`, `\n`, `\r`: the text is a block with its own layout.
+    /// `\t`, `\n`, and `\r` before `\n`: the text is a block with its own layout.
     Layout,
 }
 
@@ -306,22 +308,88 @@ enum Keep {
 /// them (C0 and DEL as `^X`, the rest as `\u{..}`): visible, harmless, and reversible by eye.
 /// `keep` spares the layout characters of a block.
 fn escape(text: &str, keep: Keep) -> String {
-    let dangerous = |c: char| match (c, keep) {
-        ('\t' | '\n' | '\r', Keep::Layout) => false,
+    let dangerous = |c: char, next: Option<char>| match (c, keep) {
+        ('\t' | '\n', Keep::Layout) => false,
+        ('\r', Keep::Layout) => next != Some('\n'),
         (c, Keep::Layout | Keep::Nothing) => gitea_core::text::unprintable(c),
     };
-    if !text.chars().any(dangerous) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if dangerous(c) {
-            gitea_core::text::push_escaped(&mut out, c);
-        } else {
+    let mut chars = text.chars().peekable();
+    let mut out: Option<String> = None;
+    let mut at = 0;
+    while let Some(c) = chars.next() {
+        if dangerous(c, chars.peek().copied()) {
+            let out = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len() + 8);
+                s.push_str(&text[..at]);
+                s
+            });
+            gitea_core::text::push_escaped(out, c);
+        } else if let Some(out) = out.as_mut() {
             out.push(c);
         }
+        at += c.len_utf8();
     }
-    out
+    out.unwrap_or_else(|| text.to_owned())
+}
+
+/// Text on its way to a terminal, with every control that could reprogram it shown instead:
+/// the last line of defence behind [`defang_line`] and [`defang_block`], applied to everything
+/// a command's human view writes (see `cmd::support::Emit`).
+///
+/// What gea itself draws survives: an SGR sequence (`ESC [ … m`, colour and weight), an OSC 8
+/// hyperlink (`ESC ] 8 ; … ESC \`), and a block's layout, as [`defang_block`] keeps it. Any other
+/// escape sequence (a window title, the clipboard, a cursor move, a screen clear), any other
+/// control character, and the invisible bidi and separator characters are escaped, so server
+/// text a renderer forgot to defang still cannot act on the terminal. Server text is defanged
+/// where it is rendered as well, which is what keeps an SGR in it from colouring or hiding text.
+pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0; // `text[..copied]` is in `out` (or needed no change)
+    let mut i = 0;
+    let mut changed = false;
+    while i < text.len() {
+        let rest = &text[i..];
+        let Some(c) = rest.chars().next() else { break };
+        if c == '\x1b'
+            && let Some(len) = drawn_sequence(&bytes[i..])
+        {
+            i += len;
+            continue;
+        }
+        let next = rest[c.len_utf8()..].chars().next();
+        let keep = match c {
+            '\t' | '\n' => true,
+            '\r' => next == Some('\n'),
+            c => !gitea_core::text::unprintable(c),
+        };
+        if !keep {
+            out.push_str(&text[copied..i]);
+            gitea_core::text::push_escaped(&mut out, c);
+            copied = i + c.len_utf8();
+            changed = true;
+        }
+        i += c.len_utf8();
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// The length of the escape sequence `seq` starts with when it is one gea draws: an SGR
+/// (`ESC [`, digits, `;` and `:`, then `m`) or an OSC 8 hyperlink (`ESC ] 8 ;`, printable ASCII,
+/// then the `ESC \` terminator).
+fn drawn_sequence(seq: &[u8]) -> Option<usize> {
+    if let Some(params) = seq.strip_prefix(b"\x1b[") {
+        let n =
+            params.iter().take_while(|b| b.is_ascii_digit() || matches!(b, b';' | b':')).count();
+        return (params.get(n) == Some(&b'm')).then_some(2 + n + 1);
+    }
+    let body = seq.strip_prefix(b"\x1b]8;")?;
+    let n = body.iter().take_while(|b| (0x20..0x7f).contains(*b)).count();
+    body[n..].starts_with(b"\x1b\\").then_some(4 + n + 2)
 }
 
 #[cfg(test)]
@@ -334,10 +402,31 @@ mod tests {
         assert_eq!(super::defang_block("a\n\u{2066}b"), "a\n\\u{2066}b");
     }
 
-    /// A block keeps its layout (`\t`, `\n`) and loses the rest of the controls.
+    /// A block keeps its layout (`\t`, `\n`, `\r\n`) and loses the rest of the controls, a
+    /// `\r` that would overwrite its line included.
     #[test]
     fn a_block_keeps_its_layout() {
         assert_eq!(defang_block("a\tb\nc\x1b"), "a\tb\nc^[");
+        assert_eq!(defang_block("crlf\r\nfake\rreal\r"), "crlf\r\nfake^Mreal^M");
+        assert_eq!(defang_block("é\x1bü"), "é^[ü");
+    }
+
+    /// **Security.** Bug this prevents: server text a renderer forgot to defang reprogramming
+    /// the terminal from a human view. What gea draws itself (colour, a hyperlink, a block's
+    /// lines) survives the last line of defence; every other control is shown, not obeyed.
+    #[test]
+    fn only_what_gea_draws_reaches_the_terminal() {
+        let drawn = "\x1b[1mbold\x1b[0m \x1b[38;5;196mred\x1b[0m \
+                     \x1b]8;;https://git.example.org/o/r\x1b\\link\x1b]8;;\x1b\\\r\n\ttab\n";
+        assert!(matches!(inert(drawn), std::borrow::Cow::Borrowed(_)), "{:?}", inert(drawn));
+        assert_eq!(
+            inert("t\x1b]0;owned\x07\x1b[2J\x1b[1Aé\u{202e}x\rover\x1b"),
+            "t^[]0;owned^G^[[2J^[[1Aé\\u{202e}x^Mover^["
+        );
+        // A hyperlink whose target holds a control is not one gea drew.
+        assert_eq!(inert("\x1b]8;;a\x07b\x1b\\"), "^[]8;;a^Gb^[\\");
+        // Nor is a title or clipboard OSC dressed with a ST terminator.
+        assert_eq!(inert("\x1b]52;c;eA==\x1b\\"), "^[]52;c;eA==^[\\");
     }
 
     use super::*;

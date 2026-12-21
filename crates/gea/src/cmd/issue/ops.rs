@@ -29,6 +29,7 @@ use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
 use crate::cmd::conversation;
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -693,15 +694,17 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
 /// `issue view`'s human form, with the comments when `-c` asked for them.
 fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comment]>) -> String {
     let mut text = String::new();
-    text.push_str(&format!("{} #{}\n", issue.title, issue.number));
+    text.push_str(&format!("{} #{}\n", defang_line(&issue.title), issue.number));
     // Assembled as facts and joined, so a server that omits `created_at` yields
     // "open • opened by alice • 1 comment" rather than "opened —".
     let mut facts = Vec::from([issue.state.to_string()]);
     facts.push(match (&issue.user, issue.created_at.filter(|t| !t.is_unset())) {
-        (Some(u), Some(t)) => {
-            format!("opened by {} {}", u.login, support::render::ago(Some(&t), Blank::EmDash))
-        }
-        (Some(u), None) => format!("opened by {}", u.login),
+        (Some(u), Some(t)) => format!(
+            "opened by {} {}",
+            defang_line(&u.login),
+            support::render::ago(Some(&t), Blank::EmDash)
+        ),
+        (Some(u), None) => format!("opened by {}", defang_line(&u.login)),
         (None, Some(t)) => format!("opened {}", support::render::ago(Some(&t), Blank::EmDash)),
         (None, None) => "opened".to_owned(),
     });
@@ -713,10 +716,10 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         text.push_str(&format!("Labels: {}\n", labels.join(", ")));
     }
     if let Some(m) = &issue.milestone {
-        text.push_str(&format!("Milestone: {}\n", m.title));
+        text.push_str(&format!("Milestone: {}\n", defang_line(&m.title)));
     }
     if !issue.assignees.is_empty() {
-        let who: Vec<&str> = issue.assignees.iter().map(|u| u.login.as_str()).collect();
+        let who: Vec<String> = issue.assignees.iter().map(|u| defang_line(&u.login)).collect();
         text.push_str(&format!("Assignees: {}\n", who.join(", ")));
     }
     if let Some(due) = issue.due_date.filter(|t| !t.is_unset()) {
@@ -736,7 +739,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         for c in comments {
             text.push_str(&format!(
                 "\n─── {} commented {} (comment {})\n",
-                c.user.as_ref().map(|u| u.login.as_str()).unwrap_or("someone"),
+                c.user.as_ref().map_or_else(|| "someone".to_owned(), |u| defang_line(&u.login)),
                 support::render::ago(c.created_at.as_ref(), Blank::EmDash),
                 c.id
             ));
@@ -747,7 +750,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         }
     }
 
-    text.push_str(&format!("\n{}\n", issue.html_url));
+    text.push_str(&format!("\n{}\n", defang_line(&issue.html_url)));
     text
 }
 
@@ -840,12 +843,14 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     )
     .await?;
     plan.confirm(a.yes, |issue| {
-        format!("Delete issue #{} ({}) from {slug}", issue.number, issue.title)
+        format!("Delete issue #{} ({}) from {slug}", issue.number, defang_line(&issue.title))
     })?;
     let emit = &mut cx.emit;
     plan.run(async |issue| {
         api.issue().delete(&slug.owner, &slug.name, issue.number.get()).await?;
-        emit.one_text(&issue, |_| format!("Deleted issue #{} ({})\n", issue.number, issue.title))
+        emit.one_text(&issue, |_| {
+            format!("Deleted issue #{} ({})\n", issue.number, defang_line(&issue.title))
+        })
     })
     .await
 }
@@ -1196,7 +1201,7 @@ async fn depends_list(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 
 fn push_dependencies(table: &mut Table, direction: &str, issues: &[Issue]) {
     for issue in issues {
-        table.row([
+        table.text_row([
             direction.to_owned(),
             format!("#{}", issue.number),
             issue.state.to_string(),
@@ -1215,7 +1220,12 @@ fn emit_issue(cx: &mut Cx, issue: &Issue, verb: &str) -> Result<()> {
 
 /// What a mutating verb prints for a person: what happened, and the URL to look at.
 fn issue_line(issue: &Issue, verb: &str) -> String {
-    format!("{verb} issue #{} ({})\n{}\n", issue.number, issue.title, issue.html_url)
+    format!(
+        "{verb} issue #{} ({})\n{}\n",
+        issue.number,
+        defang_line(&issue.title),
+        defang_line(&issue.html_url)
+    )
 }
 
 #[cfg(test)]
@@ -1288,6 +1298,40 @@ mod tests {
             ago(2),
             ago(1)
         )
+    }
+
+    /// **Security.** Bug this prevents: an issue's title, body, names, labels or comments
+    /// escaping into the terminal as the server sent them, so an issue could retitle the window,
+    /// clear the screen or hide text. The body and comments keep their lines; so do the one-line
+    /// reports of what a verb did.
+    #[test]
+    fn server_text_reaches_the_terminal_defanged() {
+        let h = testing::HOSTILE;
+        let who = || Some(gitea_model::User { login: format!("eve{h}"), ..Default::default() });
+        let issue = Issue {
+            number: IssueIndex::new(42),
+            title: format!("title{h}"),
+            body: format!("first line\nsecond{h}"),
+            user: who(),
+            labels: vec![gitea_model::Label { name: format!("bug{h}"), ..Default::default() }],
+            assignees: vec![gitea_model::User { login: format!("bob{h}"), ..Default::default() }],
+            milestone: Some(gitea_model::Milestone {
+                title: format!("1.0{h}"),
+                ..Default::default()
+            }),
+            html_url: format!("https://git.example.org/o/r/issues/42{h}"),
+            ..Issue::default()
+        };
+        let comment = Comment { user: who(), body: format!("one\ntwo{h}"), ..Comment::default() };
+        for term in [testing::plain_tty(), Term::piped()] {
+            let out = view_text(&term, &issue, Some(std::slice::from_ref(&comment)));
+            testing::assert_inert(&out);
+            assert!(out.contains("first line\n") && out.contains("one\n"), "{out}");
+        }
+        testing::assert_inert(&issue_line(&issue, "Created"));
+        let mut table = Table::new(&Term::piped());
+        push_dependencies(&mut table, "blocks", std::slice::from_ref(&issue));
+        testing::assert_inert(&table.render_to_string());
     }
 
     #[tokio::test]

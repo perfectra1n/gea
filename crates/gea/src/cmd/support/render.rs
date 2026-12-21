@@ -133,8 +133,10 @@ pub fn label_chip(term: &Term, label: &Label) -> String {
 }
 
 /// [`label_chip`] for a label that is not a [`Label`] (a label set's template): `name` painted in
-/// `color` on a colour terminal, plain otherwise.
+/// `color` on a colour terminal, plain otherwise, and [defanged](crate::output::table::defang_line)
+/// either way.
 pub fn chip(term: &Term, name: &str, color: &str) -> String {
+    let name = &crate::output::table::defang_line(name);
     match (term.color, color.parse::<HexColor>()) {
         (true, Ok(color)) => {
             let (r, g, b) = color.rgb();
@@ -152,11 +154,15 @@ pub fn chip(term: &Term, name: &str, color: &str) -> String {
 /// subset is small. Headings become bold, list bullets become `•`, fenced code is indented and
 /// dimmed, and inline emphasis markers are dropped. Everything else is passed through
 /// verbatim, because mangling text nobody asked to be reformatted is worse than leaving a `*`
-/// on screen. When output is not a terminal the text is returned unchanged — a piped body must
-/// stay byte-identical to what the server holds.
+/// on screen. When output is not a terminal the text is otherwise returned unchanged.
+///
+/// Either way it is [defanged](crate::output::table::defang_block) first: a body is any user's
+/// text, and its lines survive but its escape sequences and other controls do not. `--json`
+/// is how to read the body exactly as the server holds it.
 pub fn markdown(term: &Term, text: &str) -> String {
+    let text = crate::output::table::defang_block(text);
     if !term.tty {
-        return text.to_owned();
+        return text;
     }
     let bold = anstyle::Style::new().bold();
     let dim = anstyle::Style::new().dimmed();

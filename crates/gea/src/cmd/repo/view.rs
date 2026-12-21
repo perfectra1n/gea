@@ -15,8 +15,9 @@ use gitea_model::Repository;
 use crate::args::RepoArg;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
+use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
-use crate::output::{Term, table::Table};
+use crate::output::table::{Table, defang_block, defang_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -152,37 +153,37 @@ pub(crate) fn render(repo: &Repository, readme: Option<&str>, term: &Term) -> St
     let dim = style_by_name("gray").unwrap_or_default();
     let mut out = String::new();
 
-    out.push_str(&paint(term, bold, &repo.full_name));
+    out.push_str(&paint(term, bold, &defang_line(&repo.full_name)));
     let tags = tags(repo);
     if !tags.is_empty() {
         out.push_str(&paint(term, dim, &format!("  ({})", tags.join(", "))));
     }
     out.push('\n');
     if !repo.description.is_empty() {
-        out.push_str(&repo.description);
+        out.push_str(&defang_line(&repo.description));
         out.push('\n');
     }
 
     // A small table rather than hand-aligned text, so it lines up with every other `gea` view
     // and uses the one width algorithm.
     let mut facts = Table::new(term);
-    facts.row(["default branch", &repo.default_branch]);
+    facts.text_row(["default branch", &repo.default_branch]);
     if !repo.language.is_empty() {
-        facts.row(["language", &repo.language]);
+        facts.text_row(["language", &repo.language]);
     }
-    facts.row(["stars", &repo.stars_count.to_string()]);
-    facts.row(["forks", &repo.forks_count.to_string()]);
+    facts.text_row(["stars", &repo.stars_count.to_string()]);
+    facts.text_row(["forks", &repo.forks_count.to_string()]);
     if repo.has_issues {
-        facts.row(["open issues", &repo.open_issues_count.to_string()]);
+        facts.text_row(["open issues", &repo.open_issues_count.to_string()]);
     }
     if repo.has_pull_requests {
-        facts.row(["open pull requests", &repo.open_pr_counter.to_string()]);
+        facts.text_row(["open pull requests", &repo.open_pr_counter.to_string()]);
     }
     if !repo.website.is_empty() {
-        facts.row(["website", &repo.website]);
+        facts.text_row(["website", &repo.website]);
     }
     if !repo.topics.is_empty() {
-        facts.row(["topics", &repo.topics.join(", ")]);
+        facts.text_row(["topics", &repo.topics.join(", ")]);
     }
     out.push('\n');
     out.push_str(&facts.render_to_string());
@@ -202,7 +203,7 @@ pub(crate) fn render(repo: &Repository, readme: Option<&str>, term: &Term) -> St
     out.push_str(&paint(
         term,
         dim,
-        &format!("\nView this repository on the web: {}\n", repo.html_url),
+        &format!("\nView this repository on the web: {}\n", defang_line(&repo.html_url)),
     ));
     out
 }
@@ -238,12 +239,15 @@ fn tags(repo: &Repository) -> Vec<String> {
 /// The rules it *does* implement are chosen so that no *line* can be lost: nothing is reflowed,
 /// nothing is truncated, and no line is dropped. They are still transformations, though —
 /// indentation is added and paired markers are removed, and markdown is whitespace-sensitive — so
-/// they run **only on a terminal**. Piped, the text is returned byte-identical, because piped
-/// output is this tool's machine channel: `gea repo view > README.md` must write the README the
-/// server holds, not a two-space-indented copy of it with the fences filed off.
+/// they run **only on a terminal**. Piped, the text is returned as the server holds it, not a
+/// two-space-indented copy of it with the fences filed off.
+///
+/// Either way the README is [defanged](crate::output::table::defang_block): its lines survive,
+/// its escape sequences and other controls do not.
 fn markdown(text: &str, term: &Term) -> String {
+    let text = defang_block(text);
     if !term.tty {
-        return text.to_owned();
+        return text;
     }
     let bold = style_by_name("bold").unwrap_or_default();
     let dim = style_by_name("gray").unwrap_or_default();
@@ -352,6 +356,31 @@ mod tests {
             html_url: "https://git.example.org/them/proj".to_owned(),
             ..Repository::default()
         }
+    }
+
+    /// **Security.** Bug this prevents: a repository's name, description, website, topics or
+    /// README escaping into the terminal as the server sent them, so a repository could retitle
+    /// the window, clear the screen or hide text. The README keeps its lines.
+    #[test]
+    fn server_text_reaches_the_terminal_defanged() {
+        let h = testing::HOSTILE;
+        let hostile = Repository {
+            full_name: format!("them/proj{h}"),
+            description: format!("desc{h}"),
+            default_branch: format!("main{h}"),
+            language: format!("Rust{h}"),
+            website: format!("https://example.org{h}"),
+            topics: vec![format!("cli{h}")],
+            html_url: format!("https://git.example.org/them/proj{h}"),
+            ..repo()
+        };
+        let readme = format!("# Title{h}\n\nfirst line\nsecond{h}\n");
+        for term in [testing::plain_tty(), Term::piped()] {
+            let out = render(&hostile, Some(&readme), &term);
+            testing::assert_inert(&out);
+        }
+        let out = render(&hostile, Some(&readme), &testing::plain_tty());
+        assert!(out.contains("first line\n"), "{out}");
     }
 
     #[test]
