@@ -65,18 +65,27 @@ pub struct LocalRow {
     pub checks: Option<&'static str>,
 }
 
-/// [`rows`]: the rows, and a note for each open pull request whose checks could not be read.
+/// [`rows`]: the rows, a note for each open pull request whose checks could not be read, and how
+/// many local branches there are in all (more than the rows when a limit left some out).
 pub struct Listed {
     pub rows: Vec<LocalRow>,
     pub notes: Vec<String>,
+    pub total: usize,
 }
 
-/// The rows for this clone's branches in `slug`, at most `limit` of them.
+/// The rows for this clone's branches in `slug`: every one, or at most `limit` (`-L`) of them.
 ///
 /// A pull request whose checks cannot be read keeps its row, with the checks unknown (`None`)
 /// and a note saying why, rather than failing the whole list.
-pub async fn rows(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, limit: usize) -> Result<Listed> {
+pub async fn rows(
+    git: &dyn GitCtx,
+    api: &Api,
+    slug: &RepoSlug,
+    limit: Option<usize>,
+) -> Result<Listed> {
     let branches = git.local_branches()?;
+    let total = branches.len();
+    let limit = limit.unwrap_or(total);
     let current = git.current_branch().ok().flatten();
     let prs = pull_requests(api, slug).await?;
     let mut rows: Vec<LocalRow> = branches
@@ -110,7 +119,7 @@ pub async fn rows(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, limit: usize) ->
             None
         });
     }
-    Ok(Listed { rows, notes })
+    Ok(Listed { rows, notes, total })
 }
 
 /// The open pull requests, then the most recently closed ones.
@@ -247,7 +256,7 @@ mod tests {
 
     async fn listed() -> Vec<LocalRow> {
         let api = testing::api(server());
-        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), 30).await.unwrap();
+        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         assert!(listed.notes.is_empty(), "{:?}", listed.notes);
         listed.rows
     }
@@ -267,7 +276,7 @@ mod tests {
         ));
         // `feature`'s status route is not answered: the read fails.
         let api = testing::api(fake);
-        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), 30).await.unwrap();
+        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let checks: Vec<_> = listed.rows.iter().map(|r| (r.branch.as_str(), r.checks)).collect();
         assert_eq!(
             checks,
@@ -340,7 +349,7 @@ mod tests {
                 Some("origin"),
             );
         let api = testing::api(fake);
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), 30).await.unwrap();
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let numbers: Vec<_> = listed.rows.iter().map(|r| (r.branch.as_str(), r.number)).collect();
         assert_eq!(numbers, [("main", None), ("develop", Some(10))]);
     }
@@ -390,6 +399,49 @@ mod tests {
 
     fn git_in_o_r() -> FakeGit {
         git().with_remote("origin", "https://forge.test/o/r.git")
+    }
+
+    /// A clone with 35 branches, none with a pull request.
+    fn many_branches() -> FakeGit {
+        (0..35).fold(git_in_o_r(), |g, i| {
+            g.with_local_branch(&format!("b{i:02}"), &format!("{i:040}"), None)
+        })
+    }
+
+    /// Bug this prevents: `pr list --local` silently stopping at 30 branches, the default limit
+    /// of a server list, though every branch is already here. All of them are listed unless `-L`
+    /// is given; with `-L` the rest are counted, for the "Showing N of M" banner.
+    #[test]
+    fn every_local_branch_is_listed_unless_limited() {
+        let (result, out) = testing::run_captured(
+            &["pr", "list", "--local", "--json", "branch"],
+            server(),
+            many_branches,
+        );
+        result.unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(rows.as_array().map(Vec::len), Some(39), "the 4 of git() and 35 more");
+
+        let (result, out) = testing::run_captured(
+            &["pr", "list", "--local", "-L", "5", "--json", "branch"],
+            server(),
+            many_branches,
+        );
+        result.unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(rows.as_array().map(Vec::len), Some(5));
+    }
+
+    #[tokio::test]
+    async fn a_limit_counts_what_it_left_out() {
+        let api = testing::api(server());
+        let listed = rows(&many_branches(), &api, &RepoSlug::new("o", "r"), Some(5)).await.unwrap();
+        assert_eq!((listed.rows.len(), listed.total), (5, 39));
+        assert_eq!(
+            crate::cmd::support::page::truncation_banner(5, Some(listed.total), "local branches")
+                .as_deref(),
+            Some("Showing 5 of 39 local branches")
+        );
     }
 
     /// After a fast-forward merge `main`'s tip is the merged pull request's head; `main` is

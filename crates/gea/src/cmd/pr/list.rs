@@ -166,10 +166,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return support::Interact::of(rt).open(&url);
     }
 
-    let window = support::Window::new(args.limit, globals);
     if args.local {
-        return local(rt, &api, &slug, window.reach(), emit).await;
+        // Every branch is here already: all of them, unless `-L` (or `--limit`) says otherwise.
+        return local(rt, &api, &slug, args.limit.or(globals.limit), emit).await;
     }
+    let window = support::Window::new(args.limit, globals);
     let prs = fetch(&api, &slug, args, window).await?;
 
     if emit.machine() {
@@ -202,10 +203,10 @@ async fn local(
     rt: &Runtime,
     api: &Api,
     slug: &RepoSlug,
-    limit: usize,
+    limit: Option<usize>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let super::local::Listed { rows, notes } =
+    let super::local::Listed { rows, notes, total } =
         super::local::rows(rt.git(), api, slug, limit).await?;
     for note in &notes {
         support::note(rt.term(), note);
@@ -216,7 +217,14 @@ async fn local(
     if rows.is_empty() {
         support::note(rt.term(), "this clone has no local branches");
     }
-    emit.text(&super::local::table(&rows, rt.term()))
+    emit.text(&super::local::table(&rows, rt.term()))?;
+    // Only a limit leaves branches out, and then it says how many.
+    if let Some(banner) =
+        support::page::truncation_banner(rows.len(), Some(total), "local branches")
+    {
+        support::note(rt.term(), &banner);
+    }
+    Ok(())
 }
 
 async fn fetch(
