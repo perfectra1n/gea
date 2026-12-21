@@ -78,6 +78,9 @@ pub struct Runtime {
     /// Why [`locate`] chose `host`.
     source: HostSource,
     login: Option<String>,
+    /// `host`, when the user typed it with `--host`: the host their own environment token and
+    /// web session follow (see `EnvStore::typed_host`).
+    typed_host: Option<HostKey>,
     /// What the credential the client sends is, and where it came from; never its value.
     credential: CredentialState,
     client: Client,
@@ -483,6 +486,7 @@ impl Runtime {
             host,
             source,
             login,
+            typed_host: typed,
             credential,
             client,
             term,
@@ -701,7 +705,8 @@ impl Runtime {
         };
         let mut creds = gitea_core::config::Credentials::new(SYS_ENV)
             .with_preference(self.config.credential_store(Some(self.host.as_str())))
-            .record_store(crate::session::withholding_log().is_none());
+            .record_store(crate::session::withholding_log().is_none())
+            .typed_host(self.typed_host.clone());
         let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
         for kind in creds.take_warnings() {
             exit::warn(&Error::new(kind), exit::color());
@@ -1560,6 +1565,7 @@ pub mod testing {
             host,
             source: HostSource::Active,
             login: Some("tester".to_owned()),
+            typed_host: None,
             credential,
             warnings: kept,
             client,

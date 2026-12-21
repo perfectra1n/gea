@@ -658,6 +658,35 @@ fn a_git_with_no_terminal_dies_with_an_interrupted_gea() {
     assert!(!survived, "git {git} outlived the gea that started it");
 }
 
+/// Bug this prevents: `GEA_WEB_SESSION` held back from a host typed with `--host`, though the
+/// user's own `GEA_TOKEN` follows it there: the web session was read without the typed host, so
+/// a last-resort `GITEA_SERVER_URL` vetoed it.
+#[test]
+fn the_users_web_session_follows_an_explicit_host() {
+    let (other, seen) = recording_host();
+    let dir = tmp();
+    saved_active_host(
+        dir.path(),
+        &other,
+        "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n",
+    );
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"Rem3mberXyz","remember_expires_at":"2099-01-01T00:00:00Z","session":"S3ssionXyz"}"#;
+    let _ = cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GEA_WEB_SESSION", session)
+        .args(["--host", other.as_str(), "web", "GET", "user/settings", "--no-retry"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("runs");
+    let heads = seen.lock().unwrap();
+    assert!(
+        heads.iter().any(|h| h.contains("S3ssionXyz") || h.contains("Rem3mberXyz")),
+        "the session did not reach the typed host: {heads:?}"
+    );
+}
+
 /// Bug this prevents: the credential helper giving git an environment token for a host the
 /// environment never named, or for a login it was never asked for. git runs the helper for any
 /// host it is configured for, so it answers with the environment's token only for the instance
