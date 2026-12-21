@@ -145,27 +145,38 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
 /// said as such: the {what} would remove them.
 pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
     moved.map_err(|err| {
-        let (paths, does, which) = match (
-            gitea_core::context::git::in_the_way(&err),
-            gitea_core::context::git::removed_in_the_way(&err),
-        ) {
-            (Some(paths), _) => (paths, "overwrite", "untracked or ignored"),
-            (None, Some(paths)) => (paths, "remove", "untracked"),
-            (None, None) => return err,
-        };
-        const SHOWN: usize = 5;
-        let mut list: Vec<String> = paths.iter().take(SHOWN).map(|p| defang_line(p)).collect();
-        if paths.len() > SHOWN {
-            list.push(format!("and {} more", paths.len() - SHOWN));
+        // git names each kind under its own line, and may refuse for both at once.
+        let kinds = [
+            (gitea_core::context::git::in_the_way(&err), "overwrite", "untracked or ignored"),
+            (gitea_core::context::git::removed_in_the_way(&err), "remove", "untracked"),
+        ];
+        let refused: Vec<(Vec<String>, &str, &str)> = kinds
+            .into_iter()
+            .filter_map(|(paths, does, which)| Some((paths?, does, which)))
+            .collect();
+        if refused.is_empty() {
+            return err;
         }
-        let (s, them) = if paths.len() == 1 { ("", "it") } else { ("s", "them") };
+        let said: Vec<String> =
+            refused.iter().map(|(paths, does, which)| refused_as(paths, does, which)).collect();
+        let one = refused.iter().map(|(paths, ..)| paths.len()).sum::<usize>() == 1;
+        let them = if one { "it" } else { "them" };
         super::usage(format!(
-            "the {what} would {does} {} {which} file{s} you have locally: {}; move {them} aside \
-             (or delete {them}), then run the command again",
-            paths.len(),
-            list.join(", ")
+            "the {what} would {}; move {them} aside (or delete {them}), then run the command again",
+            said.join(", and ")
         ))
     })
+}
+
+/// "overwrite 2 untracked or ignored files you have locally: a, b", at most five named.
+fn refused_as(paths: &[String], does: &str, which: &str) -> String {
+    const SHOWN: usize = 5;
+    let mut list: Vec<String> = paths.iter().take(SHOWN).map(|p| defang_line(p)).collect();
+    if paths.len() > SHOWN {
+        list.push(format!("and {} more", paths.len() - SHOWN));
+    }
+    let s = if paths.len() == 1 { "" } else { "s" };
+    format!("{does} {} {which} file{s} you have locally: {}", paths.len(), list.join(", "))
 }
 
 #[cfg(test)]
@@ -247,6 +258,27 @@ mod tests {
             said.contains("would remove 1 untracked file") && said.contains("old/file"),
             "{said}"
         );
+    }
+
+    /// Bug this prevents: git refusing over files it would overwrite *and* files it would
+    /// remove, said as the first kind alone, so moving those aside met the second refusal.
+    /// Both kinds are named in one message.
+    #[test]
+    fn files_git_would_overwrite_and_remove_are_both_said() {
+        let err = gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
+            command: "git checkout x".to_owned(),
+            stderr: "error: The following untracked working tree files would be overwritten by \
+                     checkout:\n\tlocal.toml\nPlease move or remove them before you switch \
+                     branches.\nerror: The following untracked working tree files would be \
+                     removed by checkout:\n\told/file\nPlease move or remove them before you \
+                     switch branches.\nAborting"
+                .to_owned(),
+            status: Some(1),
+        });
+        let said = in_the_way::<()>(Err(err), "checkout").unwrap_err().to_string();
+        assert!(said.contains("would overwrite 1 untracked or ignored file"), "{said}");
+        assert!(said.contains("local.toml") && said.contains("old/file"), "{said}");
+        assert!(said.contains("remove 1 untracked file"), "{said}");
     }
 
     /// Bug this prevents: a hint naming a branch, a remote or a path pasted into `git …` as typed,
