@@ -658,16 +658,12 @@ pub enum FastForward {
 }
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
-/// (`ls-remote`) is fetched, then merged `--ff-only` (which leaves ignored files alone) by its
-/// id. Not `<remote>/<base>`, which a single-branch clone or a narrowed fetch refspec never
-/// updates, nor `FETCH_HEAD`, which a dry run's fetch does not write. The caller says how it
-/// went.
+/// ([`support::fetch_remote_tip`]), merged `--ff-only` (which leaves ignored files alone) by its
+/// id. The caller says how it went.
 pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
-    let refname = format!("refs/heads/{base}");
-    let Ok(Some(tip)) = git.ls_remote_ref(remote, &refname) else { return FastForward::Failed };
-    if git.fetch(&FetchSpec::new(remote).with_refspec(refname).quiet()).is_err() {
+    let Ok(Some(tip)) = support::fetch_remote_tip(git, remote, base, true) else {
         return FastForward::Failed;
-    }
+    };
     match git.merge_ff_only(&tip) {
         Ok(true) => FastForward::Done,
         Ok(false) => FastForward::Failed,
