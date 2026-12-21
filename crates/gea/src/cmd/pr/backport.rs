@@ -1209,6 +1209,11 @@ pub fn landed_commits(
         merge_base
     };
     let pulled = authored(git, &["--no-merges", &format!("{merge_base}..{head}")])?;
+    // A fast-forward lands the head itself: the pull request's own commits, merges left out, are
+    // what landed, whatever the head is (a `git merge main` on top included).
+    if merge == head && !pulled.is_empty() && pulled.iter().all(|(commit, _)| commit != merge) {
+        return Ok(pulled.into_iter().map(|(commit, _)| commit).collect());
+    }
     if pulled.len() < 2 {
         return just_merge();
     }
@@ -1332,6 +1337,18 @@ mod tests {
         assert_eq!(landed_commits(&bare, "S", "", "H").unwrap(), ["S"]);
     }
 
+    /// Bug this prevents: a fast-forward of `c1` then `git merge main` (the head, a merge
+    /// commit, is what landed) refused as "a merge commit", though it is plain which commit the
+    /// pull request brought: `c1`. A fast-forward lands the head itself, so its commits are the
+    /// pull request's own, merges left out.
+    #[test]
+    fn a_fast_forward_whose_head_merged_the_base_picks_its_one_commit() {
+        let git = FakeGit::repo()
+            .with_response(out("M c1 main")) // M = git merge main, the head itself
+            .with_response(out("commit c1\nal 1 one")); // what the pull request brought
+        assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1"]);
+    }
+
     /// Bug this prevents: a pull request whose merge base Gitea did not report backported as
     /// the commit that landed alone, though it may have been several. The base is found with
     /// `git merge-base` (the landed commit's parent against the head); failing that, only a
@@ -1384,10 +1401,9 @@ mod tests {
     /// where the only answer left would be the merge commit itself, the backport is refused.
     #[test]
     fn a_merge_commit_is_never_the_pick() {
-        // The head is a merge of the base, fast-forwarded, with no other commit to match.
-        let git = FakeGit::repo()
-            .with_response(out("M c1 main"))
-            .with_response(out("commit M\nal 1 merge main"));
+        // The head is a merge of the base, fast-forwarded, and the pull request brought no
+        // commit of its own beside it.
+        let git = FakeGit::repo().with_response(out("M c1 main")).with_response(out(""));
         let e = landed_commits(&git, "M", "B", "M").expect_err("only a merge commit");
         assert!(e.to_string().contains("merge commit"), "{e}");
         // No merge base to compare with, and a merge commit: refused too.
