@@ -133,15 +133,11 @@ async fn tidy(
                     FastForward::Failed => format!(
                         "switched to {base}; it could not be fast-forwarded, so `git pull` it"
                     ),
-                    FastForward::InTheWay(paths) => format!(
-                        "switched to {base}; fast-forwarding it would overwrite untracked or \
-                         ignored files ({}), so move them aside and `git pull` it",
-                        paths.join(", ")
-                    ),
-                    FastForward::WouldRemove(paths) => format!(
-                        "switched to {base}; fast-forwarding it would remove untracked files \
-                         ({}), so move them aside and `git pull` it",
-                        paths.join(", ")
+                    FastForward::InTheWay(blocked) => format!(
+                        "switched to {base}; fast-forwarding it would {}, so move {} aside and \
+                         `git pull` it",
+                        blocked.said(),
+                        blocked.them()
                     ),
                 };
                 support::note(term, &defang_line(&said));
@@ -285,21 +281,13 @@ fn kept(branch: &str, why: &KeptBecause, n: i64, remote: Option<&str>) -> Error 
                 defang_line(said)
             ),
         ),
-        KeptBecause::InTheWay(paths) => (
+        KeptBecause::InTheWay(blocked) => (
             "checked out",
             format!(
-                "{branch} is checked out and switching to the base branch would overwrite \
-                 untracked or ignored files ({}), so nothing was deleted; move them aside and run \
-                 again",
-                defang_line(&paths.join(", "))
-            ),
-        ),
-        KeptBecause::WouldRemove(paths) => (
-            "checked out",
-            format!(
-                "{branch} is checked out and switching to the base branch would remove untracked \
-                 files ({}), so nothing was deleted; move them aside and run again",
-                defang_line(&paths.join(", "))
+                "{branch} is checked out and switching to the base branch would {}, so nothing \
+                 was deleted; move {} aside and run again",
+                blocked.said(),
+                blocked.them()
             ),
         ),
         KeptBecause::BaseElsewhere { base, path } => (
@@ -326,6 +314,7 @@ fn kept(branch: &str, why: &KeptBecause, n: i64, remote: Option<&str>) -> Error 
 
 #[cfg(test)]
 mod tests {
+    use crate::cmd::support::tree_moves::Blocked;
     use std::sync::Arc;
 
     use gitea_core::context::git::FakeGit;
@@ -674,9 +663,40 @@ mod tests {
         let fake = server();
         let e = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
         let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
-        assert!(said.contains("would remove untracked files (notes/draft.md)"), "{said}");
+        assert!(
+            said.contains("remove 1 untracked file you have locally: notes/draft.md"),
+            "{said}"
+        );
         assert!(!deleted(&git, "topic"));
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// Bug this prevents: git refusing the switch to the base over files it would overwrite
+    /// *and* files it would remove, reported as the first kind alone, so moving those aside met
+    /// the second refusal. Both are named.
+    #[tokio::test]
+    async fn files_to_overwrite_and_to_remove_are_both_named() {
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD)
+            .with_in_the_way(&["config/local.toml"])
+            .with_removed_in_the_way(&["notes/draft.md"]);
+        let fake = server();
+        let e = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(
+            said.contains(
+                "overwrite 1 untracked or ignored file you have locally: config/local.toml"
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("remove 1 untracked file you have locally: notes/draft.md"),
+            "{said}"
+        );
+        assert!(said.contains("move them aside"), "{said}");
+        assert!(!deleted(&git, "topic"));
     }
 
     /// The base's fast-forward refused for a file in the way says so, rather than "`git pull`
@@ -691,7 +711,10 @@ mod tests {
         let git = advertised().with_in_the_way(&["local.toml"]);
         assert_eq!(
             cleanup::fast_forward(&git, "main", "origin"),
-            cleanup::FastForward::InTheWay(vec!["local.toml".to_owned()])
+            cleanup::FastForward::InTheWay(Blocked {
+                overwrite: vec!["local.toml".to_owned()],
+                remove: vec![]
+            })
         );
         let diverged = advertised().with_diverged_branch();
         assert_eq!(
@@ -706,7 +729,10 @@ mod tests {
         let removes = advertised().with_removed_in_the_way(&["f"]);
         assert_eq!(
             cleanup::fast_forward(&removes, "main", "origin"),
-            cleanup::FastForward::WouldRemove(vec!["f".to_owned()])
+            cleanup::FastForward::InTheWay(Blocked {
+                overwrite: vec![],
+                remove: vec!["f".to_owned()]
+            })
         );
         // The remote has no such branch any more: nothing to fast-forward to.
         assert_eq!(

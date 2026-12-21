@@ -14,9 +14,7 @@ use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::{
-    Checkout, FetchSpec, GitCtx, LocalBranch, in_the_way, removed_in_the_way,
-};
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx, LocalBranch};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_model::PullRequest;
@@ -24,6 +22,7 @@ use gitea_model::PullRequest;
 use super::common;
 use crate::args::StateFilter;
 use crate::cmd::support;
+use crate::cmd::support::tree_moves::Blocked;
 use crate::output::Term;
 
 /// How the local branch is identified.
@@ -63,12 +62,9 @@ pub enum KeptBecause {
     OnIt,
     /// It is checked out, and git refused the switch to the base branch, in these words.
     SwitchRefused(String),
-    /// It is checked out, and switching to the base branch would overwrite these untracked or
-    /// ignored files, so git refused.
-    InTheWay(Vec<String>),
-    /// It is checked out, and switching to the base branch would remove these untracked files
-    /// (the base deletes them, and they are not in the index), so git refused.
-    WouldRemove(Vec<String>),
+    /// It is checked out, and switching to the base branch would overwrite or remove these
+    /// local files, so git refused.
+    InTheWay(Blocked),
     /// It is checked out, and the base branch is checked out in the worktree at `path`, which git
     /// will not check out a second time.
     BaseElsewhere { base: String, path: String },
@@ -322,10 +318,8 @@ pub fn prune(
             if gitea_core::dry_run::withheld(&e) {
                 return Err(e);
             }
-            let why = if let Some(paths) = in_the_way(&e) {
-                KeptBecause::InTheWay(paths)
-            } else if let Some(paths) = removed_in_the_way(&e) {
-                KeptBecause::WouldRemove(paths)
+            let why = if let Some(blocked) = Blocked::of(&e) {
+                KeptBecause::InTheWay(blocked)
             } else if let Ok(Some(path)) = git.branch_in_use(&base) {
                 KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
             } else {
@@ -421,23 +415,13 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
             Level::Note,
             format!("you are on {branch}, which was merged; switch away to delete it locally"),
         ),
-        Pruned::Kept { branch, why: KeptBecause::InTheWay(paths) } => (
+        Pruned::Kept { branch, why: KeptBecause::InTheWay(blocked) } => (
             Level::Note,
             format!(
-                "you are on {branch}, which was merged; switching to the base would overwrite \
-                 untracked or ignored files ({}), so it was kept; move them aside, switch away, \
-                 and delete it with `{}`",
-                paths.join(", "),
-                delete(branch)
-            ),
-        ),
-        Pruned::Kept { branch, why: KeptBecause::WouldRemove(paths) } => (
-            Level::Note,
-            format!(
-                "you are on {branch}, which was merged; switching to the base would remove \
-                 untracked files ({}), so it was kept; move them aside, switch away, and delete \
-                 it with `{}`",
-                paths.join(", "),
+                "you are on {branch}, which was merged; switching to the base would {}, so it was \
+                 kept; move {} aside, switch away, and delete it with `{}`",
+                blocked.said(),
+                blocked.them(),
                 delete(branch)
             ),
         ),
@@ -866,10 +850,8 @@ pub enum FastForward {
     Done,
     /// The fetch or the merge did not work (a diverged base, say).
     Failed,
-    /// git refused to overwrite these untracked or ignored files.
-    InTheWay(Vec<String>),
-    /// git refused to remove these untracked files.
-    WouldRemove(Vec<String>),
+    /// git refused to overwrite or remove these local files.
+    InTheWay(Blocked),
 }
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
@@ -882,11 +864,7 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
     match git.merge_ff_only(&tip) {
         Ok(true) => FastForward::Done,
         Ok(false) => FastForward::Failed,
-        Err(e) => match (in_the_way(&e), removed_in_the_way(&e)) {
-            (Some(paths), _) => FastForward::InTheWay(paths),
-            (None, Some(paths)) => FastForward::WouldRemove(paths),
-            (None, None) => FastForward::Failed,
-        },
+        Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),
     }
 }
 
@@ -1066,8 +1044,7 @@ mod tests {
         for why in [
             KeptBecause::HeadUnavailable,
             KeptBecause::Unpushed,
-            KeptBecause::InTheWay(vec!["a".into()]),
-            KeptBecause::WouldRemove(vec!["a".into()]),
+            KeptBecause::InTheWay(Blocked { overwrite: vec!["a".into()], remove: vec![] }),
             KeptBecause::BaseElsewhere { base: "main".into(), path: "/w".into() },
         ] {
             let pruned = Pruned::Kept { branch: evil.to_owned(), why: why.clone() };

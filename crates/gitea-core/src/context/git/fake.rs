@@ -255,28 +255,23 @@ impl FakeGit {
         self
     }
 
-    /// git's refusal to overwrite [`FakeGit::with_in_the_way`]'s files, as `what` says it.
+    /// git's refusal over [`FakeGit::with_in_the_way`]'s files and
+    /// [`FakeGit::with_removed_in_the_way`]'s, as `what` says it: each kind under its own line,
+    /// both at once when there are both, as git does.
     fn refused(&self, what: &str) -> GitOutput {
-        let paths: String = self.in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
-        GitOutput::failure(
-            1,
+        let section = |paths: &[String], does: &str| {
+            if paths.is_empty() {
+                return String::new();
+            }
+            let listed: String = paths.iter().map(|p| format!("\t{p}\n")).collect();
             format!(
-                "error: The following untracked working tree files would be overwritten by \
-                 {what}:\n{paths}Please move or remove them before you switch branches.\nAborting"
-            ),
-        )
-    }
-
-    /// git's refusal to remove [`FakeGit::with_removed_in_the_way`]'s files, as `what` says it.
-    fn would_remove(&self, what: &str) -> GitOutput {
-        let paths: String = self.removed_in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
-        GitOutput::failure(
-            1,
-            format!(
-                "error: The following untracked working tree files would be removed by \
-                 {what}:\n{paths}Please move or remove them before you {what}.\nAborting"
-            ),
-        )
+                "error: The following untracked working tree files would be {does} by \
+                 {what}:\n{listed}Please move or remove them before you {what}.\n"
+            )
+        };
+        let said = section(&self.in_the_way, "overwritten")
+            + &section(&self.removed_in_the_way, "removed");
+        GitOutput::failure(1, format!("{said}Aborting"))
     }
 
     /// Make `git merge --ff-only` refuse, as it does on a diverged branch.
@@ -413,11 +408,10 @@ impl GitCtx for FakeGit {
                     format!("fatal: '{rev}' is already used by worktree at '/fake/{rev}'"),
                 ));
             }
-            ["checkout", "--no-overwrite-ignore", ..] if !self.in_the_way.is_empty() => {
+            ["checkout", "--no-overwrite-ignore", ..]
+                if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() =>
+            {
                 return Ok(self.refused("checkout"));
-            }
-            ["checkout", "--no-overwrite-ignore", ..] if !self.removed_in_the_way.is_empty() => {
-                return Ok(self.would_remove("checkout"));
             }
             ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {
                 let lines: Vec<String> = self
@@ -437,11 +431,8 @@ impl GitCtx for FakeGit {
                     .unwrap_or_else(GitOutput::success));
             }
             ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
-                if !self.in_the_way.is_empty() {
+                if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() {
                     return Ok(self.refused("merge"));
-                }
-                if !self.removed_in_the_way.is_empty() {
-                    return Ok(self.would_remove("merge"));
                 }
                 return Ok(if self.ff_only_succeeds {
                     GitOutput::success()
