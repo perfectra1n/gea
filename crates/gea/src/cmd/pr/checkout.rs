@@ -402,9 +402,12 @@ fn fetch_head_commit(
         let in_base = name(head).is_some() && name(head) == name(pr.base.as_ref());
         if let Some(branch) = head.map(|h| h.r#ref.as_str()).filter(|b| in_base && !b.is_empty()) {
             let refname = format!("refs/heads/{branch}");
-            git.fetch(&FetchSpec::new(remote).with_refspec(refname))?;
-            if git.rev_exists(&commit)? {
-                return Ok(commit);
+            // A fallback: a failure falls through to the explanation below, except a dry run's
+            // withheld fetch, which is what the preview stops at.
+            match git.fetch(&FetchSpec::new(remote).with_refspec(refname)) {
+                Ok(()) if git.rev_exists(&commit)? => return Ok(commit),
+                Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+                Ok(()) | Err(_) => {}
             }
         }
     }
@@ -688,6 +691,32 @@ mod tests {
         );
         assert!(!e.to_string().contains("force-pushed"), "{e}");
         assert_ne!(e.exit_code(), 2, "git's own failure, not a usage error");
+    }
+
+    /// Bug this prevents: the fallback fetch of the head branch failing (the branch deleted
+    /// since, say) and its bare git error ending the checkout, where the explanation of what
+    /// could not be resolved is the useful answer. Only a dry run's withheld fetch passes.
+    #[test]
+    fn a_failed_fallback_fetch_is_explained() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let pull = "refs/pull/5/head";
+        let mut same_repo = with_sha("apisha");
+        let repo = |full: &str| {
+            Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
+        };
+        same_repo.head.as_mut().unwrap().repo = repo("o/r");
+        same_repo.base = Some(PrBranchInfo {
+            r#ref: "main".to_owned(),
+            repo: repo("o/r"),
+            ..Default::default()
+        });
+        let git = FakeGit::repo().with_response(GitOutput::failure(
+            128,
+            "fatal: couldn't find remote ref refs/heads/feature",
+        ));
+        let e = fetch_head_commit(&git, "origin", pull, &same_repo, AGAIN).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        assert!(e.to_string().contains("could not resolve the pull request's head commit"), "{e}");
     }
 
     /// No advertised ref (AGit): the API's commit, but only if the fetch made it present; if not,
