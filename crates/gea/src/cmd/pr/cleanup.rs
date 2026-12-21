@@ -52,6 +52,8 @@ pub enum KeptBecause {
     Unpushed,
     /// The pull request's head commit could not be had to compare it with.
     HeadUnavailable,
+    /// It is checked out in the worktree at this path, so git would refuse to delete it.
+    CheckedOutElsewhere(String),
     /// No remote here points at the repository and the head commit is not here: the branch,
     /// named like the head, could not be checked at all.
     NotChecked,
@@ -263,8 +265,13 @@ pub fn prune(
     if !git.is_ancestor(&format!("refs/heads/{branch}"), &head.sha).unwrap_or(false) {
         return kept(KeptBecause::Unpushed);
     }
+    let on_it = git.current_branch().ok().flatten().as_deref() == Some(branch.as_str());
+    // Checked out in another worktree, git refuses the delete: kept before anything moves.
+    if !on_it && let Ok(Some(path)) = git.worktree_of(&branch) {
+        return kept(KeptBecause::CheckedOutElsewhere(path.display().to_string()));
+    }
     let mut switched_to = None;
-    if git.current_branch().ok().flatten().as_deref() == Some(branch.as_str()) {
+    if on_it {
         // git refuses to delete the branch you are on, and the base branch is where the user
         // wants to be once the pull request is done anyway.
         let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
@@ -290,7 +297,13 @@ pub fn prune(
     match git.delete_branch(&branch, true) {
         Ok(true) => Ok(Pruned::Deleted { branch, switched_to }),
         Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
-        Ok(false) | Err(_) => kept(KeptBecause::Refused),
+        Ok(false) | Err(_) => {
+            // Refused anyway: back on the branch it was on, so nothing has changed indeed.
+            if switched_to.is_some() {
+                let _ = git.checkout(&Checkout::Rev(branch.clone()));
+            }
+            kept(KeptBecause::Refused)
+        }
     }
 }
 
@@ -337,6 +350,14 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
             format!(
                 "warning: kept local branch {branch}: it has commits that are not in the merged \
                  pull request; delete it with `{}` once they are safe",
+                delete(branch)
+            ),
+        ),
+        Pruned::Kept { branch, why: KeptBecause::CheckedOutElsewhere(path) } => (
+            Level::Note,
+            format!(
+                "kept local branch {branch}: it is checked out in the worktree at {path}; switch \
+                 that worktree away and delete it with `{}`",
                 delete(branch)
             ),
         ),
@@ -834,6 +855,43 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
+
+    /// Bug this prevents: `pr clean` switching to the base and then failing to delete the
+    /// branch, leaving the user on `main` while saying nothing was changed. A branch checked out
+    /// in another worktree is kept before anything is switched; a delete git refuses anyway
+    /// switches back.
+    #[test]
+    fn a_delete_that_cannot_succeed_never_leaves_the_user_switched() {
+        use gitea_core::context::git::GitOutput;
+        let merged = || {
+            FakeGit::repo()
+                .with_rev("refs/heads/topic")
+                .with_rev(&format!("{HEAD}^{{commit}}"))
+                .with_ancestor("refs/heads/topic", HEAD)
+        };
+        let elsewhere = merged().with_branch("main").with_worktree_branch("topic");
+        let pruned = prune(&elsewhere, &found("them/proj"), Some("origin"), Match::Name).unwrap();
+        assert_eq!(
+            pruned,
+            Pruned::Kept {
+                branch: "topic".to_owned(),
+                why: KeptBecause::CheckedOutElsewhere("/fake/topic".to_owned())
+            }
+        );
+        assert!(elsewhere.action_starting_with(&["branch", "-D"]).is_none());
+
+        let refused = merged()
+            .with_branch("topic")
+            .with_response(GitOutput::success()) // checkout main
+            .with_response(GitOutput::failure(1, "error: cannot delete")) // branch -D topic
+            .with_response(GitOutput::success()); // checkout topic, back
+        let pruned = prune(&refused, &found("them/proj"), Some("origin"), Match::Name).unwrap();
+        assert_eq!(pruned, Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Refused });
+        let lines = refused.command_lines();
+        let back = lines.iter().rposition(|l| l == "checkout --no-overwrite-ignore topic");
+        let away = lines.iter().position(|l| l == "checkout --no-overwrite-ignore main");
+        assert!(back.is_some() && back > away, "switched back: {lines:?}");
+    }
 
     /// Bug this prevents: a local branch named after the head, in a checkout with no remote for
     /// the repository and without the head commit, reported as "no local branch belongs to

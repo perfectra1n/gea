@@ -244,6 +244,14 @@ fn kept(branch: &str, why: &KeptBecause, n: i64) -> Error {
                  deleted; fetch it with `git fetch <remote> refs/pull/{n}/head` and run again"
             ),
         ),
+        KeptBecause::CheckedOutElsewhere(path) => (
+            "checked out elsewhere",
+            format!(
+                "local branch {branch} is checked out in the worktree at {}, so nothing was \
+                 deleted; switch that worktree away and run again",
+                defang_line(path)
+            ),
+        ),
         KeptBecause::NotChecked => (
             "cannot be checked",
             format!(
