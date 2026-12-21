@@ -38,7 +38,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     for kind in creds.take_warnings() {
         common::warn(&gitea_core::Error::new(kind));
     }
-    if let Err(e) = setup.hosts.save_if_dirty() {
+    if let Err(e) = crate::runtime::save_bookkeeping(&mut setup.hosts) {
         common::warn(&e);
     }
 

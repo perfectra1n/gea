@@ -155,6 +155,57 @@ fn a_dry_run_refuses_what_it_cannot_withhold() {
     assert!(!dir.path().join("config.toml").exists(), "nothing was written");
 }
 
+/// Bug this prevents: a dry run writing `hosts.toml`. Finding the token records which store
+/// answered (`credential_store`), and that bookkeeping was saved even with `--dry-run` on the line,
+/// which promises to write nothing. A real run still records it.
+#[test]
+fn a_dry_run_writes_nothing_to_hosts_toml() {
+    let dir = tmp();
+    let (host, _) = counting_host();
+    let name = host.trim_start_matches("http://");
+    let hosts = format!(
+        "active = \"{name}\"\n\n[[hosts]]\nname = \"{name}\"\nurl = \"{host}\"\n\
+         active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"a-file-token\"\n"
+    );
+    let path = dir.path().join("hosts.toml");
+    std::fs::write(&path, &hosts).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(dir.path().join("config.toml"), "credential_store = \"file\"\n").unwrap();
+    let run = |extra: &[&str]| {
+        cmd(dir.path())
+            .env_remove("GEA_CREDENTIAL_STORE")
+            .args(["api", "-X", "DELETE", "repos/o/r"])
+            .args(extra)
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .expect("runs")
+    };
+    let out = run(&["--dry-run"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), hosts, "the dry run wrote hosts.toml");
+    // A read under a dry run, and the auth commands that read a credential, write nothing either.
+    for argv in [&["auth", "token"][..], &["auth", "status"], &["api", "user"]] {
+        let _ = cmd(dir.path())
+            .env_remove("GEA_CREDENTIAL_STORE")
+            .args(argv)
+            .args(["--dry-run", "--no-retry"])
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .expect("runs");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), hosts, "{argv:?} wrote hosts.toml");
+    }
+    // The same command for real does record it: the test would pass vacuously otherwise.
+    let _ = run(&["--no-retry"]);
+    assert!(
+        std::fs::read_to_string(&path).unwrap().contains("credential_store"),
+        "a real run records the store"
+    );
+}
+
 #[test]
 fn bare_csv_lists_the_same_fields_as_bare_json() {
     let dir = tmp();

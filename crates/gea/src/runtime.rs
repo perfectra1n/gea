@@ -376,9 +376,9 @@ impl Runtime {
 
         // The credential search caches which store answered, so that the next invocation does
         // not pay for a D-Bus round trip that will not work. Failing to record that is not
-        // worth failing the command over. A runtime that only looks writes nothing.
+        // worth failing the command over. A runtime that only looks, and a dry run, write nothing.
         if matches!(mode, Mode::Command)
-            && let Err(e) = hosts.save_if_dirty()
+            && let Err(e) = save_bookkeeping(&mut hosts)
         {
             warnings.push(e);
         }
@@ -684,8 +684,8 @@ impl Runtime {
             exit::warn(&Error::new(kind), exit::color());
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
-        // whether a credential was found.
-        self.hosts.save_if_dirty()?;
+        // whether a credential was found, and never in a dry run.
+        save_bookkeeping(&mut self.hosts)?;
         Ok(token.and_then(|t| WebCredential::parse(t.expose())))
     }
 
@@ -712,6 +712,17 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+/// Save what reading a credential noted in `hosts.toml` (which store answered), unless writes are
+/// withheld: a dry run writes nothing to the configuration, and neither does a command that only
+/// looks. A credential renewed during one (an OAuth refresh, a web session signed in again) is
+/// not bookkeeping and is still stored, since the old one may already be spent.
+pub fn save_bookkeeping(hosts: &mut Hosts) -> Result<()> {
+    if crate::session::withholding_log().is_some() {
+        return Ok(());
+    }
+    hosts.save_if_dirty()
 }
 
 /// What [`authenticate`] needs to know about where the credential is for.

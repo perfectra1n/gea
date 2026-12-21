@@ -33,7 +33,8 @@ Every global flag works with every command, before or after the command name:
 `--dry-run` sends the requests that only read and stops at the first one that would
 change something, printing it instead (see `gea help formatting`). An expiring OAuth
 token is still refreshed, and a lapsed web session still signed in, because the dry
-run's own reads need them; nothing else is sent.
+run's own reads need them; nothing else is sent. Apart from storing such a renewed
+credential, a dry run writes nothing to config.toml or hosts.toml.
 
 ## Environment variables
 

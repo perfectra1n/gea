@@ -219,7 +219,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     // Records which credential store answered, so the next invocation does not repeat a D-Bus
     // round trip that will not work. Failing the command over it would be absurd.
-    if let Err(e) = setup.hosts.save_if_dirty() {
+    if let Err(e) = crate::runtime::save_bookkeeping(&mut setup.hosts) {
         common::warn(&e);
     }
 
