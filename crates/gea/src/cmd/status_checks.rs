@@ -467,6 +467,12 @@ pub struct Required {
     all: bool,
     /// The patterns the glob syntax cannot read. Gitea skips them, so they never match; when
     /// no other pattern is left, nothing can satisfy the protection.
+    ///
+    /// Only then do they become pending rows: `MergeRequiredContextsCommitStatus`
+    /// (`services/pull/commit_status.go`, Gitea 28.4) logs and drops a pattern `glob.Compile`
+    /// refuses, and decides over the readable ones alone (`allRequiredContextsMatched` is over
+    /// the compiled set), so an unreadable pattern beside readable ones does not hold the merge.
+    /// With none readable, no status is required-and-matched, which it answers as pending.
     unreadable: Vec<String>,
 }
 
