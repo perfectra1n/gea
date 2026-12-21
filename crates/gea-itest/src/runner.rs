@@ -355,6 +355,13 @@ pub fn shared_runner(inst: &'static Instance) -> Result<&'static RunnerGuard<'st
     Ok(runner)
 }
 
+/// Whether a run in API status `status` stops the idle clock of
+/// [`TestRepo::wait_for_runs_completed`]: only a run a runner is executing. `queued`, `waiting`,
+/// `requested` and `pending` wait for a runner, and count.
+fn pauses_the_clock(status: Option<&str>) -> bool {
+    status == Some("in_progress")
+}
+
 /// The lock behind [`shared_runner`]'s one-test-at-a-time rule.
 static ACTIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -464,10 +471,13 @@ impl TestRepo<'_> {
     /// appeared (the workflow did not trigger) or appeared and never finished (no runner took
     /// them).
     ///
-    /// `timeout` bounds only the time nothing is moving: before the server has created the runs,
-    /// or when they are all finished and still fewer than `at_least`. While a run is queued or
-    /// in progress its clock is paused, because how long the runner takes to reach a job is
-    /// not this test's to bound; [`JOB_HARD_LIMIT`] alone ends that wait.
+    /// `timeout` bounds the time no job is running: before the server has created the runs,
+    /// while they wait for the runner, or when they are all finished and still fewer than
+    /// `at_least`. Only while a run is in progress is the clock paused ([`pauses_the_clock`]): a
+    /// job the runner is executing is waited for, up to [`JOB_HARD_LIMIT`], while a queued one
+    /// that no runner picks up — a dead runner — still fails the test within `timeout`. Tests
+    /// take turns on the runner ([`shared_runner`]), so a queued run is never waiting on another
+    /// test's jobs.
     pub fn wait_for_runs_completed(
         &self,
         sha: &str,
@@ -492,7 +502,7 @@ impl TestRepo<'_> {
                 if runs.len() >= at_least && runs.iter().all(|r| r["status"] == "completed") {
                     return Ok(runs);
                 }
-                moving = runs.iter().any(|r| r["status"] != "completed");
+                moving = runs.iter().any(|r| pauses_the_clock(r["status"].as_str()));
             } else {
                 seen = format!("HTTP {code}: {body}");
             }
@@ -517,6 +527,17 @@ impl TestRepo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a dead runner's queued run pausing the wait's clock, so the test hung
+    /// until the hard limit instead of failing within its timeout.
+    #[test]
+    fn only_a_run_in_progress_pauses_the_wait() {
+        assert!(pauses_the_clock(Some("in_progress")));
+        for status in ["queued", "waiting", "requested", "pending", "completed"] {
+            assert!(!pauses_the_clock(Some(status)), "{status}");
+        }
+        assert!(!pauses_the_clock(None));
+    }
 
     /// The YAML is assembled by hand, so the one thing worth pinning without Docker is that it is
     /// shaped the way the runner reads it: job under `jobs`, the step's script indented under a
