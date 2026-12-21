@@ -64,7 +64,8 @@ Options:
           [{"path","body","new_position"|"old_position"}]
 
       --in-editor
-          Write inline comments in your editor, on the diff itself
+          Write inline comments in your editor, on the diff itself (the head's, so not with
+          --commit)
 
       --commit <SHA>
           Review this commit instead of the head

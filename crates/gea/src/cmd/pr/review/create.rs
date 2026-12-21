@@ -80,8 +80,8 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub comments_file: Option<FileArg>,
 
-    /// Write inline comments in your editor, on the diff itself
-    #[arg(long, conflicts_with_all = ["editor", "lines", "old_lines", "comments_file"])]
+    /// Write inline comments in your editor, on the diff itself (the head's, so not with --commit)
+    #[arg(long, conflicts_with_all = ["editor", "lines", "old_lines", "comments_file", "commit"])]
     pub in_editor: bool,
 
     /// Review this commit instead of the head
@@ -481,6 +481,8 @@ mod tests {
             &["gea", "--pending", "-a"][..],
             &["gea", "--in-editor", "--line", "a:1=x"][..],
             &["gea", "--in-editor", "-e"][..],
+            // The editor shows the head's diff: its line numbers are not the commit's.
+            &["gea", "--in-editor", "--commit", "abc1234"][..],
         ] {
             assert!(<Harness as clap::Parser>::try_parse_from(words).is_err(), "{words:?}");
         }
