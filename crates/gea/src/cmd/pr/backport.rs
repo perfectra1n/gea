@@ -1127,9 +1127,39 @@ pub fn landed_commits(
         }
         Ok(vec![merge.to_owned()])
     };
-    if merge_base.is_empty() {
-        return just_merge();
-    }
+    // Gitea did not say where the pull request started: found here as the landed commit's
+    // parent against the head; failing that, only a pull request of one commit is picked whole.
+    // A fast-forward's landed commit is the head itself, whose parent tells nothing.
+    let unknown = || {
+        usage(format!(
+            "the server reported no merge base for the pull request, and it could not be found \
+             here, so which of its commits landed as {merge} cannot be told; backport them \
+             yourself with `git cherry-pick`"
+        ))
+    };
+    let found_base;
+    let merge_base = if merge_base.is_empty() {
+        if merge == head {
+            return Err(unknown());
+        }
+        let parent = format!("{merge}^");
+        match git.try_run(&["merge-base", &parent, head]) {
+            Ok(out) if out.ok && !out.stdout.trim().is_empty() => {
+                found_base = out.stdout.trim().to_owned();
+                found_base.as_str()
+            }
+            _ => {
+                let range = format!("{parent}..{head}");
+                let count = git
+                    .stdout_of(&["rev-list", "--count", "--no-merges", &range])
+                    .ok()
+                    .and_then(|c| c.trim().parse::<u64>().ok());
+                return if count == Some(1) { just_merge() } else { Err(unknown()) };
+            }
+        }
+    } else {
+        merge_base
+    };
     let pulled = authored(git, &["--no-merges", &format!("{merge_base}..{head}")])?;
     if pulled.len() < 2 {
         return just_merge();
@@ -1245,8 +1275,40 @@ mod tests {
         assert_eq!(landed_commits(&rebase, "r3", "B", "H").unwrap(), ["r1", "r3"]);
 
         // No merge base to compare with: the commit alone.
-        let bare = FakeGit::repo().with_response(out("S P1"));
+        let bare = FakeGit::repo()
+            .with_response(out("S P1"))
+            .with_response(GitOutput::failure(1, "")) // merge-base: none
+            .with_response(out("1")); // the head's one commit beyond S's parent
         assert_eq!(landed_commits(&bare, "S", "", "H").unwrap(), ["S"]);
+    }
+
+    /// Bug this prevents: a pull request whose merge base Gitea did not report backported as
+    /// the commit that landed alone, though it may have been several. The base is found with
+    /// `git merge-base` (the landed commit's parent against the head); failing that, only a
+    /// pull request of one commit is picked whole, and a fast-forward, whose landed commit is the
+    /// head itself, is refused.
+    #[test]
+    fn an_unreported_merge_base_is_found_or_the_backport_refused() {
+        let pulled = "commit h1\nal 1 one\ncommit h2\nal 2 two";
+        let rebased = FakeGit::repo()
+            .with_response(out("r2 P")) // r2, a rebase's last commit
+            .with_response(out("B")) // merge-base r2^ H
+            .with_response(out(pulled))
+            .with_response(out("commit r1\nal 1 one\ncommit r2\nal 2 two"));
+        assert_eq!(landed_commits(&rebased, "r2", "", "H").unwrap(), ["r1", "r2"]);
+        let lines = rebased.command_lines().join("\n");
+        assert!(lines.contains("merge-base r2^ H"), "{lines}");
+
+        let several = FakeGit::repo()
+            .with_response(out("S P1"))
+            .with_response(GitOutput::failure(1, "")) // merge-base: none
+            .with_response(out("3"));
+        let e = landed_commits(&several, "S", "", "H").expect_err("three commits");
+        assert!(e.to_string().contains("merge base"), "{e}");
+
+        let fast_forward = FakeGit::repo().with_response(out("H c1"));
+        let e = landed_commits(&fast_forward, "H", "", "H").expect_err("which landed?");
+        assert!(e.to_string().contains("merge base"), "{e}");
     }
 
     /// Bug this prevents: a rebase-merge (the branch rebased onto a base that had moved, then a
