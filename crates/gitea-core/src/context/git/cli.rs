@@ -57,8 +57,7 @@ impl GitCli {
     /// `fetch` show progress there), gea never sees what git said, so the failed command alone
     /// decides, and the hint says what to look for.
     fn with_redirect_hint(&self, argv: &[OsString], io: GitIo, mut out: GitOutput) -> GitOutput {
-        let network = subcommand(argv)
-            .is_some_and(|sub| ["clone", "fetch", "pull", "push", "ls-remote"].contains(&sub));
+        let network = subcommand(argv).is_some_and(is_network);
         if out.ok || !network || !self.trusted.checks_off() {
             return out;
         }
@@ -75,30 +74,63 @@ impl GitCli {
                 if !redirected {
                     return out;
                 }
-                "the server answered with a redirect"
+                "the server answered with a redirect, which git did not follow"
             }
+            // gea never saw what git said, so every word of it is conditional.
             GitIo::Inherit => {
-                "if git reported an HTTP 3xx (\"returned error: 302\") or a redirect, the server \
-                 redirected"
+                "if git reported an HTTP 3xx (\"returned error: 302\") or a redirect above, the \
+                 server redirected and git did not follow"
             }
         };
-        out.hint = Some(format!("{lead}. {REDIRECT_HINT}"));
+        out.hint = Some(format!("{lead}: {REDIRECT_HINT}"));
         out
     }
 
-    /// The URL a network command reached: its target when that is a URL, else the URL of the
-    /// remote it names (`pushurl` first for a push), `origin` when it names none.
+    /// The URL a network command reached, resolved as git resolves it: the remote it names, or
+    /// for a bare fetch, pull or push the current branch's (`branch.<b>.pushRemote`, then
+    /// `remote.pushDefault`, for a push), else `origin`; then that remote's URL with `insteadOf`
+    /// applied (`git ls-remote --get-url`), or for a push its push URL with `pushInsteadOf`
+    /// (`git remote get-url --push`). A URL named directly goes through the same rewriting.
     fn remote_url(&self, argv: &[OsString]) -> Option<String> {
-        let name = target(argv).unwrap_or("origin");
-        if name.contains("://") {
-            return Some(name.to_owned());
-        }
-        let keys = if subcommand(argv) == Some("push") {
-            vec![format!("remote.{name}.pushurl"), format!("remote.{name}.url")]
-        } else {
-            vec![format!("remote.{name}.url")]
+        let sub = subcommand(argv)?;
+        let push = sub == "push";
+        let name = match target(argv) {
+            Some(name) => name.to_owned(),
+            None => self.default_remote(push),
         };
-        keys.iter().find_map(|key| self.config_get(key).ok().flatten())
+        if push {
+            // A URL is given a throwaway remote of its own, so `pushInsteadOf` applies to it too.
+            let as_remote = format!("remote.gea-target.url={name}");
+            return if name.contains("://") {
+                self.stdout_of(&["-c", &as_remote, "remote", "get-url", "--push", "gea-target"])
+            } else {
+                self.stdout_of(&["remote", "get-url", "--push", &name])
+            };
+        }
+        self.stdout_of(&["ls-remote", "--get-url", &name])
+    }
+
+    /// The remote a bare fetch, pull or push uses, as git picks it.
+    fn default_remote(&self, push: bool) -> String {
+        let branch = self.current_branch().ok().flatten();
+        let get = |key: String| self.config_get(&key).ok().flatten();
+        let mut keys = Vec::new();
+        if push {
+            keys.extend(branch.iter().map(|b| format!("branch.{b}.pushRemote")));
+            keys.push("remote.pushDefault".to_owned());
+        }
+        keys.extend(branch.iter().map(|b| format!("branch.{b}.remote")));
+        keys.into_iter().find_map(get).unwrap_or_else(|| "origin".to_owned())
+    }
+
+    /// git's stdout for `args`, trimmed, when it succeeds with some. Run directly, not through
+    /// [`GitCtx::exec`]: it is how [`GitCli::with_redirect_hint`] looks a remote up, and must not
+    /// be explained, or announced, as a network command itself.
+    fn stdout_of(&self, args: &[&str]) -> Option<String> {
+        let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let out = self.command(&argv).env("LC_ALL", "C").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.success() && !text.is_empty()).then_some(text)
     }
 
     fn command(&self, argv: &[OsString]) -> Command {
@@ -120,11 +152,16 @@ impl GitCli {
 
 /// Why git stopped at a redirect, and what to do: the second half of
 /// [`GitCli::with_redirect_hint`]'s hint.
-const REDIRECT_HINT: &str = "Certificate checks are off for this instance, so git follows no \
+const REDIRECT_HINT: &str = "certificate checks are off for this instance, so git follows no \
      redirect from it: one could lead to another host with checks still off. For a renamed or \
-     moved repository, point the remote at its new address (git remote set-url REMOTE NEW-URL). \
-     Otherwise trust the instance's CA (gea config set ca_file /path/to/ca.pem) and turn the \
+     moved repository, point the remote at its new address (git remote set-url REMOTE NEW-URL); \
+     otherwise trust the instance's CA (gea config set ca_file /path/to/ca.pem) and turn the \
      checks back on, so redirects are followed and verified.";
+
+/// Whether git subcommand `sub` reaches a remote over the network.
+fn is_network(sub: &str) -> bool {
+    ["clone", "fetch", "pull", "push", "ls-remote"].contains(&sub)
+}
 
 /// The git subcommand `argv` runs: its first word that is not a global option or the value of
 /// one (`-c key=value`, `-C dir`).
@@ -164,6 +201,9 @@ impl GitCtx for GitCli {
     }
 
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
+        if subcommand(argv).is_some_and(is_network) {
+            self.trusted.network_git_starting();
+        }
         let mut cmd = self.command(argv);
         match io {
             GitIo::Capture => {

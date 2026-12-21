@@ -54,9 +54,14 @@ pub struct InstanceRoot(String);
 
 impl InstanceRoot {
     /// The root of a configured instance URL (`https://host/sub`, with or without `/api/v1`).
-    /// `None` for anything that is not an `http(s)` URL.
+    /// `None` when it can have none: see [`InstanceRoot::configured`] for why.
     pub fn from_instance_url(url: &str) -> Option<Self> {
-        let parsed = reqwest::Url::parse(url).ok()?;
+        Self::configured(url).ok()
+    }
+
+    /// The root of a configured instance URL, or why it can have none.
+    pub fn configured(url: &str) -> Result<Self, RootRefusal> {
+        let parsed = reqwest::Url::parse(url).map_err(|_| RootRefusal::NotHttp)?;
         let path = parsed.path().trim_end_matches('/').trim_end_matches("/api/v1");
         Self::build(&parsed, path, Origin::Configured)
     }
@@ -74,23 +79,30 @@ impl InstanceRoot {
         if !tail.eq_ignore_ascii_case(&suffix) {
             return None;
         }
-        Self::build(&parsed, prefix, Origin::Learned)
+        Self::build(&parsed, prefix, Origin::Learned).ok()
     }
 
-    fn build(parsed: &reqwest::Url, path_prefix: &str, origin: Origin) -> Option<Self> {
+    fn build(
+        parsed: &reqwest::Url,
+        path_prefix: &str,
+        origin: Origin,
+    ) -> Result<Self, RootRefusal> {
         if !matches!(parsed.scheme(), "http" | "https") {
-            return None;
+            return Err(RootRefusal::NotHttp);
         }
         // `*` is legal in a URL's host (`%2A` decodes to it), and a wildcard to git's
         // `http.<url>` matching: `http.https://*.com/.sslVerify` would cover every `.com` host.
         // It is git's only one; the path is matched by prefix, literally. A host is a DNS name
         // (`_` included: container and compose service names use it) or an IP literal, so
         // nothing else is let through either.
-        let host = parsed.host_str().filter(|h| {
-            h.bytes().all(|b| {
+        let host = parsed.host_str().unwrap_or_default();
+        if host.is_empty()
+            || !host.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'[' | b']' | b':')
             })
-        })?;
+        {
+            return Err(RootRefusal::HostRejected { host: host.to_owned() });
+        }
         let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         let prefix = path_prefix.trim_matches('/');
         // git reads `-c key=value` up to the first `=`, so a root holding one would end its key
@@ -110,10 +122,14 @@ impl InstanceRoot {
             Origin::Configured => b.is_ascii_graphic() && b != b'=',
         };
         if !prefix.bytes().all(allowed) {
-            return None;
+            return Err(if prefix.contains('=') {
+                RootRefusal::PathHasEquals
+            } else {
+                RootRefusal::PathRejected
+            });
         }
         let path = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
-        Some(Self(format!("{}://{host}{port}/{path}", parsed.scheme())))
+        Ok(Self(format!("{}://{host}{port}/{path}", parsed.scheme())))
     }
 
     pub fn as_str(&self) -> &str {
@@ -144,6 +160,19 @@ pub enum Learned {
     /// instance's, so git keeps checking that host's certificate, and may fail on it. Worth
     /// telling the user, with both names.
     OtherHost { clone_host: String, instance_host: String },
+}
+
+/// Why a URL makes no root, for the caller to say so in those terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootRefusal {
+    /// Not an `http(s)` URL.
+    NotHttp,
+    /// A host that is neither a DNS name nor an IP literal: a `*` (git's wildcard), say.
+    HostRejected { host: String },
+    /// A path holding `=`, which git cannot take in a `-c` key, nor match encoded.
+    PathHasEquals,
+    /// A path holding anything else a root may not (only a learned root is that strict).
+    PathRejected,
 }
 
 /// Where a root came from, which decides how much of a URL path it may hold: see
@@ -292,9 +321,21 @@ pub struct TrustedRoots {
     /// The configured instance's host name, which the CA and client certificate are for.
     home: Arc<Option<String>>,
     roots: Arc<Mutex<Vec<InstanceRoot>>>,
-    /// Set when the instance has settings for git but its own URL makes no root (a path holding
-    /// `=`): see [`TrustedRoots::instance_root_refused`].
-    refused: bool,
+    /// Why the instance's own URL makes no root, when it has settings for git: see
+    /// [`TrustedRoots::instance_root_refusal`].
+    refused: Option<RootRefusal>,
+    /// Told [`TrustedRoots::refused`] when a network git command is about to run.
+    notice: Option<RefusalNotice>,
+}
+
+/// What [`TrustedRoots::on_refusal`] calls.
+#[derive(Clone)]
+struct RefusalNotice(Arc<dyn Fn(&RootRefusal) + Send + Sync>);
+
+impl std::fmt::Debug for RefusalNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefusalNotice")
+    }
 }
 
 impl TrustedRoots {
@@ -309,20 +350,41 @@ impl TrustedRoots {
             tls: Arc::new(tls),
             home: Arc::new(home),
             roots: Arc::default(),
-            refused: false,
+            refused: None,
+            notice: None,
         };
-        match InstanceRoot::from_instance_url(instance_url) {
-            Some(root) => roots.add(root),
-            None => roots.refused = true,
+        match InstanceRoot::configured(instance_url) {
+            Ok(root) => roots.add(root),
+            Err(why) => roots.refused = Some(why),
         }
         roots
     }
 
-    /// Whether the instance has TLS settings for git that its URL keeps from reaching it: git
-    /// then checks its certificate as it would by default, which the caller should say rather
-    /// than leave a clone to fail on.
+    /// Why the instance has TLS settings for git that its URL keeps from reaching it, if it
+    /// does: git then checks its certificate as it would by default.
+    pub fn instance_root_refusal(&self) -> Option<&RootRefusal> {
+        self.refused.as_ref()
+    }
+
+    /// Whether [`TrustedRoots::instance_root_refusal`] has a reason.
     pub fn instance_root_refused(&self) -> bool {
-        self.refused
+        self.refused.is_some()
+    }
+
+    /// Call `notice` with the refusal reason each time a network git command (clone, fetch,
+    /// pull, push, ls-remote) is about to run while the instance's root is refused: the moment
+    /// the user needs to know, and not before. The caller decides how often to say it.
+    #[must_use]
+    pub fn on_refusal(mut self, notice: impl Fn(&RootRefusal) + Send + Sync + 'static) -> Self {
+        self.notice = Some(RefusalNotice(Arc::new(notice)));
+        self
+    }
+
+    /// A network git command is about to run: see [`TrustedRoots::on_refusal`].
+    pub(super) fn network_git_starting(&self) {
+        if let (Some(why), Some(notice)) = (&self.refused, &self.notice) {
+            (notice.0)(why);
+        }
     }
 
     /// Add `root`, once.
@@ -343,15 +405,18 @@ impl TrustedRoots {
         }
         // Parsed for its host alone first: a wildcard host is never a root, and still another
         // host to report.
-        let Some(clone_host) = reqwest::Url::parse(clone_url)
-            .ok()
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .and_then(|u| u.host_str().map(same_host_name))
+        let Some(parsed) =
+            reqwest::Url::parse(clone_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
         else {
             return Learned::Nothing;
         };
+        let Some(clone_host) = parsed.host_str().map(same_host_name) else {
+            return Learned::Nothing;
+        };
         if clone_host != home {
-            return if self.tls.insecure.is_verify() {
+            // Only an `https` clone URL is worth a word: over `http` there is no certificate
+            // for git to check, so refusing to relax its checks changes nothing.
+            return if self.tls.insecure.is_verify() || parsed.scheme() != "https" {
                 Learned::Nothing
             } else {
                 Learned::OtherHost { clone_host, instance_host: home.to_owned() }
@@ -369,15 +434,17 @@ impl TrustedRoots {
     }
 
     /// Whether `url` is under one of the roots, as git's `http.<url>` matching would find it:
-    /// the same scheme, host and port, and a path under the root's. Userinfo is ignored, as
-    /// git ignores it when the root names none.
+    /// the same scheme, host and port, and a path under the root's. Hosts compare as git's
+    /// urlmatch compares them: case aside, exactly — `h.` is not `h` to git, so not here either,
+    /// whatever [`same_host_name`] says about learning. Userinfo is ignored, as git ignores it
+    /// when the root names none.
     pub fn covers(&self, url: &str) -> bool {
         let Ok(url) = reqwest::Url::parse(url) else { return false };
-        let Some(host) = url.host_str().map(same_host_name) else { return false };
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else { return false };
         self.lock().iter().any(|root| {
             let Ok(r) = reqwest::Url::parse(root.as_str()) else { return false };
             r.scheme() == url.scheme()
-                && r.host_str().map(same_host_name).as_deref() == Some(host.as_str())
+                && r.host_str().map(str::to_ascii_lowercase).as_deref() == Some(host.as_str())
                 && r.port_or_known_default() == url.port_or_known_default()
                 && url.path().starts_with(r.path())
         })
@@ -914,10 +981,13 @@ mod tests {
         let captured = hint_after(off(), &["ls-remote", &url], GitIo::Capture).expect("a hint");
         assert!(captured.starts_with("the server answered with a redirect"), "{captured}");
         assert!(captured.contains("git remote set-url"), "{captured}");
-        assert!(captured.contains("Certificate checks are off"), "{captured}");
+        assert!(captured.contains("certificate checks are off"), "{captured}");
 
         let inherited = hint_after(off(), &["ls-remote", &url], GitIo::Inherit).expect("a hint");
         assert!(inherited.contains("returned error: 302"), "{inherited}");
+        // gea never saw git's words, so the hint claims nothing before its condition.
+        assert!(inherited.starts_with("if git reported"), "{inherited}");
+        assert!(!inherited.contains(". The server"), "{inherited}");
         assert!(inherited.contains("git remote set-url"), "{inherited}");
 
         // Checks on: git followed the redirect itself, and there is nothing to explain.
@@ -951,6 +1021,109 @@ mod tests {
         let argv: Vec<std::ffi::OsString> = ["fetch", "origin"].iter().map(Into::into).collect();
         let err = git.checked(&argv, GitIo::Inherit).expect_err("redirected");
         assert!(err.ctx.hint.as_deref().is_some_and(|h| h.contains("set-url")), "{err:?}");
+    }
+
+    /// Bug this prevents: the hint's remote looked up by its raw `remote.<name>.url`, so a
+    /// remote rewritten by `insteadOf` (or a push by `pushInsteadOf`), or a bare `fetch` on a
+    /// branch tracking another remote, was judged by a URL git never used.
+    #[cfg(unix)]
+    #[test]
+    fn the_hint_judges_the_url_git_actually_used() {
+        use super::super::{GitCtx, GitIo};
+        let instance = redirecting_instance();
+        let base = format!("http://127.0.0.1:{instance}/");
+        let roots = || TrustedRoots::for_instance(&base, insecure());
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let plain = super::super::GitCli::in_dir(scratch.path());
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", &format!("url.{base}.insteadOf"), "inst:"],
+            &["config", &format!("url.{base}.pushInsteadOf"), "pushto:"],
+            &["remote", "add", "origin", "https://elsewhere.invalid/o/r.git"],
+            &["remote", "add", "up", "inst:them/proj.git"],
+            // `pushInsteadOf` rewrites a remote's url for a push; a `pushurl` gets `insteadOf`.
+            &["remote", "add", "pushy", "pushto:them/proj.git"],
+            &["remote", "add", "split", "https://elsewhere.invalid/o/r.git"],
+            &["config", "remote.split.pushurl", "inst:them/proj.git"],
+            &["config", "branch.main.remote", "up"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ] {
+            plain.run(args).expect("set up the clone");
+        }
+        let git = super::super::GitCli::in_dir(scratch.path()).with_trusted_roots(roots());
+        let hint_for = |args: &[&str]| {
+            let argv: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            git.checked(&argv, GitIo::Inherit).expect_err("nothing hosts it").ctx.hint.clone()
+        };
+        assert!(hint_for(&["fetch", "up"]).is_some(), "insteadOf applied");
+        assert!(hint_for(&["fetch"]).is_some(), "the branch's remote, not origin");
+        assert!(hint_for(&["fetch", "origin"]).is_none(), "another host");
+        assert!(hint_for(&["push", "pushy", "main"]).is_some(), "pushInsteadOf");
+        assert!(hint_for(&["push", "split", "main"]).is_some(), "the pushurl, not the url");
+        assert!(hint_for(&["fetch", "split"]).is_none(), "a fetch uses the url");
+        assert!(hint_for(&["ls-remote", "inst:them/proj.git"]).is_some(), "a rewritten URL");
+    }
+
+    /// Bug this prevents: a refused instance root said at start-up, on every command, whether
+    /// or not git ran — and in one sentence for every reason. It is said when a network git
+    /// command is about to run, with the reason, and never for a local one.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_root_is_announced_when_network_git_runs_with_its_reason() {
+        use super::super::{GitCtx, GitIo};
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let roots = TrustedRoots::for_instance("https://h/a=b/", insecure())
+            .on_refusal(move |why| sink.lock().expect("lock").push(why.clone()));
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let git = super::super::GitCli::in_dir(scratch.path()).with_trusted_roots(roots);
+        let _ = git.try_run(&["rev-parse", "--git-dir"]);
+        assert!(told.lock().expect("lock").is_empty(), "a local command says nothing");
+        let argv: Vec<std::ffi::OsString> =
+            ["ls-remote", "http://127.0.0.1:9/o/r.git"].iter().map(Into::into).collect();
+        let _ = git.exec(&argv, GitIo::Capture);
+        assert_eq!(*told.lock().expect("lock"), [RootRefusal::PathHasEquals]);
+
+        assert_eq!(
+            TrustedRoots::for_instance("https://*.example.org", insecure()).instance_root_refusal(),
+            Some(&RootRefusal::HostRejected { host: "*.example.org".into() })
+        );
+    }
+
+    /// Only an `https` clone URL on another host is worth a note: over `http` there is no
+    /// certificate to check, so nothing changes for git.
+    #[test]
+    fn another_host_is_reported_only_for_an_https_clone_url() {
+        let off = TrustedRoots::for_instance("https://git.example.org", insecure());
+        assert_eq!(
+            off.learn_from_clone_url("http://git.internal/them/proj.git", "them/proj"),
+            Learned::Nothing
+        );
+        assert!(matches!(
+            off.learn_from_clone_url("https://git.internal/them/proj.git", "them/proj"),
+            Learned::OtherHost { .. }
+        ));
+    }
+
+    /// git's urlmatch keeps a host's trailing dot: `h.` and `h` are two hosts to it, so a
+    /// remote is covered only where git would apply the root's settings.
+    #[test]
+    fn coverage_compares_hosts_as_git_does() {
+        let dotted = TrustedRoots::for_instance("https://git.example.org.", insecure());
+        assert!(dotted.covers("https://GIT.example.org./o/r.git"));
+        assert!(!dotted.covers("https://git.example.org/o/r.git"));
+        let plain = TrustedRoots::for_instance("https://git.example.org", insecure());
+        assert!(!plain.covers("https://git.example.org./o/r.git"));
     }
 
     #[test]

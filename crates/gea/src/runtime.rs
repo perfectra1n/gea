@@ -438,10 +438,15 @@ impl Runtime {
         let client = builder.build()?;
         // Only now is the instance known, and git's TLS settings are scoped to its root; the
         // ROOT_URL root joins the same shared set once a repository from the API reveals it.
-        let trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
-        // Not during a completion, whose stderr lands on the user's prompt.
-        if trusted.instance_root_refused() && matches!(mode, Mode::Command) {
-            support::warn(&unpassable_note(host.as_str()));
+        let mut trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
+        // Said when git is about to reach the network, once a process, and never during a
+        // completion, whose stderr lands on the user's prompt.
+        if matches!(mode, Mode::Command) {
+            let name = host.to_string();
+            trusted = trusted.on_refusal(move |why| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| support::warn(&unpassable_note(&name, why)));
+            });
         }
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
@@ -1519,14 +1524,26 @@ pub mod testing {
     }
 }
 
-/// Said when the instance's own URL keeps its TLS settings from reaching git (its path holds an
-/// `=`, which git cannot take in a configuration key): git checks its certificate as usual.
-fn unpassable_note(host: &str) -> String {
+/// Said when the instance's own URL keeps its TLS settings from reaching git, in terms of why:
+/// git then checks its certificate as usual.
+fn unpassable_note(host: &str, why: &gitea_core::context::git::RootRefusal) -> String {
+    use gitea_core::context::git::RootRefusal;
+    let cause = match why {
+        RootRefusal::PathHasEquals => {
+            "its URL path holds '=', which git cannot read in a configuration key".to_owned()
+        }
+        RootRefusal::HostRejected { host } => format!(
+            "its host {host:?} is not a plain host name or IP address (a '*' would be a wildcard \
+             to git)"
+        ),
+        RootRefusal::NotHttp => "its URL is not an http(s) URL".to_owned(),
+        RootRefusal::PathRejected => "its URL path holds characters git cannot be given".to_owned(),
+    };
     format!(
         "note: {host}'s TLS settings (certificate checks, CA, client certificate) cannot be given \
-         to git: its URL path holds '=', which git cannot read in a configuration key. git checks \
-         its certificate as it would by default, and a clone may fail on it. Trust the \
-         instance's CA in the system trust store, or reach it at an address without '='."
+         to git: {cause}. git checks its certificate as it would by default, and may fail on \
+         it. Trust the instance's CA in the system trust store, or reach it at an address \
+         without that."
     )
 }
 
@@ -1547,10 +1564,16 @@ fn elsewhere_note(clone_host: &str, instance_host: &str, host: &str) -> String {
 mod tests {
     /// Bug this prevents: an instance whose settings could not reach git, silently.
     #[test]
-    fn the_unpassable_note_names_the_host_and_the_way_out() {
-        let note = super::unpassable_note("git.example.org/a=b");
+    fn the_unpassable_note_names_the_host_the_reason_and_the_way_out() {
+        use gitea_core::context::git::RootRefusal;
+        let note = super::unpassable_note("git.example.org/a=b", &RootRefusal::PathHasEquals);
         assert!(note.contains("git.example.org/a=b's TLS settings"), "{note}");
+        assert!(note.contains("holds '='"), "{note}");
         assert!(note.contains("system trust store"), "{note}");
+        let wild = RootRefusal::HostRejected { host: "*.example.org".into() };
+        let note = super::unpassable_note("w", &wild);
+        assert!(note.contains("\"*.example.org\""), "{note}");
+        assert!(!note.contains("'='"), "worded from the real reason: {note}");
     }
 
     /// The note names both hosts and both fixes, on the host the command ran against.
