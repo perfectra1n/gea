@@ -484,15 +484,15 @@ impl HostEntry {
     /// instance saved as `http://`.
     pub fn serves_origin(&self, protocol: &str, authority: &str) -> bool {
         let protocol = protocol.to_ascii_lowercase();
-        if !matches!(protocol.as_str(), "http" | "https") {
-            return false;
-        }
-        let Ok(saved) = url::Url::parse(&self.url) else { return false };
-        let Ok(asked) = url::Url::parse(&format!("{protocol}://{authority}/")) else {
-            return false;
-        };
-        saved.scheme() == asked.scheme()
-            && saved.port_or_known_default() == asked.port_or_known_default()
+        matches!(protocol.as_str(), "http" | "https")
+            && same_origin(&self.url, &format!("{protocol}://{authority}/"))
+    }
+
+    /// Whether a URL that names this instance with a scheme (`GEA_HOST=https://h`) names it as
+    /// it is saved: the same scheme and effective port, as [`HostEntry::serves_origin`] matches
+    /// git's request. A name with no scheme is the saved host's, whatever its scheme.
+    pub fn named_by(&self, named: &str) -> bool {
+        !named.contains("://") || same_origin(&self.url, named)
     }
 
     /// The REST base, e.g. `https://example.org/gitea/api/v1`.
@@ -549,6 +549,19 @@ struct SavedHosts<'a> {
     active: Option<&'a HostKey>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<&'a HostEntry>,
+}
+
+/// Whether `a` and `b` are one origin's: the same scheme and the same effective port (443 for
+/// https and 80 for http when none is written). The one rule for handing a credential to an
+/// address: [`HostEntry::serves_origin`] and [`HostEntry::named_by`] both ask it.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme().eq_ignore_ascii_case(b.scheme())
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
 }
 
 /// The parsed `hosts.toml`, plus the warnings gathered while loading it.

@@ -2086,7 +2086,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         ),
         Warning { fix: WarningFix::NameTheInstance { var, host }, .. } => a.todo(
             Line::text(format!("to send ${var} to {host}, name that instance for it: "))
-                .and_cmd(format!("export GEA_HOST={host}")),
+                .and_cmd(format!("export GEA_HOST={}", crate::dry_run::shell_word(host))),
         ),
         Warning { fix: WarningFix::SetOneOf { var, values }, .. } => a.todo(
             Line::text("set it to one of the values gea reads: ")

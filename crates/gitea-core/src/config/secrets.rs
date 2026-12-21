@@ -668,12 +668,16 @@ impl<'a> EnvStore<'a> {
                 let typed = users_own && self.typed_host.as_ref() == Some(host);
                 env_fallback_instance(self.env).filter(|_| !typed)
             });
+        // The host as a later run reads it: its whole address where its name alone would read
+        // back with another scheme.
+        let entry = hosts.get(host);
+        let spelled = entry.and_then(super::hosts::HostEntry::host_flag);
         let held = |problem: String| {
             self.warnings.borrow_mut().push(ErrorKind::Warning {
                 problem,
                 fix: crate::error::WarningFix::NameTheInstance {
                     var: found.name.clone(),
-                    host: host.to_string(),
+                    host: spelled.clone().unwrap_or_else(|| host.to_string()),
                 },
             });
             None
@@ -688,9 +692,14 @@ impl<'a> EnvStore<'a> {
             }
             return Some(found);
         };
+        // The host, and, when the variable names a scheme, the same scheme and port: a token
+        // issued for `https://h` never travels to `http://h`.
         let is_host = match hosts.resolve(&url) {
-            Ok(Some(entry)) => entry.name == *host,
-            Ok(None) => HostKey::parse(&url).is_ok_and(|key| key == *host),
+            Ok(Some(named)) => named.name == *host && named.named_by(&url),
+            Ok(None) => {
+                HostKey::parse(&url).is_ok_and(|key| key == *host)
+                    && entry.is_none_or(|e| e.named_by(&url))
+            }
             Err(e) => {
                 self.warnings.borrow_mut().push(*e.kind);
                 return None;
@@ -1355,6 +1364,51 @@ mod tests {
         assert!(store.get(&key, "", Slot::Api, &hosts).unwrap().is_none());
         let said = format!("{:?}", store.take_warnings());
         assert!(said.contains("both"), "{said}");
+    }
+
+    /// Bug this prevents: a token the environment issued for `https://h` sent to `http://h`, or to
+    /// `https://h:8443`. The instance the environment names is matched by scheme and effective
+    /// port as well as by host, as the credential helper matches git's request; a name with no
+    /// scheme is the saved host's, as it is everywhere.
+    #[test]
+    fn an_environment_token_keeps_to_its_instances_scheme_and_port() {
+        let (_d, hosts, saved) = fixture();
+        let token_for = |named: &str| {
+            let env = MapEnv::new().with("GITEA_HOST", named).with("GITEA_TOKEN", "t");
+            EnvStore::new(&env).get(&saved, "perf3ct", Slot::Api, &hosts).unwrap()
+        };
+        for named in ["git.example.org", "https://git.example.org", "https://git.example.org:443/"]
+        {
+            assert!(token_for(named).is_some(), "{named}");
+        }
+        for named in ["http://git.example.org", "https://git.example.org:8443"] {
+            assert!(token_for(named).is_none(), "{named}");
+        }
+    }
+
+    /// Bug this prevents: the remedy for a token held back from a plain-http instance naming it
+    /// in a way a later run reads as https. `export GEA_HOST=…` is spelled as `--host` is, with
+    /// the whole address where the name alone would read back with another scheme.
+    #[test]
+    fn the_remedy_names_the_host_as_a_later_run_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hosts = Hosts::empty_at(&dir.path().join("hosts.toml"));
+        let key = hosts.add_host("http://plain.example:3000").unwrap().name.clone();
+        let env = MapEnv::new().with("GITEA_HOST", "https://ci.example").with("GITEA_TOKEN", "t");
+        let store = EnvStore::new(&env);
+        assert!(store.get(&key, "", Slot::Api, &hosts).unwrap().is_none());
+        let fixes: Vec<String> = store
+            .take_warnings()
+            .into_iter()
+            .filter_map(|k| match k {
+                ErrorKind::Warning {
+                    fix: crate::error::WarningFix::NameTheInstance { host, .. },
+                    ..
+                } => Some(host),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fixes, ["http://plain.example:3000"]);
     }
 
     #[test]
