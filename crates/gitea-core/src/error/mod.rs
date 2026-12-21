@@ -158,6 +158,7 @@ impl std::error::Error for Error {
             | NoHostConfigured
             | UnknownHost { .. }
             | NotAuthenticated { .. }
+            | UnknownLogin { .. }
             | WebSessionMissing { .. }
             | WebSessionExpired { .. }
             | WebLoginFailed { .. }
@@ -994,6 +995,13 @@ pub enum ErrorKind {
     NotAuthenticated {
         host: String,
     },
+    /// `--login` (or `$GEA_USER`) names a login the host has none of: a usage error, which says
+    /// which logins the host does have and how to add the one named.
+    UnknownLogin {
+        host: String,
+        login: String,
+        known: Vec<String>,
+    },
     /// No web session is filed for this host, and one is required: the route being asked for is
     /// not in the API, so an API token cannot substitute.
     WebSessionMissing {
@@ -1658,7 +1666,8 @@ impl ErrorKind {
             | UnknownJsonField { .. }
             | JqCompile { .. }
             | Template { .. }
-            | ConnectionSetting { .. } => 2,
+            | ConnectionSetting { .. }
+            | UnknownLogin { .. } => 2,
 
             NotAuthenticated { .. }
             | TokenRejected { .. }
@@ -1806,6 +1815,7 @@ impl ErrorKind {
         match self {
             // The credential, or the way to get one: the same for every request.
             NotAuthenticated { .. }
+            | UnknownLogin { .. }
             | TokenRejected { .. }
             | InsufficientScope { .. }
             | TwoFactorRequired { .. }

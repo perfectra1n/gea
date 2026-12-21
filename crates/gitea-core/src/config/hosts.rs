@@ -1157,9 +1157,11 @@ impl Hosts {
         if let Some(u) = requested {
             return match host.login(u) {
                 Some(l) => Ok(l.user.clone()),
-                None => Err(usage(format!(
-                    "no login {u:?} on {key}; run `gea auth login --host {key}`"
-                ))),
+                None => Err(Error::new(ErrorKind::UnknownLogin {
+                    host: key.to_string(),
+                    login: u.to_owned(),
+                    known: host.logins.iter().map(|l| l.user.clone()).collect(),
+                })),
             };
         }
         if let Some(active) = &host.active_login

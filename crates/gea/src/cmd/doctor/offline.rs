@@ -378,11 +378,8 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
     let helper = git.try_run(&["config", "--get-urlmatch", "credential.helper", &entry.url]);
     match helper {
         Ok(out) if out.ok => {
-            if crate::cmd::auth::setup_git::is_gea_helper(out.stdout.trim()) {
-                Check::ok(
-                    CheckName::Git,
-                    format!("{version}; gea is the credential helper for {}", entry.url),
-                )
+            if let Some(path) = crate::cmd::auth::setup_git::gea_helper_path(out.stdout.trim()) {
+                helper_check(&version, &entry.url, &path, setup())
             } else {
                 // Never the value: a helper written inline can carry a password.
                 Check::warning(
@@ -399,6 +396,28 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
         ),
         Err(e) => Check::from_error(CheckName::Git, Some(&version), &e),
     }
+}
+
+/// gea is git's credential helper for `url`, by way of `path`: fine while `path` is an
+/// executable file, and a warning when it has gone (gea moved, an old build deleted), since git
+/// would then fail every clone, fetch and push of the instance's repositories.
+fn helper_check(version: &str, url: &str, path: &Path, setup: Fix) -> Check {
+    use is_executable::IsExecutable;
+    if path.is_file() && path.is_executable() {
+        return Check::ok(
+            CheckName::Git,
+            format!("{version}; gea is the credential helper for {url}"),
+        );
+    }
+    Check::warning(
+        CheckName::Git,
+        format!(
+            "{version}; git's credential helper for {url} runs {}, which is not an executable \
+             file",
+            path.display()
+        ),
+        Some(setup),
+    )
 }
 
 // ---------------------------------------------------------------------------------------- ssh
@@ -667,6 +686,22 @@ mod tests {
         let c = git_check(&l);
         assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
         assert!(c.fix.unwrap().to_string().contains("gea auth setup-git --host forge.test"));
+    }
+
+    /// Bug this prevents: a helper entry naming a gea that has since moved or been deleted
+    /// reported as fine, while git fails every push to the instance.
+    #[test]
+    fn a_helper_naming_a_missing_gea_warns_with_setup_git() {
+        let setup = Fix::shell(&["gea", "auth", "setup-git", "--host", "forge.test"]);
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone/gea");
+        let c = helper_check("git version 2.45", "https://forge.test", &gone, setup.clone());
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.detail.contains("gone/gea"), "{}", c.detail);
+        assert_eq!(c.fix, Some(setup.clone()));
+        let exe = std::env::current_exe().unwrap();
+        let c = helper_check("git version 2.45", "https://forge.test", &exe, setup);
+        assert_eq!(c.status, super::super::check::Status::Ok, "{c:?}");
     }
 
     fn git_check(l: &Local<'_>) -> Check {

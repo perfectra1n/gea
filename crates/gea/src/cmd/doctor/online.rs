@@ -46,13 +46,7 @@ enum Usable {
 pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Error>) {
     let mut rt = match Runtime::inspect(globals, how()) {
         Ok(rt) => rt,
-        Err(e) => {
-            let [_, account, repository] = skipped("the instance check failed");
-            return (
-                [Check::from_error(CheckName::Instance, None, &e), account, repository],
-                Vec::new(),
-            );
-        }
+        Err(e) => return (unbuilt(globals, &e), Vec::new()),
     };
     let warnings = rt.take_warnings();
     let checks = crate::runtime::block_on_value(async {
@@ -75,6 +69,69 @@ pub fn checks(globals: &GlobalOpts) -> ([Check; 3], Vec<Error>) {
         [instance, account, repository]
     });
     (checks, warnings)
+}
+
+/// What a failure to build the runtime is about, and so which check reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Broke {
+    /// The connection settings (a CA or client certificate that will not load): the connection
+    /// check says so already, and nothing can reach the instance.
+    Connection,
+    /// The login or the credential (`--login` naming none, a keyring that refused): the instance
+    /// can still be asked who it is, anonymously.
+    Account,
+    /// Anything else: reported on the instance check.
+    Other,
+}
+
+impl Broke {
+    fn of(e: &Error) -> Self {
+        match e.kind() {
+            ErrorKind::ConnectionSetting { .. } => Self::Connection,
+            ErrorKind::NotAuthenticated { .. }
+            | ErrorKind::UnknownLogin { .. }
+            | ErrorKind::KeyringUnavailable { .. }
+            | ErrorKind::CredFilePermissions { .. } => Self::Account,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The three checks when the runtime could not be built, each failure on the check it is about.
+fn unbuilt(globals: &GlobalOpts, e: &Error) -> [Check; 3] {
+    match Broke::of(e) {
+        Broke::Connection => skipped("the connection settings did not load"),
+        Broke::Account => [
+            anonymous_instance(globals),
+            Check::from_error(CheckName::Account, None, e),
+            Check::skipped(CheckName::Repository, "the account check did not pass"),
+        ],
+        Broke::Other => {
+            let [_, account, repository] = skipped("the instance check failed");
+            [Check::from_error(CheckName::Instance, None, e), account, repository]
+        }
+    }
+}
+
+/// [`unbuilt`], for the command-level tests.
+#[cfg(test)]
+pub(super) fn unbuilt_for_test(globals: &GlobalOpts, e: &Error) -> [Check; 3] {
+    unbuilt(globals, e)
+}
+
+/// The instance check with no credential, for when none could be read: `GET /version` is public
+/// on a default instance.
+fn anonymous_instance(globals: &GlobalOpts) -> Check {
+    let (host, client) = match crate::runtime::anonymous_client(globals, REQUEST_TIMEOUT) {
+        Ok(found) => found,
+        Err(e) => return Check::from_error(CheckName::Instance, None, &e),
+    };
+    crate::runtime::block_on_value(async {
+        match bounded(&host, probe::instance(&client)).await {
+            Ok(found) => answered(&host, &found),
+            Err(e) => Check::from_error(CheckName::Instance, None, &e),
+        }
+    })
 }
 
 /// Add to the report what the runtime warned about and no check already says: a keyring that
@@ -120,25 +177,7 @@ async fn bounded<T>(host: &str, fut: impl Future<Output = Result<T>>) -> Result<
 async fn instance(rt: &Runtime) -> Check {
     let host = rt.host().to_string();
     match bounded(&host, probe::instance(rt.client())).await {
-        Ok(found) => {
-            let flavour = Flavour::detect(&found.version);
-            let detail = format!(
-                "{host} · {} · {} ms",
-                crate::output::table::defang_line(&flavour.describe(&found.version)),
-                found.latency.as_millis()
-            );
-            match older_than_spec(&flavour, &found.version) {
-                Some(spec) => Check::warning(
-                    CheckName::Instance,
-                    format!(
-                        "{detail}; older than the Gitea API gea was built for ({spec}), so some \
-                         commands may not exist there"
-                    ),
-                    Some(Fix::gea(render::command_with("nodeinfo", &[], Some(&host), None))),
-                ),
-                None => Check::ok(CheckName::Instance, detail),
-            }
-        }
+        Ok(found) => answered(&host, &found),
         Err(e) if matches!(e.ctx.status, Some(401 | 403)) => Check::ok(
             CheckName::Instance,
             format!("{host} answers, and refuses this credential (see account)"),
@@ -147,15 +186,40 @@ async fn instance(rt: &Runtime) -> Check {
     }
 }
 
-/// The spec version gea was built for, when the server's Gitea API is older than it.
+/// The instance check once `/version` answered: its software and version, and a warning when
+/// it is a major version behind what gea was built for.
+fn answered(host: &str, found: &probe::Instance) -> Check {
+    let flavour = Flavour::detect(&found.version);
+    let detail = format!(
+        "{host} · {} · {} ms",
+        crate::output::table::defang_line(&flavour.describe(&found.version)),
+        found.latency.as_millis()
+    );
+    match older_than_spec(&flavour, &found.version) {
+        Some(spec) => Check::warning(
+            CheckName::Instance,
+            format!(
+                "{detail}; a major version older than the Gitea API gea was built for \
+                 ({spec}), so some commands may not exist there"
+            ),
+            Some(Fix::gea(render::command_with("nodeinfo", &[], Some(host), None))),
+        ),
+        None => Check::ok(CheckName::Instance, detail),
+    }
+}
+
+/// The spec version gea was built for, when the server's Gitea is a whole major version older:
+/// the boundary at which commands gea offers may be missing there. A minor version behind (a
+/// 28.2 server for a 28.4 build) is not worth a standing warning, and Forgejo is not compared at
+/// all: the Gitea version its `+gitea-` suffix names has been frozen for years and says nothing
+/// about what its API offers today (`gea nodeinfo` says what it is).
 fn older_than_spec(flavour: &Flavour, version: &str) -> Option<String> {
     let api = match flavour {
         Flavour::Gitea => version.trim(),
-        Flavour::Forgejo { gitea } => gitea.as_str(),
-        Flavour::Unknown => return None,
+        Flavour::Forgejo { .. } | Flavour::Unknown => return None,
     };
     let spec = crate::spec_version();
-    let (server, built) = (major_minor(api)?, major_minor(spec)?);
+    let ((server, _), (built, _)) = (major_minor(api)?, major_minor(spec)?);
     (server < built).then(|| spec.to_owned())
 }
 
@@ -336,6 +400,12 @@ pub fn rerun(globals: &GlobalOpts, offline: bool) -> Command {
     if let Some(r) = &globals.repo {
         cmd = cmd.flag_value("-R", &r.to_string());
     }
+    if let Some(login) = globals.login.as_deref() {
+        cmd = cmd.flag_value("--login", login);
+    }
+    if let Some(cwd) = &globals.cwd {
+        cmd = cmd.flag_value("--cwd", &cwd.path().to_string_lossy());
+    }
     if offline {
         cmd = cmd.flag("--offline");
     }
@@ -350,11 +420,63 @@ mod tests {
     fn a_server_older_than_the_spec_is_noticed() {
         assert_eq!(major_minor("1.25.0-rc1"), Some((1, 25)));
         assert_eq!(major_minor("v1.22"), Some((1, 22)));
+        let (major, minor) = major_minor(crate::spec_version()).unwrap();
         assert!(older_than_spec(&Flavour::Gitea, "1.0.0").is_some());
         assert!(older_than_spec(&Flavour::Gitea, "999.0.0").is_none());
-        let forgejo = Flavour::detect("11.0.1+gitea-1.0.0");
-        assert!(older_than_spec(&forgejo, "11.0.1+gitea-1.0.0").is_some());
+        // A minor version behind the build is no warning.
+        let behind = format!("{major}.{}.0", minor.saturating_sub(1));
+        assert!(older_than_spec(&Flavour::Gitea, &behind).is_none(), "{behind}");
+        // Forgejo's frozen `+gitea-1.22` says nothing about its API: never compared.
+        let forgejo = Flavour::detect("11.0.1+gitea-1.22.0");
+        assert!(older_than_spec(&forgejo, "11.0.1+gitea-1.22.0").is_none());
         assert!(older_than_spec(&Flavour::Unknown, "").is_none());
+    }
+
+    /// The rerun names everything that chose the host, the login and the checkout.
+    #[test]
+    fn the_rerun_carries_the_flags_that_chose_what_was_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let globals = GlobalOpts {
+            host: Some("forge.test".into()),
+            login: Some("-odd".into()),
+            cwd: cwd.parse().ok(),
+            repo: "o/r".parse().ok(),
+            ..GlobalOpts::default()
+        };
+        let printed = rerun(&globals, true).to_string();
+        let shown = std::path::absolute(dir.path()).unwrap();
+        let cwd = gitea_core::dry_run::shell_word(&shown.to_string_lossy());
+        assert_eq!(
+            printed,
+            format!("gea doctor --host forge.test -R o/r --login=-odd --cwd {cwd} --offline")
+        );
+        assert_eq!(rerun(&GlobalOpts::default(), false).to_string(), "gea doctor");
+    }
+
+    /// A runtime that cannot be built is reported on the check its failure is about.
+    #[test]
+    fn a_failure_to_build_the_runtime_goes_to_the_check_it_is_about() {
+        let login = Error::new(ErrorKind::UnknownLogin {
+            host: "forge.test".into(),
+            login: "bob".into(),
+            known: vec![],
+        });
+        assert_eq!(Broke::of(&login), Broke::Account);
+        let conn = Error::new(ErrorKind::ConnectionSetting {
+            host: "forge.test".into(),
+            key: gitea_core::config::InstanceKey::CaFile,
+            path: None,
+            reason: "unreadable".into(),
+        });
+        assert_eq!(Broke::of(&conn), Broke::Connection);
+        let [instance, account, repository] = unbuilt(&GlobalOpts::default(), &conn);
+        assert_eq!(
+            [instance.status, account.status, repository.status],
+            [Status::Skipped, Status::Skipped, Status::Skipped]
+        );
+        let other = Error::new(ErrorKind::NoHostConfigured);
+        assert_eq!(Broke::of(&other), Broke::Other);
     }
 
     #[test]

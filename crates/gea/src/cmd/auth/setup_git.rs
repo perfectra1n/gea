@@ -127,29 +127,25 @@ const EMPTY: &str = "^$";
 const ANY_GEA: &str =
     r"^!('([^']|'\\'')*[/\]gea(\.exe)?'|[^' ]*[/\]gea(\.exe)?) auth git-credential$";
 
-/// Whether `value`, a `credential.helper` entry, is a gea's: what [`ANY_GEA`] matches, read the
-/// same way here for `gea doctor`, which asks whether git will call gea for a host.
-pub(crate) fn is_gea_helper(value: &str) -> bool {
-    let Some(program) =
-        value.strip_prefix('!').and_then(|v| v.strip_suffix(" auth git-credential"))
-    else {
-        return false;
-    };
+/// The executable a gea `credential.helper` entry runs, as written in it; `None` when the entry
+/// is not a gea's. What [`ANY_GEA`] matches, read the same way here for `gea doctor`, which asks
+/// whether git will call gea for a host.
+pub(crate) fn gea_helper_path(value: &str) -> Option<std::path::PathBuf> {
+    let program = value.strip_prefix('!')?.strip_suffix(" auth git-credential")?;
     let path = match program.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')) {
         // Quoted: anything but a lone quote, which is written `'\''`.
         Some(quoted) => {
-            let unquoted = quoted.replace(r"'\''", "");
-            if unquoted.contains('\'') {
-                return false;
+            if quoted.replace(r"'\''", "").contains('\'') {
+                return None;
             }
             quoted.replace(r"'\''", "'")
         }
         // Bare: no quote or space anywhere.
         None if !program.contains(['\'', ' ']) => program.to_owned(),
-        None => return false,
+        None => return None,
     };
     let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    path.len() > name.len() && matches!(name, "gea" | "gea.exe")
+    (path.len() > name.len() && matches!(name, "gea" | "gea.exe")).then(|| path.into())
 }
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -648,6 +644,20 @@ mod tests {
     /// or removing another tool's helper while at it. Checked by git itself, whose regex
     /// dialect is the one that matters.
     #[test]
+    fn a_gea_helper_names_the_executable_it_runs() {
+        let path = |v: &str| gea_helper_path(v).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            path("!/usr/local/bin/gea auth git-credential").as_deref(),
+            Some("/usr/local/bin/gea")
+        );
+        assert_eq!(
+            path(r"!'/home/o'\''neil/gea' auth git-credential").as_deref(),
+            Some("/home/o'neil/gea")
+        );
+        assert_eq!(path("!gh auth git-credential"), None);
+    }
+
+    #[test]
     fn any_gea_helper_is_removed_and_no_other() {
         if Command::new("git").arg("--version").output().is_err() {
             return;
@@ -675,10 +685,10 @@ mod tests {
             assert!(git(&["--add", key, value]).status.success());
         }
         for value in &kept {
-            assert!(!is_gea_helper(value), "{value} is not gea's");
+            assert!(gea_helper_path(value).is_none(), "{value} is not gea's");
         }
         for value in &gone {
-            assert!(is_gea_helper(value), "{value} is gea's");
+            assert!(gea_helper_path(value).is_some(), "{value} is gea's");
         }
         assert!(git(&["--unset-all", key, ANY_GEA]).status.success());
         let left = String::from_utf8(git(&["--get-all", key]).stdout).unwrap();

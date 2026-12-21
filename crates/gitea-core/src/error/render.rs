@@ -429,6 +429,7 @@ pub fn headline(kind: &ErrorKind) -> String {
         NoHostConfigured => "no Gitea host configured".to_owned(),
         UnknownHost { given, .. } => format!("host {given} is not configured"),
         NotAuthenticated { host } => format!("you are not logged in to {host}"),
+        UnknownLogin { host, login, .. } => format!("{host} has no login {login}"),
         WebSessionMissing { host } => format!("no web session for {host}"),
         WebSessionExpired { host } => format!("your web session for {host} has expired"),
         WebLoginFailed { host, .. } => format!("{host} rejected the sign-in"),
@@ -1635,6 +1636,12 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::note(
                 "git.example.org and www.git.example.org are separate hosts.",
             )),
+
+        UnknownLogin { host, login, known } => {
+            let a = a.fact("logins", if known.is_empty() { "none".to_owned() } else { known.join(", ") });
+            a.todo(Line::step(1, here(ctx, Some(host), "auth login", None)).and_text(format!("  (and log in as {login})")))
+                .todo(Line::note("or pick one of the logins above with --login"))
+        }
 
         NotAuthenticated { host } => a
             .fact("host", host)
@@ -3441,6 +3448,7 @@ mod tests {
             NoHostConfigured => "NoHostConfigured",
             UnknownHost { .. } => "UnknownHost",
             NotAuthenticated { .. } => "NotAuthenticated",
+            UnknownLogin { .. } => "UnknownLogin",
             WebSessionMissing { .. } => "WebSessionMissing",
             WebSessionExpired { .. } => "WebSessionExpired",
             WebLoginFailed { .. } => "WebLoginFailed",
@@ -3668,6 +3676,11 @@ mod tests {
             NoHostConfigured,
             UnknownHost { given: "codeberg.org".into(), known: vec!["git.example.org".into()] },
             NotAuthenticated { host: "git.example.org".into() },
+            UnknownLogin {
+                host: "git.example.org".into(),
+                login: "bob".into(),
+                known: vec!["perf3ct".into()],
+            },
             WebSessionMissing { host: "git.example.org".into() },
             WebSessionExpired { host: "git.example.org".into() },
             // Both shapes: the server's message is the useful half when there is one, and its

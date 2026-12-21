@@ -288,3 +288,25 @@ fn an_environment_tokens_account_is_not_compared_with_the_saved_login() {
     let (_, out) = run_captured(&["doctor", "--json", "name,status"], fake, t::checkout);
     assert_eq!(status_of(&statuses(&out), "account"), "warning", "{out}");
 }
+
+/// Bug this prevents: `--login` naming a login the host does not have reported as the instance
+/// failing. The account check says so, and the instance is still asked who it is, anonymously.
+#[test]
+fn an_unknown_login_fails_the_account_and_still_probes_the_instance() {
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/version", Canned::json(200, VERSION)));
+    let globals = crate::global::GlobalOpts::default();
+    let e = gitea_core::error::Error::new(gitea_core::error::ErrorKind::UnknownLogin {
+        host: "forge.test".into(),
+        login: "bob".into(),
+        known: vec!["tester".into()],
+    });
+    seam::install(seam::Seam { transport: fake.clone(), git: t::checkout });
+    let [instance, account, repository] = super::online::unbuilt_for_test(&globals, &e);
+    seam::clear();
+    assert_eq!(instance.status, super::check::Status::Ok, "{instance:?}");
+    assert_eq!(account.status, super::check::Status::Failed, "{account:?}");
+    assert!(account.fix.unwrap().to_string().contains("auth login"));
+    assert_eq!(repository.status, super::check::Status::Skipped);
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/version").len(), 1);
+}

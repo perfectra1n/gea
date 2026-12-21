@@ -18,6 +18,7 @@ Proxy                        6
 NoHostConfigured             4
 UnknownHost                  4
 NotAuthenticated             4
+UnknownLogin                 2
 WebSessionMissing            1
 WebSessionExpired            1
 WebLoginFailed               1
