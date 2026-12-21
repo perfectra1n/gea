@@ -10,8 +10,8 @@ use std::str::FromStr;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::error::Result;
 use gitea_core::error::render::Command;
+use gitea_core::error::{NotFound, Result};
 use gitea_core::types::ids::{IssueIndex, ProjectId};
 use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::Issue;
@@ -531,9 +531,8 @@ pub async fn keep_existing_links(
                 // A 404 for the issue; were the repository gone, the create would say so.
                 Err(e)
                     if matches!(
-                        e.kind(),
-                        gitea_core::ErrorKind::ResourceNotFound { .. }
-                            | gitea_core::ErrorKind::RepoNotFound { .. }
+                        e.not_found(),
+                        Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository)
                     ) =>
                 {
                     support::warn(&format!(

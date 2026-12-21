@@ -423,8 +423,7 @@ async fn failing_runs(term: &Term, api: &Api, slug: &RepoSlug, cap: usize) -> Fa
 /// Whether the runs route answered "not for you": a 404 (Actions off, or a checkout of a
 /// repository this instance does not have) or a 403.
 fn unreadable(e: &gitea_core::Error) -> bool {
-    e.is_not_found()
-        || matches!(e.kind(), ErrorKind::RepoNotFound { .. } | ErrorKind::Forbidden { .. })
+    e.not_found().is_some() || matches!(e.kind(), ErrorKind::Forbidden { .. })
 }
 
 /// The latest run of each (workflow and ref, event, branch), newest first.

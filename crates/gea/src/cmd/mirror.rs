@@ -32,7 +32,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, NotFound, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
@@ -451,8 +451,8 @@ fn first_line(s: &str) -> String {
 /// Push-mirror endpoints 404 when the *instance* has mirroring switched off, which is
 /// indistinguishable from a missing repository by status alone.
 fn explain(e: Error) -> Error {
-    match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => e.with_hint(
+    match e.not_found() {
+        Some(NotFound::Route) => e.with_hint(
             "this instance did not answer the mirror endpoint. Mirroring can be switched off \
              instance-wide with [mirror] ENABLED = false (and push mirrors separately with \
              ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `gea nodeinfo`.",
@@ -462,8 +462,8 @@ fn explain(e: Error) -> Error {
 }
 
 fn explain_named(e: Error, remote: &str) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
+    match e.not_found() {
+        Some(NotFound::Object) => e.with_hint(format!(
             "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `gea mirror list`."
         )),
         _ => explain(e),
@@ -483,6 +483,7 @@ fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::cmd::support::testing::example as testing;
+    use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 
