@@ -14,7 +14,9 @@ use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::{Checkout, FetchSpec, GitCtx, LocalBranch, in_the_way};
+use gitea_core::context::git::{
+    Checkout, FetchSpec, GitCtx, LocalBranch, in_the_way, removed_in_the_way,
+};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_model::PullRequest;
@@ -64,6 +66,9 @@ pub enum KeptBecause {
     /// It is checked out, and switching to the base branch would overwrite these untracked or
     /// ignored files, so git refused.
     InTheWay(Vec<String>),
+    /// It is checked out, and switching to the base branch would remove these untracked files
+    /// (the base deletes them, and they are not in the index), so git refused.
+    WouldRemove(Vec<String>),
     /// It is checked out, and the base branch is checked out in the worktree at `path`, which git
     /// will not check out a second time.
     BaseElsewhere { base: String, path: String },
@@ -317,12 +322,14 @@ pub fn prune(
             if gitea_core::dry_run::withheld(&e) {
                 return Err(e);
             }
-            let why = match (in_the_way(&e), git.branch_in_use(&base)) {
-                (Some(paths), _) => KeptBecause::InTheWay(paths),
-                (None, Ok(Some(path))) => {
-                    KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
-                }
-                (None, _) => KeptBecause::SwitchRefused(git_said(&e)),
+            let why = if let Some(paths) = in_the_way(&e) {
+                KeptBecause::InTheWay(paths)
+            } else if let Some(paths) = removed_in_the_way(&e) {
+                KeptBecause::WouldRemove(paths)
+            } else if let Ok(Some(path)) = git.branch_in_use(&base) {
+                KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
+            } else {
+                KeptBecause::SwitchRefused(git_said(&e))
             };
             return kept(why);
         }
@@ -420,6 +427,16 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
                 "you are on {branch}, which was merged; switching to the base would overwrite \
                  untracked or ignored files ({}), so it was kept; move them aside, switch away, \
                  and delete it with `{}`",
+                paths.join(", "),
+                delete(branch)
+            ),
+        ),
+        Pruned::Kept { branch, why: KeptBecause::WouldRemove(paths) } => (
+            Level::Note,
+            format!(
+                "you are on {branch}, which was merged; switching to the base would remove \
+                 untracked files ({}), so it was kept; move them aside, switch away, and delete \
+                 it with `{}`",
                 paths.join(", "),
                 delete(branch)
             ),
@@ -865,7 +882,7 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
     match git.merge_ff_only(&tip) {
         Ok(true) => FastForward::Done,
         Ok(false) => FastForward::Failed,
-        Err(e) => match (in_the_way(&e), gitea_core::context::git::removed_in_the_way(&e)) {
+        Err(e) => match (in_the_way(&e), removed_in_the_way(&e)) {
             (Some(paths), _) => FastForward::InTheWay(paths),
             (None, Some(paths)) => FastForward::WouldRemove(paths),
             (None, None) => FastForward::Failed,
@@ -1050,6 +1067,7 @@ mod tests {
             KeptBecause::HeadUnavailable,
             KeptBecause::Unpushed,
             KeptBecause::InTheWay(vec!["a".into()]),
+            KeptBecause::WouldRemove(vec!["a".into()]),
             KeptBecause::BaseElsewhere { base: "main".into(), path: "/w".into() },
         ] {
             let pruned = Pruned::Kept { branch: evil.to_owned(), why: why.clone() };

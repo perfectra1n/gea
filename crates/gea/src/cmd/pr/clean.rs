@@ -294,6 +294,14 @@ fn kept(branch: &str, why: &KeptBecause, n: i64, remote: Option<&str>) -> Error 
                 defang_line(&paths.join(", "))
             ),
         ),
+        KeptBecause::WouldRemove(paths) => (
+            "checked out",
+            format!(
+                "{branch} is checked out and switching to the base branch would remove untracked \
+                 files ({}), so nothing was deleted; move them aside and run again",
+                defang_line(&paths.join(", "))
+            ),
+        ),
         KeptBecause::BaseElsewhere { base, path } => (
             "checked out",
             format!(
@@ -650,6 +658,23 @@ mod tests {
         let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
         assert!(said.contains("config/local.toml"), "{said}");
         assert!(!said.contains("uncommitted changes?"), "{said}");
+        assert!(!deleted(&git, "topic"));
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// Bug this prevents: switching to the base refused over untracked files it would remove,
+    /// reported in git's words alone. The branch is kept and the files are named.
+    #[tokio::test]
+    async fn files_the_base_would_remove_keep_the_branch_and_are_named() {
+        let git = merged_checkout()
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD)
+            .with_removed_in_the_way(&["notes/draft.md"]);
+        let fake = server();
+        let e = clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("would remove untracked files (notes/draft.md)"), "{said}");
         assert!(!deleted(&git, "topic"));
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
     }

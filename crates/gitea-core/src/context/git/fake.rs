@@ -240,8 +240,8 @@ impl FakeGit {
         self
     }
 
-    /// Untracked files the next `merge --ff-only` would remove, which git refuses to do,
-    /// naming them (a file deleted from the index but kept on disk, that the target deletes).
+    /// Untracked files the next `merge --ff-only` or checkout would remove, which git refuses
+    /// to do, naming them (a file deleted from the index but kept on disk, that the target deletes).
     #[must_use]
     pub fn with_removed_in_the_way(mut self, paths: &[&str]) -> Self {
         self.removed_in_the_way.extend(paths.iter().map(|p| (*p).to_owned()));
@@ -263,6 +263,18 @@ impl FakeGit {
             format!(
                 "error: The following untracked working tree files would be overwritten by \
                  {what}:\n{paths}Please move or remove them before you switch branches.\nAborting"
+            ),
+        )
+    }
+
+    /// git's refusal to remove [`FakeGit::with_removed_in_the_way`]'s files, as `what` says it.
+    fn would_remove(&self, what: &str) -> GitOutput {
+        let paths: String = self.removed_in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
+        GitOutput::failure(
+            1,
+            format!(
+                "error: The following untracked working tree files would be removed by \
+                 {what}:\n{paths}Please move or remove them before you {what}.\nAborting"
             ),
         )
     }
@@ -404,6 +416,9 @@ impl GitCtx for FakeGit {
             ["checkout", "--no-overwrite-ignore", ..] if !self.in_the_way.is_empty() => {
                 return Ok(self.refused("checkout"));
             }
+            ["checkout", "--no-overwrite-ignore", ..] if !self.removed_in_the_way.is_empty() => {
+                return Ok(self.would_remove("checkout"));
+            }
             ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {
                 let lines: Vec<String> = self
                     .branches
@@ -426,16 +441,7 @@ impl GitCtx for FakeGit {
                     return Ok(self.refused("merge"));
                 }
                 if !self.removed_in_the_way.is_empty() {
-                    let paths: String =
-                        self.removed_in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
-                    return Ok(GitOutput::failure(
-                        1,
-                        format!(
-                            "error: The following untracked working tree files would be removed \
-                             by merge:\n{paths}Please move or remove them before you merge.\n\
-                             Aborting"
-                        ),
-                    ));
+                    return Ok(self.would_remove("merge"));
                 }
                 return Ok(if self.ff_only_succeeds {
                     GitOutput::success()
