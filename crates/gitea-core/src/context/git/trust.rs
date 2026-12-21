@@ -332,6 +332,21 @@ impl TrustedRoots {
         Learned::Root
     }
 
+    /// Whether `url` is under one of the roots, as git's `http.<url>` matching would find it:
+    /// the same scheme, host and port, and a path under the root's. Userinfo is ignored, as
+    /// git ignores it when the root names none.
+    pub fn covers(&self, url: &str) -> bool {
+        let Ok(url) = reqwest::Url::parse(url) else { return false };
+        let Some(host) = url.host_str().map(same_host_name) else { return false };
+        self.lock().iter().any(|root| {
+            let Ok(r) = reqwest::Url::parse(root.as_str()) else { return false };
+            r.scheme() == url.scheme()
+                && r.host_str().map(same_host_name).as_deref() == Some(host.as_str())
+                && r.port_or_known_default() == url.port_or_known_default()
+                && url.path().starts_with(r.path())
+        })
+    }
+
     /// Whether git runs with certificate checks off for some root, and so follows no redirect
     /// from it.
     pub fn checks_off(&self) -> bool {
@@ -810,6 +825,53 @@ mod tests {
             GitTls { ca_file: Some("/ca.pem".into()), ..GitTls::default() },
         );
         assert_eq!(hint_after(on, &["ls-remote", &url], GitIo::Capture), None);
+    }
+
+    /// Bug this prevents: the hint blaming gea's relaxed checks for a redirect on a remote they
+    /// never covered — another host, or an instance URL outside the trusted roots. A remote
+    /// named instead of a URL is looked up, as git would.
+    #[cfg(unix)]
+    #[test]
+    fn the_redirect_hint_is_only_for_a_remote_under_a_trusted_root() {
+        use super::super::{GitCtx, GitIo};
+        let instance = redirecting_instance();
+        let url = format!("http://127.0.0.1:{instance}/them/proj.git");
+        let elsewhere = || TrustedRoots::for_instance("http://127.0.0.1:9/", insecure());
+        assert_eq!(hint_after(elsewhere(), &["ls-remote", &url], GitIo::Capture), None);
+        assert_eq!(hint_after(elsewhere(), &["ls-remote", &url], GitIo::Inherit), None);
+
+        // `fetch origin`, `origin` being the instance: the remote's URL decides.
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let plain = super::super::GitCli::in_dir(scratch.path());
+        plain.run(&["init", "-q"]).expect("git init");
+        plain.run(&["remote", "add", "origin", &url]).expect("a remote");
+        let roots = TrustedRoots::for_instance(&format!("http://127.0.0.1:{instance}"), insecure());
+        let git = super::super::GitCli::in_dir(scratch.path()).with_trusted_roots(roots);
+        let argv: Vec<std::ffi::OsString> = ["fetch", "origin"].iter().map(Into::into).collect();
+        let err = git.checked(&argv, GitIo::Inherit).expect_err("redirected");
+        assert!(err.ctx.hint.as_deref().is_some_and(|h| h.contains("set-url")), "{err:?}");
+    }
+
+    #[test]
+    fn a_url_is_covered_only_under_a_root() {
+        let roots = TrustedRoots::for_instance("https://git.example.org/sub", insecure());
+        for url in [
+            "https://git.example.org/sub/o/r.git",
+            "https://GIT.example.org:443/sub/o/r.git",
+            "https://bot:tok@git.example.org/sub/o/r.git",
+        ] {
+            assert!(roots.covers(url), "{url}");
+        }
+        for url in [
+            "https://git.example.org/other/o/r.git",
+            "https://git.example.org/subway/o/r.git",
+            "http://git.example.org/sub/o/r.git",
+            "https://git.example.org:3000/sub/o/r.git",
+            "https://elsewhere.example/sub/o/r.git",
+            "git@git.example.org:sub/o/r.git",
+        ] {
+            assert!(!roots.covers(url), "{url}");
+        }
     }
 
     /// Only a network command, and with git's words captured only a redirect, gets the hint.
