@@ -975,7 +975,18 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     let title = requested_milestone(args.milestone.as_deref(), get(KEY_MILESTONE));
     let milestone = milestone(api, &found.slug, title.as_deref(), &found.pr).await?;
     let at = Opening { api, slug: &found.slug, git, remote: &remote, pr: &found.pr, milestone };
-    let opened = finish(&at, &to, &branch).await?;
+    let opened = match finish(&at, &to, &branch).await {
+        Ok(opened) => opened,
+        Err(e) => {
+            // The pick in the worktree is finished: recorded so, so a later `--continue` pushes
+            // the branch even with that worktree gone. Not for a dry run's withheld push, which
+            // changed nothing.
+            if worktree.is_some() && !gitea_core::dry_run::withheld(&e) {
+                let _ = BackportState::Picked.record(git, &branch);
+            }
+            return Err(e);
+        }
+    };
     if let Some(dir) = worktree {
         if cfg!(windows) && running_inside(&dir) {
             // Windows will not delete the directory a process is in.
@@ -996,12 +1007,12 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
 }
 
 /// Whether `--continue` may push `branch`. With its worktree (`tree`, at its path) the pick there
-/// must be finished, which makes the backport `picked`. Without one, only a backport recorded
-/// `picked` is pushed: a `picking` one lost the worktree holding its unfinished pick, and the
-/// branch is not the backport.
+/// must be finished. Without one, only a backport recorded `picked` is pushed: a `picking` one
+/// lost the worktree holding its unfinished pick, and the branch is not the backport.
 ///
-/// Answers whether the branch has commits beyond `onto`; `picked` is recorded only then, so a
-/// pick undone in its worktree is never taken for a finished one later.
+/// A check only, answering whether the branch has commits beyond `onto`: nothing is recorded
+/// here, so a declined prompt, a refused host or a dry run leaves the backport as it was.
+/// `--continue` records `picked` itself once the push is under way ([`resume`]).
 fn ready_to_push(
     git: &dyn GitCtx,
     branch: &str,
@@ -1020,11 +1031,7 @@ fn ready_to_push(
                  them and run `git cherry-pick --continue`, then run this again"
             )));
         }
-        let has = has_commits()?;
-        if has {
-            BackportState::Picked.record(git, branch)?;
-        }
-        return Ok(has);
+        return has_commits();
     }
     match BackportState::of(git, branch)? {
         Some(BackportState::Picked) => has_commits(),
@@ -1860,8 +1867,9 @@ mod tests {
         )
         .unwrap();
         assert!(has, "the resolved pick is on the branch");
+        // The check records nothing: `--continue` records `picked` itself once it pushes.
         let state = BackportState::of(&git, "backport-42-release-2").unwrap();
-        assert_eq!(state, Some(BackportState::Picked), "--continue finished the pick");
+        assert_eq!(state, Some(BackportState::Picking), "only checked");
         assert_eq!(
             kept_branch(&GitCli::in_dir(tree), None).unwrap().as_deref(),
             Some("backport-42-release-2")
@@ -1903,8 +1911,10 @@ mod tests {
         let tree = FakeGit::repo();
         let picking = picking.with_response(out("c1"));
         assert!(ready_to_push(&picking, "b", "onto", Some(("/w/b", &tree))).unwrap());
+        // A check only: nothing is recorded until the push is under way, so a declined prompt,
+        // a refused host or a dry run leaves the backport as it was.
         assert!(
-            picking.command_lines().iter().any(|l| l == &format!("config --local {key} picked")),
+            !picking.command_lines().iter().any(|l| l.starts_with("config --local")),
             "{:?}",
             picking.command_lines()
         );
