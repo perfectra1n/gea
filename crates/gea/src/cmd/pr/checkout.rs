@@ -126,11 +126,32 @@ fn checkout(
         return post(rt, rt.git_in(path).as_ref(), args);
     }
     refuse_checked_out_elsewhere(git, &branch, index)?;
+    let before = git.ref_id(&format!("refs/heads/{branch}"))?;
     update_branch(git, remote, pr, &branch, args.force, &again)?;
     track(rt, git, remote, slug, pr, &branch)?;
-    support::in_the_way(git.checkout(&Checkout::Rev(branch.clone())), "checkout")?;
+    switch_to(git, &branch, before.as_deref())?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     post(rt, git, args)
+}
+
+/// Check out `branch`, which [`update_branch`] has just moved from `before` (`None`: made new).
+/// git can still refuse the switch (an untracked or ignored file in the way); the branch has
+/// moved by then, so the refusal says so, and how to put it back.
+fn switch_to(git: &dyn GitCtx, branch: &str, before: Option<&str>) -> Result<()> {
+    let switched = support::in_the_way(git.checkout(&Checkout::Rev(branch.to_owned())), "checkout");
+    switched.map_err(|e| {
+        if gitea_core::dry_run::withheld(&e) {
+            return e;
+        }
+        let restore = match before {
+            Some(old) => support::git_hint(&["update-ref", &format!("refs/heads/{branch}"), old]),
+            None => support::git_hint(&["branch", "-D", branch]),
+        };
+        e.with_hint(crate::output::table::defang_line(&format!(
+            "{branch} was already moved to the pull request's head before the switch was refused; \
+             `{restore}` puts it back"
+        )))
+    })
 }
 
 /// Make `branch` track the pull request's head branch, for a pull request whose head branch is in
@@ -768,6 +789,25 @@ mod tests {
         update_branch(&forced, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = forced.command_lines().join("\n");
         assert!(lines.contains("update-ref refs/heads/feature fresh^{commit} mine"), "{lines}");
+    }
+
+    /// Bug this prevents: the branch moved to the pull request's head, then the switch to it
+    /// refused (an untracked file in the way), and the error not saying the branch had already
+    /// moved. It says so, and how to put it back: where it was, or deleting it if it is new.
+    #[test]
+    fn a_switch_refused_after_the_branch_moved_says_how_to_restore_it() {
+        let render = |e: &gitea_core::Error| {
+            gitea_core::error::render::render(e, gitea_core::error::render::Color::Never)
+        };
+        let git = gitea_core::context::git::FakeGit::repo().with_in_the_way(&["local.toml"]);
+        let e = switch_to(&git, "feature", Some("0ld")).unwrap_err();
+        let said = render(&e);
+        assert!(said.contains("local.toml"), "{said}");
+        assert!(said.contains("git update-ref refs/heads/feature 0ld"), "{said}");
+        let e = switch_to(&git, "feature", None).unwrap_err();
+        assert!(render(&e).contains("git branch -D feature"), "{}", render(&e));
+        let fine = gitea_core::context::git::FakeGit::repo();
+        switch_to(&fine, "feature", Some("0ld")).unwrap();
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
