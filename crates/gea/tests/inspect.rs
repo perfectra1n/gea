@@ -644,3 +644,74 @@ fn programs_completion_runs_do_not_inherit_the_request() {
     assert!(!calls.is_empty(), "completion ran no git, so the test proves nothing");
     assert!(calls.lines().all(|l| l == "[unset]"), "{calls}");
 }
+
+/// Complete `line` in a real bash with gea's own script loaded: `COMP_WORDS` split at bash's
+/// break characters as readline splits them, and `COMPREPLY` printed one per line.
+#[cfg(unix)]
+fn bash_tab(dir: &Path, cwd: &Path, line: &str) -> Vec<String> {
+    let gea = assert_cmd::cargo::cargo_bin("gea");
+    let bin = gea.parent().unwrap().display().to_string();
+    let script = r#"source <(gea completion bash)
+line="$1"
+COMP_LINE="$line"; COMP_POINT=${#line}
+# Split as readline does: whitespace, and each break character as a word of its own.
+read -r -a COMP_WORDS <<< "$(printf '%s' "$line" | sed -E 's/([:=@])/ \1 /g')"
+[[ "$line" == *" " ]] && COMP_WORDS+=("")
+COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 ))
+COMP_TYPE=9
+_clap_complete_gea gea "${COMP_WORDS[COMP_CWORD]}" "${COMP_WORDS[COMP_CWORD-1]}"
+printf '%s\n' "${COMPREPLY[@]}""#;
+    let out = std::process::Command::new("bash")
+        .args(["--norc", "--noprofile", "-c", script, "bash", line])
+        .current_dir(cwd)
+        .env("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()))
+        .env("GEA_CONFIG_DIR", dir)
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .env("HOME", dir)
+        .env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GEA_HOST")
+        .env_remove("GEA_TOKEN")
+        .output()
+        .unwrap();
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    text(&out.stdout).lines().map(str::to_owned).filter(|l| !l.is_empty()).collect()
+}
+
+/// Bug this prevents: bash splitting `-R 127.0.0.1:PORT/o/r` at `:` and `--json=num` at `=`, so
+/// gea read the wrong words, and handing back whole values readline puts after the break.
+#[cfg(unix)]
+#[test]
+fn bash_reads_values_with_colons_and_equals_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::healthy();
+    write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
+    let line = format!("gea -R {}/o/r issue view ", stub.name());
+    assert!(bash_tab(dir.path(), dir.path(), &line).contains(&"7".to_owned()));
+    assert_eq!(bash_tab(dir.path(), dir.path(), "gea issue list --json=numb"), ["number"]);
+    // A host with a port: readline keeps `127.0.0.1:`, and the candidate is the rest.
+    let (address, port) = stub.name().rsplit_once(':').unwrap();
+    let found = bash_tab(dir.path(), dir.path(), &format!("gea --host {address}:"));
+    assert_eq!(found, [port]);
+}
+
+/// `--login` completes the logins of the host the command would use, here the checkout's, not
+/// the active one.
+#[test]
+fn login_completes_for_the_host_the_command_would_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = Stub::healthy();
+    let checkout_host = Stub::healthy();
+    let other = host_entry(&checkout_host, PLANTED).replace("perf3ct", "other-login");
+    write_hosts(dir.path(), &active, &[host_entry(&active, PLANTED), other]);
+    let repo = checkout(dir.path(), &checkout_host);
+    let out = cmd(dir.path())
+        .current_dir(&repo)
+        .env("GEA_COMPLETE", "fish")
+        .args(["--", "gea", "--login", ""])
+        .output()
+        .unwrap();
+    let found = text(&out.stdout);
+    assert!(found.lines().any(|l| l.starts_with("other-login")), "{found}");
+    assert!(!found.contains("perf3ct"), "{found}");
+}

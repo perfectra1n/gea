@@ -10,7 +10,7 @@ expression: "lines.join(\"\\n\")"
 web                                target                 Revision
 alias delete                       names                  Alias
 status                             exclude                Repo
-status                             org                    User
+status                             org                    Owner
 repo create                        remote                 Remote
 repo create                        from_template          Repo
 repo create                        team                   Team
@@ -19,7 +19,7 @@ repo fork                          repo                   Repo
 repo fork                          org                    Org
 repo view                          repo                   Repo
 repo view                          ref                    Revision
-repo list                          owner                  User
+repo list                          owner                  Owner
 repo delete                        repo                   Repo
 repo edit                          repo                   Repo
 repo edit                          default_branch         Branch
@@ -146,35 +146,35 @@ milestone issue add                title                  Milestone
 milestone issue add                numbers                Issue
 milestone issue remove             title                  Milestone
 milestone issue remove             numbers                Issue
-project list                       owner                  Owner
+project list                       owner                  Org
 project view                       title                  Project
-project view                       owner                  Owner
-project create                     owner                  Owner
+project view                       owner                  Org
+project create                     owner                  Org
 project edit                       title                  Project
-project edit                       owner                  Owner
+project edit                       owner                  Org
 project close                      titles                 Project
-project close                      owner                  Owner
+project close                      owner                  Org
 project reopen                     titles                 Project
-project reopen                     owner                  Owner
+project reopen                     owner                  Org
 project delete                     titles                 Project
-project delete                     owner                  Owner
+project delete                     owner                  Org
 project column add                 project                Project
-project column add                 owner                  Owner
+project column add                 owner                  Org
 project column edit                project                Project
-project column edit                owner                  Owner
+project column edit                owner                  Org
 project column move                project                Project
-project column move                owner                  Owner
+project column move                owner                  Org
 project column delete              project                Project
-project column delete              owner                  Owner
+project column delete              owner                  Org
 project card add                   issue                  Issue
 project card add                   project                Project
-project card add                   owner                  Owner
+project card add                   owner                  Org
 project card move                  issue                  Issue
 project card move                  project                Project
-project card move                  owner                  Owner
+project card move                  owner                  Org
 project card remove                issue                  Issue
 project card remove                project                Project
-project card remove                owner                  Owner
+project card remove                owner                  Org
 release create                     tag                    Tag
 release create                     target                 Revision
 release view                       tag                    Release
@@ -304,14 +304,14 @@ user unstar                        repo                   Repo
 user stars                         user                   User
 user watch                         repo                   Repo
 user unwatch                       repo                   Repo
-search repos                       owner                  User
+search repos                       owner                  Owner
 search issues                      labels                 Label
-search issues                      owner                  User
+search issues                      owner                  Owner
 search issues                      milestones             Milestone
 search issues                      author                 User
 search issues                      team                   Team
 search prs                         labels                 Label
-search prs                         owner                  User
+search prs                         owner                  Owner
 search prs                         milestones             Milestone
 search prs                         author                 User
 search prs                         team                   Team
@@ -319,7 +319,7 @@ browse                             target                 Revision
 browse                             branch                 Branch
 browse                             commit                 Revision
 activity                           owner                  Owner
-activity                           team                   Team
+activity                           team                   TeamRef
 times add                          issue                  Issue
 times add                          user                   User
 times list                         issue                  Issue
@@ -330,15 +330,15 @@ stopwatch start                    issue                  Issue
 stopwatch stop                     issue                  Issue
 stopwatch cancel                   issue                  Issue
 mirror delete                      remote                 Remote
-package list                       owner                  User
-package view                       owner                  User
-package files                      owner                  User
-package versions                   owner                  User
+package list                       owner                  Owner
+package view                       owner                  Owner
+package files                      owner                  Owner
+package versions                   owner                  Owner
 package link                       repo                   Repo
-package link                       owner                  User
-package unlink                     owner                  User
-package upload                     owner                  User
-package delete                     owner                  User
+package link                       owner                  Owner
+package unlink                     owner                  Owner
+package upload                     owner                  Owner
+package delete                     owner                  Owner
 webhook test                       ref                    Revision
 reaction list                      issue                  Issue
 reaction add                       issue                  Issue
@@ -348,7 +348,7 @@ block add                          user                   User
 block add                          org                    Org
 block remove                       user                   User
 block remove                       org                    Org
-admin repo create                  owner                  User
+admin repo create                  owner                  Owner
 help                               words                  HelpTopic
 schema                             command                HelpTopic
 man                                command                HelpTopic

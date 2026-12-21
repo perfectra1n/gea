@@ -205,8 +205,10 @@ fn fields_complete_after_the_last_comma_and_skip_given_ones() {
     assert!(!found.contains(&"number,number".to_owned()), "{found:?}");
 }
 
+const TEAMS: &str = r#"[{"name":"core","description":"","organization":{"username":"acme"}}]"#;
+
 #[test]
-fn team_completes_orgs_then_teams_after_the_slash() {
+fn a_principal_completes_users_and_orgs_then_teams_after_the_slash() {
     let fake = t::on(
         t::transport(),
         "GET",
@@ -219,27 +221,77 @@ fn team_completes_orgs_then_teams_after_the_slash() {
         "/api/v1/repos/o/r/assignees",
         Canned::json(200, r#"[{"login":"ada","full_name":"Ada"}]"#),
     );
-    let fake = Arc::new(t::on(
-        fake,
-        "GET",
-        "/api/v1/orgs/acme/teams",
-        Canned::json(
-            200,
-            r#"[{"name":"core","description":"","organization":{"username":"acme"}}]"#,
-        ),
-    ));
+    let fake = Arc::new(t::on(fake, "GET", "/api/v1/orgs/acme/teams", Canned::json(200, TEAMS)));
     let found = tab(&["gea", "branch", "protect", "main", "--add-pusher", ""], &fake);
     for want in ["@me", "ada", "acme/"] {
         assert!(found.contains(&want.to_owned()), "{want}: {found:?}");
     }
     let found = tab(&["gea", "branch", "protect", "main", "--add-pusher", "acme/"], &fake);
     assert_eq!(found, ["acme/core"]);
-    // A command whose organization is its own argument takes the bare team name.
-    let values: Vec<String> = tab(&["gea", "team", "view", "acme", ""], &fake)
-        .into_iter()
-        .filter(|v| !v.starts_with('-'))
-        .collect();
-    assert_eq!(values, ["core"]);
+    // A TeamRef (`activity --team ORG/TEAM`) takes the same org/team form, without the users.
+    let found = tab(&["gea", "activity", "--team", ""], &fake);
+    assert!(found.contains(&"acme/".to_owned()) && !found.contains(&"ada".to_owned()), "{found:?}");
+}
+
+/// Bug this prevents: a bare-name `--team` offered `org/` and `org/team`, which the command
+/// then refuses. It takes the team's name, in the organization the line names, or the
+/// repository's owner.
+#[test]
+fn a_bare_team_completes_names_in_the_organization_the_line_names() {
+    let fake = t::on(t::transport(), "GET", "/api/v1/orgs/acme/teams", Canned::json(200, TEAMS));
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/orgs/o/teams",
+        Canned::json(200, r#"[{"name":"owners"}]"#),
+    ));
+    let values = |line: &[&str]| -> Vec<String> {
+        tab(line, &fake).into_iter().filter(|v| !v.starts_with('-')).collect()
+    };
+    assert_eq!(values(&["gea", "team", "view", "acme", ""]), ["core"]);
+    assert_eq!(values(&["gea", "repo", "create", "acme/x", "--team", ""]), ["core"]);
+    assert_eq!(values(&["gea", "search", "issues", "--owner", "acme", "--team", ""]), ["core"]);
+    assert_eq!(values(&["gea", "org", "member", "add", "acme", "ada", "--team", ""]), ["core"]);
+    // With no organization on the line, the checkout's repository owner's.
+    assert_eq!(values(&["gea", "repo", "create", "x", "--team", ""]), ["owners"]);
+}
+
+/// Owner-style arguments complete organizations rather than users, whatever their type.
+#[test]
+fn an_owner_argument_completes_organizations() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/user/orgs",
+        Canned::json(200, r#"[{"username":"acme"}]"#),
+    ));
+    for line in [
+        &["gea", "status", "--org", ""][..],
+        &["gea", "repo", "list", ""],
+        &["gea", "search", "repos", "--owner", ""],
+    ] {
+        let found = tab(line, &fake);
+        assert!(found.contains(&"acme".to_owned()), "{line:?}: {found:?}");
+    }
+}
+
+/// Bug this prevents: `issue view <TAB>` outside a checkout reading the keyring though it has no
+/// repository to ask about. Whether a request exists is settled before any credential is.
+#[test]
+fn nothing_to_ask_reads_no_credential() {
+    let fake = silent();
+    let not_a_repo = gitea_core::context::git::FakeGit::not_a_repo;
+    let before = crate::runtime::testing::runtimes_built();
+    tab_with(Shell::Fish, &["gea", "issue", "view", ""], &fake, not_a_repo);
+    assert_eq!(
+        crate::runtime::testing::runtimes_built(),
+        before,
+        "a runtime (and so the credential) was built for a line with nothing to ask"
+    );
+    assert!(fake.calls().is_empty());
+    // In a checkout there is something to ask, and a runtime is built: the test can tell.
+    tab_with(Shell::Fish, &["gea", "issue", "view", ""], &fake, t::checkout);
+    assert!(crate::runtime::testing::runtimes_built() > before);
 }
 
 #[test]
@@ -317,7 +369,7 @@ fn server_text_with_escapes_is_defanged_in_help_and_dropped_as_a_value() {
 /// Writes `found` as `shell`'s script reads it.
 fn written(shell: Shell, found: &[CompletionCandidate]) -> String {
     let mut out = Vec::new();
-    let protocol = Protocol { index: None, ifs: Some("\n".into()) };
+    let protocol = Protocol { index: None, ifs: Some("\n".into()), bash: None };
     write(shell, found, &protocol, &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
@@ -416,7 +468,7 @@ fn with_no_words_the_registration_script_is_printed() {
 fn bash_reads_the_cursor_from_the_protocol() {
     seam::install(seam::Seam { transport: silent(), git: t::checkout });
     let mut out = Vec::new();
-    let protocol = Protocol { index: Some(2), ifs: Some("\u{b}".into()) };
+    let protocol = Protocol { index: Some(2), ifs: Some("\u{b}".into()), bash: None };
     respond(Shell::Bash, &words(&["gea", "--", "gea", "issue", ""]), &protocol, None, &mut out)
         .unwrap();
     seam::clear();
@@ -471,4 +523,58 @@ fn every_leaf_completes_without_panicking() {
     }
     seam::clear();
     crate::session::begin(&crate::global::GlobalOpts::default());
+}
+
+fn bash(line: &str) -> BashLine {
+    BashLine {
+        line: line.to_owned(),
+        point: line.len(),
+        wordbreaks: " \t\n\"'@><=;|&(:".to_owned(),
+    }
+}
+
+#[test]
+fn bash_words_are_read_from_the_line_not_split_at_its_break_characters() {
+    assert_eq!(
+        bash("gea -R localhost:3000/o/r issue v").words(),
+        ["gea", "-R", "localhost:3000/o/r", "issue", "v"]
+    );
+    assert_eq!(bash("gea issue list --json=num").words(), ["gea", "issue", "list", "--json=num"]);
+    assert_eq!(bash("gea issue view ").words(), ["gea", "issue", "view", ""]);
+    assert_eq!(bash("gea x 'good fi").words(), ["gea", "x", "good fi"]);
+    assert_eq!(bash(r#"gea x a\ b "c d" e"#).words(), ["gea", "x", "a b", "c d", "e"]);
+    let mut cut = bash("gea issue view 12");
+    cut.point = "gea issue".len();
+    assert_eq!(cut.words(), ["gea", "issue"]);
+    assert_eq!(bash("").already_typed("localhost:30"), "localhost:");
+    assert_eq!(bash("").already_typed("--json=a"), "--json=");
+    assert_eq!(bash("").already_typed("ada@ex"), "ada@");
+    assert_eq!(bash("").already_typed("plain"), "");
+}
+
+/// Bug this prevents: `--json=num<TAB>` in bash read as `--json`, `=`, `num`, and a candidate
+/// handed back whole, which readline would put after the `=` it already has.
+#[test]
+fn bash_completes_after_a_break_character_as_readline_inserts_it() {
+    seam::install(seam::Seam { transport: silent(), git: t::checkout });
+    let protocol = Protocol {
+        index: Some(4),
+        ifs: Some("\n".into()),
+        bash: Some(bash("gea issue list --json=numb")),
+    };
+    let mut out = Vec::new();
+    let argv = words(&["gea", "--", "gea", "issue", "list", "--json", "=", "numb"]);
+    respond(Shell::Bash, &argv, &protocol, None, &mut out).unwrap();
+    let protocol = Protocol {
+        index: Some(3),
+        ifs: Some("\n".into()),
+        bash: Some(bash("gea --repo=forge.test:o")),
+    };
+    let mut out2 = Vec::new();
+    respond(Shell::Bash, &words(&["gea", "--", "gea"]), &protocol, None, &mut out2).unwrap();
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    assert_eq!(String::from_utf8(out).unwrap(), "number");
+    // A value after `:` keeps only what follows it; nothing here starts with `forge.test:o`.
+    assert_eq!(String::from_utf8(out2).unwrap(), "");
 }

@@ -42,8 +42,11 @@ pub enum Source {
     /// A user or organization that owns repositories.
     Owner,
     Org,
-    /// A team name, or `org/team`.
+    /// A team's bare name, in the organization the line names (`--org`, `--owner`, the owner
+    /// of a repository being created) or the repository's owner.
     Team,
+    /// `org/team`: organizations first, as `org/`, then their teams.
+    TeamRef,
     User,
     /// A user, or `org/team` once a `/` is typed.
     Principal,
@@ -80,6 +83,7 @@ impl Source {
             | Self::Owner
             | Self::Org
             | Self::Team
+            | Self::TeamRef
             | Self::User
             | Self::Principal
             | Self::Issue
@@ -145,9 +149,14 @@ const TYPES: &[(TypeOf, Source)] = &[
     (TypeId::of::<UserArg>, Source::User),
     (TypeId::of::<PrSelector>, Source::Pull),
     (TypeId::of::<Principal>, Source::Principal),
-    (TypeId::of::<TeamRef>, Source::Team),
+    (TypeId::of::<TeamRef>, Source::TeamRef),
     (TypeId::of::<RevArg>, Source::Revision),
 ];
+
+/// Value names, checked after [`UNDER`] and before [`TYPES`]: an owner (`OWNER`) may be a user
+/// or an organization, an `ORG` only an organization, whatever the argument's type (`UserArg`
+/// takes owners too, as `status --org OWNER` does).
+const VALUE_NAMES: &[(&str, Source)] = &[("OWNER", Source::Owner), ("ORG", Source::Org)];
 
 /// Argument ids, checked last, as [`normalise`] spells them.
 const IDS: &[(&str, Source)] = &[
@@ -294,6 +303,10 @@ pub fn source_for(path: &str, arg: &Arg) -> Option<Source> {
         .iter()
         .find(|(under, i, _)| is_under(path, under) && *i == id)
         .map(|(_, _, s)| *s)
+        .or_else(|| {
+            let names = arg.get_value_names().unwrap_or_default();
+            VALUE_NAMES.iter().find(|(n, _)| names.iter().any(|v| v == n)).map(|(_, s)| *s)
+        })
         .or_else(|| TYPES.iter().find(|(t, _)| ty == t()).map(|(_, s)| *s))
         .or_else(|| IDS.iter().find(|(i, _)| *i == id).map(|(_, s)| *s))
 }
@@ -447,12 +460,15 @@ fn local(source: Source, ctx: &Context) -> Vec<Item> {
                 .collect()
         }),
         Source::Login => configuration().map_or_else(Vec::new, |(_, mut hosts)| {
-            let flag = ctx.globals.host.as_deref();
-            let Ok(host) = crate::runtime::resolve_host(flag, &mut hosts, &crate::env::PROCESS)
+            // The host the command would use: `--host`, `$GEA_HOST`, `-R`, `$GEA_REPO`, the
+            // checkout's remote, `hosts.toml`, as `runtime::locate` decides for every command.
+            let git = crate::runtime::work_dir_git();
+            let env = &crate::env::PROCESS;
+            let Ok(selected) = crate::runtime::locate(&ctx.globals, &mut hosts, git.as_ref(), env)
             else {
                 return Vec::new();
             };
-            let Some(entry) = hosts.get(&host) else { return Vec::new() };
+            let Some(entry) = hosts.get(&selected.host) else { return Vec::new() };
             entry
                 .logins
                 .iter()
@@ -498,6 +514,7 @@ fn local(source: Source, ctx: &Context) -> Vec<Item> {
         | Source::Owner
         | Source::Org
         | Source::Team
+        | Source::TeamRef
         | Source::User
         | Source::Principal
         | Source::Issue
@@ -543,6 +560,7 @@ fn local_part(source: Source) -> Vec<Item> {
         | Source::Owner
         | Source::Org
         | Source::Team
+        | Source::TeamRef
         | Source::Issue
         | Source::Pull
         | Source::Label

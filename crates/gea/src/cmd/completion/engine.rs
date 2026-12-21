@@ -73,6 +73,67 @@ pub struct Protocol {
     pub index: Option<usize>,
     /// `_CLAP_IFS`: what separates candidates (bash, zsh, elvish).
     pub ifs: Option<String>,
+    /// bash's line, as gea's bash script passes it.
+    pub bash: Option<BashLine>,
+}
+
+/// What bash knows about the line that its words lose: `COMP_LINE`, `COMP_POINT` (a byte
+/// offset) and `COMP_WORDBREAKS`. `COMP_WORDS` splits `localhost:3000` and `--flag=value` into
+/// three words each, and readline replaces only the part of the word after its last break
+/// character, so gea reads the words from the line itself ([`BashLine::words`]) and hands back
+/// each candidate without the part already typed before that break ([`BashLine::already_typed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashLine {
+    pub line: String,
+    pub point: usize,
+    pub wordbreaks: String,
+}
+
+impl BashLine {
+    fn from_env() -> Option<Self> {
+        let line = std::env::var("_GEA_COMP_LINE").ok()?;
+        let point = std::env::var("_GEA_COMP_POINT").ok()?.parse().ok()?;
+        let wordbreaks = std::env::var("_GEA_COMP_WORDBREAKS").ok()?;
+        Some(Self { line, point, wordbreaks })
+    }
+
+    /// The words up to the cursor, as the shell will read them when the line runs: split at
+    /// unquoted whitespace, quotes and backslashes removed; an unclosed quote runs to the cursor.
+    /// The last word is the one being completed, empty after a space.
+    pub fn words(&self) -> Vec<String> {
+        let typed = self.line.get(..self.point).unwrap_or(&self.line);
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut quote: Option<char> = None;
+        let mut chars = typed.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some('"'), '\\') | (None, '\\') => word.extend(chars.next()),
+                (Some(_), c) => word.push(c),
+                (None, '\'' | '"') => quote = Some(c),
+                (None, c) if c.is_whitespace() => {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                }
+                (None, c) => word.push(c),
+            }
+        }
+        words.push(word);
+        words
+    }
+
+    /// The part of the word being completed that readline keeps: up to and including its last
+    /// break character (`localhost:` of `localhost:30`), which every candidate must start with.
+    pub fn already_typed<'a>(&self, current: &'a str) -> &'a str {
+        let breaks =
+            |c: char| !c.is_whitespace() && c != '"' && c != '\'' && self.wordbreaks.contains(c);
+        match current.rfind(breaks) {
+            Some(at) => current.get(..=at).unwrap_or(""),
+            None => "",
+        }
+    }
 }
 
 impl Protocol {
@@ -80,6 +141,7 @@ impl Protocol {
         Self {
             index: std::env::var("_CLAP_COMPLETE_INDEX").ok().and_then(|i| i.parse().ok()),
             ifs: std::env::var("_CLAP_IFS").ok(),
+            bash: BashLine::from_env(),
         }
     }
 }
@@ -99,6 +161,20 @@ pub fn respond(
     };
     if words.is_empty() {
         return super::write_dynamic(shell, out);
+    }
+    if let (Shell::Bash, Some(line)) = (shell, &protocol.bash) {
+        let words = line.words();
+        let index = words.len() - 1;
+        let typed = line.already_typed(words.last().map_or("", String::as_str)).to_owned();
+        let words = words.into_iter().map(OsString::from).collect();
+        let found = complete(shell, words, index, cwd)
+            .into_iter()
+            .filter_map(|c| {
+                let value = c.get_value().to_str()?.strip_prefix(typed.as_str())?.to_owned();
+                Some(CompletionCandidate::new(value).help(c.get_help().cloned()))
+            })
+            .collect::<Vec<_>>();
+        return write(shell, &found, protocol, out);
     }
     let index = match shell {
         Shell::Bash | Shell::Zsh | Shell::Elvish => protocol.index.unwrap_or_default(),

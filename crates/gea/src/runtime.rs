@@ -766,6 +766,34 @@ impl Located {
     }
 }
 
+/// A client for the host a command here would use that sends no credential, one attempt per
+/// request with a stall timeout of at most `timeout`, withholding writes as every client does
+/// while only looking: for `gea doctor` to ask the instance who it is when no credential could be
+/// read. Returns the host's name with it.
+pub fn anonymous_client(globals: &GlobalOpts, timeout: Duration) -> Result<(String, Client)> {
+    #[cfg(test)]
+    if let Some(seam) = testing::installed() {
+        let client =
+            client_builder(testing::BASE, HttpCredentials::new(Auth::None), &Connection::default())
+                .transport(seam.transport)
+                .retry(RetryPolicy::none())
+                .probe_404(false)
+                .build()?;
+        return Ok(("forge.test".to_owned(), client));
+    }
+    let staged = Runtime::stage(globals)?;
+    let entry = staged
+        .hosts
+        .get(&staged.selection.host)
+        .ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
+    let (conn, _) =
+        resolve_connection(globals, &staged.config, Some(entry), Some(timeout), SYS_ENV)?;
+    let client = client_builder(&entry.url, HttpCredentials::new(Auth::None), &conn)
+        .retry(RetryPolicy::none())
+        .build()?;
+    Ok((entry.name.to_string(), client))
+}
+
 /// Git in `--cwd` or the current directory, for a command that runs without a [`Runtime`] (`auth
 /// setup-git --local`, `gea doctor`): for reading, and behind [`DryRunGit`] like every other
 /// context while writes are withheld. Under a test seam, the seam's fake.
@@ -1233,6 +1261,14 @@ pub mod testing {
         static WARNINGS: RefCell<Vec<Error>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// How many seam runtimes this process has built, on any thread: for a test that a code path
+    /// built none (each test is its own process under nextest).
+    pub fn runtimes_built() -> usize {
+        BUILT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     /// Have the next runtime this thread builds keep `warning`, as a runtime that only looks
     /// keeps what it would have printed.
     pub fn warn(warning: Error) {
@@ -1364,6 +1400,7 @@ pub mod testing {
     }
 
     pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;

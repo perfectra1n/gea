@@ -38,15 +38,17 @@ pub struct Scope {
     pub org: Option<String>,
     pub user: bool,
     pub state: State,
+    /// The organization a bare team name is in, when the line names one: `--org` (or `ORG`),
+    /// `--owner`, or the owner of the `OWNER/NAME` a repository is being created as.
+    pub team_org: Option<String>,
 }
 
 impl Scope {
     fn of(ctx: &Context) -> Self {
-        Self {
-            org: ctx.value("org").map(str::to_owned),
-            user: ctx.value("user").is_some(),
-            state: State::for_leaf(&ctx.leaf),
-        }
+        let org = ctx.value("org").map(str::to_owned);
+        let created = ctx.value("name").and_then(|n| n.split_once('/')).map(|(o, _)| o.to_owned());
+        let team_org = org.clone().or_else(|| ctx.value("owner").map(str::to_owned)).or(created);
+        Self { org, user: ctx.value("user").is_some(), state: State::for_leaf(&ctx.leaf), team_org }
     }
 }
 
@@ -123,13 +125,23 @@ fn ask(
     tx: &mpsc::Sender<Vec<Item>>,
 ) {
     let how = Inspect { request_timeout: DEADLINE, retry: RetryPolicy::none() };
-    let gate = |staged: &Staged| may_ask(staged, globals);
+    // Whether there is anything to ask — a repository for a repository's issues, an organization
+    // for its teams — is settled in the gate too, so a line that names neither (`issue view` out
+    // of a checkout) reads no credential.
+    let mut planned: Option<Vec<Ask>> = None;
+    let gate = |staged: &Staged| {
+        if !may_ask(staged, globals) {
+            return false;
+        }
+        let repo = repository(staged, globals);
+        planned = plan(source, current, repo.as_ref(), scope);
+        planned.is_some()
+    };
     let Ok(Some(rt)) = Runtime::inspect_if(globals, how, gate) else { return };
+    let Some(plan) = planned else { return };
     if !has_credential(rt.credential()) {
         return;
     }
-    let repo = rt.repo(globals).ok().filter(|r| &r.host == rt.host()).cloned();
-    let Some(plan) = plan(source, current, repo.as_ref(), scope) else { return };
     crate::runtime::block_on_value(async {
         use futures::StreamExt;
         let mut pending: futures::stream::FuturesUnordered<_> = plan
@@ -169,6 +181,26 @@ fn may_ask(staged: &Staged, globals: &GlobalOpts) -> bool {
         return false;
     }
     staged.config.api_completion(Some(host.as_str())) != ApiCompletion::Disabled
+}
+
+/// The repository the line names on the selected host, without a credential: the one the
+/// selection resolved, or resolution run now (an explicit `--host` skips it in the selection).
+fn repository(staged: &Staged, globals: &GlobalOpts) -> Option<RepoContext> {
+    let found = match &staged.selection.repo {
+        Some(ctx) => Some(ctx.clone()),
+        None => {
+            let git = crate::runtime::work_dir_git();
+            let options = crate::runtime::resolve_options(globals);
+            gitea_core::context::resolve_repo(
+                &options,
+                &staged.hosts,
+                git.as_ref(),
+                &crate::env::PROCESS,
+            )
+            .ok()
+        }
+    };
+    found.filter(|r| r.host == staged.selection.host)
 }
 
 /// Whether there is a credential to ask with.
@@ -274,21 +306,24 @@ fn plan(
             None => None,
         },
         Source::Org | Source::Owner => Some(vec![("/user/orgs".to_owned(), none(), orgs)]),
-        Source::Team | Source::Principal => match current.split_once('/') {
+        // A bare team name, in the organization the line names, else the repository's owner;
+        // with neither there is nothing to list.
+        Source::Team => {
+            let team_org = scope.team_org.as_deref().or(repo.map(|r| r.slug.owner.as_str()));
+            let org = encode::seg(team_org?).ok()?;
+            Some(vec![(format!("/orgs/{org}/teams"), none(), bare_teams)])
+        }
+        // `org/team`: once a `/` is typed, that organization's teams; before it, each
+        // organization as `org/` to continue from (and for a principal, the users too).
+        Source::TeamRef | Source::Principal => match current.split_once('/') {
             Some((org, _)) => {
                 let org = encode::seg(org).ok()?;
                 Some(vec![(format!("/orgs/{org}/teams"), none(), teams_of_org)])
             }
-            // A command whose organization is its own argument (`team view ORG <TAB>`) takes the
-            // bare name; with no organization, each is offered as `org/` to continue from.
-            None if source == Source::Team => match &org {
-                Some(org) => Some(vec![(format!("/orgs/{org}/teams"), none(), bare_teams)]),
-                None => Some(vec![("/user/orgs".to_owned(), none(), orgs_to_continue)]),
-            },
             None => {
-                let mut plan = match repo {
-                    Some(_) => one(in_repo("assignees"), none(), users)?,
-                    None => Vec::new(),
+                let mut plan = match (source, repo) {
+                    (Source::Principal, Some(_)) => one(in_repo("assignees"), none(), users)?,
+                    _ => Vec::new(),
                 };
                 plan.push(("/user/orgs".to_owned(), none(), orgs_to_continue));
                 Some(plan)

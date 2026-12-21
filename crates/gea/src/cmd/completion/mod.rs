@@ -155,7 +155,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// The script that calls back into `gea` by name (found on `PATH`, so a script generated once
 /// and shipped in a release archive works wherever gea is installed), ending with [`marker`].
 pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-    shell.env_completer().write_registration(VAR, "gea", "gea", "gea", out)?;
+    let mut script = Vec::new();
+    shell.env_completer().write_registration(VAR, "gea", "gea", "gea", &mut script)?;
+    let script = String::from_utf8_lossy(&script);
+    match shell {
+        // bash splits `COMP_WORDS` at `COMP_WORDBREAKS` (`:`, `=`, `@`), so `-R h:3000/o/r` reaches
+        // gea as four words: the line itself, the cursor and the break characters go along too,
+        // and the engine reads the words from them (`engine::BashLine`).
+        Shell::Bash => out.write_all(script.replace(BASH_ANCHOR, BASH_LINE).as_bytes())?,
+        Shell::Zsh | Shell::Fish | Shell::PowerShell | Shell::Elvish => {
+            out.write_all(script.as_bytes())?;
+        }
+    }
     if shell == Shell::Zsh {
         // Installed as `_gea` on `fpath`, the file is autoloaded as the function `_gea` on the
         // first TAB, and running it only defines and registers the completer: without this the
@@ -165,6 +176,14 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
     }
     writeln!(out, "{}", marker(Kind::Dynamic))
 }
+
+/// The line of clap's bash script after which [`BASH_LINE`] goes.
+const BASH_ANCHOR: &str = "        _CLAP_COMPLETE_SPACE=\"$_CLAP_COMPLETE_SPACE\" \\\n";
+
+/// [`BASH_ANCHOR`], then the variables the engine re-reads the line from.
+const BASH_LINE: &str = "        _CLAP_COMPLETE_SPACE=\"$_CLAP_COMPLETE_SPACE\" \\\n        \
+     _GEA_COMP_LINE=\"$COMP_LINE\" _GEA_COMP_POINT=\"$COMP_POINT\" \
+     _GEA_COMP_WORDBREAKS=\"$COMP_WORDBREAKS\" \\\n";
 
 /// The zsh script's last line of code: complete at once when the file runs as the autoloaded
 /// `_gea`. The function name is the one clap's zsh registration defines for `gea`.
@@ -383,8 +402,12 @@ mod tests {
         for other in [Shell::Bash, Shell::Fish, Shell::PowerShell, Shell::Elvish] {
             assert!(!script(other, true).contains("funcstack"), "{other:?}");
         }
-        // The protocol the engine reads back: bash and zsh pass the cursor this way.
-        assert!(script(Shell::Bash, true).contains("_CLAP_COMPLETE_INDEX"));
+        // The protocol the engine reads back: bash and zsh pass the cursor this way, and bash
+        // the line itself, which its own words split at `:`, `=` and `@`.
+        let bash = script(Shell::Bash, true);
+        assert!(bash.contains("_CLAP_COMPLETE_INDEX"));
+        assert!(bash.contains(r#"_GEA_COMP_LINE="$COMP_LINE""#), "{bash}");
+        assert!(bash.contains(r#"_GEA_COMP_WORDBREAKS="$COMP_WORDBREAKS""#), "{bash}");
         assert!(script(Shell::Zsh, true).contains("_CLAP_COMPLETE_INDEX"));
     }
 
