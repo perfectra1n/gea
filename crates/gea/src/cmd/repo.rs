@@ -428,6 +428,32 @@ mod output_contract {
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }
 
+    /// Bug this prevents: a licence or a `.gitignore` reaching a pipe altered, so
+    /// `gea repo license view MIT > LICENSE` did not write the file the server holds. The body
+    /// is written as it came; on a terminal it is still made inert.
+    #[test]
+    fn template_bodies_reach_a_pipe_byte_for_byte() {
+        let body = "line\r\nx\u{1b}]0;t\u{7}y\rz\n";
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/licenses/MIT",
+            Canned::json(200, serde_json::json!({"key": "MIT", "body": body}).to_string()),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/gitignore/templates/Rust",
+            Canned::json(200, serde_json::json!({"name": "Rust", "source": body}).to_string()),
+        );
+        let fake = Arc::new(fake);
+        for argv in [["repo", "license", "view", "MIT"], ["repo", "gitignore", "view", "Rust"]] {
+            let (result, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+            result.unwrap();
+            assert_eq!(out, body, "{argv:?}");
+        }
+    }
+
     /// Bug this prevents: the human view landing on stdout when `--output` named a file, so
     /// `--output` worked only for `--json`. Each leaf writes the file exactly what it would
     /// have printed.

@@ -203,7 +203,9 @@ pub(crate) async fn run_license(
                 .get_license_template_info(&a.key)
                 .await
                 .map_err(|e| Kind::License.missing(rt, e, &a.key))?;
-            emit.one_text(&info, |_| info.body.clone())
+            // The file itself, as `text` writes it: exact into a pipe or `--output`'s file,
+            // made inert on a terminal.
+            if emit.machine() { emit.json(&info) } else { emit.text(&info.body) }
         }
     }
 }
@@ -225,7 +227,9 @@ pub(crate) async fn run_gitignore(
                 .get_gitignore_template_info(&a.name)
                 .await
                 .map_err(|e| Kind::Gitignore.missing(rt, e, &a.name))?;
-            emit.one_text(&info, |_| info.source.clone())
+            // The file itself, as `text` writes it: exact into a pipe or `--output`'s file,
+            // made inert on a terminal.
+            if emit.machine() { emit.json(&info) } else { emit.text(&info.source) }
         }
     }
 }
