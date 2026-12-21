@@ -74,7 +74,9 @@ impl PathGlob {
             Shape::Name(name) => named(path, name),
             Shape::Dir(dir) => path.starts_with(dir.as_str()),
             Shape::Glob { alternatives, literal, dir_only } => {
-                if named(path, literal) {
+                // As a name too; written as a directory, only what is under it, never the path.
+                let under = path.strip_prefix(literal.as_str()).is_some_and(|r| r.starts_with('/'));
+                if under || (!*dir_only && path == literal) {
                     return true;
                 }
                 // The directories above `path`, then `path` itself for the alternatives that are
@@ -232,6 +234,9 @@ mod tests {
         assert!(dir.matches("app/[id]/page.tsx"));
         let dir: PathGlob = "app/[id]/".parse().unwrap();
         assert!(dir.matches("app/[id]/page.tsx"), "the directory form, trailing slash and all");
+        // Bug this prevents: the directory form matching a *file* at the literal path, as a name
+        // does. With the trailing slash only what is under it matches.
+        assert!(!dir.matches("app/[id]"), "a file named app/[id] is no directory");
         let file: PathGlob = "[slug].tsx".parse().unwrap();
         assert!(file.matches("pages/blog/[slug].tsx"), "a file name at any depth");
         assert!(file.matches("pages/s.tsx"), "and still the glob");
