@@ -156,8 +156,36 @@ fn file_name(raw: &str) -> Option<String> {
 
 /// The editor's starting text: a title, [`HELP`], then the diff with the comments already on
 /// the pull request (`existing`) as `###` lines below the line each is about.
-pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewComment]) -> String {
+///
+/// Only comments on the diff's own `head` are placed under lines: a comment on an earlier commit
+/// counts its line in that commit's diff, which today's may number differently. Those are
+/// listed apart, as outdated, above the diff (`###` lines, skipped on parse like the rest).
+pub fn annotate(
+    index: i64,
+    slug: &RepoSlug,
+    diff: &str,
+    head: Option<&str>,
+    existing: &[PullReviewComment],
+) -> String {
     let mut out = format!("# Reviewing {slug}#{index}\n{HELP}");
+    let current =
+        |c: &&PullReviewComment| head.is_none_or(|h| c.commit_id.is_empty() || c.commit_id == h);
+    let (existing, outdated): (Vec<&PullReviewComment>, Vec<&PullReviewComment>) =
+        existing.iter().partition(current);
+    if !outdated.is_empty() {
+        out.push_str("### Outdated: comments on an earlier commit, not on a line below\n");
+        for c in outdated {
+            let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
+            let line = if c.position != 0 { c.position } else { c.original_position };
+            for (n, text) in c.body.lines().enumerate() {
+                if n == 0 {
+                    out.push_str(&format!("### {who} (outdated, {}:{line}): {text}\n", c.path));
+                } else {
+                    out.push_str(&format!("### {text}\n"));
+                }
+            }
+        }
+    }
     for line in lines_of(diff) {
         out.push_str(line.text);
         out.push('\n');
@@ -291,7 +319,7 @@ deleted file mode 100644
 ";
 
     fn seed() -> String {
-        annotate(42, &RepoSlug::new("o", "r"), DIFF, &[])
+        annotate(42, &RepoSlug::new("o", "r"), DIFF, None, &[])
     }
 
     /// Insert `extra` lines after the line of the seed that equals `after`.
@@ -374,9 +402,32 @@ diff --git a/f b/f
             user: Some(gitea_model::User { login: "bob".into(), ..Default::default() }),
             ..Default::default()
         };
-        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, &[existing]);
+        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, None, &[existing]);
         assert!(seed.contains("+new line\n### bob: already said\n### twice\n"), "{seed}");
         assert!(seed.starts_with("# Reviewing o/r#42\n"), "{seed}");
+        assert_eq!(parse(DIFF, &seed, &seed).unwrap(), []);
+    }
+
+    /// Bug this prevents: a comment made on an earlier commit shown under the line with its old
+    /// number in today's diff, where that line is now something else. Only comments on the
+    /// diff's own head are shown under lines; the others are listed apart, as outdated, above
+    /// the diff, and both are skipped on parse.
+    #[test]
+    fn comments_on_an_earlier_commit_are_listed_apart_as_outdated() {
+        let comment = |body: &str, commit: &str| gitea_model::PullReviewComment {
+            path: "src/a.rs".into(),
+            position: 11,
+            body: body.into(),
+            commit_id: commit.into(),
+            user: Some(gitea_model::User { login: "bob".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let existing = [comment("current", "head1"), comment("stale", "old0")];
+        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, Some("head1"), &existing);
+        assert!(seed.contains("+new line\n### bob: current\n"), "{seed}");
+        assert!(!seed.contains("+new line\n### bob: stale"), "{seed}");
+        let outdated = seed.find("### bob (outdated, src/a.rs:11): stale").expect("listed");
+        assert!(outdated < seed.find("diff --git").unwrap(), "above the diff: {seed}");
         assert_eq!(parse(DIFF, &seed, &seed).unwrap(), []);
     }
 
