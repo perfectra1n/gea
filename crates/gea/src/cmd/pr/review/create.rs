@@ -146,6 +146,8 @@ fn parse_line_comment(raw: &str, side: Side) -> std::result::Result<LineComment,
 pub struct Checked {
     event: Option<ReviewStateType>,
     comments: Vec<LineComment>,
+    /// The head an editor review's lines are on (`--commit` cannot be given with it).
+    pinned: Option<String>,
 }
 
 impl Checked {
@@ -162,7 +164,7 @@ impl Checked {
             comments.extend(comments_file::parse(&text)?);
         }
         let event = event_of(args, !comments.is_empty())?;
-        Ok(Self { event, comments })
+        Ok(Self { event, comments, pinned: None })
     }
 }
 
@@ -205,7 +207,8 @@ pub async fn run(
             Some(event) => event,
             None => ask_verdict()?,
         };
-        let checked = Checked { event: Some(event), comments: edited.comments };
+        let pinned = edited.commit;
+        let checked = Checked { event: Some(event), comments: edited.comments, pinned };
         send(rt, globals, args, &api, &found, checked, emit).await
     };
     sent.await.map_err(|e| keep_draft_on(e, || save_draft(rt, &found, &edited.text)))
@@ -226,20 +229,21 @@ fn keep_draft_on(mut err: Error, keep: impl FnOnce() -> Option<PathBuf>) -> Erro
     err.with_hint(hint)
 }
 
-/// Resolve the verdict, the commit and the body, and send the review.
+/// Resolve the verdict, the commit (`--commit`, or the head an editor review was written on)
+/// and the body, and send the review.
 async fn send(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &Args,
     api: &Api,
     found: &common::Found,
-    Checked { event, comments }: Checked,
+    Checked { event, comments, pinned }: Checked,
     emit: &mut Emit,
 ) -> Result<()> {
     let event = event.map_or_else(|| Verdict::default().required(), Ok)?;
     let commit_id = match &args.commit {
         Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
-        None => None,
+        None => pinned,
     };
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     let body = body(rt, args, &event, comments.is_empty())?;
@@ -347,6 +351,7 @@ async fn comments_on_diff(
     keep: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
+    let commit = found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty());
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
         api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
@@ -358,7 +363,7 @@ async fn comments_on_diff(
     let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
     let edited = editor.edit(&seed, Ext::Diff)?;
     match diff_review::parse(&diff, &edited) {
-        Ok(comments) => Ok(Edited { comments, text: edited }),
+        Ok(comments) => Ok(Edited { comments, text: edited, commit }),
         Err(refused) => {
             let kept = match keep(&edited) {
                 Some(path) => format!("; your comments are saved in {}", path.display()),
@@ -374,6 +379,9 @@ async fn comments_on_diff(
 struct Edited {
     comments: Vec<LineComment>,
     text: String,
+    /// The head the diff was downloaded for, which the comments' lines are on: the review is
+    /// posted against it, so a push while the editor was open does not move them.
+    commit: Option<String>,
 }
 
 /// Keep an editor session whose diff was changed, so its comments survive the refusal.
@@ -717,6 +725,19 @@ mod tests {
                 side: Side::New
             }]
         );
+    }
+
+    /// Bug this prevents: a push while the editor was open moving the comments, which were
+    /// posted with no commit and so landed on the new head's lines. The review is pinned to the
+    /// head the diff was downloaded for.
+    #[tokio::test]
+    async fn an_editor_review_is_pinned_to_the_head_it_showed() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: sha.to_owned(), ..Default::default() });
+        let editor = Interact::for_test(NIT_EDITOR);
+        let edited = comments_on_diff(&diff_api(), &at, &editor, |_| None).await.unwrap();
+        assert_eq!(edited.commit.as_deref(), Some(sha));
     }
 
     /// Bug this prevents: a diff edited by mistake moving every comment below it. Nothing is
