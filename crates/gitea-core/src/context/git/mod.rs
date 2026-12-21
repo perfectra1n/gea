@@ -494,6 +494,42 @@ pub trait GitCtx {
         Ok(None)
     }
 
+    /// The worktree `branch` is in use in, if any, by git's own reckoning (`find_shared_symref`):
+    /// checked out there, or the branch a rebase stopped there will move (`rebase-merge` or
+    /// `rebase-apply`'s `head-name`), or the one a bisect there started from (`BISECT_START`).
+    /// A rebase or a bisect leaves `HEAD` detached, so [`GitCtx::worktree_of`] misses them, and
+    /// git still refuses to move or delete the branch. What every refusal over a branch another
+    /// worktree holds asks.
+    fn branch_in_use(&self, branch: &str) -> Result<Option<PathBuf>> {
+        let out = self.stdout_of(&["worktree", "list", "--porcelain"])?;
+        let full = format!("refs/heads/{branch}");
+        let mut worktrees: Vec<PathBuf> = Vec::new();
+        for line in out.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                worktrees.push(PathBuf::from(p));
+            } else if line.strip_prefix("branch ") == Some(full.as_str()) {
+                return Ok(worktrees.last().cloned());
+            }
+        }
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        for worktree in worktrees {
+            let Some(at) = worktree.to_str() else { continue };
+            let dir = self.try_run(&["-C", at, "rev-parse", "--absolute-git-dir"])?;
+            if !dir.ok {
+                continue;
+            }
+            let git_dir = PathBuf::from(dir.stdout.trim_end());
+            let rebasing = ["rebase-merge/head-name", "rebase-apply/head-name"]
+                .iter()
+                .any(|f| read(git_dir.join(f)).trim() == full);
+            let bisecting = read(git_dir.join("BISECT_START")).trim() == branch;
+            if rebasing || bisecting {
+                return Ok(Some(worktree));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether a cherry-pick is stopped in this work tree: one commit's (`CHERRY_PICK_HEAD`), or
     /// a sequence's, which a pick that stopped before it began a commit (an untracked file in
     /// the way) leaves with no `CHERRY_PICK_HEAD` at all, only the `sequencer` directory.

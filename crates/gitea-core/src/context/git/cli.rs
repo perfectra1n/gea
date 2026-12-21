@@ -411,6 +411,45 @@ mod tests {
         assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("upstream"));
     }
 
+    /// A branch a rebase is stopped on in another worktree has a detached `HEAD` there, so it
+    /// is checked out nowhere by `worktree list`, and yet git refuses to move or delete it:
+    /// `branch_in_use` finds it as git's own check does (the rebase's `head-name`, or the
+    /// branch a bisect started from), naming that worktree.
+    #[test]
+    fn a_branch_a_rebase_is_stopped_on_elsewhere_is_in_use() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "t"]);
+        git_ok(&root, &["config", "user.email", "t@example.org"]);
+        std::fs::write(root.join("a"), "a\n").unwrap();
+        git_ok(&root, &["add", "a"]);
+        git_ok(&root, &["commit", "-q", "-m", "a"]);
+        git_ok(&root, &["branch", "topic"]);
+        std::fs::write(root.join("a"), "main\n").unwrap();
+        git_ok(&root, &["commit", "-q", "-am", "main"]);
+        let other = repo.path().join("other");
+        git_ok(&root, &["worktree", "add", "-q", other.to_str().unwrap(), "topic"]);
+        std::fs::write(other.join("a"), "topic\n").unwrap();
+        git_ok(&other, &["commit", "-q", "-am", "topic"]);
+        let rebase = std::process::Command::new("git")
+            .current_dir(&other)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
+            .output()
+            .unwrap();
+        assert!(!rebase.status.success(), "stopped on the conflict");
+        let git = GitCli::in_dir(&root);
+        assert_eq!(git.worktree_of("topic").unwrap(), None, "HEAD is detached there");
+        let at = git.branch_in_use("topic").unwrap().map(|p| p.canonicalize().unwrap());
+        assert_eq!(at, Some(other.canonicalize().unwrap()));
+        assert_eq!(
+            git.branch_in_use("main").unwrap().map(|p| p.canonicalize().unwrap()),
+            Some(root.canonicalize().unwrap())
+        );
+        assert_eq!(git.branch_in_use("nothing").unwrap(), None);
+    }
+
     /// A checkout names a revision, never a path: `docs`, with no branch of that name but a
     /// directory, is refused rather than read as a pathspec that would replace the edits in it.
     #[test]

@@ -299,7 +299,7 @@ pub fn prune(
     }
     let on_it = git.current_branch().ok().flatten().as_deref() == Some(branch.as_str());
     // Checked out in another worktree, git refuses the delete: kept before anything moves.
-    if !on_it && let Ok(Some(path)) = git.worktree_of(&branch) {
+    if !on_it && let Ok(Some(path)) = git.branch_in_use(&branch) {
         return kept(KeptBecause::CheckedOutElsewhere(path.display().to_string()));
     }
     let mut switched_to = None;
@@ -315,7 +315,7 @@ pub fn prune(
             if gitea_core::dry_run::withheld(&e) {
                 return Err(e);
             }
-            let why = match (in_the_way(&e), git.worktree_of(&base)) {
+            let why = match (in_the_way(&e), git.branch_in_use(&base)) {
                 (Some(paths), _) => KeptBecause::InTheWay(paths),
                 (None, Ok(Some(path))) => {
                     KeptBecause::BaseElsewhere { base, path: path.display().to_string() }

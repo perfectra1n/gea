@@ -365,7 +365,7 @@ impl GitCtx for FakeGit {
                 return Ok(GitOutput::success().with_stdout(".git\n".to_owned()));
             }
             // No `sequencer` directory to find: a stopped pick is `with_rev("CHERRY_PICK_HEAD")`.
-            ["rev-parse", "--absolute-git-dir"] => {
+            ["rev-parse", "--absolute-git-dir"] | ["-C", _, "rev-parse", "--absolute-git-dir"] => {
                 return Ok(GitOutput::failure(128, "fatal: not a real directory"));
             }
             ["rev-parse", "--show-prefix"] => {

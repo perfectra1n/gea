@@ -249,7 +249,7 @@ fn into_worktree(
             "{path} is already there and not an empty directory; choose another --worktree path"
         ))));
     }
-    if git.checked_out_branches()?.iter().any(|b| b == branch) {
+    if git.branch_in_use(branch)?.is_some() {
         let pull_ref = format!("refs/pull/{}/head", pr.number.get());
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         git.worktree_add(Path::new(path), &head, true)?;
@@ -423,10 +423,12 @@ fn refuse_checked_out_elsewhere(git: &dyn GitCtx, branch: &str, index: i64) -> R
     if git.current_branch()?.as_deref() == Some(branch) {
         return Ok(());
     }
-    let Some(path) = git.worktree_of(branch)? else { return Ok(()) };
+    // In use as git reckons it: checked out, or held by a rebase or bisect stopped there.
+    let Some(path) = git.branch_in_use(branch)? else { return Ok(()) };
     Err(usage(crate::output::table::defang_line(&format!(
-        "{branch} is checked out in the worktree at {}; check out #{index} there, or here with \
-         --detach, under another name with -b <name>, or into a new worktree with --worktree <path>",
+        "{branch} is in use (checked out, or held by a rebase or bisect) in the worktree at {}; \
+         check out #{index} there, or here with --detach, under another name with -b <name>, or \
+         into a new worktree with --worktree <path>",
         path.display()
     ))))
 }
@@ -869,6 +871,41 @@ mod tests {
 
     fn testing_term() -> crate::output::Term {
         crate::cmd::support::testing::term()
+    }
+
+    /// Bug this prevents, with real git: `pr checkout` moving a branch a rebase is stopped on in
+    /// another worktree (its `HEAD` detached there, so not "checked out"), which `update-ref`
+    /// does not refuse as `git branch -f` would. It is refused, naming that worktree.
+    #[test]
+    fn a_branch_a_rebase_holds_in_another_worktree_is_refused() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        let sh = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            out.status.success()
+        };
+        assert!(sh(&root, &["init", "-q", "-b", "main"]));
+        std::fs::write(root.join("a"), "a\n").unwrap();
+        assert!(sh(&root, &["add", "a"]) && sh(&root, &["commit", "-q", "-m", "a"]));
+        assert!(sh(&root, &["branch", "feature"]));
+        std::fs::write(root.join("a"), "main\n").unwrap();
+        assert!(sh(&root, &["commit", "-q", "-am", "main"]));
+        let other = repo.path().join("other");
+        assert!(sh(&root, &["worktree", "add", "-q", other.to_str().unwrap(), "feature"]));
+        std::fs::write(other.join("a"), "feature\n").unwrap();
+        assert!(sh(&other, &["commit", "-q", "-am", "feature"]));
+        assert!(!sh(&other, &["rebase", "main"]), "stopped on the conflict");
+        let git = GitCli::in_dir(&root);
+        let e = refuse_checked_out_elsewhere(&git, "feature", 42).expect_err("in use");
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("other"), "{e}");
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
