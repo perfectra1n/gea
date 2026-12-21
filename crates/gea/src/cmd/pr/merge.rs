@@ -476,44 +476,71 @@ pub async fn run(
             .repo()
             .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
             .await;
-        if let (Err(err), Strategy::ManuallyMerged(commit)) = (merged, &strategy) {
-            let base = found.pr.base.as_ref().map_or("", |b| b.r#ref.as_str());
-            return Err(explain_manual_refusal(err, commit, &found.slug, base));
+        match (merged, &strategy) {
+            (Ok(_), _) => {}
+            (Err(err), Strategy::ManuallyMerged(commit)) => {
+                let base = found.pr.base.as_ref().map_or("", |b| b.r#ref.as_str());
+                let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten();
+                let place = BaseBranch { slug: &found.slug, name: base, remote: remote.as_deref() };
+                return Err(explain_manual_refusal(err, commit, &place));
+            }
+            (Err(err), _) => return Err(err),
         }
     }
     report(rt, &found, &strategy);
     Ok(())
 }
 
+/// The base branch a manual merge's commit has to be on, and the checkout's remote for its
+/// repository, when gea found one.
+struct BaseBranch<'a> {
+    slug: &'a RepoSlug,
+    name: &'a str,
+    remote: Option<&'a str>,
+}
+
 /// A manual merge refused because the base branch does not hold `commit`, said as that; any
 /// other refusal as it came.
 ///
-/// Gitea checks the commit is on the base branch (`services/pull/merge.go`, `MergedManually`)
-/// and gives no reason a user could act on: up to 1.26 a 409 whose body is `{}` — its handler
-/// encodes the bare Go error ("Wrong commit ID") as JSON, which has no fields — and from 28 a
-/// 400 "commit not found in base branch", which gea would otherwise report as a rejected field.
-/// The commit is a value the user typed, so it is a usage error, exit 2, like an id that is not
-/// a commit at all ([`full_commit`]).
-fn explain_manual_refusal(err: Error, commit: &CommitSha, slug: &RepoSlug, base: &str) -> Error {
-    let off_base = match (err.ctx.status, err.kind()) {
+/// Gitea checks the commit is on the base branch (`services/pull/merge.go`, `MergedManually`).
+/// Gitea 28 says so: a 400 "commit not found in base branch", which gea would otherwise report as
+/// a rejected field. Up to 1.26 it answers a 409 whose body is `{}` — its handler encodes the
+/// bare Go error ("Wrong commit ID") as JSON, which has no fields — so that diagnosis is
+/// inferred, and said to be. The commit is a value the user typed, so it is a usage error, exit
+/// 2, like an id that is not a commit at all ([`full_commit`]).
+fn explain_manual_refusal(err: Error, commit: &CommitSha, base: &BaseBranch<'_>) -> Error {
+    let name = if base.name.is_empty() { "BASE" } else { base.name };
+    let slug = base.slug;
+    let cause = match (err.ctx.status, err.kind()) {
         // The classifier relays a body with no message as it came: `{}`.
-        (Some(409), ErrorKind::Conflict { server_message }) => {
-            matches!(server_message.trim(), "" | "{}")
+        (Some(409), ErrorKind::Conflict { server_message })
+            if matches!(server_message.trim(), "" | "{}") =>
+        {
+            format!(
+                "{slug} refused to record the manual merge (HTTP 409, with no reason given). \
+                 The likely cause is that --commit {commit} is not on {name}, the base branch: \
+                 Gitea answers that so"
+            )
         }
-        (Some(400), ErrorKind::Validation { server_message: Some(m), .. }) => {
-            m.contains("not found in base branch")
+        (Some(400), ErrorKind::Validation { server_message: Some(m), .. })
+            if m.contains("not found in base branch") =>
+        {
+            format!(
+                "--commit {commit} is not on {name}, the base branch in {slug} (HTTP 400: {})",
+                m.trim()
+            )
         }
-        _ => false,
+        _ => return err,
     };
-    if !off_base {
-        return err;
-    }
-    let base = if base.is_empty() { "BASE" } else { base };
+    let fix = match base.remote {
+        Some(remote) => format!(
+            "push the merge to {name} first, or pass the commit that did reach it (`{}`)",
+            support::git_hint(&["rev-parse", &format!("{remote}/{name}")])
+        ),
+        None => format!("push the merge to {name} first, or pass the commit that did reach it"),
+    };
     support::usage(format!(
-        "--commit {commit} is not on {base}, the base branch in {slug}: a manual merge is \
-         recorded only by a commit the base branch already holds. Push the merge to {base} \
-         first, or pass the commit that did reach it (`{}`)",
-        support::git_hint(&["rev-parse", &format!("origin/{base}")])
+        "{cause}. A manual merge is recorded only by a commit the base branch already holds: {fix}"
     ))
 }
 
@@ -870,7 +897,8 @@ mod tests {
             .await
             .expect_err("refused");
         let slug: RepoSlug = "them/proj".parse().expect("a slug");
-        explain_manual_refusal(err, &commit, &slug, "main")
+        let base = BaseBranch { slug: &slug, name: "main", remote: Some("upstream") };
+        explain_manual_refusal(err, &commit, &base)
     }
 
     /// Bug this prevents: a manual merge by a commit the base branch does not hold, reported as
@@ -891,9 +919,55 @@ mod tests {
             let rendered =
                 gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
             assert!(rendered.contains(&format!("{SHA} is not on main")), "{rendered}");
-            assert!(rendered.contains("git rev-parse origin/main"), "{rendered}");
+            assert!(rendered.contains("git rev-parse upstream/main"), "{rendered}");
             assert_eq!(err.exit_code(), 2, "{rendered}");
         }
+    }
+
+    /// An empty 409 says nothing, so the diagnosis is offered as the likely one, with the
+    /// status; Gitea 28's 400 states it, and its words are kept.
+    #[tokio::test]
+    async fn an_inferred_diagnosis_says_so_and_a_stated_one_keeps_the_servers_words() {
+        let render = |e: &Error| {
+            gitea_core::error::render::render(e, gitea_core::error::render::Color::Never)
+        };
+        let inferred = render(&manual_refusal(Canned::json(409, "{}")).await);
+        assert!(inferred.contains("HTTP 409"), "{inferred}");
+        assert!(inferred.contains("likely cause"), "{inferred}");
+        let stated = render(
+            &manual_refusal(Canned::json(400, r#"{"message":"commit not found in base branch"}"#))
+                .await,
+        );
+        assert!(stated.contains("HTTP 400: commit not found in base branch"), "{stated}");
+        assert!(!stated.contains("likely"), "{stated}");
+    }
+
+    /// Bug this prevents: the hint naming `origin` when the base repository is reached through
+    /// another remote, or through none. With no remote found it names none.
+    #[tokio::test]
+    async fn the_hint_names_the_remote_gea_found_or_none() {
+        let t = Arc::new(testing::on(
+            testing::transport(),
+            "POST",
+            "/api/v1/repos/them/proj/pulls/7/merge",
+            Canned::json(409, "{}"),
+        ));
+        let commit: CommitSha = SHA.parse().expect("a full sha");
+        let body = merge_body(&Strategy::ManuallyMerged(commit.clone())).expect("a merge");
+        let err = testing::api_at(testing::EXAMPLE, t)
+            .repo()
+            .merge_pull_request("them", "proj", 7, &body)
+            .await
+            .expect_err("refused");
+        let slug: RepoSlug = "them/proj".parse().expect("a slug");
+        let base = BaseBranch { slug: &slug, name: "main", remote: None };
+        let said = gitea_core::error::render::render(
+            &explain_manual_refusal(err, &commit, &base),
+            gitea_core::error::render::Color::Never,
+        );
+        assert!(!said.contains("rev-parse"), "{said}");
+        assert!(!said.contains("origin/"), "{said}");
+        assert!(said.contains("push the merge to main first"), "{said}");
     }
 
     /// Any other refusal keeps the server's own words.
@@ -908,6 +982,58 @@ mod tests {
             gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
         assert!(rendered.contains("merge strategy is not allowed"), "{rendered}");
         assert!(!rendered.contains("is not on main"), "{rendered}");
+    }
+
+    const MERGE: &str = "/api/v1/repos/acme/r/pulls/5/merge";
+
+    /// `gea pr merge 5 -R acme/r <extra>`, run whole, against a server whose merge route
+    /// answers `reply`.
+    fn merge_answering(reply: Canned, extra: &[&str]) -> (Result<()>, Arc<FakeTransport>) {
+        let pr = r#"{"number":5,"title":"t","state":"open","mergeable":true,
+            "html_url":"https://forge.test/acme/r/pulls/5",
+            "head":{"ref":"feature","sha":"0123456789abcdef0123456789abcdef01234567"},
+            "base":{"ref":"main"}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/acme/r/pulls/5",
+            Canned::json(200, pr),
+        );
+        let fake = Arc::new(testing::on(fake, "POST", MERGE, reply));
+        let mut argv = vec!["pr", "merge", "5", "-R", "acme/r"];
+        argv.extend_from_slice(extra);
+        (testing::run_argv(&argv, fake.clone(), testing::checkout), fake)
+    }
+
+    /// Bug this prevents: a refused merge reported as done, exit 0. The refusal handling for a
+    /// manual merge once swallowed every other style's error, and no test ran the command
+    /// whole: the tests above call the client or the helper, never `run`, which is where the
+    /// error was dropped.
+    #[test]
+    fn a_refused_merge_fails_the_command_whatever_the_style() {
+        let refusals = [
+            Canned::json(409, r#"{"message":"merge push out of date"}"#),
+            Canned::json(405, r#"{"message":"Please try again later"}"#),
+            Canned::json(403, r#"{"message":"user is not allowed to merge"}"#),
+        ];
+        for style in ["--squash", "--merge", "--rebase"] {
+            for reply in refusals.clone() {
+                let status = reply.status;
+                let (result, fake) = merge_answering(reply, &[style]);
+                assert_eq!(testing::calls(&fake, "POST", MERGE).len(), 1, "{style} {status}");
+                let err = result.expect_err(&format!("{style}: a {status} is not a merge"));
+                assert_ne!(err.exit_code(), 0, "{style} {status}");
+            }
+        }
+    }
+
+    /// And the happy path through the same seam, so the test above is known to reach the
+    /// merge route rather than failing earlier.
+    #[test]
+    fn an_accepted_merge_succeeds() {
+        let (result, fake) = merge_answering(testing::empty(), &["--squash"]);
+        result.expect("merged");
+        assert_eq!(testing::body(&fake, "POST", MERGE)["do"], "squash");
     }
 
     /// Without a commit there is nothing for the server to record; refused locally, exit 2.
