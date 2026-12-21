@@ -701,9 +701,14 @@ impl ReqwestTransport {
             }
             // Certificate checks off vouch for the instance alone: not for wherever it points.
             if tls.accepts_invalid_certs() && (!home || !may_follow(&start, &next)) {
+                let source = match &tls {
+                    TlsPolicy::AcceptInvalidCerts(source) => source.clone(),
+                    TlsPolicy::Verify => crate::http::InsecureSource::Flag,
+                };
                 let refused = Error::new(ErrorKind::InsecureRedirectRefused {
                     from: origin_of(&start),
                     to: origin_of(&next),
+                    source,
                 });
                 return Err(unread(refused, &course, &asked));
             }
@@ -1896,7 +1901,7 @@ mod tests {
         let err = fetch(TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag), port)
             .await
             .expect_err("refused");
-        let ErrorKind::InsecureRedirectRefused { from, to } = err.kind() else {
+        let ErrorKind::InsecureRedirectRefused { from, to, .. } = err.kind() else {
             panic!("{:?}", err.kind())
         };
         assert_eq!(from, &format!("http://127.0.0.1:{port}"));

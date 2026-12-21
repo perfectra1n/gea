@@ -438,7 +438,16 @@ impl Runtime {
         let client = builder.build()?;
         // Only now is the instance known, and git's TLS settings are scoped to its root; the
         // ROOT_URL root joins the same shared set once a repository from the API reveals it.
-        let trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
+        let mut trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
+        // Said when git is about to reach the network, once a process, and never during a
+        // completion, whose stderr lands on the user's prompt.
+        if matches!(mode, Mode::Command) {
+            let name = host.to_string();
+            trusted = trusted.on_refusal(move |why| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| support::warn(&unpassable_note(&name, why)));
+            });
+        }
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
@@ -583,15 +592,27 @@ impl Runtime {
     }
 
     /// Learn the instance's `ROOT_URL` root from a repository the API returned, so that git
-    /// reaches repositories by the address the instance names them with — which can differ from
-    /// the configured one — under the same TLS settings (certificate checks, CA, client
-    /// certificate). A no-op when there are none. Call it with the first repository a command
-    /// gets from the API, before running git.
+    /// reaches repositories by the address the instance names them with — another port, scheme
+    /// or path prefix than the configured one — under the same TLS settings (certificate checks,
+    /// CA, client certificate). A no-op when there are none. Call it with the first repository a
+    /// command gets from the API, before running git.
     ///
-    /// No new trust: the repository came over the API connection those settings were used for.
-    /// See [`TrustedRoots`].
+    /// Only on the configured instance's host name: with certificate checks off, the repository
+    /// came over a connection nobody verified, so a clone URL naming another host is not taken
+    /// as the instance. See [`TrustedRoots`].
+    ///
+    /// A clone URL on another host with checks off is said at once, naming both hosts and the
+    /// fix ([`elsewhere_note`]), rather than left for the git command that may fail on it.
     pub fn learn_instance_root(&self, repo: &gitea_model::Repository) {
-        self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name);
+        use gitea_core::context::git::Learned;
+        if let Learned::OtherHost { clone_host, instance_host } =
+            self.trusted.learn_from_clone_url(&repo.clone_url, &repo.full_name)
+        {
+            // Once a process: every repository on the instance has the same answer.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let note = elsewhere_note(&clone_host, &instance_host, self.host.as_str());
+            SAID.call_once(|| support::warn(&note));
+        }
     }
 
     pub fn git(&self) -> &dyn GitCtx {
@@ -1503,8 +1524,70 @@ pub mod testing {
     }
 }
 
+/// Said when the instance's own URL keeps its TLS settings from reaching git, in terms of why:
+/// git then checks its certificate as usual.
+fn unpassable_note(host: &str, why: &gitea_core::context::git::RootRefusal) -> String {
+    use gitea_core::context::git::RootRefusal;
+    let cause = match why {
+        RootRefusal::PathHasEquals => {
+            "its URL path holds '=', which git cannot read in a configuration key".to_owned()
+        }
+        RootRefusal::HostRejected { host } => format!(
+            "its host {host:?} is not a plain host name or IP address (a '*' would be a wildcard \
+             to git)"
+        ),
+        RootRefusal::NotHttp => "its URL is not an http(s) URL".to_owned(),
+        RootRefusal::PathRejected => "its URL path holds characters git cannot be given".to_owned(),
+    };
+    format!(
+        "note: {host}'s TLS settings (certificate checks, CA, client certificate) cannot be given \
+         to git: {cause}. git checks its certificate as it would by default, and may fail on \
+         it. Trust the instance's CA in the system trust store, or reach it at an address \
+         without that."
+    )
+}
+
+/// Said when the instance's clone URLs name another host than the one gea is configured for,
+/// with certificate checks off: git keeps checking that host, and how to make the two agree.
+fn elsewhere_note(clone_host: &str, instance_host: &str, host: &str) -> String {
+    format!(
+        "note: this instance's clone URLs are on {clone_host}, not {instance_host}, the host gea \
+         is configured for. With certificate checks off, gea does not take an unverified answer's \
+         word for another host, so git still checks {clone_host}'s certificate and may fail on \
+         it. Trust the instance's CA so checks can stay on ({}), or set ROOT_URL in the \
+         instance's app.ini to an address on {instance_host}.",
+        render::command("config set ca_file /path/to/ca.pem", Some(host), None)
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: an instance whose settings could not reach git, silently.
+    #[test]
+    fn the_unpassable_note_names_the_host_the_reason_and_the_way_out() {
+        use gitea_core::context::git::RootRefusal;
+        let note = super::unpassable_note("git.example.org/a=b", &RootRefusal::PathHasEquals);
+        assert!(note.contains("git.example.org/a=b's TLS settings"), "{note}");
+        assert!(note.contains("holds '='"), "{note}");
+        assert!(note.contains("system trust store"), "{note}");
+        let wild = RootRefusal::HostRejected { host: "*.example.org".into() };
+        let note = super::unpassable_note("w", &wild);
+        assert!(note.contains("\"*.example.org\""), "{note}");
+        assert!(!note.contains("'='"), "worded from the real reason: {note}");
+    }
+
+    /// The note names both hosts and both fixes, on the host the command ran against.
+    #[test]
+    fn the_other_host_note_names_both_hosts_and_the_fixes() {
+        let note = super::elsewhere_note("git.internal", "git.example.org", "git.example.org");
+        assert!(note.contains("on git.internal, not git.example.org"), "{note}");
+        assert!(
+            note.contains("gea config set ca_file /path/to/ca.pem --host git.example.org"),
+            "{note}"
+        );
+        assert!(note.contains("ROOT_URL"), "{note}");
+    }
+
     use super::*;
 
     /// Bug this prevents: a hint naming a plain-http instance adopted from the environment as

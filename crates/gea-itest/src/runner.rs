@@ -52,8 +52,9 @@
 //! process cannot be pulled out from under anybody.
 //!
 //! [`Instance::attach_runner`] stays public for a test that genuinely needs a runner of its own;
-//! it should then give it a label nobody else uses. The config raises `capacity` to
-//! [`CAPACITY`] so tests sharing the one runner do not queue behind each other.
+//! it should then give it a label nobody else uses. Tests take turns on the shared runner (see
+//! [`shared_runner`]); the config raises `capacity` to [`CAPACITY`] so one test's jobs run side
+//! by side.
 //!
 //! # Unavailability is a skip, and only unavailability
 //!
@@ -120,9 +121,9 @@ pub const RUN_SHELL: &str = "sh";
 /// per-test kill, so the failure is this module's diagnosis and not an anonymous timeout.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Jobs one runner executes at once. act_runner's default is 1, which would serialise every test
-/// sharing the runner behind whichever one is running; host-mode jobs here are a few `echo`s, so
-/// parallelism is free.
+/// Jobs one runner executes at once. act_runner's default is 1, which would run one test's jobs
+/// (an `ok` and a `bad`, say) one after the other; host-mode jobs here are a few `echo`s, so
+/// parallelism is free. Tests themselves take turns: see [`shared_runner`].
 pub const CAPACITY: u32 = 8;
 
 /// The runner image, honouring `GEA_ITEST_RUNNER_IMAGE`.
@@ -335,10 +336,67 @@ impl Instance {
 ///
 /// `Err` is the unavailability reason, remembered: a second test in the same binary gets the
 /// same answer without paying a second 60 s timeout.
+///
+/// # One test at a time on it
+///
+/// Getting it also takes this process's Actions lease, held by the calling test's thread until
+/// that thread ends (libtest gives every test its own), so tests that run jobs run one after
+/// another. With the runner shared, a test's wait for its own job otherwise depended on how many
+/// other tests' jobs were ahead of it: on a loaded CI machine the single runner was busy with a
+/// dozen of them, and a bounded wait ran out before it got to the job — a failure that said
+/// nothing about gea. Held this way, a test's jobs are the only ones on the runner, and every
+/// wait measures that test alone. A thread that already holds the lease (one test asking twice,
+/// or `--test-threads=1` running every test on one thread) keeps it rather than deadlocking.
 pub fn shared_runner(inst: &'static Instance) -> Result<&'static RunnerGuard<'static>, String> {
     static SHARED: OnceLock<Result<RunnerGuard<'static>, String>> = OnceLock::new();
-    SHARED.get_or_init(|| inst.attach_runner(&[HOST_LABEL])).as_ref().map_err(Clone::clone)
+    let runner = SHARED.get_or_init(|| inst.attach_runner(&[HOST_LABEL])).as_ref();
+    let runner = runner.map_err(Clone::clone)?;
+    take_actions_lease();
+    Ok(runner)
 }
+
+/// Whether [`TestRepo::wait_for_runs_completed`] stops waiting: `idle` (time with no run in
+/// progress) has used up `timeout`, or the whole wait has run past the hard cap, which is
+/// [`JOB_HARD_LIMIT`] or `timeout` if that is longer — a caller's longer timeout is never cut
+/// short by the cap.
+fn gave_up(idle: Duration, elapsed: Duration, timeout: Duration) -> bool {
+    idle >= timeout || elapsed >= timeout.max(JOB_HARD_LIMIT)
+}
+
+/// Whether a run in API status `status` stops the idle clock of
+/// [`TestRepo::wait_for_runs_completed`]: only a run a runner is executing. `queued`, `waiting`,
+/// `requested` and `pending` wait for a runner, and count.
+fn pauses_the_clock(status: Option<&str>) -> bool {
+    status == Some("in_progress")
+}
+
+/// The lock behind [`shared_runner`]'s one-test-at-a-time rule.
+static ACTIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    /// This thread's hold on [`ACTIONS`], released when the thread ends — which, for a test, is
+    /// when the test does, passed or panicked (a panic has unwound by then, so nothing is
+    /// poisoned; a poisoned lock is recovered anyway, since `()` cannot be left half-written).
+    static LEASE: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Take [`ACTIONS`] for the calling thread, unless it holds it already.
+fn take_actions_lease() {
+    LEASE.with(|lease| {
+        let mut lease = lease.borrow_mut();
+        if lease.is_none() {
+            *lease = Some(ACTIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+    });
+}
+
+/// How long a run may stay in progress before a wait gives up on it regardless (unless the
+/// caller's own timeout is longer): the runner's own job `timeout` (see [`config_yaml`]) and a
+/// minute for it to report. Not a test's
+/// budget — a run that is moving is waited for — only the bound that keeps `cargo test`, which
+/// has no timeout of its own, from waiting forever on a runner that died.
+pub const JOB_HARD_LIMIT: Duration = Duration::from_secs(11 * 60);
 
 /// Get the [`shared_runner`] for `inst`, or skip the test — the runner's counterpart of
 /// [`instance_or_skip!`](crate::instance_or_skip), with the same contract: the skip is printed on
@@ -421,6 +479,14 @@ impl TestRepo<'_> {
     /// `Err` on timeout describes what was seen, so the failure says whether the runs never
     /// appeared (the workflow did not trigger) or appeared and never finished (no runner took
     /// them).
+    ///
+    /// `timeout` bounds the time no job is running: before the server has created the runs,
+    /// while they wait for the runner, or when they are all finished and still fewer than
+    /// `at_least`. Only while a run is in progress is the clock paused ([`pauses_the_clock`]): a
+    /// job the runner is executing is waited for, up to [`JOB_HARD_LIMIT`], while a queued one
+    /// that no runner picks up — a dead runner — still fails the test within `timeout`. Tests
+    /// take turns on the runner ([`shared_runner`]), so a queued run is never waiting on another
+    /// test's jobs.
     pub fn wait_for_runs_completed(
         &self,
         sha: &str,
@@ -428,9 +494,12 @@ impl TestRepo<'_> {
         timeout: Duration,
     ) -> Result<Vec<serde_json::Value>, String> {
         let started = Instant::now();
-        let mut seen = String::from("no runs yet");
-        while started.elapsed() < timeout {
+        let mut idle = Duration::ZERO;
+        let mut last = Instant::now();
+        loop {
             let (code, body) = self.api("GET", &format!("actions/runs?head_sha={sha}"), None);
+            let mut moving = false;
+            let seen;
             if code == 200 {
                 let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                 let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
@@ -442,22 +511,55 @@ impl TestRepo<'_> {
                 if runs.len() >= at_least && runs.iter().all(|r| r["status"] == "completed") {
                     return Ok(runs);
                 }
+                moving = runs.iter().any(|r| pauses_the_clock(r["status"].as_str()));
             } else {
                 seen = format!("HTTP {code}: {body}");
             }
+            let now = Instant::now();
+            if !moving {
+                idle += now - last;
+            }
+            last = now;
+            if gave_up(idle, started.elapsed(), timeout) {
+                return Err(format!(
+                    "after {:?} ({idle:?} of it with no run in progress), {} still did \
+                     not have {at_least} completed run(s) for {sha}: [{seen}]",
+                    started.elapsed(),
+                    self.slug()
+                ));
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
-        Err(format!(
-            "after {timeout:?}, {} still did not have {at_least} completed run(s) for {sha}: \
-             [{seen}]",
-            self.slug()
-        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hard cap never undercuts a caller's own, longer, timeout.
+    #[test]
+    fn the_hard_cap_is_the_longer_of_the_two() {
+        let long = JOB_HARD_LIMIT * 2;
+        let past_cap = JOB_HARD_LIMIT + Duration::from_secs(1);
+        assert!(!gave_up(Duration::ZERO, past_cap, long), "a longer timeout is honoured");
+        assert!(gave_up(Duration::ZERO, long, long));
+        let short = Duration::from_secs(90);
+        assert!(gave_up(Duration::ZERO, past_cap, short), "the cap ends a run that never ends");
+        assert!(gave_up(short, Duration::from_secs(100), short), "idle time runs out");
+        assert!(!gave_up(Duration::from_secs(10), Duration::from_secs(100), short));
+    }
+
+    /// Bug this prevents: a dead runner's queued run pausing the wait's clock, so the test hung
+    /// until the hard limit instead of failing within its timeout.
+    #[test]
+    fn only_a_run_in_progress_pauses_the_wait() {
+        assert!(pauses_the_clock(Some("in_progress")));
+        for status in ["queued", "waiting", "requested", "pending", "completed"] {
+            assert!(!pauses_the_clock(Some(status)), "{status}");
+        }
+        assert!(!pauses_the_clock(None));
+    }
 
     /// The YAML is assembled by hand, so the one thing worth pinning without Docker is that it is
     /// shaped the way the runner reads it: job under `jobs`, the step's script indented under a

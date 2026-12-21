@@ -1132,6 +1132,8 @@ pub enum ErrorKind {
     InsecureRedirectRefused {
         from: String,
         to: String,
+        /// Why checks were off: the flag, or the host's stored setting, which the advice names.
+        source: crate::http::InsecureSource,
     },
     /// A redirect chain gea would not follow to its end: it ran past the redirect limit, or
     /// pointed at a URL that is neither `http` nor `https`. The server answers the same way

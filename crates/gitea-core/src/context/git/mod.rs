@@ -74,7 +74,7 @@ impl GitVersion {
 pub use cli::GitCli;
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
-pub use trust::{GitTls, InstanceRoot, TrustedRoots};
+pub use trust::{GitTls, InstanceRoot, Learned, RootRefusal, TrustedRoots};
 
 /// One git remote. `fetch` and `push` URLs differ whenever `pushInsteadOf` or an explicit
 /// `remote.<name>.pushurl` is configured, and the fetch URL is the one that names the forge
@@ -658,11 +658,15 @@ fn to_argv(args: &[&str]) -> Vec<OsString> {
 /// Both the argv and git's output go through [`scrub`]: a remote URL can carry an embedded
 /// credential, and this string is precisely the one that ends up in a bug report.
 pub(super) fn failed<S: AsRef<OsStr>>(args: &[S], out: &GitOutput) -> Error {
-    Error::new(ErrorKind::GitFailed {
+    let err = Error::new(ErrorKind::GitFailed {
         command: format!("git {}", scrub::argv(args)),
         stderr: scrub::text(out.detail()).into_owned(),
         status: out.code,
-    })
+    });
+    match &out.hint {
+        Some(hint) => err.with_hint(hint.clone()),
+        None => err,
+    }
 }
 
 #[cfg(test)]
