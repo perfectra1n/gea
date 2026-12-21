@@ -52,6 +52,9 @@ pub enum KeptBecause {
     Unpushed,
     /// The pull request's head commit could not be had to compare it with.
     HeadUnavailable,
+    /// No remote here points at the repository and the head commit is not here: the branch,
+    /// named like the head, could not be checked at all.
+    NotChecked,
     /// It is checked out, and switching to the base branch failed.
     OnIt,
     /// It is checked out, and switching to the base branch would overwrite these untracked or
@@ -248,11 +251,11 @@ pub fn prune(
     let Some(branch) = find_local(git, found, by) else { return Ok(Pruned::NothingLocal) };
     let Some(head) = pr.head.as_ref() else { return Ok(Pruned::NothingLocal) };
     let kept = |why| Ok(Pruned::Kept { branch: branch.clone(), why });
-    // Not a clone of this repository at all (no remote points at it) and without the head
-    // commit: there is nothing to compare against, and the same-named branch here is most likely
-    // unrelated.
+    // Not a clone of this repository (no remote points at it) and without the head commit:
+    // there is nothing to compare against. The branch may be the head's or not; it is kept, and
+    // said to be unchecked rather than claimed to be none of the pull request's.
     if remote.is_none() && !head_commit_available(git, pr, None)? {
-        return Ok(Pruned::NothingLocal);
+        return kept(KeptBecause::NotChecked);
     }
     if !head_commit_available(git, pr, remote)? {
         return kept(KeptBecause::HeadUnavailable);
@@ -335,6 +338,13 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
                 "warning: kept local branch {branch}: it has commits that are not in the merged \
                  pull request; delete it with `{}` once they are safe",
                 delete(branch)
+            ),
+        ),
+        Pruned::Kept { branch, why: KeptBecause::NotChecked } => (
+            Level::Note,
+            format!(
+                "kept local branch {branch}: no remote here points at the repository and the pull \
+                 request's head commit is not here, so it could not be checked against it"
             ),
         ),
         Pruned::Kept { branch, why: KeptBecause::OnIt } => (
@@ -824,6 +834,22 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
+
+    /// Bug this prevents: a local branch named after the head, in a checkout with no remote for
+    /// the repository and without the head commit, reported as "no local branch belongs to
+    /// #7". It may well be the head's; it could not be checked. It is kept, saying so, with no
+    /// `git branch -D` suggested for what may be someone else's branch.
+    #[test]
+    fn a_branch_that_cannot_be_checked_is_kept_saying_so() {
+        let git = FakeGit::repo().with_rev("refs/heads/topic");
+        let pruned = prune(&git, &found("them/proj"), None, Match::Name).unwrap();
+        assert_eq!(
+            pruned,
+            Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::NotChecked }
+        );
+        let (_, said) = after_merge(&pruned).expect("said");
+        assert!(said.contains("could not be checked") && !said.contains("branch -D"), "{said}");
+    }
 
     /// Bug this prevents: hostile branch and remote names pasted into the `git` hints
     /// `pr merge -d` and `pr clean` print. Every one is quoted.

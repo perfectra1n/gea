@@ -1179,7 +1179,8 @@ mod tests {
 
     /// Bug this prevents: in a checkout that is not a clone of this repository, `pr merge -d`
     /// warning about a same-named local branch and suggesting `git branch -D` for it. With no
-    /// remote and no head commit there is nothing to judge by, so nothing is said or done.
+    /// remote and no head commit there is nothing to judge by: it is left, and only said to be
+    /// unchecked.
     #[test]
     fn outside_a_clone_of_the_repository_the_branch_is_left_quietly() {
         let git = gitea_core::context::git::FakeGit::repo().with_rev("refs/heads/topic");

@@ -244,6 +244,14 @@ fn kept(branch: &str, why: &KeptBecause, n: i64) -> Error {
                  deleted; fetch it with `git fetch <remote> refs/pull/{n}/head` and run again"
             ),
         ),
+        KeptBecause::NotChecked => (
+            "cannot be checked",
+            format!(
+                "no remote in this checkout points at the repository and #{n}'s head commit is not \
+                 here, so local branch {branch} could not be checked against it and nothing was \
+                 deleted; add a remote for the repository and run again"
+            ),
+        ),
         KeptBecause::OnIt => (
             "checked out",
             format!(
