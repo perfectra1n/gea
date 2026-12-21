@@ -1004,16 +1004,20 @@ pub fn landed_commits(
         return just_merge();
     }
     let max = format!("--max-count={}", pulled.len());
-    let landed = authored(git, &["--first-parent", &max, merge])?;
+    // Without merges, as the pull request's commits are listed: a merge of the base into the
+    // branch, fast-forwarded with the rest, would otherwise stop the walk short.
+    let landed = authored(git, &["--first-parent", &max, "--no-merges", merge])?;
     // A rebase drops the commits whose changes the base branch already has, so the run can lack
     // some of the pull request's commits: walk both backwards, matching by author and subject.
     let mut commits = Vec::new();
     let mut next = pulled.len();
+    let mut past_the_start = false;
     for (commit, who) in landed.iter().rev() {
         while next > 0 && pulled[next - 1].1 != *who {
             next -= 1;
         }
         if next == 0 {
+            past_the_start = true;
             break;
         }
         commits.push(commit.clone());
@@ -1021,6 +1025,19 @@ pub fn landed_commits(
     }
     if commits.is_empty() {
         return just_merge();
+    }
+    // The walk ran out of history before reaching below the pull request's oldest commit: what
+    // landed cannot be told apart from what is missing, and a backport of part of it would say
+    // nothing of the rest.
+    if !past_the_start && next > 0 {
+        return Err(usage(format!(
+            "could not match {next} of the pull request's commits to what landed on the base \
+             branch, so the backport would be incomplete"
+        ))
+        .with_hint(
+            "in a shallow clone, fetch the history first with `git fetch --unshallow`, then run \
+             the backport again",
+        ));
     }
     commits.reverse();
     Ok(commits)
@@ -1095,6 +1112,31 @@ mod tests {
         // No merge base to compare with: the commit alone.
         let bare = FakeGit::repo().with_response(out("S P1"));
         assert_eq!(landed_commits(&bare, "S", "", "H").unwrap(), ["S"]);
+    }
+
+    /// Bug this prevents: a fast-forward merge of c1, c2, M (a merge of the base into the
+    /// branch), c3 backporting c3 alone: the walk down the base met M, which the pull request's
+    /// commits (listed without merges) cannot match, and stopped. Merges are skipped on both
+    /// sides. A walk that runs out before every commit of the pull request is accounted for (a
+    /// shallow history) is refused, not cut short.
+    #[test]
+    fn a_merge_inside_the_pull_request_does_not_stop_the_walk() {
+        let pulled = "commit c1\nal 1 one\ncommit c2\nal 2 two\ncommit c3\nal 3 three";
+        let git = FakeGit::repo()
+            .with_response(out("c3 P"))
+            .with_response(out(pulled))
+            .with_response(out(pulled));
+        assert_eq!(landed_commits(&git, "c3", "B", "H").unwrap(), ["c1", "c2", "c3"]);
+        let walk = git.command_lines().into_iter().find(|l| l.contains("--first-parent")).unwrap();
+        assert!(walk.contains("--no-merges"), "{walk}");
+
+        let short = FakeGit::repo()
+            .with_response(out("c3 P"))
+            .with_response(out(pulled))
+            .with_response(out("commit c2\nal 2 two\ncommit c3\nal 3 three"));
+        let e = landed_commits(&short, "c3", "B", "H").expect_err("c1 unaccounted for");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("--unshallow") && said.contains("could not match 1"), "{said}");
     }
 
     /// Bug this prevents: a `rev-list` that failed (a shallow clone without the merge base) read
