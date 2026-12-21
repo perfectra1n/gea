@@ -29,6 +29,8 @@ use gitea_client::meta_types::lookup;
 
 fn main() -> ExitCode {
     reset_sigpipe();
+    #[cfg(unix)]
+    gitea_core::context::git::detach_children_with(detach_from_terminal);
     let argv: Vec<OsString> = std::env::args_os().collect();
     // A TAB in a shell running `gea completion`'s script: one `var_os` when it is not, and
     // before alias expansion, so nothing else is on that path. See `cmd::completion::engine`.
@@ -53,9 +55,10 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
-    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request` below,
-    // this is the binary's only `unsafe`: `lib.rs` carries `forbid(unsafe_code)` and is a
-    // separate crate root, so nothing else can follow this precedent by accident.
+    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request` and
+    // `detach_from_terminal` below, this is the binary's only `unsafe`: `lib.rs` carries
+    // `forbid(unsafe_code)` and is a separate crate root, so nothing else can follow this
+    // precedent by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -63,6 +66,49 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
+
+/// Start a git that may not prompt in a session of its own, with no controlling terminal: then
+/// neither git nor anything it runs (ssh asking for a passphrase or a host key, a credential
+/// helper) has a `/dev/tty` to open, and each fails at once instead of waiting on a keyboard
+/// under `--no-input`. See `gitea_core::context::git::detach_children_with`.
+///
+/// A session of its own also takes the child out of the terminal's process group, so Ctrl-C no
+/// longer reaches it: gea has no `SIGINT` handler (see `cmd::support::poll`) and simply dies. On
+/// Linux the child is therefore told to take `SIGTERM` when gea goes (`PR_SET_PDEATHSIG`), which
+/// git handles as an interruption, removing a half-made clone. Other Unix systems have no such
+/// call, and there a git interrupted by Ctrl-C runs on until it finishes or fails by itself.
+///
+/// The death signal is tied to the thread that spawns the child; every git here is waited for by
+/// the thread that started it, so that thread outlives the child.
+#[cfg(unix)]
+fn detach_from_terminal(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: the closure runs in the child between `fork` and `exec`, where only
+    // async-signal-safe functions may be called. It calls `setsid(2)`, `prctl(2)` and
+    // `getppid(2)`, all of which are, and allocates nothing: an error is built from an errno.
+    // With `reset_sigpipe` and `forget_completion_request` this is the binary's `unsafe`;
+    // `lib.rs` forbids it.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // gea may have gone between `fork` and the call above, and then no signal comes.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+            }
+            Ok(())
+        });
+    }
+}
 
 /// Take `GEA_COMPLETE` out of the environment once the shell it names has been read, as clap's
 /// own engine does, so no program completion runs (git) and no `gea` it might start answers as a
