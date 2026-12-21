@@ -106,12 +106,32 @@ pub enum Forwarded {
 /// read from the history and the tree, so uncommitted changes are never called a divergence.
 /// Untracked or ignored files in the way are [`in_the_way`]'s error. Shared by `pr checkout`
 /// and `repo sync`.
+///
+/// A branch that only lags, with a clean tree, that git still would not move (an `index.lock`
+/// left behind, a failing hook) is neither: git's own failure is returned as it came.
 pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<Forwarded> {
-    if in_the_way(git.merge_ff_only(target), "fast-forward")? {
+    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+    let out = git.try_run(&argv)?;
+    if out.ok {
         return Ok(Forwarded::Done);
     }
-    let lags = git.is_ancestor(&format!("refs/heads/{branch}"), target)?;
-    Ok(if lags && !git.tracked_clean()? { Forwarded::Uncommitted } else { Forwarded::Diverged })
+    let failure = || {
+        gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
+            command: format!("git {}", argv.join(" ")),
+            stderr: out.stderr.trim().to_owned(),
+            status: out.code,
+        })
+    };
+    if gitea_core::context::git::files_in_the_way(&out.stderr).is_some() {
+        return in_the_way(Err(failure()), "fast-forward");
+    }
+    if !git.is_ancestor(&format!("refs/heads/{branch}"), target)? {
+        return Ok(Forwarded::Diverged);
+    }
+    if !git.tracked_clean()? {
+        return Ok(Forwarded::Uncommitted);
+    }
+    Err(failure())
 }
 
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
@@ -173,6 +193,30 @@ mod tests {
             RemoteCommit::NoRef
         );
         assert!(!none.command_lines().iter().any(|l| l.starts_with("fetch")), "nothing to fetch");
+    }
+
+    /// Bug this prevents: a fast-forward git refused for some other reason (an `index.lock`
+    /// left behind, say) on a branch that only lags and has a clean tree, reported as a
+    /// divergence ("it has commits … does not"). Only a branch that does not lag is diverged;
+    /// otherwise git's own failure comes through as it was.
+    #[test]
+    fn a_lagging_clean_branch_git_would_not_move_is_gits_failure() {
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_ancestor("refs/heads/main", "tip")
+            .with_diverged_branch();
+        let e = fast_forward_to(&git, "main", "tip").expect_err("git's failure");
+        let said = format!("{e:?}");
+        assert!(said.contains("Not possible to fast-forward"), "{said}");
+        let diverged = FakeGit::repo().with_branch("main").with_diverged_branch();
+        assert_eq!(fast_forward_to(&diverged, "main", "tip").unwrap(), Forwarded::Diverged);
+        let dirty = FakeGit::repo()
+            .with_branch("main")
+            .with_ancestor("refs/heads/main", "tip")
+            .with_status(" M a\n")
+            .with_diverged_branch();
+        assert_eq!(fast_forward_to(&dirty, "main", "tip").unwrap(), Forwarded::Uncommitted);
     }
 
     /// Bug this prevents: a hint naming a branch, a remote or a path pasted into `git …` as typed,
