@@ -322,6 +322,16 @@ enum BoardFlag {
     Remove,
 }
 
+impl BoardFlag {
+    /// The step, as a partial report names it: `put it on "Roadmap"`.
+    fn step(self, title: &str) -> String {
+        match self {
+            Self::Add => format!("put it on {title:?}"),
+            Self::Remove => format!("take it off {title:?}"),
+        }
+    }
+}
+
 // --------------------------------------------------------------------------- dependencies
 
 /// One dependency to record or remove, against the issue being created or edited.
@@ -624,17 +634,18 @@ impl EditExtras<'_> {
     }
 
     /// Leave every change to retry with its own `gea {group} edit {n}` command: a read they all
-    /// needed failed (recorded with [`FollowUps::fail`]).
+    /// needed failed (recorded with [`FollowUps::fail`]), and each is named under it.
     pub fn skip(&self, steps: &mut FollowUps, group: &str, n: IssueIndex) {
-        let edit = |steps: &FollowUps| steps.gea(format_args!("{group} edit {n}"));
         let boards = (self.add.iter().map(|b| (BoardFlag::Add, b)))
             .chain(self.remove.iter().map(|b| (BoardFlag::Remove, b)));
-        let commands = boards
-            .map(|(flag, board)| board.retry(steps, group, n, flag))
-            .chain(self.links.iter().map(|link| edit(steps).flag(&link.flag())))
+        let skipped = boards
+            .map(|(flag, board)| (flag.step(board.title()), board.retry(steps, group, n, flag)))
+            .chain(self.links.iter().map(|link| {
+                (link.describe(), steps.gea(format_args!("{group} edit {n}")).flag(&link.flag()))
+            }))
             .collect::<Vec<_>>();
-        for command in commands {
-            steps.skip(command);
+        for (what, command) in skipped {
+            steps.skip(what, command);
         }
     }
 }
@@ -678,7 +689,7 @@ pub async fn after_edit(
         let title = board.title();
         let retry = board.retry(steps, at.group, n, BoardFlag::Remove);
         let result = unplace(at.api, at.term, issue, board).await;
-        steps.record(format!("take it off {title:?}"), retry, result)?;
+        steps.record(BoardFlag::Remove.step(title), retry, result)?;
     }
     if links.is_empty() {
         return Ok(());
@@ -706,7 +717,7 @@ async fn put_on(
         let title = board.title();
         let retry = board.retry(steps, at.group, n, BoardFlag::Add);
         let result = place(at.api, at.term, issue, board).await;
-        steps.record(format!("put it on {title:?}"), retry, result)?;
+        steps.record(BoardFlag::Add.step(title), retry, result)?;
     }
     Ok(())
 }
@@ -785,6 +796,7 @@ mod tests {
         };
         let mut steps = FollowUps::new("issue #5 was updated", None);
         let (add, remove) = ([board(8, "Shared")], [board(4, "Shared")]);
+        steps.fail("read #5 as an issue".into(), gitea_core::error::usage("boom")).unwrap();
         EditExtras { add: &add, remove: &remove, links: &[] }.skip(&mut steps, "issue", 5.into());
         let e = steps.finish().unwrap_err();
         let gitea_core::ErrorKind::PartlyDone { retry, .. } = e.kind() else {
