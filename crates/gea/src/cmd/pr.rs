@@ -93,8 +93,10 @@ pub enum Cmd {
     // clippy's `large_enum_variant` measures the whole command tree by its largest one.
     Edit(Box<state::EditArgs>),
     /// State, mergeability and checks, at a glance
+    #[command(long_about = checks::STATUS_LONG_ABOUT)]
     Status(checks::StatusArgs),
     /// CI checks (exit code 8 while pending)
+    #[command(long_about = checks::LONG_ABOUT)]
     Checks(checks::Args),
     /// Files a pull request changes
     Files(files::Args),

@@ -21,12 +21,14 @@ use crate::global::GlobalOpts;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+/// `gea pr checks --help`. On the variant in `cmd::pr`: a doc comment there overrides a
+/// `long_about` on this struct.
+pub const LONG_ABOUT: &str = "\
 Show CI checks for a pull request.
 
 Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks.
-A `warning` counts as failed, because Gitea will not merge on one.
+A `warning` counts as failed, as in Gitea's combined state, which folds it into `failure`;
+Gitea will not merge on one.
 
 --required keeps only the checks the base branch's protection requires, and shows a
 required check that has not reported yet as pending. When the base branch requires no
@@ -41,7 +43,9 @@ on a repository with no CI it waits until --timeout: run it without --watch ther
   gea pr checks 42
   gea pr checks --json state,statuses
   gea pr checks --watch --required && gea pr merge
-  gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac")]
+  gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac";
+
+#[derive(Debug, ClapArgs)]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -68,14 +72,17 @@ pub struct Args {
     pub required: bool,
 }
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+/// `gea pr status --help`, on the variant in `cmd::pr` (see [`LONG_ABOUT`]).
+pub const STATUS_LONG_ABOUT: &str = "\
 Show a pull request's state, checks, and merge status.
 
-Without an argument, uses the pull request for the current branch.
+Without an argument, uses the pull request for the current branch. Its checks read as
+`gea pr checks` reads them: a `warning` counts as failed, as in Gitea's combined state.
 
   gea pr status
-  gea pr status 42")]
+  gea pr status 42";
+
+#[derive(Debug, ClapArgs)]
 pub struct StatusArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]

@@ -1031,6 +1031,22 @@ mod tests {
         assert_eq!(verdict(&last.status), Verdict::Failed);
     }
 
+    /// Every command that reads commit statuses says a `warning` counts as failed, as Gitea's
+    /// combined state does; `gea ci`, which reads Actions runs, says where that applies.
+    #[test]
+    fn the_checks_help_says_a_warning_counts_as_failed() {
+        use clap::CommandFactory;
+        let root = crate::cli::Cli::command();
+        for path in [["pr", "checks"], ["pr", "status"], ["commit", "status"], ["ci", "status"]] {
+            let leaf = root
+                .find_subcommand(path[0])
+                .and_then(|c| c.find_subcommand(path[1]))
+                .unwrap_or_else(|| panic!("{path:?}"));
+            let help = leaf.get_long_about().map(ToString::to_string).unwrap_or_default();
+            assert!(help.contains("`warning`") && help.contains("failed"), "{path:?}: {help}");
+        }
+    }
+
     /// A queued check arrives with an *empty* state rather than `pending`. Rendering that as a blank
     /// cell makes the row look truncated, and counting it as passed would be wrong.
     #[test]
