@@ -44,13 +44,23 @@ pub async fn run_pin(
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let (pinned, pinning) =
         conversation::pin(&api, &found.slug, found.pr.number, args.position).await?;
-    let pr = reread(&api, &found).await?;
-    if pinning == Pinning::AlreadyPinned && args.position.is_none() {
-        // Nothing was pinned, so stdout says where it already is rather than that it pinned it.
-        let already = format!("is already pinned, at {}", pinned.pin_order);
-        return emit.one_text(&pr, |_| state(&pr, &already));
+    match (pinning, args.position) {
+        (Pinning::AlreadyPinned, None) => {
+            // Nothing was written: no re-read, and stdout says where it already is rather than
+            // that it pinned it.
+            let already = format!("is already pinned, at {}", pinned.pin_order);
+            emit.one_text(&found.pr, |_| state(&found.pr, &already))
+        }
+        (Pinning::AlreadyPinned, Some(position)) => {
+            // Already pinned: the position is all that changed.
+            let pr = reread(&api, &found).await?;
+            emit.one_text(&pr, |_| moved(&pr, position))
+        }
+        (Pinning::Pinned, _) => {
+            let pr = reread(&api, &found).await?;
+            emit.one_text(&pr, |_| said("Pinned", &pr))
+        }
     }
-    emit.one_text(&pr, |_| said("Pinned", &pr))
 }
 
 pub async fn run_unpin(
@@ -79,6 +89,16 @@ async fn reread(api: &Api, found: &common::Found) -> Result<PullRequest> {
 fn said(verb: &str, pr: &PullRequest) -> String {
     format!(
         "{verb} pull request #{} ({})\n{}\n",
+        pr.number,
+        defang_line(&pr.title),
+        defang_line(&pr.html_url)
+    )
+}
+
+/// What `pr pin --position` prints for a pull request that was pinned already.
+fn moved(pr: &PullRequest, position: i64) -> String {
+    format!(
+        "Moved pull request #{} ({}) to position {position}\n{}\n",
         pr.number,
         defang_line(&pr.title),
         defang_line(&pr.html_url)
@@ -134,6 +154,32 @@ mod tests {
         let fake = serving(2);
         run(&fake, &["pr", "pin", "5", "-R", "o/r"]).unwrap();
         assert!(testing::calls(&fake, "POST", &format!("{ISSUE}/pin")).is_empty());
+    }
+
+    /// Bug this prevents: `pr pin 5 --position 1` on a pull request already pinned saying
+    /// "Pinned pull request #5", which it did not do: it moved it. And re-reading the pull request
+    /// when nothing was written.
+    #[test]
+    fn a_pinned_pull_request_given_a_position_is_moved() {
+        let fake = serving(2);
+        let (result, out) = testing::run_captured(
+            &["pr", "pin", "5", "-R", "o/r", "--position", "1"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(out.starts_with("Moved pull request #5 (t) to position 1"), "{out}");
+        assert!(testing::calls(&fake, "POST", &format!("{ISSUE}/pin")).is_empty());
+
+        let fake = serving(2);
+        let (result, out) = testing::run_captured(
+            &["pr", "pin", "5", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("is already pinned, at 2"), "{out}");
+        assert_eq!(testing::calls(&fake, "GET", PR).len(), 1, "read once, written nothing");
     }
 
     #[test]
