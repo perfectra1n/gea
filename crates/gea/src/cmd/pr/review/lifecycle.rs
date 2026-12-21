@@ -75,7 +75,7 @@ pub struct DeleteArgs {
         value_name = "ID",
         value_parser = crate::args::refusing::<ReviewId>,
         required = true,
-        num_args = 1..
+        action = clap::ArgAction::Append
     )]
     pub review: Vec<ReviewId>,
 
@@ -321,6 +321,27 @@ mod tests {
     use gitea_core::http::transport::Canned;
 
     use crate::cmd::support::testing;
+
+    /// Bug this prevents: `--review` taking any number of values, so `delete --review 9 42`
+    /// read 42 as a second review and the pull request from the current branch. One value per
+    /// `--review`, repeated for more; the positional stays the pull request.
+    #[test]
+    fn review_takes_one_value_and_leaves_the_pull_request_positional() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: super::DeleteArgs,
+        }
+        let parse = |argv: &[&str]| {
+            <Harness as clap::Parser>::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}")).args
+        };
+        let a = parse(&["x", "--review", "9", "42"]);
+        assert_eq!(a.review.iter().map(|r| r.get()).collect::<Vec<_>>(), [9]);
+        assert_eq!(a.pr.map(|p| p.to_string()).as_deref(), Some("42"));
+        let a = parse(&["x", "--review", "9", "--review", "10"]);
+        assert_eq!(a.review.iter().map(|r| r.get()).collect::<Vec<_>>(), [9, 10]);
+        assert!(a.pr.is_none());
+    }
 
     const PR: &str = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
     const BASE: &str = "/api/v1/repos/o/r/pulls/42/reviews";
