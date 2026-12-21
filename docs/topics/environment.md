@@ -68,7 +68,8 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              checkout remote or hosts.toml entry names one
     GITEA_SERVER_URL         the same last resort after GITEA_INSTANCE_URL, inside Gitea
                              Actions (GITEA_ACTIONS=true) only: the instance the job runs on
-    GEA_TOKEN, GITEA_TOKEN   an access token, used instead of stored credentials
+    GEA_TOKEN, GITEA_TOKEN   an access token, used instead of stored credentials; see
+                             "Which instance an environment token is for" below
     GEA_USER, GITEA_USER     the account, like --login
     GEA_REPO, GITEA_REPO     the repository, like --repo
     GEA_CONFIG_DIR           where config.toml and hosts.toml live
@@ -93,6 +94,16 @@ Two kinds of variable are the exception, because for them empty is an answer:
     PAGER                    the pager, when GEA_PAGER is unset; empty: no pager
     BROWSER                  the browser for --web, when config.toml names none
     SSH_AUTH_SOCK            the ssh-agent a login made with --ssh-agent-key signs through
+
+## Which instance an environment token is for
+
+A token from GEA_TOKEN or GITEA_TOKEN (and a session from GEA_WEB_SESSION) is for the
+instance the environment names, when it names one: GEA_HOST or GITEA_HOST, else
+GITEA_INSTANCE_URL, else, inside Gitea Actions, GITEA_SERVER_URL. It is never sent to
+another instance, however that one was chosen (--host, the checkout's remote, hosts.toml's
+active host); that instance gets its own saved credential, or none. So a job on a runner
+whose hosts.toml saves a different instance cannot hand that instance the job's token.
+When the environment names no instance, the token is for whichever one the command uses.
 
 ## Instance settings
 

@@ -461,6 +461,100 @@ fn no_input_stops_git_asking_for_a_password() {
     }
 }
 
+/// A loopback instance that answers every request with `{}` and keeps each request's head, so a
+/// test can see which credential reached it.
+fn recording_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heads = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            heads.lock().unwrap().push(head);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                  Content-Length: 2\r\n\r\n{}",
+            );
+        }
+    });
+    (base, seen)
+}
+
+/// `hosts.toml` (mode 0600) and `config.toml` in `dir`, saving `host` as the active instance with
+/// `logins` and reading credentials from the file store, so no keyring is consulted.
+fn saved_active_host(dir: &std::path::Path, host: &str, logins: &str) {
+    let name = host.trim_start_matches("http://");
+    let path = dir.join("hosts.toml");
+    std::fs::write(
+        &path,
+        format!("active = \"{name}\"\n\n[[hosts]]\nname = \"{name}\"\nurl = \"{host}\"\n{logins}"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(dir.join("config.toml"), "credential_store = \"file\"\n").unwrap();
+}
+
+/// Bug this prevents: an Actions job on a runner whose `hosts.toml` has another active instance
+/// sending the job's token to that instance. A token from the environment is for the instance the
+/// environment names (`GITEA_SERVER_URL` in Actions), and never reaches another one, whatever
+/// selected it; that instance gets its own saved credential or none.
+#[test]
+fn an_environment_token_never_reaches_an_instance_it_was_not_issued_for() {
+    const JOB_TOKEN: &str = "the-jobs-own-token";
+    for logins in ["", "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n"] {
+        let (other, seen) = recording_host();
+        let dir = tmp();
+        saved_active_host(dir.path(), &other, logins);
+        for extra in [&[][..], &["--host", other.as_str()]] {
+            let _ = cmd(dir.path())
+                .env_remove("GEA_CREDENTIAL_STORE")
+                .env("GITEA_ACTIONS", "true")
+                .env("GITEA_SERVER_URL", NOWHERE)
+                .env("GITEA_TOKEN", JOB_TOKEN)
+                .args(["api", "user", "--no-retry"])
+                .args(extra)
+                .timeout(std::time::Duration::from_secs(60))
+                .output()
+                .expect("runs");
+        }
+        let heads = seen.lock().unwrap();
+        assert!(!heads.is_empty(), "{logins:?}: the saved instance was asked");
+        assert!(
+            heads.iter().all(|h| !h.contains(JOB_TOKEN)),
+            "{logins:?}: the job's token reached another instance: {heads:?}"
+        );
+    }
+
+    // The instance the environment names does get it, saved or not.
+    let (server, seen) = recording_host();
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", &server)
+        .env("GITEA_TOKEN", JOB_TOKEN)
+        .args(["api", "user", "--no-retry"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(seen.lock().unwrap().iter().any(|h| h.contains(JOB_TOKEN)), "the job's own instance");
+}
+
 // ------------------------------------------------------------------------------------------------
 // The JSON report owns stdout, against a stub instance that answers the reads.
 

@@ -602,10 +602,14 @@ impl CredStore for FileStore {
 
 /// `GEA_TOKEN`, then `GITEA_TOKEN`.
 ///
-/// An environment token is **not host-scoped**: it is used for whichever host the command
-/// targets. That is exactly what CI wants and exactly what surprises someone who exported a
-/// token for one instance and then talked to another — which is why the resulting
-/// [`TokenSource::Env`] names the variable, so the 401 can say so.
+/// An environment token is for the instance the environment names, when it names one
+/// ([`env_instance`]): `GITEA_HOST=h GITEA_TOKEN=… gea …`, or a Gitea Actions job's
+/// `GITEA_SERVER_URL`. It is never sent to any other host, whatever selected that host (`--host`,
+/// a checkout's remote, `hosts.toml`'s `active`): a runner whose `hosts.toml` saves another
+/// instance must not hand that instance the job's token. Such a host gets its own saved
+/// credential, or none. When the environment names no instance the token is used for whichever
+/// host the command targets, as a bare `GEA_TOKEN=… gea --host h …` asks; the resulting
+/// [`TokenSource::Env`] names the variable, so a 401 can say which token was refused.
 pub struct EnvStore<'a> {
     env: &'a dyn Env,
 }
@@ -614,6 +618,41 @@ impl<'a> EnvStore<'a> {
     pub fn new(env: &'a dyn Env) -> Self {
         Self { env }
     }
+
+    /// Whether a token from the environment may be sent to `host`: always, unless the
+    /// environment names another instance ([`env_instance`]). A named instance that cannot be
+    /// read as a host binds the token to nothing, so it is sent nowhere.
+    pub fn serves(&self, host: &HostKey, hosts: &Hosts) -> bool {
+        let Some((_, named)) = env_instance(self.env) else { return true };
+        match hosts.resolve(&named) {
+            Ok(Some(entry)) => entry.name == *host,
+            Ok(None) => HostKey::parse(&named).is_ok_and(|key| key == *host),
+            Err(_) => false,
+        }
+    }
+}
+
+/// The instance the environment names, with the variable that named it: `GEA_HOST`,
+/// `GITEA_HOST`, `GITEA_INSTANCE_URL`, then, inside Gitea Actions (`GITEA_ACTIONS=true`) only,
+/// `GITEA_SERVER_URL`, the instance the job runs on. An environment token is for this instance
+/// alone ([`EnvStore`]).
+pub fn env_instance(env: &dyn Env) -> Option<(&'static str, String)> {
+    ["GEA_HOST", "GITEA_HOST"]
+        .into_iter()
+        .find_map(|var| env.get(var).map(|url| (var, url)))
+        .or_else(|| env_fallback_instance(env))
+}
+
+/// The environment's last-resort instance, when nothing else names one: `GITEA_INSTANCE_URL`
+/// (the official Gitea CLI's name), then, only inside Gitea Actions (`GITEA_ACTIONS=true`),
+/// `GITEA_SERVER_URL`, which the runner sets to the instance the job runs on. Outside Actions
+/// `GITEA_SERVER_URL` is ignored: it is too generic a name to trust on a developer machine.
+pub fn env_fallback_instance(env: &dyn Env) -> Option<(&'static str, String)> {
+    env.get("GITEA_INSTANCE_URL").map(|url| ("GITEA_INSTANCE_URL", url)).or_else(|| {
+        (env.get("GITEA_ACTIONS").as_deref() == Some("true"))
+            .then(|| env.get("GITEA_SERVER_URL").map(|url| ("GITEA_SERVER_URL", url)))
+            .flatten()
+    })
 }
 
 impl CredStore for EnvStore<'_> {
@@ -623,11 +662,14 @@ impl CredStore for EnvStore<'_> {
 
     fn get(
         &self,
-        _host: &HostKey,
+        host: &HostKey,
         _login: &str,
         slot: Slot,
-        _hosts: &Hosts,
+        hosts: &Hosts,
     ) -> Result<Option<Token>> {
+        if !self.serves(host, hosts) {
+            return Ok(None);
+        }
         let vars = match slot {
             Slot::Api => TOKEN_VARS,
             Slot::Web => WEB_SESSION_VARS,
@@ -1134,6 +1176,41 @@ mod tests {
             hosts.save_if_dirty().unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{typed}: nothing renamed");
         }
+    }
+
+    /// Bug this prevents: a Gitea Actions job's token sent to whichever instance a runner's
+    /// `hosts.toml` made active. An environment token is for the instance the environment names
+    /// and no other; with none named, it is for whichever host the command targets.
+    #[test]
+    fn an_environment_token_is_for_the_instance_the_environment_names() {
+        let (_d, hosts, saved) = fixture();
+        let job = HostKey::parse("ci.example").unwrap();
+        let actions = |url: &str| {
+            MapEnv::new()
+                .with("GITEA_ACTIONS", "true")
+                .with("GITEA_SERVER_URL", url)
+                .with("GITEA_TOKEN", "job-token")
+        };
+        let token_for = |env: &MapEnv, host: &HostKey| {
+            EnvStore::new(env).get(host, "perf3ct", Slot::Api, &hosts).unwrap()
+        };
+        for env in [
+            actions("https://ci.example"),
+            MapEnv::new().with("GITEA_INSTANCE_URL", "https://ci.example").with("GEA_TOKEN", "t"),
+            MapEnv::new().with("GITEA_HOST", "ci.example").with("GITEA_TOKEN", "t"),
+        ] {
+            assert!(token_for(&env, &saved).is_none(), "another instance gets nothing");
+            assert!(token_for(&env, &job).is_some(), "its own instance gets it");
+        }
+        // Named by the saved instance's URL in any spelling, the saved instance gets it.
+        assert!(token_for(&actions("https://GIT.example.org/"), &saved).is_some());
+        // Outside Actions, GITEA_SERVER_URL names nothing, and the token goes where it is sent.
+        let laptop =
+            MapEnv::new().with("GITEA_SERVER_URL", "https://ci.example").with("GEA_TOKEN", "t");
+        assert!(token_for(&laptop, &saved).is_some());
+        assert!(token_for(&MapEnv::new().with("GEA_TOKEN", "t"), &saved).is_some());
+        // An instance that is no host binds the token to nothing.
+        assert!(token_for(&actions("https://"), &saved).is_none());
     }
 
     #[test]
