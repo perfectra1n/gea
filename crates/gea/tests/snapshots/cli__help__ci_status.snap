@@ -8,7 +8,9 @@ that failed under it and why a waiting job is waiting. Ends with the next comman
 Exit codes: 0 passed, 1 failed, 8 still running. The same under --json. No runs at all
 is 0 (an empty listing is not an error); gate on `gea ci watch` instead, which exits 8.
 --all only adds the superseded runs to what is shown; the exit code and the next command
-still come from each workflow's newest run.
+still come from each workflow's newest run. Actions runs have no `warning` state; a
+commit status of `warning` from external CI counts as failed in `gea commit status` and
+`gea pr checks`, as in Gitea's combined state.
 
   gea ci status
   gea ci status 2626 --workflow ci.yml

@@ -31,11 +31,27 @@ Options:
   -S, --search <TEXT>
           Only pull requests whose title or body contains this text
 
+  -m, --milestone <TITLE>
+          Only pull requests in this milestone (its title; or its id, as id:N)
+
+  -d, --draft
+          Only drafts
+
+      --no-assignee
+          Only pull requests nobody is assigned to
+
+      --sort <ORDER>
+          Order: oldest, recentupdate, recentclose, leastupdate, mostcomment, leastcomment or
+          priority (default: newest first)
+
   -L <N>
           Maximum number of pull requests. The long form is the global `--limit`
 
   -w, --web
           Open the pull request list in a browser
+
+      --local
+          This clone's branches instead, each with its pull request and checks
 
   -h, --help
           Print help (see a summary with '-h')

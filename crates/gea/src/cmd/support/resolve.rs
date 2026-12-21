@@ -417,14 +417,15 @@ pub async fn plan_label_change(
 
 // ------------------------------------------------------------------------------- milestones
 
-/// Whether a `-m/--milestone` that is a number is taken as the milestone's id.
+/// Whether a `-m/--milestone` may name the milestone's id.
 ///
 /// Only `gea pr` does, as it always has: somebody who already has the id should not be forced
-/// to look up a title for it. Everywhere else a milestone is named by title, so that `-m 2024`
-/// means the milestone titled `2024`.
+/// to look up a title for it. Everywhere else a milestone is named by title alone. Either way
+/// `-m 2024` is the milestone titled `2024` when there is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdFallback {
-    /// A number is the id, unchecked; anything else is a title.
+    /// `id:N` is the id, unchecked, as a board's is; bare digits are a title first, and the id
+    /// only when no milestone has them as its title.
     Accept,
     /// Always a title.
     Refuse,
@@ -473,8 +474,8 @@ pub async fn milestone_titled_exactly(
     }
 }
 
-/// The id a `-m/--milestone` names: [`milestone`]'s, or under [`IdFallback::Accept`] the
-/// number itself. An ambiguous title is refused either way.
+/// The id a `-m/--milestone` names: [`milestone`]'s, or under [`IdFallback::Accept`] an
+/// `id:N`, or digits no title has. An ambiguous title is refused either way.
 pub async fn milestone_id(
     api: &Api,
     slug: &RepoSlug,
@@ -484,31 +485,44 @@ pub async fn milestone_id(
     match ids {
         IdFallback::Refuse => Ok(milestone(api, slug, title).await?.id),
         IdFallback::Accept => {
-            if let Ok(id) = title.parse::<i64>() {
-                return Ok(MilestoneId::new(id));
+            if let Some(id) = title.trim().strip_prefix("id:") {
+                return id.trim().parse::<i64>().map(MilestoneId::new).map_err(|_| {
+                    usage(format!("{title:?} is not a milestone id; write it as id:12"))
+                });
             }
             let all = milestones(api, slug).await?;
-            pick(&all, title, milestone_title, Matching::IgnoreCase).map(|m| m.id).map_err(|miss| {
-                match miss {
-                    Miss::None { known } => usage(format!(
-                        "{slug} has no milestone called {title:?}.\nit has: {}",
-                        if known.is_empty() { "none at all".to_owned() } else { known.join(", ") }
-                    )),
-                    // Naming the ids is the way out here: `-m` with one of them picks it.
-                    Miss::Ambiguous { hits } => {
-                        let ids: Vec<String> = hits.iter().map(|m| m.id.to_string()).collect();
-                        let first = ids.first().map_or("", String::as_str);
-                        usage(format!(
-                            "{slug} has {} milestones titled {title:?} (ids {}); Gitea does \
+            let digits = title.trim().parse::<i64>().ok();
+            pick(&all, title, milestone_title, Matching::IgnoreCase)
+                .map(|m| m.id)
+                .or_else(|miss| match miss {
+                    Miss::None { .. } if let Some(id) = digits => Ok(MilestoneId::new(id)),
+                    miss => Err(miss),
+                })
+                .map_err(|miss| {
+                    match miss {
+                        Miss::None { known } => usage(format!(
+                            "{slug} has no milestone called {title:?}.\nit has: {}",
+                            if known.is_empty() {
+                                "none at all".to_owned()
+                            } else {
+                                known.join(", ")
+                            }
+                        )),
+                        // Naming the ids is the way out here: `-m` with one of them picks it.
+                        Miss::Ambiguous { hits } => {
+                            let ids: Vec<String> = hits.iter().map(|m| m.id.to_string()).collect();
+                            let first = ids.first().map_or("", String::as_str);
+                            usage(format!(
+                                "{slug} has {} milestones titled {title:?} (ids {}); Gitea does \
                              not require titles to be unique, and gea will not guess which you \
-                             meant. Pass one of the ids with -m, as in `-m {first}`. {}",
-                            hits.len(),
-                            ids.join(", "),
-                            by_id(MILESTONE, &milestones_route(slug), first),
-                        ))
+                             meant. Pass one of the ids with -m, as in `-m id:{first}`. {}",
+                                hits.len(),
+                                ids.join(", "),
+                                by_id(MILESTONE, &milestones_route(slug), first),
+                            ))
+                        }
                     }
-                }
-            })
+                })
         }
     }
 }
@@ -880,6 +894,19 @@ pub async fn scan_for_branch(
     branch: &str,
     how: PrForBranch,
 ) -> Result<BranchScan> {
+    let keep = |pr: &PullRequest| !how.base_repo_only || head_is_base_repo(pr, slug);
+    scan_for_branch_where(api, slug, branch, how, keep).await
+}
+
+/// [`scan_for_branch`], with the caller's own rule for which pull requests named so count
+/// (`keep`) in place of [`PrForBranch::base_repo_only`].
+pub async fn scan_for_branch_where(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    how: PrForBranch,
+    keep: impl Fn(&PullRequest) -> bool,
+) -> Result<BranchScan> {
     let q =
         gitea_client::query::RepoListPullRequestsQuery::default().with_state(how.states.as_query());
     let scanned: Vec<PullRequest> = api
@@ -889,12 +916,8 @@ pub async fn scan_for_branch(
         .try_collect()
         .await?;
     let capped = scanned.len() >= how.scan;
-    let candidates = scanned
-        .into_iter()
-        .filter(|pr| {
-            head_matches(pr, branch) && (!how.base_repo_only || head_is_base_repo(pr, slug))
-        })
-        .collect();
+    let candidates =
+        scanned.into_iter().filter(|pr| head_matches(pr, branch) && keep(pr)).collect();
     Ok(BranchScan { pr: newest_open_first(candidates), capped })
 }
 
@@ -1133,7 +1156,7 @@ mod tests {
             "{e}"
         );
         let e = milestone_id(&api, &slug, "1.0", IdFallback::Accept).await.unwrap_err().to_string();
-        assert!(e.contains("`-m 7`"), "{e}");
+        assert!(e.contains("`-m id:7`"), "{e}");
         assert!(e.contains("`gea api -X DELETE repos/o/r/milestones/7`"), "{e}");
         assert!(!e.contains('<'), "a shell reads <id> as a redirect: {e}");
     }

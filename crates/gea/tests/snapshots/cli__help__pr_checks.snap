@@ -2,7 +2,26 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-CI checks (exit code 8 while pending)
+Show CI checks for a pull request.
+
+Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks.
+A `warning` counts as failed, as in Gitea's combined state, which folds it into `failure`;
+Gitea will not merge on one.
+
+--required keeps only the checks the base branch's protection requires, and shows a
+required check that has not reported yet as pending. When the base branch requires no
+checks, it says so and exits 0: nothing stands in the merge's way.
+
+--watch polls until every check has finished, stopping at the first failure, and follows
+the pull request's head when someone pushes. It exits 8 if --timeout comes first.
+It waits while no check has reported, because CI registers a moment after a push, so
+on a repository with no CI it waits until --timeout: run it without --watch there.
+
+  gea pr checks
+  gea pr checks 42
+  gea pr checks --json state,statuses
+  gea pr checks --watch --required && gea pr merge
+  gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac
 
 Usage: gea pr checks [OPTIONS] [PR]
 
@@ -13,6 +32,22 @@ Arguments:
 Options:
   -w, --web
           Open the pull request's checks in a browser
+
+      --watch
+          Wait until every check has finished, stopping at the first failure
+
+  -i, --interval <SECONDS>
+          Seconds between polls (or 30s, 1m)
+          
+          [default: 5]
+
+      --timeout <SECONDS>
+          Give up after this long and exit 8 (seconds, or 10m, 1h); 0 waits forever
+          
+          [default: 3600]
+
+      --required
+          Only the checks the base branch's protection requires, including ones not reported yet
 
   -h, --help
           Print help (see a summary with '-h')

@@ -57,6 +57,7 @@ pub mod emit;
 pub mod fields;
 pub mod follow_ups;
 pub mod fs;
+pub mod glob;
 pub mod interact;
 pub mod machine;
 pub mod page;
@@ -70,6 +71,7 @@ pub mod targets;
 #[cfg(test)]
 pub mod testing;
 pub mod transfer;
+pub mod tree_moves;
 pub mod value_file;
 pub mod web;
 
@@ -85,6 +87,10 @@ pub use page::{
 };
 pub use poll::{Interval, Outage, Resume, Tick, Ticker, Timeout};
 pub use set_edit::{Compare, SetEdit};
+pub use tree_moves::{
+    Forwarded, RemoteCommit, fast_forward_to, fetch_ref_commit, fetch_remote_tip, git_hint,
+    in_the_way,
+};
 pub use value_file::{FileArg, Shape};
 pub use web::WebUrl;
 

@@ -33,7 +33,7 @@ pr create                          head                   Branch Id
 pr create                          assignee               User Type
 pr create                          label                  Label Id
 pr create                          milestone              Milestone Id
-pr create                          reviewer               User Type
+pr create                          reviewer               Principal Type
 pr create                          projects               Project Id
 pr create                          remote                 Remote Id
 pr list                            base                   Branch Id
@@ -41,6 +41,7 @@ pr list                            head                   Branch Id
 pr list                            assignee               User Type
 pr list                            author                 User Type
 pr list                            label                  Label Id
+pr list                            milestone              Milestone Id
 pr view                            pr                     Pull Type
 pr checkout                        pr                     Pull Type
 pr diff                            pr                     Pull Type
@@ -49,6 +50,12 @@ pr close                           prs                    Pull Type
 pr reopen                          prs                    Pull Type
 pr ready                           pr                     Pull Type
 pr review                          pr                     Pull Type
+pr review list                     pr                     Pull Type
+pr review view                     pr                     Pull Type
+pr review submit                   pr                     Pull Type
+pr review delete                   pr                     Pull Type
+pr review dismiss                  pr                     Pull Type
+pr review undismiss                pr                     Pull Type
 pr comment                         pr                     Pull Type
 pr edit                            pr                     Pull Type
 pr edit                            base                   Branch Id
@@ -56,6 +63,8 @@ pr edit                            add_label              Label Id
 pr edit                            remove_label           Label Id
 pr edit                            add_assignee           User Type
 pr edit                            remove_assignee        User Type
+pr edit                            add_reviewer           Principal Type
+pr edit                            remove_reviewer        Principal Type
 pr edit                            milestone              Milestone Id
 pr edit                            add_project            Project Id
 pr edit                            remove_project         Project Id
@@ -73,6 +82,15 @@ pr unresolve                       pr                     Pull Id
 pr lock                            pr                     Pull Type
 pr unlock                          pr                     Pull Type
 pr timeline                        pr                     Pull Type
+pr update-branch                   pr                     Pull Type
+pr clean                           pr                     Pull Type
+pr backport                        pr                     Pull Type
+pr backport                        to                     Branch Under
+pr backport                        branch                 Branch Id
+pr backport                        milestone              Milestone Id
+pr pin                             pr                     Pull Type
+pr unpin                           pr                     Pull Type
+pr delete                          prs                    Pull Type
 pr attachment list                 pr                     Pull Type
 pr attachment upload               pr                     Pull Type
 pr attachment download             pr                     Pull Type

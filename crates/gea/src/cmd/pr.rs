@@ -27,17 +27,25 @@
 //! `--template` owns `-t`), `pr diff` uses the global `--color`, `pr checkout --force` is `-f`, and
 //! `-L` is declared per command while `--limit` stays global. Each one says so in its own help.
 
+pub mod backport;
 pub mod checkout;
 pub mod checks;
+pub mod clean;
+pub mod cleanup;
 pub mod common;
 pub mod create;
+pub mod delete;
 pub mod diff;
 pub mod files;
 pub mod list;
+pub mod local;
 pub mod merge;
+pub mod pin;
 pub mod review;
+pub mod reviewers;
 pub mod state;
 pub mod threads;
+pub mod update;
 pub mod view;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -73,8 +81,11 @@ pub enum Cmd {
     Reopen(state::ReopenArgs),
     /// Take a pull request out of draft
     Ready(state::ReadyArgs),
-    /// Approve, comment on, or request changes to a pull request
-    Review(review::Args),
+    /// Review a pull request, or list, view, submit, delete or dismiss its reviews
+    #[command(long_about = review::LONG_ABOUT)]
+    // Boxed: writing a review takes the most flags of any `pr` verb, and clippy's
+    // `large_enum_variant` measures the whole command tree by its largest leaf.
+    Review(Box<review::Args>),
     /// Comment on a pull request
     Comment(state::CommentArgs),
     /// Change a pull request's title, body, base or metadata
@@ -82,8 +93,10 @@ pub enum Cmd {
     // clippy's `large_enum_variant` measures the whole command tree by its largest one.
     Edit(Box<state::EditArgs>),
     /// State, mergeability and checks, at a glance
+    #[command(long_about = checks::STATUS_LONG_ABOUT)]
     Status(checks::StatusArgs),
     /// CI checks (exit code 8 while pending)
+    #[command(long_about = checks::LONG_ABOUT)]
     Checks(checks::Args),
     /// Files a pull request changes
     Files(files::Args),
@@ -101,6 +114,18 @@ pub enum Cmd {
     Unlock(state::UnlockArgs),
     /// Show what happened on a pull request, in order: comments, reviews, pushes, references
     Timeline(state::TimelineArgs),
+    /// Bring a pull request's head up to date with its base
+    UpdateBranch(update::Args),
+    /// Delete a merged or closed pull request's branches
+    Clean(clean::Args),
+    /// Cherry-pick a merged pull request onto other branches
+    Backport(backport::Args),
+    /// Pin a pull request to the top of the repository's list
+    Pin(pin::PinArgs),
+    /// Unpin a pull request
+    Unpin(pin::UnpinArgs),
+    /// Delete pull requests permanently (the branches stay)
+    Delete(delete::DeleteArgs),
     /// Files attached to a pull request or to one of its comments
     #[command(subcommand)]
     Attachment(attachment::AttachmentCmd<AttachmentTarget>),
@@ -120,6 +145,10 @@ impl Cmd {
     fn fields(&self) -> FieldTable {
         use gitea_client::fields;
         match self {
+            Self::List(a) if a.local => FieldTable::Local(local::FIELDS),
+            Self::Backport(_) | Self::Pin(_) | Self::Unpin(_) | Self::Delete(_) => {
+                FieldTable::Model(fields::FIELDS_PULL_REQUEST)
+            }
             Self::Create(_) | Self::List(_) | Self::View(_) | Self::Edit(_) | Self::Status(_) => {
                 FieldTable::Model(fields::FIELDS_PULL_REQUEST)
             }
@@ -127,7 +156,7 @@ impl Cmd {
             Self::Lock(_) | Self::Unlock(_) => FieldTable::Model(fields::FIELDS_ISSUE),
             Self::Timeline(_) => FieldTable::Model(fields::FIELDS_TIMELINE_COMMENT),
             Self::Attachment(_) => FieldTable::Model(fields::FIELDS_ATTACHMENT),
-            Self::Review(_) => FieldTable::Model(fields::FIELDS_PULL_REVIEW),
+            Self::Review(a) => a.fields(),
             Self::Checks(_) => FieldTable::Model(fields::FIELDS_COMBINED_STATUS),
             Self::Files(_) => FieldTable::Model(fields::FIELDS_CHANGED_FILE),
             Self::Threads(_) | Self::Reply(_) => {
@@ -142,7 +171,9 @@ impl Cmd {
             | Self::Reopen(_)
             | Self::Ready(_)
             | Self::Resolve(_)
-            | Self::Unresolve(_) => FieldTable::Ignored,
+            | Self::Unresolve(_)
+            | Self::UpdateBranch(_)
+            | Self::Clean(_) => FieldTable::Ignored,
         }
     }
 }
@@ -158,6 +189,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
         }
         Cmd::List(a) => {
+            a.check(globals)?;
             in_runtime(globals, emit, async |rt, out| list::run(rt, globals, a, out).await)
         }
         Cmd::View(a) => {
@@ -170,7 +202,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             in_runtime(globals, emit, async |rt, out| diff::run(rt, globals, a, out).await)
         }
         Cmd::Merge(a) => {
-            let requested = merge::Requested::check(a)?;
+            let requested = merge::Requested::check(a, globals)?;
             in_runtime(globals, emit, async |rt, _| merge::run(rt, globals, a, requested).await)
         }
         Cmd::Close(a) => {
@@ -182,9 +214,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Ready(a) => {
             in_runtime(globals, emit, async |rt, _| state::run_ready(rt, globals, a).await)
         }
-        Cmd::Review(a) => {
-            in_runtime(globals, emit, async |rt, out| review::run(rt, globals, a, out).await)
-        }
+        Cmd::Review(a) => review::run(globals, a, emit),
         Cmd::Lock(a) => in_runtime(globals, emit, async |rt, out| {
             let change = crate::cmd::issue::lock::Change::Lock(a.reason.reason.as_ref());
             state::run_lock(rt, globals, a.pr.as_ref(), change, out).await
@@ -224,23 +254,41 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             threads::run_threads(rt, globals, a, out).await
         }),
         Cmd::Reply(a) => {
-            let target = threads::reply_target(a)?;
+            let target = threads::reply_target(a, globals)?;
             in_runtime(globals, emit, async |rt, out| {
                 threads::run_reply(rt, globals, a, target, out).await
             })
         }
         Cmd::Resolve(a) => {
-            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment", globals)?;
             in_runtime(globals, emit, async |rt, _| {
                 threads::run_resolve(rt, globals, targets, true).await
             })
         }
         Cmd::Unresolve(a) => {
             let a = &a.inner;
-            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment")?;
+            let targets = threads::targets(a.pr.as_deref(), &a.comments, "--comment", globals)?;
             in_runtime(globals, emit, async |rt, _| {
                 threads::run_resolve(rt, globals, targets, false).await
             })
+        }
+        Cmd::UpdateBranch(a) => {
+            in_runtime(globals, emit, async |rt, _| update::run(rt, globals, a).await)
+        }
+        Cmd::Backport(a) => {
+            a.check()?;
+            in_runtime(globals, emit, async |rt, out| backport::run(rt, globals, a, out).await)
+        }
+        Cmd::Clean(a) => in_runtime(globals, emit, async |rt, _| clean::run(rt, globals, a).await),
+        Cmd::Pin(a) => {
+            crate::cmd::conversation::check_position(a.position)?;
+            in_runtime(globals, emit, async |rt, out| pin::run_pin(rt, globals, a, out).await)
+        }
+        Cmd::Unpin(a) => {
+            in_runtime(globals, emit, async |rt, out| pin::run_unpin(rt, globals, a, out).await)
+        }
+        Cmd::Delete(a) => {
+            in_runtime(globals, emit, async |rt, out| delete::run(rt, globals, a, out).await)
         }
     }
 }
@@ -338,6 +386,13 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5.diff", Canned::text(200, DIFF));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls", Canned::json(201, PR));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls/comments/123/resolve", t::empty());
+        let fake = t::on(fake, "POST", "/api/v1/repos/o/r/pulls/5/update", t::empty());
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/branches/main",
+            Canned::json(200, r#"{"name":"main","enable_status_check":true}"#),
+        );
         Arc::new(fake)
     }
 
@@ -352,6 +407,8 @@ mod output_contract {
             &["pr", "list", "--json"],
             &["pr", "list", "-R", "o/empty"],
             &["pr", "list", "-R", "o/empty", "--json", "number"],
+            &["pr", "list", "--local"],
+            &["pr", "list", "--local", "--json", "branch,number"],
             &["pr", "view", "5"],
             &["pr", "view", "5", "-c"],
             &["pr", "view", "5", "--json", "number,state"],
@@ -365,6 +422,8 @@ mod output_contract {
             &["pr", "checks", "5", "--json", "state,sha"],
             &["pr", "checks", "5", "--jq", ".statuses[].context"],
             &["pr", "checks", "5", "--json"],
+            &["pr", "checks", "5", "--required"],
+            &["pr", "checks", "5", "--required", "--json", "state"],
             &["pr", "files", "5"],
             &["pr", "files", "5", "--json", "filename,additions"],
             &["pr", "files", "5", "--jq", ".[].filename"],
@@ -379,6 +438,9 @@ mod output_contract {
             &["pr", "threads", "6", "--json", "id"],
             &["pr", "diff", "5"],
             &["pr", "diff", "5", "--name-only"],
+            &["pr", "diff", "5", "--name-status"],
+            &["pr", "diff", "5", "--stat"],
+            &["pr", "diff", "5", "--path", "nothing/"],
             &["pr", "diff", "5", "--json"],
             &["pr", "comment", "5", "-b", "hi"],
             &["pr", "comment", "5", "-b", "hi", "--json", "id"],
@@ -404,6 +466,7 @@ mod output_contract {
             &["pr", "close", "5", "--json"],
             &["pr", "ready", "5"],
             &["pr", "resolve", "5", "--comment", "123"],
+            &["pr", "update-branch", "5"],
         ];
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }

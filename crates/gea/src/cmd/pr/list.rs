@@ -11,18 +11,25 @@
 //!   issue endpoint does, but it answers with `Issue` objects rather than `PullRequest` ones, which
 //!   would change every `--json` field name for one filter — see `docs/output.md` on never
 //!   inventing field names.
+//! * **`-d/--draft` and `--no-assignee`.** Neither is a parameter of that route either. They are
+//!   kept here under the same scan bound as `-a` and `-S`.
+//!
+//! `-m/--milestone` and `--sort` are the server's own `milestone` and `sort` parameters. A
+//! milestone is a title, and only `pr` also takes its id (as `pr edit -m` always has): `id:N`, or
+//! digits no milestone has as its title.
 
 use clap::Args as ClapArgs;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::Result;
+use gitea_core::context::RepoSource;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_model::PullRequest;
 
 use super::common;
-use crate::args::{PrState, PrStateFilter, UserArg};
-use crate::cmd::support::resolve::same_name_ci;
+use crate::args::{PrSort, PrState, PrStateFilter, UserArg, open_enum};
+use crate::cmd::support::resolve::{IdFallback, same_name_ci};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
@@ -46,7 +53,8 @@ Piped output is tab-separated. Use -L or --limit to cap the result count.
   gea pr list
   gea pr list -s merged -L 10
   gea pr list -A @me --json number,title
-  gea pr list -B main -l bug")]
+  gea pr list -B main -l bug
+  gea pr list -m v1.2 --draft --sort oldest")]
 pub struct Args {
     /// open, closed, merged, or all
     #[arg(short = 's', long, value_name = "STATE", value_enum,
@@ -77,6 +85,24 @@ pub struct Args {
     #[arg(short = 'S', long, value_name = "TEXT")]
     pub search: Option<String>,
 
+    /// Only pull requests in this milestone (its title; or its id, as id:N)
+    #[arg(short = 'm', long, value_name = "TITLE")]
+    pub milestone: Option<String>,
+
+    /// Only drafts
+    #[arg(short = 'd', long, conflicts_with = "web")]
+    pub draft: bool,
+
+    /// Only pull requests nobody is assigned to
+    #[arg(long, conflicts_with = "assignee")]
+    pub no_assignee: bool,
+
+    /// Order: oldest, recentupdate, recentclose, leastupdate, mostcomment, leastcomment or
+    /// priority (default: newest first)
+    #[arg(long, value_name = "ORDER", value_parser = open_enum::<PrSort>(),
+          hide_possible_values = true)]
+    pub sort: Option<PrSort>,
+
     /// Maximum number of pull requests. The long form is the global `--limit`
     #[arg(short = 'L', value_name = "N")]
     pub limit: Option<usize>,
@@ -84,21 +110,80 @@ pub struct Args {
     /// Open the pull request list in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
+
+    /// This clone's branches instead, each with its pull request and checks
+    #[arg(long, conflicts_with_all = [
+        "base", "head", "assignee", "author", "label", "search", "milestone", "draft",
+        "no_assignee", "sort", "web",
+    ])]
+    pub local: bool,
+}
+
+impl Args {
+    /// `--local` with `-s`, which has a default and so is not a clap conflict, or with a global
+    /// it cannot honour: refused before the runtime.
+    pub fn check(&self, globals: &GlobalOpts) -> Result<()> {
+        if !self.local {
+            return Ok(());
+        }
+        let refused = if self.state != PrStateFilter::Open {
+            Some("-s/--state")
+        } else if globals.page.is_some() {
+            Some("--page")
+        } else if globals.repo.is_some() {
+            Some("-R/--repo (the branches are this clone's)")
+        } else {
+            None
+        };
+        match refused {
+            Some(flag) => Err(support::usage(format!("--local does not take {flag}"))),
+            None => Ok(()),
+        }
+    }
 }
 
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
+    if args.local && !matches!(rt.git().git_dir(), Ok(Some(_))) {
+        return Err(support::usage(
+            "--local lists this clone's branches, and this is not a git checkout; run it inside \
+             one, or drop --local",
+        ));
+    }
     let api = support::api(rt);
-    let slug = rt.repo(globals)?.slug.clone();
+    let ctx = rt.repo(globals)?;
+    if args.local {
+        local_needs_the_checkout(&ctx.source)?;
+    }
+    let slug = ctx.slug.clone();
 
     if args.web {
         // The web UI has no `merged` tab either; `closed` is where merged ones live.
-        let url = support::WebUrl::root(rt)
-            .repo(&slug)?
-            .segment("pulls")?
-            .query(&[("state", args.state.server_state().as_query())]);
+        let mut query = vec![("state", args.state.server_state().as_query().to_owned())];
+        if let Some(title) = &args.milestone {
+            let id = support::resolve::milestone_id(&api, &slug, title, IdFallback::Accept).await?;
+            query.push(("milestone", id.get().to_string()));
+        }
+        // The page reads `sort` with the API's values, and `assignee=(none)`; it has no draft
+        // filter, which is why `--draft` conflicts with `--web`.
+        if let Some(sort) = &args.sort {
+            query.push(("sort", sort.as_str().to_owned()));
+        }
+        // `(none)` is "no assignee" to Gitea 28's page (`applyAssigneeCondition`, and the link
+        // its own filter menu makes). Older releases read the parameter as a number, with `-1`
+        // for none; on one of those the page opens unfiltered by assignee.
+        if args.no_assignee {
+            query.push(("assignee", "(none)".to_owned()));
+        }
+        let url = support::WebUrl::root(rt).repo(&slug)?.segment("pulls")?.query(&query);
         return support::Interact::of(rt).open(&url);
     }
 
+    if args.local {
+        // Every branch is here already: all of them, unless `-L` (or `--limit`) says otherwise,
+        // at least 1, as every list reads it.
+        let limit = args.limit.or(globals.limit).map(|n| n.max(1));
+        return local(rt, &api, &slug, limit, emit).await;
+    }
     let window = support::Window::new(args.limit, globals);
     let prs = fetch(&api, &slug, args, window).await?;
 
@@ -113,6 +198,49 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     emit.text(&table(&prs, &drawn))
 }
 
+/// `--local` matches this clone's branches against the repository's pull requests, so the
+/// repository must be the one the checkout resolves: one named by `$GEA_REPO` (or an alias of
+/// it) can be any repository, whose pull requests these branches say nothing about. `-R` is
+/// refused before the runtime, by [`Args::check`].
+fn local_needs_the_checkout(source: &RepoSource) -> Result<()> {
+    if support::resolve::from_checkout(source) {
+        return Ok(());
+    }
+    Err(support::usage(format!(
+        "--local lists this clone's branches, but the repository came from {source}, not this \
+         checkout; unset it, or drop --local"
+    )))
+}
+
+/// `--local`: this clone's branches and their pull requests.
+async fn local(
+    rt: &Runtime,
+    api: &Api,
+    slug: &RepoSlug,
+    limit: Option<usize>,
+    emit: &mut Emit,
+) -> Result<()> {
+    let super::local::Listed { rows, notes, total } =
+        super::local::rows(super::common::Clone::of(rt), api, slug, limit).await?;
+    for note in &notes {
+        support::note(rt.term(), note);
+    }
+    if emit.machine() {
+        return emit.json(&rows);
+    }
+    if total == 0 {
+        support::note(rt.term(), "this clone has no local branches");
+    }
+    emit.text(&super::local::table(&rows, rt.term()))?;
+    // Only a limit leaves branches out, and then it says how many.
+    if let Some(banner) =
+        support::page::truncation_banner(rows.len(), Some(total), "local branches")
+    {
+        support::note(rt.term(), &banner);
+    }
+    Ok(())
+}
+
 async fn fetch(
     api: &Api,
     slug: &RepoSlug,
@@ -123,6 +251,9 @@ async fn fetch(
         .with_state(args.state.server_state().as_query());
     if let Some(base) = &args.base {
         query = query.with_base_branch(base);
+    }
+    if let Some(sort) = &args.sort {
+        query = query.with_sort(sort.as_str());
     }
     // There is no `head` filter on Gitea's list route; `--head` is applied in `keep`.
     // `--author @me --assignee @me` used to be two identical `GET /user` requests one after the
@@ -147,10 +278,22 @@ async fn fetch(
             None => Ok(None),
         }
     };
-    let resolved = futures::join!(resolve_author, resolve_labels, resolve_assignee);
+    let resolve_milestone = async {
+        match &args.milestone {
+            Some(title) => {
+                support::resolve::milestone_id(api, slug, title, IdFallback::Accept).await.map(Some)
+            }
+            None => Ok(None),
+        }
+    };
+    let resolved =
+        futures::join!(resolve_author, resolve_labels, resolve_assignee, resolve_milestone);
     let author = resolved.0?;
     let labels = resolved.1?;
     let assignee = resolved.2?;
+    if let Some(id) = resolved.3? {
+        query = query.with_milestone(id.get());
+    }
 
     // Applied in the order the serial version applied them, so the query string is unchanged.
     if let Some(poster) = &author {
@@ -160,6 +303,8 @@ async fn fetch(
         query = query.with_labels(ids.into_iter().map(LabelId::get).collect());
     }
     let client_side = assignee.is_some()
+        || args.no_assignee
+        || args.draft
         || args.head.is_some()
         || args.search.is_some()
         || args.state.filters_locally();
@@ -189,6 +334,12 @@ pub(crate) fn keep(pr: &PullRequest, args: &Args, assignee: Option<&str>) -> boo
             return false;
         }
     }
+    if args.no_assignee && (pr.assignee.is_some() || !pr.assignees.is_empty()) {
+        return false;
+    }
+    if args.draft && !(pr.draft || common::is_wip(&pr.title)) {
+        return false;
+    }
     if let Some(head) = &args.head
         && !support::resolve::head_matches(pr, head)
     {
@@ -215,6 +366,62 @@ pub(crate) fn table(prs: &[PullRequest], term: &Term) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `pr list --web --sort oldest --no-assignee` opening the default page
+    /// as if it were the answer. Gitea's pull request page reads `sort` and `assignee=(none)`,
+    /// so both are carried; it has no draft filter, so `--draft` with `--web` is refused.
+    #[test]
+    fn web_carries_the_sort_and_no_assignee_and_refuses_draft() {
+        use crate::cmd::support::testing;
+        let fake = std::sync::Arc::new(testing::transport());
+        let (result, out) = testing::run_captured(
+            &["pr", "list", "-w", "--sort", "oldest", "--no-assignee", "-R", "o/r"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(
+            out,
+            "https://forge.test/o/r/pulls?state=open&sort=oldest&assignee=%28none%29\n"
+        );
+        assert_eq!(fake.call_count(), 0);
+        use clap::CommandFactory;
+        let e = crate::cli::Cli::command()
+            .try_get_matches_from(["gea", "pr", "list", "-w", "-d"])
+            .expect_err("--draft cannot be carried");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// Bug this prevents: `--sort`'s help naming `recentupdate` the default, when Gitea's pull
+    /// request list, given no sort, orders newest first by creation (`applySorts`' default).
+    #[test]
+    fn the_sort_help_names_the_real_default() {
+        use clap::CommandFactory;
+        let root = crate::cli::Cli::command();
+        let list = root.find_subcommand("pr").and_then(|pr| pr.find_subcommand("list")).unwrap();
+        let sort = list.get_arguments().find(|a| a.get_id() == "sort").unwrap();
+        let help = sort.get_help().map(ToString::to_string).unwrap_or_default();
+        assert!(!help.contains("recentupdate (default)"), "{help}");
+        assert!(help.contains("newest first"), "{help}");
+    }
+
+    /// Bug this prevents: `GEA_REPO=other/repo gea pr list --local` matching this clone's
+    /// branches against another repository's pull requests. Only a repository the checkout
+    /// resolved is used; the variable, under any of its names, is refused and named.
+    #[test]
+    fn local_refuses_a_repository_the_checkout_did_not_resolve() {
+        for var in ["GEA_REPO", "GITEA_CLI_REPO"] {
+            let e = local_needs_the_checkout(&RepoSource::Env { var: var.to_owned() })
+                .expect_err("not this checkout's");
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains(var), "{e}");
+        }
+        assert!(local_needs_the_checkout(&RepoSource::Flag).is_err());
+        let remote = RepoSource::Remote { remote: "origin".to_owned(), score: 3 };
+        assert!(local_needs_the_checkout(&remote).is_ok());
+        let pinned = RepoSource::GitConfig { remote: "origin".to_owned(), value: "o/r".to_owned() };
+        assert!(local_needs_the_checkout(&pinned).is_ok());
+    }
     use gitea_core::types::ids::IssueIndex;
     use gitea_model::{PrBranchInfo, StateType, User};
 
@@ -337,6 +544,137 @@ mod tests {
     async fn paginate_lists_every_pull_request() {
         let all = GlobalOpts { paginate: true, ..GlobalOpts::default() };
         assert_eq!(numbers(&["x"], all).await.len(), 60);
+    }
+
+    /// The pulls route, answering one page of `body`, plus a milestone list.
+    fn serving(body: &str) -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        use crate::cmd::support::testing;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            testing::one_page(body),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":41,"title":"v1.2"},{"id":42,"title":"v2"}]"#),
+        );
+        std::sync::Arc::new(fake)
+    }
+
+    async fn listed_with(
+        fake: &std::sync::Arc<gitea_core::http::FakeTransport>,
+        words: &[&str],
+    ) -> (Vec<i64>, gitea_core::http::transport::RecordedCall) {
+        use crate::cmd::support::testing;
+        let api = testing::api(fake.clone());
+        let args = args(words);
+        let window = support::Window::new(args.limit, &GlobalOpts::default());
+        let prs = fetch(&api, &RepoSlug::new("o", "r"), &args, window).await.unwrap();
+        let call = testing::calls(fake, "GET", "/api/v1/repos/o/r/pulls")
+            .into_iter()
+            .next()
+            .expect("the pulls route was asked");
+        (prs.iter().map(|p| p.number.get()).collect(), call)
+    }
+
+    #[tokio::test]
+    async fn milestone_title_becomes_the_milestone_id_query() {
+        let fake = serving("[]");
+        let (_, call) = listed_with(&fake, &["x", "-m", "v2"]).await;
+        assert_eq!(call.query_param("milestone"), Some("42"));
+    }
+
+    /// `pr` is the one group that also takes a milestone's id: `id:N` always, and bare digits
+    /// that no milestone has as its title.
+    #[tokio::test]
+    async fn numeric_milestone_is_accepted_on_pr_only() {
+        use crate::cmd::support::testing;
+        let fake = serving("[]");
+        let (_, call) = listed_with(&fake, &["x", "--milestone", "7"]).await;
+        assert_eq!(call.query_param("milestone"), Some("7"));
+        let fake = serving("[]");
+        let (_, call) = listed_with(&fake, &["x", "--milestone", "id:41"]).await;
+        assert_eq!(call.query_param("milestone"), Some("41"));
+        assert!(
+            testing::calls(&fake, "GET", "/api/v1/repos/o/r/milestones").is_empty(),
+            "id:N is not looked up"
+        );
+    }
+
+    /// Bug this prevents: `-m 2025` read as the id 2025 when a milestone is titled `2025` (id
+    /// 3), filtering on a milestone nobody meant. Digits are a title first, an id only when no
+    /// title has them.
+    #[tokio::test]
+    async fn digits_that_are_a_title_name_that_milestone() {
+        use crate::cmd::support::testing;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            testing::one_page("[]"),
+        );
+        let fake = std::sync::Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":3,"title":"2025"}]"#),
+        ));
+        let (_, call) = listed_with(&fake, &["x", "-m", "2025"]).await;
+        assert_eq!(call.query_param("milestone"), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn sort_reaches_the_server() {
+        let fake = serving("[]");
+        let (_, call) = listed_with(&fake, &["x", "--sort", "oldest"]).await;
+        assert_eq!(call.query_param("sort"), Some("oldest"));
+        let fake = serving("[]");
+        let (_, call) = listed_with(&fake, &["x"]).await;
+        assert_eq!(call.query_param("sort"), None, "no flag, no parameter");
+    }
+
+    #[tokio::test]
+    async fn draft_and_no_assignee_filter_client_side_within_the_scan_bound() {
+        let body = r#"[
+            {"number":1,"title":"WIP: one","state":"open","draft":true},
+            {"number":2,"title":"two","state":"open"},
+            {"number":3,"title":"three","state":"open","assignees":[{"login":"bob"}]},
+            {"number":4,"title":"WIP: four","state":"open","draft":true,"assignee":{"login":"al"}}
+        ]"#;
+        let fake = serving(body);
+        let (got, _) = listed_with(&fake, &["x", "-d"]).await;
+        assert_eq!(got, [1, 4]);
+        let (got, _) = listed_with(&serving(body), &["x", "--no-assignee"]).await;
+        assert_eq!(got, [1, 2]);
+        let (got, _) = listed_with(&serving(body), &["x", "--no-assignee", "--draft"]).await;
+        assert_eq!(got, [1]);
+
+        // Sixty pull requests and no draft among them: `-L 1` scans ten rows, one page, and
+        // stops, rather than walking every page looking for a draft that is not there.
+        let fake = sixty_prs();
+        let api = crate::cmd::support::testing::api(fake.clone());
+        let args = args(&["x", "-L", "1", "--draft"]);
+        let window = support::Window::new(args.limit, &GlobalOpts::default());
+        let none = fetch(&api, &RepoSlug::new("o", "r"), &args, window).await.unwrap();
+        assert!(none.is_empty());
+        let pages = crate::cmd::support::testing::page_requests(&fake, "/api/v1/repos/o/r/pulls");
+        assert_eq!(pages.len(), 1, "{pages:?}");
+    }
+
+    #[test]
+    fn no_assignee_conflicts_with_assignee() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let err = <Harness as clap::Parser>::try_parse_from(["x", "--no-assignee", "-a", "bob"])
+            .err()
+            .expect("refused");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

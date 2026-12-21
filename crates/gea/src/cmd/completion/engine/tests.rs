@@ -505,7 +505,12 @@ fn no_request_without_the_variable() {
 }
 
 /// Every leaf of the tree completes, at its first argument, without a panic, offers `--help`,
-/// and sends nothing an unconfigured instance would have to answer.
+/// and never waits on the instance: the seam's host answers every lookup at once, and each
+/// completion is well inside the lookup [`super::super::api::DEADLINE`].
+///
+/// The leaves are split across threads, each with its own seam (the seam and the session are
+/// per thread): every leaf builds the whole command tree, which is most of the cost, and one
+/// thread doing all of them took most of a minute on a loaded CI runner.
 #[test]
 fn every_leaf_completes_without_panicking() {
     fn leaves(cmd: &clap::Command, path: &[String], out: &mut Vec<Vec<String>>) {
@@ -522,18 +527,57 @@ fn every_leaf_completes_without_panicking() {
     let mut all = Vec::new();
     leaves(&super::super::root(), &[], &mut all);
     let fake = silent();
-    seam::install(seam::Seam { transport: fake.clone(), git: t::checkout });
-    for leaf in &all {
-        let mut line = vec!["gea".to_owned()];
-        line.extend(leaf.iter().cloned());
-        line.push(String::new());
-        let refs: Vec<&str> = line.iter().map(String::as_str).collect();
-        let found = complete(Shell::Fish, words(&refs), refs.len() - 1, None);
-        let has_help = found.iter().any(|c| c.get_value() == "--help");
-        assert!(has_help || leaf == &["help"], "gea {} <TAB> offers no --help", leaf.join(" "));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+    let chunk = all.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in all.chunks(chunk) {
+            let fake = fake.clone();
+            scope.spawn(move || {
+                seam::install(seam::Seam { transport: fake, git: t::checkout });
+                for leaf in part {
+                    let mut line = vec!["gea".to_owned()];
+                    line.extend(leaf.iter().cloned());
+                    line.push(String::new());
+                    let refs: Vec<&str> = line.iter().map(String::as_str).collect();
+                    let started = std::time::Instant::now();
+                    let found = complete(Shell::Fish, words(&refs), refs.len() - 1, None);
+                    let took = started.elapsed();
+                    assert!(
+                        took < super::super::api::DEADLINE,
+                        "gea {} <TAB> took {took:?}: it waited on something",
+                        leaf.join(" ")
+                    );
+                    let has_help = found.iter().any(|c| c.get_value() == "--help");
+                    assert!(
+                        has_help || leaf == &["help"],
+                        "gea {} <TAB> offers no --help",
+                        leaf.join(" ")
+                    );
+                }
+                seam::clear();
+                crate::session::begin(&crate::global::GlobalOpts::default());
+            });
+        }
+    });
+}
+
+/// The new pull request leaves complete at once outside a checkout: no branch to list, no
+/// instance to ask, nothing waited on.
+#[test]
+fn a_pull_request_leaf_outside_a_checkout_completes_at_once() {
+    let fake = silent();
+    for line in [
+        &["gea", "pr", "backport", "5", "--to", ""][..],
+        &["gea", "pr", "clean", ""],
+        &["gea", "pr", "review", "submit", ""],
+        &["gea", "pr", "list", "--local", ""],
+    ] {
+        let started = std::time::Instant::now();
+        let _ = tab_with(Shell::Fish, line, &fake, gitea_core::context::git::FakeGit::not_a_repo);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_millis(500), "{line:?} took {took:?}");
     }
-    seam::clear();
-    crate::session::begin(&crate::global::GlobalOpts::default());
+    assert_eq!(fake.call_count(), 0, "sent {:?}", fake.calls());
 }
 
 fn bash(line: &str) -> BashLine {

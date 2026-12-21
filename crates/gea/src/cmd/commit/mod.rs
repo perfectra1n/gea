@@ -51,6 +51,7 @@ pub enum Cmd {
     /// List the commits one ref has that another has not
     Compare(compare::Args),
     /// Show a commit's CI checks; exits 1 when one failed, 8 while one is pending
+    #[command(long_about = status::LONG_ABOUT)]
     Status(status::Args),
     /// Show the pull request that merged a commit
     Pr(pr::Args),

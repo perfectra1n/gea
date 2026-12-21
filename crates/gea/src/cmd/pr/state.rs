@@ -28,7 +28,8 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
-use crate::args::{OpenClosed, PrSelector, UserArg, resolve_users};
+use super::reviewers::Ask;
+use crate::args::{OpenClosed, PrSelector, Principal, Switch, UserArg, resolve_users};
 use crate::cmd::issue::meta::{self, DeadlineEdit, DependsEdit, ProjectsEdit};
 use crate::cmd::issue::{attachment, comment, lock, shared, timeline};
 use crate::cmd::support::follow_ups::{self, FollowUps};
@@ -282,7 +283,7 @@ enum Since {
 /// (its `head.sha` follows the branch while it exists).
 ///
 /// The minimal form of the checks `gea pr clean` makes before deleting a head branch
-/// (`cmd::pr::cleanup::inspect_remote_head` on the pull-request workstream's branch).
+/// ([`super::cleanup::inspect_remote_head`]), reading the same [`super::cleanup::frozen_head`].
 async fn delete_head_branch(
     rt: &Runtime,
     api: &Api,
@@ -339,15 +340,14 @@ async fn kept(
     };
     if since == Since::ClosedBefore {
         let name = format!("refs/pull/{}/head", pr.number);
-        let frozen = match api.repo().list_git_refs(o, r, &format!("pull/{}/head", pr.number)).await
-        {
-            Ok(refs) => refs.into_iter().find(|f| f.r#ref == name).and_then(|f| f.object),
+        let frozen = match super::cleanup::frozen_head(api, slug, pr.number).await {
+            Ok(frozen) => frozen,
             Err(e) => return Some(format!("kept branch {branch}: {name} could not be read ({e})")),
         };
         let Some(frozen) = frozen else {
             return Some(format!("kept branch {branch}: {name} is not there to compare with"));
         };
-        if tip != frozen.sha {
+        if tip != frozen {
             let now: String = tip.chars().take(7).collect();
             return Some(format!(
                 "kept branch {branch}: it has moved past the pull request (now at {now})"
@@ -580,6 +580,13 @@ pub struct EditArgs {
     #[arg(short = 'B', long, value_name = "BRANCH")]
     pub base: Option<String>,
 
+    /// Let the base repository's maintainers push to the head branch
+    #[arg(long, overrides_with = "no_maintainer_edit")]
+    pub maintainer_edit: bool,
+    /// Do not let the base repository's maintainers push to the head branch
+    #[arg(long, overrides_with = "maintainer_edit")]
+    pub no_maintainer_edit: bool,
+
     /// Add a label by name. Repeatable
     #[arg(long, value_name = "NAME")]
     pub add_label: Vec<String>,
@@ -593,6 +600,13 @@ pub struct EditArgs {
     /// Remove an assignee. Repeatable; `@me` is you
     #[arg(long, value_name = "USER")]
     pub remove_assignee: Vec<UserArg>,
+
+    /// Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
+    #[arg(long, value_name = "USER|ORG/TEAM")]
+    pub add_reviewer: Vec<Principal>,
+    /// Withdraw a review request from a user or an ORG/TEAM team. Repeatable; `@me` is you
+    #[arg(long, value_name = "USER|ORG/TEAM")]
+    pub remove_reviewer: Vec<Principal>,
 
     /// Milestone, by title. An empty value clears it
     #[arg(short = 'm', long, value_name = "TITLE")]
@@ -615,17 +629,20 @@ pub struct EditArgs {
 pub struct EditSets<'a> {
     labels: SetEdit<'a>,
     assignees: SetEdit<'a, UserArg>,
+    reviewers: SetEdit<'a, Principal>,
 }
 
 impl<'a> EditSets<'a> {
-    /// Refuse `--add-X v --remove-X v`, for labels and for assignees.
+    /// Refuse `--add-X v --remove-X v`, for labels, assignees and reviewers.
     pub fn check(args: &'a EditArgs) -> Result<Self> {
         let labels = SetEdit::new(&args.add_label, &args.remove_label);
         let assignees = SetEdit::new(&args.add_assignee, &args.remove_assignee);
+        let reviewers = SetEdit::new(&args.add_reviewer, &args.remove_reviewer);
         labels.validate("label", Compare::IgnoreCase)?;
         assignees.validate("assignee", Compare::IgnoreCase)?;
+        reviewers.validate("reviewer", Compare::IgnoreCase)?;
         args.projects.sets()?;
-        Ok(Self { labels, assignees })
+        Ok(Self { labels, assignees, reviewers })
     }
 }
 
@@ -636,8 +653,7 @@ pub async fn run_edit(
     sets: EditSets<'_>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let EditSets { labels, assignees } = sets;
-    let (updated, notes, steps) = edit(rt, globals, args, labels, assignees).await?;
+    let (updated, notes, steps) = edit(rt, globals, args, sets).await?;
     for line in &notes {
         support::note(rt.term(), line);
     }
@@ -650,32 +666,14 @@ pub async fn run_edit(
     steps.finish()
 }
 
-/// `pr edit`'s work: resolve every flag, send the one `PATCH`, and answer the pull request as it
-/// now is with the notes about the edit (a `--remove-label` naming a label that is not attached)
-/// and the steps after the `PATCH` (boards and dependencies), each recorded so a failed one is
-/// reported with what was done. The notes come back only once every lookup has succeeded and the
-/// `PATCH` has too, so a refused edit prints no note about a change it never made.
-async fn edit(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    args: &EditArgs,
-    labels: SetEdit<'_>,
-    assignees: SetEdit<'_, UserArg>,
-) -> Result<(PullRequest, Vec<String>, FollowUps)> {
-    let api = support::api(rt);
-    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    // Every board and every other issue is found before anything is written.
-    let this = found.pr.number;
-    args.depends.validate(this)?;
-    let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
-    let links = args.depends.links();
-    meta::check_links(&api, &found.slug, &links).await?;
-
+/// The fields of `pr edit`'s `PATCH` that come from the command line alone: the title and body
+/// (from the flags, or the editor), the base, and the maintainer-edit switch.
+fn text_fields(rt: &Runtime, args: &EditArgs, pr: &PullRequest) -> Result<Map<String, Value>> {
     // Seeded with the current title and body, so `-e` opens what is there rather than a blank
     // buffer — an editor that discards the existing description is a trap, not a convenience —
     // and its first line is the title, as `-e` promises and `issue edit -e` does.
-    let title = args.title.as_deref().unwrap_or(&found.pr.title);
-    let supplied = args.body.resolve(rt, &support::editor_seed(title, &found.pr.body))?;
+    let title = args.title.as_deref().unwrap_or(&pr.title);
+    let supplied = args.body.resolve(rt, &support::editor_seed(title, &pr.body))?;
     // After an editor session the buffer is the title and the whole description: its first line
     // is the title over `--title`, which only seeded it, and a body deleted there is cleared
     // rather than left as it was. A buffer with no title is refused, as `issue edit -e` refuses
@@ -696,6 +694,47 @@ async fn edit(
     if let Some(base) = &args.base {
         body.insert("base".to_owned(), Value::String(base.clone()));
     }
+    if let Some(allow) = Switch::from_flags(args.maintainer_edit, args.no_maintainer_edit).get() {
+        body.insert("allow_maintainer_edit".to_owned(), Value::Bool(allow));
+    }
+    Ok(body)
+}
+
+/// `pr edit`'s work: resolve every flag, send the one `PATCH` and the review requests, and
+/// answer the pull request as it now is with the notes about the edit (a `--remove-label` naming
+/// a label that is not attached) and the steps after the `PATCH` (boards and dependencies), each
+/// recorded so a failed one is reported with what was done. The notes come back only once every
+/// lookup has succeeded and the writes before the steps have too, so a refused edit prints no
+/// note about a change it never made.
+async fn edit(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &EditArgs,
+    sets: EditSets<'_>,
+) -> Result<(PullRequest, Vec<String>, FollowUps)> {
+    let EditSets { labels, assignees, reviewers } = sets;
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Every team named, every board and every other issue is found before anything is written.
+    let named: Vec<&Principal> = reviewers.add.iter().chain(reviewers.remove).collect();
+    super::reviewers::check(&api, &found.slug, &named).await?;
+    // The logins too (`@me` is a request), so a failed lookup writes nothing.
+    let ask = super::reviewers::options(&api, reviewers.add).await?;
+    let unask = super::reviewers::options(&api, reviewers.remove).await?;
+    // Again once `@me` is a login, since `@me` and your own login are one reviewer, as the
+    // assignees are checked below.
+    let logins = |o: &Option<gitea_model::PullReviewRequestOptions>| {
+        o.as_ref().and_then(|o| o.reviewers.clone()).unwrap_or_default()
+    };
+    let (asked, withdrawn) = (logins(&ask), logins(&unask));
+    SetEdit::new(&asked, &withdrawn).validate("reviewer", Compare::IgnoreCase)?;
+    let this = found.pr.number;
+    args.depends.validate(this)?;
+    let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
+    let links = args.depends.links();
+    meta::check_links(&api, &found.slug, &links).await?;
+
+    let mut body = text_fields(rt, args, &found.pr)?;
     // The milestone title, the label names and the `@me` assignees are three independent
     // read-only lookups made before the patch is sent, so they run at the same time.
     //
@@ -766,7 +805,7 @@ async fn edit(
         body.extend(due);
     }
 
-    if body.is_empty() && args.projects.is_empty() && links.is_empty() {
+    if body.is_empty() && args.projects.is_empty() && links.is_empty() && reviewers.is_empty() {
         return Err(usage(
             "no changes specified; see `gea pr edit --help` for settings".to_owned(),
         ));
@@ -780,6 +819,10 @@ async fn edit(
         (patched, format!("pull request #{this} was updated"))
     };
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
+    // Steps after the `PATCH`, so a failed one is reported with what it already changed.
+    let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
+    super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
+    super::reviewers::step(&api, slug, this, Ask::Withdraw, unask, &mut steps).await?;
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
         // The card routes take the pull request's *issue* id, not `PullRequest.id`.
@@ -793,7 +836,10 @@ async fn edit(
                 extras.skip(&mut steps, "pr", this);
             }
         }
-        // A failed read shows the pull request as the `PATCH` answered, reported with the steps.
+    }
+    if !extras.is_empty() || !reviewers.is_empty() {
+        // Neither the card nor the review-request routes answer with the pull request. A failed
+        // read shows it as the `PATCH` answered, reported with the steps.
         match api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await {
             Ok(read) => updated = read,
             Err(e) => steps.fail(format!("read pull request #{this} again to show it"), e)?,
@@ -1142,6 +1188,35 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `--add-reviewer @me --remove-reviewer TESTER` asking and withdrawing
+    /// the same review. `@me` and your own login, in any case, are one reviewer, as they are one
+    /// assignee: refused once `@me` is known, before anything is written.
+    #[test]
+    fn me_and_your_own_login_are_the_same_reviewer() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let fake = FakeTransport::new().fallback(Canned::json(200, "{}"));
+        let fake =
+            testing::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"tester"}"#));
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/4",
+            Canned::json(200, r#"{"number":4,"title":"t","state":"open"}"#),
+        ));
+        let argv = ["pr", "edit", "4", "--add-reviewer", "@me", "--remove-reviewer", "TESTER"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("--remove-reviewer TESTER` cancel out"), "{err}");
+        let writes: Vec<_> = fake.calls().into_iter().filter(|c| c.method != "GET").collect();
+        assert!(writes.is_empty(), "wrote {writes:?}");
+    }
+
     /// Bug this prevents: `pr edit --remove-label x` printing "label x is not attached" for an
     /// edit that was then refused (a milestone title no milestone has) or whose `PATCH` failed,
     /// so the user read a note about a change that never happened. The notes come back only with
@@ -1178,17 +1253,14 @@ mod tests {
             seam::install(seam::Seam { transport: fake, git: testing::checkout });
             let globals = GlobalOpts::default();
             let line = Line::try_parse_from(argv).expect("parses");
-            let (labels, assignees) = (
-                SetEdit::new(&line.edit.add_label, &line.edit.remove_label),
-                SetEdit::new(&line.edit.add_assignee, &line.edit.remove_assignee),
-            );
+            let sets = EditSets::check(&line.edit).expect("no contradiction");
             let tokio = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("a runtime");
             let result = tokio.block_on(async {
                 let rt = Runtime::new(&globals)?;
-                edit(&rt, &globals, &line.edit, labels, assignees).await
+                edit(&rt, &globals, &line.edit, sets).await
             });
             seam::clear();
             result
@@ -1351,5 +1423,43 @@ mod tests {
         assert_eq!(common::strip_wip("Add the thing"), "Add the thing");
         assert_eq!(common::add_wip("Add the thing"), "WIP: Add the thing");
         assert_eq!(common::add_wip("WIP: Add the thing"), "WIP: Add the thing");
+    }
+
+    /// `--maintainer-edit` / `--no-maintainer-edit` patch that one field, and nothing else.
+    #[test]
+    fn edit_maintainer_edit_switch_patches_only_that_field() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        for (flags, want) in [
+            (&["--maintainer-edit"][..], true),
+            (&["--no-maintainer-edit"][..], false),
+            // The last one typed wins.
+            (&["--no-maintainer-edit", "--maintainer-edit"][..], true),
+        ] {
+            let mut argv = vec!["pr", "edit", "7", "-R", "o/r"];
+            argv.extend_from_slice(flags);
+            testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+            let calls = testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7");
+            let sent: Value =
+                serde_json::from_str(&calls.last().expect("a patch").body_str()).unwrap();
+            assert_eq!(sent, serde_json::json!({ "allow_maintainer_edit": want }), "{flags:?}");
+        }
     }
 }

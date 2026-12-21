@@ -599,3 +599,39 @@ fn compare_names_the_missing_side() {
     assert!(err.to_string().contains("gone"), "{err}");
     assert!(!err.to_string().contains("main...gone"), "{err}");
 }
+
+/// `commit diff` takes `pr diff`'s filters and summaries: one `diff_view`, two leaves.
+#[test]
+fn commit_diff_takes_the_same_filters() {
+    let fake = fake(&green());
+    let (result, out) =
+        t::run_captured(&["commit", "diff", SHA, "--name-status"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(out, "M\tx\n");
+    let (result, out) =
+        t::run_captured(&["commit", "diff", SHA, "--exclude", "x"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(out, "", "the only file is excluded");
+    let err = crate::cli::command()
+        .try_get_matches_from(["gea", "commit", "diff", SHA, "--patch", "--stat"])
+        .expect_err("a patch has no per-file summary");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+/// Bug this prevents: `commit status <sha> -R typo/repo` exiting 0 as "no checks", a 404 for a
+/// repository that does not exist read as a commit with no CI. The commit is read first, so a
+/// repository that is not there fails before any status is asked for; only a repository known
+/// to exist reads a 404 for its statuses as none.
+#[test]
+fn a_status_in_a_repository_that_does_not_exist_fails() {
+    let fake = Arc::new(t::transport().fallback(Canned::json(404, r#"{"message":"Not Found"}"#)));
+    let (result, _) =
+        t::run_captured(&["commit", "status", SHA, "-R", "typo/repo"], fake.clone(), t::checkout);
+    let err = result.expect_err("no such repository");
+    assert_ne!(err.exit_code(), 0);
+    assert!(
+        fake.calls().iter().all(|c| !c.path.ends_with("/status")),
+        "no status is asked for: {:?}",
+        fake.calls()
+    );
+}

@@ -25,6 +25,9 @@ pub enum Target<'a> {
     Fresh { prefix: &'a str, ext: &'a str },
     /// Exactly this path, replacing whatever is there. Its directory is created if missing.
     Replace(&'a Path),
+    /// A new file in `dir` (created if missing), named `{prefix}-{unique}.{ext}`: never one
+    /// that is already there.
+    FreshIn { dir: &'a Path, prefix: &'a str, ext: &'a str },
 }
 
 /// Write `contents` to a file only its owner can read, returning the path written.
@@ -32,6 +35,10 @@ pub fn write_private(target: Target<'_>, contents: &[u8]) -> std::io::Result<Pat
     match target {
         Target::Fresh { prefix, ext } => {
             create_unique(&std::env::temp_dir(), prefix, ext, contents)
+        }
+        Target::FreshIn { dir, prefix, ext } => {
+            std::fs::create_dir_all(dir)?;
+            create_unique(dir, prefix, ext, contents)
         }
         Target::Replace(path) => {
             let dir = match path.parent() {

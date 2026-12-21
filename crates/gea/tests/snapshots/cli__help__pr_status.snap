@@ -2,7 +2,13 @@
 source: crates/gea/tests/cli.rs
 expression: help
 ---
-State, mergeability and checks, at a glance
+Show a pull request's state, checks, and merge status.
+
+Without an argument, uses the pull request for the current branch. Its checks read as
+`gea pr checks` reads them: a `warning` counts as failed, as in Gitea's combined state.
+
+  gea pr status
+  gea pr status 42
 
 Usage: gea pr status [OPTIONS] [PR]
 

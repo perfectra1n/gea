@@ -1,0 +1,903 @@
+//! `gea pr review [PR]` — approve, comment, request changes, or start a pending review.
+//!
+//! Gitea takes the verdict as one `event` value (`APPROVED`, `COMMENT`, `REQUEST_CHANGES`,
+//! `PENDING`), so the `gh`-shaped flags are aliases for it and are mutually exclusive by
+//! declaration rather than by a runtime check.
+//!
+//! One rule the API enforces and nothing in the flags suggests: **`REQUEST_CHANGES` and `COMMENT`
+//! require a body.** An empty one is a 422 whose message is not obvious, so it is caught here with
+//! a prompt on a terminal and an error naming the flag without one. Inline comments count as the
+//! words: Gitea's rule is "a body or a comment", so `--line` alone is a complete review. A
+//! **pending** review — a draft only its author sees, finished later with `gea pr review submit`
+//! — is held to the same rule (measured on 28.4).
+//!
+//! # Inline comments
+//!
+//! Four sources, one shape ([`LineComment`]):
+//!
+//! * `--line PATH:LINE=TEXT` (and `--old-line` for a removed line);
+//! * `--comments-file FILE`, a JSON array ([`super::comments_file`]);
+//! * `--in-editor`: the diff opens in your editor and you write comments under its lines
+//!   ([`super::diff_review`]).
+//!
+//! They travel in the review's own `comments` array — Gitea has no route that adds one to an
+//! existing review. With no verdict flag they make a `COMMENT` review, the one verdict that cannot
+//! be a mistake.
+//!
+//! Each path is checked against the files the pull request changes before anything is sent.
+//! Gitea answers 200 to a comment on a path the diff does not contain, and files it where no view
+//! will ever show it (measured on 28.1), so without the check a typo is a comment that silently
+//! never existed.
+
+use std::path::PathBuf;
+
+use clap::Args as ClapArgs;
+use futures::StreamExt;
+use gitea_client::Api;
+use gitea_core::config::HostKey;
+use gitea_core::types::{AbbrevSha, RepoSlug};
+use gitea_core::{Error, ErrorKind, Result};
+use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
+
+use super::super::{common, threads};
+use super::{Verdict, comments_file, diff_review, needs_body};
+use crate::args::{PrSelector, Refusal};
+use crate::cmd::support::interact::{self, Needed};
+use crate::cmd::support::value_file::{self, FileArg, Shape};
+use crate::cmd::support::{self, BodyOpts, Emit, Ext, Interact, resolve, usage};
+use crate::global::GlobalOpts;
+use crate::runtime::Runtime;
+
+// No doc comment on the struct on purpose: `pr review` flattens it, and clap would make it the
+// group's `about`. Its implicit argument group is skipped: it would share the name `Args` with
+// the group's own.
+#[derive(Debug, ClapArgs)]
+#[group(skip)]
+// No title here: the editor buffer is the body whole, so `-e` says so.
+#[command(mut_arg("editor", |a| a.help(support::WHOLE_BUFFER_HELP)))]
+pub struct Args {
+    /// Pull request number, URL, or branch. Defaults to the branch you are on
+    #[arg(value_name = "PR")]
+    pub pr: Option<PrSelector>,
+
+    #[command(flatten)]
+    pub verdict: Verdict,
+
+    /// Start a pending review, finished later with `gea pr review submit`
+    #[arg(long, conflicts_with_all = ["approve", "comment", "request_changes"])]
+    pub pending: bool,
+
+    /// Comment on a line of the new version: PATH:LINE=TEXT. Repeatable
+    #[arg(long = "line", value_name = "PATH:LINE=TEXT", value_parser = parse_new_line)]
+    pub lines: Vec<LineComment>,
+
+    /// Comment on a line of the old version, for a removed line: PATH:LINE=TEXT. Repeatable
+    #[arg(long = "old-line", value_name = "PATH:LINE=TEXT", value_parser = parse_old_line)]
+    pub old_lines: Vec<LineComment>,
+
+    /// Inline comments from a JSON file (or - for stdin):
+    /// [{"path","body","new_position"|"old_position"}]
+    #[arg(long, value_name = "FILE")]
+    pub comments_file: Option<FileArg>,
+
+    /// Write inline comments in your editor, on the diff itself (the head's, so not with --commit)
+    #[arg(long, conflicts_with_all = ["editor", "lines", "old_lines", "comments_file", "commit"])]
+    pub in_editor: bool,
+
+    /// Review this commit instead of the head
+    #[arg(long, value_name = "SHA", value_parser = crate::args::refusing::<AbbrevSha>)]
+    pub commit: Option<AbbrevSha>,
+
+    #[command(flatten)]
+    pub body: BodyOpts,
+}
+
+/// Which version of the file a comment is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The new version: an added or unchanged line, numbered as the pull request leaves it.
+    New,
+    /// The old version: a removed line, numbered as the base had it.
+    Old,
+}
+
+/// One inline comment, however it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineComment {
+    pub path: String,
+    pub line: i64,
+    pub body: String,
+    pub side: Side,
+}
+
+fn parse_new_line(raw: &str) -> std::result::Result<LineComment, Refusal> {
+    parse_line_comment(raw, Side::New)
+}
+
+fn parse_old_line(raw: &str) -> std::result::Result<LineComment, Refusal> {
+    parse_line_comment(raw, Side::Old)
+}
+
+/// `PATH:LINE=TEXT`, split at the first `=` and then at the last `:` before it.
+///
+/// That order is what lets the text contain both characters freely, which review prose does; the
+/// cost is a path containing `=`, which nobody has.
+fn parse_line_comment(raw: &str, side: Side) -> std::result::Result<LineComment, Refusal> {
+    let shape = || Refusal::new(format!("{raw:?} is not PATH:LINE=TEXT"));
+    let (spec, body) = raw.split_once('=').ok_or_else(shape)?;
+    let (path, line) = spec.rsplit_once(':').ok_or_else(shape)?;
+    let line: i64 = line.trim().parse().map_err(|_| shape())?;
+    if path.is_empty() || line < 1 {
+        return Err(Refusal::new(format!(
+            "{raw:?}: the path must be non-empty and the line at least 1"
+        )));
+    }
+    if body.trim().is_empty() {
+        return Err(Refusal::new(format!(
+            "{raw:?}: an inline comment needs some text after the ="
+        )));
+    }
+    Ok(LineComment { path: path.to_owned(), line, body: body.to_owned(), side })
+}
+
+/// What the command line alone decides, before the runtime exists: the verdict (unless the
+/// editor session will ask for it) and the inline comments from flags and the JSON file.
+#[derive(Debug)]
+pub struct Checked {
+    event: Option<ReviewStateType>,
+    comments: Vec<LineComment>,
+    /// The head an editor review's lines are on (`--commit` cannot be given with it).
+    pinned: Option<String>,
+}
+
+impl Checked {
+    pub fn of(args: &Args) -> Result<Self> {
+        let body_file = args.body.body_file.as_deref().and_then(|p| p.parse::<FileArg>().ok());
+        value_file::one_stdin(&[
+            ("-F/--body-file", body_file.as_ref()),
+            ("--comments-file", args.comments_file.as_ref()),
+        ])?;
+        let mut comments: Vec<LineComment> =
+            args.lines.iter().chain(&args.old_lines).cloned().collect();
+        if let Some(file) = &args.comments_file {
+            let text = value_file::read_value("--comments-file", file, Shape::Verbatim)?;
+            comments.extend(comments_file::parse(&text)?);
+        }
+        let event = event_of(args, !comments.is_empty())?;
+        Ok(Self { event, comments, pinned: None })
+    }
+}
+
+/// Which verdict was asked for: `--pending`, a verdict flag, or (inline comments and nothing
+/// else) a comment. `None` only under `--in-editor`, which asks once the comments are written.
+fn event_of(args: &Args, inline: bool) -> Result<Option<ReviewStateType>> {
+    if args.pending {
+        return Ok(Some(ReviewStateType::Pending));
+    }
+    match args.verdict.chosen() {
+        Some(event) => Ok(Some(event)),
+        None if inline => Ok(Some(ReviewStateType::Comment)),
+        None if args.in_editor => Ok(None),
+        None => args.verdict.required().map(Some),
+    }
+}
+
+pub async fn run(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    checked: Checked,
+    emit: &mut Emit,
+) -> Result<()> {
+    let api = support::api(rt);
+    let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    if !args.in_editor {
+        return send(rt, globals, args, &api, &found, checked, emit).await;
+    }
+    let event = checked.event;
+    let edited = edit_on_diff(rt, &api, &found).await?;
+    if nothing_to_send(edited.comments.is_empty(), event.is_none(), args.body.given()) {
+        support::note(rt.term(), "no comments were written and no verdict given; nothing to send");
+        return Ok(());
+    }
+    // Whatever fails from here on (the verdict prompt, a path outside the diff, a refused body,
+    // the server), the comments just written are kept and named in the error.
+    let sent = async {
+        let event = match event {
+            Some(event) => event,
+            None => ask_verdict()?,
+        };
+        let pinned = edited.commit;
+        let checked = Checked { event: Some(event), comments: edited.comments, pinned };
+        send(rt, globals, args, &api, &found, checked, emit).await
+    };
+    sent.await.map_err(|e| keep_draft_on(e, || save_draft(rt, &found, &edited.text)))
+}
+
+/// Whether an editor review has nothing to send: no comment written, no verdict, and no body
+/// given with `-b`/`-F` (a body is something to send, so its verdict is asked for instead).
+fn nothing_to_send(no_comments: bool, no_verdict: bool, body_given: bool) -> bool {
+    no_comments && no_verdict && !body_given
+}
+
+/// `err`, naming where the editor session was saved. A dry run's withheld write lost nothing,
+/// and is returned as it is.
+fn keep_draft_on(mut err: Error, keep: impl FnOnce() -> Option<PathBuf>) -> Error {
+    if gitea_core::dry_run::withheld(&err) {
+        return err;
+    }
+    let Some(path) = keep() else { return err };
+    let saved = format!("your review comments are saved in {}", path.display());
+    let hint = match err.ctx.hint.take() {
+        Some(hint) => format!("{hint}; {saved}"),
+        None => saved,
+    };
+    err.with_hint(hint)
+}
+
+/// Resolve the verdict, the commit (`--commit`, or the head an editor review was written on)
+/// and the body, and send the review.
+async fn send(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    args: &Args,
+    api: &Api,
+    found: &common::Found,
+    Checked { event, comments, pinned }: Checked,
+    emit: &mut Emit,
+) -> Result<()> {
+    let event = event.map_or_else(|| Verdict::default().required(), Ok)?;
+    let commit_id = match &args.commit {
+        Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
+        None => pinned,
+    };
+    let comments = check_paths(api, found, rt.host(), &comments).await?;
+    let body = body(rt, args, &event, comments.is_empty())?;
+
+    let options = CreatePullReviewOptions {
+        body: Some(body),
+        event: Some(event.clone()),
+        comments: (!comments.is_empty()).then_some(comments),
+        commit_id,
+    };
+    let review = api
+        .repo()
+        .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
+        .await?;
+
+    if emit.machine() {
+        return emit.json(&review);
+    }
+    let note = match event {
+        ReviewStateType::Pending => format!(
+            "Started pending review {} on #{}; finish it with `{}`",
+            review.id,
+            found.pr.number,
+            found.command(rt.host(), &format!("pr review submit {}", found.pr.number))
+        ),
+        _ => format!("{} review submitted on #{}", event.as_str(), found.pr.number),
+    };
+    support::note(rt.term(), &note);
+    Ok(())
+}
+
+/// The review's body: given, asked for, or empty where Gitea allows that.
+fn body(rt: &Runtime, args: &Args, event: &ReviewStateType, no_comments: bool) -> Result<String> {
+    let needs_body = needs_body(event) && no_comments;
+    // The whole buffer: a review has no title for an editor's first line to become.
+    let read = args.body.read(rt, "", Ext::Markdown)?;
+    let read = if needs_body {
+        super::needed_words(read, super::flagged(&args.body), "review body")?
+    } else {
+        read
+    };
+    let body = match read {
+        Some(b) => b,
+        None if !needs_body => String::new(),
+        None if support::can_prompt(rt) => {
+            interact::ask(Needed::Flag("--body"), "Review body", None)?
+        }
+        None => {
+            return Err(usage(format!(
+                "Gitea requires a body for a {} review; pass -b/--body, -F/--body-file, or \
+                 -e/--editor",
+                event.as_str()
+            )));
+        }
+    };
+    if needs_body && body.trim().is_empty() {
+        return Err(Error::new(ErrorKind::Cancelled));
+    }
+    Ok(body)
+}
+
+/// `--commit`, expanded: by the checkout's git when the pull request is the checkout's
+/// repository, by the server otherwise.
+async fn expand(
+    rt: &Runtime,
+    globals: &GlobalOpts,
+    api: &Api,
+    slug: &RepoSlug,
+    short: &AbbrevSha,
+) -> Result<gitea_core::types::CommitSha> {
+    let local = rt
+        .repo(globals)
+        .ok()
+        .filter(|ctx| ctx.slug == *slug && resolve::from_checkout(&ctx.source))
+        .map(|_| rt.git());
+    resolve::expand_sha(local, api, slug, short).await
+}
+
+/// The verdict for an editor review given none on the command line, asked for on a terminal.
+fn ask_verdict() -> Result<ReviewStateType> {
+    let options: Vec<String> =
+        ["Approve", "Comment", "Request changes", "Save as pending"].map(str::to_owned).to_vec();
+    let chosen = interact::select(
+        Needed::Flag("--approve, --comment, --request-changes or --pending"),
+        "Submit the review as",
+        &options,
+    )?;
+    Ok(match chosen {
+        0 => ReviewStateType::Approved,
+        1 => ReviewStateType::Comment,
+        2 => ReviewStateType::RequestChanges,
+        _ => ReviewStateType::Pending,
+    })
+}
+
+/// `--in-editor`: open the annotated diff, and read back the comments written on it.
+///
+/// A changed diff line is refused before anything is sent: the comments could no longer be
+/// placed with certainty. What was written is kept in a private file the error names, so it
+/// is not lost (re-opening the editor in a loop is impossible under `--no-input` and a trap
+/// otherwise).
+async fn edit_on_diff(rt: &Runtime, api: &Api, found: &common::Found) -> Result<Edited> {
+    comments_on_diff(api, found, &Interact::of(rt), |text| save_draft(rt, found, text)).await
+}
+
+/// [`edit_on_diff`] with the editor and the draft keeper given, so a test can drive it.
+async fn comments_on_diff(
+    api: &Api,
+    found: &common::Found,
+    editor: &Interact,
+    keep: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Result<Edited> {
+    let (owner, name) = (&found.slug.owner, &found.slug.name);
+    let commit = found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty());
+    let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
+    let diff =
+        api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
+    // The review is pinned to `commit`, so the diff has to be that commit's: a push between
+    // reading the pull request and the download would show the new head's lines and file the
+    // comments on the old one's. Read the head again, and refuse if it moved.
+    let now = api.repo().get_pull_request(owner, name, found.index()).await?;
+    let now = now.head.as_ref().map(|h| h.sha.as_str()).unwrap_or_default();
+    if let Some(was) = commit.as_deref()
+        && !now.is_empty()
+        && now != was
+    {
+        let short = |sha: &str| sha.chars().take(7).collect::<String>();
+        return Err(usage(crate::output::table::defang_line(&format!(
+            "#{}'s head moved from {} to {} while its diff was being read; run the review again \
+             to see the new diff. Nothing was sent",
+            found.pr.number,
+            short(was),
+            short(now)
+        ))));
+    }
+    let existing: Vec<_> = threads::load(api, &found.slug, found.index())
+        .await?
+        .into_iter()
+        .flat_map(|t| t.comments)
+        .collect();
+    let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
+    let edited = editor.edit(&seed, Ext::Diff)?;
+    match diff_review::parse(&diff, &seed, &edited) {
+        Ok(comments) => Ok(Edited { comments, text: edited, commit }),
+        Err(refused) => {
+            let kept = match keep(&edited) {
+                Some(path) => format!("; your comments are saved in {}", path.display()),
+                None => String::new(),
+            };
+            Err(usage(format!("{refused}{kept}. Nothing was sent")))
+        }
+    }
+}
+
+/// An editor session read back: its comments, and its text to keep if sending fails.
+#[derive(Debug)]
+struct Edited {
+    comments: Vec<LineComment>,
+    text: String,
+    /// The head the diff was downloaded for, which the comments' lines are on: the review is
+    /// posted against it, so a push while the editor was open does not move them.
+    commit: Option<String>,
+}
+
+/// Keep an editor session whose diff was changed, so its comments survive the refusal.
+///
+/// Best effort: a failure to save is reported by not naming a path.
+fn save_draft(rt: &Runtime, found: &common::Found, text: &str) -> Option<PathBuf> {
+    keep_draft_in(&rt.config().dir().join("recover"), found, text)
+}
+
+/// [`save_draft`] in `dir`: a file of its own for each session, so a second refusal never
+/// replaces the comments the first one kept.
+fn keep_draft_in(dir: &std::path::Path, found: &common::Found, text: &str) -> Option<PathBuf> {
+    let safe: String =
+        found.slug.to_string().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let prefix = format!("pr-review-{safe}-{}", found.pr.number);
+    let target = support::fs::Target::FreshIn { dir, prefix: &prefix, ext: "diff" };
+    support::fs::write_private(target, text.as_bytes()).ok()
+}
+
+/// The inline comments in the API's shape, once every path is known to be in the diff.
+///
+/// Costs a file listing only when there are inline comments to check. A refusal names the command
+/// that lists the changed files, on `host`.
+pub(crate) async fn check_paths(
+    api: &Api,
+    found: &common::Found,
+    host: &HostKey,
+    comments: &[LineComment],
+) -> Result<Vec<CreatePullReviewComment>> {
+    if comments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = gitea_client::query::RepoGetPullRequestFilesQuery::default();
+    let mut stream = api.repo().get_pull_request_files(
+        &found.slug.owner,
+        &found.slug.name,
+        found.index(),
+        &query,
+    );
+    // Gitea files a review comment under the file's current name, on either side of the diff;
+    // a renamed file's old name is no path a comment can be on.
+    let mut changed = Vec::new();
+    let mut renamed = Vec::new();
+    while let Some(file) = stream.next().await {
+        let file = file?;
+        if !file.previous_filename.is_empty() {
+            renamed.push((file.previous_filename, file.filename.clone()));
+        }
+        changed.push(file.filename);
+    }
+    comments
+        .iter()
+        .map(|c| {
+            if let Some((_, new)) =
+                renamed.iter().find(|(old, _)| *old == c.path && !changed.contains(&c.path))
+            {
+                return Err(usage(crate::output::table::defang_line(&format!(
+                    "{} was renamed to {new} in #{}, and Gitea files a comment under the current \
+                     name, on either side of the diff; use {new}",
+                    c.path, found.pr.number
+                ))));
+            }
+            if !changed.contains(&c.path) {
+                return Err(usage(format!(
+                    "{} is not among the files #{} changes, and Gitea would file a comment on it \
+                     where nobody can see it; `{}` lists the ones it does",
+                    c.path,
+                    found.pr.number,
+                    found.command(host, &format!("pr files {}", found.pr.number))
+                )));
+            }
+            // The other side is left out rather than sent as 0, which is what the API reads an
+            // absent position as.
+            let new = c.side == Side::New;
+            Ok(CreatePullReviewComment {
+                path: c.path.clone(),
+                body: Some(c.body.clone()),
+                new_position: new.then_some(c.line),
+                old_position: (!new).then_some(c.line),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gitea_core::http::transport::Canned;
+
+    use super::*;
+    use crate::cmd::support::testing;
+
+    fn args(words: &[&str]) -> Args {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        <Harness as clap::Parser>::try_parse_from(words)
+            .unwrap_or_else(|e| panic!("{words:?}: {e}"))
+            .args
+    }
+
+    fn event(words: &[&str]) -> Option<String> {
+        Checked::of(&args(words)).unwrap().event.map(|e| e.as_str().to_owned())
+    }
+
+    #[test]
+    fn two_verdicts_at_once_are_refused() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        for words in [
+            &["gea", "-a", "-c"][..],
+            &["gea", "-a", "-r"][..],
+            &["gea", "-c", "-r"][..],
+            &["gea", "--pending", "-a"][..],
+            &["gea", "--in-editor", "--line", "a:1=x"][..],
+            &["gea", "--in-editor", "-e"][..],
+            // The editor shows the head's diff: its line numbers are not the commit's.
+            &["gea", "--in-editor", "--commit", "abc1234"][..],
+        ] {
+            assert!(<Harness as clap::Parser>::try_parse_from(words).is_err(), "{words:?}");
+        }
+    }
+
+    /// Bug this prevents: defaulting the verdict.
+    #[test]
+    fn a_review_with_no_verdict_is_a_usage_error() {
+        let e = Checked::of(&args(&["gea"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--approve"), "{e}");
+    }
+
+    #[test]
+    fn a_line_comment_splits_at_the_first_equals_and_the_last_colon_before_it() {
+        let c = parse_new_line("src/a:b.rs:12=use x == y: it reads better").unwrap();
+        assert_eq!(c.path, "src/a:b.rs");
+        assert_eq!(c.line, 12);
+        assert_eq!(c.body, "use x == y: it reads better");
+        assert_eq!(c.side, Side::New);
+        assert_eq!(parse_old_line("a.rs:3=x").unwrap().side, Side::Old);
+        for bad in ["src/a.rs=no line", "src/a.rs:x=text", "src/a.rs:0=text", ":3=t", "a.rs:3="] {
+            assert!(parse_new_line(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Inline comments are a comment review on their own, and never turn into an approval; an
+    /// explicit verdict still wins. `--in-editor` alone leaves the verdict to after the editor.
+    #[test]
+    fn inline_comments_imply_a_comment_review_unless_a_verdict_is_given() {
+        assert_eq!(event(&["gea", "--line", "a.rs:1=x"]).as_deref(), Some("COMMENT"));
+        assert_eq!(
+            event(&["gea", "--old-line", "a.rs:1=x", "-r"]).as_deref(),
+            Some("REQUEST_CHANGES")
+        );
+        assert_eq!(event(&["gea", "--line", "a.rs:1=x", "-a"]).as_deref(), Some("APPROVED"));
+        assert_eq!(event(&["gea", "--in-editor"]), None);
+    }
+
+    #[test]
+    fn two_stdin_sources_are_refused() {
+        let e = Checked::of(&args(&["gea", "-c", "-F", "-", "--comments-file", "-"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--comments-file"), "{e}");
+    }
+
+    const PR: &str = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+    const FILES: &str = r#"[{"filename":"src/new.rs","previous_filename":"src/old.rs","status":"renamed"},
+                        {"filename":"README.md","status":"modified"}]"#;
+    const REVIEW: &str = r#"{"id":10,"state":"PENDING","body":"","user":{"login":"me"}}"#;
+
+    fn fake() -> Arc<gitea_core::http::FakeTransport> {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42",
+            Canned::json(200, PR),
+        );
+        let fake =
+            testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/42/files", testing::one_page(FILES));
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/pulls/42/reviews",
+            Canned::json(200, REVIEW),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/git/commits/abc1234",
+            Canned::json(200, r#"{"sha":"abc1234000000000000000000000000000000000"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/commits/abc1234",
+            Canned::json(200, r#"{"sha":"abc1234000000000000000000000000000000000"}"#),
+        );
+        Arc::new(fake)
+    }
+
+    fn sent(fake: &Arc<gitea_core::http::FakeTransport>) -> serde_json::Value {
+        testing::body(fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews")
+    }
+
+    #[test]
+    fn pending_sends_event_pending_without_a_body() {
+        let fake = fake();
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--pending", "--line", "README.md:1=later"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        let body = sent(&fake);
+        assert_eq!(body["event"], "PENDING");
+        assert_eq!(body["body"], "", "an inline comment is enough");
+    }
+
+    /// Bug this prevents — measured on Gitea 28.4: a pending review with neither a body nor an
+    /// inline comment is a 422 (`review requires a body or a comment`). Asked for here instead.
+    #[test]
+    fn a_pending_review_with_nothing_in_it_asks_for_a_body() {
+        let fake = fake();
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--pending", "--no-input"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--body"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: `pr review --in-editor -b "looks good"` with no comment written and no
+    /// verdict saying "nothing to send" and dropping the body. A body given is something to
+    /// send: the verdict is asked for (or, unable to ask, refused with exit 2).
+    #[test]
+    fn an_editor_review_with_a_body_is_never_dropped() {
+        assert!(nothing_to_send(true, true, false), "no comments, no verdict, no body");
+        assert!(!nothing_to_send(true, true, true), "a body is something to send");
+        assert!(!nothing_to_send(false, true, false));
+        assert!(!nothing_to_send(true, false, false));
+    }
+
+    /// Bug this prevents: `-b ''` (or an empty `-F` file) on a review that needs words read as
+    /// "never mind" and exiting as cancelled. Only an emptied editor or prompt cancels; an empty
+    /// flag is a usage error naming the ways to give the body.
+    #[test]
+    fn an_empty_body_flag_is_a_usage_error_not_a_cancel() {
+        let fake = fake();
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-c", "-b", "  "],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e:?}");
+        let said = e.to_string();
+        assert!(said.contains("-b") && said.contains("-F") && said.contains("-e"), "{said}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    #[test]
+    fn commit_is_expanded_and_sent_as_commit_id() {
+        let fake = fake();
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a", "--commit", "abc1234"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
+    }
+
+    #[test]
+    fn comments_file_comments_travel_with_the_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        std::fs::write(&path, r#"[{"path":"README.md","body":"hm","old_position":2}]"#).unwrap();
+        let fake = fake();
+        let p = path.display().to_string();
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--comments-file", &p, "--line", "src/new.rs:3=x"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(
+            sent(&fake)["comments"],
+            serde_json::json!([
+                {"path": "src/new.rs", "body": "x", "new_position": 3},
+                {"path": "README.md", "body": "hm", "old_position": 2},
+            ])
+        );
+        assert_eq!(sent(&fake)["event"], "COMMENT");
+    }
+
+    #[test]
+    fn comments_file_paths_outside_the_diff_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        std::fs::write(&path, r#"[{"path":"src/nwe.rs","body":"typo","new_position":2}]"#).unwrap();
+        let fake = fake();
+        let p = path.display().to_string();
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--comments-file", &p],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("src/nwe.rs"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// The instance the refusals name.
+    fn host() -> HostKey {
+        HostKey::parse("git.example.org").expect("a host")
+    }
+
+    fn found() -> common::Found {
+        let pr = gitea_model::PullRequest {
+            number: gitea_core::types::ids::IssueIndex::new(42),
+            ..gitea_model::PullRequest::default()
+        };
+        common::Found { slug: gitea_core::types::RepoSlug::new("o", "r"), pr }
+    }
+
+    #[tokio::test]
+    async fn inline_comments_carry_the_side_in_the_position_the_api_reads() {
+        let a = args(&["gea", "--line", "src/new.rs:3=new", "--old-line", "src/new.rs:9=old"]);
+        let comments: Vec<LineComment> = a.lines.iter().chain(&a.old_lines).cloned().collect();
+        let sent = check_paths(&testing::api(fake()), &found(), &host(), &comments).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&sent).unwrap(),
+            serde_json::json!([
+                {"path": "src/new.rs", "body": "new", "new_position": 3},
+                {"path": "src/new.rs", "body": "old", "old_position": 9},
+            ])
+        );
+    }
+
+    /// Bug this prevents: a comment on a renamed file's old name accepted, though Gitea files
+    /// review comments under the file's current name, so it landed where no view shows it. The
+    /// old name is refused, naming the new one; either side of the diff is the new name's.
+    #[tokio::test]
+    async fn a_renamed_files_old_name_is_refused_naming_the_new_one() {
+        let a = args(&["gea", "--old-line", "src/old.rs:9=old"]);
+        let e =
+            check_paths(&testing::api(fake()), &found(), &host(), &a.old_lines).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("src/old.rs") && said.contains("src/new.rs"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_review_without_inline_comments_lists_no_files() {
+        let fake = Arc::new(testing::transport());
+        let api = testing::api(fake.clone());
+        assert!(check_paths(&api, &found(), &host(), &[]).await.unwrap().is_empty());
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    const DIFF: &str = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
+
+    fn diff_api() -> gitea_client::Api {
+        diff_api_at("")
+    }
+
+    /// [`diff_api`], with the pull request's head at `head` when it is read again.
+    fn diff_api_at(head: &str) -> gitea_client::Api {
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42.diff",
+            Canned::text(200, DIFF),
+        );
+        let pr = format!(r#"{{"number":42,"head":{{"ref":"feature","sha":"{head}"}}}}"#);
+        let f = testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42", Canned::json(200, pr));
+        let f =
+            testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42/reviews", testing::one_page("[]"));
+        testing::api(Arc::new(f))
+    }
+
+    /// An "editor" that writes `# nit` under the `+new` line, as a person would.
+    const NIT_EDITOR: &str =
+        r##"f() { awk '{print} /^\+new$/{print "# nit"}' "$1" > "$1.t" && mv "$1.t" "$1"; }; f"##;
+
+    #[tokio::test]
+    async fn an_editor_comment_lands_on_the_line_above_it() {
+        let editor = Interact::for_test(NIT_EDITOR);
+        let edited = comments_on_diff(&diff_api(), &found(), &editor, |_| None).await.unwrap();
+        assert_eq!(
+            edited.comments,
+            [LineComment {
+                path: "README.md".into(),
+                line: 2,
+                body: "nit".into(),
+                side: Side::New
+            }]
+        );
+    }
+
+    /// Bug this prevents: a push while the editor was open moving the comments, which were
+    /// posted with no commit and so landed on the new head's lines. The review is pinned to the
+    /// head the diff was downloaded for.
+    #[tokio::test]
+    async fn an_editor_review_is_pinned_to_the_head_it_showed() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: sha.to_owned(), ..Default::default() });
+        let editor = Interact::for_test(NIT_EDITOR);
+        let edited = comments_on_diff(&diff_api_at(sha), &at, &editor, |_| None).await.unwrap();
+        assert_eq!(edited.commit.as_deref(), Some(sha));
+    }
+
+    /// Bug this prevents: a push between reading the pull request and downloading its diff, so
+    /// the diff shown was the new head's while the review was pinned to the old one, and every
+    /// comment landed on the wrong lines. The head is read again after the download; a moved
+    /// head is refused before the editor opens.
+    #[tokio::test]
+    async fn a_head_that_moved_before_the_diff_was_read_is_refused() {
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: "a".repeat(40), ..Default::default() });
+        let editor = Interact::for_test("false");
+        let e = comments_on_diff(&diff_api_at(&"b".repeat(40)), &at, &editor, |_| None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("moved") && e.to_string().contains("bbbbbbb"), "{e}");
+    }
+
+    /// Bug this prevents: a second refused editor session replacing the first one's saved
+    /// comments, since both were kept in one file per pull request. Each session's draft is a
+    /// file of its own, named in the refusal.
+    #[test]
+    fn each_kept_draft_is_a_file_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = keep_draft_in(dir.path(), &found(), "# first\n").expect("kept");
+        let second = keep_draft_in(dir.path(), &found(), "# second\n").expect("kept");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "# first\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "# second\n");
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("pr-review-o-r-42") && name.ends_with(".diff"), "{name}");
+    }
+
+    /// Bug this prevents: a diff edited by mistake moving every comment below it. Nothing is
+    /// sent, and the error names where the comments were kept.
+    #[tokio::test]
+    async fn an_edited_diff_is_refused_and_the_text_kept() {
+        let editor = Interact::for_test(
+            r#"f() { sed 's/^+new$/+newer/' "$1" > "$1.t" && mv "$1.t" "$1"; }; f"#,
+        );
+        let mut kept = None;
+        let e = comments_on_diff(&diff_api(), &found(), &editor, |text| {
+            kept = Some(text.to_owned());
+            Some(PathBuf::from("/kept/here.diff"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("/kept/here.diff"), "{e}");
+        assert!(kept.is_some_and(|t| t.contains("+newer")));
+    }
+
+    /// Every failure after the editor returns names the saved session; a dry run's withheld
+    /// write does not (nothing was lost), and nothing is saved for it.
+    #[test]
+    fn a_failure_after_the_editor_keeps_the_draft() {
+        let e = keep_draft_on(usage("refused by the server"), || Some(PathBuf::from("/kept.diff")));
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("/kept.diff"), "{hint}");
+
+        let withheld = Error::new(ErrorKind::DryRunWithheld { what: "POST x".to_owned() });
+        let mut saved = false;
+        let e = keep_draft_on(withheld, || {
+            saved = true;
+            None
+        });
+        assert!(gitea_core::dry_run::withheld(&e) && !saved);
+    }
+}

@@ -16,8 +16,8 @@
 //!
 //! | exit | when | how |
 //! | --- | --- | --- |
-//! | 0 | every check passed (`success`, `skipped`, `warning`), or none reported | `Ok(())`, with a `no checks` note on a terminal |
-//! | 1 | at least one check is `failure` or `error`; a failure outranks a pending sibling | [`ErrorKind::ChecksFailed`] |
+//! | 0 | every check passed (`success`, `skipped`), or none reported | `Ok(())`, with a `no checks` note on a terminal |
+//! | 1 | at least one check is `failure`, `error` or `warning`; a failure outranks a pending sibling | [`ErrorKind::ChecksFailed`] |
 //! | 8 | nothing failed and at least one check is pending or queued | [`ErrorKind::ChecksPending`] |
 //!
 //! `--json` gets the same exit code; its stdout is the [`CombinedStatus`] document alone.
@@ -46,19 +46,31 @@
 //! # Using it
 //!
 //! A leaf resolves its subject to a commit and calls [`show`], which reads, prints and exits.
-//! A view that only summarises (`pr status`) calls [`combined`] and [`summary`].
+//! A view that only summarises (`pr status`) calls [`combined`] and [`summary`]. A leaf that
+//! filters or waits first reads with [`combined`], narrows with [`Required`], waits with
+//! [`watch`], and prints and exits with [`present`].
+//!
+//! # Required checks
+//!
+//! [`Required`] is what the base branch's protection makes a merge wait for, read from
+//! `GET /branches/{base}` (which needs no admin rights, unlike `/branch_protections`). A required
+//! pattern that no check has reported yet is shown as a pending row named after the pattern, so
+//! `--required` exits 8 until it reports, exactly as the server keeps the merge button disabled.
 
 use std::io::Write;
 use std::ops::ControlFlow;
+use std::time::Duration;
 
+use crate::cmd::support::glob::{Glob, Separator};
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::{CheckSubject, FailedCheck};
 use gitea_core::types::{CommitSha, RepoRef, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{CombinedStatus, CommitStatus, CommitStatusState};
+use gitea_model::{Branch, CombinedStatus, CommitStatus, CommitStatusState};
 
 use crate::cmd::run_ref::parse_run_url;
+use crate::cmd::support::poll::{Observation, Outage, Tick, Ticker, changes};
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::{self, Emit};
 use crate::output::Term;
@@ -84,11 +96,32 @@ pub enum Verdict {
     Failed,
 }
 
+impl Verdict {
+    /// The verdict as one word: `none`, `passed`, `pending`, `failed`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Passed => "passed",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// How one check counts towards the verdict and the summary line.
 ///
-/// The one reading of a check's state: `failure`/`error` failed, `pending` or empty (queued) is
-/// pending, `skipped` is skipped, and everything else — `success`, `warning`, and any state a
+/// The one reading of a check's state: `failure`/`error`/`warning` failed, `pending` or empty
+/// (queued) is pending, `skipped` is skipped, and everything else — `success`, and any state a
 /// newer server invents — passed.
+///
+/// `warning` is a failure because Gitea makes it one, required or not: `CommitStatusStates.Combine`
+/// (`modules/commitstatus/commit_status.go`, Gitea 28.4) folds `error`, `failure` *and*
+/// `warning` into `failure`. That is the combined `state` the status API itself reports for every
+/// context (`services/convert/status.go`, through `CalcCommitStatus`), and what
+/// `services/pull/commit_status.go` merges on: over the required contexts when there are some,
+/// over every status when the protection names none. So gea reads it the same everywhere, in the
+/// exit code and in `--watch`; counting it as passed would let `gea pr checks && gea pr merge`
+/// walk into a merge the server refuses, and disagree with the server's own combined state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tally {
     Passed,
@@ -100,7 +133,9 @@ pub(crate) enum Tally {
 /// How one check counts. An empty status is Gitea's "queued but not started", so it is pending.
 pub(crate) fn tally(check: &CommitStatus) -> Tally {
     match &check.status {
-        CommitStatusState::Failure | CommitStatusState::Error => Tally::Failed,
+        CommitStatusState::Failure | CommitStatusState::Error | CommitStatusState::Warning => {
+            Tally::Failed
+        }
         CommitStatusState::Pending => Tally::Pending,
         CommitStatusState::Unknown(s) if s.is_empty() => Tally::Pending,
         CommitStatusState::Skipped => Tally::Skipped,
@@ -135,6 +170,12 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// an AGit pull request whose commits have been garbage-collected, and for a fork whose objects were
 /// never mirrored. Neither is a check failure, so both come back as an empty status rather than as an
 /// error the user cannot act on. A caller that needs the commit to exist checks that first.
+///
+/// That reading, a bare 404 included (the client classifies one under `/repos/{owner}/{repo}` as
+/// a missing repository, unprobed), is only sound once the repository is known to exist: every
+/// caller has read something in it first (`pr checks` and `pr status` the pull request, `pr
+/// list --local` the pull request list, `commit status` the commit itself), so a repository
+/// that is not there fails there, never here as "no checks". A new caller must do the same.
 ///
 /// Every page of `statuses` is read: the route pages them, and a verdict over the first page alone
 /// passes a commit whose failed check is on the second. The walk ends on an empty page, a page
@@ -208,8 +249,15 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
             }
             None => none(),
         }),
-        // Only an unknown commit: a 404 on a later page must not throw away what was read.
-        Err(e) if e.is_not_found() && first.is_none() => Ok(none()),
+        // Only an unknown commit: a 404 on a later page must not throw away what was read. A
+        // bare 404 under `/repos/{owner}/{repo}` is classified as a missing repository
+        // (unprobed); `is_missing` reads either shape as "no such commit here".
+        Err(e)
+            if (e.is_not_found() || crate::cmd::support::resolve::is_missing(&e))
+                && first.is_none() =>
+        {
+            Ok(none())
+        }
         Err(e) => Err(e),
     }
 }
@@ -271,10 +319,21 @@ impl Checked<'_> {
 /// [`Verdict`] into the exit-code contract the module docs describe.
 pub async fn show(rt: &Runtime, emit: &mut Emit, api: &Api, at: Checked<'_>) -> Result<()> {
     let status = combined(api, at.slug, at.sha).await?;
+    present(rt, emit, &status, at)
+}
+
+/// The print-and-exit half of [`show`], for a status already read (and perhaps narrowed by
+/// [`Required`] or waited on by [`watch`]).
+pub fn present(
+    rt: &Runtime,
+    emit: &mut Emit,
+    status: &CombinedStatus,
+    at: Checked<'_>,
+) -> Result<()> {
     if emit.machine() {
-        emit.json(&status)?;
+        emit.json(status)?;
     } else {
-        let (out, err) = report(&status, emit.term(), &at);
+        let (out, err) = report(status, emit.term(), &at);
         emit.text(&out)?;
         if !err.is_empty() {
             let mut stderr = std::io::stderr().lock();
@@ -286,7 +345,7 @@ pub async fn show(rt: &Runtime, emit: &mut Emit, api: &Api, at: Checked<'_>) -> 
         }
     }
     let repo = at.repo();
-    finish(verdict(&status), &repo, at.subject, &status)
+    finish(verdict(status), &repo, at.subject, status)
 }
 
 /// What a checks leaf prints for a human, as `(stdout, stderr)`: the table, the summary line and
@@ -398,6 +457,184 @@ fn is_own_actions_run(check: &CommitStatus, host: &HostKey, slug: &RepoSlug) -> 
     parse_run_url(&check.target_url)
         .and_then(|u| u.on(host).ok())
         .is_some_and(|u| u.slug.same_repo(slug))
+}
+
+/// What the base branch's protection requires before a merge, read from `GET /branches/{base}`.
+///
+/// Gitea matches each required context as a glob over the whole context name with no
+/// separators (`modules/glob`, compiled without any), so `*` crosses `/`: `ci/*` requires
+/// `ci/a/b` too. A protection with status checks on and no patterns requires every reported
+/// check to pass, and at least one to report.
+#[derive(Debug, Clone)]
+pub struct Required {
+    /// Each pattern as typed in the protection, with its matcher.
+    patterns: Vec<(String, Glob)>,
+    /// Status checks are on with no patterns: every reported check counts.
+    all: bool,
+    /// The patterns the glob syntax cannot read. Gitea skips them, so they never match; when
+    /// no other pattern is left, nothing can satisfy the protection.
+    ///
+    /// Only then do they become pending rows: `MergeRequiredContextsCommitStatus`
+    /// (`services/pull/commit_status.go`, Gitea 28.4) logs and drops a pattern `glob.Compile`
+    /// refuses, and decides over the readable ones alone (`allRequiredContextsMatched` is over
+    /// the compiled set), so an unreadable pattern beside readable ones does not hold the merge.
+    /// With none readable, no status is required-and-matched, which it answers as pending.
+    unreadable: Vec<String>,
+}
+
+/// The description of a row [`Required::apply`] adds for a pattern nothing matched yet.
+const NOT_REPORTED: &str = "waiting for this check to report";
+
+/// The description of a row [`Required::apply`] adds for a pattern Gitea cannot read.
+const UNREADABLE: &str = "not a pattern Gitea can read, so no check ever matches it";
+
+impl Required {
+    /// `None` when the branch's protection does not require status checks. A pattern the glob
+    /// syntax cannot read is skipped, as Gitea skips it.
+    pub fn from_branch(branch: &Branch) -> Option<Self> {
+        if !branch.enable_status_check {
+            return None;
+        }
+        let mut patterns = Vec::new();
+        let mut unreadable = Vec::new();
+        for raw in &branch.status_check_contexts {
+            match Glob::new(raw) {
+                Ok(glob) => patterns.push((raw.clone(), glob)),
+                Err(_) => unreadable.push(raw.clone()),
+            }
+        }
+        let all = branch.status_check_contexts.is_empty();
+        Some(Self { patterns, all, unreadable })
+    }
+
+    /// The checks the protection requires: those a pattern matches, plus one pending row per
+    /// pattern nothing has reported for yet (named after the pattern). With no patterns, every
+    /// check; and when there is none at all, one pending row, because the server will not merge
+    /// on no checks. `state` and `total_count` are recomputed for what is left.
+    pub fn apply(&self, mut status: CombinedStatus) -> CombinedStatus {
+        if self.all {
+            if status.statuses.is_empty() {
+                status.statuses.push(not_reported("*"));
+            }
+        } else {
+            let matched = |c: &CommitStatus| {
+                self.patterns.iter().any(|(_, g)| g.matches(&c.context, Separator::None))
+            };
+            status.statuses.retain(|c| matched(c));
+            let missing: Vec<CommitStatus> = self
+                .patterns
+                .iter()
+                .filter(|(_, g)| {
+                    !status.statuses.iter().any(|c| g.matches(&c.context, Separator::None))
+                })
+                .map(|(raw, _)| not_reported(raw))
+                .collect();
+            status.statuses.extend(missing);
+            if self.patterns.is_empty() {
+                // Every pattern is unreadable: Gitea matches nothing and will not merge, so each
+                // stays pending rather than the empty status reading as "no checks, go ahead".
+                status.statuses.extend(self.unreadable.iter().map(|raw| CommitStatus {
+                    description: UNREADABLE.to_owned(),
+                    ..not_reported(raw)
+                }));
+            }
+        }
+        status.total_count = i64::try_from(status.statuses.len()).unwrap_or(i64::MAX);
+        status.state = match verdict(&status) {
+            Verdict::Failed => CommitStatusState::Failure,
+            Verdict::Pending => CommitStatusState::Pending,
+            Verdict::Passed => CommitStatusState::Success,
+            Verdict::None => status.state,
+        };
+        status
+    }
+}
+
+/// A pending row for a required pattern nothing has reported for.
+fn not_reported(pattern: &str) -> CommitStatus {
+    CommitStatus {
+        context: pattern.to_owned(),
+        status: CommitStatusState::Pending,
+        description: NOT_REPORTED.to_owned(),
+        ..CommitStatus::default()
+    }
+}
+
+/// One read of the checks [`watch`] waits on: the head commit it was read for, and its status
+/// (already narrowed, when the caller narrows).
+#[derive(Debug, Clone)]
+pub struct Observed {
+    /// The commit the status belongs to. It moves when someone pushes to the pull request.
+    pub sha: CommitSha,
+    /// That commit's checks.
+    pub status: CombinedStatus,
+}
+
+/// How a [`watch`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// Something failed, or at least one check reported and every check passed.
+    Settled,
+    /// The deadline came first, after waiting this long.
+    TimedOut(Duration),
+}
+
+/// Read the checks with `observe` until they settle — the first failure, or every check passed
+/// with at least one reported — or until `ticker`'s deadline; answer the last read and which.
+///
+/// An empty status keeps waiting: right after a push no CI has registered yet, and "nothing
+/// reported" is not "passed". A moved head is followed (and said once). Each check whose state
+/// changes between polls is said once through `say` (`ci/build: pending → success`). The first
+/// read must succeed; later reads ride out a short outage ([`Outage`]).
+pub async fn watch(
+    mut ticker: Ticker,
+    mut observe: impl AsyncFnMut() -> Result<Observed>,
+    mut say: impl FnMut(&str),
+) -> Result<(Observed, Ended)> {
+    let mut outage = Outage::default();
+    let mut last = observe().await?;
+    let mut seen = observations(&last.status);
+    loop {
+        if settled(&last.status) {
+            return Ok((last, Ended::Settled));
+        }
+        if ticker.next().await == Tick::TimedOut {
+            return Ok((last, Ended::TimedOut(ticker.waited())));
+        }
+        let Some(now) = outage.record(observe().await)? else { continue };
+        let observed = observations(&now.status);
+        let before = if now.sha == last.sha {
+            seen.as_slice()
+        } else {
+            say(&format!("the head moved to {}; following it", now.sha.short()));
+            &[]
+        };
+        for line in changes(before, &observed) {
+            say(&line);
+        }
+        seen = observed;
+        last = now;
+    }
+}
+
+/// Whether a watch can stop: a failure, or a reported, all-passed set.
+fn settled(status: &CombinedStatus) -> bool {
+    matches!(verdict(status), Verdict::Failed | Verdict::Passed)
+}
+
+/// Each check as of one poll, keyed by its context. The name and outcome are printed as progress
+/// lines, so they are defanged as the table's cells are: anything holding a token can post a
+/// status.
+fn observations(status: &CombinedStatus) -> Vec<Observation<String>> {
+    status
+        .statuses
+        .iter()
+        .map(|c| Observation {
+            key: c.context.clone(),
+            name: defang_line(&display_name(c)),
+            outcome: defang_line(&state_word(c)),
+        })
+        .collect()
 }
 
 /// What the human view prints after the table: the summary line and, when `gea ci` can help,
@@ -770,6 +1007,52 @@ mod tests {
         assert_eq!(summary(&none), "none configured");
     }
 
+    /// Bug this prevents: `gea pr checks && gea pr merge` passing the gate on a `warning`, and the
+    /// merge then refused, because Gitea folds `warning` into `failure` when it decides whether
+    /// the required checks passed (see [`tally`]).
+    #[test]
+    fn warning_counts_as_failed_because_gitea_blocks_the_merge_on_it() {
+        let warned = status(vec![check("build", "success"), check("style", "warning")]);
+        assert_eq!(verdict(&warned), Verdict::Failed);
+        assert_eq!(summary(&warned), "1 of 2 failed");
+        let err = finish(verdict(&warned), &repo(), pr42(), &warned)
+            .expect_err("a warning blocks the merge");
+        assert_eq!(err.exit_code(), EXIT_FAILED);
+    }
+
+    /// A `warning` outside any required context is failed as well, as Gitea's own combined state
+    /// says (see [`tally`]): `--watch` stops on it rather than waiting for it to change.
+    #[tokio::test(start_paused = true)]
+    async fn watch_stops_at_a_warning_as_at_a_failure() {
+        let ((last, ended), polls, _) = watched(
+            vec![
+                (1, vec![check("lint", "pending"), check("build", "pending")]),
+                (1, vec![check("lint", "warning"), check("build", "pending")]),
+                (1, vec![check("lint", "warning"), check("build", "success")]),
+            ],
+            "1h",
+        )
+        .await;
+        assert_eq!((ended, polls), (Ended::Settled, 2));
+        assert_eq!(verdict(&last.status), Verdict::Failed);
+    }
+
+    /// Every command that reads commit statuses says a `warning` counts as failed, as Gitea's
+    /// combined state does; `gea ci`, which reads Actions runs, says where that applies.
+    #[test]
+    fn the_checks_help_says_a_warning_counts_as_failed() {
+        use clap::CommandFactory;
+        let root = crate::cli::Cli::command();
+        for path in [["pr", "checks"], ["pr", "status"], ["commit", "status"], ["ci", "status"]] {
+            let leaf = root
+                .find_subcommand(path[0])
+                .and_then(|c| c.find_subcommand(path[1]))
+                .unwrap_or_else(|| panic!("{path:?}"));
+            let help = leaf.get_long_about().map(ToString::to_string).unwrap_or_default();
+            assert!(help.contains("`warning`") && help.contains("failed"), "{path:?}: {help}");
+        }
+    }
+
     /// A queued check arrives with an *empty* state rather than `pending`. Rendering that as a blank
     /// cell makes the row look truncated, and counting it as passed would be wrong.
     #[test]
@@ -967,7 +1250,7 @@ mod tests {
         let s = status(vec![
             actions("ci / build", "success", 6441),
             check("lint", "success"),
-            check("style", "warning"),
+            check("style", "skipped"),
         ]);
         let out = human(&s);
         assert!(!out.contains("next:"));
@@ -1020,5 +1303,186 @@ mod tests {
     fn no_checks_prints_no_summary() {
         assert_eq!(human(&status(Vec::new())), "");
         assert_eq!(streams(&status(Vec::new()), &Term::piped()), (String::new(), String::new()));
+    }
+
+    fn branch(on: bool, contexts: &[&str]) -> Branch {
+        Branch {
+            name: "main".to_owned(),
+            enable_status_check: on,
+            status_check_contexts: contexts.iter().map(|c| (*c).to_owned()).collect(),
+            ..Branch::default()
+        }
+    }
+
+    fn contexts(status: &CombinedStatus) -> Vec<(String, String)> {
+        status.statuses.iter().map(|c| (c.context.clone(), state_word(c))).collect()
+    }
+
+    /// Gitea's protection globs have no separator, so `ci/*` covers `ci/a/b`; a pattern nothing
+    /// reported for is a pending row under its own name, and a check no pattern names is dropped.
+    #[test]
+    fn required_keeps_matching_contexts_and_adds_pending_for_unreported_patterns() {
+        let required = Required::from_branch(&branch(true, &["ci/*", "lint"])).expect("on");
+        let s = required.apply(status(vec![
+            check("ci/a/b", "success"),
+            check("ci/c", "success"),
+            check("docs", "failure"),
+        ]));
+        assert_eq!(
+            contexts(&s),
+            [
+                ("ci/a/b".to_owned(), "success".to_owned()),
+                ("ci/c".to_owned(), "success".to_owned()),
+                ("lint".to_owned(), "pending".to_owned()),
+            ]
+        );
+        assert_eq!(s.statuses[2].description, NOT_REPORTED);
+        assert_eq!(verdict(&s), Verdict::Pending, "an unreported required check is pending");
+        assert_eq!(s.total_count, 3);
+        assert_eq!(s.state, CommitStatusState::Pending);
+    }
+
+    /// E5: a branch whose protection requires no checks has nothing to narrow to.
+    #[test]
+    fn required_with_status_check_off_is_none() {
+        assert!(Required::from_branch(&branch(false, &["ci/*"])).is_none());
+    }
+
+    /// Status checks on with no patterns: every check counts, and no check at all is pending,
+    /// because the server will not merge on nothing.
+    #[test]
+    fn required_with_no_patterns_keeps_every_status() {
+        let required = Required::from_branch(&branch(true, &[])).expect("on");
+        let s = required.apply(status(vec![check("a", "success"), check("b", "failure")]));
+        assert_eq!(s.statuses.len(), 2);
+        assert_eq!(s.state, CommitStatusState::Failure);
+        let none = required.apply(status(Vec::new()));
+        assert_eq!(verdict(&none), Verdict::Pending);
+    }
+
+    /// Bug this prevents: a protection whose every pattern is unreadable read as "no checks"
+    /// (exit 0) while Gitea matches nothing and refuses the merge. One unreadable pattern beside
+    /// a readable one is skipped, as Gitea skips it.
+    #[test]
+    fn required_with_only_unreadable_patterns_stays_pending() {
+        let required = Required::from_branch(&branch(true, &["ci/[build"])).expect("on");
+        let s = required.apply(status(vec![check("ci/build", "success")]));
+        assert_eq!(contexts(&s), [("ci/[build".to_owned(), "pending".to_owned())]);
+        assert_eq!(s.statuses[0].description, UNREADABLE);
+        assert_eq!(verdict(&s), Verdict::Pending);
+        let mixed = Required::from_branch(&branch(true, &["ci/[build", "ci/*"])).expect("on");
+        let s = mixed.apply(status(vec![check("ci/build", "success")]));
+        assert_eq!(verdict(&s), Verdict::Passed);
+    }
+
+    fn sha_n(n: u8) -> CommitSha {
+        format!("{n:x}").repeat(40).parse().expect("a full id")
+    }
+
+    fn ticker(interval: &str, timeout: &str) -> Ticker {
+        Ticker::start(interval.parse().expect("interval"), timeout.parse().expect("timeout"))
+            .expect("not a dry run")
+    }
+
+    /// Feed `watch` one canned observation per poll (the last one repeats), and count the polls.
+    async fn watched(
+        polls: Vec<(u8, Vec<CommitStatus>)>,
+        timeout: &str,
+    ) -> ((Observed, Ended), usize, Vec<String>) {
+        let polls: Vec<Observed> =
+            polls.into_iter().map(|(n, c)| Observed { sha: sha_n(n), status: status(c) }).collect();
+        let mut count = 0usize;
+        let mut said = Vec::new();
+        let result = watch(
+            ticker("1", timeout),
+            async || {
+                let i = count.min(polls.len() - 1);
+                count += 1;
+                Ok(polls[i].clone())
+            },
+            |line| said.push(line.to_owned()),
+        )
+        .await
+        .expect("no error");
+        (result, count, said)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_stops_at_the_first_failure() {
+        let ((last, ended), polls, said) = watched(
+            vec![
+                (1, vec![check("build", "pending"), check("test", "pending")]),
+                (1, vec![check("build", "failure"), check("test", "pending")]),
+                (1, vec![check("build", "failure"), check("test", "success")]),
+            ],
+            "1h",
+        )
+        .await;
+        assert_eq!(ended, Ended::Settled);
+        assert_eq!(polls, 2, "the failure ends the wait, before test finishes");
+        assert_eq!(verdict(&last.status), Verdict::Failed);
+        assert_eq!(said, ["build: pending → failure"]);
+    }
+
+    /// Anything holding a token can post a status, so the progress lines are defanged as the
+    /// table is: an escape sequence in a context or a state must not reach the terminal.
+    #[tokio::test(start_paused = true)]
+    async fn watch_progress_lines_are_defanged() {
+        let evil = "build\x1b]8;;https://evil.example\x07";
+        let (_, _, said) = watched(
+            vec![(1, vec![check(evil, "pending")]), (1, vec![check(evil, "failure")])],
+            "1h",
+        )
+        .await;
+        assert!(!said.is_empty());
+        for line in &said {
+            assert!(
+                !line.contains('\x1b') && !line.contains('\x07'),
+                "raw control bytes: {line:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_follows_a_moved_head() {
+        let ((last, ended), polls, said) = watched(
+            vec![
+                (1, vec![check("build", "pending")]),
+                (2, vec![check("build", "pending")]),
+                (2, vec![check("build", "success")]),
+            ],
+            "1h",
+        )
+        .await;
+        assert_eq!((ended, polls), (Ended::Settled, 3));
+        assert_eq!(last.sha, sha_n(2));
+        assert_eq!(
+            said,
+            [
+                format!("the head moved to {}; following it", sha_n(2).short()),
+                "build: pending".to_owned(),
+                "build: pending → success".to_owned(),
+            ]
+        );
+    }
+
+    /// Right after a push no CI has registered: no checks is not "passed".
+    #[tokio::test(start_paused = true)]
+    async fn watch_keeps_waiting_on_an_empty_status() {
+        let ((_, ended), polls, _) =
+            watched(vec![(1, vec![]), (1, vec![]), (1, vec![check("build", "success")])], "1h")
+                .await;
+        assert_eq!((ended, polls), (Ended::Settled, 3));
+    }
+
+    /// The deadline is time on tokio's clock, paused here: five one-second intervals and the
+    /// sixth wait is cut short, with no real sleep.
+    #[tokio::test(start_paused = true)]
+    async fn watch_times_out_in_slept_intervals() {
+        let ((last, ended), polls, _) =
+            watched(vec![(1, vec![check("lint", "pending")])], "5").await;
+        assert_eq!(ended, Ended::TimedOut(Duration::from_secs(5)));
+        assert_eq!(polls, 5, "the first read, then one per interval before the deadline");
+        assert_eq!(verdict(&last.status), Verdict::Pending);
     }
 }

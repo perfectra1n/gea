@@ -6,29 +6,46 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::Result;
-use gitea_core::error::CheckSubject;
-use gitea_core::types::CommitSha;
+use gitea_core::config::HostKey;
+use gitea_core::error::{CheckSubject, Resource};
+use gitea_core::types::{CommitSha, RepoSlug};
+use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::CombinedStatus;
 
 use super::common;
 use crate::args::PrSelector;
-use crate::cmd::status_checks::{self, Checked};
+use crate::cmd::status_checks::{self, Checked, Ended, Observed, Required};
+use crate::cmd::support::poll::{Interval, Ticker, Timeout};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+/// `gea pr checks --help`. On the variant in `cmd::pr`: a doc comment there overrides a
+/// `long_about` on this struct.
+pub const LONG_ABOUT: &str = "\
 Show CI checks for a pull request.
 
 Exit codes: 0 for passed or no checks, 1 for failed checks, 8 for pending checks.
+A `warning` counts as failed, as in Gitea's combined state, which folds it into `failure`;
+Gitea will not merge on one.
+
+--required keeps only the checks the base branch's protection requires, and shows a
+required check that has not reported yet as pending. When the base branch requires no
+checks, it says so and exits 0: nothing stands in the merge's way.
+
+--watch polls until every check has finished, stopping at the first failure, and follows
+the pull request's head when someone pushes. It exits 8 if --timeout comes first.
+It waits while no check has reported, because CI registers a moment after a push, so
+on a repository with no CI it waits until --timeout: run it without --watch there.
 
   gea pr checks
   gea pr checks 42
   gea pr checks --json state,statuses
-  gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac")]
+  gea pr checks --watch --required && gea pr merge
+  gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac";
+
+#[derive(Debug, ClapArgs)]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -37,16 +54,35 @@ pub struct Args {
     /// Open the pull request's checks in a browser
     #[arg(short = 'w', long)]
     pub web: bool,
+
+    /// Wait until every check has finished, stopping at the first failure
+    #[arg(long, conflicts_with = "web")]
+    pub watch: bool,
+
+    /// Seconds between polls (or 30s, 1m)
+    #[arg(short = 'i', long, value_name = "SECONDS", default_value = "5", requires = "watch")]
+    pub interval: Interval,
+
+    /// Give up after this long and exit 8 (seconds, or 10m, 1h); 0 waits forever
+    #[arg(long, value_name = "SECONDS", default_value = "3600", requires = "watch")]
+    pub timeout: Timeout,
+
+    /// Only the checks the base branch's protection requires, including ones not reported yet
+    #[arg(long, conflicts_with = "web")]
+    pub required: bool,
 }
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+/// `gea pr status --help`, on the variant in `cmd::pr` (see [`LONG_ABOUT`]).
+pub const STATUS_LONG_ABOUT: &str = "\
 Show a pull request's state, checks, and merge status.
 
-Without an argument, uses the pull request for the current branch.
+Without an argument, uses the pull request for the current branch. Its checks read as
+`gea pr checks` reads them: a `warning` counts as failed, as in Gitea's combined state.
 
   gea pr status
-  gea pr status 42")]
+  gea pr status 42";
+
+#[derive(Debug, ClapArgs)]
 pub struct StatusArgs {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
     #[arg(value_name = "PR")]
@@ -68,13 +104,135 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             found.pr.number
         ));
     };
-    let at = Checked {
-        host: rt.host(),
-        slug: &found.slug,
-        sha: &sha,
-        subject: CheckSubject::PullRequest { index: found.pr.number.to_string() },
+    let subject = || CheckSubject::PullRequest { index: found.pr.number.to_string() };
+    if !args.watch && !args.required {
+        let at = Checked { host: rt.host(), slug: &found.slug, sha: &sha, subject: subject() };
+        return status_checks::show(rt, emit, &api, at).await;
+    }
+
+    let required = if args.required {
+        let Some(required) = required(&api, &found).await? else {
+            return nothing_required(rt, emit, &found, &sha);
+        };
+        Some(required)
+    } else {
+        None
     };
-    status_checks::show(rt, emit, &api, at).await
+    let observe = async || {
+        let sha = current_head(&api, &found).await?.unwrap_or_else(|| sha.clone());
+        let status = status_checks::combined(&api, &found.slug, &sha).await?;
+        Ok(Observed { sha, status: narrowed(required.as_ref(), status) })
+    };
+    let (last, ended) = if args.watch {
+        let ticker = Ticker::start(args.interval, args.timeout)?;
+        status_checks::watch(ticker, observe, |line| support::note(rt.term(), line)).await?
+    } else {
+        (observe().await?, Ended::Settled)
+    };
+    let at = Checked { host: rt.host(), slug: &found.slug, sha: &last.sha, subject: subject() };
+    let shown = status_checks::present(rt, emit, &last.status, at);
+    after_watch(shown, ended, || timed_out(args, &found, rt.host(), waited_of(ended)))
+}
+
+/// How long a watch that `ended` waited (zero when it settled).
+fn waited_of(ended: Ended) -> std::time::Duration {
+    match ended {
+        Ended::TimedOut(waited) => waited,
+        Ended::Settled => std::time::Duration::ZERO,
+    }
+}
+
+/// The answer once the last state is `shown`: as it is when the watch settled; when it timed
+/// out, the timeout, which replaces the pending verdict a timeout leaves, but never a failure
+/// to show the state (stdout gone, say), which comes through as it is.
+fn after_watch(
+    shown: Result<()>,
+    ended: Ended,
+    timed_out: impl FnOnce() -> gitea_core::Error,
+) -> Result<()> {
+    match (ended, shown) {
+        (Ended::Settled, shown) => shown,
+        (Ended::TimedOut(_), Err(e)) if e.exit_code() != status_checks::EXIT_PENDING => Err(e),
+        (Ended::TimedOut(_), _) => Err(timed_out()),
+    }
+}
+
+/// What the base branch's protection requires, or `None` when it requires no checks.
+async fn required(api: &Api, found: &common::Found) -> Result<Option<Required>> {
+    let base = found.pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default();
+    let slug = &found.slug;
+    let branch = api
+        .repo()
+        .get_branch(&slug.owner, &slug.name, base)
+        .await
+        .map_err(|e| e.retarget_not_found(Resource::Branch, base, Some(slug)))?;
+    Ok(Required::from_branch(&branch))
+}
+
+/// `--required` on a base branch that requires no checks: a note, exit 0, and (for `--json`)
+/// an empty status, because the server would merge now.
+fn nothing_required(
+    rt: &Runtime,
+    emit: &mut Emit,
+    found: &common::Found,
+    sha: &CommitSha,
+) -> Result<()> {
+    let base = found.pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default();
+    support::note(rt.term(), &format!("{base} requires no status checks; nothing to wait for"));
+    if emit.machine() {
+        // Nothing stands in the merge's way: a pass, as the exit code says, not the default
+        // (pending) state.
+        return emit.json(&CombinedStatus {
+            sha: sha.to_string(),
+            state: gitea_model::CommitStatusState::Success,
+            statuses: Vec::new(),
+            total_count: 0,
+            ..CombinedStatus::default()
+        });
+    }
+    Ok(())
+}
+
+/// The pull request's head as of now, which moves when someone pushes during a watch.
+async fn current_head(api: &Api, found: &common::Found) -> Result<Option<CommitSha>> {
+    let slug: &RepoSlug = &found.slug;
+    let pr = api.repo().get_pull_request(&slug.owner, &slug.name, found.index()).await?;
+    Ok(head_sha(&pr))
+}
+
+fn narrowed(required: Option<&Required>, status: CombinedStatus) -> CombinedStatus {
+    match required {
+        Some(required) => required.apply(status),
+        None => status,
+    }
+}
+
+/// `-i`'s default, as `default_value = "5"` spells it.
+const DEFAULT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `--watch` reached `--timeout`: exit 8, with the command that waits again.
+fn timed_out(
+    args: &Args,
+    found: &common::Found,
+    host: &HostKey,
+    waited: std::time::Duration,
+) -> Error {
+    let n = found.pr.number;
+    let required = if args.required { " --required" } else { "" };
+    // `-i` only when it is not the default, so the resumed watch polls as this one did.
+    let interval = if args.interval.get() == DEFAULT_INTERVAL {
+        String::new()
+    } else {
+        format!(" -i {}", args.interval)
+    };
+    // `--host`, as saved, with `-R`, as the checks view's own `next:` hint carries them.
+    let resume = gitea_core::error::render::command_with(
+        &format!("pr checks {n} --watch{required}{interval} --timeout {}", args.timeout),
+        &[],
+        Some(&host.to_string()),
+        Some(&found.slug),
+    );
+    Error::new(ErrorKind::StillPending { what: format!("the checks on #{n}"), waited, resume })
 }
 
 pub async fn run_status(
@@ -204,5 +362,170 @@ mod tests {
         assert!(status_for(&api, &found, true).await.is_some());
         assert_eq!(fake.call_count(), 1);
         assert_eq!(fake.calls()[0].path, format!("/api/v1/repos/them/proj/commits/{SHA}/status"));
+    }
+
+    /// A fake with pull request 7 (head `SHA`, base `main`), `main`'s protection as `branch`,
+    /// and `checks` reported on the head.
+    fn forge(branch: &str, checks: &str) -> std::sync::Arc<gitea_core::http::FakeTransport> {
+        use gitea_core::http::transport::Canned;
+        let pr = format!(
+            r#"{{"number":7,"state":"open","html_url":"https://forge.test/o/r/pulls/7",
+                "head":{{"ref":"feature","sha":"{SHA}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake =
+            testing::on(fake, "GET", "/api/v1/repos/o/r/branches/main", Canned::json(200, branch));
+        std::sync::Arc::new(testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
+            Canned::json(200, format!(r#"{{"sha":"{SHA}","statuses":{checks}}}"#)),
+        ))
+    }
+
+    /// E5: a base branch that requires nothing has nothing to wait for, so `--required` exits 0
+    /// without reading the checks: `gea pr checks --required && gea pr merge` stays correct.
+    #[test]
+    fn required_with_status_check_off_notes_and_exits_zero() {
+        let fake = forge(r#"{"name":"main","enable_status_check":false}"#, "[]");
+        let (result, out) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--required"],
+            fake.clone(),
+            testing::checkout,
+        );
+        result.expect("nothing required is a pass");
+        assert_eq!(out, "");
+        assert!(
+            testing::calls(&fake, "GET", &format!("/api/v1/repos/o/r/commits/{SHA}/status"))
+                .is_empty(),
+            "no checks are read when none is required"
+        );
+    }
+
+    /// Bug this prevents: a watch that timed out returning "still pending" even when showing
+    /// the last state failed for another reason (stdout gone, say), which was then lost. A
+    /// failure to show comes through; only the pending verdict a timeout expects is replaced
+    /// by the timeout.
+    #[test]
+    fn a_timed_out_watch_keeps_a_failure_to_show() {
+        use gitea_core::ErrorKind;
+        let waited = std::time::Duration::from_secs(60);
+        let timeout = || gitea_core::Error::new(ErrorKind::Cancelled);
+        let broken = gitea_core::error::usage("could not write");
+        let e = after_watch(Err(broken), Ended::TimedOut(waited), timeout).unwrap_err();
+        assert!(e.to_string().contains("could not write"), "{e}");
+        let e = after_watch(Ok(()), Ended::TimedOut(waited), timeout).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "the timeout: {e:?}");
+        assert!(after_watch(Ok(()), Ended::Settled, timeout).is_ok());
+    }
+
+    /// Bug this prevents: `pr checks --required --json` on a base that requires nothing printing
+    /// an empty state beside exit 0, so a script reading the JSON saw something other than a
+    /// pass. It says `success`, with no statuses and a count of 0.
+    #[test]
+    fn nothing_required_says_success_in_json_too() {
+        let fake = forge(r#"{"name":"main","enable_status_check":false}"#, "[]");
+        let (result, out) = testing::run_captured(
+            &[
+                "pr",
+                "checks",
+                "7",
+                "-R",
+                "o/r",
+                "--required",
+                "--json",
+                "state,statuses,total_count",
+            ],
+            fake,
+            testing::checkout,
+        );
+        result.expect("nothing required is a pass");
+        let doc: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(doc, serde_json::json!({"state": "success", "statuses": [], "total_count": 0}));
+    }
+
+    /// A required pattern that has not reported keeps the merge waiting, so it is pending (exit
+    /// 8), and a check the protection does not name is left out of the table.
+    #[test]
+    fn required_shows_an_unreported_pattern_as_pending_and_exits_eight() {
+        let fake = forge(
+            r#"{"name":"main","enable_status_check":true,"status_check_contexts":["ci/*"]}"#,
+            r#"[{"context":"lint","status":"success"}]"#,
+        );
+        let (result, out) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--required"],
+            fake,
+            testing::checkout,
+        );
+        let err = result.expect_err("ci/* has not reported");
+        assert_eq!(err.exit_code(), 8, "{err}");
+        assert!(out.contains("ci/*") && out.contains("pending"), "{out}");
+        assert!(!out.contains("lint"), "{out}");
+    }
+
+    /// `--watch` that times out exits 8 with the command that waits again. (The loop's timing is
+    /// `status_checks::watch`'s, tested there on paused time; this is the error it ends in.)
+    #[test]
+    fn watch_timeout_is_still_pending_with_a_resume_command() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |words: &[&str]| <Harness as clap::Parser>::try_parse_from(words).unwrap().args;
+        let found = common::Found {
+            slug: RepoSlug::new("o", "r"),
+            pr: gitea_model::PullRequest {
+                number: gitea_core::types::ids::IssueIndex::new(7),
+                ..gitea_model::PullRequest::default()
+            },
+        };
+        let args = parse(&["x", "--watch", "--timeout", "90", "--required"]);
+        let host = HostKey::parse("gitea.example.org").unwrap();
+        let err = timed_out(&args, &found, &host, std::time::Duration::from_secs(90));
+        assert_eq!(err.exit_code(), 8);
+        let ErrorKind::StillPending { what, resume, .. } = err.kind() else {
+            panic!("a timed-out watch is StillPending: {:?}", err.kind())
+        };
+        assert_eq!(what, "the checks on #7");
+        // The command names the host, as saved, and `-R`, like the checks view's `next:`.
+        assert_eq!(
+            resume.to_string(),
+            "gea pr checks 7 --watch --required --timeout 1m30s --host gitea.example.org -R o/r"
+        );
+        let args = parse(&["x", "--watch"]);
+        let err = timed_out(&args, &found, &host, std::time::Duration::from_secs(3600));
+        let ErrorKind::StillPending { resume, .. } = err.kind() else { panic!() };
+        assert_eq!(
+            resume.to_string(),
+            "gea pr checks 7 --watch --timeout 1h --host gitea.example.org -R o/r"
+        );
+        // A non-default interval is carried over too.
+        let args = parse(&["x", "--watch", "-i", "30"]);
+        let err = timed_out(&args, &found, &host, std::time::Duration::from_secs(3600));
+        let ErrorKind::StillPending { resume, .. } = err.kind() else { panic!() };
+        assert_eq!(
+            resume.to_string(),
+            "gea pr checks 7 --watch -i 30s --timeout 1h --host gitea.example.org -R o/r"
+        );
+    }
+
+    /// `-i` and `--timeout` only mean something while watching.
+    #[test]
+    fn interval_without_watch_is_a_usage_error() {
+        for flags in [&["-i", "3"][..], &["--timeout", "60"][..]] {
+            let mut argv = vec!["gea", "pr", "checks", "7"];
+            argv.extend_from_slice(flags);
+            let err = crate::cli::command().try_get_matches_from(&argv).expect_err("needs --watch");
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument, "{argv:?}");
+        }
+        crate::cli::command()
+            .try_get_matches_from(["gea", "pr", "checks", "7", "--watch", "-i", "3"])
+            .expect("with --watch it parses");
     }
 }

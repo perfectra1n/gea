@@ -26,6 +26,7 @@ use gitea_core::types::ids::{IssueIndex, LabelId, ProjectId};
 use gitea_model::{Comment, Issue};
 
 use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
+use crate::cmd::conversation;
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::{Table, Term};
@@ -1085,39 +1086,12 @@ impl Current {
 // ------------------------------------------------------------------------------ pin, unpin
 
 async fn pin(cx: &mut Cx, a: &PinArgs) -> Result<()> {
-    // Validated before anything is sent, for the reason `create` gives above: a `--position 0`
-    // checked *after* the pin left the issue pinned and the command exiting 2 with
-    // "--position counts from 1", which every user reads as "nothing happened".
-    if let Some(position) = a.position
-        && position < 1
-    {
-        return Err(support::usage("--position counts from 1"));
+    conversation::check_position(a.position)?;
+    let (issue, pinning) =
+        conversation::pin(&cx.api, cx.repo()?, a.target.number, a.position).await?;
+    if pinning == conversation::Pinning::AlreadyPinned {
+        cx.trace(&format!("#{} was already pinned", issue.number));
     }
-
-    // Pinning something already pinned is a 400 from Gitea, and `gea issue pin 42
-    // --position 1` on an already-pinned issue is a completely reasonable thing to type. One
-    // read makes it work instead of failing on the first of two calls.
-    let issue = shared::get_issue(&cx.api, cx.repo()?, a.target.number).await?;
-    let mut wrote = false;
-    if issue.pin_order == 0 {
-        cx.api.issue().pin_issue(cx.owner()?, cx.name()?, a.target.number.get()).await?;
-        wrote = true;
-    } else {
-        cx.trace(&format!("#{} is already pinned at {}", issue.number, issue.pin_order));
-    }
-    if let Some(position) = a.position {
-        cx.api
-            .issue()
-            .move_issue_pin(cx.owner()?, cx.name()?, a.target.number.get(), position)
-            .await?;
-        wrote = true;
-    }
-    // `pin_issue` and `move_issue_pin` both answer with no body, so a `pin_order` that reflects
-    // the write has to come from a fresh read. When nothing was written — an issue that was
-    // already pinned and no `--position` to move it to — the issue already in hand *is* the
-    // current one, and re-reading it is a round trip that can only answer with what we have.
-    let issue =
-        if wrote { shared::get_issue(&cx.api, cx.repo()?, a.target.number).await? } else { issue };
     emit_issue(cx, &issue, "Pinned")
 }
 

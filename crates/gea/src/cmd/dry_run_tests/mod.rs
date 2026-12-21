@@ -28,6 +28,8 @@ mod cases_actions;
 mod cases_git_objects;
 mod cases_issue_pr;
 mod cases_misc;
+mod cases_pr_flags;
+mod cases_pr_workflow;
 mod cases_repo;
 
 /// One write: `argv` after `gea` (without `--dry-run`, which the harness adds), the reads that
@@ -57,6 +59,8 @@ fn all_cases() -> Vec<&'static Case> {
         .chain(cases_actions::CASES)
         .chain(cases_misc::CASES)
         .chain(cases_git_objects::CASES)
+        .chain(cases_pr_flags::CASES)
+        .chain(cases_pr_workflow::CASES)
         .collect()
 }
 
@@ -241,6 +245,25 @@ fn a_migrate_dry_run_reads_no_secret_and_masks_it() {
     assert!(report.contains("auth_token"), "{report}");
 }
 
+/// Bug this prevents: `pr backport --dry-run` stopping at a read it took for a write (the
+/// `rev-list --parents` that tells a merge commit from the others, or the `--format=` that
+/// matches a rebase's commits), so the preview never showed the branch it would create. The
+/// reads run; the first step withheld is the backport branch, made in its own worktree.
+#[test]
+fn a_backport_dry_run_first_withholds_the_branch() {
+    let backport = cases_pr_workflow::CASES
+        .iter()
+        .find(|c| c.argv.get(1) == Some(&"backport"))
+        .expect("a backport case");
+    let o = run(backport);
+    let first = o.withheld.first().map(ToString::to_string).unwrap_or_default();
+    assert!(
+        first.starts_with("git worktree add --quiet -b backport-5-release ")
+            && first.ends_with(" r"),
+        "first withheld: {first:?}"
+    );
+}
+
 /// Every leaf a user can type is a write with a case, a read, or refused under `--dry-run`.
 #[test]
 fn every_porcelain_leaf_is_classified() {
@@ -421,24 +444,8 @@ fn required_args(leaf: &str) -> Vec<std::ffi::OsString> {
 
 /// The porcelain leaves, as `porcelain_inventory.rs` counts them.
 fn porcelain_leaves() -> Vec<String> {
-    let root = crate::cli::command();
-    let mut out = Vec::new();
-    for group in root.get_subcommands() {
-        if matches!(group.get_name(), "api" | "web" | "raw") {
-            continue;
-        }
-        collect(group, group.get_name().to_owned(), &mut out);
-    }
-    out
-}
-
-fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
-    let mut children = cmd.get_subcommands().filter(|c| c.get_name() != "help").peekable();
-    if children.peek().is_none() {
-        out.push(path);
-        return;
-    }
-    for sub in children {
-        collect(sub, format!("{path} {}", sub.get_name()), out);
-    }
+    crate::cli::leaf_paths(&crate::cli::command())
+        .into_iter()
+        .filter(|l| !matches!(l.split(' ').next(), Some("api" | "web" | "raw")))
+        .collect()
 }

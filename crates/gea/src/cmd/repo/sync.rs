@@ -21,7 +21,7 @@
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::context::git::{FetchSpec, GitCtx};
+use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{MergeUpstreamRequest, MergeUpstreamResponse};
@@ -169,15 +169,17 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     let current = rt.git().current_branch()?;
     if current.as_deref() == Some(branch.as_str()) {
         // Fetching into the *checked-out* branch's ref is what git refuses outright, so this path
-        // fetches and then moves HEAD, and the other path updates the ref directly.
-        git.fetch(&FetchSpec::new(&remote).with_refspec(&branch))?;
+        // fetches the remote's tip and then moves HEAD, and the other path updates the ref
+        // directly.
         return fast_forward(rt, git, &remote, &branch, args.force);
     }
     // `<branch>:<branch>` updates the local ref without checking anything out. Non-fast-forward is
     // refused by git unless forced, which is the behaviour we want and is why `--force` is threaded
     // through rather than always passed.
     git.fetch(
-        &FetchSpec::new(&remote).with_refspec(format!("{branch}:{branch}")).forced(args.force),
+        &FetchSpec::new(&remote)
+            .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
+            .forced(args.force),
     )?;
     support::note(rt.term(), &format!("Updated local {branch} from {remote}/{branch}"));
     Ok(())
@@ -191,21 +193,40 @@ fn fast_forward(
     branch: &str,
     force: bool,
 ) -> Result<()> {
+    let done = move_branch(git, remote, branch, force)?;
+    support::note(rt.term(), &done);
+    Ok(())
+}
+
+/// [`fast_forward`]'s git half, answering what it did. It moves to the commit the remote has
+/// for `branch` ([`support::fetch_remote_tip`]), by id: `<remote>/<branch>` may be stale. Both
+/// moves leave ignored files to git (`--no-overwrite-ignore`), which refuses, naming them, rather
+/// than replacing one the target tracks; `reset --hard` would replace it without a word, so `-f`
+/// moves the branch with `checkout -B`, the same move on the clean tree it requires.
+fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<String> {
     let target = format!("{remote}/{branch}");
-    if git.merge_ff_only(&target)? {
-        support::note(rt.term(), &format!("Fast-forwarded {branch} to {target}"));
-        return Ok(());
+    let tip = support::fetch_remote_tip(git, remote, branch, false)?
+        .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
+    match support::fast_forward_to(git, branch, &tip)? {
+        support::Forwarded::Done => return Ok(format!("Fast-forwarded {branch} to {target}")),
+        support::Forwarded::Uncommitted => {
+            return Err(usage(format!(
+                "{branch} is behind {target}, but git will not fast-forward over the uncommitted \
+                 changes to tracked files here; commit or stash them, then sync again"
+            )));
+        }
+        support::Forwarded::Diverged => {}
     }
     if !force {
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
              pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
-             `git rebase {target}`"
+             `{}`",
+            support::git_hint(&["rebase", &target])
         )));
     }
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
-    // history, and nobody types `-f` meaning "and also delete the file I am editing". `git reset
-    // --hard` would do exactly that, silently.
+    // history, and nobody types `-f` meaning "and also delete the file I am editing".
     let dirty = git.porcelain_status()?;
     if !dirty.is_empty() {
         return Err(usage(format!(
@@ -214,9 +235,11 @@ fn fast_forward(
             dirty
         )));
     }
-    git.reset_hard(&target)?;
-    support::note(rt.term(), &format!("Reset {branch} to {target}"));
-    Ok(())
+    // `--no-track`: a fork clone's branch tracks the fork; `-B` from `upstream/main` would make
+    // it track the parent, and the next `git push` go there.
+    let reset = Checkout::new_branch(branch).from_point(&tip).forced(true).no_track();
+    support::in_the_way(git.checkout(&reset), "checkout")?;
+    Ok(format!("Reset {branch} to {target}"))
 }
 
 #[cfg(test)]
@@ -229,6 +252,118 @@ mod tests {
 
     fn resp(t: &str) -> MergeUpstreamResponse {
         MergeUpstreamResponse { merge_type: t.to_owned() }
+    }
+
+    /// Bug this prevents: `repo sync` on the checked-out branch replacing an ignored file the
+    /// upstream tracks (`-f` through `reset --hard`), or reading git's refusal as a divergence.
+    /// git refuses either move, and the files are named; `-f` moves the branch with
+    /// `checkout -B`.
+    #[test]
+    fn local_moves_leave_ignored_files_to_git() {
+        use gitea_core::context::git::FakeGit;
+        for force in [false, true] {
+            let git = FakeGit::repo()
+                .with_branch("main")
+                .with_advertised("refs/heads/main", "tip")
+                .with_rev("tip^{commit}")
+                .with_in_the_way(&["local.toml"]);
+            let e = move_branch(&git, "upstream", "main", force).expect_err("in the way");
+            assert_eq!(e.exit_code(), 2);
+            assert!(e.to_string().contains("local.toml"), "{e}");
+            assert!(!e.to_string().contains("cannot be fast-forwarded"), "{e}");
+        }
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
+            .with_diverged_branch();
+        assert_eq!(
+            move_branch(&git, "upstream", "main", true).unwrap(),
+            "Reset main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("checkout --no-overwrite-ignore --no-track -B main tip"), "{lines}");
+        assert!(!lines.contains("reset --hard"), "{lines}");
+    }
+
+    /// Bug this prevents: `repo sync` on the checked-out branch merging `upstream/main`, which a
+    /// single-branch clone or a narrowed fetch refspec never updates, so the sync "succeeded"
+    /// against a stale ref. The tip is what `ls-remote` says the remote has, fetched and moved to
+    /// by its id, as `pr clean` brings the base up.
+    #[test]
+    fn the_checked_out_branch_moves_to_the_tip_the_remote_advertises() {
+        use gitea_core::context::git::FakeGit;
+        let tip = "c".repeat(40);
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", &tip)
+            .with_rev(&format!("{tip}^{{commit}}"));
+        assert_eq!(
+            move_branch(&git, "upstream", "main", false).unwrap(),
+            "Fast-forwarded main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("ls-remote upstream refs/heads/main"), "{lines}");
+        assert!(lines.contains(&format!("merge --ff-only --no-overwrite-ignore {tip}")), "{lines}");
+        assert!(!lines.contains("upstream/main"), "{lines}");
+
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", &tip)
+            .with_rev(&format!("{tip}^{{commit}}"))
+            .with_diverged_branch();
+        move_branch(&git, "upstream", "main", true).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains(&format!("--no-track -B main {tip}")), "{lines}");
+
+        // A remote without the branch is said so, not taken for a divergence.
+        let e = move_branch(&FakeGit::repo().with_branch("main"), "upstream", "main", true)
+            .unwrap_err();
+        assert!(e.to_string().contains("no branch main"), "{e}");
+    }
+
+    /// Bug this prevents: a branch behind its remote with uncommitted changes to tracked files
+    /// reported as diverged ("it has commits … does not", pass -f) when git refused to
+    /// fast-forward over the edits; and, the other way, edits in a file the remote does not touch
+    /// refused when git would fast-forward over them and keep them. The fast-forward is tried
+    /// first; only when git refuses is the message picked, from the tree and the history.
+    #[test]
+    fn uncommitted_changes_are_named_only_when_they_stop_the_fast_forward() {
+        use gitea_core::context::git::FakeGit;
+        let behind = || {
+            FakeGit::repo()
+                .with_branch("main")
+                .with_advertised("refs/heads/main", "tip")
+                .with_rev("tip^{commit}")
+                .with_ancestor("refs/heads/main", "tip")
+                .with_status(" M src/lib.rs\n")
+        };
+        // Edits git can carry over: fast-forwarded, the edit kept (no reset, no stash).
+        let git = behind();
+        assert_eq!(
+            move_branch(&git, "upstream", "main", false).unwrap(),
+            "Fast-forwarded main to upstream/main"
+        );
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("merge --ff-only --no-overwrite-ignore tip"), "{lines}");
+        assert!(!lines.contains("checkout") && !lines.contains("stash"), "{lines}");
+
+        // Edits git refuses to overwrite: named as such, not as a divergence.
+        let git = behind().with_diverged_branch();
+        let e = move_branch(&git, "upstream", "main", false).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("uncommitted") && !said.contains("has commits"), "{said}");
+
+        // A real divergence with a dirty tree is still a divergence.
+        let diverged = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/main", "tip")
+            .with_rev("tip^{commit}")
+            .with_status(" M src/lib.rs\n")
+            .with_diverged_branch();
+        let e = move_branch(&diverged, "upstream", "main", false).unwrap_err();
+        assert!(e.to_string().contains("has commits"), "{e}");
     }
 
     /// Bug this prevents: an up-to-date fork being reported as "synced", which reads as if

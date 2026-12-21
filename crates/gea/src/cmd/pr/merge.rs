@@ -27,16 +27,16 @@
 //! has somewhere to put it.
 
 use clap::Args as ClapArgs;
-use gitea_core::Result;
-use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
+use gitea_core::config::HostKey;
 use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
+use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{MergePullRequestOption, MergeStyle, PullRequest};
 
+use super::cleanup::prune_local;
 use super::common;
 use crate::args::{PrSelector, known_enum};
-use crate::cmd::support;
+use crate::cmd::support::{self, BodyOpts};
 use crate::global::GlobalOpts;
-use crate::output::Term;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -46,6 +46,10 @@ Merge a pull request.
 Select a merge style with -s, including fast-forward-only. --merge, --rebase,
 and --squash are also accepted. If merging is refused, the server's reason is shown.
 
+--match-head-commit merges only if the head is still the commit you reviewed.
+--admin merges even where branch protection would refuse (it needs admin rights).
+--disable-auto cancels a merge scheduled with --auto, and merges nothing.
+
 -s manually-merged records a pull request whose change already reached the base
 branch outside Gitea; --commit names the commit that landed it. The repository
 must allow it first: gea raw repo edit --allow-manual-merge
@@ -54,6 +58,8 @@ must allow it first: gea raw repo edit --allow-manual-merge
   gea pr merge 42 --squash -d
   gea pr merge -s fast-forward-only
   gea pr merge --auto --squash
+  gea pr merge 42 --disable-auto
+  gea pr merge 42 --squash --match-head-commit 1a2b3c4 -F message.txt
   gea pr merge 42 -s manually-merged --commit \"$(git rev-parse origin/main)\"")]
 pub struct Args {
     /// Pull request number, URL, or branch. Defaults to the branch you are on
@@ -84,6 +90,22 @@ pub struct Args {
     #[arg(long)]
     pub auto: bool,
 
+    /// Cancel a scheduled automatic merge instead of merging
+    #[arg(long, conflicts_with_all = [
+        "style", "merge", "rebase", "squash", "rebase_merge", "fast_forward_only", "auto",
+        "delete_branch", "subject", "body", "body_file", "editor", "admin", "match_head_commit",
+        "commit",
+    ])]
+    pub disable_auto: bool,
+
+    /// Merge even if branch protection would refuse (needs admin rights)
+    #[arg(long, conflicts_with = "auto")]
+    pub admin: bool,
+
+    /// Merge only if the pull request's head is still this commit
+    #[arg(long, value_name = "SHA", value_parser = crate::args::refusing::<AbbrevSha>)]
+    pub match_head_commit: Option<AbbrevSha>,
+
     /// Delete the head branch afterwards
     #[arg(short = 'd', long)]
     pub delete_branch: bool,
@@ -92,9 +114,10 @@ pub struct Args {
     #[arg(long, value_name = "TEXT")]
     pub subject: Option<String>,
 
-    /// Merge commit body
-    #[arg(short = 'b', long, value_name = "TEXT")]
-    pub body: Option<String>,
+    // The merge commit's body: `-b` text, `-F` file (`-` is stdin), or `-e` to write the
+    // subject and body in the editor.
+    #[command(flatten)]
+    pub body: BodyOpts,
 
     /// The commit on the base branch that already contains this pull request's changes
     /// (required with -s manually-merged)
@@ -104,29 +127,45 @@ pub struct Args {
 
 /// What the merge request asks the server to do, resolved and checked before any request.
 ///
-/// Two shapes, because Gitea's handler has two paths (`routers/api/v1/repo/pull.go`,
-/// `MergePullRequest`). A real merge is checked, can be scheduled with `--auto`, and deletes the
-/// head branch itself with `-d` (retargeting pull requests stacked on it first). `manually-merged`
-/// skips every check, records the pull request as merged by the commit in `merge_commit_id`, and
-/// returns — before the auto-merge schedule and before the branch deletion and its retargeting,
-/// reading neither the merge commit's subject nor its body (there is no merge commit to write
-/// them on). So the commit lives only in that variant, and "when", the message and `-d` only in
-/// the other: "manually merged with no commit", "squash with a commit", "manually merged once
-/// checks pass", "manually merged with a subject" and "manually merged, deleting the head" cannot
-/// be represented past this point.
+/// Three shapes. Two because Gitea's merge handler has two paths (`routers/api/v1/repo/pull.go`,
+/// `MergePullRequest`): a real merge is checked, can be scheduled with `--auto`, and deletes the
+/// head branch itself with `-d` (retargeting pull requests stacked on it first), while
+/// `manually-merged` skips every check, records the pull request as merged by the commit in
+/// `merge_commit_id`, and returns — before the auto-merge schedule and before the branch deletion
+/// and its retargeting, reading neither the merge commit's subject nor its body (there is no merge
+/// commit to write them on). The third, `--disable-auto`, is another route altogether: it cancels
+/// a scheduled merge and merges nothing. So the commit lives only in the manual variant, and
+/// "when", the message, `--admin`, `--match-head-commit` and `-d` only in the real merge:
+/// "manually merged with no commit", "squash with a commit", "manually merged once checks pass",
+/// "manually merged with a subject" and "manually merged, deleting the head" cannot be
+/// represented past this point.
 ///
-/// `C` is the commit as far as it is known: an [`AbbrevSha`] as typed, then a [`CommitSha`]
-/// after [`Strategy::expand`]. Only a `Strategy<CommitSha>` can become a request body, so an
+/// `C` is a commit as far as it is known: an [`AbbrevSha`] as typed, then a [`CommitSha`] after
+/// [`Strategy::expand`]. Only a `Strategy<CommitSha>` can become a request body, so an
 /// abbreviated id can never be sent — Gitea up to 1.26 refuses one (see [`CommitSha`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Strategy<C = CommitSha> {
     /// The server merges, with this style.
-    Merge { style: MergeStyle, when: When, message: Message, delete_head: bool },
+    Merge {
+        style: MergeStyle,
+        when: When,
+        message: Message,
+        delete_head: bool,
+        /// `--admin`: merge past branch protection.
+        admin: bool,
+        /// `--match-head-commit`: merge only if the head is still this commit.
+        head: Option<C>,
+    },
     /// The change already landed on the base branch, in this commit; the server only records it.
     ManuallyMerged(C),
+    /// `--disable-auto`: cancel a merge `--auto` scheduled.
+    CancelAuto,
 }
 
-/// `--subject` and `--body`: the merge commit's message, when the server writes one.
+/// `--subject` and the body flags: the merge commit's message, when the server writes one.
+///
+/// The body is read once the runtime exists (a file, stdin, or the editor), so it starts out
+/// `None` and [`run`] fills it in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Message {
     subject: Option<String>,
@@ -142,138 +181,229 @@ enum When {
 }
 
 impl Strategy<AbbrevSha> {
-    /// `-s` or its alias, `--commit`, `--auto`, `--subject` and `--body` as one value — or a
-    /// usage error naming the fix.
-    fn resolve(args: &Args) -> Result<Self> {
-        match (style_of(args), &args.commit) {
-            (MergeStyle::ManuallyMerged, _) if args.auto => Err(support::usage(
-                "--auto does not apply to -s manually-merged: the change is already on the base \
-                 branch, so there is nothing to wait for; drop --auto",
-            )),
-            (MergeStyle::ManuallyMerged, _) if args.subject.is_some() || args.body.is_some() => {
-                Err(support::usage(
-                    "--subject and --body do not apply to -s manually-merged: Gitea writes no \
-                     merge commit for it, so there is no message to set; drop them",
-                ))
-            }
-            // gea does not delete the branch in Gitea's place: the server's own deletion also
-            // retargets pull requests stacked on the head branch, and deleting it any other way
-            // closes them.
-            (MergeStyle::ManuallyMerged, _) if args.delete_branch => Err(support::usage(
-                "-d does not apply to -s manually-merged: Gitea deletes no branch on that \
-                     path, and deleting it from here would close any pull request based on it; \
-                     drop -d, retarget those, then delete the head yourself with \
-                     `git push origin --delete <head>` or \
-                     `gea api -X DELETE repos/{owner}/{repo}/branches/<head>`",
-            )),
-            (MergeStyle::ManuallyMerged, Some(commit)) => Ok(Self::ManuallyMerged(commit.clone())),
-            (MergeStyle::ManuallyMerged, None) => Err(support::usage(
-                "-s manually-merged needs --commit: the commit on the base branch that already \
-                 contains the change; `git rev-parse origin/<base>` prints it",
-            )),
-            (style, Some(_)) => Err(support::usage(format!(
-                "--commit only applies to -s manually-merged, not -s {style}; drop --commit to \
-                 merge with {style}"
-            ))),
-            (style, None) => Ok(Self::Merge {
-                style,
-                when: if args.auto { When::ChecksPass } else { When::Now },
-                message: Message { subject: args.subject.clone(), body: args.body.clone() },
-                delete_head: args.delete_branch,
-            }),
+    /// `-s` or its alias, `--commit`, `--auto`, `--admin`, `--match-head-commit`, `--subject`,
+    /// the body and `--disable-auto` as one value — or a usage error naming the fix.
+    ///
+    /// `globals` are the `--host` and `-R` typed, which a refusal's printed command carries so it
+    /// reaches the same repository: nothing else is known before the runtime exists.
+    fn resolve(args: &Args, globals: &GlobalOpts) -> Result<Self> {
+        if args.disable_auto {
+            // clap refuses every other merge flag beside it.
+            return Ok(Self::CancelAuto);
+        }
+        match style_of(args) {
+            MergeStyle::ManuallyMerged => Self::manual(args, globals),
+            style => Self::merge(args, style),
         }
     }
 
-    /// Replace the typed commit with the full id it names in `slug`.
-    async fn expand(self, api: &gitea_client::Api, slug: &RepoSlug) -> Result<Strategy> {
+    /// `-s manually-merged`: a commit, and none of the flags only a real merge reads.
+    fn manual(args: &Args, globals: &GlobalOpts) -> Result<Self> {
+        let refused = if args.auto {
+            Some(
+                "--auto does not apply to -s manually-merged: the change is already on the base \
+                 branch, so there is nothing to wait for; drop --auto"
+                    .to_owned(),
+            )
+        } else if args.subject.is_some() || args.body.given() {
+            Some(
+                "--subject and the body flags do not apply to -s manually-merged: Gitea writes \
+                 no merge commit for it, so there is no message to set; drop them"
+                    .to_owned(),
+            )
+        } else if args.delete_branch {
+            // gea does not delete the branch in Gitea's place: the server's own deletion also
+            // retargets pull requests stacked on the head branch, and deleting it any other way
+            // closes them.
+            Some(format!(
+                "-d does not apply to -s manually-merged: Gitea deletes no branch on that \
+                 path, and deleting it from here would close any pull request based on it; \
+                 drop -d, retarget those, then delete the head yourself with \
+                 `git push origin --delete BRANCH` or `{}`",
+                delete_head(globals)
+            ))
+        } else if args.admin || args.match_head_commit.is_some() {
+            Some(
+                "--admin and --match-head-commit do not apply to -s manually-merged: Gitea \
+                 checks nothing on that path; drop them"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            return Err(support::usage(why));
+        }
+        match &args.commit {
+            Some(commit) => Ok(Self::ManuallyMerged(commit.clone())),
+            None => Err(support::usage(
+                "-s manually-merged needs --commit: the commit on the base branch that already \
+                 contains the change; `git rev-parse origin/<base>` prints it",
+            )),
+        }
+    }
+
+    /// Any other style: the server merges.
+    fn merge(args: &Args, style: MergeStyle) -> Result<Self> {
+        if args.commit.is_some() {
+            return Err(support::usage(format!(
+                "--commit only applies to -s manually-merged, not -s {style}; drop --commit to \
+                 merge with {style}"
+            )));
+        }
+        if !writes_merge_commit(&style) && (args.subject.is_some() || args.body.given()) {
+            return Err(support::usage(format!(
+                "--subject and the body flags do not apply to -s {style}: it writes no merge \
+                 commit, so there is no message to set; drop them, or use -s merge, \
+                 -s rebase-merge or -s squash"
+            )));
+        }
+        Ok(Self::Merge {
+            style,
+            when: if args.auto { When::ChecksPass } else { When::Now },
+            message: Message { subject: args.subject.clone(), body: None },
+            delete_head: args.delete_branch,
+            admin: args.admin,
+            head: args.match_head_commit.clone(),
+        })
+    }
+
+    /// Replace each typed commit with the full id it names: `--commit` in `slug`, through the
+    /// server; `--match-head-commit` against `pr`'s head, which is already known.
+    async fn expand(
+        self,
+        api: &gitea_client::Api,
+        slug: &RepoSlug,
+        pr: &PullRequest,
+    ) -> Result<Strategy> {
         match self {
-            Self::Merge { style, when, message, delete_head } => {
-                Ok(Strategy::Merge { style, when, message, delete_head })
+            Self::Merge { style, when, message, delete_head, admin, head } => {
+                let head = head.map(|typed| still_the_head(pr, &typed)).transpose()?;
+                Ok(Strategy::Merge { style, when, message, delete_head, admin, head })
             }
             Self::ManuallyMerged(typed) => {
                 Ok(Strategy::ManuallyMerged(full_commit(api, slug, &typed).await?))
             }
+            Self::CancelAuto => Ok(Strategy::CancelAuto),
         }
     }
 }
 
-/// Hex digits in a full SHA-1 id; anything shorter is an abbreviation.
-const FULL_SHA1: usize = 40;
+/// Whether `style` writes a commit whose message `--subject` and the body flags set: a rebase
+/// and a fast-forward only move the base branch, and a manual merge records one already made.
+fn writes_merge_commit(style: &MergeStyle) -> bool {
+    // `MergeStyle` is open (`#[non_exhaustive]`), so a style this build does not know counts as
+    // writing one: the server decides what it does with the message.
+    !matches!(style, MergeStyle::Rebase | MergeStyle::FastForwardOnly | MergeStyle::ManuallyMerged)
+}
 
-/// The full id of `typed` in `slug`, asked of the server with
-/// `GET /repos/{owner}/{repo}/git/commits/{sha}`, which resolves an abbreviation on every Gitea
-/// version and needs no local checkout.
-///
-/// Every time, even for 40 digits: in a SHA-256 repository 40 digits are an abbreviation, and
-/// telling which kind of repository this is would cost a request anyway. The lookup is the
-/// cheap form (no stats, no verification, no file list), and it also confirms the commit exists
+/// `--match-head-commit`: the pull request's head, when it starts with what was typed; refused
+/// before the merge request otherwise. The server checks `head_commit_id` again when the merge
+/// runs, which closes the window between this read and the merge.
+fn still_the_head(pr: &PullRequest, typed: &AbbrevSha) -> Result<CommitSha> {
+    let head = pr.head.as_ref().and_then(|h| h.sha.parse::<CommitSha>().ok());
+    let said = match head {
+        Some(head) if typed.is_prefix_of(&head) => return Ok(head),
+        Some(head) => format!(
+            "the head of #{} is now {}, not {typed}; review the new commits, then merge with \
+             --match-head-commit {}",
+            pr.number,
+            head.short(),
+            head.short()
+        ),
+        // Nothing to compare with, and no commit to name for a retry.
+        None => format!(
+            "the head of #{} could not be read, so it cannot be checked against {typed}; nothing \
+             was merged",
+            pr.number
+        ),
+    };
+    Err(Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("pull request {}", pr.number)),
+        state: None,
+        server_message: said,
+    }))
+}
+
+/// The full id of `typed` in `slug`, asked of the server through
+/// [`support::resolve::expand_sha`], with no local checkout: what is recorded is what the server
+/// has, so the server is the one asked, and the lookup also confirms the commit exists there
 /// before anything is recorded.
 ///
-/// The answer is checked to start with what was typed, because that route resolves any revision:
-/// a branch or tag that happens to be named `abc1234` would otherwise stand in for the commit.
+/// Every time, even for 40 digits: in a SHA-256 repository 40 digits are an abbreviation.
+/// `expand_sha` refuses an answer that does not start with what was typed (a branch or tag named
+/// `abc1234` would otherwise stand in for the commit); this names each refusal for `--commit`.
 async fn full_commit(
     api: &gitea_client::Api,
     slug: &RepoSlug,
     typed: &AbbrevSha,
 ) -> Result<CommitSha> {
-    let cheap = gitea_client::query::RepoGetSingleCommitQuery::default()
-        .with_stat(false)
-        .with_verification(false)
-        .with_files(false);
-    let commit = match api
-        .repo()
-        .get_single_commit(&slug.owner, &slug.name, typed.as_str(), &cheap)
-        .await
-    {
-        Ok(commit) => commit,
-        Err(e) if e.ctx.status == Some(404) => {
-            return Err(support::usage(format!(
-                "--commit {typed} is not a commit in {slug}; push it first, or pass the full id \
-                 from `git rev-parse {typed}`"
-            )));
-        }
-        // Gitea answers an abbreviation that matches several objects with an internal error
-        // rather than a 404, so that is the likely cause; more digits settle it either way. Only
-        // a 500, and only for an abbreviation (a full SHA-1 id cannot be ambiguous): a 502, 503
-        // or 504, or a 500 on a full id, is the server failing, and keeps its own error and exit
-        // code.
-        Err(e) if e.ctx.status == Some(500) && typed.as_str().len() < FULL_SHA1 => {
-            return Err(support::usage(format!(
-                "{slug} could not resolve --commit {typed}, which may match more than one commit; \
-                 pass the full id from `git rev-parse {typed}`"
-            )));
-        }
-        Err(e) => return Err(e),
+    let err = match support::resolve::expand_sha(None, api, slug, typed).await {
+        Ok(full) => return Ok(full),
+        Err(err) => err,
     };
-    match commit.sha.parse::<CommitSha>() {
-        Ok(full) if typed.is_prefix_of(&full) => Ok(full),
-        _ => Err(support::usage(format!(
-            "--commit {typed} resolved to {:?} in {slug}, which is not a commit starting with \
-             {typed} (a branch or tag of that name?); pass the full id from `git rev-parse`",
-            commit.sha
-        ))),
+    if err.ctx.status == Some(404) {
+        return Err(support::usage(format!(
+            "--commit {typed} is not a commit in {slug}; push it first, or pass the full id from \
+             `{}`",
+            support::git_hint(&["rev-parse", typed.as_str()])
+        )));
     }
+    // Gitea answers an abbreviation that matches several objects with an internal error rather
+    // than a 404, so that is the likely cause; more digits settle it either way. Only a 500, and
+    // only for an abbreviation (a full SHA-1 id cannot be ambiguous): a 502, 503 or 504, or a 500
+    // on a full id, is the server failing, and keeps its own error and exit code.
+    if err.ctx.status == Some(500) && typed.as_str().len() < FULL_SHA1 {
+        return Err(support::usage(format!(
+            "{slug} could not resolve --commit {typed}, which may match more than one commit; \
+             pass the full id from `{}`",
+            support::git_hint(&["rev-parse", typed.as_str()])
+        )));
+    }
+    if support::resolve::is_missing(&err) {
+        return Err(support::usage(format!(
+            "--commit {typed} resolved to something in {slug} that is not a commit starting with \
+             {typed} (a branch or tag of that name?); pass the full id from `git rev-parse`"
+        )));
+    }
+    Err(err)
 }
 
-/// The request body for `strategy` and the remaining flags.
+/// Hex digits in a full SHA-1 id; anything shorter is an abbreviation.
+const FULL_SHA1: usize = 40;
+
+/// The request body for a merge the server performs or records; `None` for `--disable-auto`,
+/// which is not a merge request at all.
 ///
 /// A manual merge sends only `do` and `merge_commit_id`: Gitea's manual path reads nothing else.
-fn merge_body(strategy: &Strategy) -> MergePullRequestOption {
+fn merge_body(strategy: &Strategy) -> Option<MergePullRequestOption> {
     match strategy {
-        Strategy::Merge { style, when, message, delete_head } => MergePullRequestOption {
-            r#do: style.clone(),
-            merge_title_field: message.subject.clone(),
-            merge_message_field: message.body.clone(),
-            delete_branch_after_merge: Some(*delete_head),
-            merge_when_checks_succeed: Some(*when == When::ChecksPass),
-            ..MergePullRequestOption::default()
-        },
-        Strategy::ManuallyMerged(commit) => MergePullRequestOption {
+        Strategy::Merge { style, when, message, delete_head, admin, head } => {
+            Some(MergePullRequestOption {
+                r#do: style.clone(),
+                merge_title_field: message.subject.clone(),
+                merge_message_field: message.body.clone(),
+                delete_branch_after_merge: Some(*delete_head),
+                merge_when_checks_succeed: Some(*when == When::ChecksPass),
+                force_merge: admin.then_some(true),
+                head_commit_id: head.as_ref().map(ToString::to_string),
+                ..MergePullRequestOption::default()
+            })
+        }
+        Strategy::ManuallyMerged(commit) => Some(MergePullRequestOption {
             r#do: MergeStyle::ManuallyMerged,
             merge_commit_id: Some(commit.to_string()),
             ..MergePullRequestOption::default()
-        },
+        }),
+        Strategy::CancelAuto => None,
     }
+}
+
+/// `gea api -X DELETE 'repos/{owner}/{repo}/branches/BRANCH'`, with the `--host` and `-R` typed:
+/// `gea api` fills in `{owner}` and `{repo}` from the repository the command resolves, which
+/// those flags make the one this merge was asked about.
+fn delete_head(globals: &GlobalOpts) -> gitea_core::error::render::Command {
+    common::typed_command(globals, "api -X DELETE").operand("repos/{owner}/{repo}/branches/BRANCH")
 }
 
 /// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused
@@ -282,8 +412,8 @@ pub struct Requested(Strategy<AbbrevSha>);
 
 impl Requested {
     /// Resolve the flags into one strategy, or a usage error naming the fix.
-    pub fn check(args: &Args) -> Result<Self> {
-        Strategy::resolve(args).map(Self)
+    pub fn check(args: &Args, globals: &GlobalOpts) -> Result<Self> {
+        Strategy::resolve(args, globals).map(Self)
     }
 }
 
@@ -295,33 +425,159 @@ pub async fn run(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    // Before the merge request: an unknown or ambiguous id is refused with nothing recorded.
-    let strategy = strategy.expand(&api, &found.slug).await?;
-    if let Strategy::ManuallyMerged(commit) = &strategy {
-        rt.trace(&format!("merge_commit_id {commit}"));
-    }
-
-    // Said before the request, because the server's refusal for a draft is technically correct
-    // and completely unhelpful ("Not mergeable") when the cause is a `WIP:` prefix the user
-    // forgot about. Not for a manual merge: Gitea skips every check on that path, the draft
-    // one included, so there is no refusal to explain.
-    if found.pr.draft && matches!(strategy, Strategy::Merge { .. }) {
-        support::note(
-            rt.term(),
-            &format!(
-                "#{} is a draft ({:?}). Mark it ready with `gea pr ready` before merging.",
-                found.pr.number, found.pr.title
-            ),
-        );
-    }
-
-    let body = merge_body(&strategy);
-    api.repo()
-        .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
-        .await?;
-
     let number = found.pr.number;
-    match &strategy {
+    // Before the merge request: an unknown or ambiguous id, or a head that moved, is refused
+    // with nothing recorded.
+    let mut strategy = strategy.expand(&api, &found.slug, &found.pr).await?;
+    match &mut strategy {
+        Strategy::CancelAuto => {
+            cancel_auto(&api, &found, rt.host()).await?;
+            support::note(rt.term(), &format!("Cancelled the automatic merge of #{number}"));
+            return Ok(());
+        }
+        Strategy::ManuallyMerged(commit) => rt.trace(&format!("merge_commit_id {commit}")),
+        Strategy::Merge { style, message, .. } => {
+            // Said before the request, because the server's refusal for a draft is technically
+            // correct and completely unhelpful ("Not mergeable") when the cause is a `WIP:`
+            // prefix the user forgot about. Not for a manual merge: Gitea skips every check on
+            // that path, the draft one included, so there is no refusal to explain. With `-e`
+            // it is a refusal instead: the editor would cover the note, and the message
+            // written in it would be for a merge the server refuses.
+            if found.pr.draft && args.body.editor {
+                return Err(Error::new(ErrorKind::StateConflict {
+                    resource: Some(format!("pull request #{number}")),
+                    state: Some("a draft".to_owned()),
+                    server_message: format!(
+                        "Gitea will not merge a draft; mark it ready with `{}`, then run the \
+                         merge again",
+                        found.command(rt.host(), &format!("pr ready {number}"))
+                    ),
+                }));
+            }
+            if found.pr.draft {
+                support::note(
+                    rt.term(),
+                    &format!(
+                        "#{number} is a draft ({:?}). Mark it ready with `{}` before merging.",
+                        found.pr.title,
+                        found.command(rt.host(), &format!("pr ready {number}"))
+                    ),
+                );
+            }
+            *message = read_message(rt, args, &found.pr, style)?;
+        }
+    }
+    if let Some(body) = merge_body(&strategy) {
+        api.repo()
+            .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
+            .await?;
+    }
+    report(rt, &found, &strategy);
+    Ok(())
+}
+
+/// `DELETE /repos/{owner}/{repo}/pulls/{index}/merge`.
+///
+/// The pull request was just read, so a 404 here means nothing was scheduled. The classifier
+/// would call it a missing repository (a bare 404 under `/repos/{owner}/{repo}` is one), so it is
+/// said as what it is: the pull request is not in the state the command needs, exit 1.
+async fn cancel_auto(api: &gitea_client::Api, found: &common::Found, host: &HostKey) -> Result<()> {
+    let number = found.pr.number;
+    match api
+        .repo()
+        .cancel_scheduled_auto_merge(&found.slug.owner, &found.slug.name, found.index())
+        .await
+    {
+        Err(e) if support::resolve::is_missing(&e) => Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(format!("pull request {number}")),
+            state: Some("not scheduled to merge".to_owned()),
+            server_message: format!("no automatic merge is scheduled for #{number}"),
+        })
+        .with_hint(format!(
+            "`{}` schedules one",
+            found.command(host, &format!("pr merge {number} --auto"))
+        ))),
+        other => other,
+    }
+}
+
+/// `--subject` and the merge commit's body from `-b`, `-F` or `-e`. The editor opens on the
+/// subject Gitea would write by default for this style (or `--subject`), and its first line
+/// becomes the subject.
+fn read_message(
+    rt: &Runtime,
+    args: &Args,
+    pr: &PullRequest,
+    style: &MergeStyle,
+) -> Result<Message> {
+    let seed = match &args.subject {
+        Some(subject) => subject.clone(),
+        None => default_subject(pr, style),
+    };
+    let read = args.body.resolve(rt, &support::editor_seed(&seed, ""))?;
+    if args.body.editor {
+        return edited_message(read, args.subject.as_ref(), &seed);
+    }
+    Ok(message_from(read, args.subject.as_ref()))
+}
+
+/// What `-e` left in the buffer, opened on `seed`. Emptied, it cancels the merge: that is how an
+/// editor says "never mind". A first line left as gea's default seed (no `--subject` typed)
+/// sends no subject, so Gitea writes its own, a repository's merge message template included,
+/// which the seed cannot reproduce.
+fn edited_message(
+    read: support::TitleBody,
+    subject: Option<&String>,
+    seed: &str,
+) -> Result<Message> {
+    if read.title.is_none() && read.body.as_deref().is_none_or(|b| b.trim().is_empty()) {
+        return Err(Error::new(ErrorKind::Cancelled));
+    }
+    let untouched = subject.is_none() && read.title.as_deref().map(str::trim) == Some(seed.trim());
+    let message = message_from(read, subject);
+    Ok(if untouched { Message { subject: None, ..message } } else { message })
+}
+
+/// The editor's first line is the subject, over `--subject`; `-b` and `-F` give a body only.
+fn message_from(read: support::TitleBody, subject: Option<&String>) -> Message {
+    Message { subject: read.title.or_else(|| subject.cloned()), body: read.body }
+}
+
+/// The subject Gitea writes when none is given and the repository has no merge message
+/// template: `<title> (#N)` for a squash, and its `Merge pull request` line for every other
+/// style. A fork's head is named as Gitea's `GetDefaultMergeMessage` names it: by the head
+/// repository's full name, `owner/repo:branch` (`HeadRepo.FullName()`, not the head user's
+/// login), and `<deleted>:branch` once that repository is gone, which the API shows as a head
+/// with no repository and a `repo_id` of -1.
+fn default_subject(pr: &PullRequest, style: &MergeStyle) -> String {
+    let branch = |side: Option<&gitea_model::PrBranchInfo>| {
+        side.map_or_else(String::new, |b| b.r#ref.clone())
+    };
+    if *style == MergeStyle::Squash {
+        return format!("{} (#{})", pr.title, pr.number);
+    }
+    let repo = |side: Option<&gitea_model::PrBranchInfo>| {
+        side.and_then(|b| b.repo.as_ref()).map(|r| r.full_name.clone()).filter(|n| !n.is_empty())
+    };
+    let head = match (repo(pr.head.as_ref()), repo(pr.base.as_ref())) {
+        (Some(head), Some(base)) if head != base => format!("{head}:{}", branch(pr.head.as_ref())),
+        (None, _) if pr.head.as_ref().is_some_and(|h| h.repo_id == -1) => {
+            format!("<deleted>:{}", branch(pr.head.as_ref()))
+        }
+        _ => branch(pr.head.as_ref()),
+    };
+    format!(
+        "Merge pull request '{}' (#{}) from {head} into {}",
+        pr.title,
+        pr.number,
+        branch(pr.base.as_ref())
+    )
+}
+
+/// What happened, on stderr; and after a merge with `-d`, the local branch tidied too.
+fn report(rt: &Runtime, found: &common::Found, strategy: &Strategy) {
+    let number = found.pr.number;
+    match strategy {
         Strategy::Merge { style, when: When::ChecksPass, .. } => support::note(
             rt.term(),
             &format!("#{number} will be merged with {style} once its checks pass"),
@@ -330,14 +586,15 @@ pub async fn run(
             support::note(rt.term(), &format!("Merged #{number} with {style}"));
             if *delete_head {
                 let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten();
-                prune_local(rt.git(), rt.term(), &found, remote.as_deref());
+                prune_local(rt.git(), rt.term(), found, remote.as_deref());
             }
         }
         Strategy::ManuallyMerged(commit) => {
             support::note(rt.term(), &format!("Marked #{number} as merged by {commit}"));
         }
+        // Said by `run`, which returns before the merge request.
+        Strategy::CancelAuto => {}
     }
-    Ok(())
 }
 
 /// `-s`, or whichever alias was given, or `merge`.
@@ -361,93 +618,9 @@ pub(crate) fn style_of(args: &Args) -> MergeStyle {
     .unwrap_or_default()
 }
 
-/// After a merge with `-d`, tidy up locally too.
-///
-/// Best-effort: the branch is already gone on the server, and failing the command because a
-/// local checkout could not be switched away from would be reporting a failure for something
-/// that succeeded. An AGit pull request has no head branch at all, so there is nothing to do.
-///
-/// The local branch is force-deleted (`-D`, since a squash or rebase leaves it "unmerged" as far
-/// as git can tell) only when its tip is the pull request's head commit or an ancestor of it —
-/// that is, when everything on it reached the server. The head commit is fetched from `remote`
-/// (as `refs/pull/<n>/head`) when this clone does not have it. Commits made locally and never
-/// pushed keep the branch, with a warning; so does a head commit that cannot be had to compare
-/// against, with a warning that says so instead. Nothing is switched or deleted in either case.
-fn prune_local(git: &dyn GitCtx, term: &Term, found: &common::Found, remote: Option<&str>) {
-    let pr = &found.pr;
-    // Only a head branch in this repository has a local namesake worth pruning. For a fork's
-    // pull request (or AGit's, which has no branch), a local branch of the same name — `main`,
-    // say — is somebody else's work that merely shares the name.
-    if !common::head_in_repo(&found.slug, pr) {
-        return;
-    }
-    let Some(head) = pr.head.as_ref() else { return };
-    let branch = head.r#ref.as_str();
-    let local = format!("refs/heads/{branch}");
-    if !git.rev_exists(&local).unwrap_or(false) {
-        return;
-    }
-    // Not a clone of this repository at all (no remote points at it) and without the head
-    // commit: there is nothing to compare against, and the same-named branch here is most likely
-    // unrelated. Leave it, and say nothing — advising `git branch -D` would be advising a guess.
-    if remote.is_none() && !head_commit_available(git, pr, None) {
-        return;
-    }
-    if !head_commit_available(git, pr, remote) {
-        support::warn(&format!(
-            "warning: kept local branch {branch}: could not fetch the pull request's head commit \
-             to check it against; delete it with `git branch -D {branch}` if nothing on it is \
-             unpushed"
-        ));
-        return;
-    }
-    if !git.is_ancestor(&local, &head.sha).unwrap_or(false) {
-        support::warn(&format!(
-            "warning: kept local branch {branch}: it has commits that are not in the merged pull \
-             request; delete it with `git branch -D {branch}` once they are safe"
-        ));
-        return;
-    }
-
-    if git.current_branch().ok().flatten().as_deref() == Some(branch) {
-        // Switching away first, because git refuses to delete the branch you are on — and the base
-        // branch is where the user wants to be after a merge anyway.
-        let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
-        let switched =
-            !base.is_empty() && git.try_checkout(&Checkout::Rev(base.clone())).unwrap_or(false);
-        if switched {
-            support::note(term, &format!("switched to {base}"));
-        } else {
-            support::note(
-                term,
-                &format!("you are on {branch}, which was merged; switch away to delete it locally"),
-            );
-            return;
-        }
-    }
-    if git.delete_branch(branch, true).unwrap_or(false) {
-        support::note(term, &format!("deleted local branch {branch}"));
-    }
-}
-
-/// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
-/// it is not. `<sha>^{commit}` rather than the bare id, because `rev-parse --verify` accepts any
-/// well-formed full id without looking for the object.
-fn head_commit_available(git: &dyn GitCtx, pr: &PullRequest, remote: Option<&str>) -> bool {
-    let Some(sha) = pr.head.as_ref().map(|h| h.sha.as_str()).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let present = || git.rev_exists(&format!("{sha}^{{commit}}")).unwrap_or(false);
-    if present() {
-        return true;
-    }
-    let Some(remote) = remote else { return false };
-    let pull_ref = format!("refs/pull/{}/head", pr.number.get());
-    git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref).quiet()).is_ok() && present()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::cleanup::head_commit_available;
     use std::sync::Arc;
 
     use gitea_core::ErrorKind;
@@ -596,15 +769,18 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    /// `Strategy::resolve` then, for a full `--commit`, the expansion that needs no request.
+    /// `Strategy::resolve` then, for a full `--commit` or `--match-head-commit`, the expansion
+    /// that needs no request.
     fn resolved(a: &Args) -> Strategy {
-        match Strategy::resolve(a).expect("valid") {
-            Strategy::Merge { style, when, message, delete_head } => {
-                Strategy::Merge { style, when, message, delete_head }
+        let full = |typed: AbbrevSha| -> CommitSha {
+            typed.as_str().parse().expect("tests pass a full id here")
+        };
+        match Strategy::resolve(a, &GlobalOpts::default()).expect("valid") {
+            Strategy::Merge { style, when, message, delete_head, admin, head } => {
+                Strategy::Merge { style, when, message, delete_head, admin, head: head.map(full) }
             }
-            Strategy::ManuallyMerged(typed) => {
-                Strategy::ManuallyMerged(typed.as_str().parse().expect("tests pass a full id here"))
-            }
+            Strategy::ManuallyMerged(typed) => Strategy::ManuallyMerged(full(typed)),
+            Strategy::CancelAuto => Strategy::CancelAuto,
         }
     }
 
@@ -623,7 +799,7 @@ mod tests {
         ));
         testing::api_at(testing::EXAMPLE, t.clone())
             .repo()
-            .merge_pull_request("them", "proj", 7, &merge_body(&strategy))
+            .merge_pull_request("them", "proj", 7, &merge_body(&strategy).expect("a merge"))
             .await
             .expect("the canned merge succeeds");
         let sent = testing::body(&t, "POST", "/api/v1/repos/them/proj/pulls/7/merge");
@@ -635,7 +811,8 @@ mod tests {
     #[test]
     fn manually_merged_without_commit_is_a_usage_error_and_sends_nothing() {
         let err =
-            Strategy::resolve(&args(&["gea", "-s", "manually-merged"])).expect_err("no commit");
+            Strategy::resolve(&args(&["gea", "-s", "manually-merged"]), &GlobalOpts::default())
+                .expect_err("no commit");
         assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--commit")), "{err:?}");
         assert_eq!(err.exit_code(), 2);
     }
@@ -649,11 +826,38 @@ mod tests {
             &["gea", "-s", "rebase", "--commit", SHA][..],
             &["gea", "--commit", SHA][..],
         ] {
-            let err = Strategy::resolve(&args(words)).expect_err("a commit with no manual merge");
+            let err = Strategy::resolve(&args(words), &GlobalOpts::default())
+                .expect_err("a commit with no manual merge");
             assert!(
                 matches!(err.kind(), ErrorKind::Usage(m) if m.contains("manually-merged")),
                 "{words:?}: {err:?}"
             );
+        }
+    }
+
+    /// Bug this prevents: `-s rebase -e` opening an editor for a message the server then drops
+    /// without a word, since a rebase or a fast-forward writes no merge commit.
+    #[test]
+    fn a_message_with_a_style_that_writes_no_merge_commit_is_a_usage_error() {
+        for words in [
+            &["gea", "-s", "rebase", "--subject", "x"][..],
+            &["gea", "-s", "rebase", "-e"][..],
+            &["gea", "-s", "fast-forward-only", "-b", "why"][..],
+        ] {
+            let err = Strategy::resolve(&args(words), &GlobalOpts::default())
+                .expect_err("no merge commit");
+            assert!(
+                matches!(err.kind(), ErrorKind::Usage(m) if m.contains("no merge commit")),
+                "{words:?}: {err:?}"
+            );
+        }
+        for words in [
+            &["gea", "-s", "rebase-merge", "--subject", "x"][..],
+            &["gea", "--squash", "-b", "why"][..],
+            &["gea", "-s", "rebase"][..],
+        ] {
+            Strategy::resolve(&args(words), &GlobalOpts::default())
+                .unwrap_or_else(|e| panic!("{words:?}: {e:?}"));
         }
     }
 
@@ -682,17 +886,22 @@ mod tests {
     /// before the auto-merge schedule is ever consulted.
     #[test]
     fn auto_with_a_manual_merge_is_refused() {
-        let err =
-            Strategy::resolve(&args(&["gea", "-s", "manually-merged", "--commit", SHA, "--auto"]))
-                .expect_err("nothing to wait for");
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "--auto"]),
+            &GlobalOpts::default(),
+        )
+        .expect_err("nothing to wait for");
         assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--auto")), "{err:?}");
         assert_eq!(
-            Strategy::resolve(&args(&["gea", "--squash", "--auto"])).expect("a scheduled squash"),
+            Strategy::resolve(&args(&["gea", "--squash", "--auto"]), &GlobalOpts::default())
+                .expect("a scheduled squash"),
             Strategy::Merge {
                 style: MergeStyle::Squash,
                 when: When::ChecksPass,
                 message: Message::default(),
                 delete_head: false,
+                admin: false,
+                head: None,
             }
         );
     }
@@ -724,15 +933,10 @@ mod tests {
     #[test]
     fn a_message_with_a_manual_merge_is_refused() {
         for flag in ["--subject", "--body"] {
-            let err = Strategy::resolve(&args(&[
-                "gea",
-                "-s",
-                "manually-merged",
-                "--commit",
-                SHA,
-                flag,
-                "x",
-            ]))
+            let err = Strategy::resolve(
+                &args(&["gea", "-s", "manually-merged", "--commit", SHA, flag, "x"]),
+                &GlobalOpts::default(),
+            )
             .expect_err("no merge commit to write it on");
             assert!(
                 matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--subject")),
@@ -747,8 +951,8 @@ mod tests {
         let t = Arc::new(testing::on(testing::transport(), "GET", COMMIT_ROUTE, reply));
         let api = testing::api_at(testing::EXAMPLE, t.clone());
         let a = args(&["gea", "-s", "manually-merged", "--commit", "0123456"]);
-        let strategy = Strategy::resolve(&a).expect("valid");
-        (strategy.expand(&api, &RepoSlug::new("them", "proj")).await, t)
+        let strategy = Strategy::resolve(&a, &GlobalOpts::default()).expect("valid");
+        (strategy.expand(&api, &RepoSlug::new("them", "proj"), &PullRequest::default()).await, t)
     }
 
     /// Bug this prevents: sending an abbreviated `merge_commit_id`, which Gitea up to 1.26
@@ -775,7 +979,10 @@ mod tests {
         let api = testing::api_at(testing::EXAMPLE, t.clone());
         let a = args(&["gea", "-s", "manually-merged", "--commit", SHA]);
         let slug = RepoSlug::new("them", "proj");
-        let expanded = Strategy::resolve(&a).expect("valid").expand(&api, &slug).await;
+        let expanded = Strategy::resolve(&a, &GlobalOpts::default())
+            .expect("valid")
+            .expand(&api, &slug, &PullRequest::default())
+            .await;
         assert_eq!(
             expanded.expect("resolved"),
             Strategy::ManuallyMerged(full.parse().expect("64"))
@@ -816,14 +1023,39 @@ mod tests {
     /// way, they are closed. Refused before any request, naming how to do it by hand.
     #[test]
     fn delete_branch_with_a_manual_merge_is_refused() {
-        let err =
-            Strategy::resolve(&args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]))
-                .expect_err("no deletion on the manual path");
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]),
+            &GlobalOpts::default(),
+        )
+        .expect_err("no deletion on the manual path");
         assert_eq!(err.exit_code(), 2);
         let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
-        assert!(m.contains("git push origin --delete"), "{m}");
+        assert!(m.contains("`git push origin --delete BRANCH`"), "{m}");
+        crate::cmd::support::testing::assert_pasteable(m);
+        // The `gea api` alternative reaches the repository the merge was asked about.
+        let typed = GlobalOpts {
+            host: Some("work".to_owned()),
+            repo: Some(gitea_core::types::RepoRef {
+                host: None,
+                slug: gitea_core::types::RepoSlug::new("o", "r"),
+            }),
+            ..GlobalOpts::default()
+        };
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "-d"]),
+            &typed,
+        )
+        .expect_err("no deletion on the manual path");
+        let ErrorKind::Usage(m) = err.kind() else { panic!("{err:?}") };
+        assert!(
+            m.contains(
+                "`gea api -X DELETE 'repos/{owner}/{repo}/branches/BRANCH' --host work -R o/r`"
+            ),
+            "{m}"
+        );
         let Strategy::Merge { delete_head, .. } =
-            Strategy::resolve(&args(&["gea", "--squash", "-d"])).expect("a real merge")
+            Strategy::resolve(&args(&["gea", "--squash", "-d"]), &GlobalOpts::default())
+                .expect("a real merge")
         else {
             panic!("a real merge")
         };
@@ -906,7 +1138,10 @@ mod tests {
         );
         assert!(!deleted(&git), "not verified, so kept: {:?}", git.command_lines());
 
-        assert!(!head_commit_available(&git, &merged_pr().pr, None), "no remote to fetch from");
+        assert!(
+            !head_commit_available(&git, &merged_pr().pr, None).unwrap(),
+            "no remote to fetch from"
+        );
     }
 
     /// Bug this prevents: `pr merge -d` on a fork's pull request force-deleting the local branch
@@ -934,19 +1169,270 @@ mod tests {
         let api = testing::api_at(testing::EXAMPLE, t);
         let a = args(&["gea", "-s", "manually-merged", "--commit", SHA]);
         let slug = RepoSlug::new("them", "proj");
-        let err = Strategy::resolve(&a).expect("valid").expand(&api, &slug).await.expect_err("500");
+        let err = Strategy::resolve(&a, &GlobalOpts::default())
+            .expect("valid")
+            .expand(&api, &slug, &PullRequest::default())
+            .await
+            .expect_err("500");
         assert!(!matches!(err.kind(), ErrorKind::Usage(_)), "{err:?}");
         assert_eq!(err.exit_code(), 7);
     }
 
     /// Bug this prevents: in a checkout that is not a clone of this repository, `pr merge -d`
     /// warning about a same-named local branch and suggesting `git branch -D` for it. With no
-    /// remote and no head commit there is nothing to judge by, so nothing is said or done.
+    /// remote and no head commit there is nothing to judge by: it is left, and only said to be
+    /// unchecked.
     #[test]
     fn outside_a_clone_of_the_repository_the_branch_is_left_quietly() {
         let git = gitea_core::context::git::FakeGit::repo().with_rev("refs/heads/topic");
         prune_local(&git, &testing::term(), &merged_pr(), None);
         assert!(!deleted(&git), "{:?}", git.command_lines());
         assert!(git.action_starting_with(&["fetch"]).is_none(), "{:?}", git.command_lines());
+    }
+
+    // ------------------------------------------------- --admin, --match-head-commit, --disable-auto
+
+    const HEAD: &str = "abc0000000000000000000000000000000000000";
+
+    /// `GET` of #5 in `o/r`, whose head is [`HEAD`], and its merge routes.
+    fn serving_pr() -> Arc<FakeTransport> {
+        let pr = format!(
+            r#"{{"id":50,"number":5,"title":"Add the thing","state":"open","html_url":"https://forge.test/o/r/pulls/5","head":{{"ref":"feature","sha":"{HEAD}"}},"base":{{"ref":"main","sha":"def"}}}}"#
+        );
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(fake, "POST", "/api/v1/repos/o/r/pulls/5/merge", testing::empty());
+        Arc::new(testing::on(fake, "DELETE", "/api/v1/repos/o/r/pulls/5/merge", testing::empty()))
+    }
+
+    fn merge_calls(fake: &FakeTransport, method: &str) -> Vec<serde_json::Value> {
+        testing::calls(fake, method, "/api/v1/repos/o/r/pulls/5/merge")
+            .iter()
+            .map(|c| serde_json::from_str(&c.body_str()).unwrap_or(serde_json::Value::Null))
+            .collect()
+    }
+
+    fn run_merge(fake: &Arc<FakeTransport>, flags: &[&str]) -> Result<()> {
+        let mut argv = vec!["pr", "merge", "5", "-R", "o/r"];
+        argv.extend_from_slice(flags);
+        testing::run_argv(&argv, fake.clone(), testing::checkout)
+    }
+
+    /// Bug this prevents: `-e` on a draft opening the editor over the draft note, for a message
+    /// the server then refuses to merge with. Refused first, with no editor and no merge.
+    #[test]
+    fn a_draft_with_the_editor_is_refused_before_it_opens() {
+        let draft = format!(
+            r#"{{"id":50,"number":5,"title":"WIP: thing","state":"open","draft":true,"head":{{"ref":"feature","sha":"{HEAD}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            Canned::json(200, draft),
+        ));
+        let err = run_merge(&fake, &["-e"]).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::StateConflict { .. }), "{err:?}");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("gea pr ready 5 --host "), "{said}");
+        assert!(said.contains(" -R o/r`"), "{said}");
+        assert!(merge_calls(&fake, "POST").is_empty());
+    }
+
+    #[test]
+    fn admin_sends_force_merge() {
+        let fake = serving_pr();
+        run_merge(&fake, &["--squash", "--admin"]).unwrap();
+        let sent = &merge_calls(&fake, "POST")[0];
+        assert_eq!(sent["force_merge"], true, "{sent}");
+        // And without it, nothing: the server's default is not to force.
+        let fake = serving_pr();
+        run_merge(&fake, &["--squash"]).unwrap();
+        assert!(merge_calls(&fake, "POST")[0].get("force_merge").is_none());
+    }
+
+    #[test]
+    fn admin_with_a_manual_merge_is_refused() {
+        let err = Strategy::resolve(
+            &args(&["gea", "-s", "manually-merged", "--commit", SHA, "--admin"]),
+            &GlobalOpts::default(),
+        )
+        .expect_err("nothing to force");
+        assert!(matches!(err.kind(), ErrorKind::Usage(m) if m.contains("--admin")), "{err:?}");
+    }
+
+    /// The head moved since the commit given was reviewed: refused here, with the new head
+    /// named, and no merge request sent.
+    #[test]
+    fn match_head_commit_mismatch_is_refused_before_the_merge_request() {
+        let fake = serving_pr();
+        let err = run_merge(&fake, &["--match-head-commit", "1234567"]).expect_err("moved");
+        assert!(matches!(err.kind(), ErrorKind::StateConflict { .. }), "{err:?}");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("abc0000") && said.contains("1234567"), "{said}");
+        assert!(merge_calls(&fake, "POST").is_empty(), "nothing merged");
+    }
+
+    /// An abbreviation of the head is sent as the full id, which the server checks again.
+    #[test]
+    fn match_head_commit_is_sent_full() {
+        let fake = serving_pr();
+        run_merge(&fake, &["--match-head-commit", "abc0000"]).unwrap();
+        assert_eq!(merge_calls(&fake, "POST")[0]["head_commit_id"], HEAD);
+    }
+
+    #[test]
+    fn disable_auto_sends_delete_merge_and_nothing_else() {
+        let fake = serving_pr();
+        run_merge(&fake, &["--disable-auto"]).unwrap();
+        assert_eq!(merge_calls(&fake, "DELETE").len(), 1);
+        assert!(merge_calls(&fake, "POST").is_empty(), "cancelling merges nothing");
+    }
+
+    #[test]
+    fn disable_auto_with_nothing_scheduled_says_so() {
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/5",
+            Canned::json(200, r#"{"number":5,"title":"t","state":"open"}"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/pulls/5/merge",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        ));
+        let err = run_merge(&fake, &["--disable-auto"]).expect_err("nothing scheduled");
+        assert!(matches!(err.kind(), ErrorKind::StateConflict { .. }), "{err:?}");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("no automatic merge is scheduled for #5"), "{said}");
+        assert!(said.contains("--auto"), "{said}");
+    }
+
+    #[test]
+    fn disable_auto_refuses_merge_flags() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        for flag in [&["--squash"][..], &["--auto"], &["-d"], &["--admin"], &["-b", "x"]] {
+            let mut argv = vec!["gea", "--disable-auto"];
+            argv.extend_from_slice(flag);
+            assert!(<Harness as clap::Parser>::try_parse_from(&argv).is_err(), "{flag:?}");
+        }
+    }
+
+    /// `-F` reads the merge commit's body from a file (and `-`, through the same `BodyOpts`, from
+    /// a pipe).
+    #[test]
+    fn body_file_is_the_merge_commit_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("msg.txt");
+        std::fs::write(&file, "the long story\n").unwrap();
+        let fake = serving_pr();
+        let path = file.to_string_lossy().into_owned();
+        run_merge(&fake, &["--squash", "--subject", "Squashed", "-F", &path]).unwrap();
+        let sent = &merge_calls(&fake, "POST")[0];
+        assert_eq!(sent["merge_message_field"], "the long story\n", "{sent}");
+        assert_eq!(sent["merge_title_field"], "Squashed");
+    }
+
+    /// `-e`: the editor's first line is the subject, the rest the body; with no editor line, an
+    /// explicit `--subject` stands. The editor opens on Gitea's default subject for the style.
+    #[test]
+    fn editor_first_line_is_the_title() {
+        let edited = support::split_editor_text("Merge it\n\nall of it\n");
+        let message = message_from(edited, Some(&"ignored".to_owned()));
+        assert_eq!(message.subject.as_deref(), Some("Merge it"));
+        assert_eq!(message.body.as_deref(), Some("all of it"));
+        let given = support::TitleBody { title: None, body: Some("body".to_owned()) };
+        assert_eq!(message_from(given, Some(&"s".to_owned())).subject.as_deref(), Some("s"));
+
+        let pr = PullRequest {
+            number: gitea_core::types::ids::IssueIndex::new(5),
+            title: "Add it".to_owned(),
+            head: Some(gitea_model::PrBranchInfo {
+                r#ref: "feat".to_owned(),
+                ..Default::default()
+            }),
+            base: Some(gitea_model::PrBranchInfo {
+                r#ref: "main".to_owned(),
+                ..Default::default()
+            }),
+            ..PullRequest::default()
+        };
+        assert_eq!(default_subject(&pr, &MergeStyle::Squash), "Add it (#5)");
+        assert_eq!(
+            default_subject(&pr, &MergeStyle::Merge),
+            "Merge pull request 'Add it' (#5) from feat into main"
+        );
+        // From a fork, Gitea names the head as `owner/repo:branch`.
+        let repo = |full: &str| {
+            Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
+        };
+        let mut fork = pr.clone();
+        fork.head.as_mut().unwrap().repo = repo("alice/r");
+        fork.base.as_mut().unwrap().repo = repo("o/r");
+        assert_eq!(
+            default_subject(&fork, &MergeStyle::Merge),
+            "Merge pull request 'Add it' (#5) from alice/r:feat into main"
+        );
+        // A fork deleted since: the API gives its head no repository and a repo_id of -1, and
+        // Gitea's message says `<deleted>:branch`.
+        let mut gone = fork.clone();
+        let head = gone.head.as_mut().unwrap();
+        (head.repo, head.repo_id) = (None, -1);
+        assert_eq!(
+            default_subject(&gone, &MergeStyle::Merge),
+            "Merge pull request 'Add it' (#5) from <deleted>:feat into main"
+        );
+    }
+
+    /// Bug this prevents: `pr merge -e` with the buffer emptied merging anyway; an empty buffer
+    /// is how an editor says "never mind". And a seed left as it was sent as the subject,
+    /// overriding a repository's merge message template: left unchanged, no subject is sent and
+    /// Gitea's own default applies.
+    #[test]
+    fn an_emptied_editor_cancels_and_an_untouched_seed_sends_no_subject() {
+        let seed = "Merge pull request 'Add it' (#5) from feat into main";
+        let empty = support::split_editor_text("");
+        let e = edited_message(empty, None, seed).expect_err("cancelled");
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "{e:?}");
+        let untouched = support::split_editor_text(&format!("{seed}\n"));
+        let m = edited_message(untouched, None, seed).unwrap();
+        assert_eq!((m.subject, m.body), (None, None));
+        let with_body = support::split_editor_text(&format!("{seed}\n\nwhy\n"));
+        let m = edited_message(with_body, None, seed).unwrap();
+        assert_eq!((m.subject, m.body.as_deref()), (None, Some("why")));
+        // A `--subject` the user typed is theirs: sent as it is.
+        let typed = support::split_editor_text("Mine\n");
+        let m = edited_message(typed, Some(&"Mine".to_owned()), "Mine").unwrap();
+        assert_eq!(m.subject.as_deref(), Some("Mine"));
+        let changed = support::split_editor_text("Other\n");
+        assert_eq!(edited_message(changed, None, seed).unwrap().subject.as_deref(), Some("Other"));
+    }
+
+    /// The head could not be read: `--match-head-commit` is refused saying so, with no
+    /// `--match-head-commit unknown` to paste.
+    #[test]
+    fn an_unreadable_head_refuses_match_head_commit_without_a_retry() {
+        let pr = PullRequest {
+            number: gitea_core::types::ids::IssueIndex::new(5),
+            ..PullRequest::default()
+        };
+        let typed: AbbrevSha = "abc1234".parse().unwrap();
+        let e = still_the_head(&pr, &typed).expect_err("unknown head");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("could not be read"), "{said}");
+        assert!(
+            !said.contains("--match-head-commit unknown") && !said.contains("unknown"),
+            "{said}"
+        );
     }
 }

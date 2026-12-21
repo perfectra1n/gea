@@ -27,6 +27,12 @@ Options:
   -B, --base <BRANCH>
           Retarget the pull request at this branch
 
+      --maintainer-edit
+          Let the base repository's maintainers push to the head branch
+
+      --no-maintainer-edit
+          Do not let the base repository's maintainers push to the head branch
+
       --add-label <NAME>
           Add a label by name. Repeatable
 
@@ -38,6 +44,12 @@ Options:
 
       --remove-assignee <USER>
           Remove an assignee. Repeatable; `@me` is you
+
+      --add-reviewer <USER|ORG/TEAM>
+          Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
+
+      --remove-reviewer <USER|ORG/TEAM>
+          Withdraw a review request from a user or an ORG/TEAM team. Repeatable; `@me` is you
 
   -m, --milestone <TITLE>
           Milestone, by title. An empty value clears it

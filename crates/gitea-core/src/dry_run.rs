@@ -527,6 +527,8 @@ const READ_FORMS: &[ReadForm] = &[
         sub: "rev-parse",
         flags: &[
             "--git-dir",
+            "--absolute-git-dir",
+            "--git-common-dir",
             "--show-toplevel",
             "--is-inside-work-tree",
             "--verify",
@@ -626,6 +628,8 @@ const READ_FORMS: &[ReadForm] = &[
             "--first-parent",
             "--max-count=",
             "--left-right",
+            "--parents",
+            "--format=",
         ],
         positionals: Positionals::Any,
     },
@@ -729,6 +733,15 @@ pub fn git_reads_only(argv: &[OsString]) -> bool {
 }
 
 fn form_allows(form: &ReadForm, args: &[String]) -> bool {
+    // `--` ends the options: what follows is paths, which only a form taking any positionals
+    // reads, and which are never options however they are spelled.
+    let (args, after) = match args.iter().position(|a| a == "--") {
+        Some(i) => (&args[..i], Some(&args[i + 1..])),
+        None => (args, None),
+    };
+    if after.is_some() && !matches!(form.positionals, Positionals::Any) {
+        return false;
+    }
     let (flags, positionals): (Vec<&String>, Vec<&String>) =
         args.iter().partition(|a| a.starts_with('-') && a.len() > 1);
     let flag_ok = |a: &str| {
@@ -1134,8 +1147,13 @@ mod tests {
             &["fetch", "https://h/o/r.git", "main"],
             &["worktree", "list"],
             &["status", "--porcelain"],
+            &["rev-parse", "--absolute-git-dir"],
+            &["-C", "/r", "rev-parse", "--git-common-dir"],
             &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
             &["merge-base", "--is-ancestor", "a", "b"],
+            // What `pr backport` reads to find the commits a pull request landed.
+            &["rev-list", "--parents", "--max-count=1", "m"],
+            &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],
             &["rev-parse", "--verify", "--quiet", "abc^{commit}"],
             &["config", "--get-regexp", "remote\\..*\\.url"],
             &["remote", "get-url", "origin"],
@@ -1147,6 +1165,11 @@ mod tests {
             // How `GitCli` carries `--insecure-skip-tls-verify`'s trusted roots, should they ever
             // reach an argv: git's own options, skipped before the subcommand is classified.
             &["-c", "http.https://h/.sslVerify=false", "fetch", "origin", "main"],
+            // `--` ends the options: every word before it a revision, after it a path.
+            &["rev-list", "--max-count=1", "a..b", "--"],
+            &["log", "--reverse", "--no-merges", "--pretty=format:%s", "a..b", "--"],
+            &["diff", "--cached", "--quiet", "HEAD", "--"],
+            &["diff", "--name-only", "HEAD", "--", "--output=x"],
         ];
         let writes: &[&[&str]] = &[
             &["push", "origin", "main"],
@@ -1194,6 +1217,10 @@ mod tests {
             &["worktree", "list", "--frob"],
             &["symbolic-ref", "--delete", "HEAD"],
             &["version", "--build-options", "x"],
+            // A `--` does not make a write a read, nor end a limited form's count.
+            &["checkout", "--no-overwrite-ignore", "main", "--"],
+            &["log", "--output=/tmp/x", "--"],
+            &["symbolic-ref", "HEAD", "--"],
         ];
         for argv in reads {
             assert!(git_reads_only(&os(argv)), "{argv:?} reads");

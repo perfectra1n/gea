@@ -111,6 +111,7 @@ const DRY_RUN_REFUSED_FLAGS: &[Flag] = &[
         why: "a follow streams for as long as the run lasts, which a preview does not",
         elsewhere: &[],
     },
+    IN_EDITOR,
 ];
 
 /// `--select`, refused by a dry run and by `--no-input` alike: it asks which row to act on.
@@ -128,6 +129,21 @@ const EDITOR: Flag = Flag {
     why: "a dry run previews the command as typed",
     elsewhere: &[],
 };
+
+/// `pr review --in-editor`, which writes inline comments on the diff in an editor: refused by a
+/// dry run and by `--no-input`, like [`EDITOR`].
+const IN_EDITOR: Flag = Flag {
+    id: "in_editor",
+    spelled: "--in-editor",
+    why: "a dry run previews the command as typed",
+    elsewhere: &[],
+};
+
+/// The flags that open an editor, which `--no-input` refuses, each with what to pass instead.
+const EDITORS: &[(Flag, &str)] = &[
+    (EDITOR, "pass the text with --body or --body-file instead"),
+    (IN_EDITOR, "pass inline comments with --line or --comments-file instead"),
+];
 
 /// A leaf that only reads, unless one of `writes_with` (clap argument ids) is given.
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +185,8 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("branch protection list"),
     Reads::only("branch protection view"),
     Reads::only("branch view"),
+    // Bare `gea ci [TARGET]` is `gea ci status`.
+    Reads::only("ci"),
     Reads::only("ci logs"),
     Reads::only("ci status"),
     Reads::only("ci watch"),
@@ -223,6 +241,8 @@ pub const READ_ONLY: &[Reads] = &[
     Reads::only("pr diff"),
     Reads::only("pr files"),
     Reads::only("pr list"),
+    Reads::only("pr review list"),
+    Reads::only("pr review view"),
     Reads::only("pr status"),
     Reads::only("pr threads"),
     Reads::only("pr timeline"),
@@ -361,6 +381,7 @@ pub const PAGED: &[&str] = &[
     "org member list",
     "package versions",
     "pr list",
+    "pr review list",
     "pr timeline",
     "release list",
     "reaction list",
@@ -419,11 +440,13 @@ pub fn check(leaf: &str, matches: &ArgMatches, globals: &GlobalOpts) -> Result<(
             )));
         }
     }
-    if globals.no_input && EDITOR.applies_to(leaf, matches) {
-        return Err(usage(
-            "--no-input cannot be combined with --editor; pass the text with --body or \
-             --body-file instead",
-        ));
+    if globals.no_input
+        && let Some((flag, instead)) = EDITORS.iter().find(|(f, _)| f.applies_to(leaf, matches))
+    {
+        return Err(usage(format!(
+            "--no-input cannot be combined with {}; {instead}",
+            flag.spelled
+        )));
     }
     if SELECT.applies_to(leaf, matches) {
         select_conflicts(matches, globals)?;
@@ -463,8 +486,7 @@ mod tests {
 
     #[test]
     fn every_refused_leaf_exists_in_the_tree() {
-        let mut leaves = Vec::new();
-        collect(&crate::cli::command(), String::new(), &mut leaves);
+        let leaves = crate::cli::leaf_paths(&crate::cli::command());
         for refused in DRY_RUN_REFUSED {
             assert!(leaves.iter().any(|l| l == refused.leaf), "{} is not a command", refused.leaf);
         }
@@ -551,22 +573,6 @@ mod tests {
         }
     }
 
-    fn collect(cmd: &clap::Command, path: String, out: &mut Vec<String>) {
-        let mut children = cmd.get_subcommands().peekable();
-        if children.peek().is_none() {
-            out.push(path);
-            return;
-        }
-        for sub in children {
-            let next = if path.is_empty() {
-                sub.get_name().to_owned()
-            } else {
-                format!("{path} {}", sub.get_name())
-            };
-            collect(sub, next, out);
-        }
-    }
-
     #[test]
     fn a_dry_run_refuses_what_it_cannot_withhold_and_names_why() {
         let e = check_argv(&["gea", "config", "set", "editor", "vi", "--dry-run"]).unwrap_err();
@@ -590,6 +596,24 @@ mod tests {
         check_argv(&["gea", "pr", "view", "1", "--dry-run"]).expect("so is a read");
     }
 
+    /// `pr review --in-editor` opens an editor: a dry run cannot preview it and `--no-input`
+    /// cannot allow it, the same as `-e`.
+    #[test]
+    fn in_editor_is_refused_under_dry_run_and_no_input() {
+        let base = ["gea", "pr", "review", "1", "--in-editor", "-c"];
+        let with = |extra: &str| {
+            let mut argv = base.to_vec();
+            argv.push(extra);
+            check_argv(&argv)
+        };
+        let e = with("--dry-run").unwrap_err();
+        assert!(e.to_string().contains("--in-editor"), "{e}");
+        let e = with("--no-input").unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("--in-editor") && e.to_string().contains("--line"), "{e}");
+        check_argv(&base).expect("allowed otherwise");
+    }
+
     /// Bug this prevents: `gea auth export --web --dry-run` being refused for opening a browser
     /// it never opens. A refused flag is keyed by meaning, and every leaf carrying its id either
     /// has that meaning (its help says so) or is listed as meaning something else.
@@ -603,6 +627,7 @@ mod tests {
             ("editor", "the editor"),
             ("select", "Pick one"),
             ("follow", "Follow"),
+            ("in_editor", "your editor"),
         ];
         for flag in DRY_RUN_REFUSED_FLAGS {
             let meaning = MEANINGS.iter().find(|(id, _)| *id == flag.id).map(|(_, m)| *m);

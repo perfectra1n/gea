@@ -5,6 +5,6 @@ expression: out
 CHECK       STATE    AGE  DETAILS
 ci / build  success       /them/proj/actions/runs/6441/jobs/64411
 lint        success       https://ci.example.org/lint
-style       warning       https://ci.example.org/style
+style       skipped       https://ci.example.org/style
 
-3 passed, 0 failed, 0 pending, 0 skipped
+2 passed, 0 failed, 0 pending, 1 skipped

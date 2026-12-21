@@ -59,14 +59,13 @@ use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
-use gitea_core::error::render::command_with;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
 use super::common;
-use crate::args::{StateFilter, UserArg, resolve_users};
+use crate::args::{Principal, StateFilter, UserArg, resolve_users};
 
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, BodyOpts, Emit, usage};
@@ -112,6 +111,10 @@ pub struct Args {
     #[arg(long)]
     pub fill_first: bool,
 
+    /// Take the title from the first commit and the body from every commit's whole message
+    #[arg(long, conflicts_with_all = ["fill", "fill_first"])]
+    pub fill_verbose: bool,
+
     /// Open as a draft. Gitea marks drafts with a `WIP:` title prefix
     #[arg(short = 'd', long)]
     pub draft: bool,
@@ -136,15 +139,18 @@ pub struct Args {
     #[arg(short = 'm', long, value_name = "TITLE")]
     pub milestone: Option<String>,
 
-    /// Request a review. Repeatable; `@me` is you
-    #[arg(short = 'r', long, value_name = "USER")]
-    pub reviewer: Vec<UserArg>,
+    /// Request a review from a user or an ORG/TEAM team. Repeatable; `@me` is you
+    #[arg(short = 'r', long, value_name = "USER|ORG/TEAM")]
+    pub reviewer: Vec<Principal>,
 
     #[command(flatten)]
     pub deadline: meta::DeadlineArg,
 
     #[command(flatten)]
     pub projects: meta::ProjectsArg,
+    /// Do not let the base repository's maintainers push to the head branch
+    #[arg(long, conflicts_with = "agit")]
+    pub no_maintainer_edit: bool,
 
     /// Reuse the title and body saved by a run that failed
     #[arg(long)]
@@ -178,7 +184,11 @@ pub fn validate(args: &Args) -> Result<()> {
         &[
             ("--title", args.title.is_some()),
             ("-b/--body, -F/--body-file or -e/--editor", args.body.given()),
-            ("-f/--fill or --fill-first", args.fill || args.fill_first),
+            (
+                "-f/--fill, --fill-first or --fill-verbose",
+                args.fill || args.fill_first || args.fill_verbose,
+            ),
+            ("--no-maintainer-edit", args.no_maintainer_edit),
             ("-d/--draft", args.draft),
             ("-a/--assignee", !args.assignee.is_empty()),
             ("-l/--label", !args.label.is_empty()),
@@ -188,6 +198,7 @@ pub fn validate(args: &Args) -> Result<()> {
             ("-p/--project", !args.projects.projects.is_empty()),
             ("--recover", args.recover),
             ("--agit", args.agit),
+            ("--remote", args.remote.is_some()),
         ],
     )
 }
@@ -218,7 +229,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // remote-tracking ref can be any amount behind, and every commit it is missing used to
     // end up in the title and body (gea#2). Asked for only when filling, for the same reason
     // the default branch is only asked for when `--base` is missing.
-    let server_base = if args.fill || args.fill_first {
+    let server_base = if args.fill_mode().is_some() {
         api.repo()
             .get_branch(&slug.owner, &slug.name, &base)
             .await?
@@ -237,8 +248,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         return open_compare(rt, &slug, &base, &head_for(rt, args)?);
     }
     let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
-    // The reviewers too (`@me` is a request), so a failed lookup opens no pull request.
-    let reviewers = resolve_users(&api, &args.reviewer).await?;
+    // A team that cannot review here is refused before the editor opens and before anything is
+    // sent, and the users are looked up (`@me` is a request), so a failed lookup opens no pull
+    // request and loses no typed description.
+    super::reviewers::check(&api, &slug, &args.reviewer.iter().collect::<Vec<_>>()).await?;
+    let reviewers = super::reviewers::options(&api, &args.reviewer).await?;
     let draft = Draft::assemble(rt, args, &slug, &base, remote.as_deref(), server_base.as_deref())?;
 
     // Written before anything is sent, so a 422 five lines below cannot destroy an editor
@@ -272,13 +286,39 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     let carried = follow_ups::carried(rt, globals, &slug);
     let mut steps = FollowUps::new(format!("pull request #{} was opened", pr.number), carried);
-    let after = After { boards: &boards, reviewers: &reviewers };
+    let after = After { boards: &boards, reviewers: reviewers.as_ref() };
     let pr = finish(rt, &api, args, &slug, pr, after, &mut steps).await?;
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
     steps.finish()
 }
 
 // -------------------------------------------------------------------------------- title and body
+
+/// Which of the `--fill` flags was given: what the commits on the branch become.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// `-f/--fill`: one commit's message, or several commits' subjects as a list.
+    Subjects,
+    /// `--fill-first`: the first commit's message.
+    First,
+    /// `--fill-verbose`: every commit's whole message.
+    Verbose,
+}
+
+impl Args {
+    /// The `--fill` flavour asked for; clap keeps the three flags apart.
+    fn fill_mode(&self) -> Option<Fill> {
+        if self.fill_verbose {
+            Some(Fill::Verbose)
+        } else if self.fill_first {
+            Some(Fill::First)
+        } else if self.fill {
+            Some(Fill::Subjects)
+        } else {
+            None
+        }
+    }
+}
 
 /// What the pull request will say.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -303,9 +343,9 @@ impl Draft {
     ) -> Result<Self> {
         let mut draft = if args.recover { load(rt, slug)? } else { Self::default() };
 
-        if args.fill || args.fill_first {
+        if let Some(mode) = args.fill_mode() {
             let range = fill_range(rt.git(), base, remote, server_base)?;
-            let filled = fill(rt.git(), args, &range.revs)?;
+            let filled = fill(rt.git(), mode, &range.revs)?;
             // Said out loud, so a fill that swept up commits the branch never had is visible
             // before it becomes a merge commit's title.
             let n = filled.commits;
@@ -384,24 +424,54 @@ fn load(rt: &Runtime, slug: &RepoSlug) -> Result<Draft> {
         .map_err(|e| usage(format!("{} is not a saved draft: {e}", path.display())))
 }
 
-/// `--fill` / `--fill-first`: a title and body from the commits on this branch.
+/// `--fill` / `--fill-first` / `--fill-verbose`: a title and body from the commits on this branch.
 ///
 /// One commit means the title is its subject and the body its message — which is what everybody
 /// means by "just use my commit". Several commits mean the subjects become a list, because gluing
-/// four commit messages together produces something no human would have written.
-fn fill(git: &dyn GitCtx, args: &Args, range: &str) -> Result<Filled> {
-    let subjects = git.commit_subjects(range)?;
-    let commits = subjects.len();
-
-    if args.fill_first || commits == 1 {
-        let first = git.first_commit_message(range)?.ok_or_else(|| empty_range(range))?;
-        return Ok(Filled { draft: Draft { title: first.subject, body: first.body }, commits });
+/// four commit messages together produces something no human would have written — unless that is
+/// what was asked for: `--fill-verbose` keeps every message whole, oldest first, a blank line
+/// between them. Every flavour takes its title from the first commit.
+fn fill(git: &dyn GitCtx, mode: Fill, range: &str) -> Result<Filled> {
+    if mode == Fill::Verbose {
+        let messages = git.commit_messages(range)?;
+        let first = messages.first().ok_or_else(|| empty_range(range))?;
+        let title = first.subject.clone();
+        let body = messages
+            .iter()
+            .map(|m| {
+                if m.body.is_empty() {
+                    m.subject.clone()
+                } else {
+                    format!("{}\n\n{}", m.subject, m.body)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let commits = messages.len();
+        return Ok(Filled { draft: Draft { title, body }, commits });
+    }
+    // Counted and chosen from the same records: the commits with a subject.
+    let records = git.commit_records(range)?;
+    let with_subject: Vec<&gitea_core::context::git::CommitMessage> =
+        records.iter().filter(|m| !m.subject.is_empty()).collect();
+    let commits = with_subject.len();
+    let one = match mode {
+        // The first commit with a subject: an empty-message commit has no title to give.
+        Fill::First => Some(*with_subject.first().ok_or_else(|| empty_range(range))?),
+        _ if commits == 1 => Some(with_subject[0]),
+        _ => None,
+    };
+    if let Some(m) = one {
+        let draft = Draft { title: m.subject.clone(), body: m.body.clone() };
+        return Ok(Filled { draft, commits });
     }
     if commits == 0 {
         return Err(empty_range(range));
     }
-    let body = subjects.iter().map(|s| format!("* {s}")).collect::<Vec<_>>().join("\n") + "\n";
-    Ok(Filled { draft: Draft { title: subjects[0].clone(), body }, commits })
+    let body =
+        with_subject.iter().map(|m| format!("* {}", m.subject)).collect::<Vec<_>>().join("\n")
+            + "\n";
+    Ok(Filled { draft: Draft { title: with_subject[0].subject.clone(), body }, commits })
 }
 
 /// What [`fill`] produced, and from how many commits.
@@ -498,6 +568,8 @@ async fn classic(
         base: Some(base.to_owned()),
         head: Some(head.clone()),
         due_date: args.deadline.due(),
+        // Sent only when asked: the server's default (allowed) is left to the server.
+        allow_maintainer_edit: args.no_maintainer_edit.then_some(false),
         ..CreatePullRequestOption::default()
     };
     // Three read-only lookups that depend on nothing but the command line, so they run at the
@@ -540,45 +612,12 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     support::resolve::current_branch(rt.git(), "-H/--head")
 }
 
-/// Ask `reviewers` (resolved before the create) to review `pr`, a step in `steps`. A separate
-/// endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second call that
-/// makes `-r` work at all. Its retry is a `gea api` call, since no porcelain verb asks for a
-/// review.
-async fn request_reviews(
-    api: &Api,
-    slug: &RepoSlug,
-    pr: &PullRequest,
-    reviewers: &[String],
-    steps: &mut FollowUps,
-) -> Result<()> {
-    if reviewers.is_empty() {
-        return Ok(());
-    }
-    let body = PullReviewRequestOptions {
-        reviewers: Some(reviewers.to_vec()),
-        team_reviewers: Some(Vec::new()),
-    };
-    let n = pr.number;
-    let requested = api
-        .repo()
-        .create_pull_review_requests(&slug.owner, &slug.name, n.get(), &body)
-        .await
-        .map(drop);
-    let host = steps.repo().and_then(|r| r.host.as_deref());
-    let path = format!("repos/{slug}/pulls/{n}/requested_reviewers");
-    let retry = reviewers.iter().fold(command_with("api", &[&path], host, None), |cmd, login| {
-        cmd.flag_value("-f", &format!("reviewers[]={login}"))
-    });
-    let who = reviewers.join(", ");
-    steps.record(format!("ask {who} to review"), retry, requested)?;
-    Ok(())
-}
-
 /// What a create puts in place once the pull request exists, all found before it was opened.
 #[derive(Debug, Clone, Copy)]
 struct After<'a> {
     boards: &'a [meta::Board],
-    reviewers: &'a [String],
+    /// The review request, users and teams, resolved before the create; `None` asks nobody.
+    reviewers: Option<&'a PullReviewRequestOptions>,
 }
 
 /// What the create request could not carry, written once the pull request exists: its
@@ -598,7 +637,8 @@ async fn finish(
     if pr.number.get() == 0 {
         return Ok(pr);
     }
-    request_reviews(api, slug, &pr, reviewers, steps).await?;
+    let ask = super::reviewers::Ask::Request;
+    super::reviewers::step(api, slug, pr.number, ask, reviewers, steps).await?;
     let n = pr.number;
     if !boards.is_empty() {
         match shared::get_issue(api, slug, n).await {
@@ -636,6 +676,17 @@ async fn finish(
 
 // ------------------------------------------------------------------------------------------ AGit
 
+/// The note for flags an AGit push cannot carry: what to run once the pull request exists, its
+/// number standing as `NUMBER` since the server has not given one yet.
+fn agit_leftovers(host: &gitea_core::config::HostKey, slug: &RepoSlug) -> String {
+    let edit =
+        gitea_core::error::render::command("pr edit NUMBER", Some(&host.to_string()), Some(slug));
+    format!(
+        "AGit push options carry only the title and description; apply assignees, labels and \
+         the milestone with `{edit}` once the pull request exists"
+    )
+}
+
 async fn agit(
     rt: &Runtime,
     api: &Api,
@@ -663,11 +714,7 @@ async fn agit(
     if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
         // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
         // and description, and the rest have to be applied afterwards.
-        support::note(
-            rt.term(),
-            "AGit push options carry only the title and description; apply assignees, labels and \
-             the milestone with `gea pr edit` once the pull request exists",
-        );
+        support::note(rt.term(), &agit_leftovers(rt.host(), slug));
     }
 
     // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
@@ -818,6 +865,45 @@ mod tests {
     use gitea_core::ErrorKind;
     use gitea_core::context::git::{FakeGit, GitOutput, agit};
 
+    /// Bug this prevents: `pr create -w --fill-verbose` (or `--no-maintainer-edit`) opening the
+    /// compare page and dropping the flag. Every flag of `pr create` is tried with `-w`, read
+    /// from its own definition so a new flag cannot slip by: only `-B` and `-H`, which the page
+    /// carries, are accepted; every other is refused (by `-w`'s check, or by clap).
+    #[test]
+    fn web_refuses_every_flag_the_compare_page_cannot_carry() {
+        use clap::{CommandFactory, FromArgMatches};
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        let carried = ["web", "base", "head"];
+        let cmd = Harness::command();
+        let mut tried = 0;
+        for arg in cmd.get_arguments() {
+            let id = arg.get_id().as_str();
+            if carried.contains(&id) || arg.is_positional() {
+                continue;
+            }
+            let flag = match (arg.get_long(), arg.get_short()) {
+                (Some(long), _) => format!("--{long}"),
+                (None, Some(short)) => format!("-{short}"),
+                (None, None) => continue,
+            };
+            let mut argv = vec!["gea".to_owned(), "-w".to_owned(), flag.clone()];
+            if arg.get_action().takes_values() {
+                argv.push(if id == "deadline" { "2026-01-01".to_owned() } else { "x".to_owned() });
+            }
+            tried += 1;
+            let Ok(matches) = Harness::command().try_get_matches_from(&argv) else {
+                continue; // refused by clap itself
+            };
+            let parsed = Harness::from_arg_matches(&matches).expect("parsed").args;
+            assert!(validate(&parsed).is_err(), "{flag} with -w was not refused");
+        }
+        assert!(tried > 15, "only {tried} flags tried");
+    }
+
     /// A branch typed on the command line reaches the compare page as it is, `/` and all; one
     /// with a `..` segment would climb out of the page and is refused.
     #[test]
@@ -938,6 +1024,14 @@ mod tests {
 
     /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
     #[test]
+    fn agit_leftovers_say_a_command_that_pastes() {
+        let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
+        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"));
+        assert!(said.contains("`gea pr edit NUMBER --host forge.test -R o/r`"), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
+    #[test]
     fn agit_and_an_explicit_head_are_mutually_exclusive() {
         #[derive(clap::Parser)]
         struct Harness {
@@ -1023,9 +1117,93 @@ mod tests {
             .with_log("aaa/main..HEAD", &stale)
             .with_log(&format!("{SERVER}..HEAD"), &[("fix: the only commit", "the body")]);
         let range = fill_range(&git, "main", Some("aaa"), Some(SERVER)).unwrap();
-        let filled = fill(&git, &fill_args(&[]), &range.revs).unwrap();
+        let filled = fill(&git, fill_args(&[]).fill_mode().unwrap(), &range.revs).unwrap();
         assert_eq!(filled.commits, 1);
         assert_eq!(filled.draft.title, "fix: the only commit");
         assert_eq!(filled.draft.body, "the body");
+    }
+
+    /// Bug this prevents: `--fill` on a branch of an empty-message commit and one real commit
+    /// counted one commit (subjects drop the empty one) and then took the first record, the
+    /// empty one, for the title. Counting and choosing read the same records: the one commit
+    /// with a subject is the title and body.
+    #[test]
+    fn fill_with_one_real_commit_beside_an_empty_one_takes_the_real_one() {
+        let git = FakeGit::repo().with_log("base..HEAD", &[("", ""), ("fix: real", "why")]);
+        let filled = fill(&git, fill_args(&[]).fill_mode().unwrap(), "base..HEAD").unwrap();
+        assert_eq!(filled.commits, 1);
+        assert_eq!((filled.draft.title.as_str(), filled.draft.body.as_str()), ("fix: real", "why"));
+    }
+
+    /// `--fill-first` takes the first commit with a subject: an empty-message commit has no
+    /// title to give. With none that has one, there is nothing to fill from.
+    #[test]
+    fn fill_first_skips_a_commit_with_no_subject() {
+        let git = FakeGit::repo().with_log("base..HEAD", &[("", ""), ("fix: real", "why")]);
+        let filled = fill(&git, Fill::First, "base..HEAD").unwrap();
+        assert_eq!((filled.draft.title.as_str(), filled.draft.body.as_str()), ("fix: real", "why"));
+        let empty = FakeGit::repo().with_log("base..HEAD", &[("", "")]);
+        assert!(fill(&empty, Fill::First, "base..HEAD").is_err(), "nothing to fill from");
+    }
+
+    #[test]
+    fn fill_verbose_body_is_every_commit_message_oldest_first() {
+        let git = FakeGit::repo().with_log(
+            "base..HEAD",
+            &[("feat: one", "why one\nmatters"), ("fix: two", ""), ("docs: three", "words")],
+        );
+        let filled = fill(&git, Fill::Verbose, "base..HEAD").unwrap();
+        assert_eq!(filled.commits, 3);
+        assert_eq!(filled.draft.title, "feat: one");
+        assert_eq!(
+            filled.draft.body,
+            "feat: one\n\nwhy one\nmatters\n\nfix: two\n\ndocs: three\n\nwords"
+        );
+        let none = FakeGit::repo().with_log("base..HEAD", &[]);
+        assert!(fill(&none, Fill::Verbose, "base..HEAD").is_err(), "nothing to fill from");
+    }
+
+    #[test]
+    fn fill_verbose_conflicts_with_the_other_fills() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        for other in ["--fill", "--fill-first"] {
+            let parsed = <Harness as clap::Parser>::try_parse_from(["x", "--fill-verbose", other]);
+            assert!(parsed.is_err(), "--fill-verbose with {other}");
+        }
+    }
+
+    /// E10: the create request carries `allow_maintainer_edit` only when a flag says so, and
+    /// then only `false`; otherwise the server's own default applies.
+    #[test]
+    fn no_maintainer_edit_sends_false_and_default_sends_nothing() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        for (flag, want) in [(None, None), (Some("--no-maintainer-edit"), Some(false))] {
+            let fake = Arc::new(testing::on(
+                testing::transport(),
+                "POST",
+                "/api/v1/repos/o/r/pulls",
+                Canned::json(201, pr),
+            ));
+            let mut argv =
+                vec!["pr", "create", "-R", "o/r", "--title", "t", "-b", "b", "-B", "main"];
+            argv.extend(flag);
+            testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+            let sent = testing::body(&fake, "POST", "/api/v1/repos/o/r/pulls");
+            assert_eq!(
+                sent.get("allow_maintainer_edit").and_then(serde_json::Value::as_bool),
+                want,
+                "{flag:?}: {sent}"
+            );
+        }
     }
 }

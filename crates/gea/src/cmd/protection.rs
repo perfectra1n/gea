@@ -244,6 +244,29 @@ pub fn require<'a, R: Rule>(
 /// organization other than the owner, any team at all when a user owns the repository, or a team
 /// that does not exist. Users are left to the server. No request is made when no team is named.
 pub async fn check_teams(api: &Api, slug: &RepoSlug, principals: &[&Principal]) -> Result<()> {
+    check_teams_for(api, slug, principals, TeamUse::AllowList).await
+}
+
+/// What the teams [`check_teams_for`] checks are named for, in its refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamUse {
+    /// A branch or tag protection's allow-list.
+    AllowList,
+    /// A review request on a pull request.
+    Review,
+}
+
+/// [`check_teams`], for any use a team of the repository's owner can be put to.
+pub async fn check_teams_for(
+    api: &Api,
+    slug: &RepoSlug,
+    principals: &[&Principal],
+    purpose: TeamUse,
+) -> Result<()> {
+    let role = match purpose {
+        TeamUse::AllowList => format!("be on {slug}'s allow-lists"),
+        TeamUse::Review => format!("review pull requests in {slug}"),
+    };
     let teams: Vec<_> = principals
         .iter()
         .filter_map(|p| match p {
@@ -256,7 +279,7 @@ pub async fn check_teams(api: &Api, slug: &RepoSlug, principals: &[&Principal]) 
     }
     if let Some(foreign) = teams.iter().find(|t| !resolve::same_name_ci(t.org(), &slug.owner)) {
         return Err(usage(format!(
-            "{foreign} is a team of {}, and only a team of {} can be on {slug}'s allow-lists",
+            "{foreign} is a team of {}, and only a team of {} can {role}",
             foreign.org(),
             slug.owner
         )));
