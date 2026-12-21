@@ -179,8 +179,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     if args.local {
-        // Every branch is here already: all of them, unless `-L` (or `--limit`) says otherwise.
-        return local(rt, &api, &slug, args.limit.or(globals.limit), emit).await;
+        // Every branch is here already: all of them, unless `-L` (or `--limit`) says otherwise,
+        // at least 1, as every list reads it.
+        let limit = args.limit.or(globals.limit).map(|n| n.max(1));
+        return local(rt, &api, &slug, limit, emit).await;
     }
     let window = support::Window::new(args.limit, globals);
     let prs = fetch(&api, &slug, args, window).await?;
@@ -226,7 +228,7 @@ async fn local(
     if emit.machine() {
         return emit.json(&rows);
     }
-    if rows.is_empty() {
+    if total == 0 {
         support::note(rt.term(), "this clone has no local branches");
     }
     emit.text(&super::local::table(&rows, rt.term()))?;

@@ -705,6 +705,16 @@ mod tests {
         result.unwrap();
         let rows: serde_json::Value = serde_json::from_str(&out).expect("json");
         assert_eq!(rows.as_array().map(Vec::len), Some(5));
+        // `-L 0` is read as every other list reads it, as 1: the current branch, not an empty
+        // list that says the clone has no branches.
+        let (result, out) = testing::run_captured(
+            &["pr", "list", "--local", "-L", "0", "--json", "branch"],
+            server(),
+            many_branches,
+        );
+        result.unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(rows, serde_json::json!([{"branch": "feature"}]));
     }
 
     #[tokio::test]
