@@ -17,8 +17,8 @@ use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_client::query::IssueGetCommentsQuery;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
+use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{CommentId, IssueIndex};
-use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{Comment, CreateIssueCommentOption, EditIssueCommentOption};
 
 use super::attachment::{AttachArg, Host};
@@ -184,18 +184,22 @@ pub struct On<'a> {
     pub thread: Thread,
     /// The repository a retry names, when `-R` or `--host` pointed there
     /// ([`follow_ups::carried`](crate::cmd::support::follow_ups::carried)).
-    pub carried: Option<&'a RepoRef>,
+    pub carried: &'a crate::cmd::support::follow_ups::Carry,
 }
 
 impl On<'_> {
     /// `gea {group} {verb} {n}{rest}` on this thread, for a hint: on this instance and
-    /// repository, through the shared command builder.
+    /// repository, as this caller, through the shared command builder.
     fn gea(&self, verb: &str, rest: &str) -> String {
-        gitea_core::error::render::command(
-            &format!("{} {verb} {}{rest}", self.thread.group(), self.index),
-            crate::session::instance().as_deref(),
-            Some(self.slug),
-        )
+        // As the caller: a comment is its author's to edit or delete.
+        self.carried
+            .as_caller(gitea_core::error::render::command_with(
+                &format!("{} {verb} {}{rest}", self.thread.group(), self.index),
+                &[],
+                crate::session::instance().as_deref(),
+                Some(self.slug),
+            ))
+            .to_string()
     }
 }
 
@@ -238,7 +242,7 @@ pub async fn run(
     };
     let host = Host::Comment { issue: on.index, comment: written.id };
     let what = format!("comment {} on #{} was written", written.id, on.index);
-    let mut steps = FollowUps::new(what, on.carried.cloned());
+    let mut steps = FollowUps::new(what, on.carried.clone());
     attach.upload(&mut steps, rt, api, on.slug, host, on.thread.group()).await?;
     emit.one_text(&written, |_| format!("{}\n", written.html_url))?;
     steps.finish()

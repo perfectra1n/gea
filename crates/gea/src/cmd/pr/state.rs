@@ -520,7 +520,7 @@ pub async fn run_comment(
         slug: &found.slug,
         index: found.pr.number,
         thread: comment::Thread::PullRequest,
-        carried: carried.as_ref(),
+        carried: &carried,
     };
     comment::run(rt, &api, on, &args.mode, &args.body, &args.attach, emit).await
 }
@@ -539,7 +539,7 @@ pub async fn run_attachment(
         slug: &found.slug,
         index: found.pr.number,
         thread: comment::Thread::PullRequest,
-        carried: carried.as_ref(),
+        carried: &carried,
     };
     attachment::run(rt, &api, on, args.action(), emit, globals).await
 }

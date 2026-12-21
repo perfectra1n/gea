@@ -327,7 +327,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // failure in one does not stop the rest; what failed is reported at the end, with the
     // command that retries it.
     let retry = Retry::new(rt, globals);
-    let mut steps = FollowUps::new(format!("{slug} was created"), None);
+    let mut steps = FollowUps::new(
+        format!("{slug} was created"),
+        crate::cmd::support::follow_ups::Carry::default(),
+    );
     let RepoSlug { owner, name } = &slug;
     if let Some(team) = team {
         let granted = api.repo().add_team(owner, name, &team.name).await;

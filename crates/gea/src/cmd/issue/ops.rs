@@ -102,7 +102,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     slug: &slug,
                     index: a.target().number,
                     thread: comment::Thread::Issue,
-                    carried: cx.carried.as_ref(),
+                    carried: &cx.carried,
                 };
                 attachment::run(&rt, &cx.api, on, a.action(), &mut cx.emit, globals).await
             }
@@ -118,6 +118,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 }
 
 // -------------------------------------------------------------------------------- create
+
+/// `gea issue create --recover <draft>`, on this instance and repository and as this caller: the
+/// draft holds the issue's text, and who files it is who ran the command.
+fn recover(cx: &Cx, draft: &str) -> gitea_core::error::render::Command {
+    let cmd = gitea_core::error::render::command_with(
+        "issue create",
+        &[],
+        Some(cx.host()),
+        cx.repo().ok(),
+    );
+    cx.carried.as_caller(cmd).flag_value("--recover", draft)
+}
 
 /// What `issue create` decided to send, and what it saves on failure.
 ///
@@ -219,13 +231,7 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             // Never swallow the server's reason; add the draft path and re-raise.
             if let Some(path) = save_draft(&draft) {
                 let shown = path.display().to_string();
-                let retry = gitea_core::error::render::command_with(
-                    "issue create",
-                    &[],
-                    Some(cx.host()),
-                    cx.repo().ok(),
-                )
-                .flag_value("--recover", &shown);
+                let retry = recover(cx, &shown);
                 support::warn(&format!(
                     "the issue was not created; your draft is at {shown} — retry with `{retry}`"
                 ));
@@ -871,7 +877,7 @@ async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
         slug: &slug,
         index: a.target.number,
         thread: comment::Thread::Issue,
-        carried: cx.carried.as_ref(),
+        carried: &cx.carried,
     };
     comment::run(rt, &cx.api, on, &a.mode, &a.body, &a.attach, &mut cx.emit).await
 }
@@ -2030,6 +2036,24 @@ mod tests {
     }
 
     /// A draft saved before the deadline and ref existed still recovers.
+    /// Bug this prevents: the `--recover` retry printed without the `--login` and `--sudo` the
+    /// failed create ran with, so pasted it filed the issue as the default account.
+    #[test]
+    fn the_recover_retry_files_the_issue_as_the_caller() {
+        let globals = GlobalOpts {
+            login: Some("ops".into()),
+            sudo: Some("bob".into()),
+            ..GlobalOpts::default()
+        };
+        let buf = Buffer::default();
+        let cx = cx(Arc::new(testing::transport()), &buf, &globals, Term::piped());
+        assert_eq!(
+            recover(&cx, "/tmp/d.json").to_string(),
+            "gea issue create --host git.example.org -R perf3ct/gea --login ops --sudo bob --recover \
+             /tmp/d.json"
+        );
+    }
+
     #[test]
     fn a_recovered_draft_without_deadline_still_parses() {
         let draft: Draft = serde_json::from_str(r#"{"title":"t","body":"b"}"#).unwrap();

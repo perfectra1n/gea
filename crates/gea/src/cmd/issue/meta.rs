@@ -794,7 +794,10 @@ mod tests {
                 html_url: String::new(),
             },
         };
-        let mut steps = FollowUps::new("issue #5 was updated", None);
+        let mut steps = FollowUps::new(
+            "issue #5 was updated",
+            crate::cmd::support::follow_ups::Carry::default(),
+        );
         let (add, remove) = ([board(8, "Shared")], [board(4, "Shared")]);
         steps.fail("read #5 as an issue".into(), gitea_core::error::usage("boom")).unwrap();
         EditExtras { add: &add, remove: &remove, links: &[] }.skip(&mut steps, "issue", 5.into());

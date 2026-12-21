@@ -316,15 +316,41 @@ impl<'a> Reach<'a> {
             Some(h) => cmd.with_host(h),
             None => cmd,
         };
+        let identity = Identity::of(g);
         let identity = match who {
-            Who::Caller => [("--login", &g.login), ("--sudo", &g.sudo)],
-            Who::TokenOwner => [("--login", &g.login), ("--sudo", &None)],
-            Who::Another => [("--login", &None), ("--sudo", &None)],
+            Who::Caller => identity,
+            Who::TokenOwner => Identity { sudo: None, ..identity },
+            Who::Another => Identity::default(),
         };
-        identity.into_iter().fold(cmd, |cmd, (flag, value)| match value {
-            Some(v) => cmd.flag_value(flag, v),
-            None => cmd,
-        })
+        identity.on(cmd)
+    }
+}
+
+/// Who a printed command acts as: the `--login` and `--sudo` this one was run with. Whatever is
+/// per user (a stopwatch, tracked time, notifications, keys, the author of an issue) means
+/// someone else's without them. [`Reach`] adds it; so does a retry that names its own repository
+/// ([`follow_ups::Carry`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    login: Option<String>,
+    sudo: Option<String>,
+}
+
+impl Identity {
+    /// The identity flags of a command run with `globals`.
+    pub fn of(globals: &crate::global::GlobalOpts) -> Self {
+        Self { login: globals.login.clone(), sudo: globals.sudo.clone() }
+    }
+
+    /// `cmd` with `--login` and `--sudo` as typed, each value quoted as a value.
+    pub fn on(&self, cmd: Command) -> Command {
+        [("--login", &self.login), ("--sudo", &self.sudo)].into_iter().fold(
+            cmd,
+            |cmd, (flag, value)| match value {
+                Some(v) => cmd.flag_value(flag, v),
+                None => cmd,
+            },
+        )
     }
 }
 

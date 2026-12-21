@@ -263,6 +263,15 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
 
     let created = if args.agit {
+        if remote.is_some()
+            && (!args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some())
+        {
+            // Said once, plainly, rather than silently dropping the flags: AGit carries only
+            // the title and description, and the rest have to be applied afterwards, as the
+            // caller who opened it.
+            let identity = support::Identity::of(globals);
+            support::note(rt.term(), &agit_leftovers(rt.host(), &slug, &identity));
+        }
         agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
     } else {
         classic(rt, &api, args, &slug, &base, &draft).await
@@ -678,9 +687,17 @@ async fn finish(
 
 /// The note for flags an AGit push cannot carry: what to run once the pull request exists, its
 /// number standing as `NUMBER` since the server has not given one yet.
-fn agit_leftovers(host: &gitea_core::config::HostKey, slug: &RepoSlug) -> String {
-    let edit =
-        gitea_core::error::render::command("pr edit NUMBER", Some(&host.to_string()), Some(slug));
+fn agit_leftovers(
+    host: &gitea_core::config::HostKey,
+    slug: &RepoSlug,
+    identity: &support::Identity,
+) -> String {
+    let edit = identity.on(gitea_core::error::render::command_with(
+        "pr edit NUMBER",
+        &[],
+        Some(&host.to_string()),
+        Some(slug),
+    ));
     format!(
         "AGit push options carry only the title and description; apply assignees, labels and \
          the milestone with `{edit}` once the pull request exists"
@@ -710,12 +727,6 @@ async fn agit(
         .with_title(&draft.title)
         .with_body(&draft.body)
         .forced(args.force_push);
-
-    if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
-        // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
-        // and description, and the rest have to be applied afterwards.
-        support::note(rt.term(), &agit_leftovers(rt.host(), slug));
-    }
 
     // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
     let argv = render_argv(&push.to_push_spec().argv());
@@ -1026,8 +1037,14 @@ mod tests {
     #[test]
     fn agit_leftovers_say_a_command_that_pastes() {
         let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
-        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"));
-        assert!(said.contains("`gea pr edit NUMBER --host forge.test -R o/r`"), "{said}");
+        let globals = GlobalOpts { login: Some("ops".into()), ..GlobalOpts::default() };
+        let identity = crate::cmd::support::Identity::of(&globals);
+        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"), &identity);
+        // As the caller who opened it: the pull request's author.
+        assert!(
+            said.contains("`gea pr edit NUMBER --host forge.test -R o/r --login ops`"),
+            "{said}"
+        );
         crate::cmd::support::testing::assert_pasteable(&said);
     }
 

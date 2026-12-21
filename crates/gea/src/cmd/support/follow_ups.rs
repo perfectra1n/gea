@@ -18,6 +18,7 @@ use gitea_core::error::render::{Carried, Command, command_with};
 use gitea_core::error::{Error, ErrorKind, Result, StepFailure};
 use gitea_core::types::{RepoRef, RepoSlug};
 
+use crate::cmd::support::Identity;
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -29,8 +30,37 @@ pub struct FollowUps {
     done: Vec<String>,
     /// Each failed step, in order, with what it kept from running.
     failed: Vec<Failed>,
+    /// Where and as whom a retry acts.
+    carry: Carry,
+}
+
+/// Where and as whom a follow-up command acts: the repository it names when the command was
+/// pointed at one ([`carried`]), and the `--login` and `--sudo` it was run with, since what a
+/// retry does (an issue's author, a board, a dependency) is the caller's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Carry {
     /// The repository a retry names, when the command was pointed at one with `-R` or `--host`.
-    repo: Option<RepoRef>,
+    pub repo: Option<RepoRef>,
+    identity: Identity,
+}
+
+impl Carry {
+    /// Retries that name no repository, as the caller.
+    pub fn identity(globals: &GlobalOpts) -> Self {
+        Self { repo: None, identity: Identity::of(globals) }
+    }
+
+    /// `cmd` as the caller this carries: with its `--login` and `--sudo`.
+    pub fn as_caller(&self, cmd: Command) -> Command {
+        self.identity.on(cmd)
+    }
+
+    /// `gea {words}` with `operands`, on the repository and as the caller this carries.
+    pub fn command(&self, words: &str, operands: &[&str]) -> Command {
+        let repo = self.repo.as_ref();
+        let host = repo.and_then(|r| r.host.as_deref());
+        self.identity.on(command_with(words, operands, host, repo.map(|r| &r.slug)))
+    }
 }
 
 /// A step that failed, and the steps that needed it and so did not run.
@@ -70,10 +100,10 @@ impl Failed {
 }
 
 impl FollowUps {
-    /// The steps after `what` (`issue #12 was created`), whose retries name `repo` (see
+    /// The steps after `what` (`issue #12 was created`), whose retries act as `carry` says (see
     /// [`carried`]).
-    pub fn new(what: impl Into<String>, repo: Option<RepoRef>) -> Self {
-        Self { what: what.into(), done: Vec::new(), failed: Vec::new(), repo }
+    pub fn new(what: impl Into<String>, carry: Carry) -> Self {
+        Self { what: what.into(), done: Vec::new(), failed: Vec::new(), carry }
     }
 
     /// `gea {command}`, reaching the repository the command acted on: with `--host <saved
@@ -86,9 +116,7 @@ impl FollowUps {
     /// [`FollowUps::gea`] with operands: data the user named (a file, a name), quoted, and put
     /// behind `--` should one start with `-`.
     pub fn gea_with(&self, words: impl Display, operands: &[&str]) -> Command {
-        let repo = self.repo.as_ref();
-        let host = repo.and_then(|r| r.host.as_deref());
-        command_with(&words.to_string(), operands, host, repo.map(|r| &r.slug))
+        self.carry.command(&words.to_string(), operands)
     }
 
     /// Say the main write as `what` instead, for a command that knows it only once the steps
@@ -104,7 +132,7 @@ impl FollowUps {
 
     /// The repository a retry names, when it names one.
     pub fn repo(&self) -> Option<&RepoRef> {
-        self.repo.as_ref()
+        self.carry.repo.as_ref()
     }
 
     /// Record step `what` as failed with no command to retry it by itself: a read the steps
@@ -181,14 +209,16 @@ impl FollowUps {
     }
 }
 
-/// The repository a follow-up command names: `slug` on this host when the command line pointed
-/// at it (`-R`, `--host`) or named another repository than the checkout's (a pull request's URL),
-/// so the command runs as printed from anywhere; `None` when the repository is the checkout's,
-/// where the command will run again.
-pub fn carried(rt: &Runtime, globals: &GlobalOpts, slug: &RepoSlug) -> Option<RepoRef> {
+/// Where and as whom a follow-up command acts: as the caller (`--login`, `--sudo`), on `slug` on
+/// this host when the command line pointed at it (`-R`, `--host`) or named another repository
+/// than the checkout's (a pull request's URL), so the command runs as printed from anywhere; on
+/// no named repository when it is the checkout's, where the command will run again.
+pub fn carried(rt: &Runtime, globals: &GlobalOpts, slug: &RepoSlug) -> Carry {
     let named = globals.repo.is_some() || globals.host.is_some();
     let elsewhere = rt.repo(globals).map_or(true, |here| here.slug != *slug);
-    (named || elsewhere).then(|| RepoRef { host: Some(rt.host().to_string()), slug: slug.clone() })
+    let repo = (named || elsewhere)
+        .then(|| RepoRef { host: Some(rt.host().to_string()), slug: slug.clone() });
+    Carry { repo, ..Carry::identity(globals) }
 }
 
 #[cfg(test)]
@@ -199,7 +229,7 @@ mod tests {
     /// steps that worked. Every step runs; only the failed ones are retried; exit 1.
     #[test]
     fn every_step_runs_and_only_the_failed_ones_are_retried() {
-        let mut steps = FollowUps::new("issue #5 was created", None);
+        let mut steps = FollowUps::new("issue #5 was created", Carry::default());
         let failed = || Err(gitea_core::error::usage("no such board"));
         let edit = || Command::new("issue edit 5");
         assert!(
@@ -218,9 +248,26 @@ mod tests {
         assert_eq!(retry, &[Carried::Gea(edit().flag("--add-project A"))]);
     }
 
+    /// Bug this prevents: a retry printed without the `--login` and `--sudo` the command ran
+    /// with, so pasted it acted as the default account: an issue edited, or put on a board, as
+    /// someone else.
+    #[test]
+    fn a_retry_acts_as_the_caller() {
+        let globals = GlobalOpts {
+            login: Some("ops".into()),
+            sudo: Some("bob smith".into()),
+            ..GlobalOpts::default()
+        };
+        let steps = FollowUps::new("issue #5 was created", Carry::identity(&globals));
+        assert_eq!(
+            steps.gea("issue edit 5").to_string(),
+            "gea issue edit 5 --login ops --sudo 'bob smith'"
+        );
+    }
+
     #[test]
     fn nothing_failed_is_success() {
-        let mut steps = FollowUps::new("issue #5 was created", None);
+        let mut steps = FollowUps::new("issue #5 was created", Carry::default());
         steps.record("x".into(), Command::new("y"), Ok(())).unwrap();
         steps.finish().unwrap();
     }
@@ -229,7 +276,7 @@ mod tests {
     /// the one it needs failed again, or counted as a failure of its own.
     #[test]
     fn a_step_that_needs_a_failed_one_is_named_as_not_run() {
-        let mut steps = FollowUps::new("o/r was created", None);
+        let mut steps = FollowUps::new("o/r was created", Carry::default());
         let failed = steps
             .record(
                 "add remote origin in src".into(),
@@ -254,7 +301,7 @@ mod tests {
             )],
             "the push runs only if the remote was added"
         );
-        assert!(FollowUps::new("o/r was created", None).finish().is_ok());
+        assert!(FollowUps::new("o/r was created", Carry::default()).finish().is_ok());
     }
 
     /// Bug this prevents: a failed read the later steps needed reported without saying which
@@ -262,7 +309,7 @@ mod tests {
     /// since the read has none to join them to.
     #[test]
     fn a_failed_read_names_the_steps_it_kept_from_running() {
-        let mut steps = FollowUps::new("issue #5 was updated", None);
+        let mut steps = FollowUps::new("issue #5 was updated", Carry::default());
         steps.fail("read #5's dependencies".into(), gitea_core::error::usage("boom")).unwrap();
         steps.skip("block #6".into(), Command::new("issue edit 5 --add-blocks 6"));
         steps.skip("block #7".into(), Command::new("issue edit 5 --add-blocks 7"));
