@@ -2,12 +2,15 @@
 //! escapes.
 //!
 //! Hand-written instead of the `globset` crate, which brought the whole `regex` engine into the
-//! release binary (about 400 KiB) for patterns this short. Two callers read globs two ways:
+//! release binary (about 400 KiB) for patterns this short. It is the one glob matcher in gea;
+//! each use says which separator is special:
 //!
 //! * `pr diff --path/--exclude` matches **paths**: `*`, `?` and a class stop at `/`, and `**`
 //!   crosses it (`src/**/mod.rs` matches `src/mod.rs` too) — [`Separator::Slash`];
 //! * a branch protection's required status checks match **contexts** the way Gitea does (gobwas
-//!   glob with no separators), so `ci/*` matches `ci/a/b` — [`Separator::None`].
+//!   glob with no separators), so `ci/*` matches `ci/a/b` — [`Separator::None`];
+//! * `release download -p` and `issue attachment download -p` match one **name**, which has no
+//!   separator to be special about — [`Separator::None`].
 //!
 //! Matching is memoised over (pattern position, text position), so it is linear in the product
 //! of the two lengths, never exponential, whatever the pattern (`*a*a*a*b`).
@@ -19,6 +22,15 @@ pub enum Separator {
     Slash,
     /// Every wildcard matches every character.
     None,
+}
+
+/// The characters that make a pattern a glob rather than a name.
+const META: &[char] = &['*', '?', '[', '{'];
+
+/// Whether `pattern` has a wildcard, a class or braces in it: a glob, where a pattern without
+/// any is a name.
+pub fn is_glob(pattern: &str) -> bool {
+    pattern.contains(META)
 }
 
 /// One piece of a compiled pattern.
