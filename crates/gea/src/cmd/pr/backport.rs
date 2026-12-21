@@ -644,6 +644,7 @@ impl Job<'_> {
         let mut argv = vec!["cherry-pick", "-x", "--allow-empty"];
         argv.extend(self.picks.iter().map(String::as_str));
         let mut out = tree.try_run(&argv)?;
+        let mut skipped = 0;
         while !out.ok {
             if !picking(tree) {
                 // Undone by [`Job::pick_in`], as every failure here is.
@@ -653,9 +654,25 @@ impl Job<'_> {
                     out.stderr.trim()
                 )));
             }
-            // A commit whose change the target already has stops the pick with nothing to commit.
+            // A commit whose change the target already has stops the pick with nothing to commit:
+            // skipped. A skip that fails without moving on to another commit is git's error, and
+            // there are never more skips than commits to pick.
             if empty_pick(tree) {
-                out = tree.try_run(&["cherry-pick", "--skip"])?;
+                let stopped_at = || {
+                    tree.stdout_of(&["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])
+                        .unwrap_or_default()
+                };
+                let at = stopped_at();
+                skipped += 1;
+                let next = tree.try_run(&["cherry-pick", "--skip"])?;
+                if (!next.ok && stopped_at() == at) || skipped > self.picks.len() {
+                    return Err(usage(format!(
+                        "could not cherry-pick to {}: {}",
+                        self.to,
+                        next.stderr.trim()
+                    )));
+                }
+                out = next;
                 continue;
             }
             let files: Vec<String> = tree
@@ -1490,6 +1507,33 @@ mod tests {
             .with_response(fail()) // cherry-pick
             .with_response(out("a.txt")) // unmerged files: not an empty pick
             .with_response(out("a.txt")) // the files, for the message
+    }
+
+    /// Bug this prevents: an empty pick whose `cherry-pick --skip` failed and left the same
+    /// commit stopped looping for ever. A skip that fails without moving on is git's error, and
+    /// no more skips are made than there are commits to pick.
+    #[test]
+    fn a_skip_that_does_not_move_on_ends_the_pick() {
+        let picks = vec!["c1".to_owned(), "c2".to_owned()];
+        let mut git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_rev("CHERRY_PICK_HEAD")
+            .with_response(GitOutput::success()) // fetch
+            .with_response(GitOutput::success()) // worktree add
+            .with_response(fail()); // cherry-pick
+        // Then, for ever: nothing unmerged, nothing staged (empty), and a skip that fails.
+        for _ in 0..50 {
+            git = git
+                .with_response(out(""))
+                .with_response(GitOutput::success())
+                .with_response(GitOutput::failure(128, "error: could not skip c1"));
+        }
+        let e = pick(&job(&git, &picks), &git, false).expect_err("stuck");
+        assert!(rendered(&e).contains("could not skip"), "{}", rendered(&e));
+        let skips = git.command_lines().iter().filter(|l| l.contains("cherry-pick --skip")).count();
+        assert!(skips <= picks.len(), "{skips} skips");
     }
 
     /// Bug this prevents: a pick that stopped with nothing in conflict and something to commit
