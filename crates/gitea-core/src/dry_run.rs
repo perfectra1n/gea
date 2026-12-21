@@ -23,7 +23,7 @@
 //! # What is printed is what would have been sent, minus the secrets
 //!
 //! URLs go through [`redact::url`]; JSON and form bodies have every value under a
-//! secret-looking key replaced with [`redact::MASK`] (see [`redact::is_sensitive_body_key`]).
+//! secret-looking key replaced with [`redact::MASK`] (see [`redact::is_sensitive_name`]).
 //! A dry run exists to be read and pasted into a review, which is exactly where a leaked
 //! password would end up.
 

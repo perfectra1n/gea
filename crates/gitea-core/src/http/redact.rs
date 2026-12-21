@@ -18,7 +18,7 @@
 //! less:
 //!
 //! 1. **The query.** Everything from the first `?` or `#` is read as `name=value` pairs, split on
-//!    `&`, `#` and any further `?`, and the value of every [`SENSITIVE_QUERY`] name is masked,
+//!    `&`, `#` and any further `?`, and the value of every name [`is_sensitive_query`] holds is masked,
 //!    whatever its case or percent-encoding. A fragment is read the same way, for an implicit
 //!    grant's `#access_token=`. With or without a scheme: `gea api /repos/o/r?token=…` is one.
 //! 2. **The userinfo.** When the value holds an `@`, everything from the start of its authority
@@ -55,38 +55,21 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
     "digest",
 ];
 
-/// Query parameter names whose values must never be printed.
+/// Query parameter names masked although the word rule ([`is_sensitive_name`]) does not mask
+/// them in a body. Every other sensitive query name is masked by that rule, the same one a body
+/// key is masked by, so a credential sent in the query (`gea api --input FILE -f new_password=…`)
+/// is masked exactly when it would be in a body.
 ///
-/// The last four are the OAuth2 flow's. `code` is the non-obvious one and the reason this list
-/// is not just "things called token": an authorization code is single-use, but until it is spent
-/// it is a bearer credential that anyone can exchange for a real token, and `--debug` prints the
-/// URL of the very request that spends it. `client_secret` is here defensively — gea is a public
-/// client and never sends one — because a user pointing `--client-id` at a confidential
-/// application would otherwise put it in a pasted log.
-///
-/// The rest are the names other forges and storage servers take a secret by. They are here, in
-/// the one list, so that an address `gea` refuses for carrying a credential is masked by the same
-/// rule wherever it is printed: a refusal never shows what it refused for.
-pub const SENSITIVE_QUERY: &[&str] = &[
-    "token",
-    "access_token",
-    "private_token",
-    "code",
-    "refresh_token",
-    "client_secret",
-    "code_verifier",
-    "auth_token",
-    "oauth_token",
-    "password",
-    "passwd",
-    "secret",
-    "key",
-    "api_key",
-    "apikey",
-];
+/// `code` is the OAuth2 authorization code: single-use, but until it is spent it is a bearer
+/// credential that anyone can exchange for a real token, and `--debug` prints the URL of the very
+/// request that spends it. `key` is how storage servers and other forges take an API key. Neither
+/// is masked in a body, where `code` is a file's or a snippet's and `key` an SSH or GPG *public*
+/// key.
+pub const SENSITIVE_QUERY_NAMES: &[&str] = &["code", "key"];
 
-/// Words that mark a JSON or form key as holding a secret, matched case-insensitively as
-/// substrings: `password`, `new_password`, `authorization_header`, `client_secret`, …
+/// Words that mark a name, a JSON or form key or a query parameter, as holding a secret, matched
+/// case-insensitively as substrings: `password`, `new_password`, `authorization_header`,
+/// `client_secret`, `access_token`, …
 ///
 /// A bare `key` is deliberately absent: an SSH or GPG *public* key is not a secret, and masking
 /// it would make the preview of `gea user ssh-key add` useless.
@@ -94,8 +77,10 @@ pub const SENSITIVE_QUERY: &[&str] = &[
 /// The list follows Gitea's own form and API field names: the account form's `old_password`,
 /// `password` and `retype`; the two-factor forms' `passcode` and scratch `token`; OAuth's
 /// `client_secret`, `code_verifier` and `refresh_token`; an authentication source's
-/// `bind_password` and `oauth2_secret`; a webhook's `authorization_header`.
-pub const SENSITIVE_BODY_WORDS: &[&str] = &[
+/// `bind_password` and `oauth2_secret`; a webhook's `authorization_header`. Other forges' and
+/// storage servers' query names (`private_token`, `auth_token`, `api_key`, `apikey`, `passwd`)
+/// are covered by the same words.
+pub const SENSITIVE_WORDS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
@@ -114,15 +99,19 @@ pub const SENSITIVE_BODY_WORDS: &[&str] = &[
 ];
 
 /// Words too short to match as substrings (`otp` is in `footprint`), so matched only as a whole
-/// segment of a key split on `_`, `-` and `.`: `otp`, `totp_code`, `X-Gitea-OTP`.
-pub const SENSITIVE_BODY_SEGMENTS: &[&str] = &["otp", "totp"];
+/// segment of a name split on `_`, `-` and `.`: `otp`, `totp_code`, `X-Gitea-OTP`.
+pub const SENSITIVE_SEGMENTS: &[&str] = &["otp", "totp"];
 
-/// Whether a request-body key holds a secret. See [`SENSITIVE_BODY_WORDS`] and
-/// [`SENSITIVE_BODY_SEGMENTS`].
-pub fn is_sensitive_body_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    SENSITIVE_BODY_WORDS.iter().any(|w| key.contains(w))
-        || key.split(['_', '-', '.']).any(|segment| SENSITIVE_BODY_SEGMENTS.contains(&segment))
+/// Whether a name, a request-body key or a query parameter, holds a secret: the one rule for
+/// both. See [`SENSITIVE_WORDS`] and [`SENSITIVE_SEGMENTS`]; a query also masks
+/// [`SENSITIVE_QUERY_NAMES`] ([`is_sensitive_query`]).
+///
+/// It reads the name alone, never the value or the URL around it, so it masks the same whatever
+/// any parser makes of the rest.
+pub fn is_sensitive_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    SENSITIVE_WORDS.iter().any(|w| name.contains(w))
+        || name.split(['_', '-', '.']).any(|segment| SENSITIVE_SEGMENTS.contains(&segment))
 }
 
 /// Where a request body is going: what [`body_value`] needs beyond a key and a value.
@@ -170,7 +159,7 @@ pub fn is_actions_secret_route(url: &str) -> bool {
 
 /// The one rule for a value in a request body, whatever the encoding:
 ///
-/// 1. masked whole when its key looks like a secret (see [`is_sensitive_body_key`]);
+/// 1. masked whole when its key looks like a secret (see [`is_sensitive_name`]);
 /// 2. when its key names a URL (`url`, `target_url`, a webhook's `config.url`, …) and the URL
 ///    points anywhere but the instance the request goes to, its path and query are masked and
 ///    only `scheme://host` is kept. A webhook receiver's URL *is* its credential — Slack's
@@ -184,7 +173,7 @@ pub fn is_actions_secret_route(url: &str) -> bool {
 /// whether `application/x-www-form-urlencoded` or multipart.
 pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
     let key = cx.key(key);
-    if is_sensitive_body_key(key) && !value.is_empty() {
+    if is_sensitive_name(key) && !value.is_empty() {
         return MASK.to_owned();
     }
     if key.to_ascii_lowercase().ends_with("url")
@@ -348,7 +337,7 @@ pub fn json_body(cx: BodyContext<'_>, value: &mut serde_json::Value) {
                     // A non-string under a secret key (a number PIN, a nested credential object)
                     // is a secret too; a boolean or null is a setting, not a secret.
                     Value::Number(_) | Value::Array(_) | Value::Object(_)
-                        if is_sensitive_body_key(key) =>
+                        if is_sensitive_name(key) =>
                     {
                         *item = Value::String(MASK.to_owned());
                     }
@@ -370,8 +359,10 @@ pub fn is_sensitive_header(name: &str) -> bool {
     SENSITIVE_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
+/// Whether a query parameter's value is masked: [`is_sensitive_name`], the rule a body key is
+/// masked by, or one of [`SENSITIVE_QUERY_NAMES`].
 pub fn is_sensitive_query(name: &str) -> bool {
-    SENSITIVE_QUERY.iter().any(|q| q.eq_ignore_ascii_case(name))
+    is_sensitive_name(name) || SENSITIVE_QUERY_NAMES.iter().any(|q| q.eq_ignore_ascii_case(name))
 }
 
 /// Redact a header value if the header is sensitive, otherwise pass it through.
@@ -714,6 +705,43 @@ mod tests {
             assert_eq!(url(value), kept, "{value}");
             assert_eq!(typed(value), kept, "{value}");
             assert!(!without_credentials(value).contains("Qz8Vt4"), "{value}");
+        }
+    }
+
+    /// Bug this prevents: `gea api -X POST x --input b.json -f new_password=… --dry-run` printing
+    /// the field in clear, because a query name was masked only when it was one of a short exact
+    /// list while the same name in a body was masked by the word rule. One predicate decides both,
+    /// so a name is masked in a query whenever it would be in a body, and the query's own
+    /// OAuth names (`code`, `key`) stay masked.
+    #[test]
+    fn a_query_name_is_masked_whenever_a_body_key_would_be() {
+        for name in [
+            "new_password",
+            "old_password",
+            "retype",
+            "passcode",
+            "otp",
+            "totp_code",
+            "user_token",
+            "bind_password",
+            "oauth2_secret",
+            "recovery_code",
+            "authorization_header",
+            "code",
+            "key",
+            "token",
+            "Access_Token",
+        ] {
+            assert!(is_sensitive_query(name), "{name}");
+            let value = format!("https://h/x?page=1&{name}=Qz8Vt4");
+            assert!(!url(&value).contains("Qz8Vt4"), "{name}: {}", url(&value));
+        }
+        for name in ["page", "limit", "type", "state", "sort", "q", "footprint", "keyword"] {
+            assert!(!is_sensitive_query(name), "{name}");
+        }
+        // Every name the body rule masks, the query rule masks.
+        for word in SENSITIVE_WORDS.iter().chain(SENSITIVE_SEGMENTS) {
+            assert!(is_sensitive_name(word) && is_sensitive_query(word), "{word}");
         }
     }
 

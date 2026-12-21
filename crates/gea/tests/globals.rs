@@ -672,6 +672,36 @@ fn a_token_in_a_query_never_comes_back() {
     }
 }
 
+/// Bug this prevents: `gea api -X POST x --input b.json -f new_password=… --dry-run` printing the
+/// field in clear. With `--input` the fields go to the query, which masked only a short list of
+/// names while a body masked any credential-ish one.
+#[test]
+fn a_credential_field_sent_in_the_query_never_comes_back() {
+    let dir = tmp();
+    let body = dir.path().join("b.json");
+    std::fs::write(&body, "{}").unwrap();
+    for format in [&["--dry-run"][..], &["--dry-run", "--json"]] {
+        let out = cmd(dir.path())
+            .env("GEA_HOST", NOWHERE)
+            .env("GEA_TOKEN", "t")
+            .args(["api", "-X", "POST", "x", "--input"])
+            .arg(&body)
+            .args(["-f", "password=Qz8Vt1", "-f", "new_password=Qz8Vt2", "-f", "otp=Qz8Vt3"])
+            .args(["-f", "user_token=Qz8Vt4", "-f", "page=2"])
+            .args(format)
+            .output()
+            .expect("runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{format:?}: {said}");
+        assert!(!said.contains("Qz8Vt"), "{format:?}: {said}");
+        assert!(said.contains("page=2"), "{format:?}: {said}");
+    }
+}
+
 /// `query` put into `arg` where a URL's query goes, in front of any `#fragment`, when `arg` is a
 /// URL on one of the hosts [`url_argument_cases`] names.
 fn with_query(arg: &str, query: &str) -> String {
