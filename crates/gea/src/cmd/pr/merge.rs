@@ -345,7 +345,8 @@ async fn full_commit(
     if err.ctx.status == Some(404) {
         return Err(support::usage(format!(
             "--commit {typed} is not a commit in {slug}; push it first, or pass the full id from \
-             `git rev-parse {typed}`"
+             `{}`",
+            support::git_hint(&["rev-parse", typed.as_str()])
         )));
     }
     // Gitea answers an abbreviation that matches several objects with an internal error rather
@@ -355,7 +356,8 @@ async fn full_commit(
     if err.ctx.status == Some(500) && typed.as_str().len() < FULL_SHA1 {
         return Err(support::usage(format!(
             "{slug} could not resolve --commit {typed}, which may match more than one commit; \
-             pass the full id from `git rev-parse {typed}`"
+             pass the full id from `{}`",
+            support::git_hint(&["rev-parse", typed.as_str()])
         )));
     }
     if support::resolve::is_missing(&err) {

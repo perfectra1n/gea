@@ -572,8 +572,8 @@ impl Job<'_> {
             }
             return Err(usage(format!(
                 "branch {branch} already exists; choose another with --branch, or delete it \
-                 with `git branch -D {}` if it is not needed",
-                gitea_core::dry_run::shell_word(branch)
+                 with `{}` if it is not needed",
+                support::git_hint(&["branch", "-D", branch])
             )));
         }
         let onto = fetch_tip(git, self.remote, &format!("refs/heads/{}", self.to))?;
@@ -702,7 +702,7 @@ fn worktree_path(git: &dyn GitCtx, branch: &str) -> Result<String> {
         usage(format!("the repository's git directory {} is not a UTF-8 path", common.display()))
     })?;
     if path.exists() {
-        let quoted = gitea_core::dry_run::shell_word(&shown);
+        let remove = support::git_hint(&["worktree", "remove", "--force", &shown]);
         let listed = git.stdout_of(&["worktree", "list", "--porcelain"])?;
         let known = listed.lines().filter_map(|l| l.strip_prefix("worktree ")).any(|w| {
             Path::new(w) == path
@@ -710,8 +710,8 @@ fn worktree_path(git: &dyn GitCtx, branch: &str) -> Result<String> {
         });
         return Err(usage(if known {
             format!(
-                "an earlier backport's worktree is still at {shown}; remove it with `git worktree \
-                 remove --force {quoted}` and run again"
+                "an earlier backport's worktree is still at {shown}; remove it with `{remove}` and \
+                 run again"
             )
         } else {
             format!(
@@ -774,8 +774,8 @@ fn remove_worktree(git: &dyn GitCtx, worktree: &str) {
 fn warn_kept(worktree: &str, why: &str) {
     support::warn(&defang_line(&format!(
         "warning: could not remove the backport's worktree {worktree} ({why}); remove it with \
-         `git worktree remove --force {}`",
-        gitea_core::dry_run::shell_word(worktree)
+         `{}`",
+        support::git_hint(&["worktree", "remove", "--force", worktree])
     )));
 }
 
@@ -875,15 +875,16 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             slug.as_ref(),
         )
         .flag_value("--to", &to);
-        let word = gitea_core::dry_run::shell_word;
         let drop = match &worktree {
-            Some(dir) => format!("git worktree remove --force {} && ", word(dir)),
+            Some(dir) => {
+                format!("{} && ", support::git_hint(&["worktree", "remove", "--force", dir]))
+            }
             None => String::new(),
         };
         return Err(usage(defang_line(&format!(
             "{branch} has no commits beyond {to}, so there is nothing to backport; drop it with \
-             `{drop}git branch -D {}` and start again with `{again}`",
-            word(&branch)
+             `{drop}{}` and start again with `{again}`",
+            support::git_hint(&["branch", "-D", &branch])
         ))));
     }
     let found = match get(KEY_REPO) {
@@ -910,8 +911,8 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
                 rt.term(),
                 &defang_line(&format!(
                     "the worktree {dir} stays, because this runs inside it; remove it from the \
-                     main checkout with `git worktree remove --force {}`",
-                    gitea_core::dry_run::shell_word(&dir)
+                     main checkout with `{}`",
+                    support::git_hint(&["worktree", "remove", "--force", &dir])
                 )),
             );
         } else {
@@ -940,14 +941,15 @@ fn ready_to_push(git: &dyn GitCtx, branch: &str, tree: Option<(&str, &dyn GitCtx
     match BackportState::of(git, branch)? {
         Some(BackportState::Picked) => Ok(()),
         Some(BackportState::Picking) | None => {
-            let quoted = gitea_core::dry_run::shell_word(branch);
+            let key = format!("branch.{branch}.{KEY_STATE}");
             Err(usage(defang_line(&format!(
                 "the worktree holding {branch}'s unfinished pick is gone, so nothing was pushed. \
-                 Start over: delete the branch with `git branch -D {quoted}` and run the backport \
-                 again. Or, if you finished the pick on the branch yourself, check it (`git log \
-                 {quoted}`), mark it done with `git config branch.{branch}.{KEY_STATE} {}`, and \
-                 run `--continue` again",
-                BackportState::Picked.as_str()
+                 Start over: delete the branch with `{}` and run the backport again. Or, if you \
+                 finished the pick on the branch yourself, check it (`{}`), mark it done with \
+                 `{}`, and run `--continue` again",
+                support::git_hint(&["branch", "-D", branch]),
+                support::git_hint(&["log", branch]),
+                support::git_hint(&["config", &key, BackportState::Picked.as_str()]),
             ))))
         }
     }

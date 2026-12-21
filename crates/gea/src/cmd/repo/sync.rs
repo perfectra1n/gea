@@ -212,7 +212,8 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
              pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
-             `git rebase {target}`"
+             `{}`",
+            support::git_hint(&["rebase", &target])
         )));
     }
     // Refusing to throw away *uncommitted* work even under `-f`: the flag is about the branch's
