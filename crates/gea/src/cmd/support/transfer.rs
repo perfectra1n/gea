@@ -37,7 +37,7 @@ use gitea_core::http::{ByteStream, Part, Progress};
 use gitea_model::Attachment;
 
 use crate::args::Refusal;
-use crate::cmd::support::glob::{self, Glob, Separator};
+use crate::cmd::support::glob::{self, Dialect, Glob};
 use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
 use crate::cmd::support::{self, Emit, size};
 use crate::output::table::defang_line;
@@ -422,7 +422,7 @@ fn pick<'a>(
         }
     }
     // A name is one segment, so no separator is special.
-    let globbed = |a: &Attachment| globs.iter().any(|g| g.matches(&a.name, Separator::None));
+    let globbed = |a: &Attachment| globs.iter().any(|g| g.matches(&a.name, Dialect::NAME));
     let picked: Vec<&Attachment> =
         items.iter().filter(|a| named.iter().any(|n| std::ptr::eq(*n, *a)) || globbed(a)).collect();
     if !picked.is_empty() {
@@ -723,6 +723,10 @@ mod tests {
         // nothing, its brackets read as a class first. It is a name first, ignoring case.
         let picked = select(&RELEASE, &items, &["Report[1].PDF".to_owned()]).unwrap();
         assert_eq!(names(picked), ["report[1].pdf"]);
+        // Bug this prevents: `-p 'gea-[^a].zip'` reading the caret as a member of the class, as
+        // Gitea's status-check globs do, though `--path` and a shell negate with it.
+        let picked = select(&RELEASE, &items, &["gea-[^a].zip".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["gea-c.zip"]);
         // `\` escapes a glob character, so it is matched as itself.
         let starred = [attachment("gea*.zip"), attachment("gea-a.zip")];
         let picked = select(&RELEASE, &starred, &["gea\\*.z?p".to_owned()]).unwrap();

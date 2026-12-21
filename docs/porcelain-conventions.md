@@ -125,7 +125,7 @@ A leaf that edits text opens the editor between 4 and 6 (`BodyOpts::resolve`, or
 | Whether a pull request is open | `args::PrState::from(&pr).is_open()` |
 | A dirty-tree check before moving a branch | `GitCtx::porcelain_status` (always lists untracked files, whatever `status.showUntrackedFiles` says) |
 | Steps after a create or edit's main write (boards, links, a push) | `support::follow_ups::FollowUps`: `record(what, retry, result)` each independent step, `fail(what, err)` a read the later steps need, `skip(what, run)` a step that needs a failed one (joined to its retry with `&&`), then `finish()` for `ErrorKind::PartlyDone` (exit 1) |
-| Match a glob (paths, status contexts, asset names) | `support::glob::Glob::new(pattern)?.matches(text, Separator::…)` (`Slash` for paths, `None` for a name or a context); `glob::is_glob` tells a glob from a name; a `--path`-style argument is `args::PathGlob` |
+| Match a glob (paths, status contexts, asset names) | `support::glob::Glob::new(pattern)?.matches(text, Dialect::…)` (`PATH` for paths, `NAME` for one name such as an asset's, `CONTEXT` for a status context as Gitea reads it, where `^` does not negate a class); `glob::is_glob` tells a glob from a name; a `--path`-style argument is `args::PathGlob` |
 | A unit test of a whole command line | `testing::run_captured(argv, fake, testing::checkout)`; the group's whole output contract in one snapshot: `testing::output_report`; a fake server: `testing::{transport, on, one_page, calls, body}` |
 
 ### Values and secrets from a file or stdin

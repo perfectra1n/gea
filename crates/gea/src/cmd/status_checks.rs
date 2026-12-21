@@ -61,7 +61,7 @@ use std::io::Write;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use crate::cmd::support::glob::{Glob, Separator};
+use crate::cmd::support::glob::{Dialect, Glob};
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::{CheckSubject, FailedCheck};
@@ -513,14 +513,14 @@ impl Required {
             }
         } else {
             let matched = |c: &CommitStatus| {
-                self.patterns.iter().any(|(_, g)| g.matches(&c.context, Separator::None))
+                self.patterns.iter().any(|(_, g)| g.matches(&c.context, Dialect::CONTEXT))
             };
             status.statuses.retain(|c| matched(c));
             let missing: Vec<CommitStatus> = self
                 .patterns
                 .iter()
                 .filter(|(_, g)| {
-                    !status.statuses.iter().any(|c| g.matches(&c.context, Separator::None))
+                    !status.statuses.iter().any(|c| g.matches(&c.context, Dialect::CONTEXT))
                 })
                 .map(|(raw, _)| not_reported(raw))
                 .collect();

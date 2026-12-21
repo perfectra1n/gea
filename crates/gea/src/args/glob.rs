@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::Refusal;
-use crate::cmd::support::glob::{self, Glob, Separator};
+use crate::cmd::support::glob::{self, Dialect, Glob};
 
 /// A file path pattern, in one of three shapes, told apart by how it is written:
 ///
@@ -68,7 +68,7 @@ impl Alternative {
             candidate
         };
         (self.file_name_only && subject == self.literal)
-            || self.glob.matches(subject, Separator::Slash)
+            || self.glob.matches(subject, Dialect::PATH)
     }
 }
 

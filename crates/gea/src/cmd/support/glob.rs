@@ -1,27 +1,40 @@
-//! Shell-style globs: `*`, `**`, `?`, `[a-z]`, `[!a-z]` (`[^a-z]` too, in a path), `{a,b}` and `\`
-//! escapes.
+//! Shell-style globs: `*`, `**`, `?`, `[a-z]`, `[!a-z]` (`[^a-z]` too, except in a status
+//! context), `{a,b}` and `\` escapes.
 //!
 //! Hand-written instead of the `globset` crate, which brought the whole `regex` engine into the
 //! release binary (about 400 KiB) for patterns this short. It is the one glob matcher in gea;
-//! each use says which separator is special:
+//! each use names its [`Dialect`], which decides whether `/` is special and what `[^…]` means:
 //!
-//! * `pr diff --path/--exclude` matches **paths**: `*`, `?` and a class stop at `/`, and `**`
-//!   crosses it (`src/**/mod.rs` matches `src/mod.rs` too) — [`Separator::Slash`];
-//! * a branch protection's required status checks match **contexts** the way Gitea does (gobwas
-//!   glob with no separators), so `ci/*` matches `ci/a/b` — [`Separator::None`];
+//! * `pr diff --path/--exclude` matches **paths**, as git does: `*`, `?` and a class stop at
+//!   `/`, `**` crosses it (`src/**/mod.rs` matches `src/mod.rs` too), and `[^a]` negates —
+//!   [`Dialect::PATH`];
 //! * `release download -p` and `issue attachment download -p` match one **name**, which has no
-//!   separator to be special about — [`Separator::None`].
+//!   separator to be special about, with a path's classes (`[^a]` negates) — [`Dialect::NAME`];
+//! * a branch protection's required status checks match **contexts** the way Gitea does (gobwas
+//!   glob): no separators, so `ci/*` matches `ci/a/b`, and only `!` negates a class, `^` being
+//!   one of its characters — [`Dialect::CONTEXT`].
 //!
 //! Matching is memoised over (pattern position, text position), so it is linear in the product
 //! of the two lengths, never exponential, whatever the pattern (`*a*a*a*b`).
 
-/// Whether `/` is special.
+/// How a glob is read: whether `/` is special, and whether `[^…]` negates a class. Only the three
+/// dialects gea has a use for can be named, so no caller can pair a separator with the wrong
+/// class rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Separator {
-    /// `*`, `?` and classes never match `/`; `**` does.
-    Slash,
-    /// Every wildcard matches every character.
-    None,
+pub struct Dialect {
+    /// `*`, `?` and classes never match `/`, and `**` does.
+    slash: bool,
+    /// `[^a]` is `[!a]`, as git and a shell read it; otherwise `^` is a member, as gobwas reads it.
+    caret_negates: bool,
+}
+
+impl Dialect {
+    /// A path, as git reads a pathspec glob.
+    pub const PATH: Self = Self { slash: true, caret_negates: true };
+    /// One name (an asset, an attachment): no separator, a path's classes.
+    pub const NAME: Self = Self { slash: false, caret_negates: true };
+    /// A status context, as Gitea's gobwas glob reads a required check.
+    pub const CONTEXT: Self = Self { slash: false, caret_negates: false };
 }
 
 /// The characters that make a pattern a glob rather than a name.
@@ -74,9 +87,9 @@ impl Glob {
     }
 
     /// Whether the whole of `text` matches.
-    pub fn matches(&self, text: &str, sep: Separator) -> bool {
+    pub fn matches(&self, text: &str, dialect: Dialect) -> bool {
         let text: Vec<char> = text.chars().collect();
-        self.alternatives.iter().any(|tokens| Matcher::new(tokens, &text, sep).run())
+        self.alternatives.iter().any(|tokens| Matcher::new(tokens, &text, dialect).run())
     }
 }
 
@@ -270,14 +283,14 @@ fn class(body: &[char]) -> Token {
 struct Matcher<'a> {
     tokens: &'a [Token],
     text: &'a [char],
-    sep: Separator,
+    dialect: Dialect,
     /// `failed[t * (text.len() + 1) + i]`: token `t` at text position `i` is known not to match.
     failed: Vec<bool>,
 }
 
 impl<'a> Matcher<'a> {
-    fn new(tokens: &'a [Token], text: &'a [char], sep: Separator) -> Self {
-        Self { tokens, text, sep, failed: vec![false; (tokens.len() + 1) * (text.len() + 1)] }
+    fn new(tokens: &'a [Token], text: &'a [char], dialect: Dialect) -> Self {
+        Self { tokens, text, dialect, failed: vec![false; (tokens.len() + 1) * (text.len() + 1)] }
     }
 
     fn run(&mut self) -> bool {
@@ -286,7 +299,7 @@ impl<'a> Matcher<'a> {
 
     /// Whether `c` may be taken by a wildcard that stops at the separator.
     fn crossable(&self, c: char) -> bool {
-        self.sep == Separator::None || c != '/'
+        !self.dialect.slash || c != '/'
     }
 
     fn at(&mut self, t: usize, i: usize) -> bool {
@@ -311,7 +324,7 @@ impl<'a> Matcher<'a> {
                 let Some(c) = here else { return false };
                 let mut inside = ranges.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c));
                 let mut negated = *negated;
-                if *caret && self.sep == Separator::None {
+                if *caret && !self.dialect.caret_negates {
                     // gobwas: `^` is a member, not a negation.
                     (inside, negated) = (inside || c == '^', false);
                 }
@@ -327,7 +340,7 @@ impl<'a> Matcher<'a> {
                 // no directories: there `**/` is gobwas's `**` then a literal `/`, as Gitea reads
                 // it, so `**/build` does not match `build`.
                 let text = self.text;
-                (self.sep == Separator::Slash && self.at(t + 1, i))
+                (self.dialect.slash && self.at(t + 1, i))
                     || (i..text.len()).filter(|j| text[*j] == '/').any(|j| self.at(t + 1, j + 1))
             }
         }
@@ -344,15 +357,15 @@ mod tests {
     #[test]
     fn a_double_star_inside_a_component_is_a_single_star_in_a_path() {
         let g = Glob::new("src/a**/x.rs").unwrap();
-        assert!(g.matches("src/ab/x.rs", Separator::Slash));
-        assert!(!g.matches("src/a/b/x.rs", Separator::Slash), "does not cross /");
+        assert!(g.matches("src/ab/x.rs", Dialect::PATH));
+        assert!(!g.matches("src/a/b/x.rs", Dialect::PATH), "does not cross /");
         let g = Glob::new("**x.rs").unwrap();
-        assert!(g.matches("ax.rs", Separator::Slash) && !g.matches("d/ax.rs", Separator::Slash));
-        assert!(Glob::new("src/**").unwrap().matches("src/a/b", Separator::Slash));
-        assert!(Glob::new("**/mod.rs").unwrap().matches("a/b/mod.rs", Separator::Slash));
-        assert!(Glob::new("a/**/b").unwrap().matches("a/x/y/b", Separator::Slash));
+        assert!(g.matches("ax.rs", Dialect::PATH) && !g.matches("d/ax.rs", Dialect::PATH));
+        assert!(Glob::new("src/**").unwrap().matches("src/a/b", Dialect::PATH));
+        assert!(Glob::new("**/mod.rs").unwrap().matches("a/b/mod.rs", Dialect::PATH));
+        assert!(Glob::new("a/**/b").unwrap().matches("a/x/y/b", Dialect::PATH));
         // In a context every wildcard crosses `/` anyway.
-        assert!(Glob::new("ci/a**").unwrap().matches("ci/ab/c", Separator::None));
+        assert!(Glob::new("ci/a**").unwrap().matches("ci/ab/c", Dialect::CONTEXT));
     }
 
     /// Bug this prevents: `[^x]` negated in a required status context, though Gitea's gobwas
@@ -361,13 +374,15 @@ mod tests {
     #[test]
     fn a_caret_negates_a_class_in_a_path_but_not_in_a_context() {
         let g = Glob::new("ci/[^x]").unwrap();
-        assert!(g.matches("ci/x", Separator::None), "x is in the class");
-        assert!(g.matches("ci/^", Separator::None), "so is ^");
-        assert!(!g.matches("ci/y", Separator::None));
-        assert!(g.matches("ci/y", Separator::Slash), "negated in a path");
-        assert!(!g.matches("ci/x", Separator::Slash));
+        assert!(g.matches("ci/x", Dialect::CONTEXT), "x is in the class");
+        assert!(g.matches("ci/^", Dialect::CONTEXT), "so is ^");
+        assert!(!g.matches("ci/y", Dialect::CONTEXT));
+        assert!(g.matches("ci/y", Dialect::PATH), "negated in a path");
+        assert!(!g.matches("ci/x", Dialect::PATH));
+        // A name negates as a path does: the rule is the dialect's, not the separator's.
+        assert!(g.matches("ci/y", Dialect::NAME) && !g.matches("ci/x", Dialect::NAME));
         let bang = Glob::new("ci/[!x]").unwrap();
-        assert!(bang.matches("ci/y", Separator::None) && !bang.matches("ci/x", Separator::None));
+        assert!(bang.matches("ci/y", Dialect::CONTEXT) && !bang.matches("ci/x", Dialect::CONTEXT));
     }
 
     /// Bug this prevents: a `,` inside a class split the alternatives, so `{a[,]b,c}` became
@@ -375,17 +390,17 @@ mod tests {
     #[test]
     fn a_comma_in_a_class_does_not_split_braces() {
         let glob = Glob::new("{a[,]b,c}").unwrap();
-        assert!(glob.matches("a,b", Separator::None));
-        assert!(glob.matches("c", Separator::None));
-        assert!(!glob.matches("a[", Separator::None) && !glob.matches("]b", Separator::None));
+        assert!(glob.matches("a,b", Dialect::CONTEXT));
+        assert!(glob.matches("c", Dialect::CONTEXT));
+        assert!(!glob.matches("a[", Dialect::CONTEXT) && !glob.matches("]b", Dialect::CONTEXT));
     }
 
     fn path(pattern: &str, text: &str) -> bool {
-        Glob::new(pattern).expect(pattern).matches(text, Separator::Slash)
+        Glob::new(pattern).expect(pattern).matches(text, Dialect::PATH)
     }
 
     fn context(pattern: &str, text: &str) -> bool {
-        Glob::new(pattern).expect(pattern).matches(text, Separator::None)
+        Glob::new(pattern).expect(pattern).matches(text, Dialect::CONTEXT)
     }
 
     #[test]
