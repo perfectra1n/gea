@@ -569,6 +569,15 @@ impl Job<'_> {
                 let state = BackportState::of(git, branch)?.unwrap_or(BackportState::Picking);
                 return Ok(Started::Unfinished(state));
             }
+            // A target that has the change already needs no branch at all: skipped, with its
+            // note, rather than refused over a name nothing would be made under. (A target that
+            // cannot be read here is the refusal's to report: the name is in the way either way.)
+            let last = self.picks.last().map_or("", String::as_str);
+            if let Ok(onto) = fetch_tip(git, self.remote, &format!("refs/heads/{}", self.to))
+                && git.is_ancestor(last, &onto).unwrap_or(false)
+            {
+                return Ok(Started::AlreadyThere);
+            }
             return Err(usage(format!(
                 "branch {branch} already exists; choose another with --branch, or delete it \
                  with `{}` if it is not needed",
@@ -1971,6 +1980,14 @@ mod tests {
             outcome,
             Outcome::Unfinished { branch: "backport-42-release-1".to_owned(), state }
         );
+        // A target that has the change already is skipped, branch of that name or not: nothing
+        // would be made on it.
+        let there = FakeGit::repo()
+            .with_rev("refs/heads/backport-42-release-1")
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_ancestor("c1", "onto");
+        assert_eq!(job(&there, &picks).start().unwrap(), Started::AlreadyThere);
         // Another pull request's backport (`--branch` reused), or another target's, is in the
         // way: refused, and never pointed at that backport's `--continue`.
         // So is #42's backport to release/1 in another repository or on another instance (two
