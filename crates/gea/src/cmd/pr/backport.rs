@@ -1125,8 +1125,12 @@ pub fn landed_commits(
     }
     let max = format!("--max-count={}", pulled.len());
     // Without merges, as the pull request's commits are listed: a merge of the base into the
-    // branch, fast-forwarded with the rest, would otherwise stop the walk short.
-    let landed = authored(git, &["--first-parent", &max, "--no-merges", merge])?;
+    // branch, fast-forwarded with the rest, would otherwise stop the walk short. Bounded by the
+    // merge base, so it never reaches commits the base had before the pull request, one of
+    // which could match a pull request's commit by author and subject. (Matching by patch-id
+    // too would cost a diff per commit on both sides; the bound is what rules out the base's.)
+    let not_before = format!("^{merge_base}");
+    let landed = authored(git, &["--first-parent", &max, "--no-merges", merge, &not_before])?;
     // A rebase drops the commits whose changes the base branch already has, so the run can lack
     // some of the pull request's commits: walk both backwards, matching by author and subject.
     let mut commits = Vec::new();
@@ -1300,6 +1304,9 @@ mod tests {
         assert_eq!(landed_commits(&git, "c3", "B", "H").unwrap(), ["c1", "c2", "c3"]);
         let walk = git.command_lines().into_iter().find(|l| l.contains("--first-parent")).unwrap();
         assert!(walk.contains("--no-merges"), "{walk}");
+        // Bounded by the merge base: the walk never reaches commits the base had before the
+        // pull request, which could match one of its commits by author and subject.
+        assert!(walk.ends_with("c3 ^B"), "{walk}");
 
         let short = FakeGit::repo()
             .with_response(out("c3 P"))
