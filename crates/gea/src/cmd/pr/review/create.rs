@@ -355,6 +355,24 @@ async fn comments_on_diff(
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
         api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
+    // The review is pinned to `commit`, so the diff has to be that commit's: a push between
+    // reading the pull request and the download would show the new head's lines and file the
+    // comments on the old one's. Read the head again, and refuse if it moved.
+    let now = api.repo().get_pull_request(owner, name, found.index()).await?;
+    let now = now.head.as_ref().map(|h| h.sha.as_str()).unwrap_or_default();
+    if let Some(was) = commit.as_deref()
+        && !now.is_empty()
+        && now != was
+    {
+        let short = |sha: &str| sha.chars().take(7).collect::<String>();
+        return Err(usage(crate::output::table::defang_line(&format!(
+            "#{}'s head moved from {} to {} while its diff was being read; run the review again \
+             to see the new diff. Nothing was sent",
+            found.pr.number,
+            short(was),
+            short(now)
+        ))));
+    }
     let existing: Vec<_> = threads::load(api, &found.slug, found.index())
         .await?
         .into_iter()
@@ -697,12 +715,19 @@ mod tests {
     const DIFF: &str = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
 
     fn diff_api() -> gitea_client::Api {
+        diff_api_at("")
+    }
+
+    /// [`diff_api`], with the pull request's head at `head` when it is read again.
+    fn diff_api_at(head: &str) -> gitea_client::Api {
         let f = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/42.diff",
             Canned::text(200, DIFF),
         );
+        let pr = format!(r#"{{"number":42,"head":{{"ref":"feature","sha":"{head}"}}}}"#);
+        let f = testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42", Canned::json(200, pr));
         let f =
             testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42/reviews", testing::one_page("[]"));
         testing::api(Arc::new(f))
@@ -736,8 +761,24 @@ mod tests {
         let mut at = found();
         at.pr.head = Some(gitea_model::PrBranchInfo { sha: sha.to_owned(), ..Default::default() });
         let editor = Interact::for_test(NIT_EDITOR);
-        let edited = comments_on_diff(&diff_api(), &at, &editor, |_| None).await.unwrap();
+        let edited = comments_on_diff(&diff_api_at(sha), &at, &editor, |_| None).await.unwrap();
         assert_eq!(edited.commit.as_deref(), Some(sha));
+    }
+
+    /// Bug this prevents: a push between reading the pull request and downloading its diff, so
+    /// the diff shown was the new head's while the review was pinned to the old one, and every
+    /// comment landed on the wrong lines. The head is read again after the download; a moved
+    /// head is refused before the editor opens.
+    #[tokio::test]
+    async fn a_head_that_moved_before_the_diff_was_read_is_refused() {
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: "a".repeat(40), ..Default::default() });
+        let editor = Interact::for_test("false");
+        let e = comments_on_diff(&diff_api_at(&"b".repeat(40)), &at, &editor, |_| None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("moved") && e.to_string().contains("bbbbbbb"), "{e}");
     }
 
     /// Bug this prevents: a diff edited by mistake moving every comment below it. Nothing is
