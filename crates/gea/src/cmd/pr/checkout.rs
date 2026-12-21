@@ -437,12 +437,27 @@ fn refuse_checked_out_elsewhere(git: &dyn GitCtx, branch: &str, index: i64) -> R
     }
     // In use as git reckons it: checked out, or held by a rebase or bisect stopped there.
     let Some(path) = git.branch_in_use(branch)? else { return Ok(()) };
+    if is_this_worktree(git, &path) {
+        return Err(usage(crate::output::table::defang_line(&format!(
+            "{branch} is held by a rebase or bisect stopped in this worktree; finish or abort it \
+             here first (git rebase --abort, git bisect reset), or check out #{index} with \
+             --detach, under another name with -b <name>, or into a new worktree with \
+             --worktree <path>"
+        ))));
+    }
     Err(usage(crate::output::table::defang_line(&format!(
         "{branch} is in use (checked out, or held by a rebase or bisect) in the worktree at {}; \
          check out #{index} there, or here with --detach, under another name with -b <name>, or \
          into a new worktree with --worktree <path>",
         path.display()
     ))))
+}
+
+/// Whether `path`, a worktree `git worktree list` named, is the one `git` works in.
+fn is_this_worktree(git: &dyn GitCtx, path: &Path) -> bool {
+    let Ok(here) = git.try_run(&["rev-parse", "--show-toplevel"]) else { return false };
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    here.ok && canonical(Path::new(here.stdout.trim_end())) == canonical(path)
 }
 
 /// Fetching over an existing branch that has diverged loses commits. So the head is fetched
@@ -944,6 +959,11 @@ mod tests {
         let e = refuse_checked_out_elsewhere(&git, "feature", 42).expect_err("in use");
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("other"), "{e}");
+        // Bug this prevents: the rebase in the worktree the command runs in named as "the
+        // worktree at <here>", as if it were another one. It is this one: finish it here.
+        let here = GitCli::in_dir(&other);
+        let e = refuse_checked_out_elsewhere(&here, "feature", 42).expect_err("in use");
+        assert!(e.to_string().contains("stopped in this worktree; finish or abort it"), "{e}");
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
