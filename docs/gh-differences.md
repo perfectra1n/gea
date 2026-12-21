@@ -32,7 +32,7 @@ If you are coming from `tea` rather than `gh`, jump to [`-R` means something els
 | `issue attachment`, `pr attachment` | not in `gh` | added | Gitea stores files on issues and comments; see 21 below |
 | `doctor` | not in `gh` | added; exits 1 when a check fails, `--json` or not | One command that says what is wrong with this setup; see 24 below |
 | completion of values | flags and some values, through cobra | every value gea can name, from the configuration and the instance; `--static` for a script that never runs gea | One table keyed on argument types; see 25 below |
-| pull requests | `gh pr` | the same flags where they exist, plus `pr review submit/dismiss`, `checks --watch --required`, `update-branch`, `clean`, `backport`, `pin`, `delete` | Gitea has routes for them; see 24 and 25 below |
+| pull requests | `gh pr` | the same flags where they exist, plus `pr review submit/dismiss`, `checks --watch --required`, `update-branch`, `clean`, `backport`, `pin`, `delete` | Gitea has routes for them; see 26 and 27 below |
 
 Details below. Divergences 1–3 are also covered in [output.md](output.md), which owns the full output contract; this document adds the flag-level ones.
 
