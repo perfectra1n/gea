@@ -59,7 +59,6 @@ use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
-use gitea_core::error::render::command_with;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, ErrorKind, Result};
@@ -598,41 +597,6 @@ fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
     support::resolve::current_branch(rt.git(), "-H/--head")
 }
 
-/// Ask `reviewers` (users and teams, resolved before the create) to review `pr`, a step in
-/// `steps`. A separate
-/// endpoint: `CreatePullRequestOption` has no reviewers field, so this is the second call that
-/// makes `-r` work at all. Its retry is a `gea api` call, since no porcelain verb asks for a
-/// review.
-async fn request_reviews(
-    api: &Api,
-    slug: &RepoSlug,
-    pr: &PullRequest,
-    reviewers: Option<&PullReviewRequestOptions>,
-    steps: &mut FollowUps,
-) -> Result<()> {
-    let Some(body) = reviewers else { return Ok(()) };
-    let n = pr.number;
-    let requested = api
-        .repo()
-        .create_pull_review_requests(&slug.owner, &slug.name, n.get(), body)
-        .await
-        .map(drop);
-    let host = steps.repo().and_then(|r| r.host.as_deref());
-    let path = format!("repos/{slug}/pulls/{n}/requested_reviewers");
-    let users = body.reviewers.iter().flatten();
-    let teams = body.team_reviewers.iter().flatten();
-    let retry = command_with("api", &[&path], host, None);
-    let retry = users
-        .clone()
-        .fold(retry, |cmd, login| cmd.flag_value("-f", &format!("reviewers[]={login}")));
-    let retry = teams
-        .clone()
-        .fold(retry, |cmd, team| cmd.flag_value("-f", &format!("team_reviewers[]={team}")));
-    let who: Vec<&str> = users.chain(teams).map(String::as_str).collect();
-    steps.record(format!("ask {} to review", who.join(", ")), retry, requested)?;
-    Ok(())
-}
-
 /// What a create puts in place once the pull request exists, all found before it was opened.
 #[derive(Debug, Clone, Copy)]
 struct After<'a> {
@@ -658,7 +622,8 @@ async fn finish(
     if pr.number.get() == 0 {
         return Ok(pr);
     }
-    request_reviews(api, slug, &pr, reviewers, steps).await?;
+    let ask = super::reviewers::Ask::Request;
+    super::reviewers::step(api, slug, pr.number, ask, reviewers, steps).await?;
     let n = pr.number;
     if !boards.is_empty() {
         match shared::get_issue(api, slug, n).await {

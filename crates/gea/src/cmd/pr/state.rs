@@ -28,6 +28,7 @@ use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
 
 use super::common;
+use super::reviewers::Ask;
 use crate::args::{OpenClosed, PrSelector, Principal, Switch, UserArg, resolve_users};
 use crate::cmd::issue::meta::{self, DeadlineEdit, DependsEdit, ProjectsEdit};
 use crate::cmd::issue::{attachment, comment, lock, shared, timeline};
@@ -718,6 +719,9 @@ async fn edit(
     // Every team named, every board and every other issue is found before anything is written.
     let named: Vec<&Principal> = reviewers.add.iter().chain(reviewers.remove).collect();
     super::reviewers::check(&api, &found.slug, &named).await?;
+    // The logins too (`@me` is a request), so a failed lookup writes nothing.
+    let ask = super::reviewers::options(&api, reviewers.add).await?;
+    let unask = super::reviewers::options(&api, reviewers.remove).await?;
     let this = found.pr.number;
     args.depends.validate(this)?;
     let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
@@ -808,11 +812,11 @@ async fn edit(
         let patched = patch(rt, &found.slug, index, Value::Object(body)).await?;
         (patched, format!("pull request #{this} was updated"))
     };
-    if !reviewers.is_empty() {
-        super::reviewers::request(&api, &found.slug, this, reviewers.add).await?;
-        super::reviewers::withdraw(&api, &found.slug, this, reviewers.remove).await?;
-    }
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
+    // Steps after the `PATCH`, so a failed one is reported with what it already changed.
+    let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
+    super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
+    super::reviewers::step(&api, slug, this, Ask::Withdraw, unask, &mut steps).await?;
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
         // The card routes take the pull request's *issue* id, not `PullRequest.id`.

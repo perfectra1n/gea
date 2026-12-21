@@ -9,45 +9,69 @@
 
 use gitea_client::Api;
 use gitea_core::Result;
+use gitea_core::error::render::command_with;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_model::PullReviewRequestOptions;
 
 use crate::args::{Principal, resolve_users};
 use crate::cmd::protection::{TeamUse, check_teams_for};
+use crate::cmd::support::follow_ups::FollowUps;
 
 /// Refuse, before any write, a team that cannot review in `slug` (see the module docs).
 pub async fn check(api: &Api, slug: &RepoSlug, who: &[&Principal]) -> Result<()> {
     check_teams_for(api, slug, who, TeamUse::Review).await
 }
 
-/// Ask `who` to review pull request `index`. Nothing is sent when `who` is empty.
-///
-/// The teams are expected to have passed [`check`] already, before the caller wrote anything
-/// else; they are not checked again here.
-pub async fn request(
-    api: &Api,
-    slug: &RepoSlug,
-    index: IssueIndex,
-    who: &[Principal],
-) -> Result<()> {
-    let Some(body) = options(api, who).await? else { return Ok(()) };
-    api.repo()
-        .create_pull_review_requests(&slug.owner, &slug.name, index.get(), &body)
-        .await
-        .map(|_| ())
+/// Which way a review request goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// Ask for a review.
+    Request,
+    /// Withdraw the request.
+    Withdraw,
 }
 
-/// Withdraw the review requests of `who` from pull request `index`. Nothing is sent when `who` is
-/// empty.
-pub async fn withdraw(
+/// Ask (or stop asking) the reviewers in `body`, resolved before anything was written, to review
+/// pull request `index`: a step in `steps`, so a failure is reported with what was done before it
+/// and the `gea api` call that redoes it (no porcelain verb asks for a review). `None` asks
+/// nobody and records nothing.
+pub async fn step(
     api: &Api,
     slug: &RepoSlug,
     index: IssueIndex,
-    who: &[Principal],
+    ask: Ask,
+    body: Option<&PullReviewRequestOptions>,
+    steps: &mut FollowUps,
 ) -> Result<()> {
-    let Some(body) = options(api, who).await? else { return Ok(()) };
-    api.repo().delete_pull_review_requests(&slug.owner, &slug.name, index.get(), &body).await
+    let Some(body) = body else { return Ok(()) };
+    let (o, r, n) = (&slug.owner, &slug.name, index.get());
+    let sent = match ask {
+        Ask::Request => api.repo().create_pull_review_requests(o, r, n, body).await.map(drop),
+        Ask::Withdraw => api.repo().delete_pull_review_requests(o, r, n, body).await,
+    };
+    let host = steps.repo().and_then(|repo| repo.host.as_deref());
+    let path = format!("repos/{slug}/pulls/{index}/requested_reviewers");
+    let users = body.reviewers.iter().flatten();
+    let teams = body.team_reviewers.iter().flatten();
+    let words = match ask {
+        Ask::Request => "api",
+        Ask::Withdraw => "api -X DELETE",
+    };
+    let retry = command_with(words, &[&path], host, None);
+    let retry = users
+        .clone()
+        .fold(retry, |cmd, login| cmd.flag_value("-f", &format!("reviewers[]={login}")));
+    let retry = teams
+        .clone()
+        .fold(retry, |cmd, team| cmd.flag_value("-f", &format!("team_reviewers[]={team}")));
+    let who: Vec<&str> = users.chain(teams).map(String::as_str).collect();
+    let what = match ask {
+        Ask::Request => format!("ask {} to review", who.join(", ")),
+        Ask::Withdraw => format!("withdraw the review request of {}", who.join(", ")),
+    };
+    steps.record(what, retry, sent)?;
+    Ok(())
 }
 
 /// The request body for `who`: logins (one `GET /user` for any number of `@me`) and team names,
@@ -86,9 +110,13 @@ mod tests {
             Arc::new(testing::on(testing::transport(), "POST", route, Canned::json(201, "[]")));
         let api = testing::api(fake.clone());
         let slug = RepoSlug::new("acme", "r");
-        request(&api, &slug, IssueIndex::new(5), &who(&["bob", "acme/core"])).await.unwrap();
-        request(&api, &slug, IssueIndex::new(5), &who(&["acme/core"])).await.unwrap();
-        request(&api, &slug, IssueIndex::new(5), &[]).await.unwrap();
+        let mut steps = FollowUps::new("#5", None);
+        for who in [who(&["bob", "acme/core"]), who(&["acme/core"]), Vec::new()] {
+            let body = options(&api, &who).await.unwrap();
+            let n = IssueIndex::new(5);
+            step(&api, &slug, n, Ask::Request, body.as_ref(), &mut steps).await.unwrap();
+        }
+        assert!(steps.is_done());
         let sent: Vec<serde_json::Value> = testing::calls(&fake, "POST", route)
             .iter()
             .map(|c| serde_json::from_str(&c.body_str()).expect("json"))
@@ -111,6 +139,12 @@ mod tests {
 
     /// `acme/r`, owned by the organization `acme`, whose one team is `core`; and #5 in it.
     fn org_repo() -> Arc<gitea_core::http::FakeTransport> {
+        org_repo_answering(Canned::json(201, "[]"), Canned::json(200, r#"{"login":"me"}"#))
+    }
+
+    /// [`org_repo`], whose review requests are answered with `requests`, `GET /user` with `me`,
+    /// and `PATCH` of #5 with #5.
+    fn org_repo_answering(requests: Canned, me: Canned) -> Arc<gitea_core::http::FakeTransport> {
         let fake = testing::on(
             testing::transport(),
             "GET",
@@ -125,7 +159,10 @@ mod tests {
         );
         let fake = testing::on(fake, "GET", "/api/v1/repos/acme/r/pulls/5", Canned::json(200, PR));
         let fake = testing::on(fake, "POST", "/api/v1/repos/acme/r/pulls", Canned::json(201, PR));
-        let fake = testing::on(fake, "POST", REQUESTS, Canned::json(201, "[]"));
+        let fake = testing::on(fake, "POST", REQUESTS, requests);
+        let fake = testing::on(fake, "GET", "/api/v1/user", me);
+        let fake =
+            testing::on(fake, "PATCH", "/api/v1/repos/acme/r/pulls/5", Canned::json(200, PR));
         Arc::new(testing::on(fake, "DELETE", REQUESTS, testing::empty()))
     }
 
@@ -185,6 +222,29 @@ mod tests {
             serde_json::json!({"reviewers": ["bob"]})
         );
         // Reviewers alone are a change: no PATCH, and no "no changes specified".
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/acme/r/pulls/5").is_empty());
+    }
+
+    /// Bug this prevents: `pr edit 5 --title x --add-reviewer bob` whose review request failed
+    /// after the `PATCH` aborted without saying the title had changed. The logins (`@me` too)
+    /// are resolved before anything is written; the requests are steps after the `PATCH`, so a
+    /// failed one is reported with what was done and the command that redoes it.
+    #[test]
+    fn a_failed_review_request_after_the_edit_says_what_changed() {
+        let refused = Canned::json(422, r#"{"message":"bob is not a collaborator"}"#);
+        let fake = org_repo_answering(refused, Canned::json(200, r#"{"login":"me"}"#));
+        let argv = ["pr", "edit", "5", "-R", "acme/r", "--title", "x", "--add-reviewer", "bob"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).expect_err("partly");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("pull request #5 was updated"), "{said}");
+        assert!(said.contains("ask bob to review"), "{said}");
+        assert!(said.contains("requested_reviewers") && said.contains("reviewers[]=bob"), "{said}");
+        assert_eq!(testing::calls(&fake, "PATCH", "/api/v1/repos/acme/r/pulls/5").len(), 1);
+
+        // `@me` that cannot be resolved stops it before the PATCH.
+        let fake = org_repo_answering(Canned::json(201, "[]"), Canned::json(500, "{}"));
+        let argv = ["pr", "edit", "5", "-R", "acme/r", "--title", "x", "--add-reviewer", "@me"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).expect_err("no login");
         assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/acme/r/pulls/5").is_empty());
     }
 
