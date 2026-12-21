@@ -535,6 +535,20 @@ mod tests {
         assert!(deleted(&tracking, "mine"), "{:?}", tracking.command_lines());
     }
 
+    /// After an ordinary merge the base is at the merge commit, not the head: a renamed copy of
+    /// the head (`git fetch origin pull/7/head:review`) is still #7's by its commit, though the
+    /// base has that commit among its ancestors.
+    #[tokio::test]
+    async fn a_renamed_copy_after_a_merge_commit_is_still_found() {
+        let git = merged_checkout()
+            .with_local_branch("main", "m000000000000000000000000000000000000000", Some("origin"))
+            .with_local_branch("review", HEAD, None)
+            .with_ancestor("refs/heads/review", HEAD)
+            .with_ancestor(HEAD, "refs/heads/main");
+        clean(&git, &server(), &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert!(deleted(&git, "review"), "{:?}", git.command_lines());
+    }
+
     #[tokio::test]
     async fn clean_finds_the_branch_by_head_sha_even_when_renamed() {
         let git = merged_checkout()

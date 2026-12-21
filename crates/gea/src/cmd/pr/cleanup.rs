@@ -140,21 +140,24 @@ fn recorded_for(git: &dyn GitCtx, found: &common::Found) -> Option<String> {
 }
 
 /// Whether `branch`, whose tip is the pull request's head commit, is the head's by that commit:
-/// it tracks the head branch, or the base does not have that commit yet. After a fast-forward
-/// or rebase merge the base's tip *is* the head commit, so a branch cut from the updated base
-/// (`git switch -c next-thing` on `main`) has it too and is not the pull request's. The base is
-/// read as the merge commit and as the local base branch, whichever is here. Shared by `pr
-/// clean` and `pr list --local`.
+/// it tracks the head branch, or the base is not *at* that commit. After a fast-forward or
+/// rebase merge the base's tip is the head commit (the merge commit is the head), so a branch
+/// cut from the updated base (`git switch -c next-thing` on `main`) is there too and is not the
+/// pull request's. After an ordinary merge the base is at the merge commit, so a branch at the
+/// head commit (`git fetch origin pull/7/head:review`) is still the head's copy, though the base
+/// has that commit among its ancestors. Shared by `pr clean` and `pr list --local`.
 pub fn commit_match_is_the_heads(git: &dyn GitCtx, branch: &LocalBranch, pr: &PullRequest) -> bool {
     let Some(head) = pr.head.as_ref() else { return false };
     if branch.upstream.as_deref() == Some(head.r#ref.as_str()) && !head.r#ref.is_empty() {
         return true;
     }
-    let has = |rev: &str| git.is_ancestor(&head.sha, rev).unwrap_or(false);
     let base = pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default();
-    let in_base = (!pr.merge_commit_sha.is_empty() && has(&pr.merge_commit_sha))
-        || (!base.is_empty() && has(&format!("refs/heads/{base}")));
-    !in_base
+    let base_tip = (!base.is_empty())
+        .then(|| git.ref_id(&format!("refs/heads/{base}")).ok().flatten())
+        .flatten();
+    let base_at_head = (!pr.merge_commit_sha.is_empty() && pr.merge_commit_sha == head.sha)
+        || base_tip.as_deref() == Some(&head.sha);
+    !base_at_head
 }
 
 /// The local branch the pull request's head would have under `by`, if one exists.
@@ -1070,13 +1073,24 @@ mod tests {
         assert_eq!(prune(&git, &pr, Some("origin"), Match::HeadSha).unwrap(), Pruned::NothingLocal);
         assert!(git.action_starting_with(&["branch", "-D"]).is_none(), "main is untouched");
 
+        // A copy of the head while the base is elsewhere (an ordinary merge's merge commit) is
+        // the head's; at the base's own tip it is indistinguishable from a branch cut from it,
+        // and is left alone.
         let git = with_head(FakeGit::repo())
-            .with_local_branch("main", HEAD, Some("origin"))
+            .with_local_branch("main", "m000000000000000000000000000000000000000", Some("origin"))
             .with_local_branch("review", HEAD, None)
             .with_ancestor("refs/heads/review", HEAD);
         assert_eq!(
             prune(&git, &pr, Some("origin"), Match::HeadSha).unwrap(),
             Pruned::Deleted { branch: "review".to_owned(), switched_to: None }
+        );
+        let at_base = with_head(FakeGit::repo())
+            .with_local_branch("main", HEAD, Some("origin"))
+            .with_local_branch("review", HEAD, None)
+            .with_ancestor("refs/heads/review", HEAD);
+        assert_eq!(
+            prune(&at_base, &pr, Some("origin"), Match::HeadSha).unwrap(),
+            Pruned::NothingLocal
         );
     }
 
