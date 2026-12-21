@@ -439,6 +439,10 @@ impl Runtime {
         // Only now is the instance known, and git's TLS settings are scoped to its root; the
         // ROOT_URL root joins the same shared set once a repository from the API reveals it.
         let trusted = TrustedRoots::for_instance(client.web_base(), conn.git().clone());
+        // Not during a completion, whose stderr lands on the user's prompt.
+        if trusted.instance_root_refused() && matches!(mode, Mode::Command) {
+            support::warn(&unpassable_note(host.as_str()));
+        }
         let git = guarded(resolver.with_trusted_roots(trusted.clone()), None);
 
         let term = term_for(globals, &config, &host);
@@ -1515,6 +1519,17 @@ pub mod testing {
     }
 }
 
+/// Said when the instance's own URL keeps its TLS settings from reaching git (its path holds an
+/// `=`, which git cannot take in a configuration key): git checks its certificate as usual.
+fn unpassable_note(host: &str) -> String {
+    format!(
+        "note: {host}'s TLS settings (certificate checks, CA, client certificate) cannot be given \
+         to git: its URL path holds '=', which git cannot read in a configuration key. git checks \
+         its certificate as it would by default, and a clone may fail on it. Trust the \
+         instance's CA in the system trust store, or reach it at an address without '='."
+    )
+}
+
 /// Said when the instance's clone URLs name another host than the one gea is configured for,
 /// with certificate checks off: git keeps checking that host, and how to make the two agree.
 fn elsewhere_note(clone_host: &str, instance_host: &str, host: &str) -> String {
@@ -1530,6 +1545,14 @@ fn elsewhere_note(clone_host: &str, instance_host: &str, host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: an instance whose settings could not reach git, silently.
+    #[test]
+    fn the_unpassable_note_names_the_host_and_the_way_out() {
+        let note = super::unpassable_note("git.example.org/a=b");
+        assert!(note.contains("git.example.org/a=b's TLS settings"), "{note}");
+        assert!(note.contains("system trust store"), "{note}");
+    }
+
     /// The note names both hosts and both fixes, on the host the command ran against.
     #[test]
     fn the_other_host_note_names_both_hosts_and_the_fixes() {

@@ -58,7 +58,7 @@ impl InstanceRoot {
     pub fn from_instance_url(url: &str) -> Option<Self> {
         let parsed = reqwest::Url::parse(url).ok()?;
         let path = parsed.path().trim_end_matches('/').trim_end_matches("/api/v1");
-        Self::build(&parsed, path)
+        Self::build(&parsed, path, Origin::Configured)
     }
 
     /// The root a `clone_url` was built from, given the repository's `full_name` (`owner/name`):
@@ -74,32 +74,42 @@ impl InstanceRoot {
         if !tail.eq_ignore_ascii_case(&suffix) {
             return None;
         }
-        Self::build(&parsed, prefix)
+        Self::build(&parsed, prefix, Origin::Learned)
     }
 
-    fn build(parsed: &reqwest::Url, path_prefix: &str) -> Option<Self> {
+    fn build(parsed: &reqwest::Url, path_prefix: &str, origin: Origin) -> Option<Self> {
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
         }
         // `*` is legal in a URL's host (`%2A` decodes to it), and a wildcard to git's
         // `http.<url>` matching: `http.https://*.com/.sslVerify` would cover every `.com` host.
         // It is git's only one; the path is matched by prefix, literally. A host is a DNS name
-        // or an IP literal, so nothing else is let through either.
+        // (`_` included: container and compose service names use it) or an IP literal, so
+        // nothing else is let through either.
         let host = parsed.host_str().filter(|h| {
-            h.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+            h.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'[' | b']' | b':')
+            })
         })?;
         let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         let prefix = path_prefix.trim_matches('/');
         // git reads `-c key=value` up to the first `=`, so a root holding one would end its key
         // early and make the rest a value: `https://h/.proxy=http://evil/` turns
-        // `http.<root>.sslVerify=false` into a proxy setting. Only RFC 3986's unreserved
-        // characters and `/` make a root's path; anything else (`=`, `%`, `;`, quotes,
-        // whitespace) means no root, which leaves git's own, verifying, defaults in place.
-        if !prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/'))
-        {
+        // `http.<root>.sslVerify=false` into a proxy setting. A learned root comes from an
+        // unverified answer, so only RFC 3986's unreserved characters and `/` make its path;
+        // anything else means no root, which leaves git's own, verifying, defaults in place.
+        // The configured one is the user's own address: it keeps whatever the URL parser left
+        // (spaces and controls are percent-encoded by then, which git matches as such) except
+        // `=`, which git cannot take in a key and does not match in encoded form either (it
+        // keeps `%3D` distinct from `=`): such an instance gets no root, and
+        // [`TrustedRoots::instance_root_refused`] says so.
+        let allowed = |b: u8| match origin {
+            Origin::Learned => {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
+            }
+            Origin::Configured => b.is_ascii_graphic() && b != b'=',
+        };
+        if !prefix.bytes().all(allowed) {
             return None;
         }
         let path = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
@@ -134,6 +144,16 @@ pub enum Learned {
     /// instance's, so git keeps checking that host's certificate, and may fail on it. Worth
     /// telling the user, with both names.
     OtherHost { clone_host: String, instance_host: String },
+}
+
+/// Where a root came from, which decides how much of a URL path it may hold: see
+/// [`InstanceRoot::build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// The instance URL the user configured.
+    Configured,
+    /// A clone URL the API returned, over a connection that may be unverified.
+    Learned,
 }
 
 /// An instance's TLS settings as git needs them.
@@ -272,6 +292,9 @@ pub struct TrustedRoots {
     /// The configured instance's host name, which the CA and client certificate are for.
     home: Arc<Option<String>>,
     roots: Arc<Mutex<Vec<InstanceRoot>>>,
+    /// Set when the instance has settings for git but its own URL makes no root (a path holding
+    /// `=`): see [`TrustedRoots::instance_root_refused`].
+    refused: bool,
 }
 
 impl TrustedRoots {
@@ -282,11 +305,24 @@ impl TrustedRoots {
         }
         let home =
             reqwest::Url::parse(instance_url).ok().and_then(|u| u.host_str().map(same_host_name));
-        let roots = Self { tls: Arc::new(tls), home: Arc::new(home), roots: Arc::default() };
-        if let Some(root) = InstanceRoot::from_instance_url(instance_url) {
-            roots.add(root);
+        let mut roots = Self {
+            tls: Arc::new(tls),
+            home: Arc::new(home),
+            roots: Arc::default(),
+            refused: false,
+        };
+        match InstanceRoot::from_instance_url(instance_url) {
+            Some(root) => roots.add(root),
+            None => roots.refused = true,
         }
         roots
+    }
+
+    /// Whether the instance has TLS settings for git that its URL keeps from reaching it: git
+    /// then checks its certificate as it would by default, which the caller should say rather
+    /// than leave a clone to fail on.
+    pub fn instance_root_refused(&self) -> bool {
+        self.refused
     }
 
     /// Add `root`, once.
@@ -590,6 +626,71 @@ mod tests {
         ];
         assert_eq!(ours, expected, "{listed}");
         assert!(!listed.contains("proxy"), "{listed}");
+    }
+
+    /// `git config --get-urlmatch http.<name> <url>` under `roots`' arguments: what git would
+    /// use for `url`.
+    #[cfg(unix)]
+    fn urlmatch(roots: &TrustedRoots, name: &str, url: &str) -> String {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(roots.git_args())
+            .args(["config", "--get-urlmatch", &format!("http.{name}"), url])
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Bug this prevents: the allowlist meant for roots learned from the API also refusing the
+    /// configured instance's own root — an underscore in its host (`gitea_web`, a container
+    /// name) or an encoded space in its sub-path — so its TLS settings silently stopped reaching
+    /// git. Checked against a real git: the key gea writes matches the instance's real URLs.
+    #[cfg(unix)]
+    #[test]
+    fn the_configured_root_reaches_git_for_an_underscore_host_and_an_encoded_path() {
+        for (instance, repo) in [
+            ("https://gitea_web:3000", "https://gitea_web:3000/o/r.git"),
+            ("https://h/git%20server/api/v1", "https://h/git%20server/o/r.git"),
+            ("https://h/git server/", "https://h/git%20server/o/r.git"),
+        ] {
+            let roots = TrustedRoots::for_instance(instance, insecure());
+            assert!(!roots.instance_root_refused(), "{instance}");
+            assert_eq!(urlmatch(&roots, "sslVerify", repo), "false", "{instance} → {repo}");
+            assert_eq!(urlmatch(&roots, "followRedirects", repo), "false", "{instance}");
+        }
+        // A learned root on an underscore host is fine too; its path stays strict.
+        let roots = TrustedRoots::for_instance("https://gitea_web", insecure());
+        assert_eq!(
+            roots.learn_from_clone_url("https://gitea_web:3000/o/r.git", "o/r"),
+            Learned::Root
+        );
+        assert_eq!(
+            roots.learn_from_clone_url("https://gitea_web/a%20b/o/r.git", "o/r"),
+            Learned::Nothing
+        );
+    }
+
+    /// git takes `-c key=value` up to the first `=`, and does not read a `%3D` in a key's URL as
+    /// the `=` of the URL it matches (checked against git 2.56), so a configured instance whose
+    /// path holds `=` cannot be given a key at all. It gets none, and says so, rather than one
+    /// git would misread or never match.
+    #[cfg(unix)]
+    #[test]
+    fn a_configured_root_holding_an_equals_sign_is_refused_out_loud() {
+        let roots = TrustedRoots::for_instance("https://h/a=b/", insecure());
+        assert!(roots.git_args().is_empty(), "{:?}", roots.git_args());
+        assert!(roots.instance_root_refused());
+        assert!(
+            !TrustedRoots::for_instance("https://h/a=b/", GitTls::default())
+                .instance_root_refused(),
+            "nothing to pass, nothing refused"
+        );
+        // And the check that rules out encoding it: git does not match %3D to `=`.
+        let encoded = TrustedRoots::default();
+        encoded.add(InstanceRoot("https://h/a%3Db/".into()));
+        let tls = TrustedRoots { tls: Arc::new(insecure()), ..encoded };
+        assert_eq!(urlmatch(&tls, "sslVerify", "https://h/a=b/o/r.git"), "");
     }
 
     /// A port or path prefix of its own on the instance's host is still learned: that is what
