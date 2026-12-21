@@ -880,6 +880,46 @@ mod tests {
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
 
+    /// Bug this prevents, confirmed with real git: on `topic` with an edit to `docs/x`, `pr
+    /// clean` for a pull request based on `docs`, a branch this clone does not have. `git
+    /// checkout docs`, with no branch of that name, reads `docs` as a path and silently throws
+    /// the edit away. The switch names its revision with `--` after it, so git refuses instead;
+    /// the edit survives and the branch is kept.
+    #[test]
+    fn a_base_named_like_a_directory_never_checks_out_files() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let out =
+                std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["config", "user.name", "t"]);
+        sh(&["config", "user.email", "t@example.org"]);
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/x"), "original\n").unwrap();
+        sh(&["add", "docs/x"]);
+        sh(&["commit", "-q", "-m", "a"]);
+        sh(&["checkout", "-q", "-b", "topic"]);
+        let tip = sh(&["rev-parse", "HEAD"]);
+        std::fs::write(root.join("docs/x"), "my edit\n").unwrap();
+        let mut pr = found("them/proj");
+        if let Some(head) = pr.pr.head.as_mut() {
+            head.sha.clone_from(&tip);
+        }
+        if let Some(base) = pr.pr.base.as_mut() {
+            base.r#ref = "docs".to_owned();
+        }
+        let git = GitCli::in_dir(root);
+        let pruned = prune(&git, &pr, Some("origin"), Match::Name).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "my edit\n", "kept");
+        assert!(matches!(pruned, Pruned::Kept { .. }), "{pruned:?}");
+        assert_eq!(sh(&["branch", "--show-current"]), "topic");
+    }
+
     /// Bug this prevents: `pr clean` switching to the base and then failing to delete the
     /// branch, leaving the user on `main` while saying nothing was changed. A branch checked out
     /// in another worktree is kept before anything is switched; a delete git refuses anyway
@@ -912,8 +952,8 @@ mod tests {
         let pruned = prune(&refused, &found("them/proj"), Some("origin"), Match::Name).unwrap();
         assert_eq!(pruned, Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Refused });
         let lines = refused.command_lines();
-        let back = lines.iter().rposition(|l| l == "checkout --no-overwrite-ignore topic");
-        let away = lines.iter().position(|l| l == "checkout --no-overwrite-ignore main");
+        let back = lines.iter().rposition(|l| l == "checkout --no-overwrite-ignore topic --");
+        let away = lines.iter().position(|l| l == "checkout --no-overwrite-ignore main --");
         assert!(back.is_some() && back > away, "switched back: {lines:?}");
     }
 

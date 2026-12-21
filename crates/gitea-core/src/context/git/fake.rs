@@ -383,7 +383,7 @@ impl GitCtx for FakeGit {
                 return Ok(GitOutput::success().with_stdout(tracked.join("\n")));
             }
             // git checks a branch out in one worktree at a time.
-            ["checkout", "--no-overwrite-ignore", rev]
+            ["checkout", "--no-overwrite-ignore", rev, "--"]
                 if self.worktree_branches.iter().any(|b| b == rev) =>
             {
                 return Ok(GitOutput::failure(
@@ -421,7 +421,7 @@ impl GitCtx for FakeGit {
                     GitOutput::failure(1, "fatal: Not possible to fast-forward, aborting.")
                 });
             }
-            ["log", "--reverse", "--no-merges", pretty, range] => {
+            ["log", "--reverse", "--no-merges", pretty, range, "--"] => {
                 let commits = self.log.get(*range).cloned().unwrap_or_default();
                 let rendered = if *pretty == "--pretty=format:%s" {
                     commits.iter().map(|c| c.subject.clone()).collect::<Vec<_>>().join("\n")

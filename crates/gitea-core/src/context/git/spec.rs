@@ -341,6 +341,10 @@ impl Checkout {
 
     /// The arguments, with `--no-overwrite-ignore` always: git otherwise replaces an ignored
     /// file the target tracks without a word, and lets git itself refuse instead, naming it.
+    ///
+    /// They end with `--`, so every name before it is a revision: without it, `git checkout
+    /// docs` with no branch `docs` reads `docs` as a path and silently replaces the edits under
+    /// it with the index's copy.
     pub fn argv(&self) -> Vec<OsString> {
         let mut argv: Vec<OsString> = vec!["checkout".into(), "--no-overwrite-ignore".into()];
         match self {
@@ -360,6 +364,7 @@ impl Checkout {
                 }
             }
         }
+        argv.push("--".into());
         argv
     }
 }
@@ -439,26 +444,34 @@ mod tests {
         };
         assert_eq!(
             render(Checkout::Rev("main".into())),
-            ["checkout", "--no-overwrite-ignore", "main"]
+            ["checkout", "--no-overwrite-ignore", "main", "--"]
         );
         assert_eq!(
             render(Checkout::Detach("FETCH_HEAD".into())),
-            ["checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD"]
+            ["checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD", "--"]
         );
         assert_eq!(
             render(Checkout::new_branch("pr/7").from_point("FETCH_HEAD")),
-            ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD"]
+            ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD", "--"]
         );
         assert_eq!(
             render(
                 Checkout::new_branch("main").from_point("upstream/main").forced(true).no_track()
             ),
-            ["checkout", "--no-overwrite-ignore", "--no-track", "-B", "main", "upstream/main"]
+            [
+                "checkout",
+                "--no-overwrite-ignore",
+                "--no-track",
+                "-B",
+                "main",
+                "upstream/main",
+                "--"
+            ]
         );
         // `-B` and not `-b --force`: the latter is not a thing, and would fail at runtime.
         assert_eq!(
             render(Checkout::new_branch("pr/7").forced(true)),
-            ["checkout", "--no-overwrite-ignore", "-B", "pr/7"]
+            ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--"]
         );
     }
 

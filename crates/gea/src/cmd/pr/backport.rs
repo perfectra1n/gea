@@ -686,6 +686,7 @@ impl Job<'_> {
             "rev-list",
             "--max-count=1",
             &format!("{onto}..refs/heads/{branch}"),
+            "--",
         ])?;
         if added.is_empty() {
             self.undo(tree, worktree);
@@ -830,7 +831,7 @@ fn warn_kept(worktree: &str, why: &str) {
 fn empty_pick(git: &dyn GitCtx) -> bool {
     let unmerged = git.stdout_of(&["diff", "--name-only", "--diff-filter=U"]);
     matches!(unmerged.as_deref(), Ok(""))
-        && git.succeeds(&["diff", "--cached", "--quiet", "HEAD"]).unwrap_or(false)
+        && git.succeeds(&["diff", "--cached", "--quiet", "HEAD", "--"]).unwrap_or(false)
 }
 
 /// The message for a conflict on `to`: kept, in its worktree and with the command that resumes
@@ -983,7 +984,7 @@ fn ready_to_push(
 ) -> Result<bool> {
     let has_commits = || -> Result<bool> {
         let range = format!("{onto}..refs/heads/{branch}");
-        Ok(!git.stdout_of(&["rev-list", "--max-count=1", &range])?.is_empty())
+        Ok(!git.stdout_of(&["rev-list", "--max-count=1", &range, "--"])?.is_empty())
     };
     if let Some((dir, tree)) = tree {
         // The pick is the worktree's: one still stopped there is the user's to finish first.
@@ -1009,7 +1010,7 @@ fn ready_to_push(
                  finished the pick on the branch yourself, check it (`{}`), mark it done with \
                  `{}`, and run `--continue` again",
                 support::git_hint(&["branch", "-D", branch]),
-                support::git_hint(&["log", branch]),
+                support::git_hint(&["log", branch, "--"]),
                 support::git_hint(&["config", &key, BackportState::Picked.as_str()]),
             ))))
         }
@@ -1119,7 +1120,7 @@ pub fn landed_commits(
     merge_base: &str,
     head: &str,
 ) -> Result<Vec<String>> {
-    let parents = git.stdout_of(&["rev-list", "--parents", "--max-count=1", merge])?;
+    let parents = git.stdout_of(&["rev-list", "--parents", "--max-count=1", merge, "--"])?;
     let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
     let is_merge = parents.len() > 1;
     // A merge commit that is not the head itself (a fast-forward whose last commit is the pull
@@ -1136,7 +1137,7 @@ pub fn landed_commits(
         } else {
             format!("{merge}^1..{merge}^2")
         };
-        let merged = git.stdout_of(&["rev-list", "--reverse", "--no-merges", &range])?;
+        let merged = git.stdout_of(&["rev-list", "--reverse", "--no-merges", &range, "--"])?;
         let commits: Vec<String> = merged.lines().map(str::to_owned).collect();
         if commits.is_empty() {
             return Err(usage(format!(
@@ -1181,7 +1182,7 @@ pub fn landed_commits(
             _ => {
                 let range = format!("{parent}..{head}");
                 let count = git
-                    .stdout_of(&["rev-list", "--count", "--no-merges", &range])
+                    .stdout_of(&["rev-list", "--count", "--no-merges", &range, "--"])
                     .ok()
                     .and_then(|c| c.trim().parse::<u64>().ok());
                 return if count == Some(1) { just_merge() } else { Err(unknown()) };
@@ -1247,6 +1248,8 @@ pub fn landed_commits(
 fn authored(git: &dyn GitCtx, args: &[&str]) -> Result<Vec<(String, String)>> {
     let mut argv = vec!["rev-list", "--reverse", "--format=%an <%ae> %at %s"];
     argv.extend_from_slice(args);
+    // Every argument a revision, never a path that happens to share its name.
+    argv.push("--");
     let out = git.stdout_of(&argv).map_err(|e| {
         e.with_hint(
             "could not list the commits the pull request landed; in a shallow clone, fetch the \
@@ -1409,7 +1412,7 @@ mod tests {
         assert!(walk.contains("--no-merges"), "{walk}");
         // Bounded by the merge base: the walk never reaches commits the base had before the
         // pull request, which could match one of its commits by author and subject.
-        assert!(walk.ends_with("c3 ^B"), "{walk}");
+        assert!(walk.ends_with("c3 ^B --"), "{walk}");
 
         let short = FakeGit::repo()
             .with_response(out("c3 P"))

@@ -411,6 +411,24 @@ mod tests {
         assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("upstream"));
     }
 
+    /// A checkout names a revision, never a path: `docs`, with no branch of that name but a
+    /// directory, is refused rather than read as a pathspec that would replace the edits in it.
+    #[test]
+    fn a_checkout_of_a_name_that_is_only_a_path_is_refused() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/x"), "original\n").unwrap();
+        git_ok(root, &["add", "docs/x"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        std::fs::write(root.join("docs/x"), "my edit\n").unwrap();
+        let git = GitCli::in_dir(root);
+        assert!(git.checkout(&Checkout::Rev("docs".into())).is_err(), "no branch docs");
+        assert!(git.checkout(&Checkout::Detach("docs".into())).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "my edit\n");
+    }
+
     /// A ref moved only from where it was read: `update_ref` refuses one that has moved since
     /// (or, with no old id, one that exists), and `ref_id` reads where one is.
     #[test]

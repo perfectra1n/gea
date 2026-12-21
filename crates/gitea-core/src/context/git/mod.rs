@@ -287,8 +287,14 @@ pub trait GitCtx {
     /// `%s` and not `%B`: the body of every commit concatenated is not a pull request
     /// description, and `--fill` exists to produce something a human would have typed.
     fn commit_subjects(&self, range: &str) -> Result<Vec<String>> {
-        let out =
-            self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%s", range])?;
+        let out = self.stdout_of(&[
+            "log",
+            "--reverse",
+            "--no-merges",
+            "--pretty=format:%s",
+            range,
+            "--",
+        ])?;
         Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
     }
 
@@ -299,8 +305,14 @@ pub trait GitCtx {
 
     /// Subject and body of every commit in `<range>`, oldest first — `--fill-verbose`.
     fn commit_messages(&self, range: &str) -> Result<Vec<CommitMessage>> {
-        let out =
-            self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range])?;
+        let out = self.stdout_of(&[
+            "log",
+            "--reverse",
+            "--no-merges",
+            "--pretty=format:%B%x00",
+            range,
+            "--",
+        ])?;
         Ok(out
             .split('\0')
             .map(str::trim)
