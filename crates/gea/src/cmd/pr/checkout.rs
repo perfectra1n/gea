@@ -153,20 +153,29 @@ fn place(
 /// git can still refuse the switch (an untracked or ignored file in the way); the branch has
 /// moved by then, so the refusal says so, and how to put it back.
 fn switch_to(git: &dyn GitCtx, branch: &str, before: Option<&str>) -> Result<()> {
-    let switched = support::in_the_way(git.checkout(&Checkout::Rev(branch.to_owned())), "checkout");
-    switched.map_err(|e| {
-        if gitea_core::dry_run::withheld(&e) {
-            return e;
-        }
-        let restore = match before {
-            Some(old) => support::git_hint(&["update-ref", &format!("refs/heads/{branch}"), old]),
-            None => support::git_hint(&["branch", "-D", branch]),
-        };
-        e.with_hint(crate::output::table::defang_line(&format!(
-            "{branch} was already moved to the pull request's head before the switch was refused; \
-             `{restore}` puts it back"
-        )))
-    })
+    support::in_the_way(git.checkout(&Checkout::Rev(branch.to_owned())), "checkout")
+        .map_err(|e| moved_before(e, branch, before, "the switch was refused"))
+}
+
+/// `e`, a failure after [`update_branch`] moved `branch` from `before` (`None`: made new), with
+/// a hint saying so and how to put it back. A dry run's withheld write is returned as it is.
+fn moved_before(
+    e: gitea_core::Error,
+    branch: &str,
+    before: Option<&str>,
+    what: &str,
+) -> gitea_core::Error {
+    if gitea_core::dry_run::withheld(&e) {
+        return e;
+    }
+    let restore = match before {
+        Some(old) => support::git_hint(&["update-ref", &format!("refs/heads/{branch}"), old]),
+        None => support::git_hint(&["branch", "-D", branch]),
+    };
+    e.with_hint(crate::output::table::defang_line(&format!(
+        "{branch} was already moved to the pull request's head before {what}; `{restore}` puts \
+         it back"
+    )))
 }
 
 /// Make `branch` track the pull request's head branch, for a pull request whose head branch is in
@@ -230,16 +239,28 @@ fn into_worktree(
     again: &str,
     path: &str,
 ) -> Result<Placed> {
+    // A path already there and not an empty directory is one `git worktree add` refuses: said
+    // before anything moves, rather than after the branch was brought to the head.
+    let at = crate::session::checkout_path(Some(Path::new(path)));
+    if let Some(at) = at.as_ref().map(crate::session::ResolvedPath::as_path)
+        && (at.is_file() || std::fs::read_dir(at).is_ok_and(|mut d| d.next().is_some()))
+    {
+        return Err(usage(crate::output::table::defang_line(&format!(
+            "{path} is already there and not an empty directory; choose another --worktree path"
+        ))));
+    }
     if git.checked_out_branches()?.iter().any(|b| b == branch) {
         let pull_ref = format!("refs/pull/{}/head", pr.number.get());
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         git.worktree_add(Path::new(path), &head, true)?;
         return Ok(Placed::Detached);
     }
+    let before = git.ref_id(&format!("refs/heads/{branch}"))?;
     update_branch(git, remote, pr, branch, force, again)?;
     // On the branch itself, which no worktree has: what `track` then configures is the branch
-    // the new worktree is on.
-    git.worktree_add(Path::new(path), branch, false)?;
+    // the new worktree is on. Refused anyway, the branch has moved: said, with how to undo it.
+    git.worktree_add(Path::new(path), branch, false)
+        .map_err(|e| moved_before(e, branch, before.as_deref(), "the worktree was made"))?;
     Ok(Placed::Branch)
 }
 
@@ -821,6 +842,7 @@ mod tests {
         assert!(said.contains("git update-ref refs/heads/feature 0ld"), "{said}");
         let e = switch_to(&git, "feature", None).unwrap_err();
         assert!(render(&e).contains("git branch -D feature"), "{}", render(&e));
+        assert!(render(&e).contains("switch was refused"), "{}", render(&e));
         let fine = gitea_core::context::git::FakeGit::repo();
         switch_to(&fine, "feature", Some("0ld")).unwrap();
     }
@@ -1022,6 +1044,57 @@ mod tests {
         // `track` writes is for the branch the worktree is on.
         assert!(lines.iter().any(|l| l == "worktree add ../review feature"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("checkout")), "{lines:?}");
+    }
+
+    /// Bug this prevents: `--worktree` at a path already taken moving the branch to the pull
+    /// request's head and only then failing in `git worktree add`. A path that is there and not
+    /// an empty directory is refused before anything moves; a `worktree add` that fails anyway
+    /// says the branch moved, and how to put it back.
+    #[test]
+    fn a_worktree_path_already_taken_moves_nothing() {
+        let taken = tempfile::tempdir().unwrap();
+        std::fs::write(taken.path().join("file"), "x").unwrap();
+        let path = taken.path().to_str().unwrap();
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/pull/42/head", "fresh")
+            .with_rev("fresh^{commit}");
+        let e =
+            into_worktree(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN, path)
+                .expect_err("taken");
+        assert!(e.to_string().contains("already"), "{e}");
+        assert!(
+            !git.command_lines()
+                .iter()
+                .any(|l| l.starts_with("update-ref") || l.starts_with("fetch")),
+            "{:?}",
+            git.command_lines()
+        );
+
+        let refused = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("feature", "0ld", None)
+            .with_advertised("refs/pull/42/head", "fresh")
+            .with_rev("fresh^{commit}")
+            .with_ancestor("refs/heads/feature", "fresh^{commit}")
+            .with_response(gitea_core::context::git::GitOutput::success()) // fetch
+            .with_response(gitea_core::context::git::GitOutput::success()) // update-ref
+            .with_response(gitea_core::context::git::GitOutput::failure(
+                128,
+                "fatal: could not create",
+            ));
+        let e = into_worktree(
+            &refused,
+            "origin",
+            &pr("feature", None, 0),
+            "feature",
+            false,
+            AGAIN,
+            "../new",
+        )
+        .expect_err("worktree add failed");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("git update-ref refs/heads/feature 0ld"), "{said}");
     }
 
     /// The same when the branch is checked out in another worktree of this clone: git would
