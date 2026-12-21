@@ -355,6 +355,14 @@ pub fn shared_runner(inst: &'static Instance) -> Result<&'static RunnerGuard<'st
     Ok(runner)
 }
 
+/// Whether [`TestRepo::wait_for_runs_completed`] stops waiting: `idle` (time with no run in
+/// progress) has used up `timeout`, or the whole wait has run past the hard cap, which is
+/// [`JOB_HARD_LIMIT`] or `timeout` if that is longer — a caller's longer timeout is never cut
+/// short by the cap.
+fn gave_up(idle: Duration, elapsed: Duration, timeout: Duration) -> bool {
+    idle >= timeout || elapsed >= timeout.max(JOB_HARD_LIMIT)
+}
+
 /// Whether a run in API status `status` stops the idle clock of
 /// [`TestRepo::wait_for_runs_completed`]: only a run a runner is executing. `queued`, `waiting`,
 /// `requested` and `pending` wait for a runner, and count.
@@ -383,8 +391,9 @@ fn take_actions_lease() {
     });
 }
 
-/// How long a run may stay queued or in progress before a wait gives up on it regardless: the
-/// runner's own job `timeout` (see [`config_yaml`]) and a minute for it to report. Not a test's
+/// How long a run may stay in progress before a wait gives up on it regardless (unless the
+/// caller's own timeout is longer): the runner's own job `timeout` (see [`config_yaml`]) and a
+/// minute for it to report. Not a test's
 /// budget — a run that is moving is waited for — only the bound that keeps `cargo test`, which
 /// has no timeout of its own, from waiting forever on a runner that died.
 pub const JOB_HARD_LIMIT: Duration = Duration::from_secs(11 * 60);
@@ -511,9 +520,9 @@ impl TestRepo<'_> {
                 idle += now - last;
             }
             last = now;
-            if idle >= timeout || started.elapsed() >= JOB_HARD_LIMIT {
+            if gave_up(idle, started.elapsed(), timeout) {
                 return Err(format!(
-                    "after {:?} ({idle:?} of it with no run queued or in progress), {} still did \
+                    "after {:?} ({idle:?} of it with no run in progress), {} still did \
                      not have {at_least} completed run(s) for {sha}: [{seen}]",
                     started.elapsed(),
                     self.slug()
@@ -527,6 +536,19 @@ impl TestRepo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hard cap never undercuts a caller's own, longer, timeout.
+    #[test]
+    fn the_hard_cap_is_the_longer_of_the_two() {
+        let long = JOB_HARD_LIMIT * 2;
+        let past_cap = JOB_HARD_LIMIT + Duration::from_secs(1);
+        assert!(!gave_up(Duration::ZERO, past_cap, long), "a longer timeout is honoured");
+        assert!(gave_up(Duration::ZERO, long, long));
+        let short = Duration::from_secs(90);
+        assert!(gave_up(Duration::ZERO, past_cap, short), "the cap ends a run that never ends");
+        assert!(gave_up(short, Duration::from_secs(100), short), "idle time runs out");
+        assert!(!gave_up(Duration::from_secs(10), Duration::from_secs(100), short));
+    }
 
     /// Bug this prevents: a dead runner's queued run pausing the wait's clock, so the test hung
     /// until the hard limit instead of failing within its timeout.
