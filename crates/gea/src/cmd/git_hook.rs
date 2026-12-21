@@ -138,7 +138,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Answered before anything else: no runtime, no configuration, no request. Somebody reaching
     // for `delete` deserves the explanation immediately, not after a failed auth lookup.
     if let Cmd::Delete(a) = &args.command {
-        return Err(delete_is_not_what_it_sounds_like(&a.hook));
+        return Err(delete_is_not_what_it_sounds_like(globals, &a.hook));
     }
 
     let table = match &args.command {
@@ -155,7 +155,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // file rather than behind a complaint about configuration, a blocking stdin read does not
     // belong inside the async block, and — the part that matters — `edit` with no script at all
     // must fail **before** it spends a request finding out.
-    let ready = Ready::read(&args.command, &mut std::io::stdin())?;
+    let ready = Ready::read(globals, &args.command, &mut std::io::stdin())?;
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
@@ -248,14 +248,14 @@ enum Ready<'a> {
 }
 
 impl<'a> Ready<'a> {
-    fn read(command: &'a Cmd, stdin: &mut dyn std::io::Read) -> Result<Self> {
+    fn read(globals: &GlobalOpts, command: &'a Cmd, stdin: &mut dyn std::io::Read) -> Result<Self> {
         Ok(match command {
             Cmd::List => Self::List,
             Cmd::View(a) => Self::View(a),
             Cmd::Edit(a) => Self::Edit(a, Source::read(a, stdin)?),
             Cmd::Disable(a) => Self::Disable(a),
             // `run` refuses this before reading anything; the same refusal if it ever gets here.
-            Cmd::Delete(a) => return Err(delete_is_not_what_it_sounds_like(&a.hook)),
+            Cmd::Delete(a) => return Err(delete_is_not_what_it_sounds_like(globals, &a.hook)),
         })
     }
 }
@@ -369,10 +369,13 @@ fn detail(table: &mut Table, h: &GitHook) {
 }
 
 /// The whole point of the hidden `delete` subcommand.
-fn delete_is_not_what_it_sounds_like(hook: &str) -> gitea_core::Error {
+/// Answered before the runtime, so the command it names carries the `--host` and `-R` typed.
+fn delete_is_not_what_it_sounds_like(globals: &GlobalOpts, hook: &str) -> gitea_core::Error {
     support::usage(format!(
-        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `gea git-hook disable {hook}`. This clears the script; the hook remains listed with active=false.",
-        KNOWN_HOOKS.join(", ")
+        "Git hooks cannot be deleted (fixed hooks: {}). Disable {hook:?} with `{}`. This clears \
+         the script; the hook remains listed with active=false.",
+        KNOWN_HOOKS.join(", "),
+        support::Reach::of(globals).typed("git-hook disable").operand(hook)
     ))
 }
 
@@ -401,10 +404,22 @@ mod tests {
     /// name `disable` and say the hook survives.
     #[test]
     fn delete_is_refused_with_the_truth_about_what_the_api_does() {
-        let e = delete_is_not_what_it_sounds_like("pre-receive");
+        let e = delete_is_not_what_it_sounds_like(&GlobalOpts::default(), "pre-receive");
         assert_eq!(e.exit_code(), 2);
         let text = e.to_string();
         assert!(text.contains("gea git-hook disable pre-receive"), "{text}");
+        // Bug this prevents: the command named without the `--host` and `-R` typed, so pasted
+        // anywhere else it disabled the hook of another repository, or of none.
+        let typed = GlobalOpts {
+            host: Some("forge.test".into()),
+            repo: Some("o/r".parse().unwrap()),
+            ..GlobalOpts::default()
+        };
+        let text = delete_is_not_what_it_sounds_like(&typed, "pre-receive").to_string();
+        assert!(
+            text.contains("`gea git-hook disable pre-receive --host forge.test -R o/r`"),
+            "{text}"
+        );
         assert!(text.contains("fixed hooks"), "{text}");
         assert!(text.contains("clears the script"), "{text}");
         for name in KNOWN_HOOKS {
@@ -521,7 +536,7 @@ mod tests {
     fn a_hook_name_is_sent_as_typed_so_a_newer_gitea_stays_reachable() {
         // No allowlist: `proc-receive` is not in KNOWN_HOOKS and must still be expressible.
         assert!(!KNOWN_HOOKS.contains(&"proc-receive"));
-        let e = delete_is_not_what_it_sounds_like("proc-receive");
+        let e = delete_is_not_what_it_sounds_like(&GlobalOpts::default(), "proc-receive");
         assert!(e.to_string().contains("gea git-hook disable proc-receive"), "{e}");
     }
 

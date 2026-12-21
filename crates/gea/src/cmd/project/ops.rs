@@ -124,7 +124,7 @@ impl Scope {
         let host = host.to_owned();
         match api.org().get(owner).await {
             Ok(_) => return Ok(Self::Org { name: owner.to_owned(), host }),
-            Err(e) if is_not_found(&e) => {}
+            Err(e) if e.is_not_found() => {}
             Err(e) => return Err(e),
         }
         let me = api.user().get_current().await?;
@@ -511,7 +511,7 @@ impl Side {
         match listing {
             Ok((Scope::User { name, .. }, _)) => Ok(Self::Unwritable(name)),
             Ok((scope, boards)) => Ok(Self::Read(scope, boards)),
-            Err(e) if is_not_found(&e) || matches!(e.kind(), ErrorKind::Forbidden { .. }) => {
+            Err(e) if e.is_not_found() || matches!(e.kind(), ErrorKind::Forbidden { .. }) => {
                 Ok(Self::Unreadable(e))
             }
             Err(e) => Err(e),
@@ -709,10 +709,6 @@ fn read_only(user: &str, host: &str) -> Error {
          can be listed (`{}`); to change one, sign in as {user}.",
         command_with("project list", &[], Some(host), None).flag_value("--owner", user)
     ))
-}
-
-fn is_not_found(e: &Error) -> bool {
-    matches!(e.kind(), ErrorKind::ResourceNotFound { .. } | ErrorKind::RouteNotFound { .. })
 }
 
 /// Where a column should end up.

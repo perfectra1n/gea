@@ -184,7 +184,7 @@ pub(crate) fn needs_body(event: &ReviewStateType) -> bool {
 /// Text that must have words (a review body that needs one, a dismissal's reason), as `-b`,
 /// `-F` or `-e` gave it: `Ok(Some)` with words, `Ok(None)` when none of them was given (to be
 /// asked for). Empty from `-b` or `-F` (`flagged`) is a usage error naming the three ways to give
-/// it; empty from the editor is "never mind", [`ErrorKind::Cancelled`], as an emptied prompt is.
+/// it; empty from the editor is "never mind", [`ErrorKind::Cancelled`](gitea_core::ErrorKind::Cancelled), as an emptied prompt is.
 pub(crate) fn needed_words(
     read: Option<String>,
     flagged: bool,

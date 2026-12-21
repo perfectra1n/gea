@@ -247,7 +247,7 @@ pub(crate) async fn fetch_jobs(
 /// `join!` rather than `try_join!` — and then unwrapped in a fixed order. `try_join!` returns
 /// whichever error *arrived* first, so a run that is both gone and unreadable would report a
 /// different reason depending on the network; unwrapping `run` first keeps the message stable.
-/// Split out from [`view`] so a `FakeTransport` test can assert the requests without a
+/// Split out from [`view()`] so a `FakeTransport` test can assert the requests without a
 /// [`Runtime`].
 pub(crate) async fn fetch_view(
     api: &Api,

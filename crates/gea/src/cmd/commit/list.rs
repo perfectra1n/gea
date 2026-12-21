@@ -1,7 +1,7 @@
 //! `gea commit list`.
 
 use clap::Args as ClapArgs;
-use gitea_core::error::{ErrorKind, Result};
+use gitea_core::error::{NotFound, Result};
 use gitea_core::http::encode;
 
 use super::target;
@@ -117,7 +117,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
 
 /// Whether a 404 from the history of a path means no commit touched it: a resource 404, or, once
 /// the repository is known to exist (`reached`), one the client could not tell from a missing
-/// repository ([`resolve::is_missing`]).
+/// repository ([`gitea_core::Error::answered_not_found`]).
 fn no_history(e: &gitea_core::Error, reached: bool) -> bool {
-    matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) || (reached && resolve::is_missing(e))
+    e.not_found() == Some(NotFound::Object) || (reached && e.answered_not_found())
 }

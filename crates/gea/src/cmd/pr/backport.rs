@@ -220,8 +220,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if !pr.merged || pr.merge_commit_sha.is_empty() {
         return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
     }
+    let base = base_branch(pr)?;
     let remote = remote_of(rt, &found)?;
-    let base = pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
     fetch_tip(git, &remote, &format!("refs/heads/{base}"))?;
     let head = fetch_tip(git, &remote, &format!("refs/pull/{n}/head"))?;
     let picks = landed_commits(git, &pr.merge_commit_sha, &pr.merge_base, &head)?;
@@ -562,6 +562,19 @@ fn conflicted(said: String) -> StepFailure {
     StepFailure { reason: said, request: None, hint: None, exit: 1 }
 }
 
+/// The branch `pr` was merged into. The server leaves it out only for a damaged pull request,
+/// and fetching `refs/heads/` with no name would fail with git's words instead: refused first.
+fn base_branch(pr: &PullRequest) -> Result<&str> {
+    match pr.base.as_ref().map(|b| b.r#ref.as_str()) {
+        Some(base) if !base.trim().is_empty() => Ok(base),
+        _ => Err(usage(format!(
+            "the server did not say which branch #{} was merged into, so its commits cannot be \
+             found on it; backport it by hand with `git cherry-pick -x`",
+            pr.number
+        ))),
+    }
+}
+
 /// The base repository's remote in this clone, which the backports are fetched from and pushed to.
 fn remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
     crate::cmd::repo::remote_for(rt, &found.slug)?.ok_or_else(|| {
@@ -602,7 +615,7 @@ fn fetch_tip(git: &dyn GitCtx, remote: &str, refname: &str) -> Result<String> {
 }
 
 /// Whether a cherry-pick stopped on a commit (a conflict, nothing to commit, or a commit git
-/// could not make), which [`Job::pick`] tells apart by the unmerged files and the index. A
+/// could not make), which [`Job::picked`] tells apart by the unmerged files and the index. A
 /// sequence stopped before a commit began (an untracked file in the way) has no
 /// `CHERRY_PICK_HEAD`: it is a failure, aborted by the undo.
 fn picking(git: &dyn GitCtx) -> bool {
@@ -1484,6 +1497,20 @@ mod tests {
             .with_response(out("M c1 main")) // M = git merge main, the head itself
             .with_response(out("commit c1\nal 1 one")); // what the pull request brought
         assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1"]);
+    }
+
+    /// Bug this prevents: a merged pull request with no base branch fetched as `refs/heads/`,
+    /// failing with git's words. It is refused before anything runs.
+    #[test]
+    fn a_pull_request_with_no_base_branch_is_refused() {
+        let mut pr = PullRequest { number: 7.into(), ..Default::default() };
+        let e = base_branch(&pr).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("which branch #7 was merged into"), "{e}");
+        pr.base = Some(gitea_model::PrBranchInfo { r#ref: " ".into(), ..Default::default() });
+        assert!(base_branch(&pr).is_err());
+        pr.base = Some(gitea_model::PrBranchInfo { r#ref: "main".into(), ..Default::default() });
+        assert_eq!(base_branch(&pr).unwrap(), "main");
     }
 
     /// Bug this prevents: a pull request whose merge base Gitea did not report backported as

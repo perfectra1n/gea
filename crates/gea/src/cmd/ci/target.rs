@@ -259,12 +259,12 @@ async fn resolve_commit(
         Some(full) => full,
         None => match resolve::expand_sha(git, api, slug, given).await {
             Ok(full) => full,
-            Err(e) if resolve::is_missing(&e) => {
+            Err(e) if e.answered_not_found() => {
                 let branch = given.as_str();
                 return match resolve_branch(api, slug, branch, Some(branch.to_owned())).await {
                     Ok(r) => Ok(r),
                     // Neither: report the commit, which is what the input looked like.
-                    Err(b) if resolve::is_missing(&b) => {
+                    Err(b) if b.answered_not_found() => {
                         Err(support::not_found(gitea_core::error::Resource::Commit, given, slug))
                     }
                     Err(b) => Err(b),

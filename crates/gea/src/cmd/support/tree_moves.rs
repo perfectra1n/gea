@@ -144,28 +144,58 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
 /// Files git would *remove* instead (a tracked directory going where an untracked file sits) are
 /// said as such: the {what} would remove them.
 pub fn in_the_way<T>(moved: Result<T>, what: &str) -> Result<T> {
-    moved.map_err(|err| {
-        // git names each kind under its own line, and may refuse for both at once.
-        let kinds = [
-            (gitea_core::context::git::in_the_way(&err), "overwrite", "untracked or ignored"),
-            (gitea_core::context::git::removed_in_the_way(&err), "remove", "untracked"),
-        ];
-        let refused: Vec<(Vec<String>, &str, &str)> = kinds
-            .into_iter()
-            .filter_map(|(paths, does, which)| Some((paths?, does, which)))
-            .collect();
-        if refused.is_empty() {
-            return err;
+    moved.map_err(|err| match Blocked::of(&err) {
+        Some(blocked) => {
+            let them = blocked.them();
+            super::usage(format!(
+                "the {what} would {}; move {them} aside (or delete {them}), then run the command \
+                 again",
+                blocked.said()
+            ))
         }
-        let said: Vec<String> =
-            refused.iter().map(|(paths, does, which)| refused_as(paths, does, which)).collect();
-        let one = refused.iter().map(|(paths, ..)| paths.len()).sum::<usize>() == 1;
-        let them = if one { "it" } else { "them" };
-        super::usage(format!(
-            "the {what} would {}; move {them} aside (or delete {them}), then run the command again",
-            said.join(", and ")
-        ))
+        None => err,
     })
+}
+
+/// The local files git refused a checkout or fast-forward over: untracked or ignored files it
+/// would overwrite, and untracked files it would remove. git names each kind under its own line
+/// and may refuse for both at once, so both are kept: moving one kind aside would only meet the
+/// refusal over the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocked {
+    /// Untracked or ignored files the move would overwrite.
+    pub overwrite: Vec<String>,
+    /// Untracked files the move would remove.
+    pub remove: Vec<String>,
+}
+
+impl Blocked {
+    /// The files `err` is git refusing over, or `None` when it is any other failure.
+    pub fn of(err: &gitea_core::Error) -> Option<Self> {
+        let overwrite = gitea_core::context::git::in_the_way(err).unwrap_or_default();
+        let remove = gitea_core::context::git::removed_in_the_way(err).unwrap_or_default();
+        (!overwrite.is_empty() || !remove.is_empty()).then_some(Self { overwrite, remove })
+    }
+
+    /// What the move would do to them: "overwrite 1 untracked or ignored file you have locally:
+    /// a, and remove 1 untracked file you have locally: b", at most five of each named.
+    pub fn said(&self) -> String {
+        let kinds = [
+            (&self.overwrite, "overwrite", "untracked or ignored"),
+            (&self.remove, "remove", "untracked"),
+        ];
+        let said: Vec<String> = kinds
+            .into_iter()
+            .filter(|(paths, ..)| !paths.is_empty())
+            .map(|(paths, does, which)| refused_as(paths, does, which))
+            .collect();
+        said.join(", and ")
+    }
+
+    /// `it` for one file, `them` for several.
+    pub fn them(&self) -> &'static str {
+        if self.overwrite.len() + self.remove.len() == 1 { "it" } else { "them" }
+    }
 }
 
 /// "overwrite 2 untracked or ignored files you have locally: a, b", at most five named.

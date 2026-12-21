@@ -61,7 +61,7 @@ use std::io::Write;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use crate::cmd::support::glob::{Glob, Separator};
+use crate::cmd::support::glob::{Dialect, Glob};
 use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::{CheckSubject, FailedCheck};
@@ -251,13 +251,8 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
         }),
         // Only an unknown commit: a 404 on a later page must not throw away what was read. A
         // bare 404 under `/repos/{owner}/{repo}` is classified as a missing repository
-        // (unprobed); `is_missing` reads either shape as "no such commit here".
-        Err(e)
-            if (e.is_not_found() || crate::cmd::support::resolve::is_missing(&e))
-                && first.is_none() =>
-        {
-            Ok(none())
-        }
+        // (unprobed); `answered_not_found` reads either shape as "no such commit here".
+        Err(e) if (e.is_not_found() || e.answered_not_found()) && first.is_none() => Ok(none()),
         Err(e) => Err(e),
     }
 }
@@ -518,14 +513,14 @@ impl Required {
             }
         } else {
             let matched = |c: &CommitStatus| {
-                self.patterns.iter().any(|(_, g)| g.matches(&c.context, Separator::None))
+                self.patterns.iter().any(|(_, g)| g.matches(&c.context, Dialect::CONTEXT))
             };
             status.statuses.retain(|c| matched(c));
             let missing: Vec<CommitStatus> = self
                 .patterns
                 .iter()
                 .filter(|(_, g)| {
-                    !status.statuses.iter().any(|c| g.matches(&c.context, Separator::None))
+                    !status.statuses.iter().any(|c| g.matches(&c.context, Dialect::CONTEXT))
                 })
                 .map(|(raw, _)| not_reported(raw))
                 .collect();

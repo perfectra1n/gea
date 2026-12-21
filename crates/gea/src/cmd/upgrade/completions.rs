@@ -62,7 +62,7 @@ fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
     // A script that cannot be read gives no kind to keep: it is left as it is, and said.
     let installed = crate::cmd::completion::read_script(&file.path).ok_or_else(|| {
         "could not read the installed script, so it was left as it is; write it again with \
-         `gea completion <shell> > <file>`"
+         `gea completion SHELL > FILE`"
             .to_owned()
     })?;
     let kind = crate::cmd::completion::kind_of(&installed);

@@ -110,7 +110,7 @@ mod tests {
             Arc::new(testing::on(testing::transport(), "POST", route, Canned::json(201, "[]")));
         let api = testing::api(fake.clone());
         let slug = RepoSlug::new("acme", "r");
-        let mut steps = FollowUps::new("#5", None);
+        let mut steps = FollowUps::new("#5", crate::cmd::support::follow_ups::Carry::default());
         for who in [who(&["bob", "acme/core"]), who(&["acme/core"]), Vec::new()] {
             let body = options(&api, &who).await.unwrap();
             let n = IssueIndex::new(5);

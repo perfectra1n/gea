@@ -7,7 +7,7 @@ them/proj
 
 pull mirror  none
   Gitea can only make a repository a pull mirror when it is created:
-  `gea repo create <name> --mirror-from <url>`.
+  `gea repo create NAME --mirror-from URL`.
 
 push mirrors  2 (force push of every branch and tag)
 

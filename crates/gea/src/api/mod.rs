@@ -199,7 +199,7 @@ fn compile_output(globals: &GlobalOpts) -> Result<Triad> {
         // the `problem:` fact; a paragraph here would be printed twice.
         let flag = globals.fields_flag();
         return Err(usage(format!(
-            "gea api cannot list fields for arbitrary endpoints. Specify {flag} id,name, inspect with --jq keys, or list fields with `gea raw <group> <op> {flag}`."
+            "gea api cannot list fields for arbitrary endpoints. Specify {flag} id,name, inspect with --jq keys, or list fields with `gea raw GROUP OP {flag}`."
         )));
     }
     Triad::untabled(globals)

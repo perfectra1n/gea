@@ -57,7 +57,7 @@ use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use gitea_core::types::{RepoRef, RepoSlug, Timestamp};
+use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
@@ -86,7 +86,7 @@ pub struct Cx {
     host: String,
     /// The repository a follow-up command names, when `-R` or `--host` pointed there
     /// ([`follow_ups::carried`]).
-    pub carried: Option<RepoRef>,
+    pub carried: follow_ups::Carry,
     /// The editor, resolved — `git config core.editor` and all — only when one is opened, and
     /// the browser for `-w/--web`.
     pub interact: support::Interact,
@@ -102,7 +102,7 @@ impl Cx {
     }
 
     /// For a command that works without one — `gea label list --org acme`.
-    pub fn global(rt: &Runtime, _globals: &GlobalOpts, emit: Emit) -> Self {
+    pub fn global(rt: &Runtime, globals: &GlobalOpts, emit: Emit) -> Self {
         Self {
             api: support::api(rt),
             term: *rt.term(),
@@ -110,7 +110,7 @@ impl Cx {
             web: support::WebUrl::root(rt),
             repo: None,
             host: rt.host().to_string(),
-            carried: None,
+            carried: follow_ups::Carry::identity(globals),
             interact: support::Interact::of(rt),
             debug: rt.is_debug(),
         }
@@ -139,7 +139,7 @@ impl Cx {
             emit: emit.bind(&term).to(Sink::Buffer(buf.clone())),
             repo: slug,
             host: "git.example.org".to_owned(),
-            carried: None,
+            carried: follow_ups::Carry::identity(globals),
             interact: support::Interact::for_test("true"),
             debug: false,
         }
@@ -577,7 +577,7 @@ pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
 pub async fn latest_release(cx: &Cx) -> Result<Release> {
     cx.api.repo().get_latest_release(cx.owner()?, cx.name()?).await.map_err(|e| {
         // A missing route is a server without the endpoint, not a repository without releases.
-        if !support::answered_not_found(&e) {
+        if !e.answered_not_found() {
             return e;
         }
         let slug = cx.repo().ok();

@@ -10,8 +10,8 @@ use std::str::FromStr;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
-use gitea_core::error::Result;
 use gitea_core::error::render::Command;
+use gitea_core::error::{NotFound, Result};
 use gitea_core::types::ids::{IssueIndex, ProjectId};
 use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::Issue;
@@ -303,8 +303,15 @@ impl Board {
 
     /// `gea {group} edit {n} --add-project <id>` (or `--remove-project`), the command that
     /// retries putting the issue on this board or taking it off. By id, which always finds the
-    /// board: its title may be on both the repository's boards and the owner's.
-    fn retry(&self, steps: &FollowUps, group: &str, n: IssueIndex, flag: BoardFlag) -> Command {
+    /// board: its title may be on both the repository's boards and the owner's. `n` is the
+    /// issue's number, or `NUMBER` for a pull request whose number is not known.
+    fn retry(
+        &self,
+        steps: &FollowUps,
+        group: &str,
+        n: impl std::fmt::Display,
+        flag: BoardFlag,
+    ) -> Command {
         let flag = match flag {
             BoardFlag::Add => "--add-project",
             BoardFlag::Remove => "--remove-project",
@@ -320,6 +327,16 @@ impl Board {
 enum BoardFlag {
     Add,
     Remove,
+}
+
+impl BoardFlag {
+    /// The step, as a partial report names it: `put it on "Roadmap"`.
+    fn step(self, title: &str) -> String {
+        match self {
+            Self::Add => format!("put it on {title:?}"),
+            Self::Remove => format!("take it off {title:?}"),
+        }
+    }
 }
 
 // --------------------------------------------------------------------------- dependencies
@@ -521,9 +538,8 @@ pub async fn keep_existing_links(
                 // A 404 for the issue; were the repository gone, the create would say so.
                 Err(e)
                     if matches!(
-                        e.kind(),
-                        gitea_core::ErrorKind::ResourceNotFound { .. }
-                            | gitea_core::ErrorKind::RepoNotFound { .. }
+                        e.not_found(),
+                        Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository)
                     ) =>
                 {
                     support::warn(&format!(
@@ -624,17 +640,19 @@ impl EditExtras<'_> {
     }
 
     /// Leave every change to retry with its own `gea {group} edit {n}` command: a read they all
-    /// needed failed (recorded with [`FollowUps::fail`]).
-    pub fn skip(&self, steps: &mut FollowUps, group: &str, n: IssueIndex) {
-        let edit = |steps: &FollowUps| steps.gea(format_args!("{group} edit {n}"));
+    /// needed failed (recorded with [`FollowUps::fail`]), and each is named under it. `n` is the
+    /// issue's number, or `NUMBER` when it is not known.
+    pub fn skip(&self, steps: &mut FollowUps, group: &str, n: impl std::fmt::Display + Copy) {
         let boards = (self.add.iter().map(|b| (BoardFlag::Add, b)))
             .chain(self.remove.iter().map(|b| (BoardFlag::Remove, b)));
-        let commands = boards
-            .map(|(flag, board)| board.retry(steps, group, n, flag))
-            .chain(self.links.iter().map(|link| edit(steps).flag(&link.flag())))
+        let skipped = boards
+            .map(|(flag, board)| (flag.step(board.title()), board.retry(steps, group, n, flag)))
+            .chain(self.links.iter().map(|link| {
+                (link.describe(), steps.gea(format_args!("{group} edit {n}")).flag(&link.flag()))
+            }))
             .collect::<Vec<_>>();
-        for command in commands {
-            steps.skip(command);
+        for (what, command) in skipped {
+            steps.skip(what, command);
         }
     }
 }
@@ -678,7 +696,7 @@ pub async fn after_edit(
         let title = board.title();
         let retry = board.retry(steps, at.group, n, BoardFlag::Remove);
         let result = unplace(at.api, at.term, issue, board).await;
-        steps.record(format!("take it off {title:?}"), retry, result)?;
+        steps.record(BoardFlag::Remove.step(title), retry, result)?;
     }
     if links.is_empty() {
         return Ok(());
@@ -706,7 +724,7 @@ async fn put_on(
         let title = board.title();
         let retry = board.retry(steps, at.group, n, BoardFlag::Add);
         let result = place(at.api, at.term, issue, board).await;
-        steps.record(format!("put it on {title:?}"), retry, result)?;
+        steps.record(BoardFlag::Add.step(title), retry, result)?;
     }
     Ok(())
 }
@@ -783,9 +801,17 @@ mod tests {
                 html_url: String::new(),
             },
         };
-        let mut steps = FollowUps::new("issue #5 was updated", None);
+        let mut steps = FollowUps::new(
+            "issue #5 was updated",
+            crate::cmd::support::follow_ups::Carry::default(),
+        );
         let (add, remove) = ([board(8, "Shared")], [board(4, "Shared")]);
-        EditExtras { add: &add, remove: &remove, links: &[] }.skip(&mut steps, "issue", 5.into());
+        steps.fail("read #5 as an issue".into(), gitea_core::error::usage("boom")).unwrap();
+        EditExtras { add: &add, remove: &remove, links: &[] }.skip(
+            &mut steps,
+            "issue",
+            IssueIndex::new(5),
+        );
         let e = steps.finish().unwrap_err();
         let gitea_core::ErrorKind::PartlyDone { retry, .. } = e.kind() else {
             panic!("{:?}", e.kind())

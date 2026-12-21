@@ -369,12 +369,14 @@ fn headline(e: &Error) -> String {
 /// Each explanation is a hint: the error keeps its kind, so a missing route still exits 5 and a
 /// refused credential 4.
 fn explain(e: Error) -> Error {
-    match &*e.kind {
-        ErrorKind::RouteNotFound { .. } | ErrorKind::ResourceNotFound { .. } => e.with_hint(
+    if e.is_not_found() {
+        return e.with_hint(
             "/api/v1/version was not found. This may not be a Gitea server, or the URL may be \
              wrong. Check the browser address, including any subpath such as \
              https://example.org/gitea.",
-        ),
+        );
+    }
+    match &*e.kind {
         ErrorKind::NotAuthenticated { .. } | ErrorKind::TokenRejected { .. } => e.with_hint(
             "this instance requires a credential even for its public metadata, which means \
              REQUIRE_SIGNIN_VIEW is on. Run `gea auth login` first, or pass a token in \

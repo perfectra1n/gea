@@ -34,7 +34,7 @@ pub enum Header {
     Skip,
 }
 
-/// [`write`], for one record of a stream: the header row only when `header` says so.
+/// [`write()`], for one record of a stream: the header row only when `header` says so.
 pub fn write_rows(
     value: &Value,
     fields: &[String],

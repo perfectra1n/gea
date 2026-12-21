@@ -31,8 +31,9 @@ use super::create::{LineComment, Side};
 /// diff.
 pub const HELP: &str = "\
 # Write a comment on the lines below the diff line it is about, each starting with \"# \".
-# A \"#\" alone is a blank line in the comment. Lines starting \"###\" are comments already on
-# the pull request; they are not sent again.
+# A \"#\" alone is a blank line in the comment, between two of its paragraphs; an empty line
+# is refused. Lines starting \"###\" are comments already on the pull request; they are not
+# sent again.
 # Do not change, add or remove the diff's own lines: the comments would land on the wrong
 # lines, so an edited diff is refused (what you wrote is kept). Lines above the diff, like
 # these, are ignored.
@@ -49,6 +50,8 @@ pub enum Mangled {
     Unanchored { line: usize },
     /// A `###` line that is not one of the comments already on the pull request gea showed.
     Stray { line: usize },
+    /// An empty line where the diff has none: no diff line and no comment line.
+    Empty { line: usize },
 }
 
 impl fmt::Display for Mangled {
@@ -66,6 +69,11 @@ impl fmt::Display for Mangled {
                 f,
                 "the comment on line {line} is not under a line of a file's changes (a +, - or \
                  context line)"
+            ),
+            Self::Empty { line } => write!(
+                f,
+                "line {line} is empty, and an empty line is not part of the diff; write a blank \
+                 comment line as `#`"
             ),
             Self::Stray { line } => write!(
                 f,
@@ -285,7 +293,12 @@ pub fn parse(diff: &str, shown: &str, edited: &str) -> Result<Vec<LineComment>, 
         }
         close(&mut open, &mut out);
         match want.get(next) {
+            // A blank line where the diff has a blank line (an editor trimmed its space) is that
+            // diff line.
             Some(expected) if expected.text.trim_end() == line.trim_end() => next += 1,
+            // Any other empty line is neither a diff line nor a comment line: refused, as
+            // anything else is, rather than guessed at.
+            Some(_) if line.trim().is_empty() => return Err(Mangled::Empty { line: n }),
             // Blank lines an editor leaves after the end are not a change.
             None if line.trim().is_empty() => {}
             _ => return Err(Mangled::Changed { line: n }),
@@ -411,6 +424,65 @@ diff --git a/f b/f
             parse(DIFF, &seed(), &edited).unwrap(),
             [c("src/a.rs", 10, Side::New, "first\n\nthird\nsecond-style")]
         );
+    }
+
+    /// A bare `#` inside a comment is a paragraph break in that one comment, the way to write a
+    /// blank line in it.
+    #[test]
+    fn a_bare_hash_is_a_paragraph_break_in_one_comment() {
+        let edited = with_after(" keep one", &["# first paragraph", "#", "# second paragraph"]);
+        assert_eq!(
+            parse(DIFF, &seed(), &edited).unwrap(),
+            [c("src/a.rs", 10, Side::New, "first paragraph\n\nsecond paragraph")]
+        );
+    }
+
+    /// A removed line, a blank context line, an added line.
+    const BLANK_CONTEXT: &str = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,2 @@
+-old
+ 
++new
+";
+
+    /// The seed of [`BLANK_CONTEXT`] with its diff lines from `-old` on replaced by `lines`.
+    fn blank_context(lines: &[&str]) -> String {
+        let seed = annotate(1, &RepoSlug::new("o", "r"), BLANK_CONTEXT, &[]);
+        let head = &seed[..seed.find("-old\n").unwrap()];
+        format!("{head}{}\n", lines.join("\n"))
+    }
+
+    /// Bug this prevents: an empty line typed in the buffer skipped, which beside a blank
+    /// context line put a comment on whichever of the two the parser guessed was the diff's.
+    /// An empty line is the diff's only where the diff has one; any other is refused, saying
+    /// how to write a blank line in a comment, and nothing is placed.
+    #[test]
+    fn an_empty_line_is_the_diffs_or_refused() {
+        let shown = annotate(1, &RepoSlug::new("o", "r"), BLANK_CONTEXT, &[]);
+        let parsed = |lines: &[&str]| parse(BLANK_CONTEXT, &shown, &blank_context(lines));
+        // The context line, its space trimmed by the editor: it is the diff's.
+        assert_eq!(
+            parsed(&["-old", "# on old", "", "+new"]).unwrap(),
+            [c("a.txt", 1, Side::Old, "on old")]
+        );
+        // Two empty lines where the diff has one: refused, not placed on either.
+        let two = ["-old", "", "# which?", "", "+new"];
+        let line = blank_context(&two[..4]).lines().count();
+        let e = parsed(&two).unwrap_err();
+        assert_eq!(e, Mangled::Empty { line });
+        assert!(e.to_string().contains("write a blank comment line as `#`"), "{e}");
+        assert_eq!(
+            parsed(&["-old", "# on old", "", "", "+new"]),
+            Err(Mangled::Empty {
+                line: blank_context(&["-old", "# on old", "", ""]).lines().count()
+            })
+        );
+        // Between a comment and an ordinary diff line too.
+        let edited = with_after(" keep one", &["# first", ""]);
+        assert!(matches!(parse(DIFF, &seed(), &edited), Err(Mangled::Empty { .. })));
     }
 
     #[test]

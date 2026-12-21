@@ -284,6 +284,9 @@ fn find_cycle(start: &str, table: &BTreeMap<String, String>) -> Option<Vec<Strin
 
 // ----------------------------------------------------------------------------------- list
 
+/// `alias list`'s note when there is none.
+const NO_ALIASES: &str = "no aliases configured. Add one with `gea alias set NAME 'COMMAND'`.";
+
 fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, FieldTable::Local(FIELDS))? else {
         return Ok(());
@@ -302,10 +305,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     // Emptiness is not an error, and the note goes to stderr so `gea alias list | wc -l` stays
     // honest.
     if aliases.is_empty() && !emit.machine() {
-        support::note(
-            &term,
-            "no aliases configured. Add one with `gea alias set <name> '<command>'`.",
-        );
+        support::note(&term, NO_ALIASES);
     }
     emit.value(payload, |table| {
         table.headers(["NAME", "EXPANSION"]);
@@ -869,6 +869,12 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `gea alias set <name>` in the note, which a shell reads as a redirect.
+    #[test]
+    fn the_no_aliases_note_pastes() {
+        crate::cmd::support::testing::assert_pasteable(NO_ALIASES);
+    }
 
     fn table(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()

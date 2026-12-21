@@ -47,7 +47,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         if crate::session::dry_run().is_some() {
             return Err(support::usage(
                 "--dry-run cannot preview `gea man --dir`: it writes files. Run it without \
-                 --dry-run, or print one page with `gea man <command>`.",
+                 --dry-run, or print one page with `gea man COMMAND`.",
             ));
         }
         std::fs::create_dir_all(dir)?;

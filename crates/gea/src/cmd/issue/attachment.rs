@@ -19,8 +19,8 @@ use gitea_client::query::{
 use gitea_core::error::Result;
 use gitea_core::error::render::{Command, command_with};
 use gitea_core::http::{Part, Progress};
+use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{AttachmentId, CommentId, IssueIndex};
-use gitea_core::types::{RepoRef, RepoSlug};
 use gitea_model::{Attachment, EditAttachmentOptions};
 
 use super::comment::{self, On};
@@ -131,7 +131,8 @@ pub struct DownloadArgs {
     #[arg(value_name = "NAME")]
     pub names: Vec<String>,
 
-    /// Only attachments whose name matches this glob. Repeatable
+    /// Only attachments with this name (ignoring case) or, failing that, whose name matches this
+    /// glob (`*`, `?`, `[a-z]`, `{a,b}`; `\` matches the next character as itself). Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 
@@ -385,7 +386,7 @@ struct Here<'a> {
     /// `issue` or `pr`, for the commands messages name.
     group: &'static str,
     /// The repository a retry names ([`carried`](crate::cmd::support::follow_ups::carried)).
-    carried: Option<&'a RepoRef>,
+    carried: &'a crate::cmd::support::follow_ups::Carry,
 }
 
 impl Here<'_> {
@@ -399,7 +400,8 @@ impl Here<'_> {
         let words = self.host.words(self.group, verb);
         let instance = crate::session::instance();
         let cmd = command_with(&words, &[], instance.as_deref(), Some(self.slug));
-        self.host.on(cmd).to_string()
+        // As the caller: an attachment is uploaded, renamed or deleted as its uploader.
+        self.carried.as_caller(self.host.on(cmd)).to_string()
     }
 }
 
@@ -436,7 +438,7 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
     if !a.clobber {
         refuse_taken(host, &existing, &names, "pass --clobber to replace it, or rename the file")?;
     }
-    let mut steps = FollowUps::new(String::new(), here.carried.cloned());
+    let mut steps = FollowUps::new(String::new(), here.carried.clone());
     let mut uploaded = Vec::with_capacity(names.len());
     for (path, name) in a.files.iter().zip(&names) {
         let shown = path.display().to_string();
@@ -1045,7 +1047,7 @@ mod tests {
             issue: gitea_core::types::ids::IssueIndex::new(5),
             comment: gitea_core::types::ids::CommentId::new(77),
         };
-        let steps = super::FollowUps::new("x", None);
+        let steps = super::FollowUps::new("x", crate::cmd::support::follow_ups::Carry::default());
         assert_eq!(
             host.retry(&steps, "pr", "upload", &["my notes.txt"]).to_string(),
             "gea pr attachment upload 5 'my notes.txt' --comment 77"

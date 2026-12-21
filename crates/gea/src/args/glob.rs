@@ -4,10 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::Refusal;
-use crate::cmd::support::glob::{Glob, Separator};
-
-/// The characters that make a pattern a glob rather than a name.
-const GLOB_META: &[char] = &['*', '?', '[', '{'];
+use crate::cmd::support::glob::{self, Dialect, Glob};
 
 /// A file path pattern, in one of three shapes, told apart by how it is written:
 ///
@@ -21,6 +18,11 @@ const GLOB_META: &[char] = &['*', '?', '[', '{'];
 ///   directory matches everything under it, as a name does (`packages/*` is every file in every
 ///   package); with a trailing slash (`packages/*/`, or on one brace alternative as in
 ///   `{docs/,src/}`) it matches only directories.
+///
+/// A glob is read as `.gitignore` reads one even where its parts look like names: each brace
+/// alternative with no `/` but a trailing one (`{docs/,src/}`, like `build*/`) is a directory
+/// name at any depth, while `docs/` on its own, which is no glob, is the root's `docs` only, as
+/// a git pathspec reads it. Anchor a glob with a leading `/` (`/{docs/,src/}`) for the root's.
 ///
 /// The root on its own (`/`, `./` or `.`) matches the whole tree.
 #[derive(Debug, Clone)]
@@ -66,7 +68,7 @@ impl Alternative {
             candidate
         };
         (self.file_name_only && subject == self.literal)
-            || self.glob.matches(subject, Separator::Slash)
+            || self.glob.matches(subject, Dialect::PATH)
     }
 }
 
@@ -114,12 +116,12 @@ impl FromStr for PathGlob {
         let shape = if pattern.is_empty() || pattern == "." {
             // The root on its own (`/`, `./`, `.`) is the directory everything is under.
             Shape::Dir(String::new())
-        } else if pattern.contains(GLOB_META) {
+        } else if glob::is_glob(pattern) {
             // As a name, `app/[id]/` is the directory `app/[id]`; as a glob, `packages/*/` is
             // `packages/*` matched against directories only.
             let bare = pattern.trim_end_matches('/');
             let refused = |why: String| Refusal::new(format!("{raw:?} is not a glob: {why}"));
-            let alternatives = crate::cmd::support::glob::expand(bare)
+            let alternatives = glob::expand(bare)
                 .map_err(refused)?
                 .into_iter()
                 .map(|alt| {
@@ -218,6 +220,12 @@ mod tests {
         assert!(!g.matches("docs"), "a file named docs is no directory");
         assert!(!g.matches("README.md"));
         // One alternative a directory, the other not.
+        // A glob, so read as `.gitignore` reads one: a directory name at any depth, unlike
+        // `docs/` on its own; anchored with a leading `/`.
+        assert!(g.matches("site/docs/a.md"));
+        assert!(!glob("docs/").matches("site/docs/a.md"));
+        assert!(!glob("/{docs/,src/}").matches("site/docs/a.md"));
+        assert!(glob("/{docs/,src/}").matches("docs/a.md"));
         let mixed = glob("{target/,*.lock}");
         assert!(mixed.matches("target/debug/x"));
         assert!(mixed.matches("Cargo.lock"));

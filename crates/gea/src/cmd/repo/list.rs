@@ -14,7 +14,8 @@
 use clap::Args as ClapArgs;
 use futures::TryStreamExt;
 use gitea_client::Api;
-use gitea_core::{ErrorKind, Result};
+use gitea_core::Result;
+use gitea_core::error::NotFound;
 use gitea_model::Repository;
 
 use crate::args::{RepoKindArgs, UserArg, Visibility, VisibilityArgs};
@@ -295,8 +296,8 @@ async fn fetch(
             match collect(api.user().list_repos(owner, &query), args, window).await {
                 Err(e)
                     if matches!(
-                        e.kind(),
-                        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { .. }
+                        e.not_found(),
+                        Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository)
                     ) =>
                 {
                     let query = gitea_client::query::OrgListReposQuery::default();

@@ -60,7 +60,7 @@ use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::context::git::{AgitPush, AgitRef, FetchSpec, GitCtx};
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::LabelId;
+use gitea_core::types::ids::{IssueIndex, LabelId};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullRequestOption, PullRequest, PullReviewRequestOptions};
 
@@ -265,11 +265,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let created = if args.agit {
         agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
     } else {
-        classic(rt, &api, args, &slug, &base, &draft).await
+        classic(rt, &api, args, &slug, &base, &draft).await.map(|pr| (pr, None))
     };
 
-    let pr = match created {
-        Ok(pr) => pr,
+    let (pr, pushed_as) = match created {
+        Ok(made) => made,
         Err(e) => {
             if let Some(path) = &recovery {
                 support::warn(&format!(
@@ -283,11 +283,28 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if let Some(path) = recovery {
         let _ = std::fs::remove_file(path);
     }
+    if args.agit
+        && (!args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some())
+    {
+        // Said once the pull request exists, plainly, rather than silently dropping the flags:
+        // AGit carries only the title and description, and the rest have to be applied to it
+        // afterwards, as the caller who opened it.
+        let identity = support::Identity::of(globals);
+        let n = known_number(&pr, pushed_as);
+        support::note(rt.term(), &agit_leftovers(rt.host(), &slug, n, &identity));
+    }
 
     let carried = follow_ups::carried(rt, globals, &slug);
-    let mut steps = FollowUps::new(format!("pull request #{} was opened", pr.number), carried);
+    let n = known_number(&pr, pushed_as);
+    let mut steps = FollowUps::new(opened(n), carried);
     let after = After { boards: &boards, reviewers: reviewers.as_ref() };
-    let pr = finish(rt, &api, args, &slug, pr, after, &mut steps).await?;
+    let pr = match n {
+        Some(n) => finish(rt, &api, args, &slug, (pr, n), after, &mut steps).await?,
+        None => {
+            unidentified(args, &boards, &mut steps)?;
+            pr
+        }
+    };
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
     steps.finish()
 }
@@ -629,17 +646,12 @@ async fn finish(
     api: &Api,
     args: &Args,
     slug: &RepoSlug,
-    pr: PullRequest,
+    (pr, n): (PullRequest, IssueIndex),
     After { boards, reviewers }: After<'_>,
     steps: &mut FollowUps,
 ) -> Result<PullRequest> {
-    // A dry run's AGit preview has no pull request to finish.
-    if pr.number.get() == 0 {
-        return Ok(pr);
-    }
     let ask = super::reviewers::Ask::Request;
-    super::reviewers::step(api, slug, pr.number, ask, reviewers, steps).await?;
-    let n = pr.number;
+    super::reviewers::step(api, slug, n, ask, reviewers, steps).await?;
     if !boards.is_empty() {
         match shared::get_issue(api, slug, n).await {
             Ok(issue) => {
@@ -674,16 +686,73 @@ async fn finish(
     }
 }
 
+/// The main write, said as done: `pull request #12 was opened`, or with no number when none is
+/// known, never `#0`.
+fn opened(n: Option<IssueIndex>) -> String {
+    match n {
+        Some(n) => format!("pull request #{n} was opened"),
+        None => "a pull request was opened".to_owned(),
+    }
+}
+
+/// An AGit push the server took whose pull request nobody could identify (not read back, and the
+/// push's reply named no number): the steps [`finish`] takes cannot run, so each is left to its
+/// own `gea pr edit NUMBER` command under that one failure. Nothing when no step was asked for.
+fn unidentified(args: &Args, boards: &[meta::Board], steps: &mut FollowUps) -> Result<()> {
+    let due = args.deadline.deadline.filter(|_| args.agit);
+    let asked = !args.reviewer.is_empty() || !boards.is_empty() || due.is_some();
+    // A dry run withholds the push, so it never gets here; if it did, it made nothing to finish.
+    if !asked || crate::session::dry_run().is_some() {
+        return Ok(());
+    }
+    steps.fail(
+        "identify the pull request the push made".to_owned(),
+        usage(
+            "the push succeeded, but which pull request it made could not be told; find its \
+             number with `gea pr list`",
+        ),
+    )?;
+    for who in &args.reviewer {
+        let retry = steps.gea("pr edit NUMBER").flag_value("--add-reviewer", who.as_ref());
+        steps.skip(format!("ask {who} to review"), retry);
+    }
+    meta::EditExtras { add: boards, remove: &[], links: &[] }.skip(steps, "pr", "NUMBER");
+    if let Some(due) = due {
+        steps.skip(
+            "set the due date".to_owned(),
+            steps.gea(format_args!("pr edit NUMBER --deadline {due}")),
+        );
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------------ AGit
 
-/// The note for flags an AGit push cannot carry: what to run once the pull request exists, its
-/// number standing as `NUMBER` since the server has not given one yet.
-fn agit_leftovers(host: &gitea_core::config::HostKey, slug: &RepoSlug) -> String {
-    let edit =
-        gitea_core::error::render::command("pr edit NUMBER", Some(&host.to_string()), Some(slug));
+/// The number of the pull request an AGit push made: the one read back, else the one the
+/// server's reply to the push named. `None` when neither is known: a pull request that could not
+/// be read back is a default one, numbered 0, which names nothing.
+fn known_number(pr: &PullRequest, pushed_as: Option<IssueIndex>) -> Option<IssueIndex> {
+    Some(pr.number).filter(|n| n.get() > 0).or(pushed_as)
+}
+
+/// The note for flags an AGit push cannot carry, once the push made pull request `n` (`NUMBER`
+/// when its number is not known): what to run to apply them.
+fn agit_leftovers(
+    host: &gitea_core::config::HostKey,
+    slug: &RepoSlug,
+    n: Option<IssueIndex>,
+    identity: &support::Identity,
+) -> String {
+    let number = n.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
+    let edit = identity.on(gitea_core::error::render::command_with(
+        &format!("pr edit {number}"),
+        &[],
+        Some(&host.to_string()),
+        Some(slug),
+    ));
     format!(
         "AGit push options carry only the title and description; apply assignees, labels and \
-         the milestone with `{edit}` once the pull request exists"
+         the milestone with `{edit}`"
     )
 }
 
@@ -695,7 +764,7 @@ async fn agit(
     base: &str,
     draft: &Draft,
     remote: Option<&str>,
-) -> Result<PullRequest> {
+) -> Result<(PullRequest, Option<IssueIndex>)> {
     let topic = topic_for(rt, args)?;
     let remote = remote.ok_or_else(|| {
         usage(format!(
@@ -710,12 +779,6 @@ async fn agit(
         .with_title(&draft.title)
         .with_body(&draft.body)
         .forced(args.force_push);
-
-    if !args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some() {
-        // Said once, plainly, rather than silently dropping the flags: AGit carries only the title
-        // and description, and the rest have to be applied afterwards.
-        support::note(rt.term(), &agit_leftovers(rt.host(), slug));
-    }
 
     // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
     let argv = render_argv(&push.to_push_spec().argv());
@@ -746,13 +809,15 @@ async fn agit(
     // successfully. That was fixed in the decoder, and the same shape reappeared one call
     // further out, where every other possible error reaches it too. Fixing the decoder fixed one
     // error; this fixes the position.
-    match locate(api, slug, outcome.pull_index, base, &topic).await {
-        Ok(Some(pr)) => Ok(pr),
+    // The number the server's reply named, for whoever needs it when the read-back fails.
+    let pushed_as = outcome.pull_index.filter(|n| *n > 0).map(IssueIndex::new);
+    let pr = match locate(api, slug, outcome.pull_index, base, &topic).await {
+        Ok(Some(pr)) => pr,
         // The push succeeded, so the pull request exists; we just could not identify which one.
         // Reporting that honestly beats failing a command that did what it was asked.
         Ok(None) => {
             support::warn("pushed; could not identify the pull request the server created");
-            Ok(PullRequest::default())
+            PullRequest::default()
         }
         // Distinct from the case above and worth its own words: there we could not work out
         // WHICH pull request, here we know which and could not read it. Neither fails.
@@ -765,9 +830,10 @@ async fn agit(
                     "push succeeded and the pull request exists, but fetching it failed. No result on stdout: {e}"
                 ),
             });
-            Ok(PullRequest::default())
+            PullRequest::default()
         }
-    }
+    };
+    Ok((pr, pushed_as))
 }
 
 /// An argv rendered for a human to read, which is all `--debug` needs.
@@ -1022,15 +1088,75 @@ mod tests {
         assert!(shown.contains("non-fast-forward"), "{shown}");
     }
 
-    /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
+    /// Bug this prevents: `pr edit 0` printed after an AGit push whose pull request could not be
+    /// read back (a default one, numbered 0). The number the push's reply named is used, and
+    /// with neither known the note says `NUMBER`.
     #[test]
-    fn agit_leftovers_say_a_command_that_pastes() {
+    fn the_agit_note_never_names_pull_request_zero() {
+        let read = |n: i64| PullRequest { number: n.into(), ..PullRequest::default() };
+        assert_eq!(super::known_number(&read(12), Some(7.into())), Some(12.into()));
+        assert_eq!(super::known_number(&read(0), Some(7.into())), Some(7.into()));
+        assert_eq!(super::known_number(&read(0), None), None);
         let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
-        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"));
+        let identity = crate::cmd::support::Identity::default();
+        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"), None, &identity);
         assert!(said.contains("`gea pr edit NUMBER --host forge.test -R o/r`"), "{said}");
         crate::cmd::support::testing::assert_pasteable(&said);
     }
 
+    /// The note names a command that pastes, as the caller who opened the pull request.
+    #[test]
+    fn agit_leftovers_say_a_command_that_pastes() {
+        let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
+        let globals = GlobalOpts { login: Some("ops".into()), ..GlobalOpts::default() };
+        let identity = crate::cmd::support::Identity::of(&globals);
+        let said =
+            super::agit_leftovers(&host, &RepoSlug::new("o", "r"), Some(12.into()), &identity);
+        // As the caller who opened it, the pull request's author, and by the number the push
+        // gave it: said only once the pull request exists.
+        assert!(said.contains("`gea pr edit 12 --host forge.test -R o/r --login ops`"), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents: after an AGit push whose pull request nobody could identify, the
+    /// reviewers and the due date asked for on pull request #0, and the success line saying
+    /// "pull request #0 was opened". Each step is left to its own `pr edit NUMBER` command,
+    /// under the one failure, and the line names no number.
+    #[test]
+    fn steps_after_an_unidentified_agit_push_are_left_to_pr_edit_number() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        assert_eq!(super::opened(None), "a pull request was opened");
+        assert_eq!(super::opened(Some(12.into())), "pull request #12 was opened");
+        let argv = ["gea", "--agit", "-r", "alice", "--deadline", "2026-12-31"];
+        let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
+        let mut steps =
+            FollowUps::new(super::opened(None), crate::cmd::support::follow_ups::Carry::default());
+        super::unidentified(&args, &[], &mut steps).unwrap();
+        let e = steps.finish().unwrap_err();
+        assert!(e.to_string().starts_with("a pull request was opened, but"), "{e}");
+        assert!(!e.to_string().contains("#0"), "{e}");
+        let gitea_core::ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else {
+            panic!("{e:?}")
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].1.reason.contains("ask alice to review, set the due date"), "{failed:?}");
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["gea pr edit NUMBER --add-reviewer alice", "gea pr edit NUMBER --deadline 2026-12-31"]
+        );
+        // Nothing asked for: nothing to leave.
+        let plain = <Harness as clap::Parser>::try_parse_from(["gea", "--agit"]).unwrap().args;
+        let mut steps =
+            FollowUps::new(super::opened(None), crate::cmd::support::follow_ups::Carry::default());
+        super::unidentified(&plain, &[], &mut steps).unwrap();
+        assert!(steps.finish().is_ok());
+    }
+
+    /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
     #[test]
     fn agit_and_an_explicit_head_are_mutually_exclusive() {
         #[derive(clap::Parser)]

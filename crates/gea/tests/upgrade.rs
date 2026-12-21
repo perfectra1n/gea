@@ -224,7 +224,7 @@ impl Sandbox {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.output().expect("the copied gea runs")
+        output_of(&mut cmd)
     }
 
     /// Everything in the binary's directory. After any run the only acceptable answer is the
@@ -242,6 +242,24 @@ impl Sandbox {
     fn is_untouched(&self) -> bool {
         same_bytes(&self.exe, Path::new(env!("CARGO_BIN_EXE_gea")))
     }
+}
+
+/// Run `cmd` to its end, starting it again while the kernel says its file is busy.
+///
+/// The copy was open for writing a moment ago. This process has closed it, but under `cargo test`
+/// (one process, a thread per test) a child another test forked in that window holds the
+/// descriptor until its own `exec`, and until then running the copy fails with "Text file busy"
+/// (ETXTBSY). It clears in milliseconds; the retries are bounded.
+fn output_of(cmd: &mut Command) -> Output {
+    for _ in 0..200 {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other.expect("the copied gea runs"),
+        }
+    }
+    panic!("the copied gea stayed busy (ETXTBSY) for five seconds")
 }
 
 /// Streamed, because the two files are each a few hundred megabytes.
@@ -308,7 +326,7 @@ fn upgrade_replaces_the_running_binary_with_the_released_one() {
     assert!(text(&out.stderr).contains("release URLs are overridden"), "{}", text(&out.stderr));
 
     // And it is now the new version, for real: run what is at the path.
-    let version = Command::new(&sandbox.exe).arg("--version").output().expect("run the new binary");
+    let version = output_of(Command::new(&sandbox.exe).arg("--version"));
     assert_eq!(text(&version.stdout).trim(), format!("gea {NEW} (Gitea API 0.0.0)"));
 }
 

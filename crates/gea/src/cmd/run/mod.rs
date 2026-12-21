@@ -41,7 +41,7 @@
 //! two differ once an instance has more than one repository, and mixing them up addresses a real
 //! run belonging to someone else.
 //!
-//! Every `<RUN>` positional is a [`RunRef`], resolved by [`resolve_run`] before anything else
+//! Every `<RUN>` positional is a [`RunRef`], resolved by [`resolve_run`](run_ref::resolve_run) before anything else
 //! happens, and accepts three forms:
 //!
 //! * `6442` — an id. **Only** if no run has that id (a 404) is it retried as a run number, and a

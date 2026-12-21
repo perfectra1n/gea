@@ -13,13 +13,12 @@ use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
+use gitea_core::Result;
 use gitea_core::context::git::{CloneSpec, GitCtx, PushSpec};
 use gitea_core::context::remote_url::RemoteTarget;
 use gitea_core::dry_run::shell_word;
-use gitea_core::error::StepFailure;
 use gitea_core::error::render::{Carried, Command};
 use gitea_core::types::RepoSlug;
-use gitea_core::{ErrorKind, Result};
 use gitea_model::{
     CreateRepoOption, CreateRepoOptionTrustModel, EditRepoOption, GenerateRepoOption,
     MigrateRepoOptionsService, ObjectFormatName, Repository, Team,
@@ -28,6 +27,7 @@ use gitea_model::{
 use super::migrate;
 use super::protocol::{ProtocolArgs, remote_url};
 use crate::args::{CloneUrl, known_enum};
+use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Compare, Emit, SetEdit};
@@ -327,7 +327,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // failure in one does not stop the rest; what failed is reported at the end, with the
     // command that retries it.
     let retry = Retry::new(rt, globals);
-    let mut steps = Aftermath::default();
+    let mut steps = FollowUps::new(
+        format!("{slug} was created"),
+        crate::cmd::support::follow_ups::Carry::default(),
+    );
     let RepoSlug { owner, name } = &slug;
     if let Some(team) = team {
         let granted = api.repo().add_team(owner, name, &team.name).await;
@@ -353,7 +356,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
     after(rt, args, &repo, &retry, &mut steps)?;
     report(emit, &repo)?;
-    steps.finish(&slug)
+    steps.finish()
 }
 
 /// Who you are, asked at most once however many steps need it.
@@ -400,93 +403,6 @@ impl Retry {
                 None => cmd.flag(flag),
             });
         Carried::Gea(cmd)
-    }
-}
-
-/// What the steps after the create did, and what they left undone.
-#[derive(Debug, Default)]
-struct Aftermath {
-    done: Vec<String>,
-    failed: Vec<Failed>,
-}
-
-/// A step that failed, and the steps that needed it and so did not run.
-#[derive(Debug)]
-struct Failed {
-    what: String,
-    why: StepFailure,
-    /// The command that retries it.
-    retry: Carried,
-    /// What did not run because this failed, and the command that runs each.
-    blocked: Vec<(String, Carried)>,
-}
-
-impl Aftermath {
-    /// Note how `what` went. A write a dry run withheld ends the command as usual, so it is
-    /// returned rather than recorded; anything else is recorded and the next step runs.
-    /// `Ok(true)` when the step succeeded.
-    fn record(&mut self, what: String, retry: Carried, result: Result<()>) -> Result<bool> {
-        match result {
-            Ok(()) => {
-                self.done.push(what);
-                Ok(true)
-            }
-            Err(e) if gitea_core::dry_run::withheld(&e) => Err(e),
-            Err(e) => {
-                let why = StepFailure::from(&e);
-                self.failed.push(Failed { what, why, retry, blocked: Vec::new() });
-                Ok(false)
-            }
-        }
-    }
-
-    /// `what` did not run because the last recorded step failed; `run` runs it once that one
-    /// is fixed. Counted under that failure, not as a failure of its own.
-    fn skip(&mut self, what: String, run: Carried) {
-        match self.failed.last_mut() {
-            Some(failed) => failed.blocked.push((what, run)),
-            // Nothing failed, so nothing blocked it: a caller bug, reported as the step itself
-            // not running rather than lost.
-            None => self.failed.push(Failed {
-                what,
-                why: StepFailure::from("not run"),
-                retry: run,
-                blocked: Vec::new(),
-            }),
-        }
-    }
-
-    /// `Ok` when every step ran; otherwise a partial success (exit 1, not a usage error: the
-    /// repository exists) naming what ran, what failed and why (and what that kept from
-    /// running), and the commands that finish the job, in order.
-    fn finish(self, slug: &RepoSlug) -> Result<()> {
-        if self.failed.is_empty() {
-            return Ok(());
-        }
-        let mut failed = Vec::with_capacity(self.failed.len());
-        let mut retry = Vec::new();
-        for Failed { what, mut why, retry: run, blocked } in self.failed {
-            if blocked.is_empty() {
-                retry.push(run);
-            } else {
-                let names: Vec<&str> = blocked.iter().map(|(what, _)| what.as_str()).collect();
-                why.reason = format!("{}; so this did not run: {}", why.reason, names.join(", "));
-                // One line, joined with `&&`: a step that needs this one runs only once this
-                // one has succeeded, never after it failed again.
-                let chain: Vec<String> = std::iter::once(run)
-                    .chain(blocked.into_iter().map(|(_, run)| run))
-                    .map(|run| run.to_string())
-                    .collect();
-                retry.push(Carried::Other(chain.join(" && ")));
-            }
-            failed.push((what, why));
-        }
-        Err(gitea_core::Error::new(ErrorKind::PartlyDone {
-            what: format!("{slug} was created"),
-            done: self.done,
-            failed,
-            retry,
-        }))
     }
 }
 
@@ -729,7 +645,7 @@ fn after(
     args: &Args,
     repo: &Repository,
     retry: &Retry,
-    steps: &mut Aftermath,
+    steps: &mut FollowUps,
 ) -> Result<()> {
     rt.learn_instance_root(repo);
     let url = remote_url(repo, args.protocol.resolve(rt), rt.remote_target().ssh_host);
@@ -747,7 +663,7 @@ fn after(
         // A remote that may name another repository is the user's and is left alone, so the
         // retries add and push to this one under a free name (`gitea` when the remotes cannot
         // be read): replacing that remote, or pushing to it, is not what they asked for. The
-        // push retry runs only once its `remote add` succeeded (see `Aftermath::finish`), so it
+        // push retry runs only once its `remote add` succeeded (see `FollowUps::skip`), so it
         // never reaches a remote that was there before.
         let (wired, retry_remote) = match wired {
             Err(e) if unverified && !gitea_core::dry_run::withheld(&e) => {
@@ -917,6 +833,7 @@ pub(crate) fn report(emit: &mut Emit, repo: &Repository) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+    use gitea_core::ErrorKind;
 
     #[derive(Parser)]
     struct Harness {
@@ -1372,37 +1289,6 @@ mod tests {
         assert_eq!(done, &["clone it into x".to_owned()]);
         assert_eq!(failed[0].0, "give team devs access");
         assert!(retry[0].to_string().starts_with("gea raw repo add-team acme x devs"), "{retry:?}");
-    }
-
-    #[test]
-    fn a_step_that_needs_a_failed_one_is_named_as_not_run() {
-        let mut steps = Aftermath::default();
-        let failed = steps
-            .record(
-                "add remote origin in src".into(),
-                Carried::Other("git -C src remote add origin u".into()),
-                Err(usage("boom")),
-            )
-            .unwrap();
-        assert!(!failed);
-        steps.skip(
-            "push src to origin".into(),
-            Carried::Other("git -C src push -u origin HEAD".into()),
-        );
-        let slug: RepoSlug = "o/r".parse().unwrap();
-        let e = steps.finish(&slug).unwrap_err();
-        assert_eq!(e.to_string(), "o/r was created, but 1 step after it failed");
-        let ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else { panic!("{e:?}") };
-        assert_eq!(failed.len(), 1, "a blocked step is not a failure of its own: {failed:?}");
-        assert_eq!(failed[0].1.reason, "boom; so this did not run: push src to origin");
-        assert_eq!(
-            retry,
-            &[Carried::Other(
-                "git -C src remote add origin u && git -C src push -u origin HEAD".into()
-            )],
-            "the push runs only if the remote was added"
-        );
-        assert!(Aftermath::default().finish(&slug).is_ok());
     }
 
     /// `repo create` has no flags for source credentials, so the refusal points at the command

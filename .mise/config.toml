@@ -99,9 +99,17 @@ description = "Supply-chain + license audit against deny.toml"
 run = "cargo deny check"
 
 [tasks.docs]
-description = "Build the published crates' rustdoc; any warning is an error"
-env = { RUSTDOCFLAGS = "-D warnings" }
-run = "cargo doc --no-deps --locked -p gitea-core -p gitea-model -p gitea-client"
+description = "Build the published crates' rustdoc (any warning is an error), and check every other crate's intra-doc links"
+run = '''
+set -eu
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p gitea-core -p gitea-model -p gitea-client
+# The binary and tooling crates are not published, so only their links are held to account: a
+# `[`name`]` that resolves to nothing (a renamed or removed item) or to two things is an error.
+# Private items included, since that is where most of these crates' docs are. A few seconds
+# once the crates are built for clippy.
+RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --locked \
+  --document-private-items -p gea -p gea-raw -p gea-itest -p xtask
+'''
 
 # ---------------------------------------------------------------------------
 # Codegen

@@ -247,8 +247,8 @@ pub struct DownloadArgs {
     #[command(flatten)]
     pub target: MaybeTagArgs,
 
-    /// Only assets whose name matches this glob (`*`, `?`), or, with no wildcard, this name,
-    /// ignoring case. Repeatable
+    /// Only assets with this name (ignoring case) or, failing that, whose name matches this glob
+    /// (`*`, `?`, `[a-z]`, `{a,b}`; `\` matches the next character as itself). Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 
@@ -872,7 +872,7 @@ async fn tag_to_clean(
     }
     match api.repo().get_tag(&repo.owner, &repo.name, &release.tag_name).await {
         Ok(_) => Ok(true),
-        Err(e) if support::answered_not_found(&e) => Ok(false),
+        Err(e) if e.answered_not_found() => Ok(false),
         Err(e) => Err(e),
     }
 }

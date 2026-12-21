@@ -125,6 +125,11 @@ pub struct Args {
     pub commit: Option<AbbrevSha>,
 }
 
+/// `-s manually-merged` with no `--commit`. `BASE` stands for the base branch, which is not
+/// known before the pull request is read.
+const NEEDS_COMMIT: &str = "-s manually-merged needs --commit: the commit on the base branch \
+     that already contains the change; `git rev-parse origin/BASE` prints it";
+
 /// What the merge request asks the server to do, resolved and checked before any request.
 ///
 /// Three shapes. Two because Gitea's merge handler has two paths (`routers/api/v1/repo/pull.go`,
@@ -236,10 +241,7 @@ impl Strategy<AbbrevSha> {
         }
         match &args.commit {
             Some(commit) => Ok(Self::ManuallyMerged(commit.clone())),
-            None => Err(support::usage(
-                "-s manually-merged needs --commit: the commit on the base branch that already \
-                 contains the change; `git rev-parse origin/<base>` prints it",
-            )),
+            None => Err(support::usage(NEEDS_COMMIT)),
         }
     }
 
@@ -360,7 +362,7 @@ async fn full_commit(
             support::git_hint(&["rev-parse", typed.as_str()])
         )));
     }
-    if support::resolve::is_missing(&err) {
+    if err.answered_not_found() {
         return Err(support::usage(format!(
             "--commit {typed} resolved to something in {slug} that is not a commit starting with \
              {typed} (a branch or tag of that name?); pass the full id from `git rev-parse`"
@@ -403,7 +405,9 @@ fn merge_body(strategy: &Strategy) -> Option<MergePullRequestOption> {
 /// `gea api` fills in `{owner}` and `{repo}` from the repository the command resolves, which
 /// those flags make the one this merge was asked about.
 fn delete_head(globals: &GlobalOpts) -> gitea_core::error::render::Command {
-    common::typed_command(globals, "api -X DELETE").operand("repos/{owner}/{repo}/branches/BRANCH")
+    support::Reach::of(globals)
+        .typed("api -X DELETE")
+        .operand("repos/{owner}/{repo}/branches/BRANCH")
 }
 
 /// The merge the flags ask for, resolved before the runtime exists, so a contradiction is refused
@@ -488,7 +492,7 @@ async fn cancel_auto(api: &gitea_client::Api, found: &common::Found, host: &Host
         .cancel_scheduled_auto_merge(&found.slug.owner, &found.slug.name, found.index())
         .await
     {
-        Err(e) if support::resolve::is_missing(&e) => Err(Error::new(ErrorKind::StateConflict {
+        Err(e) if e.answered_not_found() => Err(Error::new(ErrorKind::StateConflict {
             resource: Some(format!("pull request {number}")),
             state: Some("not scheduled to merge".to_owned()),
             server_message: format!("no automatic merge is scheduled for #{number}"),
@@ -620,6 +624,12 @@ pub(crate) fn style_of(args: &Args) -> MergeStyle {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: `origin/<base>` in a hint, which a shell reads as a redirect.
+    #[test]
+    fn the_missing_commit_hint_pastes() {
+        crate::cmd::support::testing::assert_pasteable(super::NEEDS_COMMIT);
+    }
+
     use super::super::cleanup::head_commit_available;
     use std::sync::Arc;
 

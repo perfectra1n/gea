@@ -11,7 +11,7 @@
 //! consequences:
 //!
 //! * deleting the repository does not delete its packages, and they keep counting against the
-//!   owner's quota (see [`crate::cmd::quota`]);
+//!   owner's quota;
 //! * `gea package list` has to decide *whose* packages to list. It infers the owner from the
 //!   repository when there is one, because a checkout of `acme/thing` almost always means "the
 //!   packages `acme` publishes" — and says which owner it used, so the inference is never silent.
@@ -47,7 +47,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt as _;
 use gitea_client::Api;
 use gitea_core::error::render::Command;
-use gitea_core::error::{Error, ErrorKind, Resource, Result};
+use gitea_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use gitea_core::http::{Body, Method, RootPath, Source};
 use gitea_model::Package;
 
@@ -1764,12 +1764,12 @@ fn explain_missing(
     version: Option<&str>,
     r#type: Option<&str>,
 ) -> Error {
-    match &*e.kind {
+    match e.not_found() {
         // The route itself is missing (an older Gitea, or the registry switched off): not a
         // missing package.
-        ErrorKind::RouteNotFound { .. } => return explain(e, reach, owner),
-        _ if !e.is_not_found() => return e,
-        _ => {}
+        Some(NotFound::Route) => return explain(e, reach, owner),
+        Some(NotFound::Object) => {}
+        Some(NotFound::Unprobed | NotFound::Repository) | None => return e,
     }
     let what = match (version, r#type) {
         (Some(v), Some(t)) => format!("{name} {v} ({t})"),
@@ -1785,14 +1785,14 @@ fn explain_missing(
 /// A failed package request explained. `reach` is [`support::Reach`], for the commands the
 /// hints name.
 fn explain(e: Error, reach: support::Reach<'_>, owner: &str) -> Error {
-    match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => e.with_hint(format!(
+    match e.not_found() {
+        Some(NotFound::Route) => e.with_hint(format!(
             "this instance did not answer the package endpoint; the registry can be switched off \
              with [packages] ENABLED = false in app.ini. `{}` shows what the instance is \
              running.",
             reach.command("nodeinfo")
         )),
-        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
+        Some(NotFound::Object) => e.with_hint(format!(
             "no such owner {owner:?}, or they have no package registry. Packages belong to a user \
              or an organization, never to a repository."
         )),

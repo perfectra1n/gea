@@ -138,18 +138,6 @@ pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) ->
     })
 }
 
-/// Whether the server answered 404 for the thing asked about, in either shape
-/// `http::classify` gives one: with its repository probe (`ResourceNotFound`) or without it
-/// (`RepoNotFound { probed: false }`). Excluded: a repository the probe found missing (nothing
-/// in it will be found either) and a missing route (the server cannot answer the question, which
-/// is not the same as answering "none").
-pub fn answered_not_found(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { probed: false, .. }
-    )
-}
-
 /// Record a write a dry run would make but cannot send even to be withheld, because a value it
 /// needs (the id of a release or asset an earlier withheld write would have made) does not
 /// exist: `path` (under the API root) names the missing part in angle brackets. Nothing outside
@@ -295,6 +283,17 @@ impl<'a> Reach<'a> {
         self.build(words, Who::Caller)
     }
 
+    /// [`Reach::command`] in the repository typed with `-R` too: what a refusal made before the
+    /// runtime exists names, when nothing but the flags typed says where the command acts.
+    /// Pasted where this command ran, it reaches the same instance and repository.
+    pub fn typed(&self, words: &str) -> Command {
+        let cmd = self.command(words);
+        match &self.globals.repo {
+            Some(repo) => cmd.with_repo(&repo.slug),
+            None => cmd,
+        }
+    }
+
     /// `gea <words>` for someone else to run: the same instance, but none of this command's
     /// identity flags, since `--login` names one of the caller's saved accounts and `--sudo`
     /// would act as whoever the caller named, not as the one asked to run it.
@@ -317,15 +316,41 @@ impl<'a> Reach<'a> {
             Some(h) => cmd.with_host(h),
             None => cmd,
         };
+        let identity = Identity::of(g);
         let identity = match who {
-            Who::Caller => [("--login", &g.login), ("--sudo", &g.sudo)],
-            Who::TokenOwner => [("--login", &g.login), ("--sudo", &None)],
-            Who::Another => [("--login", &None), ("--sudo", &None)],
+            Who::Caller => identity,
+            Who::TokenOwner => Identity { sudo: None, ..identity },
+            Who::Another => Identity::default(),
         };
-        identity.into_iter().fold(cmd, |cmd, (flag, value)| match value {
-            Some(v) => cmd.flag_value(flag, v),
-            None => cmd,
-        })
+        identity.on(cmd)
+    }
+}
+
+/// Who a printed command acts as: the `--login` and `--sudo` this one was run with. Whatever is
+/// per user (a stopwatch, tracked time, notifications, keys, the author of an issue) means
+/// someone else's without them. [`Reach`] adds it; so does a retry that names its own repository
+/// ([`follow_ups::Carry`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    login: Option<String>,
+    sudo: Option<String>,
+}
+
+impl Identity {
+    /// The identity flags of a command run with `globals`.
+    pub fn of(globals: &crate::global::GlobalOpts) -> Self {
+        Self { login: globals.login.clone(), sudo: globals.sudo.clone() }
+    }
+
+    /// `cmd` with `--login` and `--sudo` as typed, each value quoted as a value.
+    pub fn on(&self, cmd: Command) -> Command {
+        [("--login", &self.login), ("--sudo", &self.sudo)].into_iter().fold(
+            cmd,
+            |cmd, (flag, value)| match value {
+                Some(v) => cmd.flag_value(flag, v),
+                None => cmd,
+            },
+        )
     }
 }
 

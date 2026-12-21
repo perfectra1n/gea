@@ -30,7 +30,7 @@ use crate::args::{Principal, RefName, Switch, YesArg};
 use crate::cmd::protection::{self, AllowListEdit, Rule, RuleLookup, RulePattern};
 use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::targets::Plan;
-use crate::cmd::support::{self, Emit, resolve, usage};
+use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
 use crate::runtime::Runtime;
 
@@ -338,7 +338,7 @@ pub async fn protect(
                     // case it is a typo.
                     match api.repo().get_branch(&slug.owner, &slug.name, b.as_str()).await {
                         Ok(_) => {}
-                        Err(e) if resolve::is_missing(&e) => support::warn(&format!(
+                        Err(e) if e.answered_not_found() => support::warn(&format!(
                             "note: {slug} has no branch {b} yet; the rule protects it once it is \
                              pushed"
                         )),

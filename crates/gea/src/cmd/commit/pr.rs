@@ -34,7 +34,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
     let pr =
         api.repo().get_commit_pull_request(&slug.owner, &slug.name, sha.as_str()).await.map_err(
             |e| {
-                if resolve::is_missing(&e) {
+                if e.answered_not_found() {
                     resolve::retarget_missing(e, Resource::PullRequest, &a.sha, &slug).with_hint(
                         format!(
                             "no pull request merged this commit; `{}` shows it",

@@ -14,7 +14,7 @@ use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::context::{GitCtx, RepoSource};
 use gitea_core::dry_run::shell_word;
-use gitea_core::error::{Error, ErrorKind, Resource, Result};
+use gitea_core::error::{Error, ErrorKind, NotFound, Resource, Result};
 use gitea_core::types::ids::{LabelId, MilestoneId};
 /// Whether two names are one name, ignoring case: the one case rule every name comparison in
 /// `gea` uses, [`pick`]'s [`Matching::IgnoreCase`] and `SetEdit`'s
@@ -646,10 +646,8 @@ pub async fn branch_exists(api: &Api, slug: &RepoSlug, branch: &str) -> Result<b
         Ok(_) => Ok(true),
         Err(e)
             if matches!(
-                e.kind(),
-                ErrorKind::ResourceNotFound { .. }
-                    | ErrorKind::RouteNotFound { .. }
-                    | ErrorKind::RepoNotFound { probed: false, .. }
+                e.not_found(),
+                Some(NotFound::Object | NotFound::Unprobed | NotFound::Route)
             ) =>
         {
             api.repo().get(&slug.owner, &slug.name).await.map(|_| false)
@@ -730,7 +728,7 @@ pub fn from_checkout(source: &RepoSource) -> bool {
 pub async fn branch_tip(api: &Api, slug: &RepoSlug, branch: &str) -> Result<CommitSha> {
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(b) => b,
-        Err(e) if is_missing(&e) => return Err(not_found(Resource::Branch, branch, slug)),
+        Err(e) if e.answered_not_found() => return Err(not_found(Resource::Branch, branch, slug)),
         Err(e) => return Err(e),
     };
     found
@@ -765,7 +763,7 @@ pub fn note_if_local_differs(git: &dyn GitCtx, branch: &str, server: &CommitSha)
 /// Both answers must **start with what was typed**. `rev-parse` (and the server's commit lookup)
 /// resolve ref names too, so a hex-looking branch `deadbeef` would otherwise come back as that
 /// branch's tip — locally, possibly an unpushed one. A result that is not a prefix match is not
-/// this commit, and is `ResourceNotFound` for it ([`is_missing`] says so).
+/// this commit, and is `ResourceNotFound` for it ([`Error::answered_not_found`] says so).
 pub async fn expand_sha(
     git: Option<&dyn GitCtx>,
     api: &Api,
@@ -819,26 +817,15 @@ pub fn ref_kind(typed: &str) -> Resource {
     if AbbrevSha::looks_like(typed) { Resource::Commit } else { Resource::Ref }
 }
 
-/// A 404 for `id`, in either shape [`is_missing`] accepts, re-pointed at the `kind` and `id` the
-/// user typed: [`Error::retarget_not_found`] for a resource 404 (keeping the server's words), and
-/// a local `ResourceNotFound` for a repository 404 the client did not probe. Anything else is
-/// returned unchanged.
+/// A 404 for `id` re-pointed at the `kind` and `id` the user typed: [`Error::retarget_not_found`]
+/// for an object or route 404 (keeping the server's words), and a local `ResourceNotFound` for a
+/// repository 404 the client did not probe. Anything else is returned unchanged.
 pub fn retarget_missing(e: Error, kind: Resource, id: impl fmt::Display, slug: &RepoSlug) -> Error {
-    if e.is_not_found() {
-        e.retarget_not_found(kind, id, Some(slug))
-    } else if is_missing(&e) {
-        not_found(kind, id, slug)
-    } else {
-        e
+    match e.not_found() {
+        Some(NotFound::Object | NotFound::Route) => e.retarget_not_found(kind, id, Some(slug)),
+        Some(NotFound::Unprobed) => not_found(kind, id, slug),
+        Some(NotFound::Repository) | None => e,
     }
-}
-
-/// A 404 that means "no such branch or commit", in either shape `http::classify` gives it.
-pub fn is_missing(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { probed: false, .. }
-    )
 }
 
 // --------------------------------------------------------------------- a branch's pull request
@@ -1554,6 +1541,6 @@ mod tests {
         assert_eq!(branch_tip(&api, &slug, "main").await.unwrap(), sha());
         let err = branch_tip(&api, &slug, "nope").await.unwrap_err();
         assert_eq!(err.exit_code(), 5);
-        assert!(is_missing(&err) && err.to_string().contains("branch nope"), "{err}");
+        assert!(err.answered_not_found() && err.to_string().contains("branch nope"), "{err}");
     }
 }

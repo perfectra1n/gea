@@ -32,7 +32,7 @@
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
-use gitea_core::error::{Error, ErrorKind, Result};
+use gitea_core::error::{Error, NotFound, Result};
 use gitea_core::types::RepoSlug;
 use gitea_model::{PushMirror, Repository};
 
@@ -179,7 +179,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 async fn list(api: &Api, globals: &GlobalOpts, slug: &RepoSlug, emit: &mut Emit) -> Result<()> {
     let mirrors = fetch(api, globals, slug).await?;
     let shown = Shown::counted("push mirrors").when_empty(format!(
-        "{slug} has no push mirrors. Add one with `gea mirror add <address>`. For a new pull mirror, use `gea repo create --mirror-from`."
+        "{slug} has no push mirrors. Add one with `gea mirror add ADDRESS`. For a new pull mirror, use `gea repo create --mirror-from`."
     ));
     emit.list(&mirrors, shown, |t| fill_list(t, &mirrors))?;
     if !emit.machine() && mirrors.iter().any(|m| !m.last_error.trim().is_empty()) {
@@ -283,7 +283,7 @@ async fn sync(rt: &Runtime, api: &Api, slug: &RepoSlug, args: &SyncArgs) -> Resu
 
     if !do_pull && !do_push {
         return Err(support::usage(format!(
-            "{slug} has no mirrors to sync. Add a push mirror with `gea mirror add <address>`. Pull mirrors must be created with `gea repo create --mirror-from`."
+            "{slug} has no mirrors to sync. Add a push mirror with `gea mirror add ADDRESS`. Pull mirrors must be created with `gea repo create --mirror-from`."
         )));
     }
 
@@ -364,12 +364,12 @@ pub(crate) fn render_status(
         let _ = writeln!(
             o,
             "  Gitea can only make a repository a pull mirror when it is created:\n  \
-             `gea repo create <name> --mirror-from <url>`."
+             `gea repo create NAME --mirror-from URL`."
         );
     }
     let _ = writeln!(o);
     if mirrors.is_empty() {
-        let _ = writeln!(o, "push mirrors none  (`gea mirror add <address>`)");
+        let _ = writeln!(o, "push mirrors none  (`gea mirror add ADDRESS`)");
         return o;
     }
     let _ = writeln!(o, "push mirrors  {} (force push of every branch and tag)", mirrors.len());
@@ -451,8 +451,8 @@ fn first_line(s: &str) -> String {
 /// Push-mirror endpoints 404 when the *instance* has mirroring switched off, which is
 /// indistinguishable from a missing repository by status alone.
 fn explain(e: Error) -> Error {
-    match &*e.kind {
-        ErrorKind::RouteNotFound { .. } => e.with_hint(
+    match e.not_found() {
+        Some(NotFound::Route) => e.with_hint(
             "this instance did not answer the mirror endpoint. Mirroring can be switched off \
              instance-wide with [mirror] ENABLED = false (and push mirrors separately with \
              ALLOW_PUSH_MIRRORS = false) — ask an administrator, or check `gea nodeinfo`.",
@@ -462,8 +462,8 @@ fn explain(e: Error) -> Error {
 }
 
 fn explain_named(e: Error, remote: &str) -> Error {
-    match &*e.kind {
-        ErrorKind::ResourceNotFound { .. } => e.with_hint(format!(
+    match e.not_found() {
+        Some(NotFound::Object) => e.with_hint(format!(
             "no push mirror named {remote:?}. Use the generated name from the REMOTE column of `gea mirror list`."
         )),
         _ => explain(e),
@@ -483,6 +483,7 @@ fn ask_secret(rt: &Runtime, question: &str, flag: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::cmd::support::testing::example as testing;
+    use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
 

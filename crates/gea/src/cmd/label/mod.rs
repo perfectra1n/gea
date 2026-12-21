@@ -17,7 +17,7 @@
 //! # `clone`, `import` and `create --update-existing`
 //!
 //! Each makes the scope hold some labels: copied from another repository, read from a label
-//! file ([`file`]), or the one on the command line. None of them is a single API call. Each
+//! file ([`file`](mod@file)), or the one on the command line. None of them is a single API call. Each
 //! checks the names the scope already has first and leaves them alone unless told to update
 //! them, so re-running any of them is safe; `clone` and `import` share one engine, [`sync`].
 

@@ -299,7 +299,7 @@ pub fn guard_binary(mime: &str, term: &Term, dest: &Dest, force: bool) -> Result
     }
     Err(usage(format!(
         "refusing to write {mime} to the terminal; it would likely corrupt your session.\n\
-         redirect it with `--output <file>`, pipe it somewhere, or pass --force to override"
+         redirect it with `--output FILE`, pipe it somewhere, or pass --force to override"
     )))
 }
 
@@ -350,7 +350,7 @@ pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
 /// command, to [`process_stdout`]; whatever the command prints on the way here (a table, a "nothing
 /// to do" line) goes to stderr instead, where a person still sees it.
 ///
-/// Under test, a thread that installed a [`capture::Buffer`] gets that instead, which is how a
+/// Under test, a thread that installed a `capture::Buffer` gets that instead, which is how a
 /// whole command run in-process has what it printed asserted on.
 pub fn stdout() -> Box<dyn Write> {
     #[cfg(test)]

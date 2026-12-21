@@ -31,7 +31,7 @@ pub(super) async fn rerun(
 /// Resolve the run and ask for the rerun; the rerun's run id and its description.
 ///
 /// [`Fallback::Never`]: a rerun acts, so a bare id that is not a run must not quietly become the
-/// run *numbered* that. Split from [`rerun`] so a `FakeTransport` test can assert that no `POST`
+/// run *numbered* that. Split from [`rerun()`] so a `FakeTransport` test can assert that no `POST`
 /// is ever sent for such an id.
 pub(super) async fn rerun_run(
     api: &Api,
@@ -86,7 +86,7 @@ pub(crate) enum Rerun {
 
 /// Ask for a rerun, and say in words what was asked for.
 ///
-/// Split out of [`rerun`] so `gea ci rerun` takes the same route `run rerun --failed` does
+/// Split out of [`rerun()`] so `gea ci rerun` takes the same route `run rerun --failed` does
 /// rather than a copy of it that could drift, and so the description in the note is the same
 /// sentence in both.
 pub(crate) async fn request_rerun(

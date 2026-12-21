@@ -28,8 +28,8 @@ use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::context::git::{GitCtx, LocalBranch};
 use gitea_core::context::remote_url::RemoteTarget;
-use gitea_core::error::Resource;
 use gitea_core::error::render::{self, Command};
+use gitea_core::error::{NotFound, Resource};
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
 use gitea_core::{Error, ErrorKind, Result};
@@ -83,16 +83,6 @@ impl Found {
     }
 }
 
-/// `gea <words>` with the `--host` and `-R` typed on this command line, through the shared
-/// builder: what a refusal made before the runtime exists names, when nothing but those flags
-/// says where the pull request is. Pasted where this command ran, it resolves the same
-/// repository. `words` are pasted as given, as in [`Found::command`].
-pub fn typed_command(globals: &GlobalOpts, words: &str) -> Command {
-    let repo = globals.repo.as_ref();
-    let host = globals.host.as_deref().or_else(|| repo.and_then(|r| r.host.as_deref()));
-    render::command_with(words, &[], host, repo.map(|r| &r.slug))
-}
-
 /// Resolve the selector. See the module docs for the four shapes.
 ///
 /// The pull request's base repository also tells the runtime the instance's `ROOT_URL` root, so
@@ -134,23 +124,7 @@ async fn locate(
             rt.git(),
             "a pull request's number, URL or branch name",
         )?;
-        // [`the_branchs`]: a recorded pull request that is open needs no scan; otherwise the one
-        // the branch's name finds, open, wins over a closed record.
-        let recorded = recorded_on(rt.git(), api, &slug, &branch).await?.map(|f| f.pr);
-        if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
-            return Ok(Found { slug, pr: pr.clone() });
-        }
-        let pr = match (by_branch(api, Clone::of(rt), &slug, &branch).await, recorded) {
-            (Ok(named), recorded) => the_branchs(recorded, Some(named)).unwrap_or_default(),
-            // Only "no pull request has this branch" falls back to the record: a scan that
-            // failed (the network, a 401, a 5xx) is the answer, not a reason to act on a closed
-            // pull request.
-            (Err(e), Some(recorded)) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => {
-                recorded
-            }
-            (Err(e), _) => return Err(e),
-        };
-        return Ok(Found { slug, pr });
+        return for_branch(rt, api, slug, &branch, Named::Current).await;
     };
     let (slug, index) = match selector.named() {
         PrRef::Url(url) => {
@@ -162,11 +136,67 @@ async fn locate(
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {
             let slug = rt.repo(globals)?.slug.clone();
-            let pr = by_branch(api, Clone::of(rt), &slug, branch).await?;
-            return Ok(Found { slug, pr });
+            return for_branch(rt, api, slug, branch, Named::Typed).await;
         }
     };
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
+    Ok(Found { slug, pr })
+}
+
+/// How the branch [`for_branch`] looks up was named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// The branch checked out: it is the local branch, so what `pr checkout` recorded on it
+    /// speaks first.
+    Current,
+    /// Typed on the command line: a name on the server first, since `fix` typed means the
+    /// pull request whose head is `fix`, not whatever a local branch of that name was once
+    /// checked out for.
+    Typed,
+}
+
+/// `branch`'s pull request in `slug`.
+///
+/// The current branch goes by [`the_branchs`]'s rule: a pull request `pr checkout` recorded on
+/// it that is open needs no scan (`pr/7`, a fork's checkout, is found only so); otherwise the
+/// one the branch's name finds, open, wins over a closed record. A typed branch is the pull
+/// request whose head on the server is that branch; the record answers only when no pull
+/// request has it (`pr/7` again, which only the record knows).
+async fn for_branch(
+    rt: &Runtime,
+    api: &Api,
+    slug: RepoSlug,
+    branch: &str,
+    named: Named,
+) -> Result<Found> {
+    if named == Named::Typed {
+        let scan = scan_branch(api, Clone::of(rt), &slug, branch).await?;
+        if let Some(pr) = scan.pr {
+            return Ok(Found { slug, pr });
+        }
+        // Only a scan that saw every pull request may say none has the branch: a capped one
+        // keeps its hint (pass the number), rather than acting on a record a pull request past
+        // the cap might contradict.
+        if !scan.capped
+            && let Some(found) = recorded_on(rt.git(), api, &slug, branch).await?
+        {
+            return Ok(found);
+        }
+        return Err(no_pull_request_for(&slug, branch, scan.capped));
+    }
+    let recorded = recorded_on(rt.git(), api, &slug, branch).await?.map(|f| f.pr);
+    if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
+        return Ok(Found { slug, pr: pr.clone() });
+    }
+    // A scan that failed (the network, a 401, a 5xx) is the answer, not a reason to act on a
+    // closed pull request; so is one that stopped at its cap, since a pull request past it may
+    // have the branch. Only a complete scan that found none falls back to the record.
+    let scan = scan_branch(api, Clone::of(rt), &slug, branch).await?;
+    let pr = match (scan.pr, recorded) {
+        (Some(named), recorded) => the_branchs(recorded, Some(named)).unwrap_or_default(),
+        (None, Some(recorded)) if !scan.capped => recorded,
+        (None, _) => return Err(no_pull_request_for(&slug, branch, scan.capped)),
+    };
     Ok(Found { slug, pr })
 }
 
@@ -206,7 +236,7 @@ async fn recorded_on(
     };
     let pr = match api.repo().get_pull_request(&slug.owner, &slug.name, *number).await {
         Ok(pr) => pr,
-        Err(e) if e.is_not_found() || resolve::is_missing(&e) => return Ok(None),
+        Err(e) if e.is_not_found() || e.answered_not_found() => return Ok(None),
         Err(e) => return Err(e),
     };
     let names = super::cleanup::record_names((branch, repo, *number), slug, &pr);
@@ -223,7 +253,7 @@ pub(crate) async fn branch_pr(
 ) -> Result<Option<PullRequest>> {
     match by_branch(api, clone, slug, branch).await {
         Ok(pr) => Ok(Some(pr)),
-        Err(e) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => Ok(None),
+        Err(e) if e.not_found() == Some(NotFound::Object) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -236,12 +266,23 @@ async fn by_branch(
     slug: &RepoSlug,
     branch: &str,
 ) -> Result<PullRequest> {
+    let scan = scan_branch(api, clone, slug, branch).await?;
+    scan.pr.ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
+}
+
+/// The scan [`by_branch`] reads: the pull request found, if any, and whether the scan stopped at
+/// its cap rather than at the end.
+async fn scan_branch(
+    api: &Api,
+    clone: Clone<'_>,
+    slug: &RepoSlug,
+    branch: &str,
+) -> Result<resolve::BranchScan> {
     let how = PrForBranch { states: StateFilter::All, base_repo_only: false, scan: BRANCH_SCAN };
     let local =
         clone.git.local_branches().ok().and_then(|all| all.into_iter().find(|b| b.name == branch));
     let keep = |pr: &PullRequest| heads_branch(clone, slug, branch, local.as_ref(), pr);
-    let scan = resolve::scan_for_branch_where(api, slug, branch, how, keep).await?;
-    scan.pr.ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
+    resolve::scan_for_branch_where(api, slug, branch, how, keep).await
 }
 
 /// The clone a branch is read in: its branches' tips and upstreams, and the host its remotes'
@@ -518,6 +559,8 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use gitea_core::error::NotFound;
+
     /// A fork's pull request checked out as `pr/7`, its head `patch-1` in `alice/r`.
     fn on_a_fork_checkout() -> gitea_core::context::git::FakeGit {
         gitea_core::context::git::FakeGit::repo()
@@ -553,6 +596,160 @@ mod tests {
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":7}"#);
         assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls").is_empty(), "no scan");
+    }
+
+    /// Bug this prevents: `pr view pr/7`, the branch typed, scanning for a pull request whose
+    /// head is `pr/7`, which none is, and saying there is none, though the branch with no
+    /// argument finds #7 by its record. When the scan finds none, the record answers.
+    #[test]
+    fn a_typed_branchs_recorded_pull_request_is_found_too() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        // No pull request has `pr/7` as its head: only the record knows it.
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", |c| {
+            testing::paged(c, "[]")
+        }));
+        let on_main = || on_a_fork_checkout().with_branch("main");
+        let (result, out) = testing::run_captured(
+            &["pr", "view", "pr/7", "--json", "number"],
+            fake.clone(),
+            on_main,
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":7}"#);
+    }
+
+    /// Bug this prevents: `pr checkout 7 -b fix`, then #12 opened from the server's branch
+    /// `fix`: `pr merge fix` (any verb given `fix`) acting on #7, which the local branch `fix`
+    /// was checked out for, rather than #12, whose head `fix` is. A typed branch is the server's
+    /// first; the record answers only when no pull request has it.
+    #[test]
+    fn a_typed_branch_is_the_servers_head_before_a_record() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let seven = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let twelve = r#"{"number":12,"title":"fix","state":"open","head":{"ref":"fix","sha":"def","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, seven),
+        );
+        let list = format!("[{twelve},{seven}]");
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", move |c| {
+            testing::paged(c, &list)
+        }));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("main")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.fix.gea-pr", "o/r#7")
+        };
+        let (result, out) =
+            testing::run_captured(&["pr", "view", "fix", "--json", "number"], fake, git);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":12}"#);
+    }
+
+    /// Bug this prevents: a typed branch the capped scan did not find answered by the record,
+    /// though a pull request past the cap may have it as its head. Only a complete scan lets the
+    /// record answer; a capped one keeps its hint to pass the number.
+    #[test]
+    fn a_capped_scan_does_not_fall_back_to_the_record() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let seven = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let others: Vec<String> = (100..200)
+            .map(|n| {
+                format!(
+                    r#"{{"number":{n},"title":"t","state":"open","head":{{"ref":"other-{n}","sha":"s{n}","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"main","repo":{{"full_name":"o/r"}}}}}}"#
+                )
+            })
+            .collect();
+        let list = format!("[{}]", others.join(","));
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, seven),
+        );
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", move |c| {
+            testing::paged(c, &list)
+        }));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("main")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.fix.gea-pr", "o/r#7")
+        };
+        let (result, _) =
+            testing::run_captured(&["pr", "view", "fix", "--json", "number"], fake.clone(), git);
+        let e = result.unwrap_err();
+        assert_eq!(e.not_found(), Some(NotFound::Object), "{e:?}");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("100 most recent pull requests"), "{said}");
+        assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls/7").is_empty(), "no record");
+    }
+
+    /// Bug this prevents: on `fix`, whose recorded #7 is closed, a capped scan that missed the
+    /// branch falling back to #7, though a pull request past the cap may have it as its head.
+    /// With no argument too, only a complete scan lets the record answer.
+    #[test]
+    fn a_capped_scan_does_not_fall_back_to_a_closed_record_for_the_current_branch() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let seven = r#"{"number":7,"title":"t","state":"closed","head":{"ref":"fix","sha":"abc","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let others: Vec<String> = (100..200)
+            .map(|n| {
+                format!(
+                    r#"{{"number":{n},"title":"t","state":"open","head":{{"ref":"other-{n}","sha":"s{n}","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"main","repo":{{"full_name":"o/r"}}}}}}"#
+                )
+            })
+            .collect();
+        let list = format!("[{}]", others.join(","));
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, seven),
+        );
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", move |c| {
+            testing::paged(c, &list)
+        }));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("fix")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.fix.gea-pr", "o/r#7")
+        };
+        let (result, _) = testing::run_captured(&["pr", "view", "--json", "number"], fake, git);
+        let e = result.unwrap_err();
+        assert_eq!(e.not_found(), Some(NotFound::Object), "{e:?}");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("100 most recent pull requests"), "{said}");
     }
 
     /// Bug this prevents: `feature`, recorded by `pr checkout` for #7, now closed, while #12 was

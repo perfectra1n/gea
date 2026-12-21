@@ -261,7 +261,7 @@ impl Emit {
         self
     }
 
-    /// Write somewhere other than `--output`/stdout: a test's [`Sink::Buffer`].
+    /// Write somewhere other than `--output`/stdout: a test's `Sink::Buffer`.
     #[must_use]
     pub fn to(mut self, sink: Sink) -> Self {
         self.dest = Dest::shared(sink);

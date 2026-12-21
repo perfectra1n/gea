@@ -37,6 +37,7 @@ use gitea_core::http::{ByteStream, Part, Progress};
 use gitea_model::Attachment;
 
 use crate::args::Refusal;
+use crate::cmd::support::glob::{self, Dialect, Glob};
 use crate::cmd::support::resolve::{self, Matching, Miss, Noun};
 use crate::cmd::support::{self, Emit, size};
 use crate::output::table::defang_line;
@@ -334,9 +335,10 @@ pub struct Holder<'a> {
 }
 
 /// The attachments `patterns` pick: every one when there are none (possibly none), else what
-/// each picks, in the server's order. A pattern with a wildcard (`*` or `?`) is a glob, matched
-/// as written; one without is a name, picked as every lookup by name is: ignoring case, an exact
-/// match winning, so `-p CHECKSUMS.TXT` finds `checksums.txt` as `delete-asset` does.
+/// each picks, in the server's order. A pattern with a wildcard, class or braces (`*`, `?`,
+/// `[a-z]`, `{a,b}`) is a glob, matched as `pr diff --path` matches one, or as the name it is;
+/// one without is a name, picked as every lookup by name is: ignoring case, an exact match
+/// winning, so `-p CHECKSUMS.TXT` finds `checksums.txt` as `delete-asset` does.
 ///
 /// An exact name that is not there, or patterns that match nothing, are usage errors listing
 /// what exists, because the exit code is what a script checks. So are two picked attachments of
@@ -377,9 +379,17 @@ pub fn select<'a>(
     Ok(picked)
 }
 
-/// Whether a `-p` pattern is a glob (it has a wildcard) rather than a name.
-fn is_glob(pattern: &str) -> bool {
-    pattern.contains(['*', '?'])
+/// A `-p` pattern compiled as a glob when it is one (see [`glob::is_glob`]); `None` for a name.
+/// A glob that does not compile (an unclosed `[`) is a usage error saying why, as `--path`
+/// refuses one, rather than a name that silently matches nothing; [`pick`] reports it when the
+/// patterns pick nothing between them.
+fn as_glob(pattern: &str) -> Result<Option<Glob>> {
+    if !glob::is_glob(pattern) {
+        return Ok(None);
+    }
+    Glob::new(pattern)
+        .map(Some)
+        .map_err(|why| support::usage(format!("{pattern:?} is not a glob: {why}")))
 }
 
 /// [`select`]'s picking, before the check for two of one name: what the patterns pick together.
@@ -393,26 +403,37 @@ fn pick<'a>(
     if patterns.is_empty() {
         return Ok(items.iter().collect());
     }
-    // Each name by the rule every lookup by name follows: ignoring case, an exact match winning.
+    // Every pattern is a name first, by the rule every lookup by name follows: ignoring case,
+    // an exact match winning. So `-p 'Report[1].PDF'` finds `report[1].pdf` as a name would,
+    // before its brackets are read as a class. A glob is tried only when it names nothing.
     let mut named: Vec<&Attachment> = Vec::new();
-    for name in patterns.iter().filter(|p| !is_glob(p)) {
-        match resolve::pick(items, name, |a| a.name.as_str(), Matching::IgnoreCase) {
+    let mut globs: Vec<Glob> = Vec::new();
+    // A glob that does not compile is said only when nothing at all is picked: with another
+    // pattern picking something, it is no more a failure than a name that picks nothing.
+    let mut broken = None;
+    for pattern in patterns {
+        match resolve::pick(items, pattern, |a| a.name.as_str(), Matching::IgnoreCase) {
             Ok(one) => named.push(one),
-            Err(Miss::None { .. }) => {}
-            Err(Miss::Ambiguous { hits }) => return Err(ambiguous(holder, name, hits)),
+            Err(Miss::None { .. }) => match as_glob(pattern) {
+                Ok(glob) => globs.extend(glob),
+                Err(e) => broken = broken.or(Some(e)),
+            },
+            Err(Miss::Ambiguous { hits }) => return Err(ambiguous(holder, pattern, hits)),
         }
     }
-    let globbed =
-        |a: &Attachment| patterns.iter().filter(|p| is_glob(p)).any(|p| glob_match(p, &a.name));
+    // A name is one segment, so no separator is special.
+    let globbed = |a: &Attachment| globs.iter().any(|g| g.matches(&a.name, Dialect::NAME));
     let picked: Vec<&Attachment> =
         items.iter().filter(|a| named.iter().any(|n| std::ptr::eq(*n, *a)) || globbed(a)).collect();
     if !picked.is_empty() {
         return Ok(picked);
     }
-    // One name alone gets the lookup convention's own refusal.
-    if let [only] = patterns
-        && !is_glob(only)
-    {
+    if let Some(e) = broken {
+        return Err(e);
+    }
+    // One pattern alone, a name or a glob that picked nothing, gets the lookup convention's own
+    // refusal: what it names is not there, and here is what is.
+    if let [only] = patterns {
         let known = items.iter().map(|a| a.name.as_str()).collect();
         let (noun, place, at) = (holder.noun, &holder.name, holder.collection);
         return Err(Miss::None { known }
@@ -464,38 +485,6 @@ fn listing(items: &[Attachment]) -> String {
     let mut names: Vec<&str> = items.iter().map(|a| a.name.as_str()).collect();
     names.sort_unstable();
     if names.is_empty() { "none".to_owned() } else { names.join(", ") }
-}
-
-/// `*` and `?` globbing on a single attachment name.
-///
-/// Hand-written because `-p '*.tar.gz'` is the whole use case and a glob crate would be a new
-/// dependency for eleven lines. There is no `/` to be special about: a name is one segment, so
-/// `*` may match anything including dots.
-pub fn glob_match(pattern: &str, name: &str) -> bool {
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    // Classic two-pointer wildcard match: `star`/`mark` remember where to resume after a `*`,
-    // which keeps it linear instead of exponential on patterns like `*a*a*a*`.
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ni < n.len() {
-        // A `*` is a wildcard first, even facing a literal `*` in the name, or it would be
-        // spent as a plain character and `*x` would miss `*ax`.
-        if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ni;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|c| *c == '*')
 }
 
 /// GET an absolute URL under the instance's **web** root rather than its API root, with the API
@@ -710,18 +699,51 @@ mod tests {
         collection: "repos/o/r/releases/3/assets",
     };
 
+    /// Bug this prevents: `-p` reading only `*` and `?`, so `-p 'gea-[ab].zip'` or
+    /// `-p '*.{deb,rpm}'` was taken as a name and matched nothing, though `pr diff --path` reads
+    /// the same pattern as a glob. Every glob in gea is one engine's; a name with glob
+    /// characters in it still matches itself.
     #[test]
-    fn globs_match_the_way_a_shell_would() {
-        assert!(glob_match("*.tar.gz", "gea-x86_64.tar.gz"));
-        assert!(glob_match("gea-*", "gea-x86_64.tar.gz"));
-        assert!(glob_match("*", "anything"));
-        assert!(glob_match("checksums.???", "checksums.txt"));
-        assert!(!glob_match("*.deb", "gea.tar.gz"));
-        // A `*` facing a literal `*` in the name is still a wildcard.
-        assert!(glob_match("*x", "*ax"));
-        assert!(glob_match("a*", "a*"));
-        // The pathological pattern that makes a naive recursive matcher hang.
-        assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(40)));
+    fn a_pattern_reads_classes_and_braces_and_still_matches_itself() {
+        let items = [
+            attachment("gea-a.zip"),
+            attachment("gea-c.zip"),
+            attachment("gea.deb"),
+            attachment("gea.rpm"),
+            attachment("report[1].pdf"),
+        ];
+        let names = |v: Vec<&Attachment>| v.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        let picked = select(&RELEASE, &items, &["gea-[ab].zip".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["gea-a.zip"]);
+        let picked = select(&RELEASE, &items, &["*.{deb,rpm}".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["gea.deb", "gea.rpm"]);
+        let picked = select(&RELEASE, &items, &["report[1].pdf".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["report[1].pdf"]);
+        // Bug this prevents: a name with glob characters typed in another case matching
+        // nothing, its brackets read as a class first. It is a name first, ignoring case.
+        let picked = select(&RELEASE, &items, &["Report[1].PDF".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["report[1].pdf"]);
+        // Bug this prevents: `-p 'gea-[^a].zip'` reading the caret as a member of the class, as
+        // Gitea's status-check globs do, though `--path` and a shell negate with it.
+        let picked = select(&RELEASE, &items, &["gea-[^a].zip".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["gea-c.zip"]);
+        // `\` escapes a glob character, so it is matched as itself.
+        let starred = [attachment("gea*.zip"), attachment("gea-a.zip")];
+        let picked = select(&RELEASE, &starred, &["gea\\*.z?p".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["gea*.zip"]);
+        // Bug this prevents: a glob that does not compile taken for a name, so `-p 'gea-[ab.zip'`
+        // said only that nothing matched. It is refused with why.
+        let e = select(&RELEASE, &items, &["gea-[ab.zip".to_owned()]).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("\"gea-[ab.zip\" is not a glob"), "{e}");
+        assert!(e.to_string().contains("'[' with no ']'"), "{e}");
+        // Bug this prevents: a broken glob failing the download though another pattern picked
+        // something. It is said only when nothing at all is picked.
+        let pats = ["gea-[ab.zip".to_owned(), "*.deb".to_owned()];
+        assert_eq!(names(select(&RELEASE, &items, &pats).unwrap()), ["gea.deb"]);
+        let pats = ["gea-[ab.zip".to_owned(), "*.exe".to_owned()];
+        let e = select(&RELEASE, &items, &pats).unwrap_err();
+        assert!(e.to_string().contains("is not a glob"), "{e}");
     }
 
     /// Bug this prevents: a server-chosen name escaping `-D/--dir`. `browser_download_url` and
@@ -826,10 +848,11 @@ mod tests {
         let picked = select(&RELEASE, &items, &["b.zip".to_owned(), "*.txt".to_owned()]);
         assert_eq!(names(picked.unwrap()), ["b.zip", "checksums.txt"]);
 
+        // One pattern alone, a glob too, is refused as a name lookup is.
         let e = select(&RELEASE, &items, &["*.deb".to_owned()]).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "no asset of v1.0.0 matches *.deb; it has: a.tar.gz, b.zip, checksums.txt"
+            "v1.0.0 has no asset called \"*.deb\"; it has: a.tar.gz, b.zip, checksums.txt"
         );
         let e = select(&RELEASE, &items, &["c.zip".to_owned()]).unwrap_err();
         assert_eq!(

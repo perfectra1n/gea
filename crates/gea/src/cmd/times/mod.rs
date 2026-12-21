@@ -309,7 +309,7 @@ async fn list(
         return write_total(emit, &times);
     }
 
-    let shown = Shown::counted("entries").when_empty(no_results(args));
+    let shown = Shown::counted("entries").when_empty(no_results(args, support::Reach::of(globals)));
     emit.list(&times, shown, |t| fill_list(t, &times, args.all))?;
     if emit.machine() || times.is_empty() {
         return Ok(());
@@ -470,15 +470,18 @@ fn issue_label(entry: &TrackedTime, qualified: bool) -> String {
     }
 }
 
-fn no_results(args: &ListArgs) -> String {
+/// Nothing listed, and how to record some as this caller: tracked time and a stopwatch are
+/// per user.
+fn no_results(args: &ListArgs, reach: support::Reach<'_>) -> String {
     let scope = match (args.all, args.issue) {
         (true, _) => "any of your repositories".to_owned(),
         (false, Some(i)) => format!("issue #{i}"),
         (false, None) => "this repository".to_owned(),
     };
     format!(
-        "No tracked time on {scope}. `gea times add <issue> <duration>` records some, and \
-         `gea stopwatch start <issue>` times it live."
+        "No tracked time on {scope}. `{}` records some, and `{}` times it live.",
+        reach.typed("times add ISSUE DURATION"),
+        reach.typed("stopwatch start ISSUE"),
     )
 }
 
@@ -541,6 +544,30 @@ pub(crate) fn explain_not_found(e: Error, slug: &str) -> Error {
 mod tests {
     use super::*;
     use crate::cmd::support::testing::example as testing;
+
+    /// Bug this prevents: the empty list's hints printed without the `--login` and `--sudo` it
+    /// ran with, so pasted they recorded time, or started a stopwatch, as the default account.
+    #[test]
+    fn the_empty_hint_records_time_as_the_caller() {
+        let globals = GlobalOpts {
+            login: Some("ops".into()),
+            repo: Some("o/r".parse().unwrap()),
+            ..GlobalOpts::default()
+        };
+        let args = ListArgs {
+            issue: None,
+            all: false,
+            mine: false,
+            user: None,
+            from: None,
+            until: None,
+            total: false,
+        };
+        let said = no_results(&args, support::Reach::of(&globals));
+        // And in the repository typed with -R: an issue number means nothing elsewhere.
+        assert!(said.contains("`gea times add ISSUE DURATION -R o/r --login ops`"), "{said}");
+        assert!(said.contains("`gea stopwatch start ISSUE -R o/r --login ops`"), "{said}");
+    }
     use gitea_core::error::ErrorKind;
     use gitea_core::http::transport::{Canned, FakeTransport};
     use std::sync::Arc;
