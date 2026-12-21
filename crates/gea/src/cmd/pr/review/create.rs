@@ -412,14 +412,17 @@ struct Edited {
 ///
 /// Best effort: a failure to save is reported by not naming a path.
 fn save_draft(rt: &Runtime, found: &common::Found, text: &str) -> Option<PathBuf> {
+    keep_draft_in(&rt.config().dir().join("recover"), found, text)
+}
+
+/// [`save_draft`] in `dir`: a file of its own for each session, so a second refusal never
+/// replaces the comments the first one kept.
+fn keep_draft_in(dir: &std::path::Path, found: &common::Found, text: &str) -> Option<PathBuf> {
     let safe: String =
         found.slug.to_string().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    let path = rt
-        .config()
-        .dir()
-        .join("recover")
-        .join(format!("pr-review-{safe}-{}.diff", found.pr.number));
-    support::fs::write_private(support::fs::Target::Replace(&path), text.as_bytes()).ok()
+    let prefix = format!("pr-review-{safe}-{}", found.pr.number);
+    let target = support::fs::Target::FreshIn { dir, prefix: &prefix, ext: "diff" };
+    support::fs::write_private(target, text.as_bytes()).ok()
 }
 
 /// The inline comments in the API's shape, once every path is known to be in the diff.
@@ -828,6 +831,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("moved") && e.to_string().contains("bbbbbbb"), "{e}");
+    }
+
+    /// Bug this prevents: a second refused editor session replacing the first one's saved
+    /// comments, since both were kept in one file per pull request. Each session's draft is a
+    /// file of its own, named in the refusal.
+    #[test]
+    fn each_kept_draft_is_a_file_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = keep_draft_in(dir.path(), &found(), "# first\n").expect("kept");
+        let second = keep_draft_in(dir.path(), &found(), "# second\n").expect("kept");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "# first\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "# second\n");
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("pr-review-o-r-42") && name.ends_with(".diff"), "{name}");
     }
 
     /// Bug this prevents: a diff edited by mistake moving every comment below it. Nothing is
