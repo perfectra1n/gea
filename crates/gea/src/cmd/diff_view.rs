@@ -359,6 +359,10 @@ fn name_status(f: &FileDiff<'_>, path: &dyn Fn(&str) -> String) -> String {
 /// `git diff --stat`'s shape: one row per file, names padded to one column, counts right-aligned,
 /// a bar of `+` and `-` scaled to at most [`STAT_BAR`], then ` N files changed, …`.
 fn stat(files: &[FileDiff<'_>], term: &Term, allow_escapes: bool) -> String {
+    // Nothing changed (or nothing left after the filters): git prints no totals line either.
+    if files.is_empty() {
+        return String::new();
+    }
     let names: Vec<String> = files
         .iter()
         .map(|f| {
@@ -633,6 +637,13 @@ pub fn unquote_path(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--stat` over nothing (every file filtered out) prints nothing, as `git diff --stat`
+    /// does, not a `0 files changed` line.
+    #[test]
+    fn a_stat_of_no_files_is_empty() {
+        assert_eq!(summarise(&[], Summary::Stat, &Term::piped(), false), "");
+    }
 
     /// **The security test.** A pull request's diff is text an untrusted contributor chose, and a
     /// terminal executes escape sequences written to it — window title, character set, hidden
