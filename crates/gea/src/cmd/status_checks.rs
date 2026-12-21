@@ -114,11 +114,14 @@ impl Verdict {
 /// (queued) is pending, `skipped` is skipped, and everything else — `success`, and any state a
 /// newer server invents — passed.
 ///
-/// `warning` is a failure because Gitea makes it one: `CommitStatusStates.Combine`
+/// `warning` is a failure because Gitea makes it one, required or not: `CommitStatusStates.Combine`
 /// (`modules/commitstatus/commit_status.go`, Gitea 28.4) folds `error`, `failure` *and*
-/// `warning` into `failure`, and `services/pull/commit_status.go` blocks a merge on any required
-/// check whose combined state is not `success`. Counting it as passed would let
-/// `gea pr checks && gea pr merge` walk into a merge the server refuses.
+/// `warning` into `failure`. That is the combined `state` the status API itself reports for every
+/// context (`services/convert/status.go`, through `CalcCommitStatus`), and what
+/// `services/pull/commit_status.go` merges on: over the required contexts when there are some,
+/// over every status when the protection names none. So gea reads it the same everywhere, in the
+/// exit code and in `--watch`; counting it as passed would let `gea pr checks && gea pr merge`
+/// walk into a merge the server refuses, and disagree with the server's own combined state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tally {
     Passed,
@@ -1003,6 +1006,23 @@ mod tests {
         let err = finish(verdict(&warned), &repo(), pr42(), &warned)
             .expect_err("a warning blocks the merge");
         assert_eq!(err.exit_code(), EXIT_FAILED);
+    }
+
+    /// A `warning` outside any required context is failed as well, as Gitea's own combined state
+    /// says (see [`tally`]): `--watch` stops on it rather than waiting for it to change.
+    #[tokio::test(start_paused = true)]
+    async fn watch_stops_at_a_warning_as_at_a_failure() {
+        let ((last, ended), polls, _) = watched(
+            vec![
+                (1, vec![check("lint", "pending"), check("build", "pending")]),
+                (1, vec![check("lint", "warning"), check("build", "pending")]),
+                (1, vec![check("lint", "warning"), check("build", "success")]),
+            ],
+            "1h",
+        )
+        .await;
+        assert_eq!((ended, polls), (Ended::Settled, 2));
+        assert_eq!(verdict(&last.status), Verdict::Failed);
     }
 
     /// A queued check arrives with an *empty* state rather than `pending`. Rendering that as a blank
