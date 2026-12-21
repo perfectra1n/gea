@@ -282,35 +282,38 @@ pub trait GitCtx {
         Ok(out.stdout.trim().is_empty())
     }
 
-    /// Subject lines of `<range>`, oldest first — what `pr create --fill` reads.
-    ///
-    /// `%s` and not `%B`: the body of every commit concatenated is not a pull request
-    /// description, and `--fill` exists to produce something a human would have typed.
+    /// Subject lines of `<range>`, oldest first, the commits with one: what `pr create --fill`
+    /// lists. Read from the same records as [`GitCtx::commit_records`], so a count of subjects
+    /// and a choice of message never disagree.
     fn commit_subjects(&self, range: &str) -> Result<Vec<String>> {
-        let out = self.stdout_of(&[
-            "log",
-            "--reverse",
-            "--no-merges",
-            "--pretty=format:%s",
-            range,
-            "--",
-        ])?;
-        Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+        Ok(self
+            .commit_records(range)?
+            .into_iter()
+            .map(|m| m.subject)
+            .filter(|s| !s.is_empty())
+            .collect())
     }
 
     /// Subject and body of the *first* commit in `<range>` — `--fill-first`: the first record,
     /// empty message or not.
     fn first_commit_message(&self, range: &str) -> Result<Option<CommitMessage>> {
-        Ok(message_records(&self.log_messages(range)?).into_iter().next())
+        Ok(self.commit_records(range)?.into_iter().next())
     }
 
     /// Subject and body of every commit in `<range>`, oldest first — `--fill-verbose`, which has
     /// nothing to say for a commit with an empty message, and leaves it out.
     fn commit_messages(&self, range: &str) -> Result<Vec<CommitMessage>> {
-        Ok(message_records(&self.log_messages(range)?)
+        Ok(self
+            .commit_records(range)?
             .into_iter()
             .filter(|m| !m.subject.is_empty() || !m.body.is_empty())
             .collect())
+    }
+
+    /// Every commit in `<range>`, oldest first, one record each, an empty message kept: what the
+    /// three readings above choose from.
+    fn commit_records(&self, range: &str) -> Result<Vec<CommitMessage>> {
+        Ok(message_records(&self.log_messages(range)?))
     }
 
     /// `git log` of every message in `<range>`, oldest first, each followed by a NUL.

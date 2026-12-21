@@ -354,8 +354,9 @@ fn commit_subjects_are_oldest_first() {
     let git = FakeGit::repo()
         .with_log("origin/main..HEAD", &[("first thing", ""), ("second thing", "with a body")]);
     assert_eq!(git.commit_subjects("origin/main..HEAD").unwrap(), ["first thing", "second thing"]);
-    // `%s` and not `%B`: four commit messages glued together is not a description.
-    assert!(git.actions()[0].line().contains("--pretty=format:%s"));
+    // The subjects alone, read from the records `--fill` chooses its message from, so the two
+    // never count differently.
+    assert!(git.actions()[0].line().contains("--pretty=format:%B%x00"));
     assert!(git.actions()[0].line().contains("--reverse"));
 }
 

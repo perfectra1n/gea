@@ -445,18 +445,27 @@ fn fill(git: &dyn GitCtx, mode: Fill, range: &str) -> Result<Filled> {
         let commits = messages.len();
         return Ok(Filled { draft: Draft { title, body }, commits });
     }
-    let subjects = git.commit_subjects(range)?;
-    let commits = subjects.len();
-
-    if mode == Fill::First || commits == 1 {
-        let first = git.first_commit_message(range)?.ok_or_else(|| empty_range(range))?;
-        return Ok(Filled { draft: Draft { title: first.subject, body: first.body }, commits });
+    // Counted and chosen from the same records: the commits with a subject.
+    let records = git.commit_records(range)?;
+    let with_subject: Vec<&gitea_core::context::git::CommitMessage> =
+        records.iter().filter(|m| !m.subject.is_empty()).collect();
+    let commits = with_subject.len();
+    let one = match mode {
+        Fill::First => Some(records.first().ok_or_else(|| empty_range(range))?),
+        _ if commits == 1 => Some(with_subject[0]),
+        _ => None,
+    };
+    if let Some(m) = one {
+        let draft = Draft { title: m.subject.clone(), body: m.body.clone() };
+        return Ok(Filled { draft, commits });
     }
     if commits == 0 {
         return Err(empty_range(range));
     }
-    let body = subjects.iter().map(|s| format!("* {s}")).collect::<Vec<_>>().join("\n") + "\n";
-    Ok(Filled { draft: Draft { title: subjects[0].clone(), body }, commits })
+    let body =
+        with_subject.iter().map(|m| format!("* {}", m.subject)).collect::<Vec<_>>().join("\n")
+            + "\n";
+    Ok(Filled { draft: Draft { title: with_subject[0].subject.clone(), body }, commits })
 }
 
 /// What [`fill`] produced, and from how many commits.
@@ -1059,6 +1068,18 @@ mod tests {
         assert_eq!(filled.commits, 1);
         assert_eq!(filled.draft.title, "fix: the only commit");
         assert_eq!(filled.draft.body, "the body");
+    }
+
+    /// Bug this prevents: `--fill` on a branch of an empty-message commit and one real commit
+    /// counted one commit (subjects drop the empty one) and then took the first record, the
+    /// empty one, for the title. Counting and choosing read the same records: the one commit
+    /// with a subject is the title and body.
+    #[test]
+    fn fill_with_one_real_commit_beside_an_empty_one_takes_the_real_one() {
+        let git = FakeGit::repo().with_log("base..HEAD", &[("", ""), ("fix: real", "why")]);
+        let filled = fill(&git, fill_args(&[]).fill_mode().unwrap(), "base..HEAD").unwrap();
+        assert_eq!(filled.commits, 1);
+        assert_eq!((filled.draft.title.as_str(), filled.draft.body.as_str()), ("fix: real", "why"));
     }
 
     #[test]
