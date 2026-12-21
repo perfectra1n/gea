@@ -124,23 +124,7 @@ async fn locate(
             rt.git(),
             "a pull request's number, URL or branch name",
         )?;
-        // [`the_branchs`]: a recorded pull request that is open needs no scan; otherwise the one
-        // the branch's name finds, open, wins over a closed record.
-        let recorded = recorded_on(rt.git(), api, &slug, &branch).await?.map(|f| f.pr);
-        if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
-            return Ok(Found { slug, pr: pr.clone() });
-        }
-        let pr = match (by_branch(api, Clone::of(rt), &slug, &branch).await, recorded) {
-            (Ok(named), recorded) => the_branchs(recorded, Some(named)).unwrap_or_default(),
-            // Only "no pull request has this branch" falls back to the record: a scan that
-            // failed (the network, a 401, a 5xx) is the answer, not a reason to act on a closed
-            // pull request.
-            (Err(e), Some(recorded)) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => {
-                recorded
-            }
-            (Err(e), _) => return Err(e),
-        };
-        return Ok(Found { slug, pr });
+        return for_branch(rt, api, slug, &branch).await;
     };
     let (slug, index) = match selector.named() {
         PrRef::Url(url) => {
@@ -152,11 +136,32 @@ async fn locate(
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {
             let slug = rt.repo(globals)?.slug.clone();
-            let pr = by_branch(api, Clone::of(rt), &slug, branch).await?;
-            return Ok(Found { slug, pr });
+            return for_branch(rt, api, slug, branch).await;
         }
     };
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
+    Ok(Found { slug, pr })
+}
+
+/// `branch`'s pull request in `slug`, typed or the current branch, by [`the_branchs`]'s rule: a
+/// pull request `pr checkout` recorded on it that is open needs no scan (`pr/7`, a fork's
+/// checkout, is found only so); otherwise the one the branch's name finds, open, wins over a
+/// closed record.
+async fn for_branch(rt: &Runtime, api: &Api, slug: RepoSlug, branch: &str) -> Result<Found> {
+    let recorded = recorded_on(rt.git(), api, &slug, branch).await?.map(|f| f.pr);
+    if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
+        return Ok(Found { slug, pr: pr.clone() });
+    }
+    let pr = match (by_branch(api, Clone::of(rt), &slug, branch).await, recorded) {
+        (Ok(named), recorded) => the_branchs(recorded, Some(named)).unwrap_or_default(),
+        // Only "no pull request has this branch" falls back to the record: a scan that failed
+        // (the network, a 401, a 5xx) is the answer, not a reason to act on a closed pull
+        // request.
+        (Err(e), Some(recorded)) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => {
+            recorded
+        }
+        (Err(e), _) => return Err(e),
+    };
     Ok(Found { slug, pr })
 }
 
@@ -539,6 +544,35 @@ mod tests {
             &["pr", "view", "--json", "number"],
             fake.clone(),
             on_a_fork_checkout,
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":7}"#);
+        assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls").is_empty(), "no scan");
+    }
+
+    /// Bug this prevents: `pr view pr/7`, the branch typed, scanning for a pull request whose
+    /// head is `pr/7`, which none is, though the branch with no argument finds #7 by its record.
+    /// A typed branch is looked up as the current one is.
+    #[test]
+    fn a_typed_branchs_recorded_pull_request_is_found_too() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        let on_main = || on_a_fork_checkout().with_branch("main");
+        let (result, out) = testing::run_captured(
+            &["pr", "view", "pr/7", "--json", "number"],
+            fake.clone(),
+            on_main,
         );
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":7}"#);
