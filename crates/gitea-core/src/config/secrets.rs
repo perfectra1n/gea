@@ -612,23 +612,51 @@ impl CredStore for FileStore {
 /// [`TokenSource::Env`] names the variable, so a 401 can say which token was refused.
 pub struct EnvStore<'a> {
     env: &'a dyn Env,
+    /// Serve only the instance the environment names: with none named, no host at all. See
+    /// [`EnvStore::bound_only`].
+    bound_only: bool,
+    /// What [`EnvStore::serves`] could not decide quietly, for the caller to say.
+    warnings: RefCell<Vec<ErrorKind>>,
 }
 
 impl<'a> EnvStore<'a> {
     pub fn new(env: &'a dyn Env) -> Self {
-        Self { env }
+        Self { env, bound_only: false, warnings: RefCell::new(Vec::new()) }
     }
 
-    /// Whether a token from the environment may be sent to `host`: always, unless the
-    /// environment names another instance ([`env_instance`]). A named instance that cannot be
-    /// read as a host binds the token to nothing, so it is sent nowhere.
+    /// An environment token for the instance the environment names and nothing else: with no
+    /// instance named, none is served. For the git credential helper, which git runs for any
+    /// host it is configured for, and which must not hand a bare `GEA_TOKEN` to whichever one
+    /// asks.
+    pub fn bound_only(env: &'a dyn Env) -> Self {
+        Self { bound_only: true, ..Self::new(env) }
+    }
+
+    /// Whether a token from the environment may be sent to `host`: when the environment names
+    /// `host` ([`env_instance`]), or names no instance at all and this store is not
+    /// [`bound_only`](EnvStore::bound_only). A named instance that cannot be read as a host binds
+    /// the token to nothing; one `hosts.toml` saves twice does too, with a warning saying so.
     pub fn serves(&self, host: &HostKey, hosts: &Hosts) -> bool {
-        let Some((_, named)) = env_instance(self.env) else { return true };
+        let Some((_, named)) = env_instance(self.env) else { return !self.bound_only };
         match hosts.resolve(&named) {
             Ok(Some(entry)) => entry.name == *host,
             Ok(None) => HostKey::parse(&named).is_ok_and(|key| key == *host),
-            Err(_) => false,
+            Err(e) => {
+                self.warnings.borrow_mut().push(*e.kind);
+                false
+            }
         }
+    }
+
+    /// Whether the environment names `host` as its instance: [`EnvStore::serves`] for a
+    /// [`bound_only`](EnvStore::bound_only) store.
+    pub fn names(&self, host: &HostKey, hosts: &Hosts) -> bool {
+        env_instance(self.env).is_some() && self.serves(host, hosts)
+    }
+
+    /// The problems [`EnvStore::serves`] met, once each.
+    pub fn take_warnings(&self) -> Vec<ErrorKind> {
+        std::mem::take(&mut *self.warnings.borrow_mut())
     }
 }
 
@@ -722,6 +750,8 @@ pub struct Credentials<'a> {
     forced: Option<CredentialStore>,
     preference: CredentialStore,
     insecure: bool,
+    /// Read the environment through [`EnvStore::bound_only`]. See [`Credentials::env_bound_only`].
+    env_bound_only: bool,
     warnings: Vec<ErrorKind>,
 }
 
@@ -760,8 +790,21 @@ impl<'a> Credentials<'a> {
             forced,
             preference: CredentialStore::default(),
             insecure: false,
+            env_bound_only: false,
             warnings,
         }
+    }
+
+    /// Take a token from the environment only for the instance the environment names
+    /// ([`EnvStore::bound_only`]): for the git credential helper.
+    #[must_use]
+    pub fn env_bound_only(mut self) -> Self {
+        self.env_bound_only = true;
+        self
+    }
+
+    fn env_store(&self) -> EnvStore<'a> {
+        if self.env_bound_only { EnvStore::bound_only(self.env) } else { EnvStore::new(self.env) }
     }
 
     /// The `config.toml` `credential_store` preference. Loses to
@@ -833,7 +876,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.get(host, login, slot, hosts),
             CredentialStore::File => self.file.get(host, login, slot, hosts),
-            CredentialStore::Env => EnvStore::new(self.env).get(host, login, slot, hosts),
+            CredentialStore::Env => self.env_store().get(host, login, slot, hosts),
         }
     }
 
@@ -910,7 +953,14 @@ impl<'a> Credentials<'a> {
         let may_cache = self.forced.is_none() && !self.insecure;
 
         for kind in self.read_order(hosts, host) {
-            let got = self.get_from(kind, host, login, slot, hosts);
+            let got = if kind == CredentialStore::Env {
+                let store = self.env_store();
+                let got = store.get(host, login, slot, hosts);
+                self.warnings.extend(store.take_warnings());
+                got
+            } else {
+                self.get_from(kind, host, login, slot, hosts)
+            };
             match got {
                 Ok(Some(t)) => {
                     if may_cache {
@@ -1211,6 +1261,27 @@ mod tests {
         assert!(token_for(&MapEnv::new().with("GEA_TOKEN", "t"), &saved).is_some());
         // An instance that is no host binds the token to nothing.
         assert!(token_for(&actions("https://"), &saved).is_none());
+    }
+
+    /// Bug this prevents: an environment naming an instance `hosts.toml` saves twice silently
+    /// sending no token, as though it were for another host. It still sends none, and says why.
+    #[test]
+    fn an_instance_saved_twice_is_a_warning_not_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let text: String = ["https://a:t0kenAAAA1@h.example", "https://b:t0kenBBBB2@h.example"]
+            .iter()
+            .map(|n| format!("[[hosts]]\nname = \"{n}\"\nurl = \"https://h.example\"\n\n"))
+            .collect();
+        crate::config::write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        hosts.take_warnings();
+        let key = hosts.keys()[0].clone();
+        let env = MapEnv::new().with("GEA_HOST", "h.example").with("GEA_TOKEN", "t");
+        let store = EnvStore::new(&env);
+        assert!(store.get(&key, "", Slot::Api, &hosts).unwrap().is_none());
+        let said = format!("{:?}", store.take_warnings());
+        assert!(said.contains("both"), "{said}");
     }
 
     #[test]

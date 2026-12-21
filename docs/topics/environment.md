@@ -105,10 +105,13 @@ active host); that instance gets its own saved credential, or none. So a job on 
 whose hosts.toml saves a different instance cannot hand that instance the job's token.
 When the environment names no instance, the token is for whichever one the command uses.
 
-The git credential helper `gea auth setup-git` installs answers git the same way: in a job
-with only GITEA_SERVER_URL and GITEA_TOKEN, `gea auth setup-git` configures the helper for
-the job's instance, and the helper gives git the token while it is set in git's
-environment, for that instance and no other.
+The git credential helper `gea auth setup-git` installs is stricter, since git runs it for
+any host it is configured for: it answers with an environment token only for the instance
+the environment names, only when that instance has no saved login, and never for a --login
+it cannot find. In a job with only GITEA_SERVER_URL and GITEA_TOKEN, `gea auth setup-git`
+configures the helper for the job's instance, and the helper gives git the token while it
+is set in git's environment. A bare GEA_TOKEN, naming no instance, is never given to git.
+An unsaved --host the environment's token is not for is reported as not configured.
 
 ## Instance settings
 

@@ -370,7 +370,12 @@ impl Runtime {
             // find, and probing the keyring anyway would emit a "no keyring" warning on a
             // command that needs no credential. An environment token is not login-scoped, so
             // ask only for that.
-            None => EnvStore::new(env).get(&host, "", Slot::Api, &hosts)?,
+            None => {
+                let store = EnvStore::new(env);
+                let token = store.get(&host, "", Slot::Api, &hosts)?;
+                warnings.extend(store.take_warnings().into_iter().map(Error::new));
+                token
+            }
         };
         warnings.extend(creds.take_warnings().into_iter().map(Error::new));
 

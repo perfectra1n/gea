@@ -27,6 +27,7 @@ use gitea_core::ErrorKind;
 use gitea_core::Result;
 use gitea_core::error::TlsProblem;
 
+use gitea_core::config::Origin;
 use gitea_core::config::secrets::{CredStore, EnvStore, Slot, env_instance};
 
 use super::common::{self, Setup};
@@ -162,13 +163,30 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     };
     let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
 
-    let Ok(login) = setup.hosts.resolve_login(&key, globals.login.as_deref()) else {
-        // No login saved for the instance: the environment's token, if it is for this instance
-        // (see `EnvStore`), as a command run here would send it.
-        let token = EnvStore::new(env).get(&key, "", Slot::Api, &setup.hosts).ok()??;
-        return Some((ENV_USERNAME.to_owned(), common::Credential::new(token)));
+    let login = match setup.hosts.resolve_login(&key, globals.login.as_deref()) {
+        Ok(login) => login,
+        // An instance with no saved login, that the environment names: the environment's token
+        // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved, or a choice
+        // between saved logins, is not answered with a token that belongs to no login.
+        Err(_) if globals.login.is_none() => {
+            let entry = setup.hosts.get(&key)?;
+            let unsaved = entry.logins.is_empty() || entry.origin == Origin::Env;
+            let store = EnvStore::bound_only(env);
+            let named = store.names(&key, &setup.hosts);
+            for kind in store.take_warnings() {
+                common::warn(&gitea_core::Error::new(kind));
+            }
+            if !(unsaved && named) {
+                return None;
+            }
+            let token = store.get(&key, "", Slot::Api, &setup.hosts).ok()??;
+            return Some((ENV_USERNAME.to_owned(), common::Credential::new(token)));
+        }
+        Err(_) => return None,
     };
-    let mut creds = setup.credentials(Some(&key));
+    // A saved login whose stores hold nothing falls back to the environment, as every command
+    // does, but only to a token the environment issued for this instance.
+    let mut creds = setup.credentials(Some(&key)).env_bound_only();
     let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
     let credential = common::Credential::new(token);
 

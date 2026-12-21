@@ -1221,9 +1221,9 @@ impl Hosts {
     ///
     /// Two deliberate limits:
     ///
-    /// - **A token must already be in the environment.** Adopting a host we have no credential
-    ///   for would only convert a clear "not one of your configured hosts" into a confusing
-    ///   401 later.
+    /// - **A token must already be in the environment, and be for this host** (see
+    ///   [`super::secrets::EnvStore`]). Adopting a host we have no credential for would only
+    ///   convert a clear "not one of your configured hosts" into a confusing 401 later.
     /// - **The entry is never persisted.** `dirty` is left untouched, so a one-off `--host`
     ///   cannot silently accumulate junk in the user's `hosts.toml`.
     pub fn adopt_env_host(&mut self, flag: Option<&str>, env: &dyn Env) -> Result<Option<HostKey>> {
@@ -1246,6 +1246,11 @@ impl Hosts {
         // stays in exactly one place.
         let mut entry = HostEntry::from_input(&given)?;
         let key = entry.name.clone();
+        // The token must be for this host: one the environment issued for another instance
+        // leaves this one "not configured", rather than adopted to be sent nothing.
+        if !super::secrets::EnvStore::new(env).serves(&key, self) {
+            return Ok(None);
+        }
         // The login is unknown until we ask the API; the token carries its own identity.
         entry.active_login = None;
         entry.credential_store = Some(CredentialStore::Env);
@@ -1374,8 +1379,11 @@ impl Hosts {
         }
     }
 
+    /// Refused as not configured, naming the host without any credentials typed into it: the
+    /// message and its `auth login --host` remedy are printed, and pasted.
     fn unknown_host(&self, given: &str) -> Error {
-        Error::new(ErrorKind::UnknownHost { given: given.to_owned(), known: self.known() })
+        let given = crate::http::redact::without_credentials(given);
+        Error::new(ErrorKind::UnknownHost { given, known: self.known() })
     }
 }
 

@@ -537,6 +537,76 @@ fn no_input_makes_the_users_ssh_command_non_interactive() {
     assert!(said.contains("-o User=configured"), "the user's own options are kept: {said}");
 }
 
+/// Bug this prevents: the credential helper giving git an environment token for a host the
+/// environment never named, or for a login it was never asked for. git runs the helper for any
+/// host it is configured for, so it answers with the environment's token only for the instance
+/// the environment names, only when that instance has no saved login, and never in place of a
+/// `--login` it cannot find.
+#[test]
+fn the_credential_helper_never_answers_with_a_token_meant_for_someone_else() {
+    const ENV_TOKEN: &str = "an-environment-token";
+    let get = |dir: &std::path::Path, env: &[(&str, &str)], extra: &[&str], host: &str| {
+        let mut c = cmd(dir);
+        c.env_remove("GEA_CREDENTIAL_STORE");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c
+            .args(extra)
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost={host}\n\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // B is saved with no login. A bare token names no instance, and A's token is A's: B gets
+    // neither.
+    let dir = tmp();
+    saved_active_host(dir.path(), "http://127.0.0.1:10", "");
+    for env in [
+        &[("GEA_TOKEN", ENV_TOKEN)][..],
+        &[
+            ("GITEA_ACTIONS", "true"),
+            ("GITEA_SERVER_URL", "http://127.0.0.1:9"),
+            ("GITEA_TOKEN", ENV_TOKEN),
+        ],
+    ] {
+        assert_eq!(get(dir.path(), env, &[], "127.0.0.1:10"), "", "{env:?}");
+    }
+    // Named by the environment, B with no login gets the environment's token.
+    let named = [("GITEA_HOST", "http://127.0.0.1:10"), ("GITEA_TOKEN", ENV_TOKEN)];
+    assert!(get(dir.path(), &named, &[], "127.0.0.1:10").contains(ENV_TOKEN));
+
+    // B with a saved login: `--login bob`, who is not saved, is not answered with the
+    // environment's token, even though the environment names B.
+    let dir = tmp();
+    saved_active_host(
+        dir.path(),
+        "http://127.0.0.1:10",
+        "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n",
+    );
+    assert_eq!(get(dir.path(), &named, &["--login", "bob"], "127.0.0.1:10"), "");
+    assert!(get(dir.path(), &named, &[], "127.0.0.1:10").contains("password=me-token"));
+}
+
+/// Bug this prevents: a `--host` the environment's token is not for adopted as though it were,
+/// so a job naming its own instance and asking another sent an unauthenticated request there,
+/// instead of saying that host is not configured.
+#[test]
+fn an_unsaved_host_the_token_is_not_for_is_not_configured() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GITEA_TOKEN", "t")
+        .args(["api", "user", "--host", NOWHERE])
+        .assert()
+        .failure()
+        .stderr(contains("is not configured"));
+}
+
 /// A loopback instance that answers every request with `{}` and keeps each request's head, so a
 /// test can see which credential reached it.
 fn recording_host() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
