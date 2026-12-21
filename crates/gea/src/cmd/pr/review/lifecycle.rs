@@ -255,12 +255,14 @@ pub async fn run_dismiss(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let message = match args.reason.read(rt, "", Ext::Markdown)? {
-        Some(m) if !m.trim().is_empty() => m,
-        _ if support::can_prompt(rt) => {
+    let from_editor =
+        args.reason.editor && args.reason.body.is_none() && args.reason.body_file.is_none();
+    let message = match reason_or_cancel(args.reason.read(rt, "", Ext::Markdown)?, from_editor)? {
+        Some(m) => m,
+        None if support::can_prompt(rt) => {
             interact::ask(Needed::Flag("--body"), "Reason for dismissing", None)?
         }
-        _ => {
+        None => {
             return Err(support::missing(
                 "-b/--body or -F/--body-file",
                 "the reason for dismissing",
@@ -287,6 +289,17 @@ pub async fn run_dismiss(
     }
     support::note(rt.term(), &format!("Dismissed review {} on #{}", args.review, found.pr.number));
     Ok(())
+}
+
+/// The dismissal's reason as given: `None` when there is none to send yet (to be asked for), and
+/// cancelled when it came `from_editor` emptied, which is how an editor says "never mind", as
+/// `review submit -e` and `pr merge -e` read it.
+fn reason_or_cancel(read: Option<String>, from_editor: bool) -> Result<Option<String>> {
+    match read {
+        Some(m) if !m.trim().is_empty() => Ok(Some(m)),
+        Some(_) if from_editor => Err(Error::new(ErrorKind::Cancelled)),
+        Some(_) | None => Ok(None),
+    }
 }
 
 pub async fn run_undismiss(
@@ -461,6 +474,23 @@ mod tests {
         run(&["pr", "review", "delete", "42", "--review", "9", "--review", "10", "--yes"], &f)
             .unwrap();
         assert_eq!(testing::calls(&f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/10").len(), 1);
+    }
+
+    /// Bug this prevents: `review dismiss -e` with the buffer emptied falling through to the
+    /// prompt (or, under `--no-input`, a "pass --body" error), where `review submit -e` and
+    /// `pr merge -e` read an emptied buffer as "never mind". It cancels here too.
+    #[test]
+    fn an_emptied_editor_cancels_a_dismissal() {
+        use gitea_core::error::ErrorKind;
+        let e = super::reason_or_cancel(Some("  \n".to_owned()), true).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "{e:?}");
+        assert_eq!(
+            super::reason_or_cancel(Some("why".to_owned()), true).unwrap().as_deref(),
+            Some("why")
+        );
+        // An empty -b is not an editor saying "never mind": the reason is still asked for.
+        assert_eq!(super::reason_or_cancel(Some(String::new()), false).unwrap(), None);
+        assert_eq!(super::reason_or_cancel(None, false).unwrap(), None);
     }
 
     #[test]
