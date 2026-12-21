@@ -5,7 +5,8 @@
 //! error, a slow server — is no candidates, silently: completion's stderr lands on the prompt.
 //!
 //! Where a route filters on the server, the value typed so far goes with the request: `q` for
-//! repositories (`/repos/search`), users (`/users/search`) and branches, `name` for milestones.
+//! repositories (`/repos/search`, kept to one owner's by its id for `owner/na`), users
+//! (`/users/search`) and branches, `name` for milestones.
 //! Everywhere else (issue and pull request numbers, labels, tags, releases, workflows, runs,
 //! boards, secrets, variables) the newest [`LIMIT`] are fetched and filtered here, so an older
 //! one is not offered. Issue numbers are not searched for: Gitea's issue `q` matches titles and
@@ -166,6 +167,13 @@ fn ask(
     }
     crate::runtime::block_on_value(async {
         use futures::StreamExt;
+        // `owner/…`: the owner's repositories, which need its id first.
+        if let Some((owner, name)) = owner_and_name(source, current) {
+            if let Ok(items) = owner_repos(rt.client(), owner, name).await {
+                let _ = tx.send(items);
+            }
+            return;
+        }
         let mut pending: futures::stream::FuturesUnordered<_> = plan
             .into_iter()
             .map(|(path, query, read)| {
@@ -393,17 +401,11 @@ fn plan(
                 Some(plan)
             }
         },
-        // Nothing typed: your own repositories. A name typed: the instance's search for it (and
-        // for `owner/na`, for `na`, kept to that owner by the prefix filter). Just `owner/`: that
-        // owner's repositories.
-        Source::Repo => match current.split_once('/') {
-            Some((owner, "")) => {
-                let owner = encode::seg(owner).ok()?;
-                Some(vec![(format!("/users/{owner}/repos"), none(), repos)])
-            }
-            Some((_, name)) => {
-                Some(vec![("/repos/search".to_owned(), typed("q", name), searched_repos)])
-            }
+        // Nothing typed: your own repositories. A name typed: the instance's search for it.
+        // `owner/` or `owner/na`: that owner's own repositories, newest first or searched for
+        // `na` ([`owner_repos`], which looks the owner's id up first, so the plan here is empty).
+        Source::Repo => match owner_and_name(source, current) {
+            Some(_) => Some(Vec::new()),
             None if current.is_empty() => Some(vec![("/user/repos".to_owned(), none(), repos)]),
             None => Some(vec![("/repos/search".to_owned(), typed("q", current), searched_repos)]),
         },
@@ -517,6 +519,34 @@ fn teams_of_org(v: &Value) -> Vec<Item> {
 /// A team's bare name, for a command whose organization is its own argument.
 fn bare_teams(v: &Value) -> Vec<Item> {
     list(v, |i| Some(Item::new(text(i, "name"), text(i, "description"))))
+}
+
+/// The owner and the start of a name of a repository typed as `owner/na`.
+fn owner_and_name(source: Source, current: &str) -> Option<(&str, &str)> {
+    let (owner, name) = current.split_once('/')?;
+    (source == Source::Repo && !owner.is_empty() && !name.contains('/')).then_some((owner, name))
+}
+
+/// The repositories `owner` (a user or an organization) owns: its id from `GET /users/{owner}`
+/// (which answers for an organization too), then `/repos/search` with that id, owned ones only,
+/// searched for `name` once one is typed, newest first.
+async fn owner_repos(
+    client: &gitea_core::http::Client,
+    owner: &str,
+    name: &str,
+) -> gitea_core::Result<Vec<Item>> {
+    let user = client.value(Request::get(format!("/users/{}", encode::seg(owner)?))).await?;
+    let Some(uid) = user["id"].as_i64() else { return Ok(Vec::new()) };
+    let mut req = Request::get("/repos/search")
+        .query("uid", uid)
+        .query("exclusive", true)
+        .query("sort", "created")
+        .query("order", "desc")
+        .query("limit", LIMIT);
+    if !name.is_empty() {
+        req = req.query("q", name);
+    }
+    Ok(searched_repos(&client.value(req).await?))
 }
 
 /// `GET /repos/search`'s repositories, inside its `data`.

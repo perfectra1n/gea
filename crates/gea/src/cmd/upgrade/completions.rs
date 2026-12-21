@@ -59,7 +59,12 @@ pub fn refresh(binary: &Path, files: &[Installed]) -> Vec<(Installed, Result<(),
 
 fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
     // The kind the installed script is, read from its marker: a `--static` one stays static.
-    let installed = crate::cmd::completion::read_script(&file.path).unwrap_or_default();
+    // A script that cannot be read gives no kind to keep: it is left as it is, and said.
+    let installed = crate::cmd::completion::read_script(&file.path).ok_or_else(|| {
+        "could not read the installed script, so it was left as it is; write it again with \
+         `gea completion <shell> > <file>`"
+            .to_owned()
+    })?;
     let kind = crate::cmd::completion::kind_of(&installed);
     let output = Command::new(binary)
         .args(crate::cmd::completion::regenerate_args(file.shell, kind))
@@ -174,6 +179,22 @@ mod tests {
         std::fs::write(&fish, "x\n# gea 0.0.1 dynamic completion\n").unwrap();
         refresh(&bin, &installed(&host(root), root));
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish\n");
+    }
+
+    /// A script that cannot be read (not UTF-8 or UTF-16) is left as it is, and said: its kind
+    /// cannot be told, so writing either would be a guess.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_script_is_left_and_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fish = root.join(".config/fish/completions/gea.fish");
+        std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
+        std::fs::write(&fish, [0xC3, 0x28, 0xFF]).unwrap();
+        let bin = fake_binary(root, r##"echo "# args: $*""##);
+        let results = refresh(&bin, &installed(&host(root), root));
+        assert!(results[0].1.as_ref().is_err_and(|e| e.contains("could not read")), "{results:?}");
+        assert_eq!(std::fs::read(&fish).unwrap(), [0xC3, 0x28, 0xFF]);
     }
 
     /// Bug this prevents: a new binary whose `completion` fails emptying a script that worked.

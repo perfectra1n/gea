@@ -535,8 +535,8 @@ pub fn expand(argv: &[OsString]) -> Result<Vec<OsString>> {
 /// take the name of an alias saved before it. The command wins, as the alias was never meant to
 /// hide one, wherever the name comes up: typed, or reached through another alias (`d = doctor`).
 /// The warning saying how to rename the alias comes each time the name is reached, without
-/// remembering anything between runs. The command tree is built only on this path: a line whose
-/// first word is a user alias.
+/// remembering anything between runs. Whether a name is a command is read from [`COMMANDS`], so
+/// no command tree is built here.
 pub fn expand_with(argv: &[OsString], shadowed: impl FnOnce(Error)) -> Result<Vec<OsString>> {
     let Some(at) = command_word_index(argv) else { return Ok(argv.to_vec()) };
     let Some(word) = argv[at].to_str() else { return Ok(argv.to_vec()) };
@@ -592,9 +592,66 @@ fn with_builtins(mut user: BTreeMap<String, String>) -> BTreeMap<String, String>
     user
 }
 
+/// gea's top-level commands, and `raw`'s hidden alias `x`, as a list: telling an alias a later
+/// command hides from one that runs needs no command tree, which would cost every run whose first
+/// word is an alias. A test holds it to the tree, so it cannot drift.
+pub const COMMANDS: &[&str] = &[
+    "activity",
+    "admin",
+    "alias",
+    "api",
+    "auth",
+    "block",
+    "branch",
+    "browse",
+    "ci",
+    "commit",
+    "completion",
+    "config",
+    "deploy-key",
+    "doctor",
+    "git-hook",
+    "help",
+    "issue",
+    "label",
+    "man",
+    "milestone",
+    "mirror",
+    "nodeinfo",
+    "notification",
+    "org",
+    "package",
+    "pr",
+    "project",
+    "raw",
+    "reaction",
+    "release",
+    "repo",
+    "run",
+    "runner",
+    "schema",
+    "search",
+    "secret",
+    "status",
+    "stopwatch",
+    "tag",
+    "team",
+    "times",
+    "topic",
+    "transfer",
+    "upgrade",
+    "user",
+    "variable",
+    "web",
+    "webhook",
+    "wiki",
+    "workflow",
+    "x",
+];
+
 /// Whether `word` is one of gea's own top-level commands.
 pub fn is_command(word: &str) -> bool {
-    crate::cmd::completion::command_names().iter().any(|n| n == word)
+    COMMANDS.contains(&word)
 }
 
 /// The warning for a user alias named `name` that a command of the same name now hides, with
@@ -838,6 +895,17 @@ mod tests {
         let (words, hidden) = expand_words("a", &args, &user, &user).unwrap();
         assert_eq!(words, ["pr", "list", "x"]);
         assert_eq!(hidden, None);
+    }
+
+    /// Bug this prevents: a command added to the tree and not to [`COMMANDS`], so an old alias
+    /// of its name would still run in its place.
+    #[test]
+    fn the_command_list_is_the_trees() {
+        let mut listed: Vec<&str> = COMMANDS.to_vec();
+        listed.sort_unstable();
+        let tree: Vec<&str> =
+            super::super::completion::command_names().iter().map(String::as_str).collect();
+        assert_eq!(listed, tree);
     }
 
     /// The name a hidden alias is to be saved under is free: no alias and no command has it.

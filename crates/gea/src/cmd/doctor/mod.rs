@@ -148,7 +148,8 @@ fn collect(
     };
     checks.push(offline::git(local.git.as_ref(), local));
     checks.extend(offline::ssh(local.git.as_ref(), local));
-    checks.push(offline::completion(&machine.completions));
+    let program = offline::program(machine.exe.as_deref(), machine.on_path.as_deref());
+    checks.push(offline::completion(&machine.completions, &program));
     checks.sort_by_key(|c| c.name);
     online::absorb(&mut checks, &warnings);
     checks

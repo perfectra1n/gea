@@ -531,7 +531,15 @@ fn doctor_tells_a_current_completion_script_from_a_stale_one() {
     std::fs::write(&installed, "complete -F _gea gea\n# gea 0.0.1 dynamic completion\n").unwrap();
     let stale = row(&cmd(dir.path()).args(args).output().unwrap());
     assert_eq!(stale["status"], "warning", "{stale}");
-    assert!(stale["fix"].as_str().unwrap().starts_with("gea completion bash > "), "{stale}");
+    // `gea`, or this executable's path when the `gea` on PATH is another file.
+    let fix = stale["fix"].as_str().unwrap();
+    let gea = assert_cmd::cargo::cargo_bin("gea");
+    let program = gea.to_string_lossy();
+    assert!(
+        fix.starts_with("gea completion bash > ")
+            || fix.starts_with(&format!("{program} completion bash > ")),
+        "{stale}"
+    );
 }
 
 /// One slow request costs only its own candidates: the branches that answered at once are

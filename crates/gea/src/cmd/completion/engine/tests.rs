@@ -763,6 +763,7 @@ fn typed_text_is_sent_where_the_server_filters() {
         "/api/v1/repos/search",
         Canned::json(200, r#"{"data":[{"full_name":"acme/widget"}]}"#),
     );
+    let fake = t::on(fake, "GET", "/api/v1/users/acme", Canned::json(200, r#"{"id":42}"#));
     let fake = t::on(
         fake,
         "GET",
@@ -785,9 +786,16 @@ fn typed_text_is_sent_where_the_server_filters() {
         "prefix-filtered"
     );
     assert_eq!(last("/api/v1/repos/search", "q").as_deref(), Some("wid"));
-    tab(&["gea", "repo", "view", "acme/wid"], &fake);
-    assert_eq!(last("/api/v1/repos/search", "q").as_deref(), Some("wid"));
+    // `owner/na`: the owner's id first, then its own repositories searched for `na`.
     assert!(tab(&["gea", "repo", "view", "acme/wid"], &fake).contains(&"acme/widget".to_owned()));
+    assert_eq!(last("/api/v1/repos/search", "q").as_deref(), Some("wid"));
+    assert_eq!(last("/api/v1/repos/search", "uid").as_deref(), Some("42"));
+    assert_eq!(last("/api/v1/repos/search", "exclusive").as_deref(), Some("true"));
+    // `owner/`: its newest, with no search.
+    tab(&["gea", "repo", "view", "acme/"], &fake);
+    assert_eq!(last("/api/v1/repos/search", "q"), None);
+    assert_eq!(last("/api/v1/repos/search", "sort").as_deref(), Some("created"));
+    assert_eq!(last("/api/v1/repos/search", "order").as_deref(), Some("desc"));
     tab(&["gea", "branch", "view", "feat"], &fake);
     assert_eq!(last("/api/v1/repos/o/r/branches", "q").as_deref(), Some("feat"));
     tab(&["gea", "issue", "edit", "7", "--milestone", "v1"], &fake);

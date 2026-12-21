@@ -313,9 +313,9 @@ fn raw_group_stubs() -> Command {
     raw
 }
 
-/// Every top-level word `gea` itself answers to, for `alias set`'s shadow check and for telling
-/// an alias a later command hides from one that runs. Worked out once per process (it builds
-/// the command tree), and only when asked: never on a line whose first word is no alias.
+/// Every top-level word `gea` itself answers to, read from the command tree, for `alias set`'s
+/// check of a new alias's name. Worked out once per process, and only when asked; running an
+/// alias reads `alias::COMMANDS` instead, which a test holds to this.
 pub fn command_names() -> &'static [String] {
     static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
