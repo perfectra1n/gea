@@ -414,10 +414,17 @@ impl Emit {
 
     /// Emit one object: the document under machine output, otherwise an aligned label/value
     /// block — a headerless [`Table`], so it pads on a terminal and is TSV in a pipe.
-    pub fn detail(&mut self, value: Value, rows: Vec<(String, String)>) -> Result<()> {
+    ///
+    /// A value is a [`Cell`](output::table::Cell): text is defanged, and a cell gea drew (a
+    /// coloured state) is kept.
+    pub fn detail<V: Into<output::table::Cell>>(
+        &mut self,
+        value: Value,
+        rows: Vec<(String, V)>,
+    ) -> Result<()> {
         self.value(value, |table| {
             for (label, v) in rows {
-                table.row([label, v]);
+                table.row([output::table::Cell::from(label), v.into()]);
             }
         })
     }
@@ -565,8 +572,10 @@ impl Emit {
     }
 
     /// A human view, [made inert](output::table::inert): whatever server text a renderer let
-    /// through raw, nothing but what gea draws itself acts on the terminal (or on the `less -R`
-    /// a pipe leads to).
+    /// through raw cannot retitle the window, move the cursor or reach the clipboard (on the
+    /// terminal, or on the `less -R` a pipe leads to). An SGR or OSC 8 in it can still style the
+    /// text: those are stopped where the text is rendered, by `Table::row` and the defang
+    /// helpers, not here.
     fn write_human(&mut self, text: &str) -> Result<()> {
         self.write_bytes(output::table::inert(text).as_bytes())
     }

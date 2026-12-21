@@ -30,7 +30,8 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         // template without printing anything, exactly like `gh`.
         "tablerow" => {
             arity(name, args, 1.., line)?;
-            ctx.table.row(args.iter().map(to_text));
+            // A template's own output, `autocolor` included: written as the template made it.
+            ctx.table.row(args.iter().map(|v| super::super::table::Cell::drawn(to_text(v))));
             Ok(Value::String(String::new()))
         }
         "tablerender" => {

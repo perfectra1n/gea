@@ -21,6 +21,7 @@ use serde::Serialize;
 use crate::cmd::support::render::{self, YesNo};
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::Cell;
 use crate::output::{FieldKind, FieldSpec, Term};
 use crate::runtime::Runtime;
 
@@ -298,10 +299,10 @@ fn label_rows(t: &mut crate::output::Table, term: &Term, labels: &[LabelTemplate
     t.headers(["NAME", "COLOR", "EXCLUSIVE", "DESCRIPTION"]);
     for l in labels {
         t.row([
-            render::chip(term, &l.name, &l.color),
-            l.color.clone(),
-            render::yes_no(l.exclusive, YesNo::YesBlank).to_owned(),
-            l.description.clone(),
+            Cell::drawn(render::chip(term, &l.name, &l.color)),
+            l.color.clone().into(),
+            render::yes_no(l.exclusive, YesNo::YesBlank).into(),
+            l.description.clone().into(),
         ]);
     }
 }

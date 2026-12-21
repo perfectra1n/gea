@@ -19,6 +19,7 @@ use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::Cell;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
@@ -83,12 +84,12 @@ fn table(t: &mut Table, reviews: &[PullReview], owner: &str, term: &Term) {
     t.headers(["ID", "REVIEWER", "STATE", "COMMENTS", "SUBMITTED", "FLAGS"]);
     for r in reviews {
         t.row([
-            r.id.to_string(),
-            reviewer(r, owner),
+            r.id.to_string().into(),
+            reviewer(r, owner).into(),
             render::state_cell(term, r.state.as_str()),
-            r.comments_count.to_string(),
-            render::ago(r.submitted_at.as_ref(), Blank::Dash),
-            render::dash(&flags(r)),
+            r.comments_count.to_string().into(),
+            render::ago(r.submitted_at.as_ref(), Blank::Dash).into(),
+            render::dash(&flags(r)).into(),
         ]);
     }
 }
@@ -170,17 +171,17 @@ pub(crate) fn missing_review(
 /// The review's fields, its body, then each inline comment as `path:line` and its text.
 fn detail(review: &PullReview, comments: &[PullReviewComment], owner: &str, term: &Term) -> String {
     let mut t = Table::new(term);
-    let rows = [
-        ("Review", review.id.to_string()),
-        ("Reviewer", reviewer(review, owner)),
+    let rows: [(&str, Cell); 7] = [
+        ("Review", review.id.to_string().into()),
+        ("Reviewer", reviewer(review, owner).into()),
         ("State", render::state_cell(term, review.state.as_str())),
-        ("Submitted", render::ago(review.submitted_at.as_ref(), Blank::Dash)),
-        ("Commit", render::dash(&sanitize(&review.commit_id, false))),
-        ("Flags", render::dash(&flags(review))),
-        ("URL", render::dash(&sanitize(&review.html_url, false))),
+        ("Submitted", render::ago(review.submitted_at.as_ref(), Blank::Dash).into()),
+        ("Commit", render::dash(&sanitize(&review.commit_id, false)).into()),
+        ("Flags", render::dash(&flags(review)).into()),
+        ("URL", render::dash(&sanitize(&review.html_url, false)).into()),
     ];
     for (label, value) in rows {
-        t.row([label.to_owned(), value]);
+        t.row([label.into(), value]);
     }
     let mut out = t.render_to_string();
     if !review.body.trim().is_empty() {

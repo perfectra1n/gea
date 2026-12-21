@@ -42,6 +42,7 @@ use crate::cmd::support::resolve::{self, PrForBranch};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
+use crate::output::table::Cell;
 use crate::output::table::{defang_block, defang_line};
 use crate::runtime::Runtime;
 
@@ -439,13 +440,13 @@ pub fn add_wip(title: &str) -> String {
 
 /// The `NUMBER  TITLE  BRANCH  STATE  UPDATED` row shared by `pr list` and `pr status`. The
 /// title and the branch are the author's text, defanged; the state is styled on purpose.
-pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
+pub fn row(pr: &PullRequest, term: &Term) -> Vec<Cell> {
     vec![
-        format!("#{}", pr.number),
-        defang_line(&pr.title),
-        defang_line(&pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default()),
+        format!("#{}", pr.number).into(),
+        pr.title.clone().into(),
+        pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default().into(),
         support::render::state_cell(term, PrState::from(pr)),
-        support::render::ago(pr.updated_at.as_ref(), Blank::Empty),
+        support::render::ago(pr.updated_at.as_ref(), Blank::Empty).into(),
     ]
 }
 
@@ -1144,7 +1145,9 @@ mod tests {
         let shown = detail(&pr, &Term::piped(), true);
         assert!(!shown.contains('\u{1b}') && !shown.contains('\u{7}'), "{shown:?}");
         assert!(shown.contains("title ^[]0;pwned^G"), "{shown:?}");
-        let cells = row(&pr, &Term::piped()).join(" ");
+        let mut table = crate::output::Table::new(&Term::piped());
+        table.row(row(&pr, &Term::piped()));
+        let cells = table.render_to_string();
         assert!(!cells.contains('\u{1b}') && !cells.contains('\u{7}'), "{cells:?}");
     }
 }

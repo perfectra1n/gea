@@ -29,12 +29,13 @@ use gitea_core::error::render::{Command, command_with};
 use gitea_model::{ActionRunner, EditActionRunnerOption};
 
 use crate::args::{OwnerScope, Refusal, RunnerStatus, YesArg, open_enum};
-use crate::cmd::support::render::{YesNo, fact};
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Scan, Scanned, Shown, Window, usage};
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::Cell;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
@@ -508,12 +509,12 @@ pub(crate) async fn list(
             t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
             for r in &items {
                 t.row([
-                    r.id.to_string(),
-                    defang_line(&r.name),
-                    support::render::state_cell(term, defang_line(&r.status)),
-                    defang_line(&labels(r)),
-                    support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
-                    support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
+                    r.id.to_string().into(),
+                    r.name.clone().into(),
+                    support::render::state_cell(term, &r.status),
+                    labels(r).into(),
+                    support::render::yes_no(r.busy, YesNo::YesBlank).into(),
+                    support::render::yes_no(r.disabled, YesNo::YesBlank).into(),
                 ]);
             }
         },
@@ -550,15 +551,15 @@ pub(crate) fn labels(r: &ActionRunner) -> String {
     crate::cmd::run::labels(&names)
 }
 
-fn rows(term: &Term, r: &ActionRunner) -> Vec<(String, String)> {
+fn rows(term: &Term, r: &ActionRunner) -> Vec<(String, Cell)> {
     vec![
-        ("id".to_owned(), r.id.to_string()),
-        fact("name", &r.name),
-        ("status".to_owned(), support::render::state_cell(term, defang_line(&r.status))),
-        ("busy".to_owned(), support::render::yes_no(r.busy, YesNo::YesNo).to_owned()),
-        ("disabled".to_owned(), support::render::yes_no(r.disabled, YesNo::YesNo).to_owned()),
-        ("ephemeral".to_owned(), support::render::yes_no(r.ephemeral, YesNo::YesNo).to_owned()),
-        fact("labels", labels(r)),
+        ("id".to_owned(), r.id.to_string().into()),
+        ("name".to_owned(), r.name.clone().into()),
+        ("status".to_owned(), support::render::state_cell(term, &r.status)),
+        ("busy".to_owned(), support::render::yes_no(r.busy, YesNo::YesNo).into()),
+        ("disabled".to_owned(), support::render::yes_no(r.disabled, YesNo::YesNo).into()),
+        ("ephemeral".to_owned(), support::render::yes_no(r.ephemeral, YesNo::YesNo).into()),
+        ("labels".to_owned(), labels(r).into()),
     ]
 }
 

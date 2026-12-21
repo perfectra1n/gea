@@ -116,10 +116,17 @@ pub fn rfc3339(ts: Option<&Timestamp>) -> String {
     ts.map(ToString::to_string).unwrap_or_default()
 }
 
-/// A state word (`open`, `merged`, `failure`, `running`, ...) coloured by the shared state map;
-/// a word the map does not know is printed unchanged.
-pub fn state_cell(term: &Term, state: impl Display) -> String {
-    autocolor(term, &state.to_string())
+/// A state word (`open`, `merged`, `failure`, `running`, ...) coloured by the shared state map,
+/// as a table cell gea drew; a word the map does not know is printed unchanged. Defanged before
+/// it is painted, since the server may have sent it.
+pub fn state_cell(term: &Term, state: impl Display) -> crate::output::table::Cell {
+    crate::output::table::Cell::drawn(state_word(term, state))
+}
+
+/// [`state_cell`] as text, for a state printed in a sentence or a detail view rather than a
+/// table.
+pub fn state_word(term: &Term, state: impl Display) -> String {
+    autocolor(term, &crate::output::table::defang_line(&state.to_string()))
 }
 
 /// A label's name, painted in the label's own colour on a colour terminal.
@@ -356,10 +363,14 @@ mod tests {
 
     #[test]
     fn a_state_cell_is_coloured_only_on_a_colour_terminal_and_unknown_words_pass_through() {
+        use crate::output::table::Cell;
         let colour = Term { color: true, ..Term::tty(80) };
-        assert_eq!(state_cell(&colour, "open"), "\x1b[32mopen\x1b[0m");
-        assert_eq!(state_cell(&colour, "needs_rebase"), "needs_rebase");
-        assert_eq!(state_cell(&Term::piped(), "open"), "open");
+        assert_eq!(state_word(&colour, "open"), "\x1b[32mopen\x1b[0m");
+        assert_eq!(state_word(&colour, "needs_rebase"), "needs_rebase");
+        assert_eq!(state_word(&Term::piped(), "open"), "open");
+        assert_eq!(state_cell(&colour, "open"), Cell::drawn("\x1b[32mopen\x1b[0m"));
+        // A state the server sent is defanged before it is painted.
+        assert_eq!(state_word(&colour, "x\x1b[8m"), "x^[[8m");
     }
 
     /// Bug this prevents: a column and `--template '{{timeago .updated_at}}'` printing

@@ -32,6 +32,56 @@ use super::tty::Term;
 /// vertical rule is the box drawing we are avoiding.
 const GUTTER: usize = 2;
 
+/// One cell of a [`Table`] row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cell {
+    /// Text: [`defang_line`]d when the row is added. What every `String` and `&str` becomes.
+    Text(String),
+    /// What gea drew: [`super::color::paint`]ed or hyperlinked around text that was itself
+    /// defanged first (as `render::state_cell` and `render::chip` do). Written as it is.
+    Drawn(String),
+}
+
+impl Cell {
+    /// A cell gea styled itself. Its text must already be defanged: only gea's own SGR and OSC 8
+    /// sequences belong in it.
+    pub fn drawn(text: impl Into<String>) -> Self {
+        Self::Drawn(text.into())
+    }
+
+    /// The cell's content as given: text not yet defanged, or what gea drew.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Text(s) | Self::Drawn(s) => s,
+        }
+    }
+
+    fn into_shown(self) -> String {
+        match self {
+            Self::Text(text) => defang_line(&text),
+            Self::Drawn(drawn) => drawn,
+        }
+    }
+}
+
+impl From<String> for Cell {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for Cell {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl From<&String> for Cell {
+    fn from(text: &String) -> Self {
+        Self::Text(text.clone())
+    }
+}
+
 /// A space-padded (TTY) or TAB-separated (piped) table.
 ///
 /// Cells may already contain ANSI escapes — `{{tablerow (autocolor .state) .title}}` produces
@@ -62,26 +112,31 @@ impl Table {
         self
     }
 
-    /// A row of text the server sent (names, subjects, contexts), every cell [`defang_line`]d.
+    /// A row: every [`Cell::Text`] [`defang_line`]d on the way in, every [`Cell::Drawn`] kept.
     ///
-    /// The constructor for a row of untrusted text: anything a user other than the reader chose
-    /// reaches the terminal through here, so an escape sequence in a commit author's name cannot
-    /// retitle the window. A cell styled on purpose (a coloured state) needs [`Table::row`].
+    /// A `String` or `&str` is text, so a row of plain values needs nothing more, and whatever
+    /// the server sent cannot reach the terminal raw: no escape sequence in a commit author's
+    /// name retitles the window, no SGR in a title hides it, and a newline or tab cannot forge a
+    /// row or a column of the TSV a script splits. A cell gea coloured itself (a state, a label
+    /// chip) is passed as [`Cell::drawn`], from text that was defanged before it was painted.
+    ///
+    /// Widths are measured on the defanged text, so an escaped cell lines up like any other.
+    pub fn row<I, S>(&mut self, cells: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Cell>,
+    {
+        self.rows.push(cells.into_iter().map(|c| c.into().into_shown()).collect());
+        self
+    }
+
+    /// [`Table::row`] for a row of text alone. Kept as the name that says so at the call site.
     pub fn text_row<I, S>(&mut self, cells: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         self.rows.push(cells.into_iter().map(|c| defang_line(c.as_ref())).collect());
-        self
-    }
-
-    pub fn row<I, S>(&mut self, cells: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.rows.push(cells.into_iter().map(Into::into).collect());
         self
     }
 
@@ -280,8 +335,8 @@ fn fit(natural: &[usize], total: usize) -> Vec<usize> {
 /// Text a user chose that is printed as **one line**, a table cell or a detail value (a name, a
 /// subject, a check's context): every control character, `\t`, `\n` and `\r` included, becomes
 /// caret notation. A newline in a cell would forge a row of its own, and a tab a column, in
-/// exactly the TSV a script splits. [`Table::text_row`] uses this; a plain [`Table::row`] (and so
-/// `Emit::detail`) does not, so its caller defangs any server text it passes.
+/// exactly the TSV a script splits. [`Table::row`] (and so `Emit::detail`) applies it to every
+/// text cell; a [`Cell::Drawn`] must be built from text that went through it first.
 pub fn defang_line(text: &str) -> String {
     escape(text, Keep::Nothing)
 }
@@ -339,9 +394,15 @@ fn escape(text: &str, keep: Keep) -> String {
 /// What gea itself draws survives: an SGR sequence (`ESC [ … m`, colour and weight), an OSC 8
 /// hyperlink (`ESC ] 8 ; … ESC \`), and a block's layout, as [`defang_block`] keeps it. Any other
 /// escape sequence (a window title, the clipboard, a cursor move, a screen clear), any other
-/// control character, and the invisible bidi and separator characters are escaped, so server
-/// text a renderer forgot to defang still cannot act on the terminal. Server text is defanged
-/// where it is rendered as well, which is what keeps an SGR in it from colouring or hiding text.
+/// control character, and the bidi overrides, isolates and line separators are escaped, so server
+/// text a renderer forgot to defang cannot retitle the window, move the cursor, clear the screen
+/// or reach the clipboard.
+///
+/// **It does not catch an SGR or an OSC 8 hyperlink in server text**: those are the sequences gea
+/// draws, and by the time text reaches here the two cannot be told apart. What stops them is
+/// defanging at the source: [`Table::row`] defangs every text cell as it is added (a cell gea
+/// styled is a [`Cell::Drawn`]), `render::fact` every detail value, and each free-form view
+/// ([`defang_line`], [`defang_block`]) the server text it prints.
 pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut out = String::new();
@@ -409,6 +470,33 @@ mod tests {
         assert_eq!(defang_block("a\tb\nc\x1b"), "a\tb\nc^[");
         assert_eq!(defang_block("crlf\r\nfake\rreal\r"), "crlf\r\nfake^Mreal^M");
         assert_eq!(defang_block("é\x1bü"), "é^[ü");
+    }
+
+    /// **Security.** Bug this prevents: an SGR in a value the server sent passing into a table
+    /// as styling, which the output filter lets through because gea draws SGR too: a conceal
+    /// hides the rest of the row, a colour fakes a state. Text cells are defanged as they are
+    /// added; only a cell gea drew keeps its sequences.
+    #[test]
+    fn a_text_cell_cannot_style_the_table() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let mut t = Table::new(&term);
+        t.row(["x\x1b[8mhidden\x1b]8;;https://evil.example\x1b\\link".to_owned()]);
+        t.row([Cell::drawn("\x1b[32mopen\x1b[0m")]);
+        let out = t.render_to_string();
+        assert!(out.contains("x^[[8mhidden^[]8;;https://evil.example^[\\link"), "{out:?}");
+        assert!(out.contains("\x1b[32mopen\x1b[0m"), "{out:?}");
+    }
+
+    /// Bug this prevents: a cell measured before it was defanged, so the `^G` it grew on the
+    /// way out pushed every later column of its row out of line.
+    #[test]
+    fn a_defanged_cell_lines_up() {
+        let mut t = Table::new(&Term::tty(80));
+        t.row(["a\x07b", "x"]);
+        t.row(["abcd", "y"]);
+        let out = t.render_to_string();
+        let columns: Vec<usize> = out.lines().map(|l| l.find(['x', 'y']).unwrap()).collect();
+        assert_eq!(columns[0], columns[1], "{out}");
     }
 
     /// **Security.** Bug this prevents: server text a renderer forgot to defang reprogramming
@@ -529,6 +617,10 @@ mod tests {
     fn tsv_cells_cannot_contain_a_tab_or_newline() {
         let mut t = Table::new(&Term::piped());
         t.row(["a\tb", "c\nd"]);
+        assert_eq!(t.render_to_string(), "a^Ib\tc^Jd\n");
+        // A cell gea drew is not defanged, and still cannot split the row.
+        let mut t = Table::new(&Term::piped());
+        t.row([Cell::drawn("a\tb"), Cell::drawn("c\nd")]);
         assert_eq!(t.render_to_string(), "a b\tc d\n");
     }
 
@@ -537,7 +629,7 @@ mod tests {
     #[test]
     fn tsv_strips_escapes() {
         let mut t = Table::new(&Term::piped());
-        t.row(["\x1b[32mopen\x1b[0m"]);
+        t.row([Cell::drawn("\x1b[32mopen\x1b[0m")]);
         assert_eq!(t.render_to_string(), "open\n");
     }
 

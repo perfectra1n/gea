@@ -367,10 +367,10 @@ pub(crate) fn table(repos: &[Repository], term: &Term) -> String {
     t.headers(["NAME", "DESCRIPTION", "VISIBILITY", "UPDATED"]);
     for repo in repos {
         t.row([
-            repo.full_name.clone(),
-            repo.description.clone(),
+            repo.full_name.clone().into(),
+            repo.description.clone().into(),
             support::render::state_cell(term, visibility(repo)),
-            support::render::ago(repo.updated_at.as_ref(), Blank::Empty),
+            support::render::ago(repo.updated_at.as_ref(), Blank::Empty).into(),
         ]);
     }
     t.render_to_string()

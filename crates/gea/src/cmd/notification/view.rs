@@ -123,7 +123,7 @@ fn view_text(thread: &NotificationThread, comment: Option<&Comment>, term: &Term
     let rows = [
         ("Repository", thread.repository.as_ref().map_or("", |r| r.full_name.as_str()).to_owned()),
         ("Type", field(|s| s.r#type.as_str()).to_owned()),
-        ("State", render::state_cell(term, field(|s| s.state.as_str()))),
+        ("State", render::state_word(term, field(|s| s.state.as_str()))),
         ("Thread", ThreadState::from(thread).to_string()),
         ("Updated", render::ago(thread.updated_at.as_ref(), Blank::Empty)),
         ("URL", field(|s| &s.html_url).to_owned()),

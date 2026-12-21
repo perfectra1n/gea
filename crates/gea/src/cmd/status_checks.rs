@@ -432,10 +432,10 @@ pub fn table(status: &CombinedStatus, term: &Term) -> String {
         // Anything holding a token can post a status, so its name and URL are defanged; the
         // state cell is coloured on purpose and is a word this module chose.
         t.row([
-            defang_line(&display_name(check)),
-            support::render::state_cell(term, defang_line(&state_word(check))),
-            support::render::ago(check.updated_at.as_ref(), Blank::Empty),
-            defang_line(&check.target_url),
+            display_name(check).into(),
+            support::render::state_cell(term, state_word(check)),
+            support::render::ago(check.updated_at.as_ref(), Blank::Empty).into(),
+            check.target_url.clone().into(),
         ]);
     }
     t.render_to_string()

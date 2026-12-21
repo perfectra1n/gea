@@ -439,7 +439,7 @@ mod tests {
         table.row([SCRIPT.to_owned()]);
         let flattened = table.render_to_string();
         assert!(!flattened.contains('\n') || flattened.lines().count() == 1);
-        assert!(flattened.contains("exec >&2 echo no force pushes"), "{flattened:?}");
+        assert!(flattened.contains("exec >&2^Jecho no force pushes"), "{flattened:?}");
     }
 
     /// A script with no trailing newline still ends the line it was printed on, without gaining

@@ -29,6 +29,7 @@ use crate::args::{IssueKind, OpenClosed, UserArg, resolve_users};
 use crate::cmd::conversation;
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
+use crate::output::table::Cell;
 use crate::output::table::defang_line;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
@@ -602,20 +603,18 @@ pub(crate) fn issue_rows(table: &mut Table, issues: &[Issue], term: &Term, kind:
     headers.extend(["STATE", "TITLE", "LABELS", "UPDATED"]);
     table.headers(headers);
     for issue in issues {
-        let mut row = vec![format!("#{}", issue.number)];
+        let mut row: Vec<Cell> = vec![format!("#{}", issue.number).into()];
         if with_kind {
-            row.push(if issue.pull_request.is_some() { "pr" } else { "issue" }.to_owned());
+            row.push(if issue.pull_request.is_some() { "pr" } else { "issue" }.into());
         }
+        // The chips are drawn, each from a defanged name.
+        let chips: Vec<String> =
+            issue.labels.iter().map(|l| support::render::label_chip(term, l)).collect();
         row.extend([
-            issue.state.to_string(),
-            issue.title.clone(),
-            issue
-                .labels
-                .iter()
-                .map(|l| support::render::label_chip(term, l))
-                .collect::<Vec<_>>()
-                .join(", "),
-            support::render::ago(issue.updated_at.as_ref(), Blank::EmDash),
+            issue.state.to_string().into(),
+            issue.title.as_str().into(),
+            Cell::drawn(chips.join(", ")),
+            support::render::ago(issue.updated_at.as_ref(), Blank::EmDash).into(),
         ]);
         table.row(row);
     }

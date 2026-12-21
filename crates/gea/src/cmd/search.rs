@@ -469,12 +469,12 @@ async fn issues(
         t.headers(["REPOSITORY", "#", "STATE", "TITLE", "LABELS", "UPDATED"]);
         for i in &found {
             t.row([
-                i.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                i.number.to_string(),
+                i.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default().into(),
+                i.number.to_string().into(),
                 support::render::state_cell(&drawn, i.state.as_str()),
-                i.title.clone(),
-                i.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", "),
-                support::render::ago(i.updated_at.as_ref(), Blank::Empty),
+                i.title.clone().into(),
+                i.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", ").into(),
+                support::render::ago(i.updated_at.as_ref(), Blank::Empty).into(),
             ]);
         }
     })

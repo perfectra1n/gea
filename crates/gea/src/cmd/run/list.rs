@@ -15,7 +15,6 @@ use crate::cmd::support::resolve;
 use crate::cmd::support::{Emit, Scan, Scanned, Shown, Window};
 use crate::cmd::workflow;
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// How many runs a client-side filter (`--since`, `--until`, several `--status`) reads before it
@@ -171,14 +170,14 @@ pub(super) async fn list(
         t.headers(["STATUS", "TITLE", "WORKFLOW", "BRANCH", "EVENT", "ID", "NUMBER", "AGE"]);
         for r in runs {
             t.row([
-                support::render::state_cell(&drawn, defang_line(outcome(&r.status, &r.conclusion))),
-                defang_line(&r.display_title),
-                defang_line(workflow_file(&r.path)),
-                defang_line(&r.head_branch),
-                defang_line(&r.event),
-                r.id.to_string(),
-                r.run_number.to_string(),
-                support::render::ago(r.started_at.as_ref(), Blank::Empty),
+                support::render::state_cell(&drawn, outcome(&r.status, &r.conclusion)),
+                r.display_title.clone().into(),
+                workflow_file(&r.path).into(),
+                r.head_branch.clone().into(),
+                r.event.clone().into(),
+                r.id.to_string().into(),
+                r.run_number.to_string().into(),
+                support::render::ago(r.started_at.as_ref(), Blank::Empty).into(),
             ]);
         }
     })

@@ -16,6 +16,7 @@ use crate::cmd::diff_view::sanitize_line;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::Cell;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
@@ -83,11 +84,14 @@ pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> 
     let mut t = Table::new(term);
     t.headers(["FILE", "STATUS", "+", "-"]);
     for file in files {
+        // Under --allow-escape-sequences the path is the user's to see raw, so it is not text
+        // for the row to defang again.
+        let path = sanitize_line(&display_path(file), allow_escapes);
         t.row([
-            sanitize_line(&display_path(file), allow_escapes),
+            if allow_escapes { Cell::drawn(path) } else { path.into() },
             support::render::state_cell(term, &file.status),
-            format!("+{}", file.additions),
-            format!("-{}", file.deletions),
+            format!("+{}", file.additions).into(),
+            format!("-{}", file.deletions).into(),
         ]);
     }
     t.render_to_string()

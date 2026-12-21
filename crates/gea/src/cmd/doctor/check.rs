@@ -7,6 +7,7 @@ use serde::{Serialize, Serializer};
 use crate::cmd::support::{Emit, Shown};
 use crate::output::color::paint;
 use crate::output::project::{FieldKind, FieldSpec};
+use crate::output::table::Cell;
 use crate::output::{Table, Term};
 
 /// What `gea doctor` checks, in the order the report lists them.
@@ -283,7 +284,11 @@ fn draw(table: &mut Table, checks: &[Check], term: &Term) {
         }
         let (mark, style) = check.status.mark();
         let detail = crate::output::table::defang_line(&check.detail);
-        table.row([paint(term, style, mark), check.name.as_str().to_owned(), detail]);
+        table.row([
+            Cell::drawn(paint(term, style, mark)),
+            check.name.as_str().into(),
+            detail.into(),
+        ]);
         if let Some(fix) = check.fix.as_ref().filter(|_| check.status != Status::Ok) {
             table.row([String::new(), String::new(), format!("→ {}", defang(fix.as_str()))]);
         }

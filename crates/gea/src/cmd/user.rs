@@ -951,7 +951,7 @@ mod tests {
             &GlobalOpts { jq: Some(".sha1".into()), ..Default::default() },
             FieldTable::Op("userCreateToken"),
             &Term::piped(),
-            |e| e.detail(serde_json::to_value(&created).unwrap(), vec![]),
+            |e| e.detail::<String>(serde_json::to_value(&created).unwrap(), vec![]),
         );
         assert_eq!(out, "0123456789abcdef\n");
     }
