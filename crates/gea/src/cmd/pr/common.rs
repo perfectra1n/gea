@@ -132,6 +132,9 @@ async fn locate(
             rt.git(),
             "a pull request's number, URL or branch name",
         )?;
+        if let Some(found) = recorded_on(rt.git(), api, &slug, &branch).await? {
+            return Ok(found);
+        }
         let pr = by_branch(api, &slug, &branch).await?;
         return Ok(Found { slug, pr });
     };
@@ -151,6 +154,32 @@ async fn locate(
     };
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
     Ok(Found { slug, pr })
+}
+
+/// The pull request `pr checkout` recorded on `branch` (`branch.<name>.gea-pr`), read under
+/// [`super::cleanup::record_names`]'s rule: in `slug`, and never on the pull request's base or
+/// default branch. The record is what finds `pr/<N>`, a fork's or a protected head's checkout,
+/// whose name no pull request has as its head. `None` when there is no such record, or its pull
+/// request is gone, so the scan by name runs as before.
+async fn recorded_on(
+    git: &dyn gitea_core::context::git::GitCtx,
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+) -> Result<Option<Found>> {
+    let recorded = super::cleanup::recorded_checkouts(git);
+    let Some((_, repo, number)) =
+        recorded.iter().find(|(name, repo, _)| name == branch && repo.same_repo(slug))
+    else {
+        return Ok(None);
+    };
+    let pr = match api.repo().get_pull_request(&slug.owner, &slug.name, *number).await {
+        Ok(pr) => pr,
+        Err(e) if e.is_not_found() || resolve::is_missing(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let names = super::cleanup::record_names((branch, repo, *number), slug, &pr);
+    Ok(names.then(|| Found { slug: slug.clone(), pr }))
 }
 
 /// The pull request whose head branch is `branch`, open or closed, from this repository or a
@@ -350,6 +379,43 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A fork's pull request checked out as `pr/7`, its head `patch-1` in `alice/r`.
+    fn on_a_fork_checkout() -> gitea_core::context::git::FakeGit {
+        gitea_core::context::git::FakeGit::repo()
+            .with_branch("pr/7")
+            .with_remote("origin", "https://forge.test/o/r.git")
+            .with_config("branch.pr/7.gea-pr", "o/r#7")
+    }
+
+    /// Bug this prevents: on `pr/7`, the branch `pr checkout` made for a fork's pull request,
+    /// `pr view` with no argument scanning for a pull request whose head is `pr/7`, which none
+    /// is, and saying there is none. The pull request recorded on the branch is the current
+    /// branch's, before any scan by name.
+    #[test]
+    fn the_current_branchs_recorded_pull_request_is_found_first() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        let (result, out) = testing::run_captured(
+            &["pr", "view", "--json", "number"],
+            fake.clone(),
+            on_a_fork_checkout,
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":7}"#);
+        assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls").is_empty(), "no scan");
+    }
+
     /// Bug this prevents: the headline quoting prose as if it were a name, `there is no pull
     /// request "head branch feat" in o/r`. The id is the branch; what it is the head of is the
     /// hint.
