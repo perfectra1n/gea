@@ -607,15 +607,17 @@ fn settled(status: &CombinedStatus) -> bool {
     matches!(verdict(status), Verdict::Failed | Verdict::Passed)
 }
 
-/// Each check as of one poll, keyed by its context.
+/// Each check as of one poll, keyed by its context. The name and outcome are printed as progress
+/// lines, so they are defanged as the table's cells are: anything holding a token can post a
+/// status.
 fn observations(status: &CombinedStatus) -> Vec<Observation<String>> {
     status
         .statuses
         .iter()
         .map(|c| Observation {
             key: c.context.clone(),
-            name: display_name(c),
-            outcome: state_word(c),
+            name: defang_line(&display_name(c)),
+            outcome: defang_line(&state_word(c)),
         })
         .collect()
 }
@@ -1372,6 +1374,25 @@ mod tests {
         assert_eq!(polls, 2, "the failure ends the wait, before test finishes");
         assert_eq!(verdict(&last.status), Verdict::Failed);
         assert_eq!(said, ["build: pending → failure"]);
+    }
+
+    /// Anything holding a token can post a status, so the progress lines are defanged as the
+    /// table is: an escape sequence in a context or a state must not reach the terminal.
+    #[tokio::test(start_paused = true)]
+    async fn watch_progress_lines_are_defanged() {
+        let evil = "build\x1b]8;;https://evil.example\x07";
+        let (_, _, said) = watched(
+            vec![(1, vec![check(evil, "pending")]), (1, vec![check(evil, "failure")])],
+            "1h",
+        )
+        .await;
+        assert!(!said.is_empty());
+        for line in &said {
+            assert!(
+                !line.contains('\x1b') && !line.contains('\x07'),
+                "raw control bytes: {line:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
