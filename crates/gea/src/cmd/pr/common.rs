@@ -140,8 +140,13 @@ async fn locate(
         }
         let pr = match (by_branch(api, &slug, &branch).await, recorded) {
             (Ok(named), recorded) => the_branchs(recorded, Some(named)).unwrap_or_default(),
-            (Err(_), Some(recorded)) => recorded,
-            (Err(e), None) => return Err(e),
+            // Only "no pull request has this branch" falls back to the record: a scan that
+            // failed (the network, a 401, a 5xx) is the answer, not a reason to act on a closed
+            // pull request.
+            (Err(e), Some(recorded)) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => {
+                recorded
+            }
+            (Err(e), _) => return Err(e),
         };
         return Ok(Found { slug, pr });
     };
@@ -472,6 +477,42 @@ mod tests {
         let (result, out) = testing::run_captured(&["pr", "view", "--json", "number"], fake, git);
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":12}"#);
+    }
+
+    /// Bug this prevents: a failed scan (a 502, say) read as "no pull request has this
+    /// branch", so `pr view` answered with the closed #7 recorded on the branch. Only a scan
+    /// that found nothing falls back to the record; any other failure is the answer.
+    #[test]
+    fn a_failed_scan_is_not_taken_for_no_pull_request() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let closed = r#"{"number":7,"title":"old","state":"closed","head":{"ref":"feature","sha":"a","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, closed),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            Canned::json(502, r#"{"message":"bad gateway"}"#),
+        ));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.feature.gea-pr", "o/r#7")
+        };
+        let (result, out) = testing::run_captured(&["pr", "view", "--json", "number"], fake, git);
+        let e = result.expect_err("the scan failed");
+        assert_ne!(e.exit_code(), 0);
+        assert!(!out.contains("\"number\":7"), "{out}");
     }
 
     /// Bug this prevents: the headline quoting prose as if it were a name, `there is no pull
