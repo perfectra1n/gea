@@ -143,6 +143,9 @@ debug = false
 [profile.dev.package.gitea-client]
 debug = false
 
+[profile.dev.package.clap_builder]
+opt-level = 2
+
 # Every setting here was measured against `mise run budget-check`'s three numbers, not
 # assumed. From the previous profile (opt-level 3, thin LTO) at 19,068,392 bytes:
 #
