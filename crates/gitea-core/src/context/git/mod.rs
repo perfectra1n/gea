@@ -533,8 +533,13 @@ pub trait GitCtx {
 /// The files git refused to overwrite, from its stderr: `checkout` and `merge` stop with "The
 /// following untracked working tree files would be overwritten by …" and the paths, one per
 /// tab-indented line. With `--no-overwrite-ignore` that includes ignored files, which git would
-/// otherwise replace without a word. `None` when git stopped for another reason.
+/// otherwise replace without a word. `None` when git stopped for another reason, or for
+/// another reason as well: refused over local changes too, moving the files aside would not be
+/// enough, and git's own error says both.
 pub fn files_in_the_way(stderr: &str) -> Option<Vec<String>> {
+    if stderr.contains("Your local changes to the following files would be overwritten") {
+        return None;
+    }
     let mut lines = stderr.lines().skip_while(|l| !l.contains("untracked working tree files"));
     lines.next()?;
     let paths: Vec<String> = lines.map_while(|l| l.strip_prefix('\t')).map(str::to_owned).collect();

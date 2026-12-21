@@ -522,6 +522,14 @@ fn files_in_the_way_reads_gits_refusal() {
                 switch branches.\nAborting\n";
     assert_eq!(files_in_the_way(said).unwrap(), ["config/local.toml", "dir"]);
     assert!(files_in_the_way("fatal: Not possible to fast-forward, aborting.").is_none());
+    // Refused for local changes as well: not only files in the way, so git's own error stands
+    // rather than an advice that moving the files aside would be enough.
+    let both = "error: Your local changes to the following files would be overwritten by \
+                checkout:\n\tsrc/lib.rs\nPlease commit your changes or stash them before you \
+                switch branches.\nerror: The following untracked working tree files would be \
+                overwritten by checkout:\n\tconfig/local.toml\nPlease move or remove them before \
+                you switch branches.\nAborting\n";
+    assert!(files_in_the_way(both).is_none(), "local changes are in the refusal too");
 
     let git = FakeGit::repo().with_in_the_way(&["local.toml"]);
     let e = git.merge_ff_only("origin/main").expect_err("not a divergence");
