@@ -302,21 +302,27 @@ fn writes_merge_commit(style: &MergeStyle) -> bool {
 /// runs, which closes the window between this read and the merge.
 fn still_the_head(pr: &PullRequest, typed: &AbbrevSha) -> Result<CommitSha> {
     let head = pr.head.as_ref().and_then(|h| h.sha.parse::<CommitSha>().ok());
-    match head {
-        Some(head) if typed.is_prefix_of(&head) => Ok(head),
-        head => {
-            let now = head.map_or_else(|| "unknown".to_owned(), |h| h.short().to_string());
-            Err(Error::new(ErrorKind::StateConflict {
-                resource: Some(format!("pull request {}", pr.number)),
-                state: None,
-                server_message: format!(
-                    "the head of #{} is now {now}, not {typed}; review the new commits, then \
-                     merge with --match-head-commit {now}",
-                    pr.number
-                ),
-            }))
-        }
-    }
+    let said = match head {
+        Some(head) if typed.is_prefix_of(&head) => return Ok(head),
+        Some(head) => format!(
+            "the head of #{} is now {}, not {typed}; review the new commits, then merge with \
+             --match-head-commit {}",
+            pr.number,
+            head.short(),
+            head.short()
+        ),
+        // Nothing to compare with, and no commit to name for a retry.
+        None => format!(
+            "the head of #{} could not be read, so it cannot be checked against {typed}; nothing \
+             was merged",
+            pr.number
+        ),
+    };
+    Err(Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("pull request {}", pr.number)),
+        state: None,
+        server_message: said,
+    }))
 }
 
 /// The full id of `typed` in `slug`, asked of the server through
@@ -507,7 +513,27 @@ fn read_message(
         None => default_subject(pr, style),
     };
     let read = args.body.resolve(rt, &support::editor_seed(&seed, ""))?;
+    if args.body.editor {
+        return edited_message(read, args.subject.as_ref(), &seed);
+    }
     Ok(message_from(read, args.subject.as_ref()))
+}
+
+/// What `-e` left in the buffer, opened on `seed`. Emptied, it cancels the merge: that is how an
+/// editor says "never mind". A first line left as gea's default seed (no `--subject` typed)
+/// sends no subject, so Gitea writes its own, a repository's merge message template included,
+/// which the seed cannot reproduce.
+fn edited_message(
+    read: support::TitleBody,
+    subject: Option<&String>,
+    seed: &str,
+) -> Result<Message> {
+    if read.title.is_none() && read.body.as_deref().is_none_or(|b| b.trim().is_empty()) {
+        return Err(Error::new(ErrorKind::Cancelled));
+    }
+    let untouched = subject.is_none() && read.title.as_deref().map(str::trim) == Some(seed.trim());
+    let message = message_from(read, subject);
+    Ok(if untouched { Message { subject: None, ..message } } else { message })
 }
 
 /// The editor's first line is the subject, over `--subject`; `-b` and `-F` give a body only.
@@ -515,8 +541,9 @@ fn message_from(read: support::TitleBody, subject: Option<&String>) -> Message {
     Message { subject: read.title.or_else(|| subject.cloned()), body: read.body }
 }
 
-/// The subject Gitea writes when none is given: `<title> (#N)` for a squash, and its
-/// `Merge pull request` line for every other style.
+/// The subject Gitea writes when none is given and the repository has no merge message
+/// template: `<title> (#N)` for a squash, and its `Merge pull request` line for every other
+/// style, naming a fork's head as `owner/repo:branch` as Gitea does.
 fn default_subject(pr: &PullRequest, style: &MergeStyle) -> String {
     let branch = |side: Option<&gitea_model::PrBranchInfo>| {
         side.map_or_else(String::new, |b| b.r#ref.clone())
@@ -524,11 +551,17 @@ fn default_subject(pr: &PullRequest, style: &MergeStyle) -> String {
     if *style == MergeStyle::Squash {
         return format!("{} (#{})", pr.title, pr.number);
     }
+    let repo = |side: Option<&gitea_model::PrBranchInfo>| {
+        side.and_then(|b| b.repo.as_ref()).map(|r| r.full_name.clone()).filter(|n| !n.is_empty())
+    };
+    let head = match (repo(pr.head.as_ref()), repo(pr.base.as_ref())) {
+        (Some(head), Some(base)) if head != base => format!("{head}:{}", branch(pr.head.as_ref())),
+        _ => branch(pr.head.as_ref()),
+    };
     format!(
-        "Merge pull request '{}' (#{}) from {} into {}",
+        "Merge pull request '{}' (#{}) from {head} into {}",
         pr.title,
         pr.number,
-        branch(pr.head.as_ref()),
         branch(pr.base.as_ref())
     )
 }
@@ -1325,6 +1358,59 @@ mod tests {
         assert_eq!(
             default_subject(&pr, &MergeStyle::Merge),
             "Merge pull request 'Add it' (#5) from feat into main"
+        );
+        // From a fork, Gitea names the head as `owner/repo:branch`.
+        let repo = |full: &str| {
+            Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
+        };
+        let mut fork = pr.clone();
+        fork.head.as_mut().unwrap().repo = repo("alice/r");
+        fork.base.as_mut().unwrap().repo = repo("o/r");
+        assert_eq!(
+            default_subject(&fork, &MergeStyle::Merge),
+            "Merge pull request 'Add it' (#5) from alice/r:feat into main"
+        );
+    }
+
+    /// Bug this prevents: `pr merge -e` with the buffer emptied merging anyway; an empty buffer
+    /// is how an editor says "never mind". And a seed left as it was sent as the subject,
+    /// overriding a repository's merge message template: left unchanged, no subject is sent and
+    /// Gitea's own default applies.
+    #[test]
+    fn an_emptied_editor_cancels_and_an_untouched_seed_sends_no_subject() {
+        let seed = "Merge pull request 'Add it' (#5) from feat into main";
+        let empty = support::split_editor_text("");
+        let e = edited_message(empty, None, seed).expect_err("cancelled");
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "{e:?}");
+        let untouched = support::split_editor_text(&format!("{seed}\n"));
+        let m = edited_message(untouched, None, seed).unwrap();
+        assert_eq!((m.subject, m.body), (None, None));
+        let with_body = support::split_editor_text(&format!("{seed}\n\nwhy\n"));
+        let m = edited_message(with_body, None, seed).unwrap();
+        assert_eq!((m.subject, m.body.as_deref()), (None, Some("why")));
+        // A `--subject` the user typed is theirs: sent as it is.
+        let typed = support::split_editor_text("Mine\n");
+        let m = edited_message(typed, Some(&"Mine".to_owned()), "Mine").unwrap();
+        assert_eq!(m.subject.as_deref(), Some("Mine"));
+        let changed = support::split_editor_text("Other\n");
+        assert_eq!(edited_message(changed, None, seed).unwrap().subject.as_deref(), Some("Other"));
+    }
+
+    /// The head could not be read: `--match-head-commit` is refused saying so, with no
+    /// `--match-head-commit unknown` to paste.
+    #[test]
+    fn an_unreadable_head_refuses_match_head_commit_without_a_retry() {
+        let pr = PullRequest {
+            number: gitea_core::types::ids::IssueIndex::new(5),
+            ..PullRequest::default()
+        };
+        let typed: AbbrevSha = "abc1234".parse().unwrap();
+        let e = still_the_head(&pr, &typed).expect_err("unknown head");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("could not be read"), "{said}");
+        assert!(
+            !said.contains("--match-head-commit unknown") && !said.contains("unknown"),
+            "{said}"
         );
     }
 }
