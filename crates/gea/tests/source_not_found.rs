@@ -18,17 +18,27 @@ use std::path::{Path, PathBuf};
 const ALLOW: &str = "// allow(not-found-match):";
 const VARIANTS: [&str; 3] = ["ResourceNotFound", "RepoNotFound", "RouteNotFound"];
 
-/// The source before its test module: what ships.
+/// The source before its inline test module (`#[cfg(test)] mod NAME {`): what ships. A
+/// declaration of a test module in its own file (`#[cfg(test)] mod tests;`) is not the end of
+/// what ships, so the scan goes on past it; the file it names is skipped as a test file.
 fn shipping(src: &str) -> &str {
     let mut at = 0;
     for line in src.split_inclusive('\n') {
-        if line.trim() == "#[cfg(test)]" && src[at + line.len()..].trim_start().starts_with("mod ")
-        {
+        if line.trim() == "#[cfg(test)]" && opens_a_block(&src[at + line.len()..]) {
             return &src[..at];
         }
         at += line.len();
     }
     src
+}
+
+/// Whether `rest` starts (after whitespace) with `mod NAME {`, an inline module, rather than
+/// `mod NAME;`, a declaration.
+fn opens_a_block(rest: &str) -> bool {
+    let Some(after) = rest.trim_start().strip_prefix("mod ") else { return false };
+    let after = after.trim_start();
+    let name_len = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
+    name_len > 0 && after[name_len..].trim_start().starts_with('{')
 }
 
 /// The 1-based lines of `src` holding a pattern on one of [`VARIANTS`]: the variant's name, then
@@ -95,6 +105,26 @@ fn no_command_matches_the_not_found_kinds_by_hand() {
          `{ALLOW} <why>`):\n{}",
         bad.join("\n")
     );
+}
+
+/// Bug this prevents: a file that declares a test module in its own file near the top
+/// (`#[cfg(test)] mod tests;`) cut there, so every line after it went unscanned. Only an inline
+/// test module ends what ships.
+#[test]
+fn a_test_module_declaration_does_not_end_the_scan() {
+    let fixture = [
+        "#[cfg(test)]",                                                                 // 1
+        "mod x;",                                                                       // 2
+        "fn f(e: &Error) -> bool {",                                                    // 3
+        "    matches!(e.kind(), ErrorKind::ResourceNotFound { .. })", // 4: a match
+        "}",                                                          // 5
+        "#[cfg(test)]",                                               // 6
+        "mod tests {",                                                // 7
+        "    fn t(e: &Error) { matches!(e.kind(), ErrorKind::RouteNotFound { .. }); }", // 8
+        "}",                                                          // 9
+    ]
+    .join("\n");
+    assert_eq!(hand_matches(&fixture), [4]);
 }
 
 /// The scan fires on the shapes it exists for and on nothing else.
