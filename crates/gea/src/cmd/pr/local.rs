@@ -83,10 +83,16 @@ pub async fn rows(
     slug: &RepoSlug,
     limit: Option<usize>,
 ) -> Result<Listed> {
-    let branches = git.local_branches()?;
+    let mut branches = git.local_branches()?;
     let total = branches.len();
     let limit = limit.unwrap_or(total);
     let current = git.current_branch().ok().flatten();
+    // The current branch first, so a limit never leaves out the one you are on; the rest keep
+    // their order.
+    if let Some(at) = branches.iter().position(|b| Some(&b.name) == current.as_ref()) {
+        let here = branches.remove(at);
+        branches.insert(0, here);
+    }
     let prs = pull_requests(api, slug).await?;
     // A branch `pr checkout` made records its pull request: its match, whatever it is named or
     // tracks, unless that pull request is closed and an open one matches.
@@ -537,6 +543,22 @@ mod tests {
         let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let main = listed.rows.iter().find(|r| r.branch == "main").expect("listed");
         assert_eq!(main.number, None, "{main:?}");
+    }
+
+    /// Bug this prevents: `-L 2` on a clone whose current branch sorts last leaving that branch
+    /// out, the one a person most wants to see. The current branch is always listed, first.
+    #[tokio::test]
+    async fn a_limit_keeps_the_current_branch_first() {
+        let git = FakeGit::repo()
+            .with_branch("zz")
+            .with_local_branch("aa", "1111111111111111111111111111111111111111", None)
+            .with_local_branch("bb", "2222222222222222222222222222222222222222", None)
+            .with_local_branch("zz", "4444444444444444444444444444444444444444", None);
+        let api = testing::api(server());
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), Some(2)).await.unwrap();
+        let names: Vec<_> = listed.rows.iter().map(|r| r.branch.as_str()).collect();
+        assert_eq!(names, ["zz", "aa"]);
+        assert_eq!(listed.total, 3);
     }
 
     /// A clone with 35 branches, none with a pull request.
