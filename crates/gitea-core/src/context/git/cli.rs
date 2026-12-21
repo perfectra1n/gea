@@ -22,6 +22,9 @@ pub struct GitCli {
     /// Asked as each git process starts: whether the person at the keyboard may be asked for
     /// something. `None` leaves git to prompt as it would. See [`GitCli::prompting_when`].
     may_prompt: Option<fn() -> bool>,
+    /// The batch-mode ssh command, worked out the first time a command that reaches a remote runs
+    /// while prompting is refused ([`batch_ssh_command`]), and kept for this context.
+    batch_ssh: std::sync::OnceLock<Option<String>>,
 }
 
 /// What a git process that may not prompt runs under: no terminal prompt (`GIT_TERMINAL_PROMPT=0`)
@@ -51,7 +54,11 @@ struct SshSetting {
 ///
 /// `None`, leaving git's setting alone, when that ssh is not OpenSSH: `-o` means nothing to plink
 /// or a "simple" ssh. The variant is `GIT_SSH_VARIANT` or `ssh.variant` when one is set to
-/// anything but `auto`, and otherwise the program's name, as git works it out.
+/// anything but `auto`, and otherwise the program's name. git goes one step further for a program
+/// it does not know by name, a wrapper script: it runs it with `-G` to see whether it takes
+/// OpenSSH's options. That probe is not repeated here, as it runs the user's program outside the
+/// connection git makes with it, so a wrapper is left alone unless `ssh.variant` (or
+/// `GIT_SSH_VARIANT`) says `ssh`; the documentation says so.
 fn batch_ssh_command(ssh: &SshSetting) -> Option<String> {
     let set = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
     let command = set(&ssh.command_env)
@@ -71,16 +78,31 @@ fn batch_ssh_command(ssh: &SshSetting) -> Option<String> {
     openssh.then(|| format!("{} -o BatchMode=yes{}", &command[..end], &command[end..]))
 }
 
-/// The first word of a shell command line, unquoted, and the byte offset just past it.
+/// The first word of a shell command line, unquoted, and the byte offset just past it: the
+/// program, as the shell git runs the command through reads it. Inside single quotes every byte
+/// is itself; elsewhere, on Unix, a backslash escapes the next byte (inside double quotes, only
+/// the bytes a shell lets it escape there). On Windows a backslash is a path separator.
 fn first_word(command: &str) -> (String, usize) {
     let start = command.len() - command.trim_start().len();
     let mut word = String::new();
     let mut quote: Option<char> = None;
-    for (i, c) in command[start..].char_indices() {
+    let mut chars = command[start..].char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         match (quote, c) {
             (None, c) if c.is_whitespace() => return (word, start + i),
             (None, '\'' | '"') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
+            (None | Some('"'), '\\') if cfg!(unix) => {
+                let escapes =
+                    |next: char| quote.is_none() || matches!(next, '"' | '\\' | '$' | '`');
+                match chars.peek() {
+                    Some(&(_, next)) if escapes(next) => {
+                        word.push(next);
+                        chars.next();
+                    }
+                    _ => word.push(c),
+                }
+            }
             (_, c) => word.push(c),
         }
     }
@@ -90,13 +112,6 @@ fn first_word(command: &str) -> (String, usize) {
 /// What git ssh-es with from here: its environment, and `core.sshCommand` and `ssh.variant` from
 /// the configuration a git in `cwd` reads. A configuration that cannot be read is no setting.
 fn ssh_setting(cwd: Option<&Path>) -> SshSetting {
-    let var = |name: &str| std::env::var(name).ok();
-    let mut setting = SshSetting {
-        command_env: var("GIT_SSH_COMMAND"),
-        program_env: var("GIT_SSH"),
-        command_config: None,
-        variant: var("GIT_SSH_VARIANT"),
-    };
     let mut git = Command::new("git");
     if let Some(dir) = cwd {
         git.current_dir(dir);
@@ -107,19 +122,36 @@ fn ssh_setting(cwd: Option<&Path>) -> SshSetting {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
-    if let Ok(out) = read {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            match key {
-                "core.sshcommand" => setting.command_config = Some(value.to_owned()),
-                "ssh.variant" if setting.variant.is_none() => {
-                    setting.variant = Some(value.to_owned());
-                }
-                _ => {}
-            }
+    let config =
+        read.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
+    ssh_setting_from(|name| std::env::var(name).ok(), &config)
+}
+
+/// [`ssh_setting`] from the environment `var` reads and `git config --get-regexp`'s `config`,
+/// which lists every value in the order git reads the files (system, global, local, …): the last
+/// of each key wins, as it does for git, and `GIT_SSH_VARIANT` wins over `ssh.variant`.
+fn ssh_setting_from(var: impl Fn(&str) -> Option<String>, config: &str) -> SshSetting {
+    let (mut command_config, mut config_variant) = (None, None);
+    for line in config.lines() {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "core.sshcommand" => command_config = Some(value.to_owned()),
+            "ssh.variant" => config_variant = Some(value.to_owned()),
+            _ => {}
         }
     }
-    setting
+    SshSetting {
+        command_env: var("GIT_SSH_COMMAND"),
+        program_env: var("GIT_SSH"),
+        command_config,
+        variant: var("GIT_SSH_VARIANT").or(config_variant),
+    }
+}
+
+/// Whether `argv` runs a git command that may reach a remote, and so ssh: `fetch`, `pull`,
+/// `push`, `clone` or `ls-remote`, read by [`subcommand`].
+fn reaches_a_remote(argv: &[OsString]) -> bool {
+    matches!(subcommand(argv), Some("fetch" | "pull" | "push" | "clone" | "ls-remote"))
 }
 
 impl GitCli {
@@ -257,7 +289,11 @@ impl GitCli {
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_ASKPASS", "")
                 .env_remove("SSH_ASKPASS");
-            if let Some(ssh) = batch_ssh_command(&ssh_setting(self.cwd.as_deref())) {
+            if reaches_a_remote(argv)
+                && let Some(ssh) = self
+                    .batch_ssh
+                    .get_or_init(|| batch_ssh_command(&ssh_setting(self.cwd.as_deref())))
+            {
                 cmd.env("GIT_SSH_COMMAND", ssh);
             }
         }
@@ -616,9 +652,10 @@ mod tests {
                 Some("/usr/bin/ssh -o BatchMode=yes"),
             ),
             (s(None, None, Some("ssh -p 2"), None), Some("ssh -o BatchMode=yes -p 2")),
+            // A Windows path, quoted so that its backslashes are separators on every platform.
             (
-                s(None, None, Some("C:\\bin\\ssh.exe -v"), None),
-                Some("C:\\bin\\ssh.exe -o BatchMode=yes -v"),
+                s(None, None, Some("'C:\\bin\\ssh.exe' -v"), None),
+                Some("'C:\\bin\\ssh.exe' -o BatchMode=yes -v"),
             ),
             (
                 s(Some("my-wrapper --x"), None, None, Some("ssh")),
@@ -632,6 +669,72 @@ mod tests {
         ] {
             assert_eq!(batch_ssh_command(&setting).as_deref(), want, "{setting:?}");
         }
+    }
+
+    /// Bug this prevents: `ssh.variant` read first-wins, so a repository's own `ssh.variant` lost
+    /// to the global one it overrides. git reads every configuration file in order and the last
+    /// value wins; `GIT_SSH_VARIANT` wins over all of them. `core.sshCommand` the same.
+    #[test]
+    fn the_last_configured_ssh_variant_wins_and_the_environment_over_it() {
+        let none = |_: &str| None;
+        for (config, variant, command) in [
+            ("ssh.variant plink\nssh.variant ssh\n", "ssh", None),
+            ("ssh.variant ssh\nssh.variant plink\n", "plink", None),
+            (
+                "core.sshcommand ssh -p 1\nssh.variant ssh\ncore.sshcommand ssh -p 2\n",
+                "ssh",
+                Some("ssh -p 2"),
+            ),
+        ] {
+            let got = ssh_setting_from(none, config);
+            assert_eq!(got.variant.as_deref(), Some(variant), "{config:?}");
+            assert_eq!(got.command_config.as_deref(), command, "{config:?}");
+        }
+        let env = |name: &str| (name == "GIT_SSH_VARIANT").then(|| "simple".to_owned());
+        let got = ssh_setting_from(env, "ssh.variant plink\nssh.variant ssh\n");
+        assert_eq!(got.variant.as_deref(), Some("simple"));
+    }
+
+    /// Bug this prevents: every git a no-prompt command ran, `status` and `rev-parse` included,
+    /// paying for one more git process to read the ssh configuration. Only a command that talks
+    /// to a remote reads it, once per context.
+    #[test]
+    fn only_a_network_command_reads_the_ssh_configuration_and_only_once() {
+        let git = GitCli::new().prompting_when(|| false);
+        let ssh_of = |argv: &[&str]| {
+            let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            git.command(&argv)
+                .get_envs()
+                .find(|(k, _)| *k == "GIT_SSH_COMMAND")
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for local in [&["status"][..], &["rev-parse", "--git-dir"], &["-c", "a.b=c", "config", "x"]]
+        {
+            assert_eq!(ssh_of(local), None, "{local:?}");
+        }
+        assert!(git.batch_ssh.get().is_none(), "no local command read it");
+        for network in [&["fetch", "origin"][..], &["-c", "a.b=c", "push"], &["ls-remote", "x"]] {
+            assert!(ssh_of(network).is_some(), "{network:?}");
+        }
+        // Read on the first, kept for the rest: a `OnceLock` per context.
+        assert!(git.batch_ssh.get().is_some_and(Option::is_some), "read once and kept");
+    }
+
+    /// Bug this prevents: a configured ssh command whose program path is written with a
+    /// backslash-escaped space (`/my\ bin/ssh`) read as the program `/my\`, which is no ssh, so
+    /// it was left without batch mode. Outside single quotes a backslash escapes the next byte.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_escape_in_the_ssh_program_is_honoured() {
+        assert_eq!(first_word(r"/my\ bin/ssh -v"), ("/my bin/ssh".to_owned(), 12));
+        assert_eq!(first_word(r#""/a\"b/ssh" -v"#), ("/a\"b/ssh".to_owned(), 11));
+        assert_eq!(first_word(r"'/a\b/ssh' -v"), (r"/a\b/ssh".to_owned(), 10));
+        let setting =
+            SshSetting { command_env: Some(r"/my\ bin/ssh -v".to_owned()), ..Default::default() };
+        assert_eq!(
+            batch_ssh_command(&setting).as_deref(),
+            Some(r"/my\ bin/ssh -o BatchMode=yes -v")
+        );
     }
 
     /// `git` in `dir`, which must succeed.
