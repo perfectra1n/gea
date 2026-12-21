@@ -431,10 +431,9 @@ fn pick<'a>(
     if let Some(e) = broken {
         return Err(e);
     }
-    // One name alone gets the lookup convention's own refusal.
-    if let [only] = patterns
-        && !glob::is_glob(only)
-    {
+    // One pattern alone, a name or a glob that picked nothing, gets the lookup convention's own
+    // refusal: what it names is not there, and here is what is.
+    if let [only] = patterns {
         let known = items.iter().map(|a| a.name.as_str()).collect();
         let (noun, place, at) = (holder.noun, &holder.name, holder.collection);
         return Err(Miss::None { known }
@@ -724,6 +723,10 @@ mod tests {
         // nothing, its brackets read as a class first. It is a name first, ignoring case.
         let picked = select(&RELEASE, &items, &["Report[1].PDF".to_owned()]).unwrap();
         assert_eq!(names(picked), ["report[1].pdf"]);
+        // `\` escapes a glob character, so it is matched as itself.
+        let starred = [attachment("gea*.zip"), attachment("gea-a.zip")];
+        let picked = select(&RELEASE, &starred, &["gea\\*.z?p".to_owned()]).unwrap();
+        assert_eq!(names(picked), ["gea*.zip"]);
         // Bug this prevents: a glob that does not compile taken for a name, so `-p 'gea-[ab.zip'`
         // said only that nothing matched. It is refused with why.
         let e = select(&RELEASE, &items, &["gea-[ab.zip".to_owned()]).unwrap_err();
@@ -841,10 +844,11 @@ mod tests {
         let picked = select(&RELEASE, &items, &["b.zip".to_owned(), "*.txt".to_owned()]);
         assert_eq!(names(picked.unwrap()), ["b.zip", "checksums.txt"]);
 
+        // One pattern alone, a glob too, is refused as a name lookup is.
         let e = select(&RELEASE, &items, &["*.deb".to_owned()]).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "no asset of v1.0.0 matches *.deb; it has: a.tar.gz, b.zip, checksums.txt"
+            "v1.0.0 has no asset called \"*.deb\"; it has: a.tar.gz, b.zip, checksums.txt"
         );
         let e = select(&RELEASE, &items, &["c.zip".to_owned()]).unwrap_err();
         assert_eq!(

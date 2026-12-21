@@ -132,7 +132,7 @@ pub struct DownloadArgs {
     pub names: Vec<String>,
 
     /// Only attachments with this name (ignoring case) or, failing that, whose name matches this
-    /// glob (`*`, `?`, `[a-z]`, `{a,b}`). Repeatable
+    /// glob (`*`, `?`, `[a-z]`, `{a,b}`; `\` matches the next character as itself). Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 

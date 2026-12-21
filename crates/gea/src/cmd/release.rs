@@ -248,7 +248,7 @@ pub struct DownloadArgs {
     pub target: MaybeTagArgs,
 
     /// Only assets with this name (ignoring case) or, failing that, whose name matches this glob
-    /// (`*`, `?`, `[a-z]`, `{a,b}`). Repeatable
+    /// (`*`, `?`, `[a-z]`, `{a,b}`; `\` matches the next character as itself). Repeatable
     #[arg(short = 'p', long, value_name = "GLOB")]
     pub pattern: Vec<String>,
 
