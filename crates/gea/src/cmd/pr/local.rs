@@ -88,8 +88,8 @@ pub async fn rows(
     let limit = limit.unwrap_or(total);
     let current = git.current_branch().ok().flatten();
     let prs = pull_requests(api, slug).await?;
-    // A branch `pr checkout` made records its pull request: that is its match, whatever it is
-    // named or tracks.
+    // A branch `pr checkout` made records its pull request: its match, whatever it is named or
+    // tracks, unless that pull request is closed and an open one matches.
     let recorded = super::cleanup::recorded_checkouts(git);
     let recorded_pr = |b: &LocalBranch| {
         recorded
@@ -104,11 +104,18 @@ pub async fn rows(
             let by_commit = |b: &LocalBranch, pr: &PullRequest| {
                 super::cleanup::commit_match_is_the_heads(git, b, pr)
             };
-            row(
-                b,
-                current.as_deref(),
-                recorded_pr(b).or_else(|| matching(slug, b, &prs, &by_commit)),
-            )
+            // The record wins while its pull request is open, or when no open one matches;
+            // an open pull request always wins over a closed record.
+            let recorded = recorded_pr(b);
+            let open = |pr: &&PullRequest| PrState::from(*pr).is_open();
+            let chosen = match recorded {
+                Some(pr) if open(&pr) => Some(pr),
+                _ => match matching(slug, b, &prs, &by_commit) {
+                    Some(found) if open(&found) => Some(found),
+                    found => recorded.or(found),
+                },
+            };
+            row(b, current.as_deref(), chosen)
         })
         .collect();
     let checks: Vec<Result<Option<&'static str>>> =
@@ -486,6 +493,25 @@ mod tests {
         let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let next = listed.rows.iter().find(|r| r.branch == "next-thing").expect("listed");
         assert_eq!(next.number, None, "{next:?}");
+    }
+
+    /// Bug this prevents: `feature`, which `pr checkout` once made for #1 (now merged), listed
+    /// as #1 though #3, open, has it as its head now. The record wins only for an open pull
+    /// request, or when no open one matches; an open pull request always wins.
+    #[tokio::test]
+    async fn an_open_pull_request_wins_over_a_recorded_closed_one() {
+        let git = git();
+        super::super::cleanup::record_checkout(
+            &git,
+            "feature",
+            &RepoSlug::new("o", "r"),
+            gitea_core::types::ids::IssueIndex::new(1),
+        )
+        .unwrap();
+        let api = testing::api(server());
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let feature = listed.rows.iter().find(|r| r.branch == "feature").expect("listed");
+        assert_eq!(feature.number, Some(3), "{feature:?}");
     }
 
     /// A clone with 35 branches, none with a pull request.
