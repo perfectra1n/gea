@@ -269,7 +269,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
                 // The server's branch of that name is not this backport's: `--continue` could
                 // never push over it either.
                 Err(e) if rejected_push(&e) => {
-                    failed.push((to.clone(), server_differs(&e, &branch, &remote)));
+                    let (failure, left) = rejected(&job, &e, args.keep, &resume);
+                    failed.push((to.clone(), failure));
+                    kept.extend(left);
                 }
                 Err(e) => {
                     failed.push((to.clone(), unfinished(&e, &branch, &resume)));
@@ -480,18 +482,71 @@ fn rejected_push(err: &Error) -> bool {
         if stderr.contains("non-fast-forward") || stderr.contains("(fetch first)"))
 }
 
-/// A target whose push [`rejected_push`]: the server's `branch` differs from the backport, and
-/// what to do about it, never `--continue`, which would be refused the same way.
-fn server_differs(err: &Error, branch: &str, remote: &str) -> StepFailure {
+/// A target whose push [`rejected_push`]: the server's `branch` differs from the backport;
+/// `left` says what became of the local branch and what to do next.
+fn server_differs(err: &Error, branch: &str, remote: &str, left: &str) -> StepFailure {
     StepFailure::new(
         defang_line(&format!(
             "{remote} already has a branch {branch} that is not this backport, so it was not \
-             pushed; backport again under another name with --branch <name>, or delete the \
-             server's branch with `{}` if it is not needed",
-            support::git_hint(&["push", remote, "--delete", branch])
+             pushed; {left}"
         )),
         err,
     )
+}
+
+/// What became of the local `branch` of a backport the server rejected, and the way on.
+enum Left<'a> {
+    /// Undone, and deleted ([`Job::forget`]).
+    Deleted,
+    /// Undone, but git would not delete the branch.
+    NotDeleted,
+    /// Kept, picked, as `--keep` asks and `--continue` leaves it: finished with `finish` once
+    /// the server's branch is gone, or dropped with `drop`.
+    Kept { finish: &'a Command, drop: &'a str },
+}
+
+impl Left<'_> {
+    fn said(&self, branch: &str, remote: &str) -> String {
+        let delete_theirs = support::git_hint(&["push", remote, "--delete", branch]);
+        let again = format!(
+            "backport again under another name with --branch NAME, or delete the server's branch \
+             with `{delete_theirs}` if it is not needed and run again"
+        );
+        match self {
+            Self::Deleted => format!("the local branch {branch} was deleted; {again}"),
+            Self::NotDeleted => format!(
+                "git would not delete the local branch {branch}: delete it with `{}`, then {again}",
+                support::git_hint(&["branch", "-D", branch])
+            ),
+            Self::Kept { finish, drop } => format!(
+                "the local branch {branch} is kept, picked: delete the server's branch with \
+                 `{delete_theirs}` if it is not needed, then finish it with `{finish}`; or drop it \
+                 with `{drop}` and backport again under another name with --branch NAME"
+            ),
+        }
+    }
+}
+
+/// A target whose push [`rejected_push`] (`err`): undone ([`Job::forget`]) so a rerun does not
+/// meet it as an unfinished backport, or with `keep`, kept for `--continue` once the server's
+/// branch is gone. The failure says which; the [`Kept`] entry is the kept one's.
+fn rejected(
+    job: &Job<'_>,
+    err: &Error,
+    keep: bool,
+    resume: &Command,
+) -> (StepFailure, Option<Kept>) {
+    let (branch, remote) = (job.branch, job.remote);
+    if keep {
+        let finish = continue_on(resume, branch);
+        let drop = support::git_hint(&["branch", "-D", branch]);
+        let said = Left::Kept { finish: &finish, drop: &drop }.said(branch, remote);
+        let kept =
+            Kept { to: job.to.to_owned(), branch: branch.to_owned(), state: BackportState::Picked };
+        return (server_differs(err, branch, remote, &said), Some(kept));
+    }
+    let left = if job.forget() { Left::Deleted } else { Left::NotDeleted };
+    (server_differs(err, branch, remote, &left.said(branch, remote)), None)
 }
 
 /// A target picked cleanly whose push or pull request then failed (`err`): its branch is kept,
@@ -767,19 +822,26 @@ impl Job<'_> {
     fn undo(&self, tree: &dyn GitCtx, worktree: &str) {
         abort_pick(tree);
         remove_worktree(self.git, worktree);
+        if !self.forget() {
+            support::warn(&undo_left(self.branch));
+        }
+    }
+
+    /// Delete the backport branch and forget it (its `gea-backport*` keys): the part of
+    /// [`Job::undo`] that applies once its worktree is gone. Whether the branch was deleted; a
+    /// dry run's withheld delete counts, since nothing was made to delete.
+    fn forget(&self) -> bool {
         let deleted = match self.git.delete_branch(self.branch, true) {
             Ok(deleted) => deleted,
-            Err(e) if gitea_core::dry_run::withheld(&e) => return,
+            Err(e) if gitea_core::dry_run::withheld(&e) => return true,
             Err(_) => false,
         };
         // Forgotten whatever the delete did: a branch left behind must not read as an
-        // unfinished backport (`picking`) on the next run.
+        // unfinished backport on the next run.
         for key in KEYS {
             let _ = self.git.config_unset_local(&format!("branch.{}.{key}", self.branch));
         }
-        if !deleted {
-            support::warn(&undo_left(self.branch));
-        }
+        deleted
     }
 }
 
@@ -1020,8 +1082,20 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     let at = Opening { api, slug: &found.slug, git, remote: &remote, pr: &found.pr, milestone };
     let opened = match finish(&at, &to, &branch).await {
         Ok(opened) => opened,
+        // Kept, not undone: the branch may hold conflicts resolved by hand, which a fresh run
+        // would not make again. The error says so, and how to finish or drop it.
         Err(e) if rejected_push(&e) => {
-            let differs = server_differs(&e, &branch, &remote);
+            let finish = continue_on(&found.command(rt.host(), "pr backport --continue"), &branch);
+            let drop = match &worktree {
+                Some(dir) => format!(
+                    "{} && {}",
+                    support::git_hint(&["worktree", "remove", "--force", dir]),
+                    support::git_hint(&["branch", "-D", &branch])
+                ),
+                None => support::git_hint(&["branch", "-D", &branch]),
+            };
+            let said = Left::Kept { finish: &finish, drop: &drop }.said(&branch, &remote);
+            let differs = server_differs(&e, &branch, &remote, &said);
             return Err(e.with_hint(differs.reason));
         }
         Err(e) => {
@@ -1728,14 +1802,74 @@ mod tests {
             status: Some(1),
         });
         assert!(rejected_push(&push));
-        let failure = server_differs(&push, "b", "origin");
-        assert!(!failure.reason.contains("--continue"), "{}", failure.reason);
-        assert!(
-            failure.reason.contains("--branch")
-                && failure.reason.contains("git push origin --delete b"),
-            "{}",
-            failure.reason
+    }
+
+    /// A push the server rejected as not a fast-forward, for the branch `backport-42-release-1`.
+    fn rejected_by_the_server() -> Error {
+        Error::new(ErrorKind::GitFailed {
+            command: "git push origin refs/heads/backport-42-release-1".to_owned(),
+            stderr: " ! [rejected]        backport-42-release-1 -> backport-42-release-1 \
+                     (non-fast-forward)\nerror: failed to push"
+                .to_owned(),
+            status: Some(1),
+        })
+    }
+
+    /// A clone holding `backport-42-release-1`, picked, its push not made yet.
+    fn with_a_picked_backport() -> FakeGit {
+        FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("backport-42-release-1", "p1", None)
+            .with_config("branch.backport-42-release-1.gea-backport", "42")
+            .with_config("branch.backport-42-release-1.gea-backport-target", "release/1")
+            .with_config("branch.backport-42-release-1.gea-backport-onto", "onto")
+            .with_config("branch.backport-42-release-1.gea-backport-state", "picked")
+    }
+
+    /// Bug this prevents: a backport whose push the server rejected (its branch of that name is
+    /// somebody else's) left behind, recorded `picked`, so the next run reported an "unfinished
+    /// picked backport" and pointed at `--continue`, which the server rejects the same way. It is
+    /// undone, and the error says the local branch was deleted; with `--keep` it is kept, and
+    /// the error says so and how to finish it once the server's branch is gone.
+    #[test]
+    fn a_push_the_server_rejects_undoes_the_backport_unless_kept() {
+        let picks = vec!["c1".to_owned()];
+        let push = rejected_by_the_server();
+
+        let git = with_a_picked_backport();
+        let (failure, kept) = rejected(&job(&git, &picks), &push, false, &RESUME);
+        assert_eq!(kept, None);
+        let lines = git.command_lines();
+        assert!(lines.iter().any(|l| l == "branch -D backport-42-release-1"), "{lines:?}");
+        assert_eq!(kept_branch(&git, None).unwrap(), None, "a rerun meets no unfinished backport");
+        let said = &failure.reason;
+        assert!(said.contains("the local branch backport-42-release-1 was deleted"), "{said}");
+        assert!(said.contains("git push origin --delete backport-42-release-1"), "{said}");
+        assert!(said.contains("--branch") && !said.contains("--continue"), "{said}");
+        testing::assert_pasteable(said);
+
+        let git = with_a_picked_backport();
+        let (failure, kept) = rejected(&job(&git, &picks), &push, true, &RESUME);
+        assert_eq!(
+            kept,
+            Some(Kept {
+                to: "release/1".to_owned(),
+                branch: "backport-42-release-1".to_owned(),
+                state: BackportState::Picked,
+            })
         );
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("branch -D")));
+        assert_eq!(kept_branch(&git, None).unwrap().as_deref(), Some("backport-42-release-1"));
+        let said = &failure.reason;
+        assert!(said.contains("the local branch backport-42-release-1 is kept"), "{said}");
+        assert!(said.contains("git push origin --delete backport-42-release-1"), "{said}");
+        assert!(
+            said.contains(
+                "`gea pr backport --continue --host h -R o/r --branch backport-42-release-1`"
+            ),
+            "{said}"
+        );
+        testing::assert_pasteable(said);
     }
 
     /// Bug this prevents: a worktree outside `gea/backport` (recorded elsewhere, by an older
@@ -2401,6 +2535,28 @@ mod tests {
         assert_eq!(sent["base"], "release/1");
         assert_eq!(sent["head"], "backport-42-release-1");
         assert_eq!(sent["labels"], serde_json::json!([7]));
+    }
+
+    /// `--continue` whose push the server rejects keeps the branch (it may hold conflicts
+    /// resolved by hand) and says so: kept, how to finish it once the server's branch is gone,
+    /// and how to drop it.
+    #[test]
+    fn continue_rejected_by_the_server_says_the_branch_is_kept() {
+        let fake = server();
+        let make = || {
+            on_kept_branch().with_response(GitOutput::failure(
+                1,
+                " ! [rejected]        backport-42-release-1 -> backport-42-release-1 \
+                 (non-fast-forward)\nerror: failed to push",
+            ))
+        };
+        let err = testing::run_argv(&["pr", "backport", "--continue", "--yes"], fake.clone(), make)
+            .expect_err("rejected");
+        let said = err.ctx.hint.clone().unwrap_or_default();
+        assert!(said.contains("the local branch backport-42-release-1 is kept"), "{said}");
+        assert!(said.contains("git branch -D backport-42-release-1"), "{said}");
+        testing::assert_pasteable(&said);
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls").is_empty());
     }
 
     /// Bug this prevents: a kept backport whose cherry-pick was aborted, so its branch has
