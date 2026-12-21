@@ -160,7 +160,15 @@ fn nothing_required(
     let base = found.pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default();
     support::note(rt.term(), &format!("{base} requires no status checks; nothing to wait for"));
     if emit.machine() {
-        return emit.json(&CombinedStatus { sha: sha.to_string(), ..CombinedStatus::default() });
+        // Nothing stands in the merge's way: a pass, as the exit code says, not the default
+        // (pending) state.
+        return emit.json(&CombinedStatus {
+            sha: sha.to_string(),
+            state: gitea_model::CommitStatusState::Success,
+            statuses: Vec::new(),
+            total_count: 0,
+            ..CombinedStatus::default()
+        });
     }
     Ok(())
 }
@@ -377,6 +385,31 @@ mod tests {
                 .is_empty(),
             "no checks are read when none is required"
         );
+    }
+
+    /// Bug this prevents: `pr checks --required --json` on a base that requires nothing printing
+    /// an empty state beside exit 0, so a script reading the JSON saw something other than a
+    /// pass. It says `success`, with no statuses and a count of 0.
+    #[test]
+    fn nothing_required_says_success_in_json_too() {
+        let fake = forge(r#"{"name":"main","enable_status_check":false}"#, "[]");
+        let (result, out) = testing::run_captured(
+            &[
+                "pr",
+                "checks",
+                "7",
+                "-R",
+                "o/r",
+                "--required",
+                "--json",
+                "state,statuses,total_count",
+            ],
+            fake,
+            testing::checkout,
+        );
+        result.expect("nothing required is a pass");
+        let doc: serde_json::Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(doc, serde_json::json!({"state": "success", "statuses": [], "total_count": 0}));
     }
 
     /// A required pattern that has not reported keeps the merge waiting, so it is pending (exit
