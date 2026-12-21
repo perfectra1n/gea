@@ -140,6 +140,7 @@ const UNDER: &[(&str, &str, Source)] = &[
     ("repo create", "from_template", Source::Repo),
     ("repo edit", "default_branch", Source::Branch),
     ("release edit", "new_tag", Source::Tag),
+    ("pr backport", "to", Source::Branch),
 ];
 
 /// A value type, named by the function that answers its `TypeId` (`TypeId::of` is not const).
