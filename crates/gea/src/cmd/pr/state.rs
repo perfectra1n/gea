@@ -721,6 +721,13 @@ async fn edit(
     // The logins too (`@me` is a request), so a failed lookup writes nothing.
     let ask = super::reviewers::options(&api, reviewers.add).await?;
     let unask = super::reviewers::options(&api, reviewers.remove).await?;
+    // Again once `@me` is a login, since `@me` and your own login are one reviewer, as the
+    // assignees are checked below.
+    let logins = |o: &Option<gitea_model::PullReviewRequestOptions>| {
+        o.as_ref().and_then(|o| o.reviewers.clone()).unwrap_or_default()
+    };
+    let (asked, withdrawn) = (logins(&ask), logins(&unask));
+    SetEdit::new(&asked, &withdrawn).validate("reviewer", Compare::IgnoreCase)?;
     let this = found.pr.number;
     args.depends.validate(this)?;
     let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
@@ -1179,6 +1186,35 @@ mod tests {
             assert!(err.to_string().contains(pair), "{err}");
             assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
         }
+    }
+
+    /// Bug this prevents: `--add-reviewer @me --remove-reviewer TESTER` asking and withdrawing
+    /// the same review. `@me` and your own login, in any case, are one reviewer, as they are one
+    /// assignee: refused once `@me` is known, before anything is written.
+    #[test]
+    fn me_and_your_own_login_are_the_same_reviewer() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let fake = FakeTransport::new().fallback(Canned::json(200, "{}"));
+        let fake =
+            testing::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"tester"}"#));
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/4",
+            Canned::json(200, r#"{"number":4,"title":"t","state":"open"}"#),
+        ));
+        let argv = ["pr", "edit", "4", "--add-reviewer", "@me", "--remove-reviewer", "TESTER"];
+        let err = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(err.to_string().contains("--remove-reviewer TESTER` cancel out"), "{err}");
+        let writes: Vec<_> = fake.calls().into_iter().filter(|c| c.method != "GET").collect();
+        assert!(writes.is_empty(), "wrote {writes:?}");
     }
 
     /// Bug this prevents: `pr edit --remove-label x` printing "label x is not attached" for an
