@@ -157,23 +157,32 @@ fn file_name(raw: &str) -> Option<String> {
 /// The editor's starting text: a title, [`HELP`], then the diff with the comments already on
 /// the pull request (`existing`) as `###` lines below the line each is about.
 ///
-/// Only comments on the diff's own `head` are placed under lines: a comment on an earlier commit
-/// counts its line in that commit's diff, which today's may number differently. Those are
-/// listed apart, as outdated, above the diff (`###` lines, skipped on parse like the rest).
-pub fn annotate(
-    index: i64,
-    slug: &RepoSlug,
-    diff: &str,
-    head: Option<&str>,
-    existing: &[PullReviewComment],
-) -> String {
+/// A comment is placed under its line while that line is in today's diff and reads as it did
+/// when it was commented on ([`still_reads`]), the test Gitea's own invalidation makes. Its
+/// `commit_id` is no guide: Gitea records the commit that last changed the line (`git blame`),
+/// not the head it was made on. Any other comment (its line changed or gone) is listed apart,
+/// as outdated, above the diff (`###` lines, skipped on parse like the rest).
+pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewComment]) -> String {
     let mut out = format!("# Reviewing {slug}#{index}\n{HELP}");
-    let current =
-        |c: &&PullReviewComment| head.is_none_or(|h| c.commit_id.is_empty() || c.commit_id == h);
-    let (existing, outdated): (Vec<&PullReviewComment>, Vec<&PullReviewComment>) =
-        existing.iter().partition(current);
+    let lines = lines_of(diff);
+    // The diff line each comment is placed under, if any. The marker shares the line before's
+    // anchor, whose comments are already shown there.
+    let place = |c: &PullReviewComment| {
+        lines.iter().position(|line| {
+            line.anchor
+                .as_ref()
+                .filter(|_| !line.text.starts_with('\\'))
+                .is_some_and(|anchor| is_on(c, anchor) && still_reads(c, line.text))
+        })
+    };
+    let placed: Vec<(usize, &PullReviewComment)> =
+        existing.iter().filter_map(|c| Some((place(c)?, c))).collect();
+    let outdated: Vec<&PullReviewComment> =
+        existing.iter().filter(|c| place(c).is_none()).collect();
     if !outdated.is_empty() {
-        out.push_str("### Outdated: comments on an earlier commit, not on a line below\n");
+        out.push_str(
+            "### Outdated: comments on lines that have changed since, not on a line below\n",
+        );
         for c in outdated {
             let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
             let line = if c.position != 0 { c.position } else { c.original_position };
@@ -186,14 +195,10 @@ pub fn annotate(
             }
         }
     }
-    for line in lines_of(diff) {
+    for (i, line) in lines.iter().enumerate() {
         out.push_str(line.text);
         out.push('\n');
-        // The marker shares the line before's anchor, whose comments are already shown.
-        let Some(anchor) = line.anchor.as_ref().filter(|_| !line.text.starts_with('\\')) else {
-            continue;
-        };
-        for c in existing.iter().filter(|c| is_on(c, anchor)) {
+        for (_, c) in placed.iter().filter(|(at, _)| *at == i) {
             let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
             for (n, text) in c.body.lines().enumerate() {
                 if n == 0 {
@@ -205,6 +210,21 @@ pub fn annotate(
         }
     }
     out
+}
+
+/// Whether the diff line `today` reads as the comment's line did: the last line of its
+/// `diff_hunk`, which Gitea cuts to end at the commented line. Compared without the `+`, `-` or
+/// ` ` in front, which says how the line stands against the base, not what it says. A comment
+/// with no hunk has nothing to tell it by, and stays on its line.
+fn still_reads(comment: &PullReviewComment, today: &str) -> bool {
+    let was = comment
+        .diff_hunk
+        .lines()
+        .rev()
+        .map(|l| l.trim_end_matches('\r'))
+        .find(|l| !l.is_empty() && !l.starts_with('\\'));
+    let text = |line: &str| line.get(1..).unwrap_or_default().to_owned();
+    was.is_none_or(|was| text(was) == text(today))
 }
 
 /// Whether an existing comment is about this diff line: `position` is a new-side line,
@@ -319,7 +339,7 @@ deleted file mode 100644
 ";
 
     fn seed() -> String {
-        annotate(42, &RepoSlug::new("o", "r"), DIFF, None, &[])
+        annotate(42, &RepoSlug::new("o", "r"), DIFF, &[])
     }
 
     /// Insert `extra` lines after the line of the seed that equals `after`.
@@ -402,32 +422,50 @@ diff --git a/f b/f
             user: Some(gitea_model::User { login: "bob".into(), ..Default::default() }),
             ..Default::default()
         };
-        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, None, &[existing]);
+        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, &[existing]);
         assert!(seed.contains("+new line\n### bob: already said\n### twice\n"), "{seed}");
         assert!(seed.starts_with("# Reviewing o/r#42\n"), "{seed}");
         assert_eq!(parse(DIFF, &seed, &seed).unwrap(), []);
     }
 
-    /// Bug this prevents: a comment made on an earlier commit shown under the line with its old
-    /// number in today's diff, where that line is now something else. Only comments on the
-    /// diff's own head are shown under lines; the others are listed apart, as outdated, above
-    /// the diff, and both are skipped on parse.
+    /// Bug this prevents: comments placed by `commit_id == head`, which Gitea never meant:
+    /// its `commit_id` is the commit that last changed the commented line (`git blame`), so a
+    /// comment on a line an earlier commit wrote was listed as outdated, and one whose line had
+    /// since changed was shown under whatever that line number holds now. As Gitea's own
+    /// invalidation does, a comment stays on its line while that line (its `position`, new side,
+    /// or `original_position`, old side) is in today's diff and reads as it did (the last line
+    /// of the comment's `diff_hunk`); any other is listed apart as outdated, never dropped.
     #[test]
-    fn comments_on_an_earlier_commit_are_listed_apart_as_outdated() {
-        let comment = |body: &str, commit: &str| gitea_model::PullReviewComment {
-            path: "src/a.rs".into(),
-            position: 11,
-            body: body.into(),
-            commit_id: commit.into(),
-            user: Some(gitea_model::User { login: "bob".into(), ..Default::default() }),
-            ..Default::default()
+    fn comments_are_placed_while_their_line_reads_as_it_did() {
+        let comment = |body: &str, path: &str, position: u64, hunk_end: &str| {
+            gitea_model::PullReviewComment {
+                path: path.into(),
+                position,
+                body: body.into(),
+                // The blamed commit, never today's head: placement does not depend on it.
+                commit_id: "blamed0".into(),
+                diff_hunk: format!("@@ -10,2 +10,2 @@\n keep one\n{hunk_end}"),
+                user: Some(gitea_model::User { login: "bob".into(), ..Default::default() }),
+                ..Default::default()
+            }
         };
-        let existing = [comment("current", "head1"), comment("stale", "old0")];
-        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, Some("head1"), &existing);
+        let existing = [
+            comment("current", "src/a.rs", 11, "+new line"),
+            comment("stale", "src/a.rs", 11, "+what it said before"),
+            comment("moved away", "src/a.rs", 99, "+new line"),
+            comment("other file", "src/b.rs", 11, "+new line"),
+        ];
+        let seed = annotate(42, &RepoSlug::new("o", "r"), DIFF, &existing);
         assert!(seed.contains("+new line\n### bob: current\n"), "{seed}");
-        assert!(!seed.contains("+new line\n### bob: stale"), "{seed}");
-        let outdated = seed.find("### bob (outdated, src/a.rs:11): stale").expect("listed");
-        assert!(outdated < seed.find("diff --git").unwrap(), "above the diff: {seed}");
+        let diff_at = seed.find("diff --git").unwrap();
+        for (said, at) in
+            [("stale", "src/a.rs:11"), ("moved away", "src/a.rs:99"), ("other file", "src/b.rs:11")]
+        {
+            let listed = seed
+                .find(&format!("### bob (outdated, {at}): {said}"))
+                .unwrap_or_else(|| panic!("{said} listed as outdated: {seed}"));
+            assert!(listed < diff_at, "above the diff: {seed}");
+        }
         assert_eq!(parse(DIFF, &seed, &seed).unwrap(), []);
     }
 
