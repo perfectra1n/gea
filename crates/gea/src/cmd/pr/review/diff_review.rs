@@ -49,6 +49,9 @@ pub enum Mangled {
     Unanchored { line: usize },
     /// A `###` line that is not one of the comments already on the pull request gea showed.
     Stray { line: usize },
+    /// A blank line typed near a blank line of the diff, with a comment between them: which of
+    /// the two is the diff's, and so which line the comment is on, cannot be told.
+    Ambiguous { line: usize },
 }
 
 impl fmt::Display for Mangled {
@@ -66,6 +69,12 @@ impl fmt::Display for Mangled {
                 f,
                 "the comment on line {line} is not under a line of a file's changes (a +, - or \
                  context line)"
+            ),
+            Self::Ambiguous { line } => write!(
+                f,
+                "line {line} is a blank line you added beside a blank line of the diff, with a \
+                 comment between them, so which line the comment is on cannot be told; remove \
+                 the blank line you added"
             ),
             Self::Stray { line } => write!(
                 f,
@@ -257,6 +266,8 @@ pub fn parse(diff: &str, shown: &str, edited: &str) -> Result<Vec<LineComment>, 
     let mut out = Vec::new();
     // The comment being written: its anchor and its lines so far.
     let mut open: Option<(Anchor, Vec<String>)> = None;
+    // Whether a comment was written since the last diff line was matched.
+    let mut commented = false;
     let mut last = 0;
     for (i, line) in edited.lines().enumerate() {
         let n = i + 1;
@@ -281,13 +292,27 @@ pub fn parse(diff: &str, shown: &str, edited: &str) -> Result<Vec<LineComment>, 
                 Some((_, lines)) => lines.push(text),
                 None => open = Some((anchor.clone(), vec![text])),
             }
+            commented = true;
             continue;
         }
         close(&mut open, &mut out);
         match want.get(next) {
-            Some(expected) if expected.text.trim_end() == line.trim_end() => next += 1,
-            // A blank line typed between a comment and the diff is neither: skipped.
-            Some(_) if line.trim().is_empty() => {}
+            // A blank line where the diff has a blank line (an editor trimmed its space) is that
+            // diff line, never one of the user's.
+            Some(expected) if expected.text.trim_end() == line.trim_end() => {
+                next += 1;
+                commented = false;
+            }
+            // A blank line typed between a comment and the diff is neither: skipped. Unless the
+            // diff line before is blank too and a comment came between: either blank line may
+            // be the diff's, which puts the comment on one line or the other, and gea does not
+            // guess.
+            Some(_) if line.trim().is_empty() => {
+                let after_blank = next > 0 && want[next - 1].text.trim().is_empty();
+                if after_blank && commented {
+                    return Err(Mangled::Ambiguous { line: n });
+                }
+            }
             // Blank lines an editor leaves after the end are not a change.
             None if line.trim().is_empty() => {}
             _ => return Err(Mangled::Changed { line: n }),
@@ -426,6 +451,60 @@ diff --git a/f b/f
         assert_eq!(
             parse(DIFF, &seed(), &edited).unwrap(),
             [c("src/a.rs", 11, Side::Old, "on the old line")]
+        );
+    }
+
+    /// A removed line, a blank context line, an added line.
+    const BLANK_CONTEXT: &str = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,2 @@
+-old
+ 
++new
+";
+
+    /// The seed of [`BLANK_CONTEXT`] with its diff lines from `-old` on replaced by `lines`.
+    fn blank_context(lines: &[&str]) -> String {
+        let seed = annotate(1, &RepoSlug::new("o", "r"), BLANK_CONTEXT, &[]);
+        let head = &seed[..seed.find("-old\n").unwrap()];
+        format!("{head}{}\n", lines.join("\n"))
+    }
+
+    /// Bug this prevents: a blank line typed beside a blank context line, with a comment between
+    /// them, read as the user's own, so the comment silently landed on one line when it may have
+    /// been meant for the other. A typed blank line where the diff has one is that diff line;
+    /// when a comment sits between two blank lines and either may be the diff's, it is refused.
+    #[test]
+    fn a_blank_line_beside_a_blank_diff_line_is_the_diffs_or_refused() {
+        let parsed = |lines: &[&str]| {
+            parse(
+                BLANK_CONTEXT,
+                &annotate(1, &RepoSlug::new("o", "r"), BLANK_CONTEXT, &[]),
+                &blank_context(lines),
+            )
+        };
+        // The context line, its space trimmed by the editor: it is the diff's.
+        assert_eq!(
+            parsed(&["-old", "# on old", "", "+new"]).unwrap(),
+            [c("a.txt", 1, Side::Old, "on old")]
+        );
+        assert_eq!(
+            parsed(&["-old", "", "# on the context", "+new"]).unwrap(),
+            [c("a.txt", 1, Side::New, "on the context")]
+        );
+        // A blank line added before or after both, with no comment between them: no doubt.
+        assert_eq!(
+            parsed(&["-old", "# on old", "", "", "+new"]).unwrap(),
+            [c("a.txt", 1, Side::Old, "on old")]
+        );
+        // `-old`, a blank, a comment, a blank: the comment is on `-old` or on the context line.
+        assert_eq!(
+            parsed(&["-old", "", "# which?", "", "+new"]),
+            Err(Mangled::Ambiguous {
+                line: blank_context(&["-old", "", "# which?", ""]).lines().count()
+            })
         );
     }
 
