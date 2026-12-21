@@ -265,11 +265,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let created = if args.agit {
         agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
     } else {
-        classic(rt, &api, args, &slug, &base, &draft).await
+        classic(rt, &api, args, &slug, &base, &draft).await.map(|pr| (pr, None))
     };
 
-    let pr = match created {
-        Ok(pr) => pr,
+    let (pr, pushed_as) = match created {
+        Ok(made) => made,
         Err(e) => {
             if let Some(path) = &recovery {
                 support::warn(&format!(
@@ -290,7 +290,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         // AGit carries only the title and description, and the rest have to be applied to it
         // afterwards, as the caller who opened it.
         let identity = support::Identity::of(globals);
-        support::note(rt.term(), &agit_leftovers(rt.host(), &slug, pr.number, &identity));
+        let n = known_number(&pr, pushed_as);
+        support::note(rt.term(), &agit_leftovers(rt.host(), &slug, n, &identity));
     }
 
     let carried = follow_ups::carried(rt, globals, &slug);
@@ -685,16 +686,24 @@ async fn finish(
 
 // ------------------------------------------------------------------------------------------ AGit
 
-/// The note for flags an AGit push cannot carry, once the push made pull request `n`: what to
-/// run to apply them.
+/// The number of the pull request an AGit push made: the one read back, else the one the
+/// server's reply to the push named. `None` when neither is known: a pull request that could not
+/// be read back is a default one, numbered 0, which names nothing.
+fn known_number(pr: &PullRequest, pushed_as: Option<IssueIndex>) -> Option<IssueIndex> {
+    Some(pr.number).filter(|n| n.get() > 0).or(pushed_as)
+}
+
+/// The note for flags an AGit push cannot carry, once the push made pull request `n` (`NUMBER`
+/// when its number is not known): what to run to apply them.
 fn agit_leftovers(
     host: &gitea_core::config::HostKey,
     slug: &RepoSlug,
-    n: IssueIndex,
+    n: Option<IssueIndex>,
     identity: &support::Identity,
 ) -> String {
+    let number = n.map_or_else(|| "NUMBER".to_owned(), |n| n.to_string());
     let edit = identity.on(gitea_core::error::render::command_with(
-        &format!("pr edit {n}"),
+        &format!("pr edit {number}"),
         &[],
         Some(&host.to_string()),
         Some(slug),
@@ -713,7 +722,7 @@ async fn agit(
     base: &str,
     draft: &Draft,
     remote: Option<&str>,
-) -> Result<PullRequest> {
+) -> Result<(PullRequest, Option<IssueIndex>)> {
     let topic = topic_for(rt, args)?;
     let remote = remote.ok_or_else(|| {
         usage(format!(
@@ -758,13 +767,15 @@ async fn agit(
     // successfully. That was fixed in the decoder, and the same shape reappeared one call
     // further out, where every other possible error reaches it too. Fixing the decoder fixed one
     // error; this fixes the position.
-    match locate(api, slug, outcome.pull_index, base, &topic).await {
-        Ok(Some(pr)) => Ok(pr),
+    // The number the server's reply named, for whoever needs it when the read-back fails.
+    let pushed_as = outcome.pull_index.filter(|n| *n > 0).map(IssueIndex::new);
+    let pr = match locate(api, slug, outcome.pull_index, base, &topic).await {
+        Ok(Some(pr)) => pr,
         // The push succeeded, so the pull request exists; we just could not identify which one.
         // Reporting that honestly beats failing a command that did what it was asked.
         Ok(None) => {
             support::warn("pushed; could not identify the pull request the server created");
-            Ok(PullRequest::default())
+            PullRequest::default()
         }
         // Distinct from the case above and worth its own words: there we could not work out
         // WHICH pull request, here we know which and could not read it. Neither fails.
@@ -777,9 +788,10 @@ async fn agit(
                     "push succeeded and the pull request exists, but fetching it failed. No result on stdout: {e}"
                 ),
             });
-            Ok(PullRequest::default())
+            PullRequest::default()
         }
-    }
+    };
+    Ok((pr, pushed_as))
 }
 
 /// An argv rendered for a human to read, which is all `--debug` needs.
@@ -1035,12 +1047,29 @@ mod tests {
     }
 
     /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
+    /// Bug this prevents: `pr edit 0` printed after an AGit push whose pull request could not be
+    /// read back (a default one, numbered 0). The number the push's reply named is used, and
+    /// with neither known the note says `NUMBER`.
+    #[test]
+    fn the_agit_note_never_names_pull_request_zero() {
+        let read = |n: i64| PullRequest { number: n.into(), ..PullRequest::default() };
+        assert_eq!(super::known_number(&read(12), Some(7.into())), Some(12.into()));
+        assert_eq!(super::known_number(&read(0), Some(7.into())), Some(7.into()));
+        assert_eq!(super::known_number(&read(0), None), None);
+        let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
+        let identity = crate::cmd::support::Identity::default();
+        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"), None, &identity);
+        assert!(said.contains("`gea pr edit NUMBER --host forge.test -R o/r`"), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
     #[test]
     fn agit_leftovers_say_a_command_that_pastes() {
         let host = gitea_core::config::HostKey::parse("forge.test").unwrap();
         let globals = GlobalOpts { login: Some("ops".into()), ..GlobalOpts::default() };
         let identity = crate::cmd::support::Identity::of(&globals);
-        let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"), 12.into(), &identity);
+        let said =
+            super::agit_leftovers(&host, &RepoSlug::new("o", "r"), Some(12.into()), &identity);
         // As the caller who opened it, the pull request's author, and by the number the push
         // gave it: said only once the pull request exists.
         assert!(said.contains("`gea pr edit 12 --host forge.test -R o/r --login ops`"), "{said}");
