@@ -21,9 +21,12 @@
 //! repository with 300 issues prints 50 issues and exits 0. No one notices until a script that
 //! was supposed to close stale issues quietly stops after the first fifty.
 //!
-//! The fix is rule (c) below: compare against the **observed first-page size**, never the
-//! requested limit. If page 1 came back with 50 items, then 50 is this endpoint's page size,
-//! and only a page with fewer than 50 can be the last one.
+//! The fix is rule (c) below: a short page ends the walk only when the server has **shown** that
+//! it honours the page size sent. If page 1 came back with exactly the `limit` asked for, that is
+//! this endpoint's page size, and only a page with fewer can be the last one. If it came back
+//! shorter, the server pages some other way: it clamped the size, it ignores `limit` and uses
+//! its own (a wiki page's revisions), or it filters a page after cutting it. Then no short page
+//! proves anything, and the walk reads on to `x-total-count` or to an empty page.
 //!
 //! # The algorithm
 //!
@@ -33,7 +36,8 @@
 //! terminate when ANY of:
 //!   a. a Link header WAS present but has no rel="next"                (authoritative)
 //!   b. returned == 0                                                  (always safe)
-//!   c. no Link header at all AND returned < OBSERVED first-page size
+//!   c. no Link header, no x-total-count, page 1 held exactly the limit sent,
+//!      AND returned < that limit
 //!   d. total_count known AND cumulative >= total_count
 //!   e. cumulative >= the user's --limit N
 //! follow Link rel="next" verbatim when present; else increment `page`
@@ -204,7 +208,8 @@ pub enum StopReason {
     LinkExhausted,
     /// Rule (b): the page was empty.
     EmptyPage,
-    /// Rule (c): no `Link` header, and this page was shorter than the observed first page.
+    /// Rule (c): no `Link` header and no `x-total-count`, and this page was shorter than the page
+    /// size the first page showed the server honours.
     ShortPageWithoutLink,
     /// Rule (d): `x-total-count` says we have them all.
     TotalReached,
@@ -218,7 +223,7 @@ impl fmt::Display for StopReason {
             StopReason::LinkExhausted => "the Link header offered no next page",
             StopReason::EmptyPage => "the page was empty",
             StopReason::ShortPageWithoutLink => {
-                "no Link header, and the page was shorter than the first page"
+                "no Link header or total, and the page was shorter than the honoured page size"
             }
             StopReason::TotalReached => "x-total-count was reached",
             StopReason::UserLimit => "the requested limit was reached",
@@ -296,11 +301,21 @@ pub struct Paginator {
     /// and an intent counter left at 1 would re-request a page already yielded. Duplicated items
     /// with a successful exit code is the same class of bug as losing them.
     pub pages_seen: u32,
+    /// The per-page `limit` sent with every page ([`effective_limit`]), when one was. Rule (c)
+    /// trusts a short page only once page 1 showed the server honoured it.
+    pub page_size: Option<usize>,
 }
 
 impl Paginator {
     pub fn new(user_limit: Option<usize>) -> Self {
         Self { user_limit, ..Self::default() }
+    }
+
+    /// The per-page `limit` this walk sends, when it sends one. See [`Paginator::page_size`].
+    #[must_use]
+    pub fn with_page_size(mut self, page_size: Option<usize>) -> Self {
+        self.page_size = page_size;
+        self
     }
 
     /// How many items of a freshly-fetched page to keep, honouring `--limit`.
@@ -353,10 +368,16 @@ impl Paginator {
         if self.total_count.is_some_and(|t| self.cumulative as u64 >= t) {
             return Ok(Next::Stop(StopReason::TotalReached));
         }
-        // (c) No Link header at all. Compare against the OBSERVED first-page size — never the
-        //     limit we requested, because the server silently clamps that to
-        //     max_response_items and a clamped page would look like the last one.
-        if !info.links.present && observed_first.is_some_and(|first| info.returned < first) {
+        // (c) No Link header and no total: a short page ends the walk only once page 1 showed
+        //     the server honours the size sent. A clamped size, a route that ignores `limit`,
+        //     or one that filters a page after cutting it all return short pages that are not
+        //     the last, and the walk reads on to an empty page instead. A known total is
+        //     better evidence than any page's length, so (d) alone decides while it is unmet.
+        let honoured = self.page_size.filter(|&size| observed_first == Some(size));
+        if !info.links.present
+            && self.total_count.is_none()
+            && honoured.is_some_and(|size| info.returned < size)
+        {
             return Ok(Next::Stop(StopReason::ShortPageWithoutLink));
         }
 
@@ -499,8 +520,8 @@ mod tests {
     }
 
     #[test]
-    fn rule_c_compares_against_the_observed_first_page_size() {
-        let mut p = Paginator::new(None);
+    fn rule_c_ends_on_a_page_shorter_than_the_honoured_page_size() {
+        let mut p = Paginator::new(None).with_page_size(Some(50));
         assert_eq!(p.advance(&info(50, None, None)).unwrap(), Next::Page(2));
         // A second full page keeps going...
         assert_eq!(p.advance(&info(50, None, None)).unwrap(), Next::Page(3));
@@ -510,6 +531,43 @@ mod tests {
             Next::Stop(StopReason::ShortPageWithoutLink)
         );
         assert_eq!(p.cumulative, 117);
+    }
+
+    /// Bug this prevents: a short page ending a walk that `x-total-count` says is not over. An
+    /// endpoint that serves pages of its own size, or drops items from a page after counting
+    /// it, returns a short page that is not the last; the instance's own count is the better
+    /// evidence, and only an empty page overrules it.
+    #[test]
+    fn rule_c_never_overrules_a_total_still_unreached() {
+        let mut p = Paginator::new(None).with_page_size(Some(50));
+        assert_eq!(p.advance(&info(50, None, Some(120))).unwrap(), Next::Page(2));
+        assert_eq!(p.advance(&info(40, None, Some(120))).unwrap(), Next::Page(3));
+        assert_eq!(
+            p.advance(&info(30, None, Some(120))).unwrap(),
+            Next::Stop(StopReason::TotalReached)
+        );
+        assert_eq!(p.cumulative, 120);
+    }
+
+    /// Bug this prevents: a short page taken as the last when the server never honoured the
+    /// page size asked for. A first page shorter than the `limit` sent says the server pages
+    /// some other way (it ignores `limit`, or filters each page after cutting it), so a later
+    /// short page proves nothing; only an empty page ends that walk.
+    #[test]
+    fn rule_c_needs_the_page_size_to_have_been_honoured() {
+        let mut p = Paginator::new(None).with_page_size(Some(50));
+        for (n, returned) in [45, 50, 44, 50, 10].into_iter().enumerate() {
+            let page = u32::try_from(n).unwrap() + 2;
+            assert_eq!(p.advance(&info(returned, None, None)).unwrap(), Next::Page(page));
+        }
+        assert_eq!(p.advance(&info(0, None, None)).unwrap(), Next::Stop(StopReason::EmptyPage));
+        assert_eq!(p.cumulative, 199);
+
+        // With no page size sent, the server chose one, and nothing says it is the first page's.
+        let mut p = Paginator::new(None);
+        assert_eq!(p.advance(&info(30, None, None)).unwrap(), Next::Page(2));
+        assert_eq!(p.advance(&info(20, None, None)).unwrap(), Next::Page(3));
+        assert_eq!(p.advance(&info(0, None, None)).unwrap(), Next::Stop(StopReason::EmptyPage));
     }
 
     #[test]
@@ -603,7 +661,7 @@ mod tests {
     /// number `MAX_PAGES` terminates normally instead of being reported as a runaway.
     #[test]
     fn rule_f_does_not_fire_when_another_rule_would_have_stopped_us_anyway() {
-        let mut p = Paginator::new(None);
+        let mut p = Paginator::new(None).with_page_size(Some(50));
         for _ in 1..MAX_PAGES {
             p.advance(&info(50, None, None)).unwrap();
         }
@@ -719,8 +777,8 @@ mod tests {
         /// list --limit 100` would silently lose everything past item 50, and a cleanup script
         /// built on it would silently stop working.
         ///
-        /// Rule (c) compares against the *observed* first-page size instead, so 50 is recognised as
-        /// this endpoint's page size and iteration continues until a genuinely short page arrives.
+        /// The walk sends the clamped size (`/settings/api` says 50), page 1 shows the server
+        /// honours it, and rule (c) ends the walk only on a page shorter than that.
         #[tokio::test]
         async fn a_server_that_clamps_100_to_50_still_yields_every_item() {
             let t = instance_with_120_issues_and_no_link_header();
@@ -993,7 +1051,7 @@ mod tests {
         /// `max_response_items` is 3 rather than 50 only so the test costs 30,000 items instead
         /// of half a million; nothing about the shape depends on the number. The page is full by
         /// the instance's own declared maximum, which is what makes rule (c) inapplicable — the
-        /// observed first-page size is 3 and every later page is also 3.
+        /// honoured page size is 3 and every later page is also 3.
         ///
         /// # How this fails when rule (f) regresses
         ///

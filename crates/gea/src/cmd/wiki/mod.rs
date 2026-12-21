@@ -22,6 +22,8 @@
 
 pub(crate) mod markdown;
 
+use std::ops::ControlFlow;
+
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::context::RepoContext;
@@ -198,7 +200,7 @@ pub struct RevisionsArgs {
     #[arg(value_name = "PAGE")]
     pub page: String,
 
-    /// Which page of history (1-based)
+    /// The page of history to start from (1-based), in the wiki's own page size
     #[arg(long, value_name = "N", default_value = "1")]
     pub page_number: i32,
 }
@@ -510,21 +512,45 @@ async fn revisions(
     args: &RevisionsArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let query =
-        gitea_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(args.page_number);
-    let list = api
-        .repo()
-        .get_wiki_page_revisions(&slug.owner, &slug.name, &wire_name(&args.page), &query)
-        .await
-        .map_err(|e| explain(e, slug, Some(&args.page)))?;
+    // The route ignores `limit` and serves the history in pages of its own size (Gitea's
+    // `[git] COMMITS_RANGE_SIZE`), so a page shorter than any size asked for says nothing about
+    // whether it was the last. The walk ends on an empty page, once the history's `count`
+    // commits were read, or when the window is full; never on a short page.
+    let window = support::Window::new(None, globals);
+    let reach = window.reach();
+    let start = args.page_number.max(1);
+    let mut count = None;
+    let mut commits: Vec<gitea_model::WikiCommit> = Vec::new();
+    support::envelope(
+        None,
+        async |page| {
+            let query = gitea_client::query::RepoGetWikiPageRevisionsQuery::default()
+                .with_page(start.saturating_add(page - 1));
+            let list = api
+                .repo()
+                .get_wiki_page_revisions(&slug.owner, &slug.name, &wire_name(&args.page), &query)
+                .await
+                .map_err(|e| explain(e, slug, Some(&args.page)))?;
+            count = Some(list.count);
+            // `count` is the whole history's, so it ends a walk that starts at its beginning;
+            // one that starts further in reads on to the empty page.
+            let total = if start == 1 { list.count } else { i64::MAX };
+            Ok((list.commits, total))
+        },
+        |got| {
+            commits.extend(got);
+            if commits.len() >= reach { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        },
+    )
+    .await?;
+    window.apply_vec(&mut commits);
 
-    let take = support::Window::new(None, globals).cap();
-    let commits: Vec<_> = list.commits.iter().take(take).cloned().collect();
     // The wiki's own `count`, so this is one of the few tables that can honestly say "N of M"
     // rather than only counting what it printed.
-    let shown = Shown::counted("revisions").total(u64::try_from(list.count).ok()).when_empty(
-        format!("No revisions on page {} of {}'s history", args.page_number, args.page),
-    );
+    let shown =
+        Shown::counted("revisions").total(count.and_then(|c| u64::try_from(c).ok())).when_empty(
+            format!("No revisions on page {} of {}'s history", args.page_number, args.page),
+        );
     emit.list(&commits, shown, |t| fill_revisions(t, &commits))
 }
 
@@ -791,6 +817,58 @@ mod tests {
         );
     }
 
+    /// The wiki's history as Gitea serves it: `per_page` commits a page whatever `limit` asks
+    /// for (the route ignores it), with the history's size in both `count` and
+    /// `x-total-count`, and no `Link` header.
+    fn history(total: usize, per_page: usize) -> Arc<FakeTransport> {
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            move |call| {
+                let page: usize =
+                    call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let from = (page - 1) * per_page;
+                let commits: Vec<String> = (from..total.min(from + per_page))
+                    .map(|n| format!(r#"{{"sha":"{n:040x}","message":"edit {n}"}}"#))
+                    .collect();
+                Canned::json(
+                    200,
+                    format!(r#"{{"commits":[{}],"count":{total}}}"#, commits.join(",")),
+                )
+                .with_header("x-total-count", total.to_string())
+            },
+        );
+        Arc::new(fake)
+    }
+
+    fn revisions_listed(argv: &[&str], fake: &Arc<FakeTransport>) -> usize {
+        let (result, out) = crate::cmd::support::testing::run_captured(
+            argv,
+            Arc::clone(fake),
+            crate::cmd::support::testing::checkout,
+        );
+        result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        let listed: serde_json::Value = serde_json::from_str(&out).expect("a JSON array");
+        listed.as_array().map_or(0, Vec::len)
+    }
+
+    /// Bug this prevents: `wiki revisions` reading one page of a history the route serves 50
+    /// commits at a time whatever `limit` says, so `--limit 120` and `--paginate` listed the first 50
+    /// and exited 0. The pages are walked until the window is full or the history ends.
+    #[test]
+    fn revisions_are_read_past_the_routes_own_page_size() {
+        let fake = history(120, 50);
+        let base = ["wiki", "revisions", "Home", "--json", "sha"];
+        let with = |extra: &[&'static str]| [&base[..], extra].concat();
+        assert_eq!(revisions_listed(&with(&["--limit", "120"]), &fake), 120);
+        assert_eq!(revisions_listed(&with(&["--limit", "70"]), &fake), 70);
+        assert_eq!(revisions_listed(&with(&["--paginate"]), &fake), 120);
+        assert_eq!(revisions_listed(&base, &fake), 30, "the default limit still applies");
+        // `--page-number` still starts where it says: the third page holds the last 20.
+        assert_eq!(revisions_listed(&with(&["--page-number", "3", "--paginate"]), &fake), 20);
+    }
+
     #[test]
     fn the_revisions_table_says_n_of_m_because_the_wiki_reports_a_total() {
         let commits: Vec<gitea_model::WikiCommit> = serde_json::from_str(
@@ -968,12 +1046,11 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/them/empty/wiki/pages", t::one_page("[]"));
         let fake =
             t::on(fake, "GET", "/api/v1/repos/them/proj/wiki/page/Home", Canned::json(200, page()));
-        let fake = t::on(
-            fake,
-            "GET",
-            "/api/v1/repos/them/proj/wiki/revisions/Home",
-            Canned::json(200, REVISIONS),
-        );
+        // The history's first page, and nothing after it: the walk reads on to an empty page
+        // when the commits listed fall short of `count`.
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/them/proj/wiki/revisions/Home", |call| {
+            t::numbered(call, REVISIONS, r#"{"count":5,"commits":[]}"#)
+        });
         let fake = t::on(
             fake,
             "GET",

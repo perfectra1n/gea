@@ -43,7 +43,8 @@ pub async fn walk(client: &Client, base: &Request, limit: Option<usize>) -> Resu
         paginate::effective_limit(None, caps.as_deref())
     };
 
-    let mut paginator = Paginator::new(limit);
+    let mut paginator =
+        Paginator::new(limit).with_page_size(per_page.and_then(|n| usize::try_from(n).ok()));
     let mut pages = Vec::new();
     let mut items = 0usize;
     let mut page = 1u32;
@@ -109,8 +110,9 @@ mod tests {
     /// The highest-consequence silent bug in the tool, at layer 1: Gitea clamps the requested
     /// `limit` to `max_response_items`, so a page shorter than what we asked for is **not**
     /// evidence that it is the last page. Terminating on that would drop everything past the
-    /// clamp. Here the server clamps 100 to 50 across three pages and we must see all 120
-    /// items.
+    /// clamp. Here the server pages by 50 across three pages and we must see all 120 items;
+    /// with no `Link`, no total and no page size of ours it honoured, the walk ends on the
+    /// empty page after the short one.
     #[tokio::test]
     async fn a_server_that_clamps_the_page_size_does_not_truncate_the_walk() {
         let t = Arc::new(
@@ -122,6 +124,7 @@ mod tests {
                         Canned::json(200, page_of(50, 0)),
                         Canned::json(200, page_of(50, 50)),
                         Canned::json(200, page_of(20, 100)),
+                        Canned::json(200, "[]"),
                     ],
                 )
                 .fallback(Canned::json(404, r#"{"message":"no"}"#)),
@@ -133,8 +136,8 @@ mod tests {
 
         let out = walk(&client, &Request::get("/repos/o/r/issues"), None).await.unwrap();
         assert_eq!(out.items, 120, "items past the clamp were dropped");
-        assert_eq!(out.pages.len(), 3, "page boundaries must survive for --slurp");
-        assert_eq!(out.stopped, StopReason::ShortPageWithoutLink);
+        assert_eq!(out.pages.len(), 4, "page boundaries must survive for --slurp");
+        assert_eq!(out.stopped, StopReason::EmptyPage);
         assert_eq!(flatten(out.pages).as_array().map(Vec::len), Some(120));
     }
 

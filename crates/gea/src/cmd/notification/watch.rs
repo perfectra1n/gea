@@ -477,7 +477,8 @@ mod tests {
         let want: Vec<i64> = (16..=45).chain(1..=45).collect();
         assert_eq!(ids, want);
         // The first poll stopped once it had 31 (one past the cap): four pages of ten, not all
-        // five. The second walked every page that holds a thread.
+        // five. The second walked every page that holds a thread, and the empty one after: the
+        // server cut a `limit` of 50 to 10, so its short fifth page does not prove it the last.
         let pages = |with_since: bool| {
             t::calls(&fake, "GET", "/api/v1/notifications")
                 .iter()
@@ -485,7 +486,7 @@ mod tests {
                 .count()
         };
         assert_eq!(pages(false), 4);
-        assert_eq!(pages(true), 5);
+        assert_eq!(pages(true), 6);
     }
 
     /// A script that forgot `--timeout` must not hang a CI job, and nor must a watch saving to
