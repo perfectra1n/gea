@@ -451,7 +451,8 @@ fn fill(git: &dyn GitCtx, mode: Fill, range: &str) -> Result<Filled> {
         records.iter().filter(|m| !m.subject.is_empty()).collect();
     let commits = with_subject.len();
     let one = match mode {
-        Fill::First => Some(records.first().ok_or_else(|| empty_range(range))?),
+        // The first commit with a subject: an empty-message commit has no title to give.
+        Fill::First => Some(*with_subject.first().ok_or_else(|| empty_range(range))?),
         _ if commits == 1 => Some(with_subject[0]),
         _ => None,
     };
@@ -1080,6 +1081,17 @@ mod tests {
         let filled = fill(&git, fill_args(&[]).fill_mode().unwrap(), "base..HEAD").unwrap();
         assert_eq!(filled.commits, 1);
         assert_eq!((filled.draft.title.as_str(), filled.draft.body.as_str()), ("fix: real", "why"));
+    }
+
+    /// `--fill-first` takes the first commit with a subject: an empty-message commit has no
+    /// title to give. With none that has one, there is nothing to fill from.
+    #[test]
+    fn fill_first_skips_a_commit_with_no_subject() {
+        let git = FakeGit::repo().with_log("base..HEAD", &[("", ""), ("fix: real", "why")]);
+        let filled = fill(&git, Fill::First, "base..HEAD").unwrap();
+        assert_eq!((filled.draft.title.as_str(), filled.draft.body.as_str()), ("fix: real", "why"));
+        let empty = FakeGit::repo().with_log("base..HEAD", &[("", "")]);
+        assert!(fill(&empty, Fill::First, "base..HEAD").is_err(), "nothing to fill from");
     }
 
     #[test]
