@@ -506,32 +506,12 @@ struct BaseBranch<'a> {
 /// Gitea 28 says so: a 400 "commit not found in base branch", which gea would otherwise report as
 /// a rejected field. Up to 1.26 it answers a 409 whose body is `{}` — its handler encodes the
 /// bare Go error ("Wrong commit ID") as JSON, which has no fields — so that diagnosis is
-/// inferred, and said to be. The commit is a value the user typed, so it is a usage error, exit
-/// 2, like an id that is not a commit at all ([`full_commit`]).
+/// inferred, said to be, and attached as a hint to the conflict, which keeps its exit code. Only
+/// the stated 400 becomes a usage error, exit 2, like an id that is not a commit at all
+/// ([`full_commit`]).
 fn explain_manual_refusal(err: Error, commit: &CommitSha, base: &BaseBranch<'_>) -> Error {
     let name = if base.name.is_empty() { "BASE" } else { base.name };
     let slug = base.slug;
-    let cause = match (err.ctx.status, err.kind()) {
-        // The classifier relays a body with no message as it came: `{}`.
-        (Some(409), ErrorKind::Conflict { server_message })
-            if matches!(server_message.trim(), "" | "{}") =>
-        {
-            format!(
-                "{slug} refused to record the manual merge (HTTP 409, with no reason given). \
-                 The likely cause is that --commit {commit} is not on {name}, the base branch: \
-                 Gitea answers that so"
-            )
-        }
-        (Some(400), ErrorKind::Validation { server_message: Some(m), .. })
-            if m.contains("not found in base branch") =>
-        {
-            format!(
-                "--commit {commit} is not on {name}, the base branch in {slug} (HTTP 400: {})",
-                m.trim()
-            )
-        }
-        _ => return err,
-    };
     let fix = match base.remote {
         Some(remote) => format!(
             "push the merge to {name} first, or pass the commit that did reach it (`{}`)",
@@ -539,9 +519,37 @@ fn explain_manual_refusal(err: Error, commit: &CommitSha, base: &BaseBranch<'_>)
         ),
         None => format!("push the merge to {name} first, or pass the commit that did reach it"),
     };
-    support::usage(format!(
-        "{cause}. A manual merge is recorded only by a commit the base branch already holds: {fix}"
-    ))
+    let rule = "a manual merge is recorded only by a commit the base branch already holds";
+    match (err.ctx.status, err.kind()) {
+        // The classifier relays a body with no message as it came: `{}`. A guess at the cause,
+        // so the conflict stays what it was, exit code included, with the guess as its hint.
+        (Some(409), ErrorKind::Conflict { server_message })
+            if matches!(server_message.trim(), "" | "{}") =>
+        {
+            err.with_hint(format!(
+                "{slug} gave no reason (HTTP 409). The likely cause is that --commit {commit} is \
+                 not on {name}, the base branch: {rule}. {}",
+                capitalised(&fix)
+            ))
+        }
+        // Stated by the server: the commit the user typed is the fault, a usage error.
+        (Some(400), ErrorKind::Validation { server_message: Some(m), .. })
+            if m.contains("not found in base branch") =>
+        {
+            support::usage(format!(
+                "--commit {commit} is not on {name}, the base branch in {slug} (HTTP 400: {}). \
+                 A manual merge is recorded only by a commit the base branch already holds: {fix}",
+                m.trim()
+            ))
+        }
+        _ => err,
+    }
+}
+
+/// `s` with its first letter in upper case.
+fn capitalised(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// `DELETE /repos/{owner}/{repo}/pulls/{index}/merge`.
@@ -908,11 +916,18 @@ mod tests {
     /// how to find the right one.
     #[tokio::test]
     async fn a_manual_merge_by_a_commit_off_the_base_branch_says_so() {
-        for canned in [
-            Canned::json(409, "{}"),
-            Canned::json(
-                400,
-                r#"{"message":"commit not found in base branch","url":"https://x/api/swagger"}"#,
+        // An empty 409 is a guess at the cause, so it keeps the conflict's own exit code; the
+        // 400 states it, and the commit the user typed is the fault: a usage error, exit 2.
+        let conflict =
+            gitea_core::Error::new(ErrorKind::Conflict { server_message: String::new() });
+        for (canned, exit) in [
+            (Canned::json(409, "{}"), conflict.exit_code()),
+            (
+                Canned::json(
+                    400,
+                    r#"{"message":"commit not found in base branch","url":"https://x/api/swagger"}"#,
+                ),
+                2,
             ),
         ] {
             let err = manual_refusal(canned).await;
@@ -920,8 +935,9 @@ mod tests {
                 gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
             assert!(rendered.contains(&format!("{SHA} is not on main")), "{rendered}");
             assert!(rendered.contains("git rev-parse upstream/main"), "{rendered}");
-            assert_eq!(err.exit_code(), 2, "{rendered}");
+            assert_eq!(err.exit_code(), exit, "{rendered}");
         }
+        assert_ne!(conflict.exit_code(), 2, "the two cases are told apart");
     }
 
     /// An empty 409 says nothing, so the diagnosis is offered as the likely one, with the
@@ -967,7 +983,7 @@ mod tests {
         );
         assert!(!said.contains("rev-parse"), "{said}");
         assert!(!said.contains("origin/"), "{said}");
-        assert!(said.contains("push the merge to main first"), "{said}");
+        assert!(said.contains("Push the merge to main first"), "{said}");
     }
 
     /// Any other refusal keeps the server's own words.
