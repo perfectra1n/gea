@@ -132,14 +132,19 @@ async fn pull_requests(api: &Api, slug: &RepoSlug) -> Result<Vec<PullRequest>> {
 /// repository, then by commit anywhere (a fork's `patch-1`, checked out under another name) —
 /// so an old closed pull request of the same name never hides an open one. Never by commit for
 /// the pull request's base or the default branch ([`super::cleanup::protected`]), whose tip is
-/// the head commit after a fast-forward merge.
+/// the head commit after a fast-forward merge, and by name for one of those only while the pull
+/// request is open ([`super::cleanup::protected_name`]).
 fn matching<'a>(
     slug: &RepoSlug,
     branch: &LocalBranch,
     prs: &'a [PullRequest],
 ) -> Option<&'a PullRequest> {
+    // A branch named like the pull request's base or default branch is its head by name only
+    // while it is open (git-flow's `develop` → `main`): a merged one whose head was `main` is not
+    // the local `main` for ever after.
     let by_name = |pr: &&PullRequest| {
         pr.head.as_ref().is_some_and(|h| common::head_in_repo(slug, pr) && h.r#ref == branch.name)
+            && (PrState::from(*pr).is_open() || !super::cleanup::protected_name(&branch.name, pr))
     };
     let by_commit = |pr: &&PullRequest| {
         pr.head.as_ref().is_some_and(|h| !h.sha.is_empty() && h.sha == branch.tip)
@@ -301,6 +306,43 @@ mod tests {
         let rows = listed().await;
         assert_eq!(rows[0].number, Some(3), "feature is #3, not the fork's #4");
         assert_eq!(rows[1].number, Some(4));
+    }
+
+    /// Bug this prevents: the local `main` shown as the old, merged pull request whose head was
+    /// a `main` (into a release branch, with `main` the default), forever. A branch named like
+    /// the pull request's base or default branch matches by name only while that pull request is
+    /// open: git-flow's `develop` → `main` still shows on `develop`.
+    #[tokio::test]
+    async fn a_protected_name_matches_only_an_open_pull_request_by_name() {
+        let closed = r#"[{"number":9,"title":"old","state":"closed","merged":true,
+            "head":{"ref":"main","sha":"9999999999999999999999999999999999999999","repo":{"full_name":"o/r"}},
+            "base":{"ref":"release","repo":{"full_name":"o/r","default_branch":"main"}}}]"#;
+        let open = r#"[{"number":10,"title":"flow","state":"open",
+            "head":{"ref":"develop","sha":"8888888888888888888888888888888888888888","repo":{"full_name":"o/r"}},
+            "base":{"ref":"main","repo":{"full_name":"o/r","default_branch":"develop"}}}]"#;
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| {
+                testing::paged(
+                    c,
+                    if c.query_param("state") == Some("open") { open } else { closed },
+                )
+            },
+        ));
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("main", "1111111111111111111111111111111111111111", Some("origin"))
+            .with_local_branch(
+                "develop",
+                "7777777777777777777777777777777777777777",
+                Some("origin"),
+            );
+        let api = testing::api(fake);
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), 30).await.unwrap();
+        let numbers: Vec<_> = listed.rows.iter().map(|r| (r.branch.as_str(), r.number)).collect();
+        assert_eq!(numbers, [("main", None), ("develop", Some(10))]);
     }
 
     #[tokio::test]
