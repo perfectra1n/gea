@@ -66,6 +66,8 @@ pub struct FakeGit {
     branches: RefCell<Vec<LocalBranch>>,
     /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
     in_the_way: Vec<String>,
+    /// Untracked files `merge --ff-only` refuses to remove.
+    removed_in_the_way: Vec<String>,
     /// Branches checked out in other worktrees, for `git worktree list --porcelain`.
     worktree_branches: Vec<String>,
 
@@ -235,6 +237,14 @@ impl FakeGit {
     #[must_use]
     pub fn with_in_the_way(mut self, paths: &[&str]) -> Self {
         self.in_the_way.extend(paths.iter().map(|p| (*p).to_owned()));
+        self
+    }
+
+    /// Untracked files the next `merge --ff-only` would remove, which git refuses to do,
+    /// naming them (a file deleted from the index but kept on disk, that the target deletes).
+    #[must_use]
+    pub fn with_removed_in_the_way(mut self, paths: &[&str]) -> Self {
+        self.removed_in_the_way.extend(paths.iter().map(|p| (*p).to_owned()));
         self
     }
 
@@ -414,6 +424,18 @@ impl GitCtx for FakeGit {
             ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
                 if !self.in_the_way.is_empty() {
                     return Ok(self.refused("merge"));
+                }
+                if !self.removed_in_the_way.is_empty() {
+                    let paths: String =
+                        self.removed_in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
+                    return Ok(GitOutput::failure(
+                        1,
+                        format!(
+                            "error: The following untracked working tree files would be removed \
+                             by merge:\n{paths}Please move or remove them before you merge.\n\
+                             Aborting"
+                        ),
+                    ));
                 }
                 return Ok(if self.ff_only_succeeds {
                     GitOutput::success()

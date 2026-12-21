@@ -845,6 +845,8 @@ pub enum FastForward {
     Failed,
     /// git refused to overwrite these untracked or ignored files.
     InTheWay(Vec<String>),
+    /// git refused to remove these untracked files.
+    WouldRemove(Vec<String>),
 }
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
@@ -857,7 +859,11 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
     match git.merge_ff_only(&tip) {
         Ok(true) => FastForward::Done,
         Ok(false) => FastForward::Failed,
-        Err(e) => in_the_way(&e).map_or(FastForward::Failed, FastForward::InTheWay),
+        Err(e) => match (in_the_way(&e), gitea_core::context::git::removed_in_the_way(&e)) {
+            (Some(paths), _) => FastForward::InTheWay(paths),
+            (None, Some(paths)) => FastForward::WouldRemove(paths),
+            (None, None) => FastForward::Failed,
+        },
     }
 }
 

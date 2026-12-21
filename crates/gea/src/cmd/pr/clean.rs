@@ -138,6 +138,11 @@ async fn tidy(
                          ignored files ({}), so move them aside and `git pull` it",
                         paths.join(", ")
                     ),
+                    FastForward::WouldRemove(paths) => format!(
+                        "switched to {base}; fast-forwarding it would remove untracked files \
+                         ({}), so move them aside and `git pull` it",
+                        paths.join(", ")
+                    ),
                 };
                 support::note(term, &defang_line(&said));
             }
@@ -650,6 +655,12 @@ mod tests {
         assert_eq!(
             cleanup::fast_forward(&advertised(), "main", "origin"),
             cleanup::FastForward::Done
+        );
+        // Untracked files the fast-forward would remove are named, as removed.
+        let removes = advertised().with_removed_in_the_way(&["f"]);
+        assert_eq!(
+            cleanup::fast_forward(&removes, "main", "origin"),
+            cleanup::FastForward::WouldRemove(vec!["f".to_owned()])
         );
         // The remote has no such branch any more: nothing to fast-forward to.
         assert_eq!(

@@ -328,6 +328,28 @@ mod tests {
         assert!(git.merge_ff_only("other").unwrap(), "a fast-forward");
     }
 
+    /// Bug this prevents: a fast-forward git refused because it would remove untracked files
+    /// (`f`, deleted from the index and kept on disk, which the target deletes) read as a
+    /// divergence, so the caller could not name them. It is git's failure, naming them.
+    #[test]
+    fn a_fast_forward_that_would_remove_untracked_files_is_refused_naming_them() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f"), "mine\n").expect("f");
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "base"]);
+        git_ok(root, &["checkout", "-q", "-b", "other"]);
+        git_ok(root, &["rm", "-q", "f"]);
+        git_ok(root, &["commit", "-q", "-m", "no f"]);
+        git_ok(root, &["checkout", "-q", "main"]);
+        git_ok(root, &["rm", "-q", "--cached", "f"]);
+        let git = GitCli::in_dir(root);
+        let e = git.merge_ff_only("other").expect_err("f would be removed");
+        assert_eq!(super::super::removed_in_the_way(&e).unwrap(), ["f"]);
+        assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "mine\n");
+    }
+
     /// A repository on `main` with a branch `src` of two commits, `one` and `two`, each adding
     /// that file; committer identity set in the repository, so a pick needs nothing from the
     /// environment (CI has no global identity, and a pick git cannot commit stops elsewhere).

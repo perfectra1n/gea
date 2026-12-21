@@ -453,8 +453,12 @@ pub trait GitCtx {
     fn merge_ff_only(&self, target: &str) -> Result<bool> {
         let args = ["merge", "--ff-only", "--no-overwrite-ignore", target];
         let out = self.try_run(&args)?;
-        // Untracked or ignored files in the way are not a divergence: the caller says which.
-        if !out.ok && files_in_the_way(&out.stderr).is_some() {
+        // Untracked or ignored files in the way, or that the move would remove, are not a
+        // divergence: the caller says which.
+        if !out.ok
+            && (files_in_the_way(&out.stderr).is_some()
+                || files_git_would_remove(&out.stderr).is_some())
+        {
             return Err(failed(&args, &out));
         }
         Ok(out.ok)
