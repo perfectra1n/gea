@@ -75,9 +75,15 @@ impl Pushed {
 
     /// Wait for what finished runs leave behind after the runs themselves read `completed`,
     /// which Gitea writes from queues: the pushed commit's statuses, one per job, all settled (not
-    /// `pending`), which `pr checks` reads, and `marker` in one of `runs`' job logs, which `ci logs` and `run
-    /// logs` print. Panics with what it last saw, and the runner's logs, when either never comes.
-    fn settled(&self, runs: &[Value], marker: &str, runner: &gea_itest::runner::RunnerGuard<'_>) {
+    /// `pending`), which `pr checks` reads, and every one of `markers` in one of `runs`' job logs,
+    /// which `ci logs` and `run logs` print. Panics with what it last saw, and the runner's logs,
+    /// when either never comes.
+    fn settled(
+        &self,
+        runs: &[Value],
+        markers: &[&str],
+        runner: &gea_itest::runner::RunnerGuard<'_>,
+    ) {
         let jobs: usize = runs.iter().map(|run| self.jobs(id_of(run)).len()).sum();
         let mut seen = String::new();
         let statuses = gea_itest::eventually(RUN_DEADLINE, || {
@@ -94,17 +100,29 @@ impl Pushed {
             self.sha,
             runner.logs()
         );
+        let mut missing: Vec<&str> = markers.to_vec();
         let logged = gea_itest::eventually(RUN_DEADLINE, || {
-            runs.iter().flat_map(|run| self.jobs(id_of(run))).find_map(|job| {
-                let (code, log) =
-                    self.repo.api("GET", &format!("actions/jobs/{}/logs", job["id"]), None);
-                (code == 200 && log.contains(marker)).then_some(())
-            })
+            let logs: Vec<String> = runs
+                .iter()
+                .flat_map(|run| self.jobs(id_of(run)))
+                .filter_map(|job| {
+                    let (code, log) =
+                        self.repo.api("GET", &format!("actions/jobs/{}/logs", job["id"]), None);
+                    (code == 200).then_some(log)
+                })
+                .collect();
+            missing = markers
+                .iter()
+                .copied()
+                .filter(|m| !logs.iter().any(|log| log.contains(m)))
+                .collect();
+            missing.is_empty().then_some(())
         });
         assert!(
             logged.is_some(),
-            "no job log of {} ever held {marker}\nrunner logs:\n{}",
+            "no job log of {} ever held {}\nrunner logs:\n{}",
             self.sha,
+            missing.join(", "),
             runner.logs()
         );
     }
@@ -180,7 +198,7 @@ fn a_failed_push_run_is_reported_logged_and_rerun_through_gea_ci() {
     let runs = p.wait(1, runner);
     assert_eq!(runs.len(), 1, "one push, one workflow: {runs:?}");
     let id = id_of(&runs[0]);
-    p.settled(&runs, &marker_bad, runner);
+    p.settled(&runs, &[&marker_bad], runner);
 
     inst.gea(["ci", "watch", &branch, "-i", "1", "-R", &slug])
         .assert_code(1, "gea ci watch on a finished, failed run");
@@ -479,7 +497,7 @@ fn run_view_and_logs_accept_numbers_urls_and_job_names() {
     );
     let slug = p.slug();
     let runs = p.wait(1, runner);
-    p.settled(&runs, &mbad, runner);
+    p.settled(&runs, &[&ma, &mb, &mbad], runner);
     let run = &runs[0];
     let id = id_of(run);
     let number = run["run_number"].as_i64().expect("a run number");
@@ -584,7 +602,7 @@ fn pr_checks_on_a_failing_pull_request_exits_1_and_points_at_gea_ci_logs() {
     let pr = open_pr(&p.repo, &p.branch).to_string();
     let runs = p.wait(1, runner);
     // A run reads `completed` before its commit status and its log upload catch up.
-    p.settled(&runs, &marker_bad, runner);
+    p.settled(&runs, &[&marker_bad], runner);
 
     let checks = inst.gea(["pr", "checks", &pr, "-R", &slug]);
     checks.assert_code(1, "gea pr checks on a failing pull request");
