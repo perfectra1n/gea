@@ -830,7 +830,26 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     let added =
         git.stdout_of(&["rev-list", "--max-count=1", &format!("{onto}..refs/heads/{branch}")])?;
     if added.is_empty() {
-        return Err(usage(format!("{branch} has no commits beyond {to}; nothing to backport")));
+        // Its cherry-pick was undone (or never made): what is kept is only in the way of a fresh
+        // run, which would meet this branch again. Say how to drop it and start over.
+        let slug = get(KEY_REPO).and_then(|r| r.parse::<RepoSlug>().ok());
+        let again = render::command_with(
+            &format!("pr backport {number}"),
+            &[],
+            get(KEY_HOST).as_deref(),
+            slug.as_ref(),
+        )
+        .flag_value("--to", &to);
+        let word = gitea_core::dry_run::shell_word;
+        let drop = match &worktree {
+            Some(dir) => format!("git worktree remove --force {} && ", word(dir)),
+            None => String::new(),
+        };
+        return Err(usage(defang_line(&format!(
+            "{branch} has no commits beyond {to}, so there is nothing to backport; drop it with \
+             `{drop}git branch -D {}` and start again with `{again}`",
+            word(&branch)
+        ))));
     }
     let found = match get(KEY_REPO) {
         Some(repo) => recorded(rt, globals, api, &repo, get(KEY_HOST), number).await?,
@@ -1811,6 +1830,35 @@ mod tests {
         assert_eq!(sent["base"], "release/1");
         assert_eq!(sent["head"], "backport-42-release-1");
         assert_eq!(sent["labels"], serde_json::json!([7]));
+    }
+
+    /// Bug this prevents: a kept backport whose cherry-pick was aborted, so its branch has
+    /// nothing beyond the target, ending `--continue` with "nothing to backport" and no way out;
+    /// a fresh run then met the same kept branch. The error says how to drop it and start again.
+    #[test]
+    fn a_kept_branch_with_nothing_on_it_says_how_to_start_again() {
+        let fake = server();
+        let make = || {
+            FakeGit::repo()
+                .with_branch("backport-42-release-1")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.backport-42-release-1.gea-backport", "42")
+                .with_config("branch.backport-42-release-1.gea-backport-target", "release/1")
+                .with_config("branch.backport-42-release-1.gea-backport-onto", "onto")
+                .with_config("branch.backport-42-release-1.gea-backport-state", "picked")
+                .with_config("branch.backport-42-release-1.gea-backport-repo", "o/r")
+                .with_config("branch.backport-42-release-1.gea-backport-host", "forge.test")
+                .with_response(out("")) // rev-list onto..branch: the pick was aborted
+        };
+        let err = testing::run_argv(&["pr", "backport", "--continue", "--yes"], fake.clone(), make)
+            .expect_err("nothing on it");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("git branch -D backport-42-release-1"), "{said}");
+        assert!(
+            said.contains("gea pr backport 42 --host forge.test -R o/r --to release/1"),
+            "{said}"
+        );
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls").is_empty());
     }
 
     /// A branch kept in a fork's clone, for `o/r`'s pull request: `origin` is the fork, and the
