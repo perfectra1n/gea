@@ -187,7 +187,17 @@ pub fn config(local: &Local<'_>) -> Check {
         return broken(e);
     }
     let detail = format!("{} (from {})", dir.display(), source.describe());
-    match local.hosts_warnings.as_slice() {
+    // An alias a command of the same name now hides never runs: said with the rest.
+    let shadowed: Vec<Error> = local
+        .config
+        .as_ref()
+        .map(crate::cmd::alias::shadowed)
+        .unwrap_or_default()
+        .iter()
+        .map(|(name, expansion)| crate::cmd::alias::shadow_warning(name, expansion))
+        .collect();
+    let warnings: Vec<&Error> = local.hosts_warnings.iter().chain(&shadowed).collect();
+    match warnings.as_slice() {
         [] => Check::ok(CheckName::Config, detail),
         [first, rest @ ..] => {
             let more = match rest.len() {
