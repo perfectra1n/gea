@@ -386,6 +386,19 @@ fn commit_messages_are_every_message_oldest_first() {
     assert!(git.commit_messages("nothing..HEAD").unwrap().is_empty());
 }
 
+/// Bug this prevents: `--fill-first` on a branch whose first commit has an empty message taking
+/// the second commit's message for the first's, since empty messages were dropped before the
+/// first was taken. The first commit is the first record, empty or not; only the list of every
+/// message leaves empty ones out.
+#[test]
+fn the_first_commit_is_the_first_even_with_an_empty_message() {
+    let git = FakeGit::repo().with_log("origin/main..HEAD", &[("", ""), ("second", "why")]);
+    let first = git.first_commit_message("origin/main..HEAD").unwrap().expect("a commit");
+    assert_eq!((first.subject.as_str(), first.body.as_str()), ("", ""));
+    let all = git.commit_messages("origin/main..HEAD").unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+}
+
 #[test]
 fn an_empty_range_has_no_first_commit() {
     let git = FakeGit::repo().with_log("origin/main..HEAD", &[]);

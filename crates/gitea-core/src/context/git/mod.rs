@@ -298,30 +298,25 @@ pub trait GitCtx {
         Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
     }
 
-    /// Subject and body of the *first* commit in `<range>` — `--fill-first`.
+    /// Subject and body of the *first* commit in `<range>` — `--fill-first`: the first record,
+    /// empty message or not.
     fn first_commit_message(&self, range: &str) -> Result<Option<CommitMessage>> {
-        Ok(self.commit_messages(range)?.into_iter().next())
+        Ok(message_records(&self.log_messages(range)?).into_iter().next())
     }
 
-    /// Subject and body of every commit in `<range>`, oldest first — `--fill-verbose`.
+    /// Subject and body of every commit in `<range>`, oldest first — `--fill-verbose`, which has
+    /// nothing to say for a commit with an empty message, and leaves it out.
     fn commit_messages(&self, range: &str) -> Result<Vec<CommitMessage>> {
-        let out = self.stdout_of(&[
-            "log",
-            "--reverse",
-            "--no-merges",
-            "--pretty=format:%B%x00",
-            range,
-            "--",
-        ])?;
-        Ok(out
-            .split('\0')
-            .map(str::trim)
-            .filter(|message| !message.is_empty())
-            .map(|message| {
-                let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
-                CommitMessage { subject: subject.trim().to_owned(), body: body.trim().to_owned() }
-            })
+        Ok(message_records(&self.log_messages(range)?)
+            .into_iter()
+            .filter(|m| !m.subject.is_empty() || !m.body.is_empty())
             .collect())
+    }
+
+    /// `git log` of every message in `<range>`, oldest first, each followed by a NUL.
+    #[doc(hidden)]
+    fn log_messages(&self, range: &str) -> Result<String> {
+        self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range, "--"])
     }
 
     // ----------------------------------------------------------------------------- remotes
@@ -540,6 +535,26 @@ pub trait GitCtx {
         }
         Ok(out)
     }
+}
+
+/// The commits of [`GitCtx::log_messages`]' output, one per NUL-ended record, empty ones kept:
+/// git separates the records with a newline, and the text after the last NUL is not a record.
+fn message_records(out: &str) -> Vec<CommitMessage> {
+    if out.is_empty() {
+        return Vec::new();
+    }
+    let mut records: Vec<&str> = out.split('\0').collect();
+    if out.ends_with('\0') {
+        records.pop();
+    }
+    records
+        .into_iter()
+        .map(|message| {
+            let message = message.trim();
+            let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
+            CommitMessage { subject: subject.trim().to_owned(), body: body.trim().to_owned() }
+        })
+        .collect()
 }
 
 /// The files git refused to overwrite, from its stderr: `checkout` and `merge` stop with "The
