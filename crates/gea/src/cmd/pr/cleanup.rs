@@ -216,6 +216,38 @@ pub fn head_commit_available(git: &dyn GitCtx, pr: &PullRequest, remote: Option<
     git.fetch(&FetchSpec::new(remote).with_refspec(pull_ref).quiet()).is_ok() && present()
 }
 
+/// The commit the pull request's head was at when it was merged or closed: `refs/pull/N/head`,
+/// which Gitea leaves there. Not `head.sha`, which follows the head branch while the branch
+/// exists, so a branch pushed to afterwards would compare equal to it. `None` when the ref is
+/// not there.
+pub async fn frozen_head(api: &Api, slug: &RepoSlug, number: IssueIndex) -> Result<Option<String>> {
+    let name = format!("refs/pull/{number}/head");
+    let refs = match api
+        .repo()
+        .list_git_refs(&slug.owner, &slug.name, &format!("pull/{number}/head"))
+        .await
+    {
+        Ok(refs) => refs,
+        // Gitea answers 404 when no ref matches.
+        Err(e) if e.is_not_found() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(refs.into_iter().find(|r| r.r#ref == name).and_then(|r| r.object).map(|o| o.sha))
+}
+
+/// `found`, its head commit the one the pull request was merged or closed at
+/// ([`frozen_head`]), so that what was pushed to the branch since is seen as new, by the server
+/// branch's check and the local branch's alike. As it was when the ref is not there.
+pub async fn as_merged(api: &Api, found: &common::Found) -> Result<common::Found> {
+    let mut found = common::Found { slug: found.slug.clone(), pr: found.pr.clone() };
+    if let Some(frozen) = frozen_head(api, &found.slug, found.pr.number).await?
+        && let Some(head) = found.pr.head.as_mut()
+    {
+        head.sha = frozen;
+    }
+    Ok(found)
+}
+
 /// What [`delete_remote_head`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteHead {
@@ -307,7 +339,9 @@ async fn delete_inspected(api: &Api, slug: &RepoSlug, branch: String) -> Result<
 
 /// Whether the pull request's head branch on the server may be deleted, reading only: it is in
 /// the base repository, is not the base or default branch, no protection rule covers it, it has
-/// not moved since, and no other open pull request uses it.
+/// not moved past `pr`'s head commit, and no other open pull request uses it. Give it the pull
+/// request [`as_merged`], so that the head commit is where it was merged, not where `head.sha`
+/// has followed the branch since.
 pub async fn inspect_remote_head(
     api: &Api,
     slug: &RepoSlug,

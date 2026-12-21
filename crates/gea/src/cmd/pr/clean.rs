@@ -89,6 +89,9 @@ async fn tidy(
     if PrState::from(&found.pr).is_open() {
         return Err(usage(format!("#{n} is still open; merge or close it first")));
     }
+    // Compared with where the pull request was merged, not where `head.sha` (which follows the
+    // branch) says it is now: commits pushed since are not the pull request's.
+    let found = &cleanup::as_merged(api, found).await?;
     match cleanup::inspect_remote_head(api, &found.slug, &found.pr).await? {
         // Only a local branch there is to delete can be the other pull request's.
         Inspected::Stays(RemoteHead::NotOurs) if cleanup::find_local(git, found, by).is_some() => {
@@ -276,6 +279,7 @@ mod tests {
     const BRANCH: &str = "/api/v1/repos/o/r/branches/topic";
     const PULLS: &str = "/api/v1/repos/o/r/pulls";
     const REPO: &str = "/api/v1/repos/o/r";
+    const FROZEN: &str = "/api/v1/repos/o/r/git/refs/pull/7/head";
 
     fn found(head_repo: &str, state: &str) -> common::Found {
         let repo = |full: &str| Repository {
@@ -313,6 +317,7 @@ mod tests {
         let fake = testing::on(fake, "GET", REPO, Canned::json(200, r#"{"full_name":"o/r"}"#));
         let branch = format!(r#"{{"name":"topic","commit":{{"id":"{tip}"}}}}"#);
         let fake = testing::on(fake, "GET", BRANCH, Canned::json(200, branch));
+        let fake = frozen_at(fake, HEAD);
         let fake = testing::on(
             fake,
             "GET",
@@ -325,6 +330,12 @@ mod tests {
             ),
         );
         Arc::new(testing::on(fake, "DELETE", BRANCH, testing::empty()))
+    }
+
+    /// `refs/pull/7/head` at `sha`: where Gitea left it when the pull request was merged.
+    fn frozen_at(fake: FakeTransport, sha: &str) -> FakeTransport {
+        let frozen = format!(r#"[{{"ref":"refs/pull/7/head","object":{{"sha":"{sha}"}}}}]"#);
+        testing::on(fake, "GET", FROZEN, Canned::json(200, frozen))
     }
 
     fn server() -> Arc<FakeTransport> {
@@ -576,7 +587,9 @@ mod tests {
     /// fork of; Gitea closes that one too when the branch goes.
     #[tokio::test]
     async fn a_head_branch_an_open_pull_request_in_the_parent_uses_is_kept() {
-        let fake = testing::on_fn(testing::transport(), "GET", PULLS, |c| testing::paged(c, "[]"));
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
         let fake = testing::on(
             fake,
             "GET",
@@ -614,7 +627,9 @@ mod tests {
             .with_rev("refs/heads/topic")
             .with_ancestor("refs/heads/topic", HEAD);
         let branch = format!(r#"{{"name":"topic","protected":true,"commit":{{"id":"{HEAD}"}}}}"#);
-        let fake = testing::on_fn(testing::transport(), "GET", PULLS, |c| testing::paged(c, "[]"));
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
         let fake = testing::on(fake, "GET", REPO, Canned::json(200, r#"{"full_name":"o/r"}"#));
         let fake = testing::on(fake, "GET", BRANCH, Canned::json(200, branch));
         let fake = Arc::new(testing::on(fake, "DELETE", BRANCH, testing::empty()));
@@ -635,8 +650,9 @@ mod tests {
             .with_rev("refs/heads/topic")
             .with_ancestor("refs/heads/topic", HEAD);
         let open = r#"[{"number":8,"base":{"ref":"topic"}}]"#;
-        let fake =
-            testing::on_fn(testing::transport(), "GET", PULLS, move |c| testing::paged(c, open));
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, move |c| {
+            testing::paged(c, open)
+        });
         let fake = testing::on(fake, "GET", REPO, Canned::json(200, r#"{"full_name":"o/r"}"#));
         let branch = format!(r#"{{"name":"topic","protected":true,"commit":{{"id":"{HEAD}"}}}}"#);
         let fake = Arc::new(testing::on(fake, "GET", BRANCH, Canned::json(200, branch)));
@@ -689,6 +705,27 @@ mod tests {
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
     }
 
+    /// Bug this prevents: commits pushed to the head branch after the merge deleted with it,
+    /// because Gitea moves the pull request's `head.sha` along with the branch, so comparing the
+    /// branch with it never saw a move. The branch is compared with `refs/pull/7/head`, which
+    /// stays where the pull request was merged, and so is the local branch.
+    #[tokio::test]
+    async fn commits_pushed_after_the_merge_are_seen_though_head_sha_follows_them() {
+        let later = "def0000000000000000000000000000000000000";
+        let fake = server_at(later);
+        let mut followed = found("o/r", "closed");
+        if let Some(head) = followed.pr.head.as_mut() {
+            head.sha = later.to_owned();
+        }
+        let git =
+            merged_checkout().with_local_branch("topic", later, None).with_rev("refs/heads/topic");
+        let err = clean(&git, &fake, &followed, Match::Name).await.unwrap_err();
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("def0000 late fix"), "{said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
+        assert!(!deleted(&git, "topic"), "nor the local branch");
+    }
+
     /// git-flow: `develop` → `main`, with `develop` the default branch. Neither the local
     /// `develop` nor the server's is ever deleted.
     #[tokio::test]
@@ -705,9 +742,14 @@ mod tests {
             .with_local_branch("develop", HEAD, Some("origin"))
             .with_rev("refs/heads/develop")
             .with_ancestor("refs/heads/develop", HEAD);
-        let fake = Arc::new(testing::transport());
+        let fake = Arc::new(frozen_at(testing::transport(), HEAD));
         clean(&git, &fake, &flow, Match::HeadSha).await.unwrap();
         assert!(!deleted(&git, "develop"), "the local default branch stays");
-        assert_eq!(fake.call_count(), 0, "the server's default branch is not even read");
+        let develop = "/api/v1/repos/o/r/branches/develop";
+        assert!(
+            fake.calls_to(&testing::method("GET"), develop).is_empty(),
+            "the server's default branch is not even read"
+        );
+        assert!(fake.calls_to(&testing::method("DELETE"), develop).is_empty());
     }
 }

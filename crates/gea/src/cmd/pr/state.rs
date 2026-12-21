@@ -283,7 +283,7 @@ enum Since {
 /// (its `head.sha` follows the branch while it exists).
 ///
 /// The minimal form of the checks `gea pr clean` makes before deleting a head branch
-/// (`cmd::pr::cleanup::inspect_remote_head` on the pull-request workstream's branch).
+/// ([`super::cleanup::inspect_remote_head`]), reading the same [`super::cleanup::frozen_head`].
 async fn delete_head_branch(
     rt: &Runtime,
     api: &Api,
@@ -340,15 +340,14 @@ async fn kept(
     };
     if since == Since::ClosedBefore {
         let name = format!("refs/pull/{}/head", pr.number);
-        let frozen = match api.repo().list_git_refs(o, r, &format!("pull/{}/head", pr.number)).await
-        {
-            Ok(refs) => refs.into_iter().find(|f| f.r#ref == name).and_then(|f| f.object),
+        let frozen = match super::cleanup::frozen_head(api, slug, pr.number).await {
+            Ok(frozen) => frozen,
             Err(e) => return Some(format!("kept branch {branch}: {name} could not be read ({e})")),
         };
         let Some(frozen) = frozen else {
             return Some(format!("kept branch {branch}: {name} is not there to compare with"));
         };
-        if tip != frozen.sha {
+        if tip != frozen {
             let now: String = tip.chars().take(7).collect();
             return Some(format!(
                 "kept branch {branch}: it has moved past the pull request (now at {now})"

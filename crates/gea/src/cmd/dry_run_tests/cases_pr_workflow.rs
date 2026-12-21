@@ -52,7 +52,15 @@ pub const CASES: &[Case] = &[
     // head: the first write is the head's delete.
     Case {
         argv: &["pr", "clean", "5", "-R", "o/r"],
-        reads: &[("/api/v1/repos/o/r/pulls/5", MERGED_PR), ("/api/v1/repos/o/r/pulls", "[]")],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", MERGED_PR),
+            ("/api/v1/repos/o/r/pulls", "[]"),
+            // `refs/pull/5/head`, where the pull request was merged.
+            (
+                "/api/v1/repos/o/r/git/refs/pull/5/head",
+                r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#,
+            ),
+        ],
         git: checkout,
     },
     // The first write is the backport branch, started from the fetched target.
