@@ -221,11 +221,22 @@ fn a_principal_completes_users_and_orgs_then_teams_after_the_slash() {
         "/api/v1/repos/o/r/assignees",
         Canned::json(200, r#"[{"login":"ada","full_name":"Ada"}]"#),
     );
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/users/search",
+        Canned::json(200, r#"{"data":[{"login":"ada","full_name":"Ada"}]}"#),
+    );
     let fake = Arc::new(t::on(fake, "GET", "/api/v1/orgs/acme/teams", Canned::json(200, TEAMS)));
     let found = tab(&["gea", "branch", "protect", "main", "--add-pusher", ""], &fake);
-    for want in ["@me", "ada", "acme/"] {
+    for want in ["@me", "acme/"] {
         assert!(found.contains(&want.to_owned()), "{want}: {found:?}");
     }
+    // A pusher is anyone on the instance, not one of the repository's assignees: searched for
+    // once something is typed.
+    assert!(t::calls(&fake, "GET", "/api/v1/repos/o/r/assignees").is_empty());
+    let found = tab(&["gea", "branch", "protect", "main", "--add-pusher", "ad"], &fake);
+    assert_eq!(found, ["ada"]);
     let found = tab(&["gea", "branch", "protect", "main", "--add-pusher", "acme/"], &fake);
     assert_eq!(found, ["acme/core"]);
     // A TeamRef (`activity --team ORG/TEAM`) takes the same org/team form, without the users.
@@ -546,27 +557,33 @@ fn bash_words_are_read_from_the_line_not_split_at_its_break_characters() {
     let mut cut = bash("gea issue view 12");
     cut.point = "gea issue".chars().count();
     assert_eq!(cut.words(), ["gea", "issue"]);
-    assert_eq!(bash("").already_typed("localhost:30", None), "localhost:");
-    assert_eq!(bash("").already_typed("--json=a", None), "--json=");
-    assert_eq!(bash("").already_typed("ada@ex", None), "ada@");
-    assert_eq!(bash("").already_typed("plain", None), "");
+    let kept = |line: &str| {
+        let read = bash(line).read();
+        read.words.last().map(|w| w[..read.kept].to_owned()).unwrap_or_default()
+    };
+    assert_eq!(kept("gea -R localhost:30"), "localhost:");
+    assert_eq!(kept("gea x --json=a"), "--json=");
+    assert_eq!(kept("gea x ada@ex"), "ada@");
+    assert_eq!(kept("gea x plain"), "");
 }
 
-/// Bug this prevents: `"kind:b<TAB>` taken as broken at the `:`, so `kind:` was stripped from
-/// candidates readline then inserted inside the quote, giving `"kind:bug` as `"bug`. Inside an
-/// open quote readline keeps only what came before the quote.
+/// Bug this prevents: the break found by searching the unquoted word, so a `:` the user quoted
+/// or escaped (which readline does not break at) stripped `kind:` from candidates readline then
+/// inserted after `kind`. The break is found in the raw line.
 #[test]
-fn bash_keeps_nothing_inside_an_open_quote() {
-    let line = bash(r#"gea issue edit 7 --add-label "kind:b"#);
-    let read = line.read();
-    assert_eq!(read.words.last().map(String::as_str), Some("kind:b"));
-    assert_eq!(read.open_at, Some(0));
-    assert_eq!(line.already_typed("kind:b", read.open_at), "");
-    let line = bash(r#"gea issue list --json="num"#);
-    let read = line.read();
-    assert_eq!(line.already_typed(read.words.last().unwrap(), read.open_at), "--json=");
-    // A closed quote is no longer open.
-    assert_eq!(bash(r#"gea x "a:b""#).read().open_at, None);
+fn bash_breaks_only_where_readline_does() {
+    let kept = |line: &str| {
+        let read = bash(line).read();
+        (read.words.last().cloned().unwrap_or_default(), read.kept)
+    };
+    // Inside a quote still open: what came before the quote.
+    assert_eq!(kept(r#"gea x --add-label "kind:b"#), ("kind:b".to_owned(), 0));
+    assert_eq!(kept(r#"gea x --json="num"#), ("--json=num".to_owned(), "--json=".len()));
+    // Escaped, or in a quote now closed: no break.
+    assert_eq!(kept(r"gea x kind\:b"), ("kind:b".to_owned(), 0));
+    assert_eq!(kept(r#"gea x "kind:"b"#), ("kind:b".to_owned(), 0));
+    // A break after the closed quote still counts.
+    assert_eq!(kept(r#"gea x "a b":c"#), ("a b:c".to_owned(), "a b:".len()));
 }
 
 /// Inside double quotes bash keeps a backslash unless it escapes `$`, a backtick, `"`, `\` or a
@@ -700,4 +717,34 @@ fn pr_reopen_offers_no_merged_pull_request() {
     };
     assert_eq!(values(&["gea", "pr", "reopen", ""]), ["3"]);
     assert_eq!(values(&["gea", "pr", "view", ""]), ["3", "4"]);
+}
+
+/// Bug this prevents: every user argument offered the repository's assignees, which an author,
+/// a member to add or a user to block need not be. Only `--assignee` and `--reviewer` are; every
+/// other user is searched for once something is typed.
+#[test]
+fn only_assignee_arguments_offer_the_repositorys_assignees() {
+    let fake = t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/assignees",
+        Canned::json(200, r#"[{"login":"ann"}]"#),
+    );
+    let fake = Arc::new(t::on(
+        fake,
+        "GET",
+        "/api/v1/users/search",
+        Canned::json(200, r#"{"data":[{"login":"anton"}]}"#),
+    ));
+    let values = |line: &[&str]| -> Vec<String> {
+        tab(line, &fake).into_iter().filter(|v| !v.starts_with('-')).collect()
+    };
+    assert_eq!(values(&["gea", "issue", "edit", "7", "--add-assignee", "an"]), ["ann", "anton"]);
+    let before = t::calls(&fake, "GET", "/api/v1/repos/o/r/assignees").len();
+    assert_eq!(values(&["gea", "issue", "list", "--author", "an"]), ["anton"]);
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/repos/o/r/assignees").len(), before);
+    // Nothing typed, no search: an instance's every user is no list for a prompt.
+    let searched = t::calls(&fake, "GET", "/api/v1/users/search").len();
+    assert_eq!(values(&["gea", "issue", "list", "--author", ""]), ["@me"]);
+    assert_eq!(t::calls(&fake, "GET", "/api/v1/users/search").len(), searched);
 }

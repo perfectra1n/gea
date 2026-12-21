@@ -45,10 +45,13 @@ pub struct Scope {
     pub owner: Option<String>,
     /// The command, as typed after `gea` (`"issue edit"`).
     pub leaf: String,
+    /// Whether the argument names someone who can be assigned (`--assignee`, `--reviewer`),
+    /// whom the repository's assignee list holds; any other user is searched for by name.
+    pub assignable: bool,
 }
 
 impl Scope {
-    fn of(ctx: &Context) -> Self {
+    fn of(ctx: &Context, id: &str) -> Self {
         let org = ctx.value("org").map(str::to_owned);
         let created = ctx.value("name").and_then(|n| n.split_once('/')).map(|(o, _)| o.to_owned());
         let team_org = org.clone().or_else(|| ctx.value("owner").map(str::to_owned)).or(created);
@@ -59,6 +62,7 @@ impl Scope {
             team_org,
             owner: ctx.value("owner").map(str::to_owned),
             leaf: ctx.leaf.clone(),
+            assignable: matches!(super::sources::normalise(id).as_str(), "assignee" | "reviewer"),
         }
     }
 }
@@ -96,10 +100,10 @@ impl State {
 /// `source`'s values from the instance, for the value typed so far, `current`: whatever has
 /// arrived by [`DEADLINE`]. Each request's answer is sent back as it comes, so one slow request
 /// loses only its own candidates.
-pub fn fetch(ctx: &Context, source: Source, current: &str) -> Vec<Item> {
+pub fn fetch(ctx: &Context, source: Source, id: &str, current: &str) -> Vec<Item> {
     let globals = ctx.globals.clone();
     let typed = current.to_owned();
-    let scope = Scope::of(ctx);
+    let scope = Scope::of(ctx, id);
     let (tx, rx) = mpsc::channel::<Vec<Item>>();
     #[cfg(test)]
     let seam = crate::runtime::testing::snapshot();
@@ -329,15 +333,17 @@ fn plan(
                 }
             }
         }
-        Source::User => match repo {
-            Some(_) => one(in_repo("assignees"), none(), users),
-            None if !current.is_empty() => Some(vec![(
-                "/users/search".to_owned(),
-                vec![("q", current.to_owned())],
-                |v: &Value| users(&v["data"]),
-            )]),
-            None => None,
-        },
+        // Someone to assign or ask for review is one of the repository's assignees; any other
+        // user (an author, a member to add, someone to block) is anyone on the instance, searched
+        // for once something is typed. An assignee argument searches too, beside the list.
+        Source::User => {
+            let mut plan = match (scope.assignable, repo) {
+                (true, Some(_)) => one(in_repo("assignees"), none(), users)?,
+                _ => Vec::new(),
+            };
+            plan.extend(search_users(current));
+            (!plan.is_empty()).then_some(plan)
+        }
         Source::Org => Some(vec![("/user/orgs".to_owned(), none(), orgs)]),
         // An owner may be a user: the signed-in one, and once something is typed, the users
         // whose names match it, beside the user's organizations.
@@ -368,8 +374,8 @@ fn plan(
                 Some(vec![(format!("/orgs/{org}/teams"), none(), teams_of_org)])
             }
             None => {
-                let mut plan = match (source, repo) {
-                    (Source::Principal, Some(_)) => one(in_repo("assignees"), none(), users)?,
+                let mut plan = match source {
+                    Source::Principal => search_users(current),
                     _ => Vec::new(),
                 };
                 plan.push(("/user/orgs".to_owned(), none(), orgs_to_continue));
@@ -383,6 +389,14 @@ fn plan(
             }
             None => Some(vec![("/user/repos".to_owned(), none(), repos)]),
         },
+        Source::PushMirror => one(in_repo("push_mirrors"), none(), |v| {
+            // The address without any credentials it carries.
+            list(v, |i| {
+                let address =
+                    gitea_core::http::redact::without_credentials(&text(i, "remote_address"));
+                Some(Item::new(text(i, "remote_name"), address))
+            })
+        }),
         Source::Host
         | Source::Login
         | Source::Alias
@@ -428,6 +442,15 @@ fn boards(v: &Value) -> Vec<Item> {
 /// The signed-in user, from `GET /user`.
 fn me(v: &Value) -> Vec<Item> {
     vec![Item::new(text(v, "login"), "you")]
+}
+
+/// The users whose names match `current`, once something is typed: an instance's whole user list
+/// is no list to page through at a prompt.
+fn search_users(current: &str) -> Vec<Ask> {
+    match current.trim().is_empty() {
+        true => Vec::new(),
+        false => vec![("/users/search".to_owned(), vec![("q", current.to_owned())], found_users)],
+    }
 }
 
 /// `GET /users/search`'s users, inside its `data`.

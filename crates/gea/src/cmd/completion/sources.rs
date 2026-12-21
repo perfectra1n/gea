@@ -67,6 +67,8 @@ pub enum Source {
     Secret,
     Variable,
     Project,
+    /// A repository's push mirrors, by their remote name.
+    PushMirror,
 }
 
 impl Source {
@@ -98,7 +100,8 @@ impl Source {
             | Self::Run
             | Self::Secret
             | Self::Variable
-            | Self::Project => true,
+            | Self::Project
+            | Self::PushMirror => true,
         }
     }
 }
@@ -133,6 +136,7 @@ const UNDER: &[(&str, &str, Source)] = &[
     ("branch create", "source", Source::Revision),
     ("activity", "owner", Source::Owner),
     ("status", "exclude", Source::Repo),
+    ("mirror delete", "remote", Source::PushMirror),
     ("repo create", "from_template", Source::Repo),
     ("repo edit", "default_branch", Source::Branch),
     ("release edit", "new_tag", Source::Tag),
@@ -222,6 +226,7 @@ pub const NO_SOURCE: &[(&str, &str, &str)] = &[
         "instance administration names accounts the line cannot list cheaply",
     ),
     ("pr checkout", "branch", "the local branch to create"),
+    ("repo create", "remote", "the name of a remote to add to --source"),
     ("webhook", "org", "an organization's webhooks; any of the user's organizations may have them"),
     ("", "sudo", "any account on the instance, for an administrator to act as"),
     ("repo create", "default_branch", "the branch a new repository starts with"),
@@ -291,6 +296,29 @@ fn left_to_clap(arg: &Arg) -> bool {
 
 /// The source for argument `arg` of the command at `path`, if it has one.
 pub fn source_for(path: &str, arg: &Arg) -> Option<Source> {
+    matched(path, arg).map(|(source, _)| source)
+}
+
+/// Which of the tables gave an argument its source: what the inventory snapshot shows beside
+/// each one, so a reviewer can tell a deliberate rule from a name that merely matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// [`UNDER`]: a rule for that command.
+    Under,
+    /// [`VALUE_NAMES`]: the argument's value name.
+    ValueName,
+    /// [`TYPES`]: the argument's value type.
+    Type,
+    /// [`IDS`]: the argument's id.
+    Id,
+}
+
+/// Value-name words that say an argument is not a branch or tag, whatever its id: a commit's
+/// SHA (`pr merge --commit SHA`), a path (`browse [NUMBER | SHA | PATH]`), an HTTP method.
+const NOT_A_REVISION: &[&str] = &["SHA", "PATH", "METHOD", "URL", "NUMBER"];
+
+/// The source for argument `arg` of the command at `path`, and which table gave it.
+fn matched(path: &str, arg: &Arg) -> Option<(Source, Rule)> {
     if left_to_clap(arg) {
         return None;
     }
@@ -299,16 +327,32 @@ pub fn source_for(path: &str, arg: &Arg) -> Option<Source> {
         return None;
     }
     let ty = arg.get_value_parser().type_id();
+    let names: Vec<String> =
+        arg.get_value_names().unwrap_or_default().iter().map(ToString::to_string).collect();
+    let words: Vec<&str> = names
+        .iter()
+        .flat_map(|n| n.split(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
     UNDER
         .iter()
         .find(|(under, i, _)| is_under(path, under) && *i == id)
-        .map(|(_, _, s)| *s)
+        .map(|(_, _, s)| (*s, Rule::Under))
         .or_else(|| {
-            let names = arg.get_value_names().unwrap_or_default();
-            VALUE_NAMES.iter().find(|(n, _)| names.iter().any(|v| v == n)).map(|(_, s)| *s)
+            VALUE_NAMES
+                .iter()
+                .find(|(n, _)| names.iter().any(|v| v == n))
+                .map(|(_, s)| (*s, Rule::ValueName))
         })
-        .or_else(|| TYPES.iter().find(|(t, _)| ty == t()).map(|(_, s)| *s))
-        .or_else(|| IDS.iter().find(|(i, _)| *i == id).map(|(_, s)| *s))
+        .or_else(|| TYPES.iter().find(|(t, _)| ty == t()).map(|(_, s)| (*s, Rule::Type)))
+        .or_else(|| {
+            let (_, source) = IDS.iter().find(|(i, _)| *i == id)?;
+            // An id such as `commit` or `target` says revision only when the value name does
+            // not say otherwise.
+            let refused = matches!(source, Source::Revision | Source::Branch | Source::Tag)
+                && words.iter().any(|w| NOT_A_REVISION.contains(w));
+            (!refused).then_some((*source, Rule::Id))
+        })
 }
 
 /// Arguments that name a checkout (a clone's directory, a worktree, `--source`), which git reads
@@ -359,11 +403,11 @@ fn walk(cmd: Command, path: &str, ctx: &Arc<Context>) -> Command {
 
 /// `(command, argument id, source)` for every annotated argument of `cmd`: what the audit and
 /// the inventory snapshot read.
-pub fn inventory(cmd: &Command) -> Vec<(String, String, Source)> {
-    fn visit(cmd: &Command, path: &str, out: &mut Vec<(String, String, Source)>) {
+pub fn inventory(cmd: &Command) -> Vec<(String, String, Source, Rule)> {
+    fn visit(cmd: &Command, path: &str, out: &mut Vec<(String, String, Source, Rule)>) {
         for arg in cmd.get_arguments().filter(|a| path.is_empty() || !a.is_global_set()) {
-            if let Some(s) = source_for(path, arg) {
-                out.push((path.to_owned(), arg.get_id().as_str().to_owned(), s));
+            if let Some((s, rule)) = matched(path, arg) {
+                out.push((path.to_owned(), arg.get_id().as_str().to_owned(), s, rule));
             }
         }
         for sub in cmd.get_subcommands().filter(|s| !(path.is_empty() && s.get_name() == "raw")) {
@@ -410,7 +454,7 @@ fn candidates(source: Source, ctx: &Context, id: &str, current: &str) -> Vec<Com
     let items = match source.is_instance() {
         true => {
             let mut items = local_part(source, ctx);
-            items.extend(instance_items(source, ctx, last));
+            items.extend(instance_items(source, ctx, id, last));
             items
         }
         false => local(source, ctx),
@@ -438,19 +482,19 @@ fn candidates(source: Source, ctx: &Context, id: &str, current: &str) -> Vec<Com
 /// `source`'s values from the instance. A repository typed with its host first
 /// (`localhost:3000/o<TAB>`, as `-R` takes it) is looked up on that host when `hosts.toml` saves
 /// it, and each candidate given the host back; a host it does not save is asked nothing.
-fn instance_items(source: Source, ctx: &Context, current: &str) -> Vec<Item> {
+fn instance_items(source: Source, ctx: &Context, id: &str, current: &str) -> Vec<Item> {
     if source != Source::Repo {
-        return super::api::fetch(ctx, source, current);
+        return super::api::fetch(ctx, source, id, current);
     }
     match host_prefix(current) {
-        HostPrefix::None => super::api::fetch(ctx, source, current),
+        HostPrefix::None => super::api::fetch(ctx, source, id, current),
         HostPrefix::Unsaved => Vec::new(),
         HostPrefix::Saved { name, typed } => {
             let mut on_host = ctx.clone();
             on_host.globals.host = Some(name);
             on_host.globals.repo = None;
             let rest = current.get(typed.len()..).unwrap_or("");
-            super::api::fetch(&on_host, source, rest)
+            super::api::fetch(&on_host, source, id, rest)
                 .into_iter()
                 .map(|i| Item { value: format!("{typed}{}", i.value), help: i.help })
                 .collect()
@@ -585,19 +629,22 @@ fn local(source: Source, ctx: &Context) -> Vec<Item> {
         | Source::Run
         | Source::Secret
         | Source::Variable
-        | Source::Project => local_part(source, ctx),
+        | Source::Project
+        | Source::PushMirror => local_part(source, ctx),
     }
 }
 
-/// The user's aliases, each with its expansion; never the hidden built-in `tea` ones.
+/// The user's aliases, each with its expansion; never the hidden built-in `tea` ones, nor one a
+/// command of the same name now hides. Read from `config.toml` alone, so a `hosts.toml` that will
+/// not load hides no alias.
 pub fn alias_items() -> Vec<Item> {
-    configuration().map_or_else(Vec::new, |(config, _)| {
-        config
-            .aliases()
-            .into_iter()
-            .map(|(name, exp)| Item::new(name, format!("alias: {exp}")))
-            .collect()
-    })
+    let Ok(config) = crate::cmd::auth::common::Setup::load_config() else { return Vec::new() };
+    config
+        .aliases()
+        .into_iter()
+        .filter(|(name, _)| !crate::cmd::alias::is_command(name))
+        .map(|(name, exp)| Item::new(name, format!("alias: {exp}")))
+        .collect()
 }
 
 /// What an instance source can offer before asking the instance: the checkout's own
@@ -627,7 +674,8 @@ fn local_part(source: Source, ctx: &Context) -> Vec<Item> {
         | Source::Run
         | Source::Secret
         | Source::Variable
-        | Source::Project => Vec::new(),
+        | Source::Project
+        | Source::PushMirror => Vec::new(),
     }
 }
 

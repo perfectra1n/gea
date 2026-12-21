@@ -523,6 +523,9 @@ pub enum WarningFix {
     /// with `--clobber` replaces it. `file` is as given, `-` for stdin, which is read once and so
     /// is saved to a file before importing again.
     ReplaceAlias { file: String },
+    /// An alias has the name of a command gea now has, so the command runs and the alias never
+    /// does: save its expansion under another name and remove this one.
+    RenameAlias { name: String, expansion: String },
     /// An imported alias was refused: correct `name` in `file`, then import it again.
     CorrectAlias { name: String, file: String },
     /// `gea auth login --login asked` was given a credential (`with`) that authenticates as

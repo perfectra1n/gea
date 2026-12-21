@@ -2040,6 +2040,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             Line::text("replace it with ")
                 .and_cmd(command_with("alias import --clobber", &[file], None, None)),
         ),
+        Warning { fix: WarningFix::RenameAlias { name, expansion }, .. } => a
+            .todo(Line::text("save it under another name, then remove this one:"))
+            .todo(Line::step(1, command_with("alias set", &[&format!("{name}-alias"), expansion], None, None)))
+            .todo(Line::step(2, command_with("alias delete", &[name], None, None))),
         Warning { fix: WarningFix::CorrectAlias { name, file }, .. } => {
             // `-` is stdin, which `alias import` takes as its operand, not a flag to put `--`
             // ahead of.
@@ -4197,6 +4201,7 @@ mod tests {
             LogOut(_) => "LogOut",
             RemoveCredentialsOrEntry { .. } => "RemoveCredentialsOrEntry",
             ReplaceAlias { .. } => "ReplaceAlias",
+            RenameAlias { .. } => "RenameAlias",
             CorrectAlias { .. } => "CorrectAlias",
             LogInAs { .. } => "LogInAs",
             SavedAs { .. } => "SavedAs",
@@ -4231,6 +4236,7 @@ mod tests {
                 ],
             },
             ReplaceAlias { file: "my aliases.toml".into() },
+            RenameAlias { name: "doctor".into(), expansion: "pr list".into() },
             CorrectAlias { name: "co".into(), file: "-".into() },
             LogInAs { asked: "alice".into(), host: "git.example.org".into(), with: Proof::Token },
             Unset(vec!["GEA_TOKEN".into(), "GITEA_TOKEN".into()]),
@@ -4258,7 +4264,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 15, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 16, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -4591,6 +4597,11 @@ mod tests {
             WarningFix::ReplaceAlias { file: "-".into() },
             "  stdin is read once: save the same input to a file, then replace it with\n  \
              gea alias import --clobber aliases.toml",
+        );
+        ends(
+            WarningFix::RenameAlias { name: "doctor".into(), expansion: "pr list".into() },
+            "  save it under another name, then remove this one:\n  \
+             1. gea alias set doctor-alias 'pr list'\n  2. gea alias delete doctor",
         );
         ends(
             WarningFix::CorrectAlias { name: "co".into(), file: "aliases.toml".into() },

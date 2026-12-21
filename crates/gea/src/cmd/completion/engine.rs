@@ -81,7 +81,7 @@ pub struct Protocol {
 /// characters) and `COMP_WORDBREAKS`. `COMP_WORDS` splits `localhost:3000` and `--flag=value` into
 /// three words each, and readline replaces only the part of the word after its last break
 /// character, so gea reads the words from the line itself ([`BashLine::words`]) and hands back
-/// each candidate without the part already typed before that break ([`BashLine::already_typed`]).
+/// each candidate without the part already typed before that break ([`BashLine::read`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashLine {
     pub line: String,
@@ -115,13 +115,19 @@ impl BashLine {
         }
     }
 
-    /// [`BashLine::words`], and where in the last word a quote opened that is still open.
+    /// [`BashLine::words`], and how much of the last word readline keeps when it inserts a
+    /// completion: up to and including the last break character it would break the raw line at
+    /// (an unquoted, unescaped `:`, `=` or `@`), or, inside a quote still open, what came before
+    /// that quote. Found while reading the raw line, so `kind\:b` and `"kind:"b` keep nothing.
     fn read(&self) -> Read {
-        let typed = self.typed();
+        let breaks =
+            |c: char| !c.is_whitespace() && c != '"' && c != '\'' && self.wordbreaks.contains(c);
         let mut words = Vec::new();
         let mut word = String::new();
+        // Where in `word` readline's own word starts: after the last break.
+        let mut kept = 0;
         let mut quote: Option<(char, usize)> = None;
-        let mut chars = typed.chars().peekable();
+        let mut chars = self.typed().chars().peekable();
         while let Some(c) = chars.next() {
             match (quote.map(|(q, _)| q), c) {
                 (Some(q), c) if c == q => quote = None,
@@ -139,28 +145,19 @@ impl BashLine {
                     if !word.is_empty() {
                         words.push(std::mem::take(&mut word));
                     }
+                    kept = 0;
                 }
-                (None, c) => word.push(c),
+                (None, c) => {
+                    word.push(c);
+                    if breaks(c) {
+                        kept = word.len();
+                    }
+                }
             }
         }
+        let kept = quote.map_or(kept, |(_, at)| at);
         words.push(word);
-        Read { words, open_at: quote.map(|(_, at)| at) }
-    }
-
-    /// The part of the word being completed that readline keeps, which every candidate must start
-    /// with: up to and including its last break character (`localhost:` of `localhost:30`), or,
-    /// when the word is inside a quote still open, what came before that quote (readline does not
-    /// break inside one: `"kind:b` keeps nothing).
-    fn already_typed<'a>(&self, current: &'a str, open_at: Option<usize>) -> &'a str {
-        if let Some(at) = open_at {
-            return current.get(..at).unwrap_or("");
-        }
-        let breaks =
-            |c: char| !c.is_whitespace() && c != '"' && c != '\'' && self.wordbreaks.contains(c);
-        match current.rfind(breaks) {
-            Some(at) => current.get(..=at).unwrap_or(""),
-            None => "",
-        }
+        Read { words, kept }
     }
 }
 
@@ -174,10 +171,10 @@ impl Protocol {
     }
 }
 
-/// bash's line, read: the words, and where a still-open quote began in the last one.
+/// bash's line, read: the words, and how many bytes of the last one readline keeps.
 struct Read {
     words: Vec<String>,
-    open_at: Option<usize>,
+    kept: usize,
 }
 
 /// Answer for `argv` (`gea -- <words>`, as the script runs it) into `out`. With no words, the
@@ -197,10 +194,10 @@ pub fn respond(
         return super::write_dynamic(shell, out);
     }
     if let (Shell::Bash, Some(line)) = (shell, &protocol.bash) {
-        let Read { words, open_at } = line.read();
+        let Read { words, kept } = line.read();
         let index = words.len() - 1;
         let current = words.last().map_or("", String::as_str);
-        let typed = line.already_typed(current, open_at).to_owned();
+        let typed = current.get(..kept).unwrap_or("").to_owned();
         let words = words.into_iter().map(OsString::from).collect();
         let found = complete(shell, words, index, cwd)
             .into_iter()
@@ -231,7 +228,8 @@ pub fn complete(
     index: usize,
     cwd: Option<&std::path::Path>,
 ) -> Vec<CompletionCandidate> {
-    let (words, index) = context::expand_alias(words, index, crate::cmd::alias::expand);
+    let (words, index) =
+        context::expand_alias(words, index, |w| crate::cmd::alias::expand_with(w, drop));
     let tree = tree_for(words.get(..index).unwrap_or(&words));
     let ctx = Arc::new(Context::read(shell, words.clone(), index, &tree));
     // `--cwd` on the line, and from here on nothing may write or ask.

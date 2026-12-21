@@ -122,7 +122,7 @@ fn every_no_source_entry_names_a_real_argument() {
 fn completion_sources() {
     let lines: Vec<String> = inventory(&tree())
         .into_iter()
-        .map(|(path, id, source)| format!("{path:<34} {id:<22} {source:?}"))
+        .map(|(path, id, source, rule)| format!("{path:<34} {id:<22} {source:<12?} {rule:?}"))
         .collect();
     insta::assert_snapshot!(lines.join("\n"));
 }
@@ -158,4 +158,29 @@ fn help_topics_and_commands_are_offered_to_help() {
     for want in ["environment", "exit-codes", "pr", "doctor"] {
         assert!(found.contains(&want.to_owned()), "{want}: {found:?}");
     }
+}
+
+/// Bug this prevents: an id such as `commit` or `target` taken for a revision where the value
+/// name says it is a SHA, a path or a method (`pr merge --commit SHA`, `browse [NUMBER | SHA |
+/// PATH]`, `web [METHOD] PATH`).
+#[test]
+fn a_value_name_that_says_otherwise_is_no_revision() {
+    let tree = tree();
+    let found: Vec<(String, String)> =
+        inventory(&tree).into_iter().map(|(p, id, _, _)| (p, id)).collect();
+    for (leaf, id) in
+        [("pr merge", "commit"), ("browse", "commit"), ("browse", "target"), ("web", "target")]
+    {
+        assert!(!found.contains(&(leaf.to_owned(), id.to_owned())), "{leaf} {id} got a source");
+    }
+    // A REF stays one.
+    assert!(found.contains(&("run list".to_owned(), "commit".to_owned())));
+    // A push mirror is not a git remote, and a remote being added has no name to offer.
+    let sources = inventory(&tree);
+    let of = |leaf: &str, id: &str| {
+        sources.iter().find(|(p, i, _, _)| p == leaf && i == id).map(|(_, _, s, _)| *s)
+    };
+    assert_eq!(of("mirror delete", "remote"), Some(Source::PushMirror));
+    assert_eq!(of("repo create", "remote"), None);
+    assert_eq!(of("pr create", "remote"), Some(Source::Remote));
 }

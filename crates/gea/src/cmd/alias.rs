@@ -525,12 +525,30 @@ fn unquote(value: &str) -> Option<String> {
 /// [`check_name`] already refused any alias that shadows a command — and not building the tree
 /// here is what keeps this off the startup budget.
 pub fn expand(argv: &[OsString]) -> Result<Vec<OsString>> {
+    expand_with(argv, |shadowed| common::warn(&shadowed))
+}
+
+/// [`expand`], handing `shadowed` the warning for a user alias that has a command's name rather
+/// than printing it: shell completion, whose stderr lands on the prompt, says nothing.
+///
+/// `alias set` refuses a name a command has, but a command added by a later gea (`doctor`) can
+/// take the name of an alias saved before it. The command wins, as the alias was never meant to
+/// hide one, and the user is told to rename the alias. The tree is built only on this path: a
+/// line whose first word is a user alias.
+pub fn expand_with(argv: &[OsString], shadowed: impl FnOnce(Error)) -> Result<Vec<OsString>> {
     let Some(at) = command_word_index(argv) else { return Ok(argv.to_vec()) };
     let Some(word) = argv[at].to_str() else { return Ok(argv.to_vec()) };
 
     let config = common::Setup::load_config()?;
-    let aliases = with_builtins(config.aliases());
+    let user = config.aliases();
+    let aliases = with_builtins(user.clone());
     if !aliases.contains_key(word) {
+        return Ok(argv.to_vec());
+    }
+    if let Some(expansion) = user.get(word)
+        && is_command(word)
+    {
+        shadowed(shadow_warning(word, expansion));
         return Ok(argv.to_vec());
     }
 
@@ -568,6 +586,24 @@ fn with_builtins(mut user: BTreeMap<String, String>) -> BTreeMap<String, String>
 }
 
 /// The index of the first token that is a command word rather than a flag or a flag's value.
+/// Whether `word` is one of gea's own top-level commands.
+pub fn is_command(word: &str) -> bool {
+    crate::cmd::completion::command_names().iter().any(|n| n == word)
+}
+
+/// The warning for a user alias named `name` that a command of the same name now hides.
+pub fn shadow_warning(name: &str, expansion: &str) -> Error {
+    Error::new(ErrorKind::Warning {
+        problem: format!("the alias {name} is never used: gea now has a command named {name}"),
+        fix: WarningFix::RenameAlias { name: name.to_owned(), expansion: expansion.to_owned() },
+    })
+}
+
+/// The user's aliases a command now hides, with their expansions.
+pub fn shadowed(config: &Config) -> Vec<(String, String)> {
+    config.aliases().into_iter().filter(|(name, _)| is_command(name)).collect()
+}
+
 fn command_word_index(argv: &[OsString]) -> Option<usize> {
     let mut i = 1;
     let mut end_of_flags = false;

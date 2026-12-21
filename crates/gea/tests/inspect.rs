@@ -747,3 +747,28 @@ fn checkout_repositories_on_another_host_carry_it() {
     assert!(found.contains(&"them/r".to_owned()), "{found:?}");
     assert!(found.contains(&format!("{}/o/r", first.name())), "{found:?}");
 }
+
+/// Bug this prevents: an alias saved before gea had a command of the same name (`doctor`)
+/// silently replacing the new command. The command runs, the alias is reported once with how to
+/// rename it, and completion neither expands nor offers it.
+#[test]
+fn an_alias_a_new_command_shadows_is_reported_and_not_expanded() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "[aliases]\ndoctor = \"pr list\"\n").unwrap();
+    let out = cmd(dir.path())
+        .args(["doctor", "--offline", "--json", "name,status,detail"])
+        .output()
+        .unwrap();
+    let stderr = text(&out.stderr);
+    assert_eq!(stderr.matches("the alias doctor is never used").count(), 1, "{stderr}");
+    assert!(stderr.contains("gea alias delete doctor"), "{stderr}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor ran");
+    let config = v.as_array().unwrap().iter().find(|c| c["name"] == "config").unwrap();
+    assert!(config["detail"].as_str().unwrap().contains("alias doctor"), "{v}");
+
+    let out =
+        cmd(dir.path()).env("GEA_COMPLETE", "fish").args(["--", "gea", "doc"]).output().unwrap();
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let found = text(&out.stdout);
+    assert!(found.lines().any(|l| l.starts_with("doctor\t") && !l.contains("alias:")), "{found}");
+}
