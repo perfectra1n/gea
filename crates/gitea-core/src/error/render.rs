@@ -2707,13 +2707,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
         }
 
-        // The loop knows what it waited on and how to resume; nothing has failed, so the one
-        // remedy is to wait again, from where it stopped.
         // The report above already carries each failed check's own fix; this only closes the loop.
         DoctorFailed { rerun, .. } => a
             .todo(Line::text("each failed check above names its fix."))
             .todo(Line::step(1, reaching(ctx, rerun)).and_text("  (once they are fixed)")),
 
+        // The loop knows what it waited on and how to resume; nothing has failed, so the one
+        // remedy is to wait again, from where it stopped.
         StillPending { resume, .. } => a
             .todo(Line::text("nothing has failed yet; it needs more time."))
             .todo(Line::step(1, reaching(ctx, resume)).and_text("  (keep waiting)"))

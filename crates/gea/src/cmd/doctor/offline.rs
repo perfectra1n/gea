@@ -247,40 +247,45 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
         detail.push_str(&format!("; proxy: {}", proxies.join(", ")));
     }
 
+    // Every problem, each with its fix where it has one: fixing the first only to meet the
+    // second on the next run is a slower way to the same place.
+    let mut problems: Vec<(String, Option<Fix>)> = Vec::new();
     if let (Some(a), Some(b)) = (env.get("GEA_TOKEN"), env.get("GITEA_TOKEN"))
         && a != b
     {
-        return Check::warning(
-            CheckName::Environment,
-            format!("{detail}; GEA_TOKEN and GITEA_TOKEN differ, and gea sends GEA_TOKEN's"),
+        problems.push((
+            "GEA_TOKEN and GITEA_TOKEN differ, and gea sends GEA_TOKEN's".to_owned(),
             Some(Fix::shell(&["unset", "GITEA_TOKEN"])),
-        );
+        ));
     }
     if let Some(found) = ["GEA_HOST", "GITEA_HOST"].iter().find_map(|k| env.lookup(k)) {
         let saved = hosts.is_some_and(|h| matches!(h.resolve(&found.value), Ok(Some(_))));
         let token = gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| env.get(v).is_some());
         if !saved && !token {
             let fix = render::command_with("auth login", &[], Some(&found.value), None);
-            return Check::warning(
-                CheckName::Environment,
+            problems.push((
                 format!(
-                    "{detail}; ${} names a host hosts.toml does not save, and no token is set",
+                    "${} names a host hosts.toml does not save, and no token is set",
                     found.name
                 ),
                 Some(Fix::gea(fix)),
-            );
+            ));
         }
     }
     if let Some(value) = env.lookup("GEA_ERROR_FORMAT")
         && value.value.parse::<crate::exit::ErrorFormat>().is_err()
     {
-        return Check::warning(
-            CheckName::Environment,
-            format!("{detail}; ${} is neither text nor json", value.name),
+        problems.push((
+            format!("${} is neither text nor json", value.name),
             Some(Fix::shell(&["unset", &value.name])),
-        );
+        ));
     }
-    Check::ok(CheckName::Environment, detail)
+    if problems.is_empty() {
+        return Check::ok(CheckName::Environment, detail);
+    }
+    let said: Vec<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+    let fix = Fix::all(problems.iter().filter_map(|(_, f)| f.clone()));
+    Check::warning(CheckName::Environment, format!("{detail}; {}", said.join("; ")), fix)
 }
 
 // ------------------------------------------------------------------------------------- host
@@ -491,8 +496,19 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
 /// suffix list, `a.co.uk` and `b.co.uk` would look like one site, and pointing the instance's
 /// `ssh_host` at another site would break it.
 fn same_site(endpoint: &str, host: &str) -> bool {
-    let name = endpoint.rsplit_once(':').map_or(endpoint, |(h, _)| h);
-    name.eq_ignore_ascii_case(host) || !name.contains('.')
+    let name = match endpoint.strip_prefix('[') {
+        // An IPv6 literal, `[::1]:22`: the address is what the brackets hold.
+        Some(rest) => rest.split_once(']').map_or(rest, |(addr, _)| addr),
+        None => endpoint.rsplit_once(':').map_or(endpoint, |(h, _)| h),
+    };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if name.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    // An alias is one plain label: `localhost`, an address, anything with `:` or brackets is a
+    // machine of its own, not a name the instance goes by.
+    let plain = !name.is_empty() && !name.contains(['.', ':', '[', ']']);
+    plain && !name.eq_ignore_ascii_case("localhost") && name.parse::<std::net::IpAddr>().is_err()
 }
 
 // --------------------------------------------------------------------------------- completion
@@ -506,15 +522,22 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)]) -> Check {
             "no completion script where the installers put one; see gea completion --help",
         );
     }
-    for (shell, path, text) in files {
-        let current = text.as_deref().is_some_and(crate::cmd::completion::is_current);
-        if !current {
-            return Check::warning(
-                CheckName::Completion,
-                format!("{} was written by another version of gea", path.display()),
-                Some(Fix::shell(&regenerate(shell, text.as_deref())).to_file(path)),
-            );
-        }
+    // Every stale script, each with the command that regenerates it.
+    let stale: Vec<(&PathBuf, Fix)> = files
+        .iter()
+        .filter(|(_, _, text)| !text.as_deref().is_some_and(crate::cmd::completion::is_current))
+        .map(|(shell, path, text)| {
+            (path, Fix::shell(&regenerate(shell, text.as_deref())).to_file(path))
+        })
+        .collect();
+    if !stale.is_empty() {
+        let paths: Vec<String> = stale.iter().map(|(p, _)| p.display().to_string()).collect();
+        let were = if paths.len() == 1 { "was" } else { "were" };
+        return Check::warning(
+            CheckName::Completion,
+            format!("{} {were} written by another version of gea", paths.join(", ")),
+            Fix::all(stale.into_iter().map(|(_, f)| f)),
+        );
     }
     let listed: Vec<String> = files.iter().map(|(_, p, _)| p.display().to_string()).collect();
     Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
@@ -608,6 +631,23 @@ mod tests {
         assert!(c.detail.contains("GEA_TOKEN") && c.detail.contains("GITEA_TOKEN"), "{}", c.detail);
         assert!(!c.detail.contains("secret"), "{}", c.detail);
         assert_eq!(c.fix.unwrap().to_string(), "unset GITEA_TOKEN");
+    }
+
+    /// Every problem is reported, with every fix, not only the first.
+    #[test]
+    fn every_environment_problem_is_reported() {
+        let env = MapEnv::new()
+            .with("GEA_TOKEN", "one")
+            .with("GITEA_TOKEN", "two")
+            .with("GEA_ERROR_FORMAT", "yaml");
+        let c = environment(&env, None);
+        assert_eq!(c.status, super::super::check::Status::Warning);
+        assert!(
+            c.detail.contains("differ") && c.detail.contains("neither text nor json"),
+            "{}",
+            c.detail
+        );
+        assert_eq!(c.fix.unwrap().to_string(), "unset GITEA_TOKEN && unset GEA_ERROR_FORMAT");
     }
 
     #[test]
@@ -770,6 +810,11 @@ mod tests {
     fn an_endpoint_is_the_instances_only_when_it_plausibly_is() {
         assert!(same_site("forge.test:2222", "forge.test"));
         assert!(same_site("work-forge", "git.example.org"));
+        assert!(same_site("[::1]:22", "[::1]"));
+        // Not aliases: a machine of their own.
+        assert!(!same_site("localhost", "git.example.org"));
+        assert!(!same_site("[::1]:22", "git.example.org"));
+        assert!(!same_site("[fe80::1]", "git.example.org"));
         // A shared domain is not enough: a public suffix makes strangers look like neighbours.
         assert!(!same_site("ssh.example.org", "git.example.org"));
         assert!(!same_site("evil.co.uk", "forge.co.uk"));
@@ -803,6 +848,20 @@ mod tests {
             super::super::check::Status::Ok
         );
         assert_eq!(completion(&[]).status, super::super::check::Status::Skipped);
+        let old = || Some("x\n# gea 0.0.1 dynamic completion\n".to_owned());
+        let both = completion(&[
+            ("bash".to_owned(), PathBuf::from("/b/gea"), old()),
+            ("fish".to_owned(), PathBuf::from("/f/gea.fish"), old()),
+        ]);
+        assert!(
+            both.detail.contains("/b/gea") && both.detail.contains("/f/gea.fish"),
+            "{}",
+            both.detail
+        );
+        assert_eq!(
+            both.fix.unwrap().to_string(),
+            "gea completion bash > /b/gea && gea completion fish > /f/gea.fish"
+        );
         let static_old = Some("x\n# gea 0.0.1 static completion\n".to_owned());
         let c = completion(&[("zsh".to_owned(), PathBuf::from("/f/_gea"), static_old)]);
         assert_eq!(c.fix.unwrap().to_string(), "gea completion zsh --static > /f/_gea");

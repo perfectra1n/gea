@@ -145,6 +145,13 @@ impl Fix {
         Self(format!("{} > {path}", self.0))
     }
 
+    /// Several fixes as one command line, run in turn while each succeeds (`a && b`); `None`
+    /// when there are none.
+    pub fn all(fixes: impl IntoIterator<Item = Fix>) -> Option<Self> {
+        let parts: Vec<String> = fixes.into_iter().map(|f| f.0).collect();
+        (!parts.is_empty()).then(|| Self(parts.join(" && ")))
+    }
+
     /// A command gea's error renderer already wrote out ([`render::first_remedy`]), kept from
     /// an error that could not be.
     pub fn rendered(command: String) -> Self {
