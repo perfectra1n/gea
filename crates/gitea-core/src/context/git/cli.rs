@@ -31,7 +31,11 @@ pub struct GitCli {
 /// and no askpass program. git takes one from `GIT_ASKPASS`, then `core.askPass`, then
 /// `SSH_ASKPASS`, and an empty `GIT_ASKPASS` stops it looking further; `core.askPass` is emptied
 /// and `SSH_ASKPASS` removed as well, for the ssh git runs, which reads `SSH_ASKPASS` itself.
-const NO_PROMPT_ARGS: [&str; 2] = ["-c", "core.askPass="];
+///
+/// `credential.interactive=false` (git 2.46 and later; an older git ignores it) tells git and the
+/// helpers that honour it, Git Credential Manager among them, not to ask; `GCM_INTERACTIVE=never`
+/// says the same to a Git Credential Manager that reads only its own variable.
+const NO_PROMPT_ARGS: [&str; 4] = ["-c", "core.askPass=", "-c", "credential.interactive=false"];
 
 /// What git would otherwise ssh with, as read from its environment and configuration: the inputs
 /// to [`batch_ssh_command`].
@@ -50,7 +54,8 @@ struct SshSetting {
 /// The ssh command line a git that may not prompt runs, as `GIT_SSH_COMMAND`: the one git would
 /// have run, with `-o BatchMode=yes` right after the program, so ssh never asks for a passphrase,
 /// a password or a host key on `/dev/tty` and fails instead. Built on what the user configured, in
-/// git's own order (`GIT_SSH_COMMAND`, `GIT_SSH`, `core.sshCommand`, `ssh`), never in its place.
+/// git's own order (`GIT_SSH_COMMAND`, `core.sshCommand`, `GIT_SSH`, `ssh`, as `connect.c` reads
+/// them), never in its place.
 ///
 /// `None`, leaving git's setting alone, when that ssh is not OpenSSH: `-o` means nothing to plink
 /// or a "simple" ssh. The variant is `GIT_SSH_VARIANT` or `ssh.variant` when one is set to
@@ -62,8 +67,8 @@ struct SshSetting {
 fn batch_ssh_command(ssh: &SshSetting) -> Option<String> {
     let set = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
     let command = set(&ssh.command_env)
-        .or_else(|| set(&ssh.program_env).map(|p| crate::dry_run::shell_word(&p)))
         .or_else(|| set(&ssh.command_config))
+        .or_else(|| set(&ssh.program_env).map(|p| crate::dry_run::shell_word(&p)))
         .unwrap_or_else(|| "ssh".to_owned());
     let (program, end) = first_word(&command);
     let openssh = match ssh.variant.as_deref().map(str::trim) {
@@ -148,10 +153,10 @@ fn ssh_setting_from(var: impl Fn(&str) -> Option<String>, config: &str) -> SshSe
     }
 }
 
-/// Whether `argv` runs a git command that may reach a remote, and so ssh: `fetch`, `pull`,
-/// `push`, `clone` or `ls-remote`, read by [`subcommand`].
+/// Whether `argv` runs a git command that may reach a remote, and so ssh: [`is_network`]'s, read
+/// by [`subcommand`].
 fn reaches_a_remote(argv: &[OsString]) -> bool {
-    matches!(subcommand(argv), Some("fetch" | "pull" | "push" | "clone" | "ls-remote"))
+    subcommand(argv).is_some_and(is_network)
 }
 
 impl GitCli {
@@ -288,6 +293,7 @@ impl GitCli {
             cmd.args(NO_PROMPT_ARGS)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_ASKPASS", "")
+                .env("GCM_INTERACTIVE", "never")
                 .env_remove("SSH_ASKPASS");
             if reaches_a_remote(argv)
                 && let Some(ssh) = self
@@ -600,16 +606,22 @@ mod tests {
                 .map(|(k, v)| {
                     (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
                 })
-                .filter(|(k, _)| k.contains("ASKPASS") || k == "GIT_TERMINAL_PROMPT")
+                .filter(|(k, _)| {
+                    k.contains("ASKPASS") || k == "GIT_TERMINAL_PROMPT" || k == "GCM_INTERACTIVE"
+                })
                 .collect()
         };
         let quiet = GitCli::new().prompting_when(|| false);
-        assert_eq!(args_of(&quiet), ["-c", "core.askPass=", "fetch", "origin"]);
+        assert_eq!(
+            args_of(&quiet),
+            ["-c", "core.askPass=", "-c", "credential.interactive=false", "fetch", "origin"]
+        );
         let mut env = env_of(&quiet);
         env.sort();
         assert_eq!(
             env,
             [
+                ("GCM_INTERACTIVE".to_owned(), Some("never".to_owned())),
                 ("GIT_ASKPASS".to_owned(), Some(String::new())),
                 ("GIT_TERMINAL_PROMPT".to_owned(), Some("0".to_owned())),
                 ("SSH_ASKPASS".to_owned(), None),
@@ -647,10 +659,12 @@ mod tests {
                 s(Some("'/my bin/ssh' -o User=x"), None, Some("ssh -p 2"), None),
                 Some("'/my bin/ssh' -o BatchMode=yes -o User=x"),
             ),
+            // git's order: GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH.
             (
                 s(None, Some("/usr/bin/ssh"), Some("ssh -p 2"), None),
-                Some("/usr/bin/ssh -o BatchMode=yes"),
+                Some("ssh -o BatchMode=yes -p 2"),
             ),
+            (s(None, Some("/usr/bin/ssh"), None, None), Some("/usr/bin/ssh -o BatchMode=yes")),
             (s(None, None, Some("ssh -p 2"), None), Some("ssh -o BatchMode=yes -p 2")),
             // A Windows path, quoted so that its backslashes are separators on every platform.
             (
