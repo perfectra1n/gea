@@ -196,7 +196,7 @@ pub async fn run(
     }
     let event = checked.event;
     let edited = edit_on_diff(rt, &api, &found).await?;
-    if edited.comments.is_empty() && event.is_none() {
+    if nothing_to_send(edited.comments.is_empty(), event.is_none(), args.body.given()) {
         support::note(rt.term(), "no comments were written and no verdict given; nothing to send");
         return Ok(());
     }
@@ -212,6 +212,12 @@ pub async fn run(
         send(rt, globals, args, &api, &found, checked, emit).await
     };
     sent.await.map_err(|e| keep_draft_on(e, || save_draft(rt, &found, &edited.text)))
+}
+
+/// Whether an editor review has nothing to send: no comment written, no verdict, and no body
+/// given with `-b`/`-F` (a body is something to send, so its verdict is asked for instead).
+fn nothing_to_send(no_comments: bool, no_verdict: bool, body_given: bool) -> bool {
+    no_comments && no_verdict && !body_given
 }
 
 /// `err`, naming where the editor session was saved. A dry run's withheld write lost nothing,
@@ -644,6 +650,17 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--body"), "{e}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: `pr review --in-editor -b "looks good"` with no comment written and no
+    /// verdict saying "nothing to send" and dropping the body. A body given is something to
+    /// send: the verdict is asked for (or, unable to ask, refused with exit 2).
+    #[test]
+    fn an_editor_review_with_a_body_is_never_dropped() {
+        assert!(nothing_to_send(true, true, false), "no comments, no verdict, no body");
+        assert!(!nothing_to_send(true, true, true), "a body is something to send");
+        assert!(!nothing_to_send(false, true, false));
+        assert!(!nothing_to_send(true, false, false));
     }
 
     /// Bug this prevents: `-b ''` (or an empty `-F` file) on a review that needs words read as
