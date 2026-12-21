@@ -287,13 +287,15 @@ fn update_branch(
         }
         return Err(diverged(branch, index));
     }
-    let exists = git.rev_exists(&full)?;
-    if exists && !force {
-        let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
+    // The head checked against the branch is the one written, by `update-ref` and only from
+    // where the branch was read (or only if it does not exist yet): a fetch by name would write
+    // whatever the ref had moved to by then, and over a branch moved meanwhile.
+    let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
+    let old = git.ref_id(&full)?;
+    if old.is_some() && !force {
         guard_existing_branch(git, branch, &head, index)?;
     }
-    let refspec = format!("{pull_ref}:{full}");
-    git.fetch(&FetchSpec::new(remote).with_refspec(refspec).forced(force || exists))
+    git.update_ref(&full, &head, old.as_deref())
 }
 
 /// Fetch the pull request's head into no ref, and name its commit, as `<id>^{commit}`.
@@ -659,6 +661,7 @@ mod tests {
     fn the_branch_is_named_fully_where_a_tag_could_shadow_it() {
         let git = gitea_core::context::git::FakeGit::repo()
             .with_branch("main")
+            .with_local_branch("feature", "old", None)
             .with_rev("refs/heads/feature")
             .with_advertised("refs/pull/42/head", "fresh")
             .with_rev("fresh^{commit}")
@@ -669,7 +672,36 @@ mod tests {
             lines.contains("merge-base --is-ancestor refs/heads/feature fresh^{commit}"),
             "{lines}"
         );
-        assert!(lines.contains("refs/pull/42/head:refs/heads/feature"), "{lines}");
+        assert!(lines.contains("update-ref refs/heads/feature fresh^{commit} old"), "{lines}");
+    }
+
+    /// Bug this prevents: the branch force-fetched by name to whatever the ref was at by then,
+    /// not to the head gea had checked it against, and over a branch moved meanwhile. The
+    /// checked head is written with `update-ref`, only from where the branch was read (or only
+    /// if it does not exist yet), and no fetch writes `refs/heads/feature`.
+    #[test]
+    fn the_checked_head_is_written_with_a_compare_and_swap() {
+        let fresh = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("main")
+                .with_advertised("refs/pull/42/head", "fresh")
+                .with_rev("fresh^{commit}")
+        };
+        let new = fresh();
+        update_branch(&new, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        let lines = new.command_lines().join("\n");
+        assert!(
+            lines.contains("update-ref refs/heads/feature fresh^{commit} \n")
+                || lines.ends_with("update-ref refs/heads/feature fresh^{commit} "),
+            "{lines}"
+        );
+        assert!(!lines.contains(":refs/heads/feature"), "{lines}");
+        // -f over a diverged branch: still from where it was.
+        let forced =
+            fresh().with_local_branch("feature", "mine", None).with_rev("refs/heads/feature");
+        update_branch(&forced, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
+        let lines = forced.command_lines().join("\n");
+        assert!(lines.contains("update-ref refs/heads/feature fresh^{commit} mine"), "{lines}");
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
@@ -822,7 +854,8 @@ mod tests {
     fn a_worktree_checkout_leaves_this_checkout_alone() {
         let git = gitea_core::context::git::FakeGit::repo()
             .with_branch("main")
-            .with_advertised("refs/pull/42/head", "fresh");
+            .with_advertised("refs/pull/42/head", "fresh")
+            .with_rev("fresh^{commit}");
         let placed = into_worktree(
             &git,
             "origin",

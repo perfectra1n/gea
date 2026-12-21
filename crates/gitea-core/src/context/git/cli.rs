@@ -386,6 +386,26 @@ mod tests {
         assert_eq!(git.config_get("branch.main.remote").unwrap().as_deref(), Some("upstream"));
     }
 
+    /// A ref moved only from where it was read: `update_ref` refuses one that has moved since
+    /// (or, with no old id, one that exists), and `ref_id` reads where one is.
+    #[test]
+    fn update_ref_is_a_compare_and_swap() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().to_path_buf();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        git_ok(&root, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        let git = GitCli::in_dir(&root);
+        let b = git.ref_id("refs/heads/main").unwrap().expect("main is somewhere");
+        let a = git.stdout_of(&["rev-parse", "HEAD~1"]).unwrap();
+        assert_eq!(git.ref_id("refs/heads/x").unwrap(), None);
+        git.update_ref("refs/heads/x", &format!("{a}^{{commit}}"), None).expect("x is new");
+        assert!(git.update_ref("refs/heads/x", &b, None).is_err(), "x exists now");
+        assert!(git.update_ref("refs/heads/x", &b, Some(&b)).is_err(), "x is not at b");
+        git.update_ref("refs/heads/x", &b, Some(&a)).expect("x is at a");
+        assert_eq!(git.ref_id("refs/heads/x").unwrap().as_deref(), Some(b.as_str()));
+    }
+
     /// Every branch checked out in any worktree of the clone, the main one included, from
     /// `git worktree list --porcelain`; a detached worktree has none.
     #[test]

@@ -321,6 +321,16 @@ impl GitCtx for FakeGit {
 
         // The derived reads, recognised by the exact argv their provided method builds.
         match as_str.as_slice() {
+            // A local branch's tip, as `with_local_branch` set it.
+            ["show-ref", "--verify", "--hash", refname] => {
+                let tip = refname.strip_prefix("refs/heads/").and_then(|name| {
+                    self.branches.borrow().iter().find(|b| b.name == name).map(|b| b.tip.clone())
+                });
+                return Ok(match tip {
+                    Some(tip) => GitOutput::success().with_stdout(format!("{tip}\n")),
+                    None => GitOutput::failure(1, format!("fatal: '{refname}' - not a valid ref")),
+                });
+            }
             ["rev-parse", "--verify", "--quiet", rev] => {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
             }

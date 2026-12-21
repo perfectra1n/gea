@@ -189,11 +189,11 @@ pub const CASES: &[Case] = &[
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
         git: on_the_head_branch,
     },
-    // Under another name: the first write is the fetch into the new branch.
+    // Under another name: the first write is the new branch, made at the fetched head.
     Case {
         argv: &["pr", "checkout", "5", "-R", "o/r", "-b", "review"],
         reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
-        git: checkout,
+        git: on_the_head_branch,
     },
     Case {
         argv: &["pr", "close", "5", "-R", "o/r"],

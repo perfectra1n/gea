@@ -409,6 +409,21 @@ pub trait GitCtx {
         Ok(self.exec(&what.argv(), GitIo::Capture)?.ok)
     }
 
+    /// `git show-ref --verify --hash <refname>`: the id `refname` (a full ref name) points at, or
+    /// `None` when there is no such ref.
+    fn ref_id(&self, refname: &str) -> Result<Option<String>> {
+        let out = self.try_run(&["show-ref", "--verify", "--hash", refname])?;
+        Ok(out.ok.then(|| out.stdout.trim().to_owned()).filter(|id| !id.is_empty()))
+    }
+
+    /// `git update-ref <refname> <new> <old>`: move `refname` to `new` only if it is still at
+    /// `old` (with `None`, only if it does not exist yet) — a compare-and-swap, so a ref someone
+    /// moved meanwhile is refused rather than overwritten.
+    fn update_ref(&self, refname: &str, new: &str, old: Option<&str>) -> Result<()> {
+        self.checked(&to_argv(&["update-ref", refname, new, old.unwrap_or("")]), GitIo::Capture)
+            .map(|_| ())
+    }
+
     /// `git branch [-f] <name> [<start-point>]` — create a branch without switching to it.
     fn create_branch(&self, name: &str, start_point: Option<&str>, force: bool) -> Result<()> {
         let mut args: Vec<&str> = vec!["branch"];
