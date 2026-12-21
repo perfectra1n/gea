@@ -414,17 +414,22 @@ pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
 pub fn requested_reviewers(pr: &PullRequest) -> Vec<String> {
     let owner = pr.base.as_ref().and_then(|b| b.repo.as_ref()).and_then(|r| r.owner.as_ref());
     let users = pr.requested_reviewers.iter().map(|u| u.login.clone());
-    let teams = pr.requested_reviewers_teams.iter().map(|t| {
-        let org = t
-            .organization
-            .as_ref()
-            .map(|o| o.name.as_str())
-            .filter(|n| !n.is_empty())
-            .or_else(|| owner.map(|o| o.login.as_str()))
-            .unwrap_or_default();
-        if org.is_empty() { t.name.clone() } else { format!("{org}/{}", t.name) }
-    });
+    let owner = owner.map(|o| o.login.as_str());
+    let teams = pr.requested_reviewers_teams.iter().map(|t| team_path(t, owner));
     users.chain(teams).collect()
+}
+
+/// A team as `ORG/TEAM`: its organization's name, else the organization's username, else
+/// `owner`, the base repository's owner, whose team one asked to review is. The one spelling
+/// `pr view` and `pr review list` share. Not defanged: the caller does that.
+pub fn team_path(team: &gitea_model::Team, owner: Option<&str>) -> String {
+    let org = team
+        .organization
+        .as_ref()
+        .and_then(|o| [o.name.as_str(), o.username.as_str()].into_iter().find(|n| !n.is_empty()))
+        .or(owner.filter(|o| !o.is_empty()))
+        .unwrap_or_default();
+    if org.is_empty() { team.name.clone() } else { format!("{org}/{}", team.name) }
 }
 
 /// The detail view, shared by `pr view` and the tail of `pr create`.
@@ -709,6 +714,27 @@ mod tests {
             super::add_remote(&gitea_model::PullRequest::default()),
             "git remote add upstream URL"
         );
+    }
+
+    /// Bug this prevents: `pr view` and `pr review list` spelling one team two ways, each
+    /// reading a different field of its organization. Both name it by the organization's name,
+    /// then its username, then the base repository's owner.
+    #[test]
+    fn a_team_reviewer_is_spelled_one_way() {
+        let team = |org: &str| -> gitea_model::Team {
+            serde_json::from_str(&format!(r#"{{"name":"core"{org}}}"#)).unwrap()
+        };
+        let named = team(r#","organization":{"name":"acme","username":"acme-login"}"#);
+        assert_eq!(super::team_path(&named, Some("o")), "acme/core");
+        let by_login = team(r#","organization":{"username":"acme"}"#);
+        assert_eq!(super::team_path(&by_login, Some("o")), "acme/core");
+        assert_eq!(super::team_path(&team(""), Some("o")), "o/core");
+        assert_eq!(super::team_path(&team(""), None), "core");
+        let pr: gitea_model::PullRequest = serde_json::from_str(
+            r#"{"number":1,"requested_reviewers_teams":[{"name":"core","organization":{"username":"acme"}}],"base":{"ref":"main","repo":{"full_name":"o/r","owner":{"login":"o"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(super::requested_reviewers(&pr), ["acme/core"]);
     }
 
     /// Bug this prevents: a failed scan (a 502, say) read as "no pull request has this

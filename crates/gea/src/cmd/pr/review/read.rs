@@ -76,15 +76,15 @@ pub async fn run_list(
     let noun = format!("reviews on #{}", found.pr.number);
     let shown = fetched.counted(&noun);
     let term = *rt.term();
-    emit.list(&fetched.items, shown, |t| table(t, &fetched.items, &term))
+    emit.list(&fetched.items, shown, |t| table(t, &fetched.items, owner, &term))
 }
 
-fn table(t: &mut Table, reviews: &[PullReview], term: &Term) {
+fn table(t: &mut Table, reviews: &[PullReview], owner: &str, term: &Term) {
     t.headers(["ID", "REVIEWER", "STATE", "COMMENTS", "SUBMITTED", "FLAGS"]);
     for r in reviews {
         t.row([
             r.id.to_string(),
-            reviewer(r),
+            reviewer(r, owner),
             render::state_cell(term, r.state.as_str()),
             r.comments_count.to_string(),
             render::ago(r.submitted_at.as_ref(), Blank::Dash),
@@ -93,18 +93,14 @@ fn table(t: &mut Table, reviews: &[PullReview], term: &Term) {
     }
 }
 
-/// The user, or `org/team` for a review requested of a team.
-pub(crate) fn reviewer(r: &PullReview) -> String {
+/// The user, or `org/team` for a review requested of a team of `owner`'s, the base repository's
+/// owner ([`common::team_path`]).
+pub(crate) fn reviewer(r: &PullReview, owner: &str) -> String {
     if let Some(user) = &r.user {
         return sanitize(&user.login, false);
     }
     match &r.team {
-        Some(team) => {
-            let org = team.organization.as_ref().map(|o| o.username.as_str()).unwrap_or_default();
-            let path =
-                if org.is_empty() { team.name.clone() } else { format!("{org}/{}", team.name) };
-            sanitize(&path, false)
-        }
+        Some(team) => sanitize(&common::team_path(team, Some(owner)), false),
         None => render::dash(""),
     }
 }
@@ -139,7 +135,7 @@ pub async fn run_view(
             args.review.get(),
         )
         .await?;
-    emit.text(&detail(&review, &comments, rt.term()))
+    emit.text(&detail(&review, &comments, &found.slug.owner, rt.term()))
 }
 
 /// One review, by id; a 404 names the review rather than the route.
@@ -172,11 +168,11 @@ pub(crate) fn missing_review(
 }
 
 /// The review's fields, its body, then each inline comment as `path:line` and its text.
-fn detail(review: &PullReview, comments: &[PullReviewComment], term: &Term) -> String {
+fn detail(review: &PullReview, comments: &[PullReviewComment], owner: &str, term: &Term) -> String {
     let mut t = Table::new(term);
     let rows = [
         ("Review", review.id.to_string()),
-        ("Reviewer", reviewer(review)),
+        ("Reviewer", reviewer(review, owner)),
         ("State", render::state_cell(term, review.state.as_str())),
         ("Submitted", render::ago(review.submitted_at.as_ref(), Blank::Dash)),
         ("Commit", render::dash(&sanitize(&review.commit_id, false))),
@@ -214,7 +210,8 @@ mod tests {
 
     const PR: &str = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
     const REVIEWS: &str = r#"[{"id":9,"state":"APPROVED","comments_count":0,"user":{"login":"bob"},"official":true},
-        {"id":10,"state":"REQUEST_REVIEW","comments_count":0,"team":{"name":"core","organization":{"username":"acme"}}},
+        {"id":10,"state":"REQUEST_REVIEW","comments_count":0,"team":{"name":"core","organization":{"name":"acme","username":"acme-login"}}},
+        {"id":12,"state":"REQUEST_REVIEW","comments_count":0,"team":{"name":"docs"}},
         {"id":11,"state":"COMMENT","comments_count":1,"user":{"login":"carol"},"stale":true,"dismissed":true,"body":"see inline"}]"#;
     const REVIEW: &str = r#"{"id":11,"state":"COMMENT","comments_count":1,"user":{"login":"carol"},"body":"see **inline**","commit_id":"abc","html_url":"https://forge.test/o/r/pulls/42#pullrequestreview-11"}"#;
     const COMMENTS: &str = r#"[{"id":5,"pull_request_review_id":11,"path":"src/a.rs","position":3,"original_position":0,"body":"rename this","user":{"login":"carol"}}]"#;
