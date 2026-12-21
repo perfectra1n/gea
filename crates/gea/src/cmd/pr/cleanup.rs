@@ -125,18 +125,26 @@ pub fn recorded_checkouts(git: &dyn GitCtx) -> Vec<(String, RepoSlug, i64)> {
         .collect()
 }
 
+/// Whether the record `(name, repo, number)` ([`recorded_checkouts`]) names `pr`, of `slug`, for
+/// the branch `name`: the same repository and number, and never on the pull request's base or
+/// default branch, which no checkout of it is. The one reading of a record, for `pr clean` and
+/// `pr list --local`.
+pub fn record_names(
+    (name, repo, number): (&str, &RepoSlug, i64),
+    slug: &RepoSlug,
+    pr: &PullRequest,
+) -> bool {
+    repo.same_repo(slug) && number == pr.number.get() && !protected_name(name, pr)
+}
+
 /// The local branch `pr checkout` recorded for this pull request, if it still exists and is not
 /// the base or default branch itself.
 fn recorded_for(git: &dyn GitCtx, found: &common::Found) -> Option<String> {
-    let pr = &found.pr;
     recorded_checkouts(git)
         .into_iter()
-        .filter(|(_, repo, n)| repo.same_repo(&found.slug) && *n == pr.number.get())
+        .filter(|(name, repo, n)| record_names((name, repo, *n), &found.slug, &found.pr))
         .map(|(name, _, _)| name)
-        .find(|name| {
-            !protected_name(name, pr)
-                && git.rev_exists(&format!("refs/heads/{name}")).unwrap_or(false)
-        })
+        .find(|name| git.rev_exists(&format!("refs/heads/{name}")).unwrap_or(false))
 }
 
 /// Whether `branch`, whose tip is the pull request's head commit, is the head's by that commit:

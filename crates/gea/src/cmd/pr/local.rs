@@ -92,10 +92,9 @@ pub async fn rows(
     // tracks, unless that pull request is closed and an open one matches.
     let recorded = super::cleanup::recorded_checkouts(git);
     let recorded_pr = |b: &LocalBranch| {
-        recorded
-            .iter()
-            .find(|(name, repo, _)| *name == b.name && repo.same_repo(slug))
-            .and_then(|(_, _, n)| prs.iter().find(|pr| pr.number.get() == *n))
+        recorded.iter().filter(|(name, _, _)| *name == b.name).find_map(|(name, repo, n)| {
+            prs.iter().find(|pr| super::cleanup::record_names((name, repo, *n), slug, pr))
+        })
     };
     let mut rows: Vec<LocalRow> = branches
         .iter()
@@ -512,6 +511,40 @@ mod tests {
         let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let feature = listed.rows.iter().find(|r| r.branch == "feature").expect("listed");
         assert_eq!(feature.number, Some(3), "{feature:?}");
+    }
+
+    /// Bug this prevents: a recorded pull request trusted for a branch named like its base or
+    /// default branch (a `main` recorded by mistake, or by a `-b main` checkout), labelling the
+    /// local `main` with it. The record is read under the same rule `pr clean` reads it.
+    #[tokio::test]
+    async fn a_record_on_the_base_branch_is_not_trusted() {
+        let git = FakeGit::repo().with_branch("other").with_local_branch(
+            "main",
+            "7777777777777777777777777777777777777777",
+            Some("origin"),
+        );
+        super::super::cleanup::record_checkout(
+            &git,
+            "main",
+            &RepoSlug::new("o", "r"),
+            gitea_core::types::ids::IssueIndex::new(10),
+        )
+        .unwrap();
+        let open = r#"[{"number":10,"title":"t","state":"open",
+            "head":{"ref":"feature","sha":"8888888888888888888888888888888888888888","repo":{"full_name":"o/r"}},
+            "base":{"ref":"main","repo":{"full_name":"o/r"}}}]"#;
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| {
+                testing::paged(c, if c.query_param("state") == Some("open") { open } else { "[]" })
+            },
+        ));
+        let api = testing::api(fake);
+        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let main = listed.rows.iter().find(|r| r.branch == "main").expect("listed");
+        assert_eq!(main.number, None, "{main:?}");
     }
 
     /// A clone with 35 branches, none with a pull request.
