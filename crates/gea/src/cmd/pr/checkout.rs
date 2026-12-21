@@ -438,17 +438,18 @@ fn refuse_checked_out_elsewhere(git: &dyn GitCtx, branch: &str, index: i64) -> R
     // In use as git reckons it: checked out, or held by a rebase or bisect stopped there.
     let Some(path) = git.branch_in_use(branch)? else { return Ok(()) };
     if is_this_worktree(git, &path) {
+        // Not `--detach` or `-b`: either would move this worktree's HEAD from under the
+        // rebase or bisect it is in the middle of.
         return Err(usage(crate::output::table::defang_line(&format!(
             "{branch} is held by a rebase or bisect stopped in this worktree; finish or abort it \
-             here first (git rebase --abort, git bisect reset), or check out #{index} with \
-             --detach, under another name with -b <name>, or into a new worktree with \
-             --worktree <path>"
+             here first (`git rebase --continue` or `git rebase --abort`, `git bisect reset`), \
+             or check out #{index} into a new worktree with `--worktree PATH`"
         ))));
     }
     Err(usage(crate::output::table::defang_line(&format!(
         "{branch} is in use (checked out, or held by a rebase or bisect) in the worktree at {}; \
-         check out #{index} there, or here with --detach, under another name with -b <name>, or \
-         into a new worktree with --worktree <path>",
+         check out #{index} there, or here with `--detach`, under another name with `-b NAME`, \
+         or into a new worktree with `--worktree PATH`",
         path.display()
     ))))
 }
@@ -473,7 +474,7 @@ fn guard_existing_branch(git: &dyn GitCtx, branch: &str, head: &str, index: i64)
 fn diverged(branch: &str, index: i64) -> gitea_core::Error {
     usage(format!(
         "local branch {branch} already exists and has commits #{index} does not; pass -f to reset \
-         it to the pull request's tip, or -b <name> to check out under another name"
+         it to the pull request's tip, or `-b NAME` to check out under another name"
     ))
 }
 
@@ -666,7 +667,8 @@ mod tests {
 
         let diverged = FakeGit::repo().with_advertised(pull, "fresh");
         let e = guard_existing_branch(&diverged, "feature", "fresh^{commit}", 5).unwrap_err();
-        assert!(e.to_string().contains("-b <name>"), "{e}");
+        assert!(e.to_string().contains("`-b NAME`"), "{e}");
+        crate::cmd::support::testing::assert_pasteable(&e.to_string());
     }
 
     /// Bug this prevents: a force-push between `ls-remote` and the fetch leaving gea holding an
@@ -824,7 +826,8 @@ mod tests {
         let e = refuse_checked_out_elsewhere(&git, "feature", 42).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         let said = e.to_string();
-        for part in ["/fake/feature", "--detach", "-b <name>", "--worktree"] {
+        crate::cmd::support::testing::assert_pasteable(&said);
+        for part in ["/fake/feature", "--detach", "-b NAME", "--worktree PATH"] {
             assert!(said.contains(part), "{part}: {said}");
         }
         assert!(git.command_lines().iter().all(|l| !l.starts_with("fetch")));
@@ -963,7 +966,13 @@ mod tests {
         // worktree at <here>", as if it were another one. It is this one: finish it here.
         let here = GitCli::in_dir(&other);
         let e = refuse_checked_out_elsewhere(&here, "feature", 42).expect_err("in use");
-        assert!(e.to_string().contains("stopped in this worktree; finish or abort it"), "{e}");
+        let said = e.to_string();
+        assert!(said.contains("stopped in this worktree; finish or abort it"), "{said}");
+        // Bug this prevents: `--detach` or `-b` offered here, which would move this worktree's
+        // HEAD from under the rebase. Only finishing it, or another worktree, is offered.
+        assert!(said.contains("`--worktree PATH`"), "{said}");
+        assert!(!said.contains("--detach") && !said.contains("-b "), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
