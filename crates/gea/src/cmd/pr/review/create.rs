@@ -436,17 +436,29 @@ pub(crate) async fn check_paths(
         found.index(),
         &query,
     );
+    // Gitea files a review comment under the file's current name, on either side of the diff;
+    // a renamed file's old name is no path a comment can be on.
     let mut changed = Vec::new();
+    let mut renamed = Vec::new();
     while let Some(file) = stream.next().await {
         let file = file?;
-        changed.push(file.filename);
         if !file.previous_filename.is_empty() {
-            changed.push(file.previous_filename);
+            renamed.push((file.previous_filename, file.filename.clone()));
         }
+        changed.push(file.filename);
     }
     comments
         .iter()
         .map(|c| {
+            if let Some((_, new)) =
+                renamed.iter().find(|(old, _)| *old == c.path && !changed.contains(&c.path))
+            {
+                return Err(usage(crate::output::table::defang_line(&format!(
+                    "{} was renamed to {new} in #{}, and Gitea files a comment under the current \
+                     name, on either side of the diff; use {new}",
+                    c.path, found.pr.number
+                ))));
+            }
             if !changed.contains(&c.path) {
                 return Err(usage(format!(
                     "{} is not among the files #{} changes, and Gitea would file a comment on it \
@@ -692,16 +704,29 @@ mod tests {
 
     #[tokio::test]
     async fn inline_comments_carry_the_side_in_the_position_the_api_reads() {
-        let a = args(&["gea", "--line", "src/new.rs:3=new", "--old-line", "src/old.rs:9=old"]);
+        let a = args(&["gea", "--line", "src/new.rs:3=new", "--old-line", "src/new.rs:9=old"]);
         let comments: Vec<LineComment> = a.lines.iter().chain(&a.old_lines).cloned().collect();
         let sent = check_paths(&testing::api(fake()), &found(), &host(), &comments).await.unwrap();
         assert_eq!(
             serde_json::to_value(&sent).unwrap(),
             serde_json::json!([
                 {"path": "src/new.rs", "body": "new", "new_position": 3},
-                {"path": "src/old.rs", "body": "old", "old_position": 9},
+                {"path": "src/new.rs", "body": "old", "old_position": 9},
             ])
         );
+    }
+
+    /// Bug this prevents: a comment on a renamed file's old name accepted, though Gitea files
+    /// review comments under the file's current name, so it landed where no view shows it. The
+    /// old name is refused, naming the new one; either side of the diff is the new name's.
+    #[tokio::test]
+    async fn a_renamed_files_old_name_is_refused_naming_the_new_one() {
+        let a = args(&["gea", "--old-line", "src/old.rs:9=old"]);
+        let e =
+            check_paths(&testing::api(fake()), &found(), &host(), &a.old_lines).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("src/old.rs") && said.contains("src/new.rs"), "{said}");
     }
 
     #[tokio::test]
