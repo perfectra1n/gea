@@ -21,6 +21,8 @@ const GLOB_META: &[char] = &['*', '?', '[', '{'];
 ///   directory matches everything under it, as a name does (`packages/*` is every file in every
 ///   package); with a trailing slash (`packages/*/`, or on one brace alternative as in
 ///   `{docs/,src/}`) it matches only directories.
+///
+/// The root on its own (`/`, `./` or `.`) matches the whole tree.
 #[derive(Debug, Clone)]
 pub struct PathGlob {
     raw: String,
@@ -104,12 +106,15 @@ impl FromStr for PathGlob {
         let trimmed = raw.trim_start_matches("./");
         let anchored = trimmed.starts_with('/') || trimmed.len() < raw.len();
         let pattern = trimmed.trim_start_matches('/');
-        if pattern.is_empty() {
+        if raw.is_empty() {
             return Err(Refusal::new(
                 "the path pattern is empty; pass a file, a directory/ or a glob such as '*.rs'",
             ));
         }
-        let shape = if pattern.contains(GLOB_META) {
+        let shape = if pattern.is_empty() || pattern == "." {
+            // The root on its own (`/`, `./`, `.`) is the directory everything is under.
+            Shape::Dir(String::new())
+        } else if pattern.contains(GLOB_META) {
             // As a name, `app/[id]/` is the directory `app/[id]`; as a glob, `packages/*/` is
             // `packages/*` matched against directories only.
             let bare = pattern.trim_end_matches('/');
@@ -234,8 +239,18 @@ mod tests {
     #[test]
     fn empty_and_broken_patterns_are_refused() {
         assert!("".parse::<PathGlob>().is_err());
-        assert!("/".parse::<PathGlob>().is_err());
         assert!("[a".parse::<PathGlob>().is_err());
+    }
+
+    /// Bug this prevents: `/` or `./` (the repository root, as a leading one reads) refused as
+    /// an empty pattern. On its own it names the root, so it matches the whole tree.
+    #[test]
+    fn the_root_on_its_own_matches_the_whole_tree() {
+        for root in ["/", "./", ".", "//"] {
+            let g = glob(root);
+            assert!(g.matches("a.rs") && g.matches("src/deep/a.rs"), "{root}");
+            assert_eq!(g.to_string(), root);
+        }
     }
 
     /// A path with glob characters in its name (Next.js routes) still matches itself, and
