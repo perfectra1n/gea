@@ -472,12 +472,49 @@ pub async fn run(
         }
     }
     if let Some(body) = merge_body(&strategy) {
-        api.repo()
+        let merged = api
+            .repo()
             .merge_pull_request(&found.slug.owner, &found.slug.name, found.index(), &body)
-            .await?;
+            .await;
+        if let (Err(err), Strategy::ManuallyMerged(commit)) = (merged, &strategy) {
+            let base = found.pr.base.as_ref().map_or("", |b| b.r#ref.as_str());
+            return Err(explain_manual_refusal(err, commit, &found.slug, base));
+        }
     }
     report(rt, &found, &strategy);
     Ok(())
+}
+
+/// A manual merge refused because the base branch does not hold `commit`, said as that; any
+/// other refusal as it came.
+///
+/// Gitea checks the commit is on the base branch (`services/pull/merge.go`, `MergedManually`)
+/// and gives no reason a user could act on: up to 1.26 a 409 whose body is `{}` — its handler
+/// encodes the bare Go error ("Wrong commit ID") as JSON, which has no fields — and from 28 a
+/// 400 "commit not found in base branch", which gea would otherwise report as a rejected field.
+/// The commit is a value the user typed, so it is a usage error, exit 2, like an id that is not
+/// a commit at all ([`full_commit`]).
+fn explain_manual_refusal(err: Error, commit: &CommitSha, slug: &RepoSlug, base: &str) -> Error {
+    let off_base = match (err.ctx.status, err.kind()) {
+        // The classifier relays a body with no message as it came: `{}`.
+        (Some(409), ErrorKind::Conflict { server_message }) => {
+            matches!(server_message.trim(), "" | "{}")
+        }
+        (Some(400), ErrorKind::Validation { server_message: Some(m), .. }) => {
+            m.contains("not found in base branch")
+        }
+        _ => false,
+    };
+    if !off_base {
+        return err;
+    }
+    let base = if base.is_empty() { "BASE" } else { base };
+    support::usage(format!(
+        "--commit {commit} is not on {base}, the base branch in {slug}: a manual merge is \
+         recorded only by a commit the base branch already holds. Push the merge to {base} \
+         first, or pass the commit that did reach it (`{}`)",
+        support::git_hint(&["rev-parse", &format!("origin/{base}")])
+    ))
 }
 
 /// `DELETE /repos/{owner}/{repo}/pulls/{index}/merge`.
@@ -815,6 +852,62 @@ mod tests {
         let sent = testing::body(&t, "POST", "/api/v1/repos/them/proj/pulls/7/merge");
         assert_eq!(sent["do"], "manually-merged");
         assert_eq!(sent["merge_commit_id"], SHA);
+    }
+
+    /// The error a manual merge by [`SHA`] into `main` gets from a server answering `canned`.
+    async fn manual_refusal(canned: Canned) -> Error {
+        let t = Arc::new(testing::on(
+            testing::transport(),
+            "POST",
+            "/api/v1/repos/them/proj/pulls/7/merge",
+            canned,
+        ));
+        let commit: CommitSha = SHA.parse().expect("a full sha");
+        let body = merge_body(&Strategy::ManuallyMerged(commit.clone())).expect("a merge");
+        let err = testing::api_at(testing::EXAMPLE, t)
+            .repo()
+            .merge_pull_request("them", "proj", 7, &body)
+            .await
+            .expect_err("refused");
+        let slug: RepoSlug = "them/proj".parse().expect("a slug");
+        explain_manual_refusal(err, &commit, &slug, "main")
+    }
+
+    /// Bug this prevents: a manual merge by a commit the base branch does not hold, reported as
+    /// a conflict with no reason at all. Gitea up to 1.26 answers it with a 409 whose body is
+    /// `{}` (its handler encodes a bare Go error, "Wrong commit ID", as JSON); Gitea 28 with a 400
+    /// saying "commit not found in base branch". Both now say which commit, which branch, and
+    /// how to find the right one.
+    #[tokio::test]
+    async fn a_manual_merge_by_a_commit_off_the_base_branch_says_so() {
+        for canned in [
+            Canned::json(409, "{}"),
+            Canned::json(
+                400,
+                r#"{"message":"commit not found in base branch","url":"https://x/api/swagger"}"#,
+            ),
+        ] {
+            let err = manual_refusal(canned).await;
+            let rendered =
+                gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+            assert!(rendered.contains(&format!("{SHA} is not on main")), "{rendered}");
+            assert!(rendered.contains("git rev-parse origin/main"), "{rendered}");
+            assert_eq!(err.exit_code(), 2, "{rendered}");
+        }
+    }
+
+    /// Any other refusal keeps the server's own words.
+    #[tokio::test]
+    async fn another_manual_merge_refusal_is_left_as_the_server_said() {
+        let err = manual_refusal(Canned::json(
+            405,
+            r#"{"message":"merge strategy is not allowed or is invalid"}"#,
+        ))
+        .await;
+        let rendered =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(rendered.contains("merge strategy is not allowed"), "{rendered}");
+        assert!(!rendered.contains("is not on main"), "{rendered}");
     }
 
     /// Without a commit there is nothing for the server to record; refused locally, exit 2.

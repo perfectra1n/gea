@@ -673,9 +673,27 @@ fn a_manually_merged_pull_request_records_the_commit_that_merged_it() {
     // included, so the merge succeeds and gea must not warn that the draft would be refused.
     let index = open_pull_request(&repo, scratch.path(), "manual", "m.txt", "WIP: landed by hand");
     let head = git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    let number = index.to_string();
+
+    // A commit the repository holds but the base branch does not, yet: Gitea refuses to record
+    // it (a 400 here; a 409 with an empty body up to 1.26), and gea says which branch lacks it.
+    inst.gea([
+        "pr",
+        "merge",
+        &number,
+        "-s",
+        "manually-merged",
+        "--commit",
+        &head,
+        "-R",
+        &repo.slug(),
+    ])
+    .assert_code(2, "a commit not on the base branch")
+    .assert_says(&format!("{head} is not on main"));
+    assert_eq!(pull(&repo, index)["merged"], false, "nothing was recorded");
+
     // The merge, done outside Gitea: a fast-forward of `main` to the pull request's head.
     git(scratch.path(), &["push", "--quiet", "origin", "manual:main"]);
-    let number = index.to_string();
 
     // An id that is not in the repository is refused before the merge request.
     inst.gea([
