@@ -116,31 +116,31 @@ fn outer_braces(chars: &[char]) -> Result<Option<(usize, usize)>, String> {
     Ok(None)
 }
 
-/// The text between braces, split at its top-level commas.
+/// The text between braces, split at its top-level commas: not one escaped, inside nested
+/// braces, or inside a `[...]` class, which is copied whole.
 fn split_top_level(inner: &[char]) -> Vec<String> {
     let mut parts = vec![String::new()];
     let mut depth = 0usize;
-    let mut chars = inner.iter().copied();
-    while let Some(c) = chars.next() {
+    let mut i = 0;
+    while i < inner.len() {
+        let c = inner[i];
+        let mut end = i;
         match c {
-            '\\' => {
-                if let Some(part) = parts.last_mut() {
-                    part.push('\\');
-                    part.extend(chars.next());
-                }
-                continue;
-            }
+            '\\' => end = (i + 1).min(inner.len() - 1),
+            '[' => end = class_end(inner, i).unwrap_or(i),
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
                 parts.push(String::new());
+                i += 1;
                 continue;
             }
             _ => {}
         }
         if let Some(part) = parts.last_mut() {
-            part.push(c);
+            part.extend(&inner[i..=end]);
         }
+        i = end + 1;
     }
     parts
 }
@@ -309,6 +309,16 @@ impl<'a> Matcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a `,` inside a class split the alternatives, so `{a[,]b,c}` became
+    /// `a[`, `]b` and `c`. A class is one piece, its commas included.
+    #[test]
+    fn a_comma_in_a_class_does_not_split_braces() {
+        let glob = Glob::new("{a[,]b,c}").unwrap();
+        assert!(glob.matches("a,b", Separator::None));
+        assert!(glob.matches("c", Separator::None));
+        assert!(!glob.matches("a[", Separator::None) && !glob.matches("]b", Separator::None));
+    }
 
     fn path(pattern: &str, text: &str) -> bool {
         Glob::new(pattern).expect(pattern).matches(text, Separator::Slash)
