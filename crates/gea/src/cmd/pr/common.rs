@@ -124,7 +124,7 @@ async fn locate(
             rt.git(),
             "a pull request's number, URL or branch name",
         )?;
-        return for_branch(rt, api, slug, &branch).await;
+        return for_branch(rt, api, slug, &branch, Named::Current).await;
     };
     let (slug, index) = match selector.named() {
         PrRef::Url(url) => {
@@ -136,18 +136,51 @@ async fn locate(
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {
             let slug = rt.repo(globals)?.slug.clone();
-            return for_branch(rt, api, slug, branch).await;
+            return for_branch(rt, api, slug, branch, Named::Typed).await;
         }
     };
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
     Ok(Found { slug, pr })
 }
 
-/// `branch`'s pull request in `slug`, typed or the current branch, by [`the_branchs`]'s rule: a
-/// pull request `pr checkout` recorded on it that is open needs no scan (`pr/7`, a fork's
-/// checkout, is found only so); otherwise the one the branch's name finds, open, wins over a
-/// closed record.
-async fn for_branch(rt: &Runtime, api: &Api, slug: RepoSlug, branch: &str) -> Result<Found> {
+/// How the branch [`for_branch`] looks up was named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// The branch checked out: it is the local branch, so what `pr checkout` recorded on it
+    /// speaks first.
+    Current,
+    /// Typed on the command line: a name on the server first, since `fix` typed means the
+    /// pull request whose head is `fix`, not whatever a local branch of that name was once
+    /// checked out for.
+    Typed,
+}
+
+/// `branch`'s pull request in `slug`.
+///
+/// The current branch goes by [`the_branchs`]'s rule: a pull request `pr checkout` recorded on
+/// it that is open needs no scan (`pr/7`, a fork's checkout, is found only so); otherwise the
+/// one the branch's name finds, open, wins over a closed record. A typed branch is the pull
+/// request whose head on the server is that branch; the record answers only when no pull
+/// request has it (`pr/7` again, which only the record knows).
+async fn for_branch(
+    rt: &Runtime,
+    api: &Api,
+    slug: RepoSlug,
+    branch: &str,
+    named: Named,
+) -> Result<Found> {
+    if named == Named::Typed {
+        return match by_branch(api, Clone::of(rt), &slug, branch).await {
+            Ok(pr) => Ok(Found { slug, pr }),
+            Err(e) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => {
+                match recorded_on(rt.git(), api, &slug, branch).await? {
+                    Some(found) => Ok(found),
+                    None => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+    }
     let recorded = recorded_on(rt.git(), api, &slug, branch).await?.map(|f| f.pr);
     if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
         return Ok(Found { slug, pr: pr.clone() });
@@ -551,8 +584,8 @@ mod tests {
     }
 
     /// Bug this prevents: `pr view pr/7`, the branch typed, scanning for a pull request whose
-    /// head is `pr/7`, which none is, though the branch with no argument finds #7 by its record.
-    /// A typed branch is looked up as the current one is.
+    /// head is `pr/7`, which none is, and saying there is none, though the branch with no
+    /// argument finds #7 by its record. When the scan finds none, the record answers.
     #[test]
     fn a_typed_branchs_recorded_pull_request_is_found_too() {
         use std::sync::Arc;
@@ -562,12 +595,16 @@ mod tests {
         use crate::cmd::support::testing;
 
         let pr = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
-        let fake = Arc::new(testing::on(
+        let fake = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/7",
             Canned::json(200, pr),
-        ));
+        );
+        // No pull request has `pr/7` as its head: only the record knows it.
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", |c| {
+            testing::paged(c, "[]")
+        }));
         let on_main = || on_a_fork_checkout().with_branch("main");
         let (result, out) = testing::run_captured(
             &["pr", "view", "pr/7", "--json", "number"],
@@ -576,7 +613,42 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":7}"#);
-        assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls").is_empty(), "no scan");
+    }
+
+    /// Bug this prevents: `pr checkout 7 -b fix`, then #12 opened from the server's branch
+    /// `fix`: `pr merge fix` (any verb given `fix`) acting on #7, which the local branch `fix`
+    /// was checked out for, rather than #12, whose head `fix` is. A typed branch is the server's
+    /// first; the record answers only when no pull request has it.
+    #[test]
+    fn a_typed_branch_is_the_servers_head_before_a_record() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let seven = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let twelve = r#"{"number":12,"title":"fix","state":"open","head":{"ref":"fix","sha":"def","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, seven),
+        );
+        let list = format!("[{twelve},{seven}]");
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", move |c| {
+            testing::paged(c, &list)
+        }));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("main")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.fix.gea-pr", "o/r#7")
+        };
+        let (result, out) =
+            testing::run_captured(&["pr", "view", "fix", "--json", "number"], fake, git);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":12}"#);
     }
 
     /// Bug this prevents: `feature`, recorded by `pr checkout` for #7, now closed, while #12 was
