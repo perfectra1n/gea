@@ -9,7 +9,7 @@
 //! | --- | --- |
 //! | `42`, `#42` | that number |
 //! | `https://…/pulls/42` | that number, in the repository the URL names |
-//! | `my-branch` | the pull request whose head is that branch |
+//! | `my-branch` | the pull request whose head is that branch, in this repository (a fork's as `owner:branch`) |
 //! | *nothing* | the pull request for the branch you are on |
 //!
 //! The last one is the whole reason this group exists. `gea pr merge` in a checkout, with no
@@ -26,6 +26,8 @@
 
 use gitea_client::Api;
 use gitea_core::config::HostKey;
+use gitea_core::context::git::{GitCtx, LocalBranch};
+use gitea_core::context::remote_url::RemoteTarget;
 use gitea_core::error::Resource;
 use gitea_core::error::render::{self, Command};
 use gitea_core::types::RepoSlug;
@@ -138,7 +140,7 @@ async fn locate(
         if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
             return Ok(Found { slug, pr: pr.clone() });
         }
-        let pr = match (by_branch(api, &slug, &branch).await, recorded) {
+        let pr = match (by_branch(api, Clone::of(rt), &slug, &branch).await, recorded) {
             (Ok(named), recorded) => the_branchs(recorded, Some(named)).unwrap_or_default(),
             // Only "no pull request has this branch" falls back to the record: a scan that
             // failed (the network, a 401, a 5xx) is the answer, not a reason to act on a closed
@@ -160,7 +162,7 @@ async fn locate(
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
         PrRef::Branch(branch) => {
             let slug = rt.repo(globals)?.slug.clone();
-            let pr = by_branch(api, &slug, branch).await?;
+            let pr = by_branch(api, Clone::of(rt), &slug, branch).await?;
             return Ok(Found { slug, pr });
         }
     };
@@ -215,22 +217,97 @@ async fn recorded_on(
 /// `branch` as its head; any other failure is returned.
 pub(crate) async fn branch_pr(
     api: &Api,
+    clone: Clone<'_>,
     slug: &RepoSlug,
     branch: &str,
 ) -> Result<Option<PullRequest>> {
-    match by_branch(api, slug, branch).await {
+    match by_branch(api, clone, slug, branch).await {
         Ok(pr) => Ok(Some(pr)),
         Err(e) if matches!(e.kind(), ErrorKind::ResourceNotFound { .. }) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// The pull request whose head branch is `branch`, open or closed, from this repository or a
-/// fork: see [`resolve::pr_for_branch`].
-async fn by_branch(api: &Api, slug: &RepoSlug, branch: &str) -> Result<PullRequest> {
+/// The pull request whose head is the branch `branch`, open or closed, under
+/// [`heads_branch`]'s rule: see [`resolve::pr_for_branch`].
+async fn by_branch(
+    api: &Api,
+    clone: Clone<'_>,
+    slug: &RepoSlug,
+    branch: &str,
+) -> Result<PullRequest> {
     let how = PrForBranch { states: StateFilter::All, base_repo_only: false, scan: BRANCH_SCAN };
-    let scan = resolve::scan_for_branch(api, slug, branch, how).await?;
+    let local =
+        clone.git.local_branches().ok().and_then(|all| all.into_iter().find(|b| b.name == branch));
+    let keep = |pr: &PullRequest| heads_branch(clone, slug, branch, local.as_ref(), pr);
+    let scan = resolve::scan_for_branch_where(api, slug, branch, how, keep).await?;
     scan.pr.ok_or_else(|| no_pull_request_for(slug, branch, scan.capped))
+}
+
+/// The clone a branch is read in: its branches' tips and upstreams, and the host its remotes'
+/// URLs are read against.
+#[derive(Clone, Copy)]
+pub struct Clone<'a> {
+    pub git: &'a dyn GitCtx,
+    pub host: RemoteTarget<'a>,
+}
+
+impl<'a> Clone<'a> {
+    pub fn of(rt: &'a Runtime) -> Self {
+        Self { git: rt.git(), host: rt.remote_target() }
+    }
+}
+
+/// Whether `pr`, whose head is named `branch`, is that branch's: the one rule every verb's
+/// "this branch's pull request" follows, besides the record `pr checkout` leaves
+/// ([`recorded_on`]).
+///
+/// A head in this repository is the branch of its name. A fork's is never the branch by its name
+/// alone (`alice/r`'s `main` is not your `main`): only when it is typed as `owner:branch`, when
+/// the local branch (`local`) tracks that fork's branch, or when the local branch is at the head
+/// commit — and never by commit for the base or default branch, nor for one the base already has
+/// that commit for ([`super::cleanup::commit_match_is_the_heads`]).
+pub fn heads_branch(
+    clone: Clone<'_>,
+    slug: &RepoSlug,
+    branch: &str,
+    local: Option<&LocalBranch>,
+    pr: &PullRequest,
+) -> bool {
+    let Some(head) = pr.head.as_ref() else { return false };
+    if head_in_repo(slug, pr) {
+        return head.r#ref == branch;
+    }
+    if branch.contains(':') && head.label == branch {
+        return true;
+    }
+    let Some(local) = local.filter(|l| l.name == branch) else { return false };
+    let at_the_head = !head.sha.is_empty()
+        && local.tip == head.sha
+        && !super::cleanup::protected(local, pr)
+        && super::cleanup::commit_match_is_the_heads(clone.git, local, pr);
+    at_the_head || tracks_the_head(clone, local, pr)
+}
+
+/// Whether `local` tracks `pr`'s head branch in the head's own repository: its upstream is the
+/// head's name, on a remote whose URL names that repository.
+fn tracks_the_head(clone: Clone<'_>, local: &LocalBranch, pr: &PullRequest) -> bool {
+    use gitea_core::context::remote_url::{self, Resolution};
+    let Some(head) = pr.head.as_ref() else { return false };
+    let Some(repo) = head.repo.as_ref().filter(|_| !is_agit(pr)) else { return false };
+    let (Some(remote), Some(upstream)) = (&local.remote, &local.upstream) else { return false };
+    if head.r#ref.is_empty() || *upstream != head.r#ref {
+        return false;
+    }
+    let keys = [clone.host];
+    let names_it = |url: &str| {
+        matches!(remote_url::resolve(url, &keys),
+            Resolution::Matched { slug, .. } if slug.is_full_name(&repo.full_name))
+    };
+    clone
+        .git
+        .remotes()
+        .is_ok_and(|all| all.iter().any(|r| r.name == *remote && r.urls().any(names_it)))
 }
 
 /// The id is the branch alone, a name the headline can show as one; what it is the head of is
@@ -491,6 +568,117 @@ mod tests {
         let (result, out) = testing::run_captured(&["pr", "view", "--json", "number"], fake, git);
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":12}"#);
+    }
+
+    /// A fork's pull request from `alice/r`'s `{head}`, at `{sha}`, into `o/r`'s `main`.
+    fn forks_pr(head: &str, sha: &str) -> String {
+        format!(
+            r#"{{"number":3,"title":"t","state":"open","head":{{"ref":"{head}","label":"alice:{head}","sha":"{sha}","repo":{{"full_name":"alice/r"}}}},"base":{{"ref":"main","repo":{{"full_name":"o/r","default_branch":"main"}}}}}}"#
+        )
+    }
+
+    /// `pr view --json number` with no argument, `git`'s current branch picking it, against a
+    /// server whose pull requests are `listed`.
+    fn viewed(
+        listed: String,
+        git: fn() -> gitea_core::context::git::FakeGit,
+    ) -> (gitea_core::Result<()>, String) {
+        use std::sync::Arc;
+
+        use crate::cmd::support::testing;
+
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", move |c| {
+                testing::paged(c, &listed)
+            });
+        testing::run_captured(&["pr", "view", "--json", "number"], Arc::new(fake), git)
+    }
+
+    /// Bug this prevents: on the local `main`, `pr view` (and every verb with no argument)
+    /// showing `alice/r:main`'s pull request, a fork's head that merely shares the name. A
+    /// fork's head is the branch's only when the branch tracks it or is at its commit.
+    #[test]
+    fn a_forks_head_of_the_same_name_is_not_the_current_branchs() {
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("main")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_tracking_branch(
+                    "main",
+                    "1111111111111111111111111111111111111111",
+                    "origin",
+                    "main",
+                )
+        };
+        let (result, out) = viewed(format!("[{}]", forks_pr("main", "9999")), git);
+        let e = result.expect_err("no pull request is main's");
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(out.is_empty(), "{out}");
+    }
+
+    /// A fork's head is the branch's when the branch tracks that fork's branch, or is at the
+    /// head commit: what `git checkout -b patch-1 alice/patch-1` makes.
+    #[test]
+    fn a_forks_head_the_branch_tracks_or_is_at_is_the_current_branchs() {
+        let tracking = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("patch-1")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_remote("alice", "https://forge.test/alice/r.git")
+                .with_tracking_branch(
+                    "patch-1",
+                    "1111111111111111111111111111111111111111",
+                    "alice",
+                    "patch-1",
+                )
+        };
+        let (result, out) = viewed(format!("[{}]", forks_pr("patch-1", "9999")), tracking);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":3}"#);
+
+        let at_the_head = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("patch-1")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_local_branch("patch-1", "9999999999999999999999999999999999999999", None)
+        };
+        let sha = "9999999999999999999999999999999999999999";
+        let (result, out) = viewed(format!("[{}]", forks_pr("patch-1", sha)), at_the_head);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":3}"#);
+
+        // Tracking a branch of that name in another repository is not tracking the fork's.
+        let elsewhere = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("patch-1")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_tracking_branch(
+                    "patch-1",
+                    "1111111111111111111111111111111111111111",
+                    "origin",
+                    "patch-1",
+                )
+        };
+        let (result, _) = viewed(format!("[{}]", forks_pr("patch-1", "9999")), elsewhere);
+        assert_eq!(result.expect_err("origin is not alice's").exit_code(), 5);
+    }
+
+    /// A fork's head typed as `owner:branch` names it outright, with no local branch at all.
+    #[test]
+    fn a_forks_head_typed_with_its_owner_is_found() {
+        use std::sync::Arc;
+
+        use crate::cmd::support::testing;
+
+        let listed = format!("[{}]", forks_pr("main", "9999"));
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", move |c| {
+                testing::paged(c, &listed)
+            });
+        let argv = ["pr", "view", "alice:main", "--json", "number"];
+        let (result, out) = testing::run_captured(&argv, Arc::new(fake), testing::checkout);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":3}"#);
     }
 
     /// Bug this prevents: a failed scan (a 502, say) read as "no pull request has this

@@ -880,6 +880,19 @@ pub async fn scan_for_branch(
     branch: &str,
     how: PrForBranch,
 ) -> Result<BranchScan> {
+    let keep = |pr: &PullRequest| !how.base_repo_only || head_is_base_repo(pr, slug);
+    scan_for_branch_where(api, slug, branch, how, keep).await
+}
+
+/// [`scan_for_branch`], with the caller's own rule for which pull requests named so count
+/// (`keep`) in place of [`PrForBranch::base_repo_only`].
+pub async fn scan_for_branch_where(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    how: PrForBranch,
+    keep: impl Fn(&PullRequest) -> bool,
+) -> Result<BranchScan> {
     let q =
         gitea_client::query::RepoListPullRequestsQuery::default().with_state(how.states.as_query());
     let scanned: Vec<PullRequest> = api
@@ -889,12 +902,8 @@ pub async fn scan_for_branch(
         .try_collect()
         .await?;
     let capped = scanned.len() >= how.scan;
-    let candidates = scanned
-        .into_iter()
-        .filter(|pr| {
-            head_matches(pr, branch) && (!how.base_repo_only || head_is_base_repo(pr, slug))
-        })
-        .collect();
+    let candidates =
+        scanned.into_iter().filter(|pr| head_matches(pr, branch) && keep(pr)).collect();
     Ok(BranchScan { pr: newest_open_first(candidates), capped })
 }
 

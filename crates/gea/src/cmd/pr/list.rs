@@ -218,7 +218,7 @@ async fn local(
     emit: &mut Emit,
 ) -> Result<()> {
     let super::local::Listed { rows, notes, total } =
-        super::local::rows(rt.git(), api, slug, limit).await?;
+        super::local::rows(super::common::Clone::of(rt), api, slug, limit).await?;
     for note in &notes {
         support::note(rt.term(), note);
     }

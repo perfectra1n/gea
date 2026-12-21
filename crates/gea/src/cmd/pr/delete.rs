@@ -94,7 +94,7 @@ mod tests {
 
     fn pr(n: i64, head: &str) -> String {
         format!(
-            r#"{{"id":{n}0,"number":{n},"title":"t{n}","state":"open","head":{{"ref":"{head}","label":"{head}","sha":"abc"}},"base":{{"ref":"main","sha":"def"}}}}"#
+            r#"{{"id":{n}0,"number":{n},"title":"t{n}","state":"open","head":{{"ref":"{head}","label":"{head}","sha":"abc","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"main","sha":"def","repo":{{"full_name":"o/r"}}}}}}"#
         )
     }
 
@@ -166,6 +166,36 @@ mod tests {
         result.unwrap();
         let doc: serde_json::Value = serde_json::from_str(&out).expect("one JSON document");
         assert_eq!(doc, serde_json::json!({"number": 5}));
+    }
+
+    /// Bug this prevents: `pr delete` with no argument, on the local `main`, deleting
+    /// `alice/r:main`'s pull request, a fork's head that merely shares the name.
+    #[test]
+    fn a_forks_head_of_the_same_name_is_not_deleted_for_the_current_branch() {
+        let fork = r#"{"id":30,"number":3,"title":"t3","state":"open","head":{"ref":"main","label":"alice:main","sha":"9999","repo":{"full_name":"alice/r"}},"base":{"ref":"main","sha":"def","repo":{"full_name":"o/r"}}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            testing::one_page(&format!("[{fork}]")),
+        );
+        let fake =
+            Arc::new(testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/3", testing::empty()));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("main")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_tracking_branch(
+                    "main",
+                    "1111111111111111111111111111111111111111",
+                    "origin",
+                    "main",
+                )
+        };
+        let e = testing::run_argv(&["pr", "delete", "--yes"], fake.clone(), git)
+            .expect_err("main has no pull request");
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(testing::calls(&fake, "DELETE", "/api/v1/repos/o/r/issues/3").is_empty());
     }
 
     /// The same pull request named twice (a number and its branch) is deleted once.

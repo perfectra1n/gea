@@ -10,7 +10,7 @@
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::Result;
-use gitea_core::context::git::{GitCtx, LocalBranch};
+use gitea_core::context::git::LocalBranch;
 use gitea_core::types::{CommitSha, RepoSlug};
 use gitea_model::PullRequest;
 
@@ -78,11 +78,12 @@ pub struct Listed {
 /// A pull request whose checks cannot be read keeps its row, with the checks unknown (`None`)
 /// and a note saying why, rather than failing the whole list.
 pub async fn rows(
-    git: &dyn GitCtx,
+    clone: common::Clone<'_>,
     api: &Api,
     slug: &RepoSlug,
     limit: Option<usize>,
 ) -> Result<Listed> {
+    let git = clone.git;
     let mut branches = git.local_branches()?;
     let total = branches.len();
     let limit = limit.unwrap_or(total);
@@ -127,7 +128,7 @@ pub async fn rows(
     if let (Some(first), Some(here)) = (rows.first_mut(), current.as_deref())
         && first.branch == here
         && first.number.is_none()
-        && let Some(pr) = common::branch_pr(api, slug, here).await?
+        && let Some(pr) = common::branch_pr(api, clone, slug, here).await?
         // Under the by-name rule `matching` keeps: a branch named like the base or default
         // branch is a pull request's only while that is open.
         && (PrState::from(&pr).is_open() || !super::cleanup::protected_name(here, &pr))
@@ -287,6 +288,16 @@ mod tests {
         ))
     }
 
+    /// `git`, read against the test host.
+    fn clone(git: &FakeGit) -> common::Clone<'_> {
+        static HOST: std::sync::LazyLock<gitea_core::config::HostKey> =
+            std::sync::LazyLock::new(|| gitea_core::config::HostKey::parse("forge.test").unwrap());
+        common::Clone {
+            git,
+            host: gitea_core::context::remote_url::RemoteTarget { key: &HOST, ssh_host: None },
+        }
+    }
+
     fn git() -> FakeGit {
         FakeGit::repo()
             .with_branch("feature")
@@ -302,7 +313,7 @@ mod tests {
 
     async fn listed() -> Vec<LocalRow> {
         let api = testing::api(server());
-        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git()), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         assert!(listed.notes.is_empty(), "{:?}", listed.notes);
         listed.rows
     }
@@ -322,7 +333,7 @@ mod tests {
         ));
         // `feature`'s status route is not answered: the read fails.
         let api = testing::api(fake);
-        let listed = rows(&git(), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git()), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let checks: Vec<_> = listed.rows.iter().map(|r| (r.branch.as_str(), r.checks)).collect();
         assert_eq!(
             checks,
@@ -395,7 +406,7 @@ mod tests {
                 Some("origin"),
             );
         let api = testing::api(fake);
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let numbers: Vec<_> = listed.rows.iter().map(|r| (r.branch.as_str(), r.number)).collect();
         assert_eq!(numbers, [("main", None), ("develop", Some(10))]);
     }
@@ -477,7 +488,7 @@ mod tests {
         )
         .unwrap();
         let api = testing::api(fake);
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         assert_eq!(listed.rows[0].branch, "pr/10");
         assert_eq!(listed.rows[0].number, Some(10));
     }
@@ -508,7 +519,7 @@ mod tests {
             },
         ));
         let api = testing::api(fake);
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let next = listed.rows.iter().find(|r| r.branch == "next-thing").expect("listed");
         assert_eq!(next.number, None, "{next:?}");
     }
@@ -527,7 +538,7 @@ mod tests {
         )
         .unwrap();
         let api = testing::api(server());
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let feature = listed.rows.iter().find(|r| r.branch == "feature").expect("listed");
         assert_eq!(feature.number, Some(3), "{feature:?}");
     }
@@ -561,7 +572,7 @@ mod tests {
             },
         ));
         let api = testing::api(fake);
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         let main = listed.rows.iter().find(|r| r.branch == "main").expect("listed");
         assert_eq!(main.number, None, "{main:?}");
     }
@@ -576,7 +587,7 @@ mod tests {
             .with_local_branch("bb", "2222222222222222222222222222222222222222", None)
             .with_local_branch("zz", "4444444444444444444444444444444444444444", None);
         let api = testing::api(server());
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), Some(2)).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), Some(2)).await.unwrap();
         let names: Vec<_> = listed.rows.iter().map(|r| r.branch.as_str()).collect();
         assert_eq!(names, ["zz", "aa"]);
         assert_eq!(listed.total, 3);
@@ -602,8 +613,38 @@ mod tests {
             None,
         );
         let api = testing::api(fake);
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         assert_eq!(listed.rows[0].number, Some(2), "{:?}", listed.rows[0]);
+    }
+
+    /// Bug this prevents: the local `main`, matched to nothing, looked up by name and shown as
+    /// `alice/r:main`'s pull request, a fork's head that merely shares the name.
+    #[tokio::test]
+    async fn a_forks_head_of_the_same_name_is_not_the_current_branchs() {
+        let fork = r#"[{"number":3,"title":"t","state":"open","head":{"ref":"main","label":"alice:main","sha":"9999999999999999999999999999999999999999","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r","default_branch":"main"}}}]"#;
+        let fake = Arc::new(testing::on_fn(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| {
+                testing::paged(
+                    c,
+                    if c.query_param("state") == Some("closed") { "[]" } else { fork },
+                )
+            },
+        ));
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_remote("origin", "https://forge.test/o/r.git")
+            .with_tracking_branch(
+                "main",
+                "1212121212121212121212121212121212121212",
+                "origin",
+                "main",
+            );
+        let api = testing::api(fake);
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        assert_eq!(listed.rows[0].number, None, "{:?}", listed.rows[0]);
     }
 
     /// The open pull requests are read only up to a bound; when that bound is reached, a note
@@ -627,7 +668,7 @@ mod tests {
         ));
         let git = FakeGit::repo().with_branch("x").with_local_branch("other", "1", None);
         let api = testing::api(fake);
-        let listed = rows(&git, &api, &RepoSlug::new("o", "r"), None).await.unwrap();
+        let listed = rows(clone(&git), &api, &RepoSlug::new("o", "r"), None).await.unwrap();
         assert!(
             listed.notes.iter().any(|n| n.contains(&OPEN_SCAN.to_string())),
             "{:?}",
@@ -669,7 +710,8 @@ mod tests {
     #[tokio::test]
     async fn a_limit_counts_what_it_left_out() {
         let api = testing::api(server());
-        let listed = rows(&many_branches(), &api, &RepoSlug::new("o", "r"), Some(5)).await.unwrap();
+        let listed =
+            rows(clone(&many_branches()), &api, &RepoSlug::new("o", "r"), Some(5)).await.unwrap();
         assert_eq!((listed.rows.len(), listed.total), (5, 39));
         assert_eq!(
             crate::cmd::support::page::truncation_banner(5, Some(listed.total), "local branches")
