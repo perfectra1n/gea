@@ -872,7 +872,7 @@ async fn tag_to_clean(
     }
     match api.repo().get_tag(&repo.owner, &repo.name, &release.tag_name).await {
         Ok(_) => Ok(true),
-        Err(e) if support::answered_not_found(&e) => Ok(false),
+        Err(e) if e.answered_not_found() => Ok(false),
         Err(e) => Err(e),
     }
 }

@@ -245,11 +245,6 @@ fn fields_for(cmd: &Cmd) -> FieldTable {
     }
 }
 
-/// Whether `e` says a runner read found nothing there.
-fn missing(e: &gitea_core::Error) -> bool {
-    e.is_not_found() || matches!(e.kind(), gitea_core::error::ErrorKind::RepoNotFound { .. })
-}
-
 /// What a runner is resolved for: a delete never acts on a guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Purpose {
@@ -408,7 +403,7 @@ impl Runners<'_> {
                             ))),
                         };
                     }
-                    (Err(e), Err(by_id)) if missing(&by_id) => return Err(e),
+                    (Err(e), Err(by_id)) if by_id.not_found().is_some() => return Err(e),
                     (Err(_), Err(by_id)) => return Err(by_id),
                 };
                 let named: Vec<String> =
@@ -426,13 +421,15 @@ impl Runners<'_> {
                     ))),
                     // The scope's listing answered, so a 404 here is the runner, even where the
                     // classifier cannot tell it from a missing repository.
-                    Err(e) if missing(&e) && !named.is_empty() => self.named(&all, typed),
+                    Err(e) if e.not_found().is_some() && !named.is_empty() => {
+                        self.named(&all, typed)
+                    }
                     Err(e) => Err(e),
                 }
             }
             RunnerRef::IdFirst { id, typed } => match self.get(*id).await {
                 Ok(runner) => Ok(runner),
-                Err(e) if missing(&e) => self.named(&self.all().await?, typed),
+                Err(e) if e.not_found().is_some() => self.named(&self.all().await?, typed),
                 Err(e) => Err(e),
             },
         }

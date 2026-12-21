@@ -27,7 +27,7 @@ use gitea_model::ActionWorkflowJob;
 
 use super::log_shape::split_stamp;
 use crate::args::ActionsOutcome;
-use crate::cmd::support::{self, Interval, Outage, Resume, Tick, Ticker, Timeout, resolve};
+use crate::cmd::support::{self, Interval, Outage, Resume, Tick, Ticker, Timeout};
 use crate::output::table::defang_line;
 
 /// What [`follow_jobs`] follows.
@@ -184,7 +184,7 @@ async fn job_now(tail: &Tail<'_>, job: JobId) -> Result<ActionWorkflowJob> {
 /// answers with a 404: that is an empty log, not an error.
 async fn log_so_far(tail: &Tail<'_>, job: JobId) -> Result<Vec<u8>> {
     match super::logs::job_log_bytes(tail.api, &tail.here.slug, job).await {
-        Err(e) if resolve::is_missing(&e) => Ok(Vec::new()),
+        Err(e) if e.answered_not_found() => Ok(Vec::new()),
         other => other,
     }
 }

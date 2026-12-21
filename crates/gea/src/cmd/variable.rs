@@ -245,7 +245,7 @@ async fn upsert(
         }
         // Only a variable that is not there is created: a failed read (a timeout, a 5xx, a
         // refused token, a dry run's withheld read) says nothing about whether it exists.
-        Err(e) if !support::resolve::is_missing(&e) => Err(e),
+        Err(e) if !e.answered_not_found() => Err(e),
         Err(_) => {
             let body = CreateVariableOption { value, description: description.map(str::to_owned) };
             match scope {

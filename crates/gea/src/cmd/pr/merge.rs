@@ -360,7 +360,7 @@ async fn full_commit(
             support::git_hint(&["rev-parse", typed.as_str()])
         )));
     }
-    if support::resolve::is_missing(&err) {
+    if err.answered_not_found() {
         return Err(support::usage(format!(
             "--commit {typed} resolved to something in {slug} that is not a commit starting with \
              {typed} (a branch or tag of that name?); pass the full id from `git rev-parse`"
@@ -488,7 +488,7 @@ async fn cancel_auto(api: &gitea_client::Api, found: &common::Found, host: &Host
         .cancel_scheduled_auto_merge(&found.slug.owner, &found.slug.name, found.index())
         .await
     {
-        Err(e) if support::resolve::is_missing(&e) => Err(Error::new(ErrorKind::StateConflict {
+        Err(e) if e.answered_not_found() => Err(Error::new(ErrorKind::StateConflict {
             resource: Some(format!("pull request {number}")),
             state: Some("not scheduled to merge".to_owned()),
             server_message: format!("no automatic merge is scheduled for #{number}"),

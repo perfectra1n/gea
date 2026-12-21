@@ -335,7 +335,9 @@ async fn kept(
             Some(commit) => commit.id,
             None => return Some(format!("kept branch {branch}: its tip could not be read")),
         },
-        Err(e) if is_missing(&e) => return Some(format!("branch {branch} is already deleted")),
+        Err(e) if e.not_found().is_some() => {
+            return Some(format!("branch {branch} is already deleted"));
+        }
         Err(e) => return Some(format!("kept branch {branch}: it could not be read ({e})")),
     };
     if since == Since::ClosedBefore {
@@ -419,15 +421,6 @@ async fn kept(
     (!from_here.is_empty()).then(|| {
         format!("kept branch {branch}: open pull request {} comes from it", from_here.join(", "))
     })
-}
-
-/// A 404 for a branch: it is not there.
-fn is_missing(e: &gitea_core::Error) -> bool {
-    use gitea_core::ErrorKind as Kind;
-    matches!(
-        e.kind(),
-        Kind::ResourceNotFound { .. } | Kind::RouteNotFound { .. } | Kind::RepoNotFound { .. }
-    )
 }
 
 // ------------------------------------------------------------------------------------------ ready

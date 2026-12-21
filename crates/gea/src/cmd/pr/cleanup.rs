@@ -491,7 +491,7 @@ pub async fn frozen_head(api: &Api, slug: &RepoSlug, number: IssueIndex) -> Resu
         Ok(refs) => refs,
         // Gitea answers 404 when no ref matches, which an unprobed request reads as the
         // repository missing: both are "no ref", as at the other call sites.
-        Err(e) if e.is_not_found() || support::resolve::is_missing(&e) => return Ok(None),
+        Err(e) if e.is_not_found() || e.answered_not_found() => return Ok(None),
         Err(e) => return Err(e),
     };
     Ok(refs.into_iter().find(|r| r.r#ref == name).and_then(|r| r.object).map(|o| o.sha))
@@ -594,7 +594,7 @@ pub async fn delete_remote_head(
 async fn delete_inspected(api: &Api, slug: &RepoSlug, branch: String) -> Result<RemoteHead> {
     match api.repo().delete_branch(&slug.owner, &slug.name, &branch).await {
         Ok(()) => Ok(RemoteHead::Deleted(branch)),
-        Err(e) if support::resolve::is_missing(&e) => Ok(RemoteHead::AlreadyGone(branch)),
+        Err(e) if e.answered_not_found() => Ok(RemoteHead::AlreadyGone(branch)),
         Err(e) => Err(e),
     }
 }
@@ -626,7 +626,7 @@ pub async fn inspect_remote_head(
     let (owner, name) = (&slug.owner, &slug.name);
     let (now, rule) = match api.repo().get_branch(owner, name, &branch).await {
         Ok(found) => (found.commit.map(|c| c.id).unwrap_or_default(), found.protected),
-        Err(e) if support::resolve::is_missing(&e) => {
+        Err(e) if e.answered_not_found() => {
             return Ok(Stays(RemoteHead::AlreadyGone(branch)));
         }
         Err(e) => return Err(e),
@@ -679,13 +679,13 @@ async fn in_use_by(
     let parents = || async {
         let parent = match api.repo().get(&slug.owner, &slug.name).await {
             Ok(repo) => repo.parent.and_then(|p| p.full_name.parse::<RepoSlug>().ok()),
-            Err(e) if support::resolve::is_missing(&e) => None,
+            Err(e) if e.answered_not_found() => None,
             Err(e) => return Err(e),
         };
         let Some(parent) = parent else { return Ok(Vec::new()) };
         let open = match open_pull_requests(api, &parent).await {
             Ok(open) => open,
-            Err(e) if support::resolve::is_missing(&e) => return Ok(Vec::new()),
+            Err(e) if e.answered_not_found() => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         Ok(open

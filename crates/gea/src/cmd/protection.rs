@@ -287,7 +287,7 @@ pub async fn check_teams_for(
     if let Err(e) = api.org().get(&slug.owner).await {
         // Say "a user owns it" only when that is known: a missing organization may also be
         // one this token cannot see.
-        let owner_is_user = resolve::is_missing(&e) && api.user().get(&slug.owner).await.is_ok();
+        let owner_is_user = e.answered_not_found() && api.user().get(&slug.owner).await.is_ok();
         return Err(if owner_is_user {
             usage(format!(
                 "{slug} belongs to the user {}, which has no teams; name users instead of \

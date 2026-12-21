@@ -159,7 +159,7 @@ pub(crate) fn missing_review(
 ) -> gitea_core::Error {
     // A 404 under a repository that exists reads as "repository or resource"; the pull request
     // was just found, so it is the review.
-    if support::resolve::is_missing(&e) {
+    if e.answered_not_found() {
         support::not_found(Resource::Review, id, &found.slug)
             .with_hint(format!("#{} has no review {id}", found.pr.number))
     } else {

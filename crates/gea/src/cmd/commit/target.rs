@@ -128,7 +128,7 @@ async fn on_server(api: &Api, slug: &RepoSlug, sha: CommitSha) -> Result<CommitS
     };
     match api.repo().get_single_commit(&slug.owner, &slug.name, sha.as_str(), &q).await {
         Ok(_) => Ok(sha),
-        Err(e) if resolve::is_missing(&e) => Err(not_found(Resource::Commit, sha.short(), slug)
+        Err(e) if e.answered_not_found() => Err(not_found(Resource::Commit, sha.short(), slug)
             .with_hint(format!(
                 "HEAD is detached at {}, which {slug} does not have; push it, or pass a REF",
                 sha.short()
@@ -177,7 +177,7 @@ pub async fn revision(
         // read branches, a proxy error) and the value is a commit, the commit stands, said aloud.
         let as_ref = match (ref_tip(git, api, slug, typed).await, &as_commit) {
             (Ok(found), _) => found,
-            (Err(e), Some(commit)) if !resolve::is_missing(&e) => {
+            (Err(e), Some(commit)) if !e.answered_not_found() => {
                 support::warn(&format!(
                     "warning: could not check whether {typed} is also a branch or tag ({e}); \
                      using it as the commit {}",
@@ -231,12 +231,12 @@ async fn ref_tip(
     }
     match resolve::branch_tip(api, slug, name).await {
         Ok(tip) => return Ok(Some(("branch", tip))),
-        Err(e) if resolve::is_missing(&e) => {}
+        Err(e) if e.answered_not_found() => {}
         Err(e) => return Err(e),
     }
     match api.repo().get_tag(&slug.owner, &slug.name, name).await {
         Ok(tag) => Ok(tag.commit.and_then(|c| c.sha.parse().ok()).map(|tip| ("tag", tip))),
-        Err(e) if resolve::is_missing(&e) => Ok(None),
+        Err(e) if e.answered_not_found() => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -258,7 +258,7 @@ async fn commit_prefix(
     }
     match resolve::commit_of(api, slug, rev).await {
         Ok(full) => Ok(Some(full).filter(starts)),
-        Err(e) if resolve::is_missing(&e) => Ok(None),
+        Err(e) if e.answered_not_found() => Ok(None),
         Err(e) => Err(e),
     }
 }

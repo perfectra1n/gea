@@ -251,13 +251,8 @@ pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<Com
         }),
         // Only an unknown commit: a 404 on a later page must not throw away what was read. A
         // bare 404 under `/repos/{owner}/{repo}` is classified as a missing repository
-        // (unprobed); `is_missing` reads either shape as "no such commit here".
-        Err(e)
-            if (e.is_not_found() || crate::cmd::support::resolve::is_missing(&e))
-                && first.is_none() =>
-        {
-            Ok(none())
-        }
+        // (unprobed); `answered_not_found` reads either shape as "no such commit here".
+        Err(e) if (e.is_not_found() || e.answered_not_found()) && first.is_none() => Ok(none()),
         Err(e) => Err(e),
     }
 }

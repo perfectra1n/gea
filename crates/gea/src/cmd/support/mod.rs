@@ -138,18 +138,6 @@ pub fn not_found(kind: Resource, id: impl std::fmt::Display, slug: &RepoSlug) ->
     })
 }
 
-/// Whether the server answered 404 for the thing asked about, in either shape
-/// `http::classify` gives one: with its repository probe (`ResourceNotFound`) or without it
-/// (`RepoNotFound { probed: false }`). Excluded: a repository the probe found missing (nothing
-/// in it will be found either) and a missing route (the server cannot answer the question, which
-/// is not the same as answering "none").
-pub fn answered_not_found(e: &Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::ResourceNotFound { .. } | ErrorKind::RepoNotFound { probed: false, .. }
-    )
-}
-
 /// Record a write a dry run would make but cannot send even to be withheld, because a value it
 /// needs (the id of a release or asset an earlier withheld write would have made) does not
 /// exist: `path` (under the API root) names the missing part in angle brackets. Nothing outside

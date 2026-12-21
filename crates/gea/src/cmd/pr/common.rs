@@ -206,7 +206,7 @@ async fn recorded_on(
     };
     let pr = match api.repo().get_pull_request(&slug.owner, &slug.name, *number).await {
         Ok(pr) => pr,
-        Err(e) if e.is_not_found() || resolve::is_missing(&e) => return Ok(None),
+        Err(e) if e.is_not_found() || e.answered_not_found() => return Ok(None),
         Err(e) => return Err(e),
     };
     let names = super::cleanup::record_names((branch, repo, *number), slug, &pr);

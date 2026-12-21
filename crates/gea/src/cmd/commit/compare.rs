@@ -176,7 +176,7 @@ pub async fn run(
     let compared =
         match api.repo().compare_diff(&slug.owner, &slug.name, &spec.basehead(), &q).await {
             Ok(compared) => compared,
-            Err(e) if resolve::is_missing(&e) => {
+            Err(e) if e.answered_not_found() => {
                 return Err(missing_side(&api, &slug, spec, e).await);
             }
             Err(e) => return Err(e),
@@ -220,7 +220,7 @@ async fn missing_side(
     let here = [Some(&spec.base), spec.head.fork.is_none().then_some(&spec.head.rev)];
     for side in here.into_iter().flatten() {
         if let Err(missing) = resolve::commit_of(api, slug, side).await
-            && resolve::is_missing(&missing)
+            && missing.answered_not_found()
         {
             return missing;
         }

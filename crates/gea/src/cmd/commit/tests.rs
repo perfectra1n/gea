@@ -219,7 +219,7 @@ fn view_of_an_unknown_ref_is_not_found_naming_it() {
     let (result, _) = t::run_captured(&["commit", "view", "nope"], fake, t::checkout);
     let err = result.unwrap_err();
     assert_eq!(err.exit_code(), 5);
-    assert!(crate::cmd::support::resolve::is_missing(&err), "{err}");
+    assert!(err.answered_not_found(), "{err}");
 }
 
 #[test]
