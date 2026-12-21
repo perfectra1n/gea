@@ -207,17 +207,15 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     let target = format!("{remote}/{branch}");
     let tip = support::fetch_remote_tip(git, remote, branch, false)?
         .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
-    // The fast-forward first: git carries edits to files it does not touch across it.
-    if support::in_the_way(git.merge_ff_only(&tip), "fast-forward")? {
-        return Ok(format!("Fast-forwarded {branch} to {target}"));
-    }
-    // Refused. A branch that only lags was refused over the edits in its way, which are named
-    // as such rather than as a divergence.
-    if git.is_ancestor(&format!("refs/heads/{branch}"), &tip)? && !git.tracked_clean()? {
-        return Err(usage(format!(
-            "{branch} is behind {target}, but git will not fast-forward over the uncommitted \
-             changes to tracked files here; commit or stash them, then sync again"
-        )));
+    match support::fast_forward_to(git, branch, &tip)? {
+        support::Forwarded::Done => return Ok(format!("Fast-forwarded {branch} to {target}")),
+        support::Forwarded::Uncommitted => {
+            return Err(usage(format!(
+                "{branch} is behind {target}, but git will not fast-forward over the uncommitted \
+                 changes to tracked files here; commit or stash them, then sync again"
+            )));
+        }
+        support::Forwarded::Diverged => {}
     }
     if !force {
         return Err(usage(format!(

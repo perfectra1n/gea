@@ -276,16 +276,14 @@ fn update_branch(
         if !lags {
             return Err(diverged(branch, index));
         }
-        if !git.tracked_clean()? {
-            return Err(usage(format!(
-                "{branch} is checked out and has uncommitted changes; commit or stash them, then \
-                 run `{again}` again to fast-forward it"
-            )));
-        }
-        if support::in_the_way(git.merge_ff_only(&head), "fast-forward")? {
-            return Ok(());
-        }
-        return Err(diverged(branch, index));
+        return match support::fast_forward_to(git, branch, &head)? {
+            support::Forwarded::Done => Ok(()),
+            support::Forwarded::Uncommitted => Err(usage(format!(
+                "{branch} is checked out and git will not fast-forward over its uncommitted \
+                 changes; commit or stash them, then run `{again}` again to fast-forward it"
+            ))),
+            support::Forwarded::Diverged => Err(diverged(branch, index)),
+        };
     }
     // The head checked against the branch is the one written, by `update-ref` and only from
     // where the branch was read (or only if it does not exist yet): a fetch by name would write
@@ -767,17 +765,22 @@ mod tests {
         );
     }
 
-    /// A dirty working tree on a branch that could fast-forward is its own refusal, not a
-    /// "diverged" one, and nothing is merged.
+    /// Edits git can carry across the fast-forward (in files the head does not touch) are
+    /// kept and the branch moved; only edits git refuses to overwrite stop it, and then as their
+    /// own refusal, not a "diverged" one, as `repo sync` reads them.
     #[test]
-    fn a_dirty_current_branch_is_refused_as_dirty_not_diverged() {
+    fn a_dirty_current_branch_fast_forwards_unless_git_refuses_over_the_edits() {
         let git = current_feature().with_status(" M f.txt\n");
-        let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
+        update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+
+        let refused = current_feature().with_status(" M f.txt\n").with_diverged_branch();
+        let e = update_branch(&refused, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
             .unwrap_err();
         assert!(e.to_string().contains("uncommitted changes"), "{e}");
         assert!(!e.to_string().contains("has commits"), "{e}");
         assert!(e.to_string().contains(AGAIN), "the retry reaches the pull request: {e}");
-        assert!(!git.command_lines().join("\n").contains("merge --ff-only"), "nothing merged");
     }
 
     /// Bug this prevents (round 1 regression): re-running `pr checkout` on a branch already at

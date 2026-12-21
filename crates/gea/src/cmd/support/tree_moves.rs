@@ -89,6 +89,31 @@ pub fn fetch_remote_tip(
     fetch_ref_commit(git, remote, &refname, quiet)?.found(remote, &refname)
 }
 
+/// How [`fast_forward_to`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forwarded {
+    /// The checked-out branch is at the target now (or was already).
+    Done,
+    /// git refused: the branch only lags, and uncommitted changes to tracked files are in the
+    /// way.
+    Uncommitted,
+    /// git refused: the branch has commits the target does not.
+    Diverged,
+}
+
+/// Fast-forward the checked-out `branch` to `target` (a commit id): `git merge --ff-only` first,
+/// which carries edits to files the move does not touch, and only when git refuses, the reason
+/// read from the history and the tree, so uncommitted changes are never called a divergence.
+/// Untracked or ignored files in the way are [`in_the_way`]'s error. Shared by `pr checkout`
+/// and `repo sync`.
+pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<Forwarded> {
+    if in_the_way(git.merge_ff_only(target), "fast-forward")? {
+        return Ok(Forwarded::Done);
+    }
+    let lags = git.is_ancestor(&format!("refs/heads/{branch}"), target)?;
+    Ok(if lags && !git.tracked_clean()? { Forwarded::Uncommitted } else { Forwarded::Diverged })
+}
+
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
 /// fast-forwards run with `--no-overwrite-ignore`) as a usage error that names them and says
 /// what to do. `what` is git's word for the move: `checkout`, `fast-forward`. Any other
