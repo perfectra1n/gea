@@ -165,7 +165,7 @@ fn track(
 /// Where [`into_worktree`] put the worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placed {
-    /// At `branch`, its ref brought to the pull request's head.
+    /// On `branch` (not detached), its ref brought to the pull request's head.
     Branch,
     /// At the pull request's head commit, detached: `branch` is checked out in a work tree (this
     /// one or another), and moving it would move that work tree.
@@ -196,7 +196,9 @@ fn into_worktree(
         return Ok(Placed::Detached);
     }
     update_branch(git, remote, pr, branch, force, again)?;
-    git.worktree_add(Path::new(path), branch, true)?;
+    // On the branch itself, which no worktree has: what `track` then configures is the branch
+    // the new worktree is on.
+    git.worktree_add(Path::new(path), branch, false)?;
     Ok(Placed::Branch)
 }
 
@@ -746,7 +748,9 @@ mod tests {
         .unwrap();
         assert_eq!(placed, Placed::Branch);
         let lines = git.command_lines();
-        assert!(lines.iter().any(|l| l == "worktree add --detach ../review feature"), "{lines:?}");
+        // On the branch, not detached at its tip: the branch is free, and the push configuration
+        // `track` writes is for the branch the worktree is on.
+        assert!(lines.iter().any(|l| l == "worktree add ../review feature"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("checkout")), "{lines:?}");
     }
 
