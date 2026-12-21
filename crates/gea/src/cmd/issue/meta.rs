@@ -303,8 +303,15 @@ impl Board {
 
     /// `gea {group} edit {n} --add-project <id>` (or `--remove-project`), the command that
     /// retries putting the issue on this board or taking it off. By id, which always finds the
-    /// board: its title may be on both the repository's boards and the owner's.
-    fn retry(&self, steps: &FollowUps, group: &str, n: IssueIndex, flag: BoardFlag) -> Command {
+    /// board: its title may be on both the repository's boards and the owner's. `n` is the
+    /// issue's number, or `NUMBER` for a pull request whose number is not known.
+    fn retry(
+        &self,
+        steps: &FollowUps,
+        group: &str,
+        n: impl std::fmt::Display,
+        flag: BoardFlag,
+    ) -> Command {
         let flag = match flag {
             BoardFlag::Add => "--add-project",
             BoardFlag::Remove => "--remove-project",
@@ -633,8 +640,9 @@ impl EditExtras<'_> {
     }
 
     /// Leave every change to retry with its own `gea {group} edit {n}` command: a read they all
-    /// needed failed (recorded with [`FollowUps::fail`]), and each is named under it.
-    pub fn skip(&self, steps: &mut FollowUps, group: &str, n: IssueIndex) {
+    /// needed failed (recorded with [`FollowUps::fail`]), and each is named under it. `n` is the
+    /// issue's number, or `NUMBER` when it is not known.
+    pub fn skip(&self, steps: &mut FollowUps, group: &str, n: impl std::fmt::Display + Copy) {
         let boards = (self.add.iter().map(|b| (BoardFlag::Add, b)))
             .chain(self.remove.iter().map(|b| (BoardFlag::Remove, b)));
         let skipped = boards
@@ -799,7 +807,11 @@ mod tests {
         );
         let (add, remove) = ([board(8, "Shared")], [board(4, "Shared")]);
         steps.fail("read #5 as an issue".into(), gitea_core::error::usage("boom")).unwrap();
-        EditExtras { add: &add, remove: &remove, links: &[] }.skip(&mut steps, "issue", 5.into());
+        EditExtras { add: &add, remove: &remove, links: &[] }.skip(
+            &mut steps,
+            "issue",
+            IssueIndex::new(5),
+        );
         let e = steps.finish().unwrap_err();
         let gitea_core::ErrorKind::PartlyDone { retry, .. } = e.kind() else {
             panic!("{:?}", e.kind())

@@ -295,9 +295,16 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     }
 
     let carried = follow_ups::carried(rt, globals, &slug);
-    let mut steps = FollowUps::new(format!("pull request #{} was opened", pr.number), carried);
+    let n = known_number(&pr, pushed_as);
+    let mut steps = FollowUps::new(opened(n), carried);
     let after = After { boards: &boards, reviewers: reviewers.as_ref() };
-    let pr = finish(rt, &api, args, &slug, pr, after, &mut steps).await?;
+    let pr = match n {
+        Some(n) => finish(rt, &api, args, &slug, (pr, n), after, &mut steps).await?,
+        None => {
+            unidentified(args, &boards, &mut steps)?;
+            pr
+        }
+    };
     emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
     steps.finish()
 }
@@ -639,17 +646,12 @@ async fn finish(
     api: &Api,
     args: &Args,
     slug: &RepoSlug,
-    pr: PullRequest,
+    (pr, n): (PullRequest, IssueIndex),
     After { boards, reviewers }: After<'_>,
     steps: &mut FollowUps,
 ) -> Result<PullRequest> {
-    // A dry run's AGit preview has no pull request to finish.
-    if pr.number.get() == 0 {
-        return Ok(pr);
-    }
     let ask = super::reviewers::Ask::Request;
-    super::reviewers::step(api, slug, pr.number, ask, reviewers, steps).await?;
-    let n = pr.number;
+    super::reviewers::step(api, slug, n, ask, reviewers, steps).await?;
     if !boards.is_empty() {
         match shared::get_issue(api, slug, n).await {
             Ok(issue) => {
@@ -682,6 +684,46 @@ async fn finish(
             Ok(pr)
         }
     }
+}
+
+/// The main write, said as done: `pull request #12 was opened`, or with no number when none is
+/// known, never `#0`.
+fn opened(n: Option<IssueIndex>) -> String {
+    match n {
+        Some(n) => format!("pull request #{n} was opened"),
+        None => "a pull request was opened".to_owned(),
+    }
+}
+
+/// An AGit push the server took whose pull request nobody could identify (not read back, and the
+/// push's reply named no number): the steps [`finish`] takes cannot run, so each is left to its
+/// own `gea pr edit NUMBER` command under that one failure. Nothing when no step was asked for.
+fn unidentified(args: &Args, boards: &[meta::Board], steps: &mut FollowUps) -> Result<()> {
+    let due = args.deadline.deadline.filter(|_| args.agit);
+    let asked = !args.reviewer.is_empty() || !boards.is_empty() || due.is_some();
+    // A dry run withholds the push, so it never gets here; if it did, it made nothing to finish.
+    if !asked || crate::session::dry_run().is_some() {
+        return Ok(());
+    }
+    steps.fail(
+        "identify the pull request the push made".to_owned(),
+        usage(
+            "the push succeeded, but which pull request it made could not be told; find its \
+             number with `gea pr list`",
+        ),
+    )?;
+    for who in &args.reviewer {
+        let retry = steps.gea("pr edit NUMBER").flag_value("--add-reviewer", who.as_ref());
+        steps.skip(format!("ask {who} to review"), retry);
+    }
+    meta::EditExtras { add: boards, remove: &[], links: &[] }.skip(steps, "pr", "NUMBER");
+    if let Some(due) = due {
+        steps.skip(
+            "set the due date".to_owned(),
+            steps.gea(format_args!("pr edit NUMBER --deadline {due}")),
+        );
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------ AGit
@@ -1074,6 +1116,44 @@ mod tests {
         // gave it: said only once the pull request exists.
         assert!(said.contains("`gea pr edit 12 --host forge.test -R o/r --login ops`"), "{said}");
         crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents: after an AGit push whose pull request nobody could identify, the
+    /// reviewers and the due date asked for on pull request #0, and the success line saying
+    /// "pull request #0 was opened". Each step is left to its own `pr edit NUMBER` command,
+    /// under the one failure, and the line names no number.
+    #[test]
+    fn steps_after_an_unidentified_agit_push_are_left_to_pr_edit_number() {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            args: Args,
+        }
+        assert_eq!(super::opened(None), "a pull request was opened");
+        assert_eq!(super::opened(Some(12.into())), "pull request #12 was opened");
+        let argv = ["gea", "--agit", "-r", "alice", "--deadline", "2026-12-31"];
+        let args = <Harness as clap::Parser>::try_parse_from(argv).unwrap().args;
+        let mut steps =
+            FollowUps::new(super::opened(None), crate::cmd::support::follow_ups::Carry::default());
+        super::unidentified(&args, &[], &mut steps).unwrap();
+        let e = steps.finish().unwrap_err();
+        assert!(e.to_string().starts_with("a pull request was opened, but"), "{e}");
+        assert!(!e.to_string().contains("#0"), "{e}");
+        let gitea_core::ErrorKind::PartlyDone { failed, retry, .. } = e.kind() else {
+            panic!("{e:?}")
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].1.reason.contains("ask alice to review, set the due date"), "{failed:?}");
+        assert_eq!(
+            retry.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["gea pr edit NUMBER --add-reviewer alice", "gea pr edit NUMBER --deadline 2026-12-31"]
+        );
+        // Nothing asked for: nothing to leave.
+        let plain = <Harness as clap::Parser>::try_parse_from(["gea", "--agit"]).unwrap().args;
+        let mut steps =
+            FollowUps::new(super::opened(None), crate::cmd::support::follow_ups::Carry::default());
+        super::unidentified(&plain, &[], &mut steps).unwrap();
+        assert!(steps.finish().is_ok());
     }
 
     /// `--head` and `--agit` are contradictory: AGit has no head branch at all.
