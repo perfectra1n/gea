@@ -81,7 +81,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
-    Emit::plain(globals).line(&cred.to_export_json()?)
+    Emit::plain(globals).secret().line(&cred.to_export_json()?)
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {

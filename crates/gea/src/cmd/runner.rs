@@ -208,6 +208,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    // A registration token registers runners until it is reset: `--output`'s file keeps it
+    // from other users.
+    let emit = if matches!(args.command, Cmd::Token(_)) { emit.secret() } else { emit };
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {

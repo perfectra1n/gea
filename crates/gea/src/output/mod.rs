@@ -332,12 +332,28 @@ pub fn write_bytes(
 
 /// The `--output <file>` destination for a text or JSON payload.
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
+    open_dest_as(dest, Secrecy::Plain)
+}
+
+/// Whether what is written to a file is a credential.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Secrecy {
+    /// Ordinary output: the file is created with the umask's permissions.
+    #[default]
+    Plain,
+    /// A token, a session or another credential: the file is readable by its owner alone (mode
+    /// 0600 on Unix), an existing one included, and narrowed before anything is written to it.
+    Secret,
+}
+
+/// [`open_dest`] for output that may be a credential.
+pub fn open_dest_as(dest: &Dest, secrecy: Secrecy) -> io::Result<Box<dyn Write>> {
     match dest {
         Dest::Stdout => Ok(stdout()),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
         Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
-        Dest::File(path) => Ok(Box::new(create_file(path)?)),
+        Dest::File(path) => Ok(Box::new(create_file_as(path, secrecy)?)),
     }
 }
 
@@ -445,9 +461,40 @@ pub mod capture {
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
-    let file = std::fs::File::create(path)?;
+    create_file_as(path, Secrecy::Plain)
+}
+
+/// [`create_file`], owner-only when it is to hold a [`Secrecy::Secret`].
+fn create_file_as(path: &Path, secrecy: Secrecy) -> io::Result<std::fs::File> {
+    let file = match secrecy {
+        Secrecy::Plain => std::fs::File::create(path)?,
+        Secrecy::Secret => create_secret_file(path)?,
+    };
     crate::session::note_opened(path);
     Ok(file)
+}
+
+/// A file only its owner can read: created 0600, and an existing file narrowed to 0600 before
+/// it is truncated, so the credential never lands in a file someone else can open.
+#[cfg(unix)]
+fn create_secret_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Not truncated on open: the old contents are dropped only once the file is owner-only.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
+/// Elsewhere the file's permissions are its directory's: there is no mode bit to set.
+#[cfg(not(unix))]
+fn create_secret_file(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::create(path)
 }
 
 /// `--output`'s file for the dry-run report, which comes after the command: appended to when the
@@ -742,6 +789,28 @@ mod tests {
             "write a command's output through cmd::support::Emit, so --output reaches it:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// **Security.** Bug this prevents: a credential written with `--output` into a file every
+    /// local user can read. A secret's file is created 0600, and an existing one (left 0644 by
+    /// an earlier run, or by `touch`) is narrowed before the credential reaches it.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_lands_in_a_file_only_its_owner_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let fresh = dir.path().join("fresh");
+        let old = dir.path().join("old");
+        std::fs::write(&old, "an earlier run's output, longer than the token\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for path in [&fresh, &old] {
+            let mut out = open_dest_as(&Dest::File(path.clone()), Secrecy::Secret).unwrap();
+            out.write_all(b"s3cret\n").unwrap();
+            drop(out);
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "s3cret\n");
+        }
     }
 
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write

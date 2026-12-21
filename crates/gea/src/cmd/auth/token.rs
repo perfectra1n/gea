@@ -76,7 +76,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     };
 
     let term = Term::detect();
-    let out = Emit::plain(globals).bind(&term);
+    let out = Emit::plain(globals).secret().bind(&term);
     if let Some(warning) = scrollback_warning(&out) {
         support::note(&term, warning);
     }

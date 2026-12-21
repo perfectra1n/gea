@@ -162,12 +162,13 @@ enum Dest {
     /// `sink`, opened on the first write and held for the rest of the run: `--output`'s file is
     /// created (truncated) whenever it is opened, so reopening it per write would keep only the
     /// last write. Lazily, so a command that fails before printing leaves an existing file alone.
-    Lazy { sink: Sink, open: Option<Box<dyn Write>> },
+    /// `secrecy` decides how `--output`'s file is created.
+    Lazy { sink: Sink, open: Option<Box<dyn Write>>, secrecy: output::Secrecy },
 }
 
 impl Dest {
     fn shared(sink: Sink) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self::Lazy { sink, open: None }))
+        Rc::new(RefCell::new(Self::Lazy { sink, open: None, secrecy: output::Secrecy::Plain }))
     }
 
     /// The terminal output written here is drawn for, on a command running on `console`: the
@@ -258,6 +259,18 @@ impl Emit {
     pub fn bind(mut self, term: &Term) -> Self {
         self.console = *term;
         self.term = self.dest.borrow().drawn_for(term);
+        self
+    }
+
+    /// This command prints a credential (a token, a session): `--output`'s file is created
+    /// readable by its owner alone (see [`output::Secrecy::Secret`]). Call it before the first
+    /// write.
+    #[must_use]
+    pub fn secret(self) -> Self {
+        {
+            let Dest::Lazy { secrecy, .. } = &mut *self.dest.borrow_mut();
+            *secrecy = output::Secrecy::Secret;
+        }
         self
     }
 
@@ -573,9 +586,11 @@ impl Emit {
 fn open(dest: &mut Dest) -> Result<&mut dyn Write> {
     match dest {
         Dest::Lazy { open: Some(out), .. } => Ok(out.as_mut()),
-        Dest::Lazy { sink, open: open @ None } => {
+        Dest::Lazy { sink, open: open @ None, secrecy } => {
             let writer: Box<dyn Write> = match sink {
-                Sink::Output(path) => output::open_dest(&output::dest_for(path.as_deref()))?,
+                Sink::Output(path) => {
+                    output::open_dest_as(&output::dest_for(path.as_deref()), *secrecy)?
+                }
                 #[cfg(test)]
                 Sink::Buffer(buf) => Box::new(buf.clone()),
                 #[cfg(test)]

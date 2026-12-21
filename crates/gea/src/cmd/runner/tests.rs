@@ -363,3 +363,28 @@ fn the_skipped_name_check_warning_is_one_line_of_prose() {
     assert!(!w.contains("  "), "{w}");
     assert!(w.contains("whether 7 is also a runner's name (forbidden)"), "{w}");
 }
+
+/// **Security.** Bug this prevents: `gea runner token --output token.txt` leaving the
+/// registration token in a file every local user can read. It is created owner-only, and so is
+/// the file `gea user token create --output` writes.
+#[cfg(unix)]
+#[test]
+fn a_registration_token_saved_with_output_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = on(
+        t::transport(),
+        "POST",
+        "/api/v1/repos/o/r/actions/runners/registration-token",
+        Canned::json(200, r#"{"token":"s3cret"}"#),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token.txt");
+    let path_arg = path.display().to_string();
+    let (result, printed) =
+        t::run_captured(&["runner", "token", "--output", &path_arg], Arc::new(fake), t::checkout);
+    result.unwrap();
+    assert_eq!(printed, "");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "s3cret\n");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

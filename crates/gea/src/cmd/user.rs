@@ -231,6 +231,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    // `token create` prints the token's value: `--output`'s file keeps it from other users.
+    let creates_token = matches!(args.command, Cmd::Token(TokenCmd::Create(_)));
+    let emit = if creates_token { emit.secret() } else { emit };
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {
