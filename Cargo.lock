@@ -1474,6 +1474,7 @@ dependencies = [
  "indicatif",
  "inquire",
  "insta",
+ "is_executable",
  "jaq-core",
  "jaq-json",
  "jaq-std",

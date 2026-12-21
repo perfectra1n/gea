@@ -113,7 +113,11 @@ impl Machine {
                 (f.shell.to_owned(), f.path, text)
             })
             .collect();
-        Self { on_path: offline::find_on_path(env.get_os("PATH")), exe, completions }
+        Self {
+            on_path: offline::find_on_path(env.get_os("PATH"), env.get("PATHEXT")),
+            exe,
+            completions,
+        }
     }
 }
 

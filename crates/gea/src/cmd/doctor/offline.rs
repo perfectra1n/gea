@@ -28,6 +28,9 @@ pub struct Local<'a> {
     pub selection: Option<Result<Selection>>,
     /// git in `--cwd` or here, withholding any write.
     pub git: Box<dyn GitCtx>,
+    /// The remote repository resolution would read the repository from, when it names a host
+    /// no saved host is: what a command needing the repository here would stop on.
+    pub unresolved_remote: Option<String>,
 }
 
 impl<'a> Local<'a> {
@@ -46,7 +49,13 @@ impl<'a> Local<'a> {
             Some(Ok(h)) => Some(crate::runtime::locate(globals, h, git.as_ref(), env)),
             Some(Err(_)) | None => None,
         };
-        Self { env, dir, config, hosts, hosts_warnings, selection, git }
+        let resolved =
+            selection.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.repo.is_some());
+        let unresolved_remote = match (&hosts, resolved) {
+            (Some(Ok(h)), false) => unresolved_remote(globals, h, git.as_ref(), env),
+            _ => None,
+        };
+        Self { env, dir, config, hosts, hosts_warnings, selection, git, unresolved_remote }
     }
 
     /// `hosts.toml`, when it loaded.
@@ -62,6 +71,23 @@ impl<'a> Local<'a> {
     /// The selected host's entry, when it has one.
     pub fn entry(&self) -> Option<&HostEntry> {
         self.hosts()?.get(&self.selected()?.host)
+    }
+}
+
+/// The remote repository resolution stops on because its host is no saved host's, if it does.
+fn unresolved_remote(
+    globals: &GlobalOpts,
+    hosts: &Hosts,
+    git: &dyn GitCtx,
+    env: &dyn Env,
+) -> Option<String> {
+    let options = crate::runtime::resolve_options(globals);
+    match gitea_core::context::resolve_repo(&options, hosts, git, env) {
+        Err(e) => match e.kind() {
+            ErrorKind::RemoteHostUnknown { remote, .. } => Some(remote.clone()),
+            _ => None,
+        },
+        Ok(_) => None,
     }
 }
 
@@ -116,12 +142,29 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The first `gea` (or `gea.exe`) on `path`, as a shell would find it.
-pub fn find_on_path(path: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) { &["gea.exe", "gea"] } else { &["gea"] };
+/// The first `gea` on `path` a shell would run: a file that is executable (the execute bit on
+/// Unix), tried on Windows with each of `pathext`'s extensions (`PATHEXT`, or cmd.exe's default
+/// when it is unset), as cmd.exe and PowerShell look a command up.
+pub fn find_on_path(path: Option<std::ffi::OsString>, pathext: Option<String>) -> Option<PathBuf> {
+    use is_executable::IsExecutable;
+    let names = command_names(cfg!(windows), pathext.as_deref());
     std::env::split_paths(&path?)
-        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
-        .find(|p| p.is_file())
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)).collect::<Vec<_>>())
+        .find(|p| p.is_file() && p.is_executable())
+}
+
+/// The file names `gea` is looked up as: `gea` itself, and on Windows `gea` with each extension
+/// of `pathext` (`.COM;.EXE;.BAT;.CMD` when unset or empty).
+fn command_names(windows: bool, pathext: Option<&str>) -> Vec<String> {
+    if !windows {
+        return vec!["gea".to_owned()];
+    }
+    let exts = pathext.filter(|p| !p.trim().is_empty()).unwrap_or(".COM;.EXE;.BAT;.CMD");
+    exts.split(';')
+        .map(str::trim)
+        .filter(|e| e.starts_with('.') && e.len() > 1)
+        .map(|e| format!("gea{}", e.to_ascii_lowercase()))
+        .collect()
 }
 
 // ------------------------------------------------------------------------------------- config
@@ -363,11 +406,16 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
 /// Where SSH remotes connect: each SSH remote of the checkout, matched as repository resolution
 /// matches it, and, with `git_protocol = ssh`, how the remotes gea writes will connect. `None`
 /// when SSH plays no part here.
+///
+/// An SSH remote on a host gea does not know (a GitHub upstream beside the instance's origin) is
+/// no problem in itself: it is a warning only when no SSH remote reaches a saved host, or when it
+/// is the remote repository resolution would read the repository from.
 pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
     let hosts = local.hosts()?;
     let targets = hosts.remote_targets();
     let remotes = git.remotes().unwrap_or_default();
     let mut matched: Vec<String> = Vec::new();
+    let mut unknown: Vec<(String, String)> = Vec::new();
     for remote in &remotes {
         let Some(url) = remote.fetch.as_deref() else { continue };
         if !remote_url::parse(url).is_some_and(|u| u.is_ssh_like()) {
@@ -377,26 +425,28 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
             Resolution::Matched { host, .. } | Resolution::NotARepoPath { host, .. } => {
                 matched.push(format!("remote {:?} reaches {host}", remote.name));
             }
-            Resolution::UnknownHost { url } => {
-                let endpoint = url.authority();
-                let fix = local.selected().map(|s| {
-                    Fix::gea(
-                        render::command_with("config set ssh_host", &[&endpoint], None, None)
-                            .with_host(s.host.as_str()),
-                    )
-                });
-                return Some(Check::warning(
-                    CheckName::Ssh,
-                    format!(
-                        "remote {:?} connects over SSH to {endpoint}, which no saved host's \
-                         ssh_host names",
-                        remote.name
-                    ),
-                    fix,
-                ));
-            }
+            Resolution::UnknownHost { url } => unknown.push((remote.name.clone(), url.authority())),
             Resolution::Unparseable => {}
         }
+    }
+    let blocking = unknown
+        .iter()
+        .find(|(name, _)| local.unresolved_remote.as_deref() == Some(name.as_str()))
+        .or_else(|| unknown.first().filter(|_| matched.is_empty()));
+    if let Some((name, endpoint)) = blocking {
+        let fix = local.selected().filter(|s| same_site(endpoint, s.host.host())).map(|s| {
+            Fix::gea(
+                render::command_with("config set ssh_host", &[endpoint], None, None)
+                    .with_host(s.host.as_str()),
+            )
+        });
+        let mut detail = format!(
+            "remote {name:?} connects over SSH to {endpoint}, which no saved host's ssh_host names"
+        );
+        if !matched.is_empty() {
+            detail.push_str(&format!("; {}", matched.join("; ")));
+        }
+        return Some(Check::warning(CheckName::Ssh, detail, fix));
     }
     if !matched.is_empty() {
         return Some(Check::ok(CheckName::Ssh, matched.join("; ")));
@@ -416,6 +466,21 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
     ))
 }
 
+/// Whether the SSH endpoint `endpoint` (`host[:port]`) plausibly belongs to the instance at
+/// `host`: the same host, or names sharing their last two labels (`ssh.example.org` and
+/// `git.example.org`). A single-label name (an `~/.ssh/config` alias, `work-forge`) is
+/// plausible too, being nobody else's. Anything else (`github.com` for `git.example.org`) gets
+/// no `ssh_host` fix, since pointing the instance at another site would break it.
+fn same_site(endpoint: &str, host: &str) -> bool {
+    let name = endpoint.rsplit_once(':').map_or(endpoint, |(h, _)| h).to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    if name == host || !name.contains('.') {
+        return true;
+    }
+    let tail = |s: &str| -> Vec<String> { s.rsplit('.').take(2).map(str::to_owned).collect() };
+    host.contains('.') && tail(&name) == tail(&host)
+}
+
 // --------------------------------------------------------------------------------- completion
 
 /// The installed completion scripts, each judged by the marker on its last line: one this
@@ -433,12 +498,20 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)]) -> Check {
             return Check::warning(
                 CheckName::Completion,
                 format!("{} was written by another version of gea", path.display()),
-                Some(Fix::shell(&["gea", "completion", shell]).to_file(path)),
+                Some(Fix::shell(&regenerate(shell, text.as_deref())).to_file(path)),
             );
         }
     }
     let listed: Vec<String> = files.iter().map(|(_, p, _)| p.display().to_string()).collect();
     Check::ok(CheckName::Completion, format!("current: {}", listed.join(", ")))
+}
+
+/// `gea completion <shell>`, with `--static` when the installed script is a static one.
+fn regenerate<'a>(shell: &'a str, installed: Option<&str>) -> Vec<&'a str> {
+    let kind = installed.and_then(crate::cmd::completion::kind_of);
+    let mut words = vec!["gea"];
+    words.extend(crate::cmd::completion::regenerate_args(shell, kind));
+    words
 }
 
 #[cfg(test)]
@@ -464,6 +537,7 @@ mod tests {
             hosts_warnings: Vec::new(),
             selection,
             git: Box::new(git),
+            unresolved_remote: None,
         }
     }
 
@@ -483,6 +557,7 @@ mod tests {
             hosts_warnings: Vec::new(),
             selection: None,
             git: Box::new(FakeGit::repo()),
+            unresolved_remote: None,
         };
         let c = config(&l);
         assert_eq!(c.status, super::super::check::Status::Failed);
@@ -607,13 +682,54 @@ mod tests {
     fn ssh_remote_on_an_unknown_endpoint_suggests_ssh_host() {
         let dir = tempfile::tempdir().unwrap();
         let env = MapEnv::new();
-        let git = FakeGit::repo().with_remote("origin", "git@ssh.elsewhere.example:o/r.git");
+        let git = FakeGit::repo().with_remote("origin", "git@ssh.forge.test:o/r.git");
         let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
         let c = ssh(l.git.as_ref(), &l).expect("an SSH remote is reported");
         assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
         let fix = c.fix.unwrap().to_string();
-        assert!(fix.contains("config set ssh_host ssh.elsewhere.example"), "{fix}");
+        assert!(fix.contains("config set ssh_host ssh.forge.test"), "{fix}");
         assert!(fix.contains("--host forge.test"), "{fix}");
+    }
+
+    /// Bug this prevents: a GitHub upstream beside the instance's origin reported as a problem,
+    /// with a fix that would point the instance's `ssh_host` at github.com.
+    #[test]
+    fn an_ssh_remote_on_another_site_beside_one_that_matches_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@forge.test:o/r.git")
+            .with_remote("upstream", "git@github.com:them/r.git");
+        let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        let c = ssh(l.git.as_ref(), &l).expect("SSH remotes are reported");
+        assert_eq!(c.status, super::super::check::Status::Ok, "{c:?}");
+        assert!(c.detail.contains("\"origin\" reaches forge.test"), "{}", c.detail);
+    }
+
+    /// The unknown remote is the one resolution would use: a warning, naming the matched ones
+    /// too, and no fix that would send the instance's SSH traffic to another site.
+    #[test]
+    fn the_remote_resolution_would_use_warns_and_offers_no_fix_for_another_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@github.com:them/r.git")
+            .with_remote("mirror", "git@forge.test:o/r.git");
+        let mut l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
+        l.unresolved_remote = Some("origin".to_owned());
+        let c = ssh(l.git.as_ref(), &l).expect("reported");
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.detail.contains("github.com") && c.detail.contains("\"mirror\""), "{}", c.detail);
+        assert!(c.fix.is_none(), "{c:?}");
+    }
+
+    #[test]
+    fn an_endpoint_is_the_instances_only_when_it_plausibly_is() {
+        assert!(same_site("ssh.forge.test", "forge.test"));
+        assert!(same_site("ssh.example.org:2222", "git.example.org"));
+        assert!(same_site("work-forge", "git.example.org"));
+        assert!(!same_site("github.com", "git.example.org"));
+        assert!(!same_site("ssh.elsewhere.example", "forge.test"));
     }
 
     #[test]
@@ -642,6 +758,37 @@ mod tests {
             super::super::check::Status::Ok
         );
         assert_eq!(completion(&[]).status, super::super::check::Status::Skipped);
+        let static_old = Some("x\n# gea 0.0.1 static completion\n".to_owned());
+        let c = completion(&[("zsh".to_owned(), PathBuf::from("/f/_gea"), static_old)]);
+        assert_eq!(c.fix.unwrap().to_string(), "gea completion zsh --static > /f/_gea");
+    }
+
+    #[test]
+    fn windows_looks_gea_up_with_each_pathext_extension() {
+        assert_eq!(command_names(false, Some(".EXE")), ["gea"]);
+        assert_eq!(command_names(true, Some(".EXE;.CMD")), ["gea.exe", "gea.cmd"]);
+        assert_eq!(command_names(true, None), ["gea.com", "gea.exe", "gea.bat", "gea.cmd"]);
+        assert_eq!(command_names(true, Some(" ")).len(), 4);
+    }
+
+    /// Bug this prevents: a stray non-executable file named `gea` (a download, a note) taken
+    /// for the `gea` a shell would run.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_path_without_the_execute_bit_is_not_gea() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let plain = first.path().join("gea");
+        std::fs::write(&plain, "").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exe = second.path().join("gea");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(find_on_path(Some(path), None), Some(exe));
+        let only_plain = std::env::join_paths([first.path()]).unwrap();
+        assert_eq!(find_on_path(Some(only_plain), None), None);
     }
 
     #[test]
