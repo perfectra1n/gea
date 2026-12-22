@@ -176,7 +176,17 @@ fn record_on(
     host: &gitea_core::config::HostKey,
     slug: &RepoSlug,
 ) -> Result<()> {
-    if host == rt.host() && candidates.iter().any(|c| c.slug.as_ref() == Some(slug)) {
+    // `base` on a remote whose URL names this repository on this instance and no other: one on
+    // a hostname several saved instances share is on either, and `base` would settle nothing.
+    let targets = rt.remote_targets();
+    let plainly_here = |c: &Candidate| {
+        matches!(
+            gitea_core::context::remote_url::resolve(&c.url, &targets),
+            gitea_core::context::remote_url::Resolution::Matched { host: on, slug: named }
+                if on == host && named.same_repo(slug)
+        )
+    };
+    if candidates.iter().any(plainly_here) {
         return record(rt, candidates, slug);
     }
     let Some(remote) = candidates.first() else {

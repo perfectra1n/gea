@@ -1733,3 +1733,35 @@ fn gea_user_selects_the_login_as_login_does() {
         );
     }
 }
+
+/// Bug this prevents: `repo set-default HOST/o/r` in a checkout whose SSH remote two saved
+/// instances share recording `base` on that remote when HOST was the active instance: a pin
+/// that settles nothing, since the remote is still on either. The host is recorded with it, for
+/// the active instance as for the other.
+#[test]
+fn a_pin_with_its_host_settles_a_tied_checkout_for_either_instance() {
+    let (active, active_seen) = recording_host();
+    let (other, other_seen) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let asked = |seen: &Heads| heads(seen).into_iter().filter(|h| h.contains("/repos/o/r")).count();
+    for (pinned, seen) in [(a, &active_seen), (b, &other_seen)] {
+        let dir = tmp();
+        write_hosts(
+            dir.path(),
+            Some(a),
+            &[host_entry(a, &active, "t"), host_entry(b, &other, "t")],
+        );
+        let work = tmp();
+        let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+        let gea = |args: &[&str]| {
+            let out = cmd(dir.path()).current_dir(&clone).args(args).output().expect("runs");
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        let (ok, said) = gea(&["repo", "set-default", &format!("{pinned}/o/r")]);
+        assert!(ok, "{pinned}: {said}");
+        let before = asked(seen);
+        let (ok, said) = gea(&["api", "repos/{owner}/{repo}", "--no-retry"]);
+        assert!(ok, "{pinned}: {said}");
+        assert_eq!(asked(seen), before + 1, "{pinned}: {said}");
+    }
+}
