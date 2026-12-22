@@ -59,10 +59,11 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// owner/repo, each a name as Gitea spells one (ASCII letters, digits, `-`, `_` and `.`), and the
 /// branch after it held to git's rules ([`RefName`]). An scp address (`git@host:o/r`) has no
 /// owner there. Refused besides: a value written as a URL, one that surely holds a password
-/// ([`gitea_core::types::carries_credentials`]: `ada:s3cret@forge.test/o/r`), and one that
-/// reads as credentials, a host and an owner/name path however the host or password is
-/// written ([`gitea_core::types::credentials_before_a_repository`]: `ada:s3cret@gitea/o/r`,
-/// `ada:pa/ss@forge.test/o/r`). A value that cannot be told from a branch
+/// ([`gitea_core::types::carries_credentials`]: `ada:s3cret@forge.test/o/r`), and, as
+/// ambiguous, one that reads as credentials, a host and an owner/name path however the host or
+/// password is written ([`gitea_core::types::credentials_before_a_repository`]:
+/// `ada:s3cret@gitea/o/r`, `ada:pa/ss@forge.test/o/r`, `alice:deps@scope/pkg/v2`), unless
+/// written OWNER/REPO:BRANCH, which no address is. A value that cannot be told from a branch
 /// (`alice:deps@v2/bump`, `alice:update@package.json`) is taken as written, and only ever shown
 /// masked.
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
@@ -73,14 +74,22 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
             gitea_core::types::masked(raw)
         )));
     }
-    // What surely holds a password is not sent; nor, here alone, `USER:PASS@HOST/OWNER/NAME`
-    // read broadly, which no fork branch is in practice. Display masking decides none of it.
-    if gitea_core::types::carries_credentials(raw)
-        || gitea_core::types::credentials_before_a_repository(raw)
-    {
+    // What surely holds a password is not sent. Display masking decides none of it.
+    if gitea_core::types::carries_credentials(raw) {
         return Err(Refusal::new(format!(
             "{} looks like an address with a password in it, not a branch; --head takes BRANCH, \
              OWNER:BRANCH or OWNER/REPO:BRANCH",
+            gitea_core::types::masked(raw)
+        )));
+    }
+    // Nor, here alone, `USER:PASS@HOST/OWNER/NAME` read broadly: it is ambiguous with a fork's
+    // branch, so it is refused with the OWNER/REPO:BRANCH form, which no address has (a user
+    // name holds no `/`) and which is therefore taken.
+    let owner_repo = raw.split_once(':').is_some_and(|(owner, _)| owner.contains('/'));
+    if !owner_repo && gitea_core::types::credentials_before_a_repository(raw) {
+        return Err(Refusal::new(format!(
+            "{} is ambiguous: it reads as an address with a password in it; if it is a fork's \
+             branch, name its repository too, as OWNER/REPO:BRANCH",
             gitea_core::types::masked(raw)
         )));
     }
@@ -154,11 +163,12 @@ pub(super) fn not_in_a_ref(c: char) -> bool {
 mod tests {
     use super::*;
 
-    /// The exact rules, and only them. `--base` is a ref name as git checks one, and git refuses
-    /// `:`, so a `user:pass@…` value is no branch for that reason. `--head` is BRANCH, or
-    /// OWNER:BRANCH or OWNER/REPO:BRANCH split at the first `:` as Gitea splits it, the branch
-    /// held to the same rules: `ada:s3cret@forge.test/o/r` is the owner `ada` and a branch git
-    /// takes, so it is accepted as written, and only ever shown masked.
+    /// `--base` is a ref name as git checks one, and git refuses `:`, so a `user:pass@…` value is
+    /// no branch for that reason. `--head` is BRANCH, or OWNER:BRANCH or OWNER/REPO:BRANCH split
+    /// at the first `:` as Gitea splits it, the branch held to the same rules; but a value that
+    /// reads as an address with a password (`ada:s3cret@forge.test/o/r`) is refused, named
+    /// masked, and one only as ambiguous as `alice:deps@scope/pkg/v2` is refused with the
+    /// OWNER/REPO:BRANCH form that says it is a branch.
     #[test]
     fn ref_names_follow_git_and_head_splits_as_gitea_does() {
         let e = branch("ada:s3cret@forge.test/o/r").unwrap_err().to_string();
@@ -178,6 +188,14 @@ mod tests {
             assert_eq!(head_branch(ok).unwrap(), ok);
         }
         // A value that surely holds a password is not sent, and never shown.
+        // Ambiguous between a fork's branch and an address: the refusal names the form that is
+        // not, and that form is taken.
+        let e = head_branch("alice:deps@scope/pkg/v2").unwrap_err().to_string();
+        assert!(e.contains("OWNER/REPO:BRANCH") && e.contains("ambiguous"), "{e}");
+        assert_eq!(
+            head_branch("alice/widgets:deps@scope/pkg/v2").unwrap(),
+            "alice/widgets:deps@scope/pkg/v2"
+        );
         for credential in [
             "ada:s3cret@forge.test/o/r",
             "ada:s3cret@forge.test:3000/o/r",
