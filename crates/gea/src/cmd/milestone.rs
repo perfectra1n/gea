@@ -539,14 +539,13 @@ async fn delete_once(cx: &Cx, existing: &Milestone) -> Result<()> {
     }
 }
 
-/// Whether `e` leaves a write's outcome unknown: the server failed (`5xx`), or the connection
-/// did, so the request may have been carried out with its answer lost.
+/// Whether `e` leaves a write's outcome unknown: the server failed (`5xx`), or the wait for
+/// its answer ran out ([`gitea_core::http::may_have_been_sent`]), so the request may have been
+/// carried out with its answer lost. A connection never made sent nothing: its error is the
+/// answer.
 fn answer_lost(e: &gitea_core::Error) -> bool {
-    use gitea_core::error::ErrorKind;
-    matches!(
-        &*e.kind,
-        ErrorKind::ServerError { .. } | ErrorKind::Timeout { .. } | ErrorKind::Connect { .. }
-    )
+    matches!(&*e.kind, gitea_core::ErrorKind::ServerError { .. })
+        || gitea_core::http::may_have_been_sent(&e.kind)
 }
 
 /// Every milestone named, looked up by its exact title before any is changed: a verb that
@@ -1135,6 +1134,31 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("1.0"), "{e}");
         assert!(fake.calls().iter().all(|c| c.method.as_str() != "PATCH"), "nothing is patched");
+    }
+
+    /// A refused connection sent nothing: the delete's error is returned as it is, with no
+    /// listing to settle it; a wait for the answer that ran out, or a `5xx`, may hide a delete
+    /// that was done.
+    #[test]
+    fn only_an_answer_that_may_have_been_lost_is_settled_by_listing() {
+        use gitea_core::error::Phase;
+        let err = |kind| gitea_core::Error::new(kind);
+        let refused = err(gitea_core::ErrorKind::Connect {
+            host: "h".into(),
+            port: 443,
+            cause: "refused".into(),
+            scheme: "https".into(),
+        });
+        assert!(!answer_lost(&refused));
+        let waited = err(gitea_core::ErrorKind::Timeout {
+            host: "h".into(),
+            after: std::time::Duration::from_secs(1),
+            phase: Phase::Headers,
+        });
+        assert!(answer_lost(&waited));
+        let failed =
+            err(gitea_core::ErrorKind::ServerError { status: 502, server_message: String::new() });
+        assert!(answer_lost(&failed));
     }
 
     #[tokio::test]

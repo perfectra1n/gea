@@ -2159,7 +2159,7 @@ fn on_web(req: &Request, mut e: Error) -> Error {
 /// server: a wait for its answer that ran out. A connection that was never made (a refused
 /// connect, an unresolved name, a connect timeout) sent nothing, so a `404` to the retry is
 /// what there is, not a sign the first attempt did the work.
-fn may_have_been_sent(kind: &ErrorKind) -> bool {
+pub fn may_have_been_sent(kind: &ErrorKind) -> bool {
     match kind {
         ErrorKind::Timeout { phase, .. } => !matches!(phase, crate::error::Phase::Connect),
         ErrorKind::RedirectTargetUnreachable { failure, .. } => may_have_been_sent(failure),
