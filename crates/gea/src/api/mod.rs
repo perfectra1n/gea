@@ -485,13 +485,15 @@ fn as_sent(path: &str) -> Result<String> {
 /// before anything is sent, and quoted with its credentials masked.
 fn refuse_a_url(endpoint: &str) -> Result<()> {
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
-    if !gitea_core::types::written_as_url(path) {
+    // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
+    // anywhere after a `://`, as every argument parser reads an address.
+    if !gitea_core::types::written_as_address(path) {
         return Ok(());
     }
     Err(usage(format!(
         "{:?} is a URL, and `gea api` takes a path on the instance, such as `gea api user` or \
          `gea api repos/{{owner}}/{{repo}}`; pick the instance with --host",
-        redact::typed(endpoint)
+        gitea_core::types::masked_text(&redact::typed(endpoint))
     )))
 }
 
@@ -701,6 +703,10 @@ mod tests {
             "https://user:pass@h/api/v1/user",
             "//user:pass@h/api/v1/user",
             " //user:pass@h/user?x=1",
+            // Wrapped in the punctuation it was quoted in, it is a URL all the same.
+            "<https://user:pass@forge.test/api/v1/user>",
+            "(https://user:pass@h/user)",
+            "\"//user:pass@h/user\"",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");

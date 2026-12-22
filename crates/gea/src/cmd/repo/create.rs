@@ -1428,6 +1428,16 @@ mod tests {
         }
     }
 
+    /// A repository argument quoted in the punctuation a URL was pasted with is refused with its
+    /// password masked.
+    #[test]
+    fn a_wrapped_url_with_credentials_is_refused_masked() {
+        for typed in ["<https://u:s3cret@h.example/o/r>", "\"//u:s3cret@h/o/r\""] {
+            let e = repo_name_arg(typed).unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{typed}: {e}");
+        }
+    }
+
     #[test]
     fn no_copy_that_leaves_nothing_is_refused() {
         use crate::cmd::support::testing as t;

@@ -269,6 +269,15 @@ mod tests {
         assert_eq!(".git/r".parse::<RepoRef>().map(|r| r.slug.owner).ok().as_deref(), Some(".git"));
     }
 
+    /// A URL quoted in the punctuation it was pasted with is refused with its password masked.
+    #[test]
+    fn a_wrapped_url_with_credentials_is_refused_masked() {
+        for typed in ["<https://u:s3cret@git.example.org/o/r>", "(//u:s3cret@h/o/r)"] {
+            let e = typed.parse::<RepoRef>().unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{typed}: {e}");
+        }
+    }
+
     #[test]
     fn credentials_are_dropped() {
         let r: RepoRef = "https://user:secret@git.example.org/o/r".parse().unwrap();

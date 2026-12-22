@@ -1182,9 +1182,14 @@ pub fn ci_command(
     host: Option<&str>,
     repo: Option<&RepoSlug>,
 ) -> Command {
+    // A URL quoted in the punctuation it was pasted with (`<https://…>`) is printed as the URL
+    // inside, without its userinfo; text holding one further in, masked.
     let target = target.map(str::trim).filter(|t| !t.is_empty()).map(|t| {
-        if crate::types::written_as_url(t) {
-            crate::http::redact::without_sensitive_params(t)
+        let inside = crate::types::unwrapped(t);
+        if crate::types::written_as_url(inside) {
+            crate::http::redact::without_sensitive_params(inside)
+        } else if crate::types::written_as_address(t) {
+            crate::types::masked_text(t)
         } else {
             t.to_owned()
         }
@@ -6398,6 +6403,16 @@ mod tests {
                 "{host:?} {repo:?}"
             );
         }
+    }
+
+    /// A target quoted in the punctuation a URL was pasted with is printed as the URL inside,
+    /// without its userinfo: a pasteable command never carries the password.
+    #[test]
+    fn a_wrapped_url_target_is_printed_as_the_url_without_its_password() {
+        let printed =
+            ci_command("logs", Some("<https://u:s3cret@h.example/o/r/actions/runs/5>"), None, None)
+                .to_string();
+        assert_eq!(printed, "gea ci logs https://h.example/o/r/actions/runs/5");
     }
 
     /// Bug this prevents: an operand the user named that starts with `-` (a milestone `-rc1`, a

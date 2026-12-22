@@ -114,7 +114,9 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     }
     // The branch after an OWNER/REPO: is held to a plain head's checks: an address there is
     // refused, and named masked.
-    if gitea_core::types::written_as_url(name) || gitea_core::types::carries_credentials(name) {
+    if gitea_core::types::written_as_address(name)
+        || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(name))
+    {
         return Err(Refusal::new(format!(
             "{} is not a branch: what follows the first `:` is an address; --head takes BRANCH, \
              OWNER:BRANCH or OWNER/REPO:BRANCH",
@@ -184,6 +186,16 @@ pub(super) fn not_in_a_ref(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The branch after OWNER/REPO: quoted in the punctuation a URL was pasted with is an
+    /// address, refused with its password masked.
+    #[test]
+    fn a_wrapped_url_after_the_repository_is_refused_masked() {
+        for raw in ["o/r:<https://a:s3cret@h.example/x>", "o/r:(//a:s3cret@h/x)"] {
+            let e = head_branch(raw).unwrap_err().to_string();
+            assert!(e.contains("is an address") && !e.contains("s3cret"), "{raw}: {e}");
+        }
+    }
 
     /// `--base` is a ref name as git checks one, and git refuses `:`, so a `user:pass@…` value is
     /// no branch for that reason. `--head` is BRANCH, or OWNER:BRANCH or OWNER/REPO:BRANCH split

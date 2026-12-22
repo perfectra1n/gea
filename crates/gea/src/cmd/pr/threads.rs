@@ -36,7 +36,7 @@ use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::http::redact;
 use gitea_core::types::ids::{CommentId, IssueIndex, ParseIdError, ReviewId};
-use gitea_core::types::{OnInstance, RepoSlug, written_as_url};
+use gitea_core::types::{OnInstance, RepoSlug, masked_text, unwrapped, written_as_address};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
 
@@ -415,8 +415,10 @@ impl CommentRef {
     /// `123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative, `//host/…`).
     /// Not `#123`: `#` marks a pull request number, and a comment is named by its id.
     pub fn parse(raw: &str) -> Result<Self> {
-        if written_as_url(raw) {
-            let (pr_url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
+        // Read without the punctuation it may be quoted in (`<https://…>`).
+        if written_as_address(raw) {
+            let url = unwrapped(raw);
+            let (pr_url, fragment) = url.split_once('#').unwrap_or((url, ""));
             let id = fragment.strip_prefix("issuecomment-").and_then(|n| n.parse().ok());
             let pr = pr_url.parse::<PrSelector>().ok();
             return match (id, pr.as_ref().map(PrSelector::named)) {
@@ -424,7 +426,7 @@ impl CommentRef {
                 _ => Err(support::usage(format!(
                     "{:?} is not a review comment URL; expected one ending in \
                      /pulls/<n>#issuecomment-<id>",
-                    redact::typed(raw)
+                    masked_text(&redact::typed(raw))
                 ))),
             };
         }
@@ -470,15 +472,16 @@ pub(crate) fn targets(
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
     // A comment URL first, so one that names no pull request gets the comment's own guidance
     // rather than the pull request selector's refusal.
-    let selector = match positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
-        Some(raw) => {
-            let named = CommentRef::parse(raw)?;
-            let selector = named.pr_url.clone();
-            refs.insert(0, named);
-            selector
-        }
-        None => positional.map(str::parse::<PrSelector>).transpose().map_err(Error::from)?,
-    };
+    let selector =
+        match positional.filter(|p| written_as_address(p) && p.contains("#issuecomment-")) {
+            Some(raw) => {
+                let named = CommentRef::parse(raw)?;
+                let selector = named.pr_url.clone();
+                refs.insert(0, named);
+                selector
+            }
+            None => positional.map(str::parse::<PrSelector>).transpose().map_err(Error::from)?,
+        };
     if refs.is_empty() {
         let list = support::Reach::of(globals).typed("pr threads");
         let list = match positional {
@@ -831,12 +834,25 @@ mod tests {
             "https://user:pass@h/o/r/issues/1#issuecomment-2",
             "user:pass@h/o/r/pulls/1#issuecomment-2",
             " //user:pass@h/o/r/pulls/1#issuecomment-x",
+            "<https://user:pass@h/o/r/issues/1#issuecomment-2>",
         ] {
             let e = CommentRef::parse(bad).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{bad}: {e}");
             assert!(!e.to_string().contains("pass"), "{bad}: {e}");
             assert!(e.to_string().contains("<redacted>@h/o/r"), "{bad}: {e}");
         }
+    }
+
+    /// A comment URL quoted in the punctuation it was pasted with (`<https://…>`) is the comment
+    /// URL inside it, in either slot, rather than an id that fails to parse.
+    #[test]
+    fn a_wrapped_comment_url_is_the_url_inside() {
+        let url = "<https://h/o/r/pulls/42#issuecomment-7>";
+        let parsed = CommentRef::parse(url).unwrap();
+        assert_eq!(parsed.id, CommentId::new(7));
+        assert_eq!(parsed.pr_url.as_ref().map(PrSelector::as_str), Some("https://h/o/r/pulls/42"));
+        let (pr, refs) = on(Some(url), &[], "--to").unwrap();
+        assert_eq!((typed(pr.as_ref()), ids(&refs)), (Some("https://h/o/r/pulls/42"), vec![7]));
     }
 
     fn ids(refs: &[CommentRef]) -> Vec<i64> {
