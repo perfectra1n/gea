@@ -569,7 +569,8 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
 enum Kind {
     /// A regular file: held to its owner, and narrowed to them.
     Regular,
-    /// A character device (a terminal, `/dev/null`): the system's, and the user's to write to.
+    /// A character device (a terminal, `/dev/null`): the system's or the user's own to write
+    /// to, never another user's terminal.
     Device,
     /// Anything else that opens (a FIFO): held to its owner, written as it is.
     Other,
@@ -618,8 +619,10 @@ fn verdict(
     euid: u32,
     narrow: impl FnOnce() -> io::Result<()>,
 ) -> Verdict {
+    // A character device the system owns (`/dev/null`, `/dev/tty`) or the user's own terminal;
+    // never another user's (`/dev/pts/N` belongs to whoever is logged in on it).
     if kind == Kind::Device {
-        return Verdict::Write;
+        return if file_uid == euid || file_uid == 0 { Verdict::Write } else { Verdict::Refuse };
     }
     // A file this run made is the user's, whatever owner the filesystem reports for it (CIFS,
     // vfat with `uid=`, NFS with root squash report another).
@@ -1216,6 +1219,18 @@ mod tests {
         let mine = dir.path().join("mine");
         std::fs::write(&mine, "").unwrap();
         assert_eq!(effective_uid(), std::fs::metadata(&mine).unwrap().uid());
+    }
+
+    /// **Security.** Bug this prevents: `--output /dev/pts/7`, another user's terminal,
+    /// receiving the credential, because every character device was accepted whoever owned
+    /// it. A device the system owns (`/dev/null`, `/dev/tty`) or the user's own terminal is
+    /// written; one another user owns is refused.
+    #[test]
+    fn another_users_terminal_is_refused() {
+        let never = || -> io::Result<()> { panic!("a device is not narrowed") };
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 1001, 1000, never), Verdict::Refuse));
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 0, 1000, never), Verdict::Write));
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 1000, 1000, never), Verdict::Write));
     }
 
     /// Bug this prevents: `--output` on CIFS, a vfat mount with `uid=` or NFS with root
