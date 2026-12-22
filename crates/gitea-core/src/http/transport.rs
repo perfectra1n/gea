@@ -764,9 +764,12 @@ impl ReqwestTransport {
             // A server that chose what the key signs could use the signature on another
             // instance that has the key: only a read of the same path and query goes on signed.
             if signed && !off_instance && !same_request(&sent_as, status, &current, &next) {
-                // A link that carries its own authorisation is followed bare, as a hop off the
-                // instance is: no signature, no credential, and an answer that is nobody's.
-                if matches!(sent_as, Method::GET | Method::HEAD) && self_authorised(scope, &next) {
+                // A link that carries its own authorisation, or a read sent on to a page of the
+                // instance that is not its API (an attachment or an archive in object storage
+                // served directly, a web route), is followed bare, as a hop off the instance is:
+                // no signature, no credential, and an answer that is nobody's.
+                let read = matches!(sent_as, Method::GET | Method::HEAD);
+                if read && (self_authorised(scope, &next) || !scope.on_api(&next)) {
                     off_instance = true;
                 } else {
                     let renamed = renamed(scope, &current, &next);
@@ -2397,12 +2400,13 @@ mod tests {
                 Ok(())
             }
         }
-        for (location, signature) in
-            [("/start/", Some("for GET /start/")), ("http://localhost:{port}/asset", None)]
-        {
+        for (location, signature) in [
+            ("/api/v1/start/", Some("for GET /api/v1/start/")),
+            ("http://localhost:{port}/asset", None),
+        ] {
             let (port, seen) = recording_server(301, location);
-            let mut req = get(&format!("http://127.0.0.1:{port}/start"));
-            req.headers.insert("signature", "for GET /start".parse().expect("value"));
+            let mut req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+            req.headers.insert("signature", "for GET /api/v1/start".parse().expect("value"));
             req.headers.insert("digest", "SHA-512=abc".parse().expect("value"));
             let scope = scope(port, "").with_signer(std::sync::Arc::new(Stamp));
             let t =
@@ -2494,8 +2498,6 @@ mod tests {
         for (method, status, location) in [
             (Method::GET, 307, "/api/v1/user/emails"),
             (Method::GET, 302, "/api/v1/start"),
-            (Method::GET, 302, "/start?page=3"),
-            (Method::GET, 301, "/attachments/next"),
             (Method::POST, 307, "/api/v1/next"),
             (Method::POST, 308, "/api/v1/start/"),
             (Method::DELETE, 307, "/api/v1/start"),
@@ -2523,6 +2525,31 @@ mod tests {
         let e = resp.expect_err("not followed");
         assert!(matches!(e.kind(), ErrorKind::RedirectedWrite { .. }), "{e:?}");
         assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    /// Bug this prevents: a signed read refused when Gitea sends it on to a page of the instance
+    /// that is not its API (an attachment or an archive served from object storage with
+    /// `SERVE_DIRECT`, a web route), which a token's read follows. It is followed bare, as a
+    /// hop off the instance is: no signature, no credential, and an answer that is nobody's
+    /// account's view.
+    #[tokio::test]
+    async fn a_signed_read_sent_off_the_api_is_followed_bare() {
+        for method in [Method::GET, Method::HEAD] {
+            for location in ["/attachments/next", "/o/r/archive/main.zip"] {
+                let (port, seen) = recording_server(302, location);
+                let mut req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+                req.method = method.clone();
+                req.headers.insert("authorization", "token t".parse().expect("value"));
+                let (resp, seen) = send_signed(req, port, &seen).await;
+                let resp = resp.unwrap_or_else(|e| panic!("{method} {location}: {e}"));
+                let hop = resp.course.bare_hop.expect("a bare hop");
+                assert!(hop.url.ends_with(location), "{hop:?}");
+                assert_eq!(seen.len(), 2, "{method} {location}");
+                let bare = &seen[1];
+                assert_eq!(bare.header("signature"), None, "{method} {location}");
+                assert_eq!(bare.header("authorization"), None, "{method} {location}");
+            }
+        }
     }
 
     /// Bug this prevents: `gea run download` failing for an SSH-key login. Gitea answers an
