@@ -406,10 +406,12 @@ async fn send(
     Ok(())
 }
 
-/// Say that `review`, an approval Gitea filed as stale (pinned with `--commit` to a commit
-/// older than the head), may not count: Gitea 28.4 leaves a stale approval out of the required
-/// approvals only when the base branch's protection sets `ignore_stale_approvals`. Read from the
-/// branch's effective protection when it can be; said either way.
+/// Say whether `review`, an approval Gitea filed as stale (pinned with `--commit` to a commit
+/// older than the head), counts toward the required approvals. Gitea 28.4 counts an approval
+/// that is official (its author on the approvals whitelist, which `official` already reflects),
+/// not dismissed, and, only when the base branch's protection sets `ignore_stale_approvals`, not
+/// stale (`GetGrantedApprovalsCount`). Read from the branch's effective protection when it can
+/// be; said either way.
 async fn stale_note(api: &Api, found: &common::Found, review: &PullReview) {
     let n = found.pr.number;
     let base = found.pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
@@ -419,6 +421,12 @@ async fn stale_note(api: &Api, found: &common::Found, review: &PullReview) {
         review.id,
         review.commit_id.chars().take(7).collect::<String>()
     );
+    if !review.official {
+        let counts = "it is not an official approval (its author is not one whose approvals the \
+                      branch counts), so it does not count toward the required approvals anyway";
+        support::aside(&defang_line(&format!("{lead}; {counts}")));
+        return;
+    }
     let counts = match api.repo().get_branch(o, r, &base).await {
         Ok(branch) if !branch.protected => {
             format!("{base} is not protected, so no approvals are required of it")
@@ -1389,12 +1397,49 @@ mod tests {
         assert!(e.to_string().contains("pending review 7"), "{e}");
     }
 
+    /// Bug this prevents: `--commit OLD --line …` with no draft put the comments on the head's
+    /// lines (Gitea places them against the pull ref) while the review was pinned to OLD, without
+    /// a word. Confirmed first; `--yes` off a terminal.
+    #[test]
+    fn comments_on_a_named_commit_other_than_the_head_are_confirmed_without_a_draft() {
+        let mut argv = vec![
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "-c",
+            "-b",
+            "x",
+            "--commit",
+            "abc1234",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let fake = fake_with("[]");
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("--yes"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        argv.push("--yes");
+        let fake = fake_with("[]");
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
+    }
+
     /// Bug this prevents: an approval pinned with `--commit` to an older commit went in stale
     /// without a word, though whether a stale approval counts toward the required approvals is
     /// the base branch's protection's `ignore_stale_approvals`. A note says so, read from it.
     #[test]
     fn a_stale_approval_says_whether_it_counts() {
-        for (ignore, says) in [(true, "does not count"), (false, "counts")] {
+        for (ignore, official, says) in [
+            (true, true, "does not count"),
+            (false, true, "counts toward"),
+            // Bug this prevents: an approval that is not official (the reviewer is not on the
+            // approvals whitelist) said to count; Gitea counts only official approvals.
+            (false, false, "not an official approval"),
+        ] {
             let fake = testing::on(
                 testing::transport(),
                 "GET",
@@ -1433,7 +1478,9 @@ mod tests {
                 "/api/v1/repos/o/r/pulls/42/reviews",
                 Canned::json(
                     200,
-                    r#"{"id":10,"state":"APPROVED","stale":true,"user":{"login":"me"}}"#,
+                    format!(
+                        r#"{{"id":10,"state":"APPROVED","stale":true,"official":{official},"user":{{"login":"me"}}}}"#
+                    ),
                 ),
             );
             let fake = testing::on(
@@ -1460,39 +1507,8 @@ mod tests {
             });
             let note =
                 said.iter().find(|s| s.contains("stale")).unwrap_or_else(|| panic!("{said:?}"));
-            assert!(note.contains(says) && note.contains("ignore_stale_approvals"), "{note}");
+            assert!(note.contains(says), "{note}");
         }
-    }
-
-    /// Bug this prevents: `--commit OLD --line …` with no draft put the comments on the head's
-    /// lines (Gitea places them against the pull ref) while the review was pinned to OLD, without
-    /// a word. Confirmed first; `--yes` off a terminal.
-    #[test]
-    fn comments_on_a_named_commit_other_than_the_head_are_confirmed_without_a_draft() {
-        let mut argv = vec![
-            "pr",
-            "review",
-            "42",
-            "-R",
-            "o/r",
-            "-c",
-            "-b",
-            "x",
-            "--commit",
-            "abc1234",
-            "--line",
-            "README.md:1=x",
-            "--no-input",
-        ];
-        let fake = fake_with("[]");
-        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
-        assert_eq!(e.exit_code(), 2, "{e}");
-        assert!(e.to_string().contains("--yes"), "{e}");
-        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
-        argv.push("--yes");
-        let fake = fake_with("[]");
-        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
-        assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
     }
 
     /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
