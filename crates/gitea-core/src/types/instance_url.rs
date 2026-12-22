@@ -136,13 +136,6 @@ pub fn written_as_address(raw: &str) -> bool {
     url_userinfos(raw).next().is_some()
 }
 
-/// Whether a URL anywhere in `raw` has a password in its userinfo (`https://ada:s3cret@…`, the
-/// password holding a `/`, `?` or `#` included). A user name alone (`https://git@…`) is a
-/// login, which hides nothing.
-pub fn holds_a_url_password(raw: &str) -> bool {
-    url_userinfos(raw).any(|userinfo| userinfo.contains(':'))
-}
-
 /// The userinfo of every URL in `raw`: after each `://`, up to the next whitespace, the text
 /// before an `@`. Read as follows, since a password may hold a `/`, `?` or `#`, which a URL
 /// parser would take for the authority's end:
@@ -782,7 +775,7 @@ mod tests {
             "x=https://ada:pa/ss@gitea/o/r",
         ] {
             assert!(written_as_address(slashed), "{slashed}");
-            assert!(holds_a_url_password(slashed), "{slashed}");
+            assert!(url_userinfos(slashed).any(|u| u.contains(':')), "{slashed}");
         }
         // An `@` in a path is no userinfo, a dotted name after it (a scoped package) included.
         assert!(!written_as_address("Mirror to https://h.example:3000/o/@x"));
@@ -791,7 +784,7 @@ mod tests {
             "see https://npm.example:4873/@acme.io",
         ] {
             assert!(!written_as_address(scoped), "{scoped}");
-            assert!(!holds_a_url_password(scoped), "{scoped}");
+            assert!(url_userinfos(scoped).next().is_none(), "{scoped}");
         }
     }
 
