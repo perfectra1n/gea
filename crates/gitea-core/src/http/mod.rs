@@ -1317,7 +1317,7 @@ impl Client {
                             let host =
                                 e.ctx.host.clone().unwrap_or_else(|| self.inner.host.clone());
                             self.wait(&host, attempt, after, reason).await;
-                            lost = true;
+                            lost |= may_have_been_sent(e.kind());
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
@@ -2151,6 +2151,18 @@ fn on_web(req: &Request, mut e: Error) -> Error {
     e.ctx.path = Some(req.path.clone());
     e.ctx.route = crate::error::Route::Web;
     e
+}
+
+/// Whether a transport failure of kind `kind` came after the request may have reached the
+/// server: a wait for its answer that ran out. A connection that was never made (a refused
+/// connect, an unresolved name, a connect timeout) sent nothing, so a `404` to the retry is
+/// what there is, not a sign the first attempt did the work.
+fn may_have_been_sent(kind: &ErrorKind) -> bool {
+    match kind {
+        ErrorKind::Timeout { phase, .. } => !matches!(phase, crate::error::Phase::Connect),
+        ErrorKind::RedirectTargetUnreachable { failure, .. } => may_have_been_sent(failure),
+        _ => false,
+    }
 }
 
 /// `url` with each of `extra`'s pairs appended to its query, in place of every pair of the same
@@ -2989,6 +3001,26 @@ mod tests {
             .unwrap();
         c.once().empty(Request::delete("/repos/o/r/milestones/7")).await.unwrap();
         assert_eq!(t.call_count(), 2);
+    }
+
+    /// Under [`Client::deleting`], a `404` to a retry after a connection that was never made is
+    /// the error it is: nothing was sent the first time, so nothing was deleted then. After a
+    /// wait for an answer that ran out, the first attempt may have done it.
+    #[test]
+    fn only_a_failure_after_sending_counts_as_a_lost_answer() {
+        use crate::error::Phase;
+        let timeout =
+            |phase| ErrorKind::Timeout { host: "h".into(), after: Duration::from_secs(1), phase };
+        assert!(may_have_been_sent(&timeout(Phase::Headers)));
+        assert!(!may_have_been_sent(&timeout(Phase::Connect)));
+        let refused = ErrorKind::Connect {
+            host: "h".into(),
+            port: 443,
+            cause: "refused".into(),
+            scheme: "https".into(),
+        };
+        assert!(!may_have_been_sent(&refused));
+        assert!(!may_have_been_sent(&ErrorKind::Dns { host: "h".into() }));
     }
 
     /// A client over `t` that retries with no wait between tries.
