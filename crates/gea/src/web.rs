@@ -457,8 +457,16 @@ fn write_response(
     }
 
     if looks_json {
-        let value: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
+        let value: serde_json::Value = match serde_json::from_slice(&resp.body) {
+            Ok(value) => value,
+            // `-i` asked to see the response as it came: written, then the error reported.
+            Err(e) if args.include => {
+                out.extend_from_slice(&resp.body);
+                emit.render_text(|w| w.write_all(&out))?;
+                return Ok(Some(usage(format!("the response is not valid JSON: {e}"))));
+            }
+            Err(e) => return Err(usage(format!("the response is not valid JSON: {e}"))),
+        };
         triad.render(value, emit.term(), &mut out)?;
         // What `--json`, `--jq` or `--template` made is a document, written exactly as every
         // command writes its machine output; only the bare response is a view to filter.
@@ -651,6 +659,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
         assert!(after_request(&term, &globals, missing(), Reached::Network).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: `gea web -i …` on a route that says JSON but sends something else
+    /// losing the status line, the headers and the body `-i` asked to see, and emptying
+    /// `--output`, because the parse error returned before anything was written. Under `-i`
+    /// the response is written as it came, then the error reported.
+    #[test]
+    fn include_keeps_the_response_when_its_json_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"{not json"),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let mut with_i = args(&["o/r/projects"]);
+        with_i.include = true;
+        let term = crate::output::Term::piped();
+        assert!(outcome(&term, &globals, &with_i, &triad, &resp).is_err());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with("HTTP/1.1 200"), "{written:?}");
+        assert!(written.contains("content-type: application/json"), "{written:?}");
+        assert!(written.ends_with("{not json"), "{written:?}");
     }
 
     fn args(target: &[&str]) -> WebArgs {
