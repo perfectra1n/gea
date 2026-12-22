@@ -1189,6 +1189,40 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::ServerError { .. }), "{err:?}");
     }
 
+    /// `pr merge -d` on a pull request that is already merged deletes nothing: gea deletes the
+    /// head branch only through the merge itself (Gitea's own `delete_branch_after_merge`,
+    /// which retargets what is stacked on it), and the server refuses that merge. No branch on
+    /// the server is touched, a fork's another pull request comes from included, and no local
+    /// branch either.
+    #[test]
+    fn merge_d_on_a_merged_pull_request_deletes_nothing() {
+        let pr = r#"{"number":5,"title":"t","state":"closed","merged":true,
+            "html_url":"https://forge.test/acme/r/pulls/5",
+            "head":{"ref":"feature","sha":"0123456789abcdef0123456789abcdef01234567",
+                    "repo":{"full_name":"alice/r"}},
+            "base":{"ref":"main"}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/acme/r/pulls/5",
+            Canned::json(200, pr),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            MERGE,
+            Canned::json(405, r#"{"message":"The PR is already merged"}"#),
+        ));
+        let result =
+            testing::run_argv(&["pr", "merge", "5", "-R", "acme/r", "-d"], fake.clone(), || {
+                gitea_core::context::git::FakeGit::repo().with_branch("feature")
+            });
+        result.expect_err("already merged");
+        let deletes: Vec<String> =
+            testing::requests(&fake).into_iter().filter(|r| r.starts_with("DELETE")).collect();
+        assert!(deletes.is_empty(), "{deletes:?}");
+    }
+
     /// Bug this prevents: a refused merge reported as done, exit 0. The refusal handling for a
     /// manual merge once swallowed every other style's error, and no test ran the command
     /// whole: the tests above call the client or the helper, never `run`, which is where the
