@@ -618,7 +618,7 @@ pub async fn watch(
 }
 
 /// Whether a watch can stop: a failure, or a reported, all-passed set.
-fn settled(status: &CombinedStatus) -> bool {
+pub fn settled(status: &CombinedStatus) -> bool {
     matches!(verdict(status), Verdict::Failed | Verdict::Passed)
 }
 
