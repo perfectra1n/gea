@@ -273,9 +273,14 @@ fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut emitted = 0;
     let mut floor = 0;
+    // A credential found in front of an `@` that no host followed: the password may hold an
+    // `@`, so the next `@` of the word is tried against the same start, as `url()` reads a
+    // userinfo to its last `@`.
+    let mut pending: Option<usize> = None;
     for (at, c) in s.char_indices() {
         if c.is_whitespace() {
             floor = at + c.len_utf8();
+            pending = None;
             continue;
         }
         if c != '@' {
@@ -283,12 +288,15 @@ fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
         }
         let from = floor.max(emitted);
         floor = at + 1;
-        if let Some(start) = credential_start(&s[from..at])
-            && host_with_path(&s[at + 1..], s[..from + start].ends_with("//"))
-        {
-            out.push_str(&s[emitted..from + start]);
+        let start = pending.or_else(|| credential_start(&s[from..at]).map(|i| from + i));
+        let Some(start) = start else { continue };
+        if host_with_path(&s[at + 1..], s[..start].ends_with("//")) {
+            out.push_str(&s[emitted..start]);
             out.push_str(MASK);
             emitted = at;
+            pending = None;
+        } else {
+            pending = Some(start);
         }
     }
     if emitted == 0 {
@@ -339,7 +347,10 @@ const DIGESTS: &[&str] =
 /// (`gitea:3000/x`), and no digest algorithm: `x@y`, `react@18.2.0` and an image's
 /// `name:tag@sha256:…` are none.
 fn host_with_path(after: &str, scheme_relative: bool) -> bool {
-    let host_len = after.find(['/', ':', '?', '#']).unwrap_or(after.len());
+    // Read no further than the next `@` or space: what follows another `@` is that one's.
+    let host_len = after
+        .find(|c: char| matches!(c, '/' | ':' | '?' | '#' | '@') || c.is_whitespace())
+        .unwrap_or(after.len());
     let host = &after[..host_len];
     let is_name = !host.is_empty()
         && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']'));
@@ -1271,6 +1282,13 @@ mod tests {
             ("alice:pa\"ss@h.test/o/r", "<redacted>@h.test/o/r"),
             ("u:p@h.test/x,v:q@h.test/y", "<redacted>@h.test/<redacted>@h.test/y"),
             ("push u:p@gitea:3000/o/r.git", "push <redacted>@gitea:3000/o/r.git"),
+            // A password with an `@` in it: the userinfo runs to the last `@` before the host.
+            ("push ada:p@ss@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
+            ("//user:p@ss@forge.test/x", "//<redacted>@forge.test/x"),
+            (
+                "ada:p@s@s@forge.test/x and u:q@h.test/y",
+                "<redacted>@forge.test/x and <redacted>@h.test/y",
+            ),
         ] {
             assert_eq!(urls_in_text(text), want, "{text}");
         }
@@ -1302,6 +1320,10 @@ mod tests {
         );
         let body = |n| "see //u:pw@h/x and u:pw@h.test:o/r ".repeat(n);
         assert_linear("bare addresses", 5_000, body, |s| assert!(!urls_in_text(s).contains("pw")));
+        let word = |n| "u:pw@h.test/x,".repeat(n);
+        assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
+        let ats = |n| format!("u:p{}@h.test/x", "@".repeat(n));
+        assert_linear("many @", 20_000, ats, |s| drop(urls_in_text(s)));
         let word = |n| "u:pw@h.test/x,".repeat(n);
         assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
     }
