@@ -583,13 +583,24 @@ pub fn is_sensitive_query(name: &str) -> bool {
     is_sensitive_name(name) || SENSITIVE_QUERY_NAMES.iter().any(|q| q.eq_ignore_ascii_case(name))
 }
 
-/// Redact a header value if the header is sensitive, otherwise pass it through.
+/// Redact a header value if the header is sensitive, or the URLs in one that carries URLs
+/// (`Location`, `Link`), otherwise pass it through.
 ///
 /// The auth *scheme* is preserved (`token <redacted>`, `Basic <redacted>`) because it is
 /// diagnostically load-bearing and not itself a secret: the single most common auth bug
 /// against this API is sending a bare token with no `token ` prefix, and a log line that says
 /// `Authorization: <redacted>` cannot tell you whether that happened.
 pub fn header_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
+    // A header whose value is a URL (a redirect's `Location`), or that holds some (`Link`,
+    // `Refresh`): the URLs' userinfo and secret query parameters are masked, the rest kept.
+    const ONE_URL: &[&str] = &["location", "content-location", "referer", "origin"];
+    const URLS: &[&str] = &["link", "refresh"];
+    if ONE_URL.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        return url(value);
+    }
+    if URLS.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        return urls_in_text(value);
+    }
     if !is_sensitive_header(name) {
         return Cow::Borrowed(value);
     }
@@ -1435,6 +1446,27 @@ mod tests {
     /// Bug this prevents: an address with a credential and no scheme passed over by the text
     /// masking, so a scheme-relative `//user:pass@host/…`, or a `user:pass@host:o/r` remote,
     /// printed its password wherever text is masked. A plain login and look-alikes are left be.
+    /// Bug this prevents: `gea web -i` and `gea api -i` printing a redirect's `Location` (and
+    /// the other headers that carry a URL) as sent, a token in its query or a password in its
+    /// userinfo included. The URLs in them are masked; the rest of the header is kept.
+    #[test]
+    fn a_header_holding_a_url_is_masked() {
+        for (name, value) in [
+            ("Location", "https://h.test/o/r?token=s3cret"),
+            ("location", "https://me:s3cret@h.test/o/r"),
+            ("Content-Location", "/o/r?access_token=s3cret"),
+            ("Link", "<https://h.test/x?page=2&token=s3cret>; rel=\"next\""),
+            ("Refresh", "0; url=https://me:s3cret@h.test/"),
+            ("Referer", "https://h.test/?token=s3cret"),
+        ] {
+            let shown = header_value(name, value);
+            assert!(!shown.contains("s3cret"), "{name}: {shown}");
+            assert!(shown.contains("h.test") || shown.contains("/o/r"), "{name}: {shown}");
+        }
+        assert_eq!(header_value("Location", "/o/r/projects/3"), "/o/r/projects/3");
+        assert_eq!(header_value("Content-Type", "text/html"), "text/html");
+    }
+
     #[test]
     fn addresses_without_a_scheme_lose_their_credentials_in_text() {
         for (text, want) in [
