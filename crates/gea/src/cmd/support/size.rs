@@ -43,7 +43,7 @@ fn unit_bytes(i: usize) -> u128 {
 /// A byte count for a human: `1.5 GiB`, `912 B`, `unlimited`, `~10.4 GiB`.
 ///
 /// Exact when it can be: a whole number of a unit, or a whole number of tenths of one, or a
-/// whole number (under [`EXACT_UP_TO`]) of a smaller unit, prints as such and [`parse`] reads
+/// whole number (under [`EXACT_UP_TO`]) of a smaller unit, bytes included, prints as such and [`parse`] reads
 /// it back to the same bytes. Anything else is rounded to a tenth
 /// and marked `~`, because `10 GiB` for 10.4 GiB reads back 400 MiB smaller; [`parse`] refuses
 /// the mark rather than take an approximation for the real size. Integer arithmetic
@@ -75,6 +75,10 @@ pub fn human(bytes: i64) -> String {
             (0..i).rev().find(|&j| b % unit_bytes(j) == 0 && b / unit_bytes(j) < EXACT_UP_TO)
         {
             return format!("{} {}", b / unit_bytes(j), UNITS[j]);
+        }
+        // And bytes, the smallest unit of all, which every size is a whole number of.
+        if b < EXACT_UP_TO {
+            return format!("{bytes} B");
         }
         let tenths = (b * 20 + unit) / (2 * unit);
         // `1048575` rounds to 1024.0 KiB, which is a mebibyte and is said as one.
@@ -205,6 +209,8 @@ mod tests {
         assert_eq!(human(1_536), "1.5 KiB");
         // Exact in a smaller unit before approximate in the larger one.
         assert_eq!(human(1_049_600), "1025 KiB");
+        // Bytes are a unit too: 1025 of them are exactly that.
+        assert_eq!(human(1_025), "1025 B");
         assert_eq!(parse("1025 KiB").unwrap(), 1_049_600);
         assert_eq!(human(10 * 1_024), "10 KiB");
         assert_eq!(human(1_610_612_736), "1.5 GiB");
@@ -274,7 +280,8 @@ mod tests {
     #[test]
     fn a_printed_size_is_exact_or_says_it_is_not() {
         assert_eq!(human(11_166_914_970), "~10.4 GiB");
-        assert_eq!(human(1_048_575), "~1.0 MiB");
+        assert_eq!(human(1_048_575), "1048575 B");
+        assert_eq!(human(1_048_577), "~1.0 MiB");
         assert_eq!(human(10 * 1_024), "10 KiB");
         assert_eq!(human(1_536), "1.5 KiB");
         assert_eq!(human(i64::MAX), "~8192.0 PiB");
