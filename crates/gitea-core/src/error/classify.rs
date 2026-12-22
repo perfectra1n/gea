@@ -968,6 +968,11 @@ impl Template {
         Self { segs }
     }
 
+    /// How many `{x}.{diffType}` segments it has.
+    fn diffs(&self) -> usize {
+        self.segs.iter().filter(|s| matches!(s, TemplateSeg::Diff(_))).count()
+    }
+
     /// The parameters of `path` if it matches: `(name, value, the literal before it)` each, and
     /// how many literals matched, which ranks a match against another.
     fn matches<'p>(&self, path: &[&'p str]) -> Option<(Vec<Matched<'p>>, usize)> {
@@ -1045,7 +1050,10 @@ fn spec_named(segs: &[&str]) -> Option<(Resource, String, Option<String>)> {
     let (template, (params, _)) = routes
         .iter()
         .filter_map(|t| t.matches(segs).map(|m| (t, m)))
-        .max_by_key(|(_, (params, literals))| (*literals, usize::MAX - params.len()))?;
+        // The most literal segments, then a `{x}.{diffType}` segment over a plain parameter
+        // (`5.diff` is the diff route's), then the fewest parameters: never the order of the
+        // registration.
+        .max_by_key(|(t, (params, literals))| (*literals, t.diffs(), usize::MAX - params.len()))?;
     let repo_names = usize::from(segs.first() == Some(&"repos")) * 2;
     let params = params.get(repo_names.min(params.len())..).unwrap_or_default();
     // The last run: from the last parameter with a literal before it (one that is not a
