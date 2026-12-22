@@ -121,11 +121,17 @@ pub struct Args {
     pub draft: bool,
 
     /// Branch to merge into. Defaults to the repository's default branch
-    #[arg(short = 'B', long, value_name = "BRANCH")]
+    #[arg(short = 'B', long, value_name = "BRANCH", value_parser = crate::args::refname::branch)]
     pub base: Option<String>,
 
-    /// Branch to merge from. Defaults to the current branch
-    #[arg(short = 'H', long, value_name = "BRANCH", conflicts_with = "agit")]
+    /// Branch to merge from, or OWNER:BRANCH for a fork's. Defaults to the current branch
+    #[arg(
+        short = 'H',
+        long,
+        value_name = "BRANCH",
+        conflicts_with = "agit",
+        value_parser = crate::args::refname::head_branch
+    )]
     pub head: Option<String>,
 
     /// Assign a user. Repeatable; `@me` is you
@@ -939,6 +945,40 @@ mod tests {
     use super::*;
     use gitea_core::ErrorKind;
     use gitea_core::context::git::{FakeGit, GitOutput, agit};
+
+    /// Bug this prevents: an address given to `--base` or `--head` (`pr create`) or `pr edit
+    /// --base` sent to the server as a branch name, password and all. An address is refused at
+    /// the command line, named without its password; `owner:branch` still names a fork's.
+    #[test]
+    fn an_address_is_no_branch_and_its_password_is_not_shown() {
+        let url = "https://ada:s3cret@forge.test/acme/widget";
+        for argv in [
+            &["pr", "create", "--base", url][..],
+            &["pr", "create", "--head", url],
+            &["pr", "edit", "3", "--base", url],
+        ] {
+            let mut words = vec!["gea"];
+            words.extend(argv);
+            let e = match crate::cli::Parsed::from_argv(
+                &words.iter().map(std::ffi::OsString::from).collect::<Vec<_>>(),
+            ) {
+                Err(crate::exit::Fail::Run(e)) => e,
+                Err(crate::exit::Fail::Clap(e)) => panic!("{argv:?}: clap's own error: {e}"),
+                Ok(_) => panic!("{argv:?} was accepted"),
+            };
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            let said = e.to_string();
+            assert!(said.contains("not a branch"), "{argv:?}: {said}");
+            assert!(!said.contains("s3cret"), "{argv:?}: {said}");
+        }
+        let ok = |argv: &[&str]| {
+            let words: Vec<std::ffi::OsString> =
+                ["gea"].iter().chain(argv).map(std::ffi::OsString::from).collect();
+            crate::cli::Parsed::from_argv(&words).is_ok()
+        };
+        assert!(ok(&["pr", "create", "--head", "ada:feature/x", "--base", "main"]));
+        assert!(ok(&["pr", "edit", "3", "--base", "release/1.2"]));
+    }
 
     /// Bug this prevents: `pr create -w --fill-verbose` (or `--no-maintainer-edit`) opening the
     /// compare page and dropping the flag. Every flag of `pr create` is tried with `-w`, read

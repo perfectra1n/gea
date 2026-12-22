@@ -37,12 +37,36 @@ impl FromStr for RefName {
     type Err = Refusal;
 
     fn from_str(raw: &str) -> Result<Self, Refusal> {
+        // An address is no name, and sent as one it carries whatever password it holds to the
+        // server. Named masked, as every address gea shows is.
+        if gitea_core::types::written_as_url(raw) {
+            return Err(Refusal::new(format!(
+                "{} is an address, not a branch or tag name; give the name itself",
+                gitea_core::http::redact::typed(raw)
+            )));
+        }
         match why_not(raw) {
             None => Ok(Self(raw.to_owned())),
             Some(why) => {
                 Err(Refusal::new(format!("{raw:?} is not a valid branch or tag name: {why}")))
             }
         }
+    }
+}
+
+/// A branch for `--base`: a [`RefName`], kept as the text the request sends.
+pub fn branch(raw: &str) -> Result<String, Refusal> {
+    raw.parse::<RefName>().map(|name| name.0)
+}
+
+/// A branch for `--head`: a [`RefName`], or `owner:branch` for a fork's, kept as the text the
+/// request sends.
+pub fn head_branch(raw: &str) -> Result<String, Refusal> {
+    match raw.split_once(':') {
+        Some((owner, name)) if !gitea_core::types::written_as_url(raw) && !owner.is_empty() => {
+            name.parse::<RefName>().map(|_| raw.to_owned())
+        }
+        _ => branch(raw),
     }
 }
 

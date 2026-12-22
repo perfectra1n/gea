@@ -39,7 +39,7 @@ Options:
           Branch to merge into. Defaults to the repository's default branch
 
   -H, --head <BRANCH>
-          Branch to merge from. Defaults to the current branch
+          Branch to merge from, or OWNER:BRANCH for a fork's. Defaults to the current branch
 
   -a, --assignee <USER>
           Assign a user. Repeatable; `@me` is you
