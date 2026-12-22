@@ -1206,8 +1206,11 @@ fn stopped(
             return Ok(None);
         }
         let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
-        let operands: Vec<&str> =
-            std::iter::once(tag.as_str()).chain(files.iter().map(String::as_str)).collect();
+        // The tag as it is: `hint_command` makes an operand safe to show, and a command built
+        // from the defanged copy would name a tag that does not exist.
+        let operands: Vec<&str> = std::iter::once(release.tag_name.as_str())
+            .chain(files.iter().map(String::as_str))
+            .collect();
         // A file named like a flag puts every operand after `--`, so it stays a file.
         let command = hint_command(cx, "release upload", &operands)?;
         Ok(Some(if run.clobber { command.flag("--clobber") } else { command }.into()))
@@ -1914,6 +1917,55 @@ mod tests {
             "{hint}"
         );
         assert!(hint.contains("both must fit"), "the file's own quota advice stays: {hint}");
+    }
+
+    /// Bug this prevents: the command for the files left after a stop built from the tag
+    /// already defanged (`v1^I`), which names a tag that does not exist. The command gets the
+    /// tag as it is, and `hint_command` makes it safe to show. (The printed text is the same
+    /// either way, since showing a command defangs it; what the command holds is not.)
+    #[tokio::test]
+    async fn the_retry_command_names_the_tag_as_it_is() {
+        let release = RELEASE.replace(r#""tag_name": "v1.0.0""#, r#""tag_name": "v1.0.0\tx""#);
+        assert_ne!(release, RELEASE, "the canned release names its tag");
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    Canned::json(200, release),
+                )
+                .on_sequence(
+                    method!("POST"),
+                    ASSETS,
+                    Vec::from([
+                        Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                        Canned::json(413, r#"{"message":"quota exceeded"}"#),
+                    ]),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        let rest = args.assets[1].display().to_string();
+        let raw = hint_command(&cx, "release upload", &["v1.0.0\tx", &rest]).unwrap();
+        assert!(hint.contains(&raw.to_string()), "{hint:?} should hold {raw}");
     }
 
     /// Bug this prevents: a `--clobber` run stopping on a 413 at a file that replaced nothing
