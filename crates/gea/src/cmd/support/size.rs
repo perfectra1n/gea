@@ -89,8 +89,8 @@ pub fn parse(input: &str) -> Result<i64> {
     }
     if text.starts_with('~') {
         return Err(usage(format!(
-            "{input:?} is an approximate size, as gea prints one that is not exact; write the \
-             exact size, in bytes (1048576) or a unit (512MiB, 10G)"
+            "{input:?} starts with `~`, which marks a size as approximate; write the exact size, \
+             in bytes (1048576) or a unit (512MiB, 10G)"
         )));
     }
     let digits = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
@@ -246,6 +246,10 @@ mod tests {
         }
         let e = parse("9".repeat(60).as_str()).unwrap_err().to_string();
         assert!(e.contains("larger than the largest size"), "{e}");
+        for approximate in ["~10.4 GiB", "~5", "~"] {
+            let e = parse(approximate).unwrap_err().to_string();
+            assert!(e.contains("approximate") && !e.contains("as gea prints"), "{e}");
+        }
         assert_eq!(parse("0").unwrap(), 0);
         assert_eq!(parse("0.0K").unwrap(), 0);
     }
