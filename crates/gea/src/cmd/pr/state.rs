@@ -900,43 +900,11 @@ async fn edit(
     }
 
     let index = found.index();
-    let relabelled = match &labels_change {
-        Some(change) => shared::write_label_change(&api, &found.slug, this, change).await?,
-        None => false,
-    };
-    if let Some(due) = due {
-        meta::set_due(&api, &found.slug, this, due).await?;
-    }
-    let (mut updated, what) = if !body.is_empty() {
-        let patched = patch(rt, &found.slug, index, Value::Object(body)).await?;
-        (patched, format!("pull request #{this} was updated"))
-    } else if relabelled || due.is_some() {
-        // Neither the label nor the deadline route answers with the pull request: it is read
-        // to show it.
-        let read = api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await?;
-        (read, format!("pull request #{this} was updated"))
-    } else {
-        (found.pr, format!("pull request #{this} was found"))
-    };
+    let writes = Writes { labels: labels_change.as_ref(), due, body };
+    let (mut updated, what) = write(rt, &api, &found, writes).await?;
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
-    // What the `PATCH` sent of the fields Gitea skips, with a success, for an author who may not
-    // write to the repository.
-    let asked = shared::Asked {
-        assignees: sent_assignees.as_deref().map(|sent| {
-            let flags = crate::cmd::issue::ops::assignee_flags(
-                !args.add_assignee.is_empty(),
-                !args.remove_assignee.is_empty(),
-            );
-            (sent, flags)
-        }),
-        // Not a clear (`0`): Gitea's `EditPullRequest` skips one for everybody, so its milestone
-        // still there says nothing about access.
-        milestone: sent_milestone
-            .filter(|id| *id != 0)
-            .map(|id| (id, crate::cmd::issue::ops::milestone_flag(id))),
-        labels: None,
-    };
-    asked.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
+    let sent = sent_fields(args, sent_assignees.as_deref(), sent_milestone);
+    sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
@@ -967,6 +935,64 @@ async fn edit(
         }
     }
     Ok((updated, notes, steps))
+}
+
+/// What `pr edit` writes before its steps: the labels, the due date and the `PATCH`.
+struct Writes<'a> {
+    labels: Option<&'a support::resolve::LabelChange>,
+    due: Option<meta::DueDate>,
+    body: Map<String, Value>,
+}
+
+/// Write `writes` to the pull request `found`, and answer it as it is now with the main write
+/// said as done.
+async fn write(
+    rt: &Runtime,
+    api: &Api,
+    found: &common::Found,
+    writes: Writes<'_>,
+) -> Result<(PullRequest, String)> {
+    let (this, index, slug) = (found.pr.number, found.index(), &found.slug);
+    let relabelled = match writes.labels {
+        Some(change) => shared::write_label_change(api, slug, this, change).await?,
+        None => false,
+    };
+    if let Some(due) = writes.due {
+        meta::set_due(api, slug, this, due).await?;
+    }
+    if !writes.body.is_empty() {
+        let patched = patch(rt, slug, index, Value::Object(writes.body)).await?;
+        return Ok((patched, format!("pull request #{this} was updated")));
+    }
+    if relabelled || writes.due.is_some() {
+        // Neither the label nor the deadline route answers with the pull request: it is read
+        // to show it.
+        let read = api.repo().get_pull_request(&slug.owner, &slug.name, index).await?;
+        return Ok((read, format!("pull request #{this} was updated")));
+    }
+    Ok((found.pr.clone(), format!("pull request #{this} was found")))
+}
+
+/// What `pr edit`'s `PATCH` sent of the fields Gitea skips, with a success, for an author who
+/// may not write to the repository: see [`shared::Asked`].
+fn sent_fields<'a>(
+    args: &EditArgs,
+    assignees: Option<&'a [String]>,
+    milestone: Option<i64>,
+) -> shared::Asked<'a> {
+    let flags = crate::cmd::issue::ops::assignee_flags(
+        !args.add_assignee.is_empty(),
+        !args.remove_assignee.is_empty(),
+    );
+    shared::Asked {
+        assignees: assignees.map(|sent| (sent, flags)),
+        // Not a clear (`0`): Gitea's `EditPullRequest` skips one for everybody, so its milestone
+        // still there says nothing about access.
+        milestone: milestone
+            .filter(|id| *id != 0)
+            .map(|id| (id, crate::cmd::issue::ops::milestone_flag(id))),
+        labels: None,
+    }
 }
 
 /// `PATCH /repos/{owner}/{repo}/pulls/{index}` with a body we built. See the module docs.
