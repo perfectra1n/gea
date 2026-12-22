@@ -2217,3 +2217,51 @@ fn a_repository_named_in_the_environment_does_not_follow_gea_into_another_direct
     assert_eq!(resolved(&a), (true, "base".to_owned()), "A, where gea started, is untouched");
     assert!(!resolved(&b).0, "B, where gea was sent, is unset");
 }
+
+/// The same from a linked worktree, as an `!` alias, a hook or `rebase --exec` there runs gea:
+/// `GIT_DIR` is the worktree's own git directory under `.git/worktrees/`, `GIT_WORK_TREE` the
+/// worktree. `--cwd B` acts on B's repository, not on the worktree's.
+#[test]
+fn a_linked_worktrees_repository_does_not_follow_gea_into_another_directory() {
+    let dir = tmp();
+    let git = |at: &std::path::Path, args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"] {
+            c.env_remove(var);
+        }
+        let out = c
+            .current_dir(at)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let [a, b] = ["a", "b"].map(|name| {
+        let repo = dir.path().join(name);
+        std::fs::create_dir(&repo).unwrap();
+        assert!(git(&repo, &["init", "-q", "-b", "main"]).0);
+        assert!(git(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]).0);
+        assert!(git(&repo, &["remote", "add", "origin", &format!("{NOWHERE}/o/{name}.git")]).0);
+        assert!(git(&repo, &["config", "remote.origin.gea-resolved", "base"]).0);
+        repo
+    });
+    let linked = dir.path().join("a-linked");
+    assert!(git(&a, &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]).0);
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .env("GIT_DIR", a.join(".git/worktrees/a-linked"))
+        .env("GIT_WORK_TREE", &linked)
+        .current_dir(&linked)
+        .arg("--cwd")
+        .arg(&b)
+        .args(["repo", "set-default", "--unset"])
+        .assert()
+        .success();
+    let resolved = |repo: &std::path::Path| git(repo, &["config", "remote.origin.gea-resolved"]);
+    assert_eq!(resolved(&a), (true, "base".to_owned()), "A, the worktree's, is untouched");
+    assert!(!resolved(&b).0, "B, where gea was sent, is unset");
+}
