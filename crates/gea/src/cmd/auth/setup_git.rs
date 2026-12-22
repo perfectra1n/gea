@@ -446,8 +446,18 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<String> {
 /// saying each on stderr. For `auth login`, which can save the instance that makes another's
 /// path needed.
 pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
+    let dry_run = crate::session::withholding_log().is_some();
     for url in paths_missing(git, hosts) {
         let key = format!("credential.{url}.useHttpPath");
+        // Withheld, and said so, rather than reported as done.
+        if dry_run {
+            support::warn(&format!(
+                "note: --dry-run: not having git send the repository's path to gea for {url}, \
+                 which another instance gea knows shares; without --dry-run this runs `git \
+                 config --global {key} true`"
+            ));
+            continue;
+        }
         match git.try_run(&["config", "--global", &key, "true"]) {
             Ok(out) if out.ok => support::warn(&format!(
                 "note: git now sends the repository's path to gea for {url}, since another \

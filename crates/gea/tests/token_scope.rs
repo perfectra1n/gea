@@ -581,6 +581,15 @@ fn saving_an_instance_beside_one_set_up_for_git_keeps_git_answered() {
     assert!(said.contains(&format!("git asks gea about {base} without")), "{said}");
     std::fs::write(dir.path().join("hosts.toml"), saved).unwrap();
 
+    // A dry run of the login is refused before anything, git's configuration included.
+    let out = gea()
+        .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token", "--dry-run"])
+        .write_stdin("sub-token\n")
+        .output()
+        .expect("runs");
+    assert!(!out.status.success());
+    assert_eq!(use_path(), "", "a dry run writes no git configuration");
+
     // Saved by logging in: git is told to send the path.
     let out = gea()
         .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token"])
