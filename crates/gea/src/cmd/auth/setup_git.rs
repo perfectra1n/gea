@@ -151,8 +151,9 @@ pub(crate) fn gea_helper_path(value: &str) -> Option<std::path::PathBuf> {
     (path.len() > name.len() && matches!(name, "gea" | "gea.exe")).then(|| path.into())
 }
 
-/// A host `setup-git` configures: its key, the steps, the notes said first, and the addresses
-/// [`below_the_root`] it, read back once written.
+/// A host `setup-git` configures: its key, the steps, the notes said first, and every address
+/// git must send the path for (its own [`needing_the_path`], those [`below_the_root`] it), read
+/// back once written.
 type Planned = (HostKey, Vec<Step>, Vec<String>, Vec<String>);
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
@@ -271,14 +272,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 .chain(ca_note(entry))
                 .chain(left.iter().map(|key| left_note(key, entry, &scope)))
                 .collect();
-            Ok((key.clone(), steps, notes, below))
+            Ok((key.clone(), steps, notes, paths))
         },
         |(key, _, _, _): &Planned| key.clone(),
     ))?;
 
     let mut out = Emit::plain(globals);
     let dry_run = crate::session::dry_run();
-    crate::runtime::block_on_value(plan.run(async |(key, steps, notes, below): Planned| {
+    crate::runtime::block_on_value(plan.run(async |(key, steps, notes, paths): Planned| {
         for note in &notes {
             support::warn(note);
         }
@@ -304,18 +305,18 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 // one that outranks the file just written) may still keep the path back.
                 let git = crate::runtime::work_dir_git();
                 let mut unsent: Vec<String> = Vec::new();
-                for url in &below {
+                for url in &paths {
                     if !path_sent(git.as_ref(), url)? {
                         unsent.push(gitea_core::http::redact::url(url).into_owned());
                     }
                 }
                 if !unsent.is_empty() {
                     return Err(support::usage(format!(
-                        "git still does not send the repository's path to gea for {}, \
-                             which shares {key}'s address, so the helper cannot tell git's \
-                             requests for {key} from that one's and answers them with nothing. \
-                             Find what sets it (git config --show-origin --get-urlmatch \
-                             credential.useHttpPath URL) and make it true",
+                        "git still does not send the repository's path to gea for {}, which \
+                         the helper needs to tell the instances on {key}'s address apart, so it \
+                         answers git's requests for {key} with nothing. Find what sets it (git \
+                         config --show-origin --get-urlmatch credential.useHttpPath URL) and \
+                         make it true",
                         unsent.join(", ")
                     )));
                 }

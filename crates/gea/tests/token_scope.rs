@@ -1535,3 +1535,36 @@ fn hosts_saved_at_once_are_all_there() {
         assert!(saved.contains(&format!("ssh_host = \"ssh{n}\"")), "ssh{n} lost:\n{saved}");
     }
 }
+
+/// Bug this prevents: `setup-git` for an instance under a path prefix saying git will now
+/// authenticate while a setting it did not write (this checkout's) keeps git from sending the
+/// path, without which the helper cannot answer for it. Its own address is read back too.
+#[test]
+fn setting_up_an_instance_below_the_root_reads_its_own_path_back() {
+    let dir = tmp();
+    let base = "http://127.0.0.1:9";
+    let name = "127.0.0.1:9/sub";
+    write_hosts(dir.path(), Some(name), &[host_entry(name, &format!("{base}/sub"), "sub-token")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/sub/o/r.git"));
+    let ok = std::process::Command::new("git")
+        .args(["config", "--local", &format!("credential.{base}/sub.useHttpPath"), "false"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("HOME", dir.path())
+        .args(["auth", "setup-git", "--host", name])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}{why}");
+    assert!(!said.contains("git will now authenticate"), "{said}");
+    assert!(why.contains(&format!("{base}/sub")), "{why}");
+}
