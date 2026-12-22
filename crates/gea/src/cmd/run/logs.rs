@@ -62,15 +62,16 @@ async fn follow(
     }
     let timeout = args.timeout.unwrap_or(Timeout::NEVER);
     let mut ticker = Ticker::start(args.interval, timeout)?;
+    let term = *emit.term();
     let tail = Tail {
         api,
         here,
         run: run.id,
         stamps: args.shape.timestamps,
+        overprint: term.tty,
         interval: args.interval,
         timeout,
     };
-    let term = *emit.term();
     let followed = follow_jobs(
         &tail,
         &followed,

@@ -40,6 +40,8 @@ pub(crate) struct Tail<'a> {
     pub run: RunId,
     /// Keep each line's timestamp (`--timestamps`).
     pub stamps: bool,
+    /// The lines go to a terminal: show each as the job's terminal did (see [`LineBuf`]).
+    pub overprint: bool,
     /// The poll interval and the deadline the follow was given, repeated by [`Tail::resume`].
     pub interval: Interval,
     pub timeout: Timeout,
@@ -83,7 +85,7 @@ pub(crate) async fn follow_jobs(
     let prefixed = jobs.len() > 1;
     for job in jobs {
         let prefix = if prefixed { format!("{}\t", defang_line(&job.name)) } else { String::new() };
-        let mut lines = LineBuf::new(prefix, tail.stamps);
+        let mut lines = LineBuf::new(prefix, tail.stamps).overprinted(tail.overprint);
         if follow_one(tail, job, ticker, &mut lines, out, note).await? == Followed::TimedOut {
             return Ok(Followed::TimedOut);
         }
@@ -194,12 +196,21 @@ async fn log_so_far(tail: &Tail<'_>, job: JobId) -> Result<Vec<u8>> {
 pub(crate) struct LineBuf {
     prefix: String,
     stamps: bool,
+    /// The lines are for a terminal: overprint each line's log text, before the prefix and the
+    /// timestamp go in front of it ([`super::log_shape::overprint_content`]).
+    overprint: bool,
     held: Vec<u8>,
 }
 
 impl LineBuf {
     pub(crate) fn new(prefix: String, stamps: bool) -> Self {
-        Self { prefix, stamps, held: Vec::new() }
+        Self { prefix, stamps, overprint: false, held: Vec::new() }
+    }
+
+    /// [`LineBuf::overprint`]: set for output going to a terminal.
+    pub(crate) fn overprinted(mut self, on: bool) -> Self {
+        self.overprint = on;
+        self
     }
 
     /// The whole lines `bytes` completes, shaped; the rest is held.
@@ -227,7 +238,12 @@ impl LineBuf {
         let mut out = String::with_capacity(text.len() + self.prefix.len());
         for line in text.split_inclusive('\n') {
             out.push_str(&self.prefix);
-            out.push_str(if self.stamps { line } else { split_stamp(line).1 });
+            let line = if self.stamps { line } else { split_stamp(line).1 };
+            if self.overprint {
+                out.push_str(&super::log_shape::overprint_content(line));
+            } else {
+                out.push_str(line);
+            }
         }
         out
     }
@@ -276,6 +292,7 @@ mod tests {
             here: &here,
             run: RunId::new(7),
             stamps,
+            overprint: false,
             interval: "5".parse().unwrap(),
             timeout: "10m".parse().unwrap(),
         };
@@ -316,6 +333,21 @@ mod tests {
         let (got, out, _) = follow(fake, &[job(11, "build")], "0", true).await;
         assert_eq!(got.unwrap(), Followed::Done);
         assert_eq!(out, "a\nb\nc\n");
+    }
+
+    /// Bug this prevents: a followed job's progress line overprinting the job's name in front
+    /// of it (`build\t` with `10%\r100%` showed `100%d\t10%`). On a terminal only the log text
+    /// is overprinted, and the prefix and timestamp go in front of what it shows; a pipe gets
+    /// every byte.
+    #[test]
+    fn only_the_log_text_is_overprinted() {
+        let mut lines = LineBuf::new("build\t".to_owned(), true).overprinted(true);
+        assert_eq!(
+            lines.push(b"2026-09-10T12:00:00Z 10%\r100%\n"),
+            "build\t2026-09-10T12:00:00Z 100%\n"
+        );
+        let mut piped = LineBuf::new("build\t".to_owned(), false);
+        assert_eq!(piped.push(b"10%\r100%\n"), "build\t10%\r100%\n");
     }
 
     /// A snapshot that ends mid-line, and mid-character, prints nothing of that line yet.

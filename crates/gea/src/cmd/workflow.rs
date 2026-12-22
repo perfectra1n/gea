@@ -499,7 +499,15 @@ async fn follow(
         Waited::TimedOut => return Err(pending(&ticker)),
     };
     let term = *rt.term();
-    let tail = Tail { api, here, run: id, stamps: false, interval: args.interval, timeout };
+    let tail = Tail {
+        api,
+        here,
+        run: id,
+        stamps: false,
+        overprint: term.tty,
+        interval: args.interval,
+        timeout,
+    };
     let followed = follow_jobs(
         &tail,
         &jobs,
