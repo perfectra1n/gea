@@ -27,7 +27,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::instance::{
-    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, holds_private_key,
+    HeaderSpec, Insecure, InstanceKey, InstanceSettings, PemPath, SshHost, holds_private_key,
 };
 use super::secrets::CredentialStore;
 use super::{Env, HOSTS_FILE, invalid_toml, write_atomic};
@@ -752,6 +752,31 @@ impl Hosts {
                 None => {}
             }
         }
+        // One `ssh_host` set for several instances: an SSH remote through it resolves to none of
+        // them (it is ambiguous), and keeping it on one says which.
+        let mut said: Vec<&SshHost> = Vec::new();
+        for alias in data.hosts.iter().filter_map(|h| h.settings.ssh_host.as_ref()) {
+            if said.contains(&alias) {
+                continue;
+            }
+            let on: Vec<String> = data
+                .hosts
+                .iter()
+                .filter(|h| h.settings.ssh_host.as_ref() == Some(alias))
+                .map(|h| h.name.to_string())
+                .collect();
+            if on.len() > 1 {
+                warnings.push(ErrorKind::Warning {
+                    problem: format!(
+                        "hosts.toml sets ssh_host {alias} for {}; an SSH remote through it names \
+                         none of them",
+                        on.join(", ")
+                    ),
+                    fix: WarningFix::KeepOnOne { key: InstanceKey::SshHost, hosts: on },
+                });
+            }
+            said.push(alias);
+        }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
 
@@ -1134,7 +1159,27 @@ impl Hosts {
                 }
             }
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
-            InstanceKey::SshHost => settings.ssh_host = Some(value.parse()?),
+            InstanceKey::SshHost => {
+                let alias: SshHost = value.parse()?;
+                // One alias names one instance: an SSH remote through it could be either.
+                if let Some(other) = self
+                    .hosts()
+                    .iter()
+                    .find(|h| &h.name != key && h.settings.ssh_host.as_ref() == Some(&alias))
+                {
+                    return Err(usage(format!(
+                        "ssh_host {alias} is already set for {}, and an SSH remote through it \
+                         would name either; unset it there first ({})",
+                        other.name,
+                        crate::error::render::command(
+                            "config unset ssh_host",
+                            Some(other.name.as_str()),
+                            None
+                        )
+                    )));
+                }
+                settings.ssh_host = Some(alias);
+            }
         }
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
@@ -2716,6 +2761,36 @@ kind = "pat"
         let path = dir.path().join(HOSTS_FILE);
         std::fs::write(&path, text).unwrap();
         Hosts::load_at(&path).unwrap()
+    }
+
+    /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
+    /// it silently went to whichever was saved first. Setting it on a second instance is
+    /// refused, naming the first; a file that already has it so is warned about on load.
+    #[test]
+    fn one_ssh_host_names_one_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Hosts::empty_at(&dir.path().join(HOSTS_FILE));
+        h.add_host("https://a.example").unwrap();
+        h.add_host("https://b.example").unwrap();
+        let (a, b) = (HostKey::parse("a.example").unwrap(), HostKey::parse("b.example").unwrap());
+        h.instance_set(&a, InstanceKey::SshHost, "work-forge", dir.path()).unwrap();
+        let e = h.instance_set(&b, InstanceKey::SshHost, "Work-Forge", dir.path()).unwrap_err();
+        assert!(e.to_string().contains("a.example"), "{e}");
+        assert!(h.get(&b).unwrap().settings.ssh_host.is_none());
+        // Setting it again on the one it is set for is no duplicate.
+        h.instance_set(&a, InstanceKey::SshHost, "work-forge", dir.path()).unwrap();
+        // Another port of the same host is another alias.
+        h.instance_set(&b, InstanceKey::SshHost, "work-forge:2222", dir.path()).unwrap();
+
+        let text = "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\
+                    ssh_host = \"work-forge\"\n\n[[hosts]]\nname = \"b.example\"\n\
+                    url = \"https://b.example\"\nssh_host = \"work-forge\"\n";
+        let loaded = load_text(&dir, text);
+        let said: Vec<String> = loaded.warnings().iter().map(|w| format!("{w:?}")).collect();
+        assert!(
+            said.iter().any(|w| w.contains("work-forge") && w.contains("b.example")),
+            "{said:?}"
+        );
     }
 
     /// Bug this prevents: the new instance-settings fields changing how an existing file

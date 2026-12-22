@@ -201,8 +201,16 @@ pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
     if url.is_ssh_like() {
         // Gitea's SSH paths are `owner/name` even on a subpath install, so an alias match
         // takes the whole path, with no subpath to strip.
-        if let Some(t) = known.iter().find(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a))) {
-            return repo_path(t.key, &segments);
+        // One alias set for two instances says neither.
+        let aliased: Vec<&HostKey> = known
+            .iter()
+            .filter(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a)))
+            .map(|t| t.key)
+            .collect();
+        match aliased.as_slice() {
+            [] => {}
+            [only] => return repo_path(only, &segments),
+            _ => return Resolution::Ambiguous { url, hosts: aliased },
         }
         // An SSH remote names no port gea can use and no path prefix: with several instances
         // on its hostname, nothing in it says which.
@@ -585,6 +593,21 @@ mod tests {
         // The host's own name still resolves, and another host is untouched.
         assert_eq!(matched(resolve("git@codeberg.org:a/b", &known)).0, "codeberg.org");
         assert_eq!(matched(resolve("git@git.example.org:o/r", &known)).0, "git.example.org");
+    }
+
+    /// Bug this prevents: an alias two saved instances share taken for the first of them.
+    #[test]
+    fn an_ssh_alias_two_instances_share_is_ambiguous() {
+        let keys = [key("a.example"), key("b.example")];
+        let forge = alias("work-forge");
+        let known = [
+            RemoteTarget { key: &keys[0], ssh_host: Some(&forge) },
+            RemoteTarget { key: &keys[1], ssh_host: Some(&forge) },
+        ];
+        assert!(matches!(
+            resolve("git@work-forge:o/r.git", &known),
+            Resolution::Ambiguous { ref hosts, .. } if hosts.len() == 2
+        ));
     }
 
     #[test]

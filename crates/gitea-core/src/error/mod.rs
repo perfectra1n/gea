@@ -623,6 +623,9 @@ pub enum WarningFix {
     /// An instance setting `hosts.toml` holds in a form gea cannot use was dropped on load: set
     /// `key` again for `host` if it is wanted.
     SetAgain { key: crate::config::InstanceKey, host: String },
+    /// One instance setting, `key`, is set alike for every one of `hosts`, which it must tell
+    /// apart: unset it on all but the one it is for.
+    KeepOnOne { key: crate::config::InstanceKey, hosts: Vec<String> },
     /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
     /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
     SetCertFirst { host: String },

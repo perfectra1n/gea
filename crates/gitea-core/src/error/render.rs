@@ -2272,6 +2272,19 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::SetAgain { key, host }, .. } => a
             .todo(Line::text("set it again, if you want it:"))
             .todo(Line::text("").and_blank(command(&format!("config set {key} VALUE"), Some(host), None))),
+        Warning { fix: WarningFix::KeepOnOne { key, hosts }, .. } => {
+            let mut a = a.todo(Line::text(format!(
+                "keep {key} on the one instance it names, and unset it on the others:"
+            )));
+            for host in hosts {
+                a = a.todo(Line::text("").and_cmd(command(
+                    &format!("config unset {key}"),
+                    Some(host),
+                    None,
+                )));
+            }
+            a
+        }
         Warning { fix: WarningFix::SetCertFirst { host }, .. } => a
             .todo(Line::text("set the certificate first, then its key, if you want them:"))
             .todo(Line::step(1, blank(command("config set client_cert FILE", Some(host), None))))
@@ -4518,6 +4531,7 @@ mod tests {
             SaveAsHttps { .. } => "SaveAsHttps",
             SetOrDropHeader { .. } => "SetOrDropHeader",
             SetAgain { .. } => "SetAgain",
+            KeepOnOne { .. } => "KeepOnOne",
             SetCertFirst { .. } => "SetCertFirst",
             NotConfigurable { .. } => "NotConfigurable",
             NameTheInstance { .. } => "NameTheInstance",
@@ -4562,6 +4576,10 @@ mod tests {
             UpgradeOrDelete { path: PathBuf::from("/home/u/.config/gea/config.toml") },
             SaveAsHttps { host: "https://git.example.org".into() },
             SetAgain { key: crate::config::InstanceKey::CaFile, host: "git.example.org".into() },
+            KeepOnOne {
+                key: crate::config::InstanceKey::SshHost,
+                hosts: vec!["a.example".into(), "b.example".into()],
+            },
             SetCertFirst { host: "git.example.org".into() },
             NotConfigurable { header: "authorization".into() },
             SavedAs { host: "git.example.org".into() },
@@ -4581,7 +4599,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 18, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 19, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
