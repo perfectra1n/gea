@@ -404,7 +404,7 @@ fn write_outcome(
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<Option<gitea_core::Error>> {
-    if args.include || resp.status.is_success() || resp.status.is_redirection() {
+    if args.include || resp.status.is_success() {
         write_response(term, globals, args, triad, resp)
     } else {
         crate::cmd::support::Emit::plain(globals).bind(term).nothing().map(|()| None)
@@ -492,8 +492,21 @@ fn write_response(
 /// from a successful one — and neither could this command's own integration tests, which is how
 /// it was found.
 fn classify(resp: &WebResponse, path: &str) -> Result<()> {
-    if resp.status.is_success() || resp.status.is_redirection() {
+    if resp.status.is_success() {
         return Ok(());
+    }
+    // gea follows no redirect on a web route, and one is not success: Gitea redirects a form it
+    // refused back to the form, a renamed repository to its new name, and an account that must
+    // change its password to that page, as readily as it confirms a write. Said with where it
+    // pointed, so the user can look.
+    if resp.status.is_redirection() {
+        let to = resp.location().map(gitea_core::http::redact::url).unwrap_or_default();
+        return Err(usage(format!(
+            "{} {path}: the server redirected to {}, which gea web does not follow; on a web \
+             route that is as often a refusal as a success, so check it there, or with -i",
+            resp.status,
+            if to.is_empty() { "nowhere it named".into() } else { to },
+        )));
     }
     // Gitea answers a refused web write with a JSON `{"message": …}`; prefer its words.
     let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
@@ -703,6 +716,33 @@ mod tests {
             input: None,
             header: Vec::new(),
             include: false,
+        }
+    }
+
+    /// Bug this prevents: a redirect from a web route reported as success, exit 0, though Gitea
+    /// answers a refused form, a renamed repository and an account that must change its
+    /// password with one. Only a 2xx is success.
+    #[test]
+    fn a_redirect_is_not_success() {
+        let answer = |status: u16, location: Option<&str>| {
+            let mut resp = WebResponse {
+                status: status.to_string().parse().unwrap(),
+                headers: Default::default(),
+                body: Default::default(),
+            };
+            if let Some(l) = location {
+                resp.headers.insert("location", l.parse().unwrap());
+            }
+            resp
+        };
+        assert!(classify(&answer(200, None), "o/r/projects").is_ok());
+        assert!(classify(&answer(204, None), "o/r/projects").is_ok());
+        for (status, location) in
+            [(303, Some("/o/r/projects/new")), (307, Some("/x?token=s3cret")), (302, None)]
+        {
+            let e = classify(&answer(status, location), "o/r/projects").unwrap_err().to_string();
+            assert!(e.contains("redirected"), "{status}: {e}");
+            assert!(!e.contains("s3cret"), "{e}");
         }
     }
 
