@@ -220,6 +220,9 @@ fn refusal(stays: &RemoteHead, host: &HostKey) -> Option<Error> {
         RemoteHead::InUse { branch, slug, by, rule } => {
             (branch, "in use by open pull requests", cleanup::in_use(branch, host, slug, by, *rule))
         }
+        RemoteHead::Unchecked { branch, why } => {
+            (branch, "not checked across its fork network", cleanup::unchecked(branch, why))
+        }
         RemoteHead::Deleted(_)
         | RemoteHead::AlreadyGone(_)
         | RemoteHead::NotOurs
@@ -986,13 +989,7 @@ mod tests {
         let fake = testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", move |c| {
             testing::paged(c, theirs)
         });
-        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{HEAD}"}}}}"#);
-        let fake = Arc::new(testing::on(
-            testing::on(fake, "GET", BRANCH, Canned::json(200, branch)),
-            "DELETE",
-            BRANCH,
-            testing::empty(),
-        ));
+        let fake = Arc::new(in_a_network(fake, Canned::json(200, r#"[{"full_name":"o/r"}]"#)));
         let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
             .await
             .unwrap_err();
@@ -1001,6 +998,60 @@ mod tests {
         assert!(!said.contains("retarget"), "a head use is not retargeted: {said}");
         assert!(!said.contains("#31"), "up/r's own topic is another branch: {said}");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// `fake` with `o/r`'s parent `up/r` readable, its forks answered by `forks`, and the head
+    /// branch `topic` there to read and delete.
+    fn in_a_network(
+        fake: gitea_core::http::FakeTransport,
+        forks: Canned,
+    ) -> gitea_core::http::FakeTransport {
+        let root = Canned::json(200, r#"{"full_name":"up/r","forks_count":2}"#);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r", root);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r/forks", forks);
+        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{HEAD}"}}}}"#);
+        let fake = testing::on(fake, "GET", BRANCH, Canned::json(200, branch));
+        testing::on(fake, "DELETE", BRANCH, testing::empty())
+    }
+
+    /// Bug this prevents: `pr clean` deleting a head branch that an open pull request into a
+    /// sibling fork comes from, which Gitea closes with it: only the parent was read. Every
+    /// repository of the fork network is; one that cannot be keeps the branch, saying why.
+    #[tokio::test]
+    async fn a_head_branch_a_sibling_fork_uses_or_an_unread_network_is_kept() {
+        let base = || {
+            let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+                testing::paged(c, "[]")
+            });
+            let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+            let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+            testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", |c| testing::paged(c, "[]"))
+        };
+        let siblings =
+            || Canned::json(200, r#"[{"full_name":"o/r"},{"full_name":"o2/r"}]"#.to_owned());
+        let theirs = r#"[{"number":40,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+        let used = testing::on_fn(base(), "GET", "/api/v1/repos/o2/r/pulls", move |c| {
+            testing::paged(c, theirs)
+        });
+        let unread = testing::on(
+            base(),
+            "GET",
+            "/api/v1/repos/o2/r/pulls",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        for (fake, said) in [
+            (in_a_network(used, siblings()), "o2/r#40 (its head) uses it"),
+            (in_a_network(unread, siblings()), "the open pull requests of o2/r"),
+        ] {
+            let fake = Arc::new(fake);
+            let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+                .await
+                .unwrap_err();
+            let shown =
+                gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+            assert!(shown.contains(said), "{said}: {shown}");
+            assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "{said}");
+        }
     }
 
     /// A protection rule covers the head: Gitea refuses the delete, so the server branch stays

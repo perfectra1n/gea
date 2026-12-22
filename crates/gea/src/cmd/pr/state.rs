@@ -448,14 +448,17 @@ async fn kept(
 
 /// How far up a fork's parents [`fork_network`] climbs, and how many repositories it reads
 /// in all: a network past either is not walked, and the branch is kept.
-const NETWORK_DEPTH: usize = 8;
-const NETWORK_REPOS: usize = 30;
+pub(super) const NETWORK_DEPTH: usize = 8;
+pub(super) const NETWORK_REPOS: usize = 30;
 
 /// Every other repository of `slug`'s fork network that can be seen, by full name: its parents
 /// up to the root, and every fork of the root and of those forks, down (`GET …/forks`).
 /// Refused, with why, when a read fails or the network is larger than [`NETWORK_DEPTH`] or
 /// [`NETWORK_REPOS`]: what was not read may hold a pull request from the branch.
-async fn fork_network(api: &Api, slug: &RepoSlug) -> std::result::Result<Vec<String>, String> {
+pub(super) async fn fork_network(
+    api: &Api,
+    slug: &RepoSlug,
+) -> std::result::Result<Vec<String>, String> {
     use futures::{StreamExt, TryStreamExt};
 
     let read = |o: String, r: String| async move {
@@ -480,9 +483,11 @@ async fn fork_network(api: &Api, slug: &RepoSlug) -> std::result::Result<Vec<Str
         root = read(o, r).await?;
     }
     // Down: every fork of every repository found, breadth first. One that counts no forks is
-    // not asked for them.
-    let mut seen: Vec<String> = vec![root.full_name.to_lowercase()];
-    let mut network: Vec<(String, i64)> = vec![(root.full_name.clone(), root.forks_count)];
+    // not asked for them. A repository with no parent is its own root, named as it was asked
+    // for.
+    let root_name = if depth == 0 { slug.to_string() } else { root.full_name.clone() };
+    let mut seen: Vec<String> = vec![root_name.to_lowercase()];
+    let mut network: Vec<(String, i64)> = vec![(root_name, root.forks_count)];
     let mut next = 0;
     while let Some((full, forks_count)) = network.get(next).cloned() {
         next += 1;
