@@ -1443,6 +1443,10 @@ impl Hosts {
         if k != InstanceKey::Headers {
             self.release_held(key, k);
         }
+        // A new certificate takes the old key with it, one gea could not read as well.
+        if k == InstanceKey::ClientCert {
+            self.release_held(key, InstanceKey::ClientKey);
+        }
         for gone in &cleared {
             self.release_held(key, *gone);
         }
@@ -3487,6 +3491,28 @@ kind = "pat"
         assert!(saved.contains("ssh_host = \"work-forge\"") && !saved.contains("2222"), "{saved}");
         assert!(!saved.contains("ca_file"), "{saved}");
         assert!(saved.contains("insecure = \"yes\""), "{saved}");
+    }
+
+    /// Bug this prevents: a client key gea could not read, kept in the file, paired with the
+    /// certificate set after it, which it does not belong to: setting `client_cert` takes the old
+    /// key with it, the held one as a readable one.
+    #[test]
+    fn a_new_certificate_takes_a_held_key_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = tls_fixtures().join("client.pem");
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            &format!(
+                "credential_store = \"file\"\nclient_cert = {:?}\nclient_key = 7\n",
+                cert.display().to_string()
+            ),
+        );
+        let mut h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        h.instance_set(&key, InstanceKey::ClientCert, "client.pem", tls_fixtures()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(!saved.contains("client_key"), "{saved}");
     }
 
     /// Bug this prevents: setting one header deleting every other header gea could not read,
