@@ -485,7 +485,9 @@ fn write_response(
             return emit.render_screened(|w| w.write_all(&out)).map(|()| None);
         }
     } else {
-        out.extend_from_slice(resp.text().as_bytes());
+        // The body's bytes: `render_text` writes them as they are into a pipe or a file (an
+        // archive must arrive whole) and decodes them only for a terminal.
+        out.extend_from_slice(&resp.body);
     }
     emit.render_text(|w| w.write_all(&out)).map(|()| None)
 }
@@ -739,6 +741,28 @@ mod tests {
         assert!(written.starts_with("HTTP/1.1 200"), "{written:?}");
         assert!(written.contains("content-type: application/json"), "{written:?}");
         assert!(written.ends_with("{not json"), "{written:?}");
+    }
+
+    /// Bug this prevents: `gea web o/r/archive/main.zip --output main.zip` writing a broken
+    /// archive, because a body that was not JSON went through lossy UTF-8 decoding, so every
+    /// invalid byte became U+FFFD. Into a pipe or a file the body is its exact bytes; only a
+    /// terminal decodes it.
+    #[test]
+    fn a_binary_body_is_written_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.zip");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let body: &[u8] = b"PK\x03\x04\xff\xfe\x00binary";
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"PK\x03\x04\xff\xfe\x00binary"),
+        };
+        resp.headers.insert("content-type", "application/zip".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let term = crate::output::Term::piped();
+        outcome(&term, &globals, &args(&["o/r/archive/main.zip"]), &triad, &resp).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
     }
 
     fn args(target: &[&str]) -> WebArgs {
