@@ -899,7 +899,8 @@ impl Hosts {
     /// commands run at once keep each other's changes. A login another gea removed meanwhile
     /// stays removed, unless this run is the one that logged in to it ([`Hosts::logged_in`]).
     pub fn save(&mut self) -> Result<()> {
-        let _lock = super::save::lock(&self.path, super::save::PATIENCE)?;
+        // Beside the file itself, where this is a link: every link to it shares one lock.
+        let _lock = super::save::lock(&super::through_links(&self.path)?, super::save::PATIENCE)?;
         let now = match std::fs::read_to_string(&self.path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -943,6 +944,13 @@ impl Hosts {
         self.base = fresh.base;
         self.read_text = fresh.read_text;
         Ok(())
+    }
+
+    /// Refuses, before a command changes anything, when `hosts.toml` is a link to a file gea is
+    /// not meant to change (see `super::may_change`): login and logout ask it first, so they
+    /// neither ask for a token nor forget one they could not record.
+    pub fn may_save(&self) -> Result<()> {
+        super::may_change(&self.path)
     }
 
     /// Marks `user`'s login to `key` as made by this run: a save writes it even where another gea

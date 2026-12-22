@@ -29,6 +29,8 @@ in your shell if needed.
 
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
+    // Before anything is forgotten: a logout hosts.toml cannot record would leave the token.
+    setup.hosts.may_save()?;
     // `--host` spelled exactly as `hosts.toml` saves a host is that host (`Hosts::resolve`): how
     // one of two names saved for the one instance, which any other spelling of it refuses, is
     // removed.

@@ -1631,3 +1631,30 @@ fn a_login_made_while_another_gea_logs_the_host_out_is_kept() {
     assert!(saved.contains("new-token"), "the login was lost:\n{saved}");
     assert!(!saved.contains("bob"), "a login the other gea removed came back:\n{saved}");
 }
+
+/// Bug this prevents: `auth logout` with hosts.toml a link to a read-only file (one a dotfiles
+/// or secrets tool renders) replacing that file all the same, or forgetting the token where it
+/// could not record so. It is refused before anything, naming the file, which is left as it was.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_read_only_hosts_file_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp();
+    let managed = tmp();
+    write_hosts(
+        managed.path(),
+        Some("127.0.0.1:9"),
+        &[host_entry("127.0.0.1:9", "http://127.0.0.1:9", "t")],
+    );
+    let target = managed.path().join("hosts.toml");
+    let before = std::fs::read_to_string(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("hosts.toml")).unwrap();
+    std::fs::write(dir.path().join("config.toml"), "credential_store = \"file\"\n").unwrap();
+    let out =
+        cmd(dir.path()).args(["auth", "logout", "--host", "127.0.0.1:9"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("somebody else's"), "{said}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+}

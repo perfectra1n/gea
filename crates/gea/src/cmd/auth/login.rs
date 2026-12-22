@@ -188,6 +188,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Everything decidable locally is decided before the network is touched, so a missing token
     // or an unusable host is a usage error rather than a confusing 401.
     let mut setup = Setup::load()?;
+    // Before anything is asked: a login hosts.toml cannot record is no login.
+    setup.hosts.may_save()?;
     let term = Term::detect();
     let interactive = support::interact::may_prompt_for(&setup.config, globals.host.as_deref());
 
