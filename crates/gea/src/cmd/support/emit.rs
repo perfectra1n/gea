@@ -201,6 +201,10 @@ pub struct Emit {
     dest: Rc<RefCell<Dest>>,
     /// Whether [`Emit::record`] has written a record yet, so `--csv` writes its header once.
     streaming: bool,
+    /// Whether [`Emit::bind`] (or [`Emit::to`]) has said what the output is drawn for. Writing
+    /// before then would draw for a pipe whatever the terminal, skipping the filter a terminal
+    /// gets: a debug build refuses it.
+    bound: bool,
 }
 
 impl Emit {
@@ -236,12 +240,16 @@ impl Emit {
             machine_flag: globals.machine_flag(),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
             streaming: false,
+            bound: false,
         }))
     }
 
     /// The output channel of a command that never looks at the output flags
     /// ([`FieldTable::Ignored`]): its human output goes to `--output` or stdout, and nothing is
     /// listed or refused. For a leaf whose output is a confirmation or a generated text.
+    ///
+    /// Bound from the start to the process's terminal (with `--color` applied), so its output is
+    /// drawn, and filtered, for where it goes; [`Emit::bind`] still overrides that.
     pub fn plain(globals: &GlobalOpts) -> Self {
         Emit {
             term: Term::piped(),
@@ -250,7 +258,9 @@ impl Emit {
             machine_flag: globals.machine_flag(),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
             streaming: false,
+            bound: false,
         }
+        .bind(&crate::runtime::term_without_runtime(globals, None, None))
     }
 
     /// Attach the terminal the command runs on (`rt.term()`). The human view is drawn for it on
@@ -259,6 +269,7 @@ impl Emit {
     pub fn bind(mut self, term: &Term) -> Self {
         self.console = *term;
         self.term = self.dest.borrow().drawn_for(term);
+        self.bound = true;
         self
     }
 
@@ -288,6 +299,7 @@ impl Emit {
     pub fn to(mut self, sink: Sink) -> Self {
         self.dest = Dest::shared(sink);
         self.term = self.dest.borrow().drawn_for(&self.console);
+        self.bound = true;
         self
     }
 }
@@ -536,6 +548,7 @@ impl Emit {
         guard: bool,
         render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<()> {
+        debug_assert!(self.bound, "an Emit wrote before it was bound to a terminal");
         if self.machine() {
             return Err(usage(format!(
                 "this command returns plain text, so {} has nothing to work on; drop it",
@@ -580,6 +593,7 @@ impl Emit {
     /// The pipeline half: the document through the compiled triad to the destination, or, while
     /// a plan acts on several targets, [`held`] to be printed with the others as one array.
     fn render_machine(&mut self, value: Value) -> Result<()> {
+        debug_assert!(self.bound, "an Emit wrote before it was bound to a terminal");
         let Some(value) = held::offer(value, self) else { return Ok(()) };
         self.triad.render(value, &self.term, &mut open(&mut self.dest.borrow_mut())?)
     }
@@ -598,6 +612,7 @@ impl Emit {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        debug_assert!(self.bound, "an Emit wrote before it was bound to a terminal");
         let mut dest = self.dest.borrow_mut();
         let out = open(&mut dest)?;
         out.write_all(bytes)?;
@@ -1038,6 +1053,17 @@ mod tests {
         })
         .unwrap();
         assert!(buf.text().starts_with("Showing 2 entries\n"), "{}", buf.text());
+    }
+
+    /// **Security.** Bug this prevents: an `Emit::plain` that was never bound drawing for a
+    /// pipe whatever the terminal, so `auth export --web --force` on a terminal skipped the
+    /// filter a credential gets there. A plain Emit is bound to the process's terminal from the
+    /// start, and one that writes before it is bound fails in a debug build.
+    #[test]
+    fn a_plain_emit_is_drawn_for_the_process_terminal() {
+        crate::runtime::testing::draw_for(Term::tty(80));
+        let e = Emit::plain(&GlobalOpts::default());
+        assert!(e.term().tty, "an unbound Emit::plain drew for a pipe");
     }
 
     /// **Security.** Bug this prevents: a credential the server sent written raw to a terminal,
