@@ -199,23 +199,26 @@ pub fn resolve<'a>(input: &str, known: &[RemoteTarget<'a>]) -> Resolution<'a> {
 
     let segments = hosts::split_segments(&url.path);
     if url.is_ssh_like() {
-        // Gitea's SSH paths are `owner/name` even on a subpath install, so an alias match
-        // takes the whole path, with no subpath to strip.
-        // One alias set for two instances says neither.
-        let aliased: Vec<&HostKey> = known
-            .iter()
-            .filter(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a)))
-            .map(|t| t.key)
-            .collect();
-        match aliased.as_slice() {
-            [] => {}
-            [only] => return repo_path(only, &segments),
-            _ => return Resolution::Ambiguous { url, hosts: aliased },
+        let on_host: Vec<&HostKey> =
+            known.iter().map(|t| t.key).filter(|k| url.matches(k)).collect();
+        // A hostname that names one instance is that one's, whatever alias another has. An alias
+        // decides where the hostname names none (an `~/.ssh/config` alias) or several. Gitea's
+        // SSH paths are `owner/name` even on a subpath install, so an alias match takes the
+        // whole path, with no subpath to strip. One alias set for two instances says neither.
+        if on_host.len() != 1 {
+            let aliased: Vec<&HostKey> = known
+                .iter()
+                .filter(|t| t.ssh_host.is_some_and(|a| url.matches_alias(a)))
+                .map(|t| t.key)
+                .collect();
+            match aliased.as_slice() {
+                [] => {}
+                [only] => return repo_path(only, &segments),
+                _ => return Resolution::Ambiguous { url, hosts: aliased },
+            }
         }
         // An SSH remote names no port gea can use and no path prefix: with several instances
         // on its hostname, nothing in it says which.
-        let on_host: Vec<&HostKey> =
-            known.iter().map(|t| t.key).filter(|k| url.matches(k)).collect();
         if on_host.len() > 1 {
             return Resolution::Ambiguous { url, hosts: on_host };
         }
@@ -593,6 +596,20 @@ mod tests {
         // The host's own name still resolves, and another host is untouched.
         assert_eq!(matched(resolve("git@codeberg.org:a/b", &known)).0, "codeberg.org");
         assert_eq!(matched(resolve("git@git.example.org:o/r", &known)).0, "git.example.org");
+    }
+
+    /// Bug this prevents: one instance's `ssh_host` set to another saved instance's hostname
+    /// taking every SSH remote on that host from it. A hostname that names one instance is that
+    /// one's; an alias decides only where it names none, or several.
+    #[test]
+    fn a_hostname_naming_one_instance_beats_another_instances_alias() {
+        let keys = [key("a.example"), key("b.example")];
+        let b_named = alias("b.example");
+        let known = [
+            RemoteTarget { key: &keys[0], ssh_host: Some(&b_named) },
+            RemoteTarget { key: &keys[1], ssh_host: None },
+        ];
+        assert_eq!(matched(resolve("git@b.example:o/r.git", &known)).0, "b.example");
     }
 
     /// Bug this prevents: an alias two saved instances share taken for the first of them.

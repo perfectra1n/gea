@@ -1458,6 +1458,20 @@ impl Hosts {
                         )
                     )));
                 }
+                // Another saved instance's hostname is that one's: an SSH remote on it resolves
+                // to it, alias or not. Unless this one shares the hostname (another port, a path),
+                // where an alias is how a remote on it says which.
+                let shared = key.host().eq_ignore_ascii_case(alias.host());
+                let theirs = self.hosts().iter().find(|h| {
+                    !shared && &h.name != key && h.name.host().eq_ignore_ascii_case(alias.host())
+                });
+                if let Some(other) = theirs {
+                    return Err(usage(format!(
+                        "ssh_host {alias} is the hostname of {}, saved as an instance of its own: \
+                         an SSH remote on it is that one's. Name an alias of {key}'s own",
+                        other.name
+                    )));
+                }
                 settings.ssh_host = Some(alias);
             }
         }
@@ -3177,6 +3191,13 @@ kind = "pat"
         let e = h.instance_set(&b, InstanceKey::SshHost, "work-forge:2222", dir.path());
         assert!(e.unwrap_err().to_string().contains("a.example"));
         h.instance_set(&a, InstanceKey::SshHost, "work-forge:22", dir.path()).unwrap();
+        // Another saved instance's hostname is that one's, and no alias for this one…
+        let e = h.instance_set(&a, InstanceKey::SshHost, "b.example", dir.path()).unwrap_err();
+        assert!(e.to_string().contains("b.example"), "{e}");
+        // …unless the two share it (two ports, a root and a path): then the alias says which.
+        h.add_host("https://a.example:8443").unwrap();
+        let a2 = HostKey::parse("a.example:8443").unwrap();
+        h.instance_set(&a2, InstanceKey::SshHost, "a.example", dir.path()).unwrap();
         h.instance_set(&b, InstanceKey::SshHost, "work-forge:2222", dir.path()).unwrap();
 
         let text = "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\
