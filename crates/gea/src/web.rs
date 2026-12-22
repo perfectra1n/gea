@@ -183,7 +183,7 @@ async fn execute(
     let sent = request(rt, m.clone(), &path, body, &mut reached).await;
     let resp = after_request(rt.term(), globals, sent, reached)?;
     outcome(rt.term(), globals, args, &triad, &resp)?;
-    if let Some(note) = classify(&resp, &path, &m, |l| client.holds(l))? {
+    if let Some(note) = classify(&resp, &path, &m, &client)? {
         crate::cmd::support::warn(&note);
     }
     Ok(())
@@ -499,7 +499,7 @@ fn classify(
     resp: &WebResponse,
     path: &str,
     method: &Method,
-    on_instance: impl Fn(&str) -> bool,
+    client: &WebClient,
 ) -> Result<Option<String>> {
     if resp.status.is_success() {
         return Ok(None);
@@ -513,7 +513,12 @@ fn classify(
         let location = resp.location().unwrap_or_default();
         let shown = gitea_core::http::redact::url(location);
         let write = !gitea_core::dry_run::is_read(method);
-        if write && matches!(resp.status.as_u16(), 302 | 303) && on_instance(location) {
+        // Gitea's sign-in and account pages are where it sends a request it did not act on.
+        if write
+            && matches!(resp.status.as_u16(), 302 | 303)
+            && client.holds(location)
+            && !client.is_account_detour(location)
+        {
             return Ok(Some(format!(
                 "note: {} {path}: done; the server pointed to {shown}, which gea web does not \
                  follow",
@@ -759,7 +764,7 @@ mod tests {
         };
         let client = WebClient::new("https://h.example/gitea", "gea/test").unwrap();
         let (get, post) = (Method::GET, Method::POST);
-        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, |l| client.holds(l));
+        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, &client);
         assert_eq!(ok(200, None, &get).unwrap(), None);
         for (status, location) in
             [(303, "/gitea/o/r/projects/3"), (302, "https://h.example/gitea/o/r")]
@@ -774,6 +779,14 @@ mod tests {
             (303, Some("https://evil.example/x?token=s3cret"), &post),
             (302, None, &post),
             (301, Some("/gitea/new/r/projects"), &get),
+            // Where Gitea sends a write it did not act on.
+            (303, Some("/gitea/user/login?redirect_to=%2Fgitea%2Fo%2Fr"), &post),
+            (302, Some("/gitea/user/settings/change_password"), &post),
+            (302, Some("/gitea/user/activate"), &post),
+            (303, Some("https://h.example/gitea/user/two_factor"), &post),
+            (302, Some("/gitea/user/webauthn"), &post),
+            (302, Some("/gitea/user/link_account"), &post),
+            (302, Some("/gitea/user/login/openid"), &post),
         ] {
             let e = ok(status, location, method).unwrap_err();
             assert_eq!(e.exit_code(), 1, "{status} {location:?}: {e}");

@@ -252,6 +252,38 @@ impl WebClient {
                 .contains(&to)
     }
 
+    /// Whether `location`, a redirect's target, is one of Gitea's sign-in or account-state
+    /// pages on this instance: where it sends a request it did not act on because the session
+    /// lapsed, the account must change its password, activate, or pass a second factor, or is
+    /// to be linked. Never a write's "done, see there".
+    ///
+    /// From Gitea's web routes (`routers/web/web.go`'s auth middleware and `routers/web/auth`).
+    pub fn is_account_detour(&self, location: &str) -> bool {
+        const DETOURS: &[&str] = &[
+            "user/login",
+            "user/sign_up",
+            "user/activate",
+            "user/two_factor",
+            "user/webauthn",
+            "user/link_account",
+            "user/openid",
+            "user/forgot_password",
+            "user/reset_password",
+            "user/recover_account",
+            "user/settings/change_password",
+        ];
+        let Ok(base) = url::Url::parse(&format!("{}/", self.web_base)) else { return false };
+        let Ok(to) = base.join(location) else { return false };
+        if !self.holds(location) {
+            return false;
+        }
+        let below = to.path().strip_prefix(base.path()).unwrap_or_default();
+        let below = below.trim_end_matches('/');
+        DETOURS
+            .iter()
+            .any(|d| below == *d || below.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+    }
+
     /// Resolve an instance-relative path against the web root.
     ///
     /// Refuses anything that would leave the instance, by [`confine`](crate::http::confine()):
