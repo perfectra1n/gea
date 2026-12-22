@@ -735,11 +735,15 @@ fn expand_words(
             seen.push(head);
             // Reachable only from a hand-edited config.toml, since `set` refuses cycles. Still
             // checked, because the alternative is an infinite loop before any output.
+            // The fix is built by the shared builder, which quotes the name and defangs it.
+            let fix = gitea_core::error::render::command_with("alias delete", &[name], None, None);
+            let chain: Vec<String> =
+                seen.iter().map(|s| crate::output::table::defang_line(s)).collect();
             return Err(support::usage(format!(
-                "the alias {} expands in a loop: {}. Fix it with `gea alias delete \
-                 {name}` or by editing config.toml.",
+                "the alias {} expands in a loop: {}. Fix it with `{fix}` or by editing \
+                 config.toml.",
                 crate::output::table::defang_quoted(name),
-                seen.join(" -> ")
+                chain.join(" -> ")
             )));
         }
         // A user alias a command now has the name of is the command, past the first word too.
@@ -883,6 +887,20 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: the fix for an alias loop printed with the alias's name
+    /// pasted into the command as it was, so a hand-edited name with a space, a `;` or an
+    /// escape sequence made a command that runs something else or drives the terminal. The
+    /// command is built by the shared builder, which quotes its operands and defangs it.
+    #[test]
+    fn the_command_for_an_alias_loop_quotes_the_name() {
+        let name = "x;rm\u{1b}]0;t\u{7}";
+        let aliases: BTreeMap<String, String> =
+            [(name.to_owned(), name.to_owned())].into_iter().collect();
+        let e = expand_words(name, &[], &aliases, &BTreeMap::new()).unwrap_err();
+        let fix = gitea_core::error::render::command_with("alias delete", &[name], None, None);
+        assert!(e.to_string().contains(&format!("`{fix}`")), "{e}");
+    }
 
     /// Bug this prevents: `gea alias set <name>` in the note, which a shell reads as a redirect.
     #[test]
