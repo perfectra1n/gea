@@ -846,7 +846,13 @@ impl Client {
 
     /// The same client — instance, credential, transport — that sends each request once, with
     /// no retry: for a write that is not safe to repeat.
-    fn once(&self) -> Client {
+    ///
+    /// A `DELETE` is retried by default, as HTTP calls it idempotent, but not every route is: one
+    /// that names its target by id *or by name* (Gitea's `DELETE /milestones/{id}` falls back to
+    /// the milestone *titled* `7` when milestone 7 is gone) deletes something else when repeated
+    /// after an answer that was lost. Send such a request through this client, and settle a lost
+    /// answer by reading back.
+    pub fn once(&self) -> Client {
         Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
@@ -2879,6 +2885,26 @@ mod tests {
             .unwrap();
         c.value(Request::get("/user")).await.unwrap();
         assert_eq!(t.call_count(), 2);
+    }
+
+    /// Bug this prevents: a `DELETE` to a route that falls back from an id to a name, repeated
+    /// after a `5xx`, deleting what the name matches. [`Client::once`] sends it once, whatever the
+    /// client's own policy.
+    #[tokio::test]
+    async fn once_sends_a_delete_a_single_time_over_a_503() {
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::DELETE,
+            "/api/v1/repos/o/r/milestones/7",
+            vec![Canned::new(503), Canned::new(204)],
+        ));
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        let e = c.once().empty(Request::delete("/repos/o/r/milestones/7")).await.unwrap_err();
+        assert!(matches!(*e.kind, ErrorKind::ServerError { .. }), "{e:?}");
+        assert_eq!(t.call_count(), 1);
     }
 
     fn signed() -> Auth {

@@ -30,7 +30,7 @@ use gitea_core::types::RepoSlug;
 use serde_json::Value;
 
 use crate::api::paginate;
-use crate::cmd::support::machine::Triad;
+use crate::cmd::support::{self, machine::Triad};
 use crate::global::GlobalOpts;
 use crate::output::{self, Pipeline, Selection, project};
 use crate::runtime::Runtime;
@@ -200,7 +200,7 @@ async fn execute(
         }
 
         Produces::Empty => {
-            rt.client().empty(req).await?;
+            support::client_for(rt.client(), &req).empty(req).await?;
             Ok(())
         }
     }

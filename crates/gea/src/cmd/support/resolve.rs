@@ -476,7 +476,7 @@ pub enum IdFallback {
 
 /// Every milestone of `slug`, open and closed: closing a milestone must not stop
 /// `gea issue list -m 1.0` from working.
-async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
+pub async fn milestones(api: &Api, slug: &RepoSlug) -> Result<Vec<Milestone>> {
     let q = gitea_client::query::IssueGetMilestonesListQuery::default()
         .with_state(StateFilter::All.as_query());
     api.issue().get_milestones_list(&slug.owner, &slug.name, &q).try_collect().await

@@ -440,7 +440,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         )
     })?;
     plan.run(async |existing| {
-        cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
+        delete_once(cx, &existing).await?;
         cx.emit.one_text(&existing, |_| {
             format!(
                 "Deleted milestone {}\n",
@@ -449,6 +449,63 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         })
     })
     .await
+}
+
+/// `DELETE /milestones/{id}`, sent exactly once.
+///
+/// Gitea reads `{id}` as a title when no milestone has that id (`getMilestoneByIDOrName`), so
+/// the delete repeated after an answer that was lost — milestone 7 deleted, the reply a `502` —
+/// deletes the milestone *titled* `7`. The retry policy would repeat it, as HTTP calls `DELETE`
+/// idempotent; this route is not. A lost answer is settled by listing the milestones instead:
+/// the id gone is the delete done, and the id still there is the error as it came.
+async fn delete_once(cx: &Cx, existing: &Milestone) -> Result<()> {
+    let once = gitea_client::Api::new(cx.api.client().once());
+    let id = existing.id.to_string();
+    let e = match once.issue().delete_milestone(cx.owner()?, cx.name()?, &id).await {
+        Ok(()) => return Ok(()),
+        Err(e) if !answer_lost(&e) => return Err(e),
+        Err(e) => e,
+    };
+    match support::resolve::milestones(&cx.api, cx.repo()?).await {
+        Ok(all) if all.iter().all(|m| m.id != existing.id) => {
+            support::note(
+                &cx.term,
+                &format!(
+                    "the answer to the delete was lost ({e}), but milestone {:?} (id {}) is gone",
+                    existing.title, existing.id
+                ),
+            );
+            Ok(())
+        }
+        Ok(_) => {
+            support::note(
+                &cx.term,
+                &format!("milestone {:?} (id {}) is still there", existing.title, existing.id),
+            );
+            Err(e)
+        }
+        Err(read) => {
+            support::note(
+                &cx.term,
+                &format!(
+                    "whether milestone {:?} (id {}) was deleted could not be read back ({read}); \
+                     check with `gea milestone list -s all` before deleting it again",
+                    existing.title, existing.id
+                ),
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Whether `e` leaves a write's outcome unknown: the server failed (`5xx`), or the connection
+/// did, so the request may have been carried out with its answer lost.
+fn answer_lost(e: &gitea_core::Error) -> bool {
+    use gitea_core::error::ErrorKind;
+    matches!(
+        &*e.kind,
+        ErrorKind::ServerError { .. } | ErrorKind::Timeout { .. } | ErrorKind::Connect { .. }
+    )
 }
 
 /// Every milestone named, looked up by title before any is changed.
@@ -795,6 +852,83 @@ mod tests {
             fake.calls().iter().all(|c| c.method.as_str() != "PATCH"),
             "nothing is changed while the title is ambiguous"
         );
+    }
+
+    /// [`cx`], over a client that retries what its policy lets it, with no wait between tries.
+    fn retrying_cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts) -> Cx {
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(fake)
+            .retry(RetryPolicy {
+                base: std::time::Duration::ZERO,
+                jitter: 0.0,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .expect("a well-formed base URL");
+        let api = gitea_client::Api::new(client);
+        let table = gitea_client::fields::FIELDS_MILESTONE;
+        Cx::for_test(api, Some(RepoSlug::new("perf3ct", "gea")), Term::piped(), globals, table, buf)
+    }
+
+    /// Milestones `1.0` (7) and `2.0` (8), and after `deleted` first-page reads, only `2.0`.
+    fn milestones_then(deleted: usize, delete: Vec<Canned>) -> FakeTransport {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        FakeTransport::new()
+            .on(
+                method!("GET"),
+                "/api/v1/settings/api",
+                Canned::json(200, r#"{"max_response_items":50}"#),
+            )
+            .on_fn(method!("GET"), "/api/v1/repos/perf3ct/gea/milestones", move |call| {
+                if call.query_param("page").is_some_and(|p| p != "1") {
+                    return Canned::json(200, "[]");
+                }
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n < deleted {
+                    Canned::json(200, MILESTONES)
+                } else {
+                    Canned::json(200, r#"[{"id":8,"title":"2.0","state":"open"}]"#)
+                }
+            })
+            .on_sequence(method!("DELETE"), "/api/v1/repos/perf3ct/gea/milestones/7", delete)
+    }
+
+    fn delete_args(title: &str) -> DeleteArgs {
+        DeleteArgs {
+            target: TitleArgs { title: title.to_owned() },
+            yes: crate::args::YesArg { yes: true },
+        }
+    }
+
+    /// Bug this prevents: `DELETE /milestones/7` retried after a `502` that came after the
+    /// delete, so the retry reached Gitea's fallback from an id to a title and deleted the
+    /// milestone titled `7`. The delete is sent once, and the milestone gone from the list is
+    /// the delete done.
+    #[tokio::test]
+    async fn a_delete_whose_answer_was_lost_is_sent_once_and_settled_by_listing() {
+        let fake = Arc::new(milestones_then(1, vec![Canned::new(502), Canned::new(204)]));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = retrying_cx(fake.clone(), &buf, &globals);
+        delete(&mut cx, &delete_args("1.0")).await.unwrap();
+        let deletes = fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/milestones/7");
+        assert_eq!(deletes.len(), 1, "a DELETE by id-or-title is never repeated");
+        assert_eq!(text(&buf), "Deleted milestone \"1.0\"\n");
+    }
+
+    /// The other half: the milestone still listed after a lost answer was not deleted, and the
+    /// server's failure is the answer, with the delete still sent once.
+    #[tokio::test]
+    async fn a_delete_that_failed_and_left_the_milestone_is_an_error() {
+        let fake = Arc::new(milestones_then(2, vec![Canned::new(502), Canned::new(204)]));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = retrying_cx(fake.clone(), &buf, &globals);
+        let e = delete(&mut cx, &delete_args("1.0")).await.unwrap_err();
+        assert!(matches!(*e.kind, gitea_core::ErrorKind::ServerError { .. }), "{e:?}");
+        let deletes = fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/milestones/7");
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(text(&buf), "");
     }
 
     #[tokio::test]
