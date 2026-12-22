@@ -84,13 +84,11 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     Emit::plain(globals).secret().credential(&cred.to_export_json()?)
 }
 
-/// Whether the export would land on a terminal: stdout when it is one, or an `--output` that
-/// names one (`/dev/tty`, a `/dev/pts/N`), which is a screen as much as stdout is.
+/// Whether the export would land on a terminal: the stream it really reaches, stdout's or,
+/// under a dry run's JSON report, stderr, or an `--output` that names one (`/dev/tty`, a
+/// `/dev/pts/N`), which is a screen as much as stdout is.
 fn goes_to_a_terminal(globals: &GlobalOpts) -> bool {
-    match &globals.output {
-        None => crate::output::tty::stdout_is_terminal(),
-        Some(path) => crate::output::tty::path_is_terminal(path),
-    }
+    crate::output::reaches_a_terminal(&crate::output::dest_for(globals.output.as_deref()))
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {

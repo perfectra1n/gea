@@ -118,9 +118,39 @@ impl Dest {
     pub fn drawn_for(&self, console: &Term) -> Term {
         match self {
             Self::Stdout => *console,
+            // The dry-run report owns this file's text, which goes where stdout's would
+            // (stderr): drawn for that stream, the console.
+            Self::File(path) if crate::session::report_owns_output(path) => *console,
             Self::File(path) if tty::path_is_terminal(path) => Term { tty: true, ..*console },
             Self::File(_) => Term::piped(),
         }
+    }
+}
+
+/// Whether what is written to `dest` really reaches a terminal: the stream stdout's text goes
+/// to in this run ([`Stream::current`]), stderr for an `--output` the dry-run report owns, or
+/// otherwise the file `--output` names. Ignores `GEA_FORCE_TTY`: it decides where a secret may
+/// go, not how to draw.
+pub fn reaches_a_terminal(dest: &Dest) -> bool {
+    reaches(
+        dest,
+        crate::session::report_owns_output,
+        tty::stream_is_terminal,
+        tty::path_is_terminal,
+    )
+}
+
+/// [`reaches_a_terminal`] with its three questions passed in.
+fn reaches(
+    dest: &Dest,
+    report_owns: impl Fn(&Path) -> bool,
+    stream_is_terminal: impl Fn(Stream) -> bool,
+    path_is_terminal: impl Fn(&Path) -> bool,
+) -> bool {
+    match dest {
+        Dest::Stdout => stream_is_terminal(Stream::current()),
+        Dest::File(path) if report_owns(path) => stream_is_terminal(Stream::Stderr),
+        Dest::File(path) => path_is_terminal(path),
     }
 }
 
@@ -1339,6 +1369,25 @@ mod tests {
         let file = std::fs::File::create(&had).unwrap();
         assert!(settled((file, None), failing).is_err());
         assert!(had.exists());
+    }
+
+    /// **Security.** Bug this prevents: `gea auth export --web --dry-run --json --output f`
+    /// (the report owns stdout, so `--output`'s text goes to stderr) printing a full-account
+    /// session to a terminal stderr, because only `f` was asked whether it is a terminal. What
+    /// is asked is the stream the text really reaches.
+    #[test]
+    fn a_terminal_is_judged_by_the_stream_the_text_reaches() {
+        let path = PathBuf::from("/tmp/session.json");
+        let file = Dest::File(path.clone());
+        let tty_stderr = |s: Stream| s == Stream::Stderr;
+        let not_a_tty = |_: &Path| false;
+        // The report owns the file's text: it goes to stderr, a terminal.
+        assert!(reaches(&file, |p| p == path.as_path(), tty_stderr, not_a_tty));
+        // Not owned: the file itself is asked.
+        assert!(!reaches(&file, |_| false, tty_stderr, not_a_tty));
+        assert!(reaches(&file, |_| false, |_| false, |_| true));
+        // Stdout: the stream it is in this run.
+        assert!(!reaches(&Dest::Stdout, |_| false, tty_stderr, not_a_tty));
     }
 
     /// Bug this prevents: whether this run made the file decided by a look before the open, so

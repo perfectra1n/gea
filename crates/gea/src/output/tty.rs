@@ -117,6 +117,11 @@ pub fn path_is_terminal(_path: &std::path::Path) -> bool {
     false
 }
 
+/// Whether `stream` really is a terminal, ignoring `GEA_FORCE_TTY`.
+pub fn stream_is_terminal(stream: Stream) -> bool {
+    is_terminal(stream)
+}
+
 fn is_terminal(stream: Stream) -> bool {
     match stream {
         Stream::Stdout => std::io::stdout().is_terminal(),
