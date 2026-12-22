@@ -292,23 +292,10 @@ fn lookup(
     }
     let url = entry.url.clone();
 
-    // The user git names (`https://bob@host/…`, `credential.username`) is the only one answered
-    // for: that login's token when it is saved for this host, nothing otherwise. Never another
-    // user's, which would push as someone else.
-    // Gitea's logins are alike in any case: git's name is read as the login saved so. A name
-    // that stands for nobody, where the token is what counts ([`PLACEHOLDERS`]), is no name,
-    // unless a login is saved under it.
-    let named = request.get("username").filter(|u| !u.is_empty()).and_then(|asked| {
-        let saved = setup
-            .hosts
-            .get(&key)
-            .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)));
-        match saved {
-            Some(l) => Some(l.user.clone()),
-            None if PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(asked)) => None,
-            None => Some(asked.to_owned()),
-        }
-    });
+    // The user git names: only that login is answered for ([`named_user`]).
+    let Ok(named) = named_user(setup, &key, request, host, path, say) else {
+        return None;
+    };
     let selected = globals.login_for(env, &setup.hosts, &key);
     let wanted = match (named.as_deref(), selected.as_deref()) {
         // Said in either mode: a conflict the user set up, which git, asking for a password next,
@@ -586,6 +573,83 @@ fn unnamed_among_several(
         return true;
     }
     false
+}
+
+/// The user git names, as the helper reads it ([`lookup`]): the saved login of that name, `None`
+/// for no name (none sent, one that stands for nobody, or `credential.username` passed over), or
+/// `Err` when git names somebody no login here is, which is answered with nothing. Each
+/// passing over and refusal is said.
+fn named_user(
+    setup: &Setup,
+    key: &gitea_core::config::HostKey,
+    request: &Request,
+    host: &str,
+    path: &str,
+    say: &mut dyn FnMut(String, Remedy),
+) -> Result<Option<String>, ()> {
+    // The user git names (`https://bob@host/…`, `credential.username`) is the only one answered
+    // for: that login's token when it is saved for this host, nothing otherwise. Never another
+    // user's, which would push as someone else.
+    // Gitea's logins are alike in any case: git's name is read as the login saved so. A name
+    // that stands for nobody, where the token is what counts ([`PLACEHOLDERS`]), is no name,
+    // unless a login is saved under it.
+    let named = request.get("username").filter(|u| !u.is_empty()).and_then(|asked| {
+        let saved = setup
+            .hosts
+            .get(key)
+            .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)));
+        match saved {
+            Some(l) => Some(l.user.clone()),
+            None if PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(asked)) => None,
+            None => Some(asked.to_owned()),
+        }
+    });
+    // git sends `username` alike whether the remote's URL named it (`bob@host`), which binds, or
+    // `credential.username` in its configuration did, which may be meant for another site. One
+    // that is no login here and equals git's own `credential.username` for this address is the
+    // configuration's: passed over, and said. Any other name no login has gets nothing, said.
+    let saved_here = |n: &str| {
+        setup
+            .hosts
+            .get(key)
+            .is_some_and(|e| e.logins.iter().any(|l| l.user.eq_ignore_ascii_case(n)))
+    };
+    Ok(match named {
+        Some(n) if !saved_here(&n) => {
+            let shown = crate::output::table::defang_line(&n);
+            let address = format!("{}://{host}/{path}", request.get("protocol").unwrap_or("https"));
+            if configured_username(&address).is_some_and(|c| c.eq_ignore_ascii_case(&n)) {
+                say(
+                    format!(
+                        "git names {shown} from credential.username, which is no login on {key}; \
+                         gea answers with {key}'s own login"
+                    ),
+                    Remedy::None,
+                );
+                None
+            } else {
+                say(
+                    format!(
+                        "git asks for {shown}'s credential on {key}, where no login has that name; \
+                         gea answers nothing rather than push as another user"
+                    ),
+                    Remedy::None,
+                );
+                return Err(());
+            }
+        }
+        other => other,
+    })
+}
+
+/// git's own `credential.username` for `address`, as it reads its configuration; `None` when
+/// none is set or git cannot say.
+fn configured_username(address: &str) -> Option<String> {
+    let out = crate::runtime::work_dir_git()
+        .try_run(&["config", "--get-urlmatch", "credential.username", address])
+        .ok()?;
+    let name = out.stdout.trim();
+    (out.ok && !name.is_empty()).then(|| name.to_owned())
 }
 
 /// `kind` as the helper says a warning: its headline, on one line.

@@ -1854,3 +1854,45 @@ fn a_pin_marks_the_remote_that_names_the_repository_on_its_host() {
     assert_eq!(git(&["config", "--get", "remote.mirror.gea-resolved"]), "base");
     assert_eq!(git(&["config", "--get", "remote.origin.gea-resolved"]), "");
 }
+
+/// Bug this prevents: a `credential.username` set in git's configuration (for another site, or
+/// as a default) taken for a name the remote binds to, so the helper answered nothing for a host
+/// where it is no login, silently. git sends it alike whether the URL or the configuration named
+/// it; one equal to git's `credential.username` for the address is the configuration's: the
+/// host's login answers, and the helper says why the name was passed over. A name no login has,
+/// from the URL, is still answered with nothing, and that is said too.
+#[test]
+fn a_configured_credential_username_is_no_binding_name() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[host_entry("127.0.0.1:9", "http://127.0.0.1:9", "me-token")],
+    );
+    let ok = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args(["credential.username", "jdoe"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .env("HOME", dir.path())
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (said, why) = get("username=jdoe\n");
+    assert!(said.contains("password=me-token\n") && said.contains("username=me\n"), "{said}{why}");
+    assert!(why.contains("credential.username"), "{why}");
+    let (said, why) = get("username=eve\n");
+    assert_eq!(said, "");
+    assert!(why.contains("eve"), "{why}");
+}
