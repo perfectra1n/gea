@@ -439,6 +439,9 @@ struct Inner {
     on_warning: Option<WarningSink>,
     /// Whether the `http` → `https` upgrade warning has been given; it is given once.
     upgrade_warned: AtomicBool,
+    /// Whether the clocks' being close to the edge of what Gitea takes of a signature was said:
+    /// once per client.
+    clock_warned: AtomicBool,
 }
 
 /// What [`Client::dispatch_as`] hands back: the last response, and where it came from when
@@ -834,6 +837,7 @@ impl Client {
                 on_wait: self.inner.on_wait.clone(),
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(self.inner.upgrade_warned.load(Ordering::Relaxed)),
+                clock_warned: AtomicBool::new(self.inner.clock_warned.load(Ordering::Relaxed)),
             }),
         }
     }
@@ -874,6 +878,7 @@ impl Client {
                 on_wait: self.inner.on_wait.clone(),
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(false),
+                clock_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -1162,11 +1167,19 @@ impl Client {
             let sent = (http.headers.contains_key(http::header::AUTHORIZATION)
                 || http.headers.contains_key("signature"))
             .then(|| http.url.clone());
+            let signed_at = sign::created_of(&http.headers);
 
             match self.inner.transport.execute(http).await {
                 Ok(resp) => {
                     if let Some(sent) = &sent {
                         self.note_upgrade(sent, &resp);
+                    }
+                    // An answer to a signature Gitea did not take is an answer to nobody.
+                    if let Some(created) = signed_at
+                        && resp.course.bare_hop.is_none()
+                    {
+                        self.check_clock(&resp, created)
+                            .map_err(|e| e.with_ctx(self.ctx(req, Some(resp.status.as_u16()))))?;
                     }
                     // A write the server confirmed is not sent again, whatever the read of its
                     // result answered.
@@ -1224,6 +1237,58 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// What the `Date` of `resp`, the answer to a request signed at `created`, says of its
+    /// signature ([`sign::read_clock`]).
+    ///
+    /// An error when an answer that is not a success shows the signature cannot have counted, or
+    /// a `401` comes while the clocks are close to the edge: either is the clock's doing. A
+    /// success is never made a failure, as its `Date` may be a proxy's or a CDN's, not Gitea's;
+    /// a warning, once, says what it would mean if it is Gitea's.
+    fn check_clock(&self, resp: &Response, created: jiff::Timestamp) -> Result<()> {
+        let key = match &self.inner.creds.auth {
+            Auth::Signed(signer) => signer.key_id().to_string(),
+            _ => String::new(),
+        };
+        let date = resp.headers.get(http::header::DATE);
+        let ok = resp.status.is_success();
+        let (ahead_secs, missed) = match sign::read_clock(date, created, jiff::Timestamp::now()) {
+            sign::Clock::Fine => return Ok(()),
+            sign::Clock::Missed { ahead_secs } if !ok => {
+                return Err(sign::clock_error(&self.inner.host, &key, ahead_secs));
+            }
+            sign::Clock::Near { ahead_secs } if resp.status == http::StatusCode::UNAUTHORIZED => {
+                return Err(sign::clock_error(&self.inner.host, &key, ahead_secs));
+            }
+            sign::Clock::Missed { ahead_secs } => (ahead_secs, true),
+            sign::Clock::Near { ahead_secs } => (ahead_secs, false),
+        };
+        if let Some(sink) = &self.inner.on_warning
+            && !self.inner.clock_warned.swap(true, Ordering::Relaxed)
+        {
+            let way = if ahead_secs < 0 { "behind" } else { "ahead of" };
+            let clock = format!(
+                "the clock of {} is at least {}s {way} this machine's",
+                self.inner.host,
+                ahead_secs.unsigned_abs()
+            );
+            let problem = if missed {
+                format!(
+                    "{clock}, by the Date of its answer: if that is Gitea's own, not a proxy's \
+                     or a CDN's in front of it, the request signed with the SSH key did not \
+                     count, and was answered as if there were no login"
+                )
+            } else {
+                format!(
+                    "{clock}: the next request signed with the SSH key may not count, and be \
+                     answered as if there were no login"
+                )
+            };
+            let fix = crate::error::WarningFix::SetTheClock { host: self.inner.host.clone() };
+            sink(&Error::new(ErrorKind::Warning { problem, fix }));
+        }
+        Ok(())
     }
 
     /// `e`, a transport failure of `req`, with what the client knows of it. A failure the
@@ -1867,6 +1932,7 @@ impl ClientBuilder {
                 on_wait: self.on_wait,
                 on_warning: self.on_warning,
                 upgrade_warned: AtomicBool::new(false),
+                clock_warned: AtomicBool::new(false),
             }),
         })
     }
@@ -2667,6 +2733,60 @@ mod tests {
 
         drop(c.web_bytes("https://git.example.org/api/v1/user/emails").await.unwrap());
         assert_eq!(t.calls().pop().unwrap().header("signature"), None);
+    }
+
+    /// Bug this prevents: the answer to a signed request used although the server's `Date` shows
+    /// that its signature did not count. Gitea answers such a request as if there were no login,
+    /// so a filtered search widened to public results and exited 0.
+    #[tokio::test]
+    async fn an_answer_from_another_time_is_no_answer_to_a_signed_request() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        // (credential, method, status, server's clock ahead by, answered, warned)
+        for (auth, method, status, offset, answered, warned) in [
+            (signed(), Method::GET, 200, 0, true, false),
+            // Close to the edge: the answer counts, the next request may not.
+            (signed(), Method::GET, 200, 15, true, true),
+            // Bug this prevents: a signed read failed by the `Date` of a proxy or CDN in front of
+            // Gitea. On a success it is said, not made a failure.
+            (signed(), Method::GET, 200, 3600, true, true),
+            (signed(), Method::GET, 200, -3600, true, true),
+            // A refusal whose date shows the signature could not count is the clock's doing.
+            (signed(), Method::GET, 404, 3600, false, false),
+            // A write Gitea carried out was signed in time, whatever the clocks say now.
+            (signed(), Method::POST, 201, 3600, true, true),
+            // A refusal close to the edge is the clock's doing.
+            (signed(), Method::GET, 401, 15, false, false),
+            (Auth::token("t"), Method::GET, 200, 3600, true, false),
+        ] {
+            let reply = Canned::json(status, r#"{"login":"x"}"#).with_header("date", date(offset));
+            let t = Arc::new(FakeTransport::new().on(method.clone(), "/api/v1/user", reply));
+            let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&said);
+            let c = Client::builder("https://git.example.org", auth)
+                .transport(t)
+                .retry(RetryPolicy::none())
+                .on_warning(move |e: &Error| sink.lock().unwrap().push(e.to_string()))
+                .build()
+                .unwrap();
+            let req = Request { method: method.clone(), ..Request::get("/user") };
+            let got = c.value(req).await;
+            let case = format!("{method} {status} {offset}");
+            assert_eq!(got.is_ok(), answered, "{case}: {got:?}");
+            if let Err(e) = got {
+                assert_eq!(e.exit_code(), 4, "{case}: {e:?}");
+                assert!(e.to_string().contains("clock"), "{case}: {e}");
+            }
+            let said = said.lock().unwrap().clone();
+            assert_eq!(!said.is_empty(), warned, "{case}: {said:?}");
+            assert!(said.iter().all(|w| w.contains("clock")), "{case}: {said:?}");
+            if offset.abs() > 60 && answered && !said.is_empty() {
+                assert!(said.iter().any(|w| w.contains("proxy")), "{case}: {said:?}");
+            }
+        }
     }
 
     /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired

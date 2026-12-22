@@ -454,6 +454,17 @@ pub enum SignFailure {
     /// The agent took the request and gave no answer in time: a key added with `ssh-add -c`
     /// whose confirmation nobody gave, or an agent that is wedged.
     AgentNoAnswer,
+    /// Every signature came so long after it was asked for that Gitea might not take it any
+    /// more: a key whose use somebody confirms slowly each time.
+    AgentTooSlow,
+    /// The answer to a signed request shows that the server's clock and this machine's are too
+    /// far apart for its signature to count: Gitea takes one for about twenty seconds, and
+    /// answers anything else as if there were no login. So the answer is not used. The one
+    /// failure here that comes after the request was sent.
+    ClockSkew {
+        /// How far the server's clock is ahead of this machine's; negative when it is behind.
+        ahead_secs: i64,
+    },
     /// The agent signed an RSA key with SHA-1 (`ssh-rsa`) rather than `rsa-sha2-512`: an
     /// OpenSSH older than 7.2, or an agent that ignores the flag asking for SHA-512.
     AgentNoRsaSha512,
@@ -606,6 +617,9 @@ pub enum WarningFix {
     /// A token in the environment variable `var` was held back from `host`, which it is not for:
     /// naming `host` as the environment's instance (`GEA_HOST`) pairs the two.
     NameTheInstance { var: String, host: String },
+    /// The clocks of this machine and `host` are close to the edge of what Gitea takes of a
+    /// signature: set the one that is wrong, or log in with a token, which does not depend on it.
+    SetTheClock { host: String },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -1108,7 +1122,8 @@ pub enum ErrorKind {
         reason: BasicRefusal,
     },
     /// A request could not be signed with the login's SSH key (`key` is its path or
-    /// fingerprint); nothing was sent.
+    /// fingerprint); nothing was sent. Or, for [`SignFailure::ClockSkew`], its signature did
+    /// not count, and the answer was not used.
     SshSigning {
         host: String,
         key: String,

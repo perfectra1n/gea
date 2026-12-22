@@ -448,6 +448,14 @@ pub fn headline(kind: &ErrorKind) -> String {
             }
             SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
             SignFailure::AgentNoAnswer => "ssh-agent did not answer in time".to_owned(),
+            SignFailure::AgentTooSlow => "each signature took too long to be made".to_owned(),
+            SignFailure::ClockSkew { ahead_secs } => {
+                let way = if *ahead_secs < 0 { "behind" } else { "ahead of" };
+                let secs = ahead_secs.unsigned_abs();
+                format!(
+                    "the server's clock is {secs}s {way} this machine's: the signature did not count"
+                )
+            }
             SignFailure::AgentNoRsaSha512 => {
                 "ssh-agent signed with SHA-1, which Gitea does not accept".to_owned()
             }
@@ -1922,6 +1930,35 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                          confirm it when asked, or check the agent answers at all:",
                     ))
                     .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentTooSlow => a
+                    .todo(Line::text(
+                        "a signature is good for a few seconds. A key added with ssh-add -c waits \
+                         for you to confirm each one; confirm it at once, or add the key without -c:",
+                    ))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::ClockSkew { .. } => {
+                    let write = ctx.method.as_deref().is_some_and(|m| !matches!(m, "GET" | "HEAD"));
+                    let a = a
+                        .todo(Line::text(
+                            "Gitea takes a request signed with an SSH key for about twenty \
+                             seconds, and answers any other as if there were no login, so its \
+                             answer was not used. Set the clock that is wrong, this machine's or \
+                             the server's, then retry:",
+                        ))
+                        .todo(Line::step(1, "date -u").and_text("  (what this machine thinks)"))
+                        .todo(
+                            Line::step(2, login("--with-token"))
+                                .and_text("  (a token does not depend on the clock)"),
+                        );
+                    if write {
+                        a.todo(Line::note(
+                            "the server may have carried this request out, or refused it as \
+                             nobody's. Check before you repeat it.",
+                        ))
+                    } else {
+                        a
+                    }
+                }
                 SignFailure::AgentNoRsaSha512 => a
                     .todo(Line::text(
                         "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
@@ -2115,6 +2152,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
             .todo(Line::text("a newer gea applies them: ").and_cmd("gea upgrade"))
             .todo(Line::text("or delete them from ").and_literal(path.display().to_string())),
+        Warning { fix: WarningFix::SetTheClock { host }, .. } => a
+            .todo(Line::text("set the clock that is wrong, this machine's or the server's:"))
+            .todo(Line::step(1, "date -u").and_text("  (what this machine thinks)"))
+            .todo(
+                Line::step(2, command("auth login --with-token", Some(host), None))
+                    .and_text("  (a token does not depend on the clock)"),
+            ),
         Warning { fix: WarningFix::SaveAsHttps { host }, .. } => a
             .todo(Line::text("save the host as https, so no request crosses plain http:"))
             .todo(
@@ -3874,6 +3918,11 @@ mod tests {
                 key: "/home/u/.ssh/id_rsa".into(),
                 failure: SignFailure::AgentNoAnswer,
             },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "SHA256:abc".into(),
+                failure: SignFailure::ClockSkew { ahead_secs: -45 },
+            },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
             CredFilePermissions {
@@ -4335,6 +4384,7 @@ mod tests {
             SetCertFirst { .. } => "SetCertFirst",
             NotConfigurable { .. } => "NotConfigurable",
             NameTheInstance { .. } => "NameTheInstance",
+            SetTheClock { .. } => "SetTheClock",
         }
     }
 
@@ -4382,6 +4432,7 @@ mod tests {
                 host: "git.example.org".into(),
             },
             NameTheInstance { var: "GEA_TOKEN".into(), host: "git.example.org".into() },
+            SetTheClock { host: "git.example.org".into() },
         ]
     }
 
@@ -4391,7 +4442,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 17, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 18, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -6155,6 +6206,20 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
             RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_ssh_signing_with_a_clock_too_far_off() {
+        let mut ctx = ctx();
+        ctx.method = Some("POST".into());
+        insta::assert_snapshot!(snap(
+            ErrorKind::SshSigning {
+                host: "git.example.org".into(),
+                key: "SHA256:abc".into(),
+                failure: SignFailure::ClockSkew { ahead_secs: -45 },
+            },
+            ctx
         ));
     }
 

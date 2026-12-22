@@ -1,0 +1,18 @@
+---
+source: crates/gitea-core/src/error/render.rs
+expression: "snap(ErrorKind::SshSigning\n{\n    host: \"git.example.org\".into(), key: \"SHA256:abc\".into(), failure:\n    SignFailure::ClockSkew { ahead_secs: -45 },\n}, ctx)"
+---
+error: the server's clock is 45s behind this machine's: the signature did not count
+
+  request: POST /api/v1/repos/perf3ct/gea/issues
+  host:    git.example.org
+  key:     SHA256:abc
+
+what to do:
+  Gitea takes a request signed with an SSH key for about twenty seconds, and
+  answers any other as if there were no login, so its answer was not used. Set
+  the clock that is wrong, this machine's or the server's, then retry:
+  1. date -u  (what this machine thinks)
+  2. gea auth login --with-token --host git.example.org  (a token does not depend on the clock)
+  note: the server may have carried this request out, or refused it as
+        nobody's. Check before you repeat it.
