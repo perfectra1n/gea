@@ -121,8 +121,6 @@ mod tests {
         assert_eq!(defanged(&data), json!({"x\u{200f}y": 1, "k\u{1b}": 2}));
     }
 
-    /// Bug this prevents: a template that builds rows but never calls `{{tablerender}}`
-    /// exiting 0 with no output, which reads exactly like "the API returned nothing".
     #[test]
     fn tablerow_cells_are_defanged_and_only_styling_is_drawn() {
         // **Security.** Bug this prevents: a value the server sent passing into a template's
@@ -196,6 +194,8 @@ mod tests {
         assert!(render(&Term::piped(), keys).contains("k\u{1b}[2J;"));
     }
 
+    /// Bug this prevents: a template that builds rows but never calls `{{tablerender}}`
+    /// exiting 0 with no output, which reads exactly like "the API returned nothing".
     #[test]
     fn tablerow_without_tablerender_auto_flushes() {
         let src = "{{range .}}{{tablerow .number .state .title}}{{end}}";

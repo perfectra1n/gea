@@ -540,8 +540,6 @@ mod tests {
         assert_eq!(super::defang_block("a\n\u{2066}b"), "a\n\\u{2066}b");
     }
 
-    /// A block keeps its layout (`\t`, `\n`, `\r\n`) and loses the rest of the controls, a
-    /// `\r` that would overwrite its line included.
     #[test]
     fn a_name_never_keeps_a_joiner() {
         // **Security.** Bug this prevents: a branch name such as alef, ZWNJ, lam printing as
@@ -569,6 +567,8 @@ mod tests {
         assert_eq!(defang_line("main\u{200d}"), "main\\u{200d}");
     }
 
+    /// A block keeps its layout (`\t`, `\n`, `\r\n`) and loses the rest of the controls, a
+    /// `\r` that would overwrite its line included.
     #[test]
     fn a_block_keeps_its_layout() {
         assert_eq!(defang_block("a\tb\nc\x1b"), "a\tb\nc^[");

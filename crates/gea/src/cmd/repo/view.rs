@@ -405,8 +405,6 @@ mod tests {
         assert_eq!(tags(&r), ["private", "archived", "fork of orig/proj"]);
     }
 
-    /// Bug this prevents: an unexplained blank space where a README would be, so the reader
-    /// cannot tell "there is no README" from "gea failed to fetch it".
     /// Bug this prevents: a README saved with a byte-order mark shown on a terminal with a
     /// literal `\u{feff}` before its title.
     #[test]
@@ -416,6 +414,8 @@ mod tests {
         assert!(out.contains("proj"), "{out:?}");
     }
 
+    /// Bug this prevents: an unexplained blank space where a README would be, so the reader
+    /// cannot tell "there is no README" from "gea failed to fetch it".
     #[test]
     fn a_missing_readme_is_stated_rather_than_left_blank() {
         let out = render(&repo(), None, &Term::tty(80));
