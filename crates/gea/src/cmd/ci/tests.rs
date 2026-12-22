@@ -955,6 +955,16 @@ fn watch_matches_runs_across_polls_by_identity_not_name() {
     assert_eq!(changes(&now, &later), ["ci.yml (push, v1): queued → failure"]);
 }
 
+/// **Security.** Bug this prevents: a run's status word, which the server sends, printed raw
+/// in `ci watch`'s transition line, so a crafted one could drive the terminal. It is defanged
+/// where the observation is made, as `pr checks --watch`'s is.
+#[test]
+fn watch_defangs_a_run_outcome() {
+    let hostile = run(1, "ci.yml", "completed", "fail\x1b]0;x\x07");
+    let now = states(&[&hostile]);
+    assert_eq!(now[0].outcome, "fail^[]0;x^G");
+}
+
 /// A run that appears after a few empty polls is followed like any other.
 #[tokio::test]
 async fn watch_follows_a_run_that_appears_late() {
@@ -1455,4 +1465,18 @@ async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
     assert!(!text.contains("1. ci.yml"), "{text}");
     // The retry reruns whatever is still failed for the target, not only the runs named.
     assert!(!text.contains("only these"), "{text}");
+}
+
+/// **Security.** Bug this prevents: a workflow file, a run's status or a failed job's name
+/// reaching the terminal as the server sent them in `ci status`, which draws its own columns
+/// past the table that would have defanged them.
+#[test]
+fn status_defangs_what_the_server_sent() {
+    let h = testing::HOSTILE;
+    let runs = [run(1, &format!("ci{h}.yml"), &format!("completed{h}"), "failure")];
+    let mut view = RunView::bare(&runs[0]);
+    view.failed_jobs =
+        vec![serde_json::from_value(json!({"id": 7, "name": format!("build{h}")})).expect("a job")];
+    let out = view::render(&resolved(None), &[view], &testing::plain_tty(), None);
+    testing::assert_inert(&out);
 }

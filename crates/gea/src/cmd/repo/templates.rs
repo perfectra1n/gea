@@ -21,6 +21,8 @@ use serde::Serialize;
 use crate::cmd::support::render::{self, YesNo};
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::Cell;
+use crate::output::table::defang_line;
 use crate::output::{FieldKind, FieldSpec, Term};
 use crate::runtime::Runtime;
 
@@ -193,7 +195,7 @@ pub(crate) async fn run_license(
             emit.list(&items, shown, |t| {
                 t.headers(["KEY", "NAME"]);
                 for l in &items {
-                    t.row([l.key.clone(), l.name.clone()]);
+                    t.row([Cell::name(l.key.clone()), Cell::name(l.name.clone())]);
                 }
             })
         }
@@ -203,7 +205,9 @@ pub(crate) async fn run_license(
                 .get_license_template_info(&a.key)
                 .await
                 .map_err(|e| Kind::License.missing(rt, e, &a.key))?;
-            emit.one_text(&info, |_| info.body.clone())
+            // The file itself, as `text` writes it: exact into a pipe or `--output`'s file,
+            // made inert on a terminal.
+            if emit.machine() { emit.json(&info) } else { emit.text(&info.body) }
         }
     }
 }
@@ -225,7 +229,9 @@ pub(crate) async fn run_gitignore(
                 .get_gitignore_template_info(&a.name)
                 .await
                 .map_err(|e| Kind::Gitignore.missing(rt, e, &a.name))?;
-            emit.one_text(&info, |_| info.source.clone())
+            // The file itself, as `text` writes it: exact into a pipe or `--output`'s file,
+            // made inert on a terminal.
+            if emit.machine() { emit.json(&info) } else { emit.text(&info.source) }
         }
     }
 }
@@ -247,8 +253,8 @@ pub(crate) async fn run_label_set(
                 .get_label_template_info(&a.name)
                 .await
                 .map_err(|e| Kind::LabelSet.missing(rt, e, &a.name))?;
-            let shown =
-                Shown::counted("labels").when_empty(format!("label set {} is empty", a.name));
+            let shown = Shown::counted("labels")
+                .when_empty(format!("label set {} is empty", defang_line(&a.name)));
             let term = *emit.term();
             emit.list(&labels, shown, |t| label_rows(t, &term, &labels))
         }
@@ -268,7 +274,7 @@ fn names(
     emit.list(&items, shown, |t| {
         t.headers(["NAME"]);
         for n in &items {
-            t.row([n.name.clone()]);
+            t.row([Cell::name(n.name.clone())]);
         }
     })
 }
@@ -294,10 +300,10 @@ fn label_rows(t: &mut crate::output::Table, term: &Term, labels: &[LabelTemplate
     t.headers(["NAME", "COLOR", "EXCLUSIVE", "DESCRIPTION"]);
     for l in labels {
         t.row([
-            render::chip(term, &l.name, &l.color),
-            l.color.clone(),
-            render::yes_no(l.exclusive, YesNo::YesBlank).to_owned(),
-            l.description.clone(),
+            Cell::drawn(render::chip(term, &l.name, &l.color)),
+            Cell::name(l.color.clone()),
+            Cell::name(render::yes_no(l.exclusive, YesNo::YesBlank)),
+            Cell::prose(l.description.clone()),
         ]);
     }
 }
@@ -368,7 +374,7 @@ mod tests {
         let (items, shown) = windowed(vec![1, 2, 3], Some(2), &g, "licences");
         let shown_on_tty = t::listed(&Term::tty(80), &items, shown, |t| {
             for i in &items {
-                t.row([i.to_string()]);
+                t.row([Cell::name(i.to_string())]);
             }
         });
         assert!(shown_on_tty.contains("Showing 2 of 3 licences"), "{shown_on_tty}");

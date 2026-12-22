@@ -22,6 +22,7 @@
 //! A pull request is an issue as far as this collection is concerned, so `--issue 42` reaches a
 //! pull request numbered 42 too.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{EditReactionOption, Reaction};
@@ -31,6 +32,7 @@ use gitea_core::types::ids::{CommentId, IssueIndex};
 
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 const OP_LIST: &str = "issueGetIssueReactions";
@@ -136,9 +138,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     table.headers(["REACTION", "USER", "WHEN"]);
                     for r in &items {
                         table.row([
-                            r.content.clone(),
-                            r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                            support::render::rfc3339(r.created_at.as_ref()),
+                            Cell::name(r.content.clone()),
+                            Cell::name(
+                                r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                            ),
+                            Cell::name(support::render::rfc3339(r.created_at.as_ref())),
                         ]);
                     }
                 })
@@ -146,18 +150,21 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Add(c) => {
                 let body = EditReactionOption { content: Some(c.content.clone()) };
                 let reaction = add(&api, &slug, on, &body).await?;
-                emit.done(&format!("reacted {} to {}", reaction.content, on.label()));
+                emit.done(&format!("reacted {} to {}", defang_line(&reaction.content), on.label()));
                 emit.one(&reaction, |t| {
-                    t.row(["reaction".to_owned(), reaction.content.clone()]);
+                    t.row([
+                        Cell::name("reaction".to_owned()),
+                        Cell::name(reaction.content.clone()),
+                    ]);
                     if let Some(u) = &reaction.user {
-                        t.row(["user".to_owned(), u.login.clone()]);
+                        t.row([Cell::name("user".to_owned()), Cell::name(u.login.clone())]);
                     }
                 })
             }
             Cmd::Remove(c) => {
                 let body = EditReactionOption { content: Some(c.content.clone()) };
                 remove(&api, &slug, on, &body).await?;
-                emit.done(&format!("removed {} from {}", c.content, on.label()));
+                emit.done(&format!("removed {} from {}", defang_line(&c.content), on.label()));
                 Ok(())
             }
         }
@@ -350,9 +357,11 @@ mod tests {
                         table.headers(["REACTION", "USER", "WHEN"]);
                         for r in &items {
                             table.row([
-                                r.content.clone(),
-                                r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                                support::render::rfc3339(r.created_at.as_ref()),
+                                Cell::name(r.content.clone()),
+                                Cell::name(
+                                    r.user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                                ),
+                                Cell::name(support::render::rfc3339(r.created_at.as_ref())),
                             ]);
                         }
                     },

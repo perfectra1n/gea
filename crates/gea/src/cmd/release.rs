@@ -4,6 +4,7 @@
 //! [`transfer`], which issue and comment attachments share. What stays here is release-specific:
 //! which route an asset goes to, replacing a same-named asset (`--clobber`), and source archives.
 
+use crate::output::table::Cell;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -28,6 +29,7 @@ use crate::cmd::support::resolve::{self, Matching};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, AttachmentName, Holder, SaveArgs};
 use crate::global::GlobalOpts;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -383,11 +385,11 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         table.headers(["TAG", "TITLE", "KIND", "ASSETS", "PUBLISHED"]);
         for r in &releases {
             table.row([
-                r.tag_name.clone(),
-                r.name.clone(),
-                kind(r).to_owned(),
-                r.assets.len().to_string(),
-                support::render::ago(r.published_at.as_ref(), Blank::EmDash),
+                Cell::name(r.tag_name.clone()),
+                Cell::prose(r.name.clone()),
+                Cell::name(kind(r).to_owned()),
+                Cell::name(r.assets.len().to_string()),
+                Cell::name(support::render::ago(r.published_at.as_ref(), Blank::EmDash)),
             ]);
         }
         table.banner(support::banner(releases.len(), total, &noun));
@@ -518,12 +520,16 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         let full = cx.api.repo().get_release(cx.owner()?, cx.name()?, release.id.get()).await?;
         return cx.emit.json(&full);
     }
-    let mut text =
-        format!("Created {} {}\n{}\n", kind(&release), release.tag_name, release.html_url);
+    let mut text = format!(
+        "Created {} {}\n{}\n",
+        kind(&release),
+        defang_line(&release.tag_name),
+        defang_line(&release.html_url)
+    );
     if !uploaded.is_empty() {
         text.push_str(&format!(
             "Uploaded {}\n",
-            uploaded.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ")
+            defang_line(&uploaded.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", "))
         ));
     }
     cx.emit.text(&text)
@@ -589,10 +595,14 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
 /// `release view`'s human form: the headline, the notes, the assets and the URL.
 fn view_text(term: &Term, release: &Release) -> String {
     let mut text = String::new();
-    text.push_str(&format!("{} — {}\n", release.tag_name, release.name));
+    text.push_str(&format!(
+        "{} — {}\n",
+        defang_line(&release.tag_name),
+        defang_prose_line(&release.name)
+    ));
     let mut facts = Vec::from([kind(release).to_owned()]);
     if let Some(author) = &release.author {
-        facts.push(format!("published by {}", author.login));
+        facts.push(format!("published by {}", defang_line(&author.login)));
     }
     if release.published_at.is_some_and(|t| !t.is_unset()) {
         facts.push(support::render::ago(release.published_at.as_ref(), Blank::EmDash));
@@ -610,15 +620,15 @@ fn view_text(term: &Term, release: &Release) -> String {
         table.headers(["ASSET", "SIZE", "DOWNLOADS"]);
         for asset in &release.assets {
             table.row([
-                asset.name.clone(),
-                support::size::human(asset.size),
-                asset.download_count.to_string(),
+                Cell::name(asset.name.clone()),
+                Cell::name(support::size::human(asset.size)),
+                Cell::name(asset.download_count.to_string()),
             ]);
         }
         text.push('\n');
         text.push_str(&table.render_to_string());
     }
-    text.push_str(&format!("\n{}\n", release.html_url));
+    text.push_str(&format!("\n{}\n", defang_line(&release.html_url)));
     text
 }
 
@@ -656,14 +666,19 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         // Sent anyway: whether Gitea honours it is Gitea's call, and refusing would hide that.
         support::warn(&format!(
             "note: {} is published, so its tag already exists and --target has no effect on it",
-            existing.tag_name
+            defang_line(&existing.tag_name)
         ));
     }
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
     let release = shared::patch_release(cx, existing.id, &patch).await?;
     cx.emit.one_text(&release, |_| {
-        format!("Updated {} {}\n{}\n", kind(&release), release.tag_name, release.html_url)
+        format!(
+            "Updated {} {}\n{}\n",
+            kind(&release),
+            defang_line(&release.tag_name),
+            defang_line(&release.html_url)
+        )
     })
 }
 
@@ -690,7 +705,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         format!(
             "Delete {} {} and its {} asset(s) from {repo}",
             kind(release),
-            release.tag_name,
+            defang_line(&release.tag_name),
             release.assets.len()
         )
     })?;
@@ -730,7 +745,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                                     "dry run: the DELETE of release {} was previewed, but \
                                      checking whether its git tag exists failed, so whether the \
                                      real run deletes the tag is not known",
-                                    release.tag_name
+                                    defang_line(&release.tag_name)
                                 );
                                 let hint = match &check.ctx.hint {
                                     Some(hint) => format!("{context}\n{hint}"),
@@ -781,7 +796,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                     (true, true, false) => ", but not its git tag",
                     (false, _, _) => "",
                 };
-                format!("Deleted release {}{tag}\n", release.tag_name)
+                format!("Deleted release {}{tag}\n", defang_line(&release.tag_name))
             },
         )
         .await;
@@ -917,7 +932,7 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     )
     .await?;
     plan.confirm(a.yes, |asset| {
-        format!("Delete asset {:?} from {}", asset.name, release.tag_name)
+        format!("Delete asset {:?} from {}", asset.name, defang_line(&release.tag_name))
     })?;
     let api = &cx.api;
     plan.run_emitting(
@@ -933,7 +948,7 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
                 .await?;
             Ok(asset)
         },
-        |asset| format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name),
+        |asset| format!("Deleted asset {:?} from {}\n", asset.name, defang_line(&release.tag_name)),
     )
     .await
 }
@@ -957,9 +972,10 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .iter()
         .find(|other| other.id != asset.id && same_asset_name(&other.name, a.new_name.as_str()));
     if let Some(clash) = clash {
+        // raw on purpose: the names go into a printed command, which `Command` defangs
         return Err(support::usage(format!(
             "{} already has an asset called {:?}; delete it first with `{}`",
-            release.tag_name,
+            defang_line(&release.tag_name),
             clash.name,
             hint_command(cx, "release delete-asset", &[&release.tag_name, &clash.name])?
         )));
@@ -971,7 +987,12 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .edit_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get(), &body)
         .await?;
     cx.emit.one_text(&renamed, |_| {
-        format!("Renamed asset {:?} to {:?} on {}\n", asset.name, renamed.name, release.tag_name)
+        format!(
+            "Renamed asset {:?} to {:?} on {}\n",
+            asset.name,
+            renamed.name,
+            defang_line(&release.tag_name)
+        )
     })
 }
 
@@ -994,6 +1015,7 @@ fn asset_named<'a>(release: &'a Release, repo: &RepoSlug, name: &str) -> Result<
 
 /// The API route `release`'s assets live at, for the commands that reach one by id.
 fn assets_route(repo: &RepoSlug, release: &Release) -> String {
+    // raw on purpose: an API route built from the repository as the user named it
     format!("repos/{}/{}/releases/{}/assets", repo.owner, repo.name, release.id)
 }
 
@@ -1029,7 +1051,11 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         uploaded
             .iter()
             .map(|asset| {
-                format!("Uploaded {} ({})\n", asset.name, support::size::human(asset.size))
+                format!(
+                    "Uploaded {} ({})\n",
+                    defang_line(&asset.name),
+                    support::size::human(asset.size)
+                )
             })
             .collect()
     })
@@ -1164,9 +1190,10 @@ fn stopped(
     advised: bool,
     e: Error,
 ) -> Result<Error> {
-    let tag = &release.tag_name;
+    let tag = defang_line(&release.tag_name);
     let n = uploaded.len();
-    let names = uploaded.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    let names =
+        defang_line(&uploaded.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
     let assets = format!("{n} asset{} ({names})", if n == 1 { "" } else { "s" });
     let so_far = match (run.created, n) {
         (true, 0) => Some(format!("release {tag} was created")),
@@ -1179,8 +1206,11 @@ fn stopped(
             return Ok(None);
         }
         let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
-        let operands: Vec<&str> =
-            std::iter::once(tag.as_str()).chain(files.iter().map(String::as_str)).collect();
+        // The tag as it is: `hint_command` makes an operand safe to show, and a command built
+        // from the defanged copy would name a tag that does not exist.
+        let operands: Vec<&str> = std::iter::once(release.tag_name.as_str())
+            .chain(files.iter().map(String::as_str))
+            .collect();
         // A file named like a flag puts every operand after `--`, so it stays a file.
         let command = hint_command(cx, "release upload", &operands)?;
         Ok(Some(if run.clobber { command.flag("--clobber") } else { command }.into()))
@@ -1188,7 +1218,7 @@ fn stopped(
     if let ErrorKind::PartlyDone { what, done: inner, failed, retry } = e.kind() {
         let mut done: Vec<String> =
             run.created.then(|| format!("create release {tag}")).into_iter().collect();
-        done.extend(uploaded.iter().map(|a| format!("upload {}", a.name)));
+        done.extend(uploaded.iter().map(|a| format!("upload {}", defang_line(&a.name))));
         done.extend(inner.iter().cloned());
         let mut retry = retry.clone();
         retry.extend(upload_rest(rest.get(1..).unwrap_or_default())?);
@@ -1267,6 +1297,7 @@ async fn replace(
         Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded { .. }) => {
             let delete_by_id = |old: &&Attachment| format!("`{}`", delete_old(old));
             let file = path.display().to_string();
+            // raw on purpose: a printed command, which `hint_command` defangs
             let upload = format!(
                 "`{}`",
                 hint_command(cx, "release upload", &[tag, &file])?.flag_value("--name", name)
@@ -1286,14 +1317,16 @@ async fn replace(
             .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), old.id.get())
             .await;
         match deleted {
-            Ok(()) => done.push(format!("delete the old {} (asset {})", old.name, old.id)),
+            Ok(()) => {
+                done.push(format!("delete the old {} (asset {})", defang_line(&old.name), old.id))
+            }
             Err(e) if gitea_core::dry_run::withheld(&e) => {}
             Err(e) => {
                 return Err(Error::new(ErrorKind::PartlyDone {
                     what: format!("{} was uploaded as {temp}", path.display()),
                     done,
                     failed: vec![(
-                        format!("delete the old {} (asset {})", old.name, old.id),
+                        format!("delete the old {} (asset {})", defang_line(&old.name), old.id),
                         StepFailure::from(&e),
                     )],
                     // Every old asset not yet deleted, by id: twins share a name, and a name
@@ -1425,7 +1458,7 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
     if wanted.is_empty() {
         // Not an error when the release simply has no assets; a pattern that matched nothing
         // already was one, inside `select`.
-        support::note(&cx.term, &format!("{} has no assets", release.tag_name));
+        support::note(&cx.term, &format!("{} has no assets", defang_line(&release.tag_name)));
         return Ok(());
     }
     a.save.check_count(&assets, wanted.len())?;
@@ -1494,6 +1527,43 @@ mod tests {
         ($name:literal) => {
             $name.parse().expect("a valid HTTP method")
         };
+    }
+
+    /// **Security.** Bug this prevents: a release's name, tag, author, notes, asset names or
+    /// URL reaching the terminal as the server sent them, so a release could hide text or fake
+    /// a link. Every one is defanged; the notes keep their lines.
+    #[test]
+    fn release_view_defangs_what_the_server_sent() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        let release: Release = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "tag_name": format!("v1{h}"),
+            "name": format!("name{h}"),
+            "body": format!("first line\nsecond{h}"),
+            "author": {"login": format!("eve{h}")},
+            "html_url": format!("https://git.example.org/o/r/releases/v1{h}"),
+            "assets": [{"id": 2, "name": format!("a.tgz{h}"), "size": 3}],
+        }))
+        .expect("a release");
+        for term in [crate::cmd::support::testing::plain_tty(), Term::piped()] {
+            let out = view_text(&term, &release);
+            crate::cmd::support::testing::assert_inert(&out);
+            assert!(out.contains("first line\n"), "{out}");
+        }
+    }
+
+    /// Bug this prevents: a release's title shown through the name filter, which escapes every
+    /// zero-width joiner, so `Family 👨‍👩‍👧` came out with `\u{200d}` between the faces. A
+    /// title is prose: a joiner that joins stays, in the view and in the list.
+    #[test]
+    fn a_release_title_keeps_its_emoji() {
+        let family = "Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let release: Release = serde_json::from_value(serde_json::json!({
+            "id": 1, "tag_name": "v1", "name": family,
+        }))
+        .expect("a release");
+        let out = view_text(&crate::cmd::support::testing::plain_tty(), &release);
+        assert!(out.contains(family), "{out:?}");
     }
 
     fn cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts, term: Term) -> Cx {
@@ -1847,6 +1917,55 @@ mod tests {
             "{hint}"
         );
         assert!(hint.contains("both must fit"), "the file's own quota advice stays: {hint}");
+    }
+
+    /// Bug this prevents: the command for the files left after a stop built from the tag
+    /// already defanged (`v1^I`), which names a tag that does not exist. The command gets the
+    /// tag as it is, and `hint_command` makes it safe to show. (The printed text is the same
+    /// either way, since showing a command defangs it; what the command holds is not.)
+    #[tokio::test]
+    async fn the_retry_command_names_the_tag_as_it_is() {
+        let release = RELEASE.replace(r#""tag_name": "v1.0.0""#, r#""tag_name": "v1.0.0\tx""#);
+        assert_ne!(release, RELEASE, "the canned release names its tag");
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    Canned::json(200, release),
+                )
+                .on_sequence(
+                    method!("POST"),
+                    ASSETS,
+                    Vec::from([
+                        Canned::json(201, r#"{"id": 30, "name": "a.bin"}"#),
+                        Canned::json(413, r#"{"message":"quota exceeded"}"#),
+                    ]),
+                ),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx = cx(fake, &buf, &globals, Term::piped());
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.bin", "b.bin"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        let args = UploadArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            assets: paths,
+            clobber: false,
+            name: None,
+        };
+        let e = upload(&mut cx, &args).await.unwrap_err();
+        let hint = e.ctx.hint.as_deref().unwrap_or_default();
+        let rest = args.assets[1].display().to_string();
+        let raw = hint_command(&cx, "release upload", &["v1.0.0\tx", &rest]).unwrap();
+        assert!(hint.contains(&raw.to_string()), "{hint:?} should hold {raw}");
     }
 
     /// Bug this prevents: a `--clobber` run stopping on a 413 at a file that replaced nothing

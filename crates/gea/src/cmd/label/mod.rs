@@ -38,6 +38,7 @@ use crate::cmd::support::resolve::{self, LabelScope, Matching, Miss};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{FileArg, Shape, value_file};
 use crate::global::GlobalOpts;
+use crate::output::table::Cell;
 use crate::runtime::Runtime;
 
 use file::{LabelColor, LabelFile, LabelSpec};
@@ -390,13 +391,13 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
             table.headers(["NAME", "COLOR", "DESCRIPTION"]);
         }
         for (where_, label) in &rows {
-            let mut cells = Vec::new();
+            let mut cells: Vec<Cell> = Vec::new();
             if scoped {
-                cells.push(where_.clone());
+                cells.push(Cell::name(where_));
             }
-            cells.push(support::render::label_chip(&term, label));
-            cells.push(shown(&label.color));
-            cells.push(label.description.clone());
+            cells.push(Cell::drawn(support::render::label_chip(&term, label)));
+            cells.push(Cell::name(shown(&label.color)));
+            cells.push(Cell::prose(label.description.as_str()));
             table.row(cells);
         }
         table.banner(support::banner(
@@ -466,6 +467,7 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
     };
     if let Some(taken) = taken {
         if !a.update_existing {
+            // raw on purpose: the name goes into a printed command, which `Command` defangs
             return Err(support::usage(format!(
                 "{scope} already has a label called {:?}; pass --update-existing to update it, \
                  or `{}` to change it",

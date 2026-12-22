@@ -21,6 +21,7 @@
 //! `gea` has to be able to tell "the user said no" from "the command broke", so the
 //! classification lives in exactly one function here.
 
+use crate::output::table::Cell;
 use std::io::{IsTerminal, Write as _};
 
 use gitea_core::config::{Config, Prompt};
@@ -279,9 +280,15 @@ pub fn confirm(yes: YesArg, action: Action<'_>) -> Result<()> {
     }
     let answered = prompted(
         CONFIRMATION,
-        inquire::Confirm::new(&action.question()).with_default(false).prompt(),
+        inquire::Confirm::new(&confirmation(&action)).with_default(false).prompt(),
     )?;
     if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
+}
+
+/// The question a confirmation asks, as it is drawn: defanged line by line, so a confirmation
+/// for several targets keeps one line each.
+fn confirmation(action: &Action<'_>) -> String {
+    action.question().split('\n').map(shown).collect::<Vec<_>>().join("\n")
 }
 
 /// Refuse to ask when prompting is off, naming why — the backstop behind every asking helper
@@ -315,14 +322,35 @@ pub fn ask_with_help(
     help: Option<&str>,
 ) -> Result<String> {
     ensure_allowed(needed)?;
-    let mut q = inquire::Text::new(prompt);
-    if let Some(d) = default {
-        q = q.with_default(d);
-    }
-    if let Some(h) = help {
+    // Everything the prompt draws is defanged. A default the server sent (a title) is shown,
+    // defanged, only in the help line, never as the prompt's own default, which would answer
+    // with the defanged text: Enter gives the default as it was.
+    let prompt = shown(prompt);
+    let help = help_line(default, help);
+    let mut q = inquire::Text::new(&prompt);
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
-    prompted(needed, q.prompt())
+    prompted(needed, q.prompt()).map(|typed| answered(typed, default))
+}
+
+/// The help line a free-text question shows: its own help, and the default Enter gives, both
+/// defanged.
+fn help_line(default: Option<&str>, help: Option<&str>) -> Option<String> {
+    let default = default.map(|d| format!("Enter for: {}", shown(d)));
+    match (help.map(shown), default) {
+        (Some(h), Some(d)) => Some(format!("{h} · {d}")),
+        (h, d) => h.or(d),
+    }
+}
+
+/// The answer to a free-text question: what was typed, or, for an empty answer, the default
+/// exactly as the caller gave it.
+fn answered(typed: String, default: Option<&str>) -> String {
+    match default {
+        Some(d) if typed.is_empty() => d.to_owned(),
+        _ => typed,
+    }
 }
 
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
@@ -746,10 +774,29 @@ pub fn confirm_typed(yes: YesArg, expected: &str, refusal: String) -> Result<()>
 /// The index and not the label, because callers pick from a list of structured things whose
 /// labels are for reading — matching the answer back by string comparison would break the moment
 /// two of them rendered the same way.
-pub fn select(needed: Needed<'_>, prompt: &str, options: &[String]) -> Result<usize> {
+///
+/// Each choice says what it holds, as a table cell does: a [`Cell::Name`] (a branch, a
+/// repository), a [`Cell::Prose`] (a title), or a [`Cell::Drawn`] label the caller built from
+/// text it defanged itself, drawn as it is.
+pub fn select(needed: Needed<'_>, prompt: &str, options: &[Cell]) -> Result<usize> {
     ensure_allowed(needed)?;
-    prompted(needed, inquire::Select::new(prompt, options.to_vec()).raw_prompt())
-        .map(|chosen| chosen.index)
+    let (prompt, shown) = (shown(prompt), shown_choices(options));
+    prompted(needed, inquire::Select::new(&prompt, shown).raw_prompt()).map(|chosen| chosen.index)
+}
+
+/// A prompt's own text (a question, a default, a help line, a confirmation), defanged as prose:
+/// the prompt writes to the terminal itself, past the output filter, and what it says often
+/// quotes the server (a job's title). A name in it is the caller's to defang as a name
+/// ([`crate::output::table::defang_line`]); what that leaves, prose leaves as it is.
+fn shown(text: &str) -> String {
+    crate::output::table::defang_prose_line(text)
+}
+
+/// A picker's choices as they are drawn, each [as its kind is](Cell::shown). The picker answers
+/// with an index, so what is drawn can differ from the value it stands for.
+fn shown_choices(options: &[Cell]) -> Vec<String> {
+    let term = crate::output::Term::tty(80);
+    options.iter().map(|o| o.shown(&term)).collect()
 }
 
 /// One-of-many, as a picker on a terminal and a usage error naming `flag` otherwise.
@@ -773,16 +820,29 @@ pub fn choose(
                     options.join(", ")
                 )));
             }
-            prompted(Needed::Flag(flag), inquire::Select::new(question, options).prompt())
+            let question = shown(question);
+            let cells: Vec<Cell> = options.iter().map(|o| Cell::name(o.as_str())).collect();
+            let picker = inquire::Select::new(&question, shown_choices(&cells));
+            let index = prompted(Needed::Flag(flag), picker.raw_prompt())?.index;
+            picked(options, index)
         }
     }
+}
+
+/// The option at `index`, which a picker answered with; an error, not an empty choice, when it
+/// is past the options.
+fn picked(options: Vec<String>, index: usize) -> Result<String> {
+    options
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| usage("the picker answered with an option it did not offer"))
 }
 
 /// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
 /// cancellation: the caller decides what it means.
 pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
     ensure_allowed(needed)?;
-    prompted(needed, inquire::Confirm::new(question).with_default(false).prompt())
+    prompted(needed, inquire::Confirm::new(&shown(question)).with_default(false).prompt())
 }
 
 /// Read a secret that will be stored and can never be read back, entered twice and compared, so
@@ -831,12 +891,13 @@ fn non_empty(needed: Needed<'_>, value: String) -> Result<String> {
 /// The hidden prompt itself, which takes any answer, empty included.
 fn hidden(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
     ensure_allowed(needed)?;
-    let mut q = inquire::Password::new(prompt)
+    let (prompt, help) = (shown(prompt), help.map(shown));
+    let mut q = inquire::Password::new(&prompt)
         // The value is being sent to a server, not chosen: a confirmation prompt would ask
         // the user to type a secret they are copy-pasting twice.
         .without_confirmation()
         .with_display_mode(inquire::PasswordDisplayMode::Masked);
-    if let Some(h) = help {
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
     prompted(needed, q.prompt())
@@ -984,6 +1045,69 @@ pub fn strip_one_newline(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `gea branch delete a b c` asking one line with `^J`s in it, because
+    /// the assembled question was defanged as a single line. Each target keeps its own line,
+    /// and each line is defanged on its own.
+    #[test]
+    fn a_confirmation_for_several_targets_keeps_its_lines() {
+        let targets = [
+            "delete branch a\x1b]0;x\x07 of o/r".to_owned(),
+            "delete branch b of o/r".to_owned(),
+            "delete branch c of o/r".to_owned(),
+        ];
+        let asked = confirmation(&Action::Several(&targets));
+        assert_eq!(
+            asked,
+            "3 changes:\n  delete branch a^[]0;x^G of o/r\n  delete branch b of o/r\n  \
+             delete branch c of o/r\nGo ahead with all 3?"
+        );
+    }
+
+    /// Bug this prevents: a prompt's question escaping the RLM in a Hebrew title it quotes, and
+    /// a picker defanging as a name a label its caller had already shown as it meant to (a
+    /// description as prose). A question is prose; each choice says what it holds, as a table
+    /// cell does, and one the caller drew is drawn as it is.
+    #[test]
+    fn prompts_are_prose_and_choices_say_what_they_hold() {
+        use crate::output::table::Cell;
+        assert_eq!(shown("\u{5e9}\u{5dc}\u{200f} 1 2?"), "\u{5e9}\u{5dc}\u{200f} 1 2?");
+        assert_eq!(shown("a\x1b]0;x\x07"), "a^[]0;x^G");
+        let choices = shown_choices(&[
+            Cell::name("main\u{200b}"),
+            Cell::prose("Fix \u{200f}it"),
+            Cell::drawn("o/r  about \u{200f}"),
+        ]);
+        assert_eq!(choices, ["main\\u{200b}", "Fix \u{200f}it", "o/r  about \u{200f}"]);
+        let asked = confirmation(&Action::Fragment("delete \u{5e9}\u{200f}"));
+        assert!(asked.contains("\u{5e9}\u{200f}"), "{asked:?}");
+    }
+
+    /// Bug this prevents: accepting a default the server sent (an issue title with a tab in
+    /// it) returning its defanged form, `a^Ib`, as the answer, so the edit wrote the escape
+    /// back. The default is shown, defanged, only in the help line; Enter returns it as it was.
+    #[test]
+    fn accepting_a_default_returns_it_as_it_was() {
+        let original = "a\tb\u{1b}";
+        assert_eq!(answered(String::new(), Some(original)), original);
+        assert_eq!(answered("typed".to_owned(), Some(original)), "typed");
+        assert_eq!(answered(String::new(), None), "");
+        let help = help_line(Some(original), Some("the title")).unwrap();
+        assert!(help.contains("a^Ib^[") && help.contains("the title"), "{help}");
+        assert!(!help.contains('\u{1b}'), "{help:?}");
+        assert_eq!(help_line(None, None), None);
+    }
+
+    /// Bug this prevents: a picker answering with an index past its options and `choose`
+    /// returning an empty choice as if one had been made. It is an error, as the run picker's
+    /// is.
+    #[test]
+    fn an_index_past_the_options_is_an_error() {
+        let options = || vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(picked(options(), 1).unwrap(), "b");
+        let e = picked(options(), 2).unwrap_err();
+        assert!(e.to_string().contains("did not offer"), "{e}");
+    }
 
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the
     /// refusal has to name `--yes` rather than wait for a keystroke nobody will type.
@@ -1277,7 +1401,7 @@ mod tests {
             ("secret", secret(n, "q").map(drop)),
             ("secret_with_help", secret_with_help(n, "q", Some("h")).map(drop)),
             ("secret_confirmed", secret_confirmed(n, "q").map(drop)),
-            ("select", select(n, "q", &two).map(drop)),
+            ("select", select(n, "q", &[Cell::name("a"), Cell::name("b")]).map(drop)),
             ("choose", choose(true, "q", "--x", two.clone()).map(drop)),
             ("ask_yes_no", ask_yes_no(n, "q").map(drop)),
             ("confirm", confirm(YesArg::default(), Action::Question("q"))),

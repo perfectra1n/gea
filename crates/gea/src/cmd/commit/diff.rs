@@ -70,5 +70,5 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
         Dest::of(globals),
         a.allow_escape_sequences,
     );
-    emit.render_text(|w| w.write_all(&out))
+    emit.render_screened(|w| w.write_all(&out))
 }

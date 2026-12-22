@@ -22,8 +22,6 @@
 //! into scrollback is how one ends up in a screen recording — and its warning goes to stderr,
 //! never stdout, so `| gh secret set` stays a clean pipe.
 
-use std::io::Write;
-
 use clap::Args as ClapArgs;
 use gitea_core::config::{HostKey, Slot};
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -31,7 +29,7 @@ use gitea_core::web::{WebCredential, session};
 
 use crate::cmd::auth::common::{self, Setup, warn};
 use crate::cmd::auth::web_password;
-use crate::cmd::support::{self, usage};
+use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
 
 #[derive(Debug, ClapArgs)]
@@ -65,12 +63,12 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 
     // A terminal is not a destination for this. `--force` is the flag that already means
     // "yes, really write that to my terminal" everywhere else in the tool.
-    if crate::output::tty::stdout_is_terminal() && !globals.force {
+    if goes_to_a_terminal(globals) && !globals.force {
         return Err(usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set GEA_WEB_SESSION`), \
-             redirect it, or pass --force if you really want it on screen.",
-            cred.user,
+             write it to a file with --output, or pass --force if you really want it on screen.",
+            crate::output::table::defang_line(&cred.user),
             cred.remember_expires_at.strftime("%Y-%m-%d")
         )));
     }
@@ -79,14 +77,18 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     support::warn(&format!(
         "warning: this is a full-account credential for {} on {}, valid until {}. It cannot be \
          scoped like a token; prefer a dedicated account for CI.",
-        cred.user,
+        crate::output::table::defang_line(&cred.user),
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
-    let mut out = crate::output::stdout();
-    writeln!(out, "{}", cred.to_export_json()?)?;
-    out.flush()?;
-    Ok(())
+    Emit::plain(globals).secret().credential(&cred.to_export_json()?)
+}
+
+/// Whether the export would land on a terminal: the stream it really reaches, stdout's or,
+/// under a dry run's JSON report, stderr, or an `--output` that names one (`/dev/tty`, a
+/// `/dev/pts/N`), which is a screen as much as stdout is.
+fn goes_to_a_terminal(globals: &GlobalOpts) -> bool {
+    crate::output::reaches_a_terminal(&crate::output::dest_for(globals.output.as_deref()))
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
@@ -119,15 +121,11 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let cred = crate::runtime::block_on_value(session::renew(&client, cred))?;
 
     web_password::store(&mut setup, &key, &cred)?;
-    let mut out = crate::output::stdout();
-    writeln!(
-        out,
+    Emit::plain(globals).line(&format!(
         "✓ web session for {} on {key} imported; it lapses on {}",
-        cred.user,
+        crate::output::table::defang_line(&cred.user),
         cred.remember_expires_at.strftime("%Y-%m-%d")
-    )?;
-    out.flush()?;
-    Ok(())
+    ))
 }
 
 /// `--web` is required rather than defaulted, so that a future second kind cannot silently
@@ -156,4 +154,29 @@ fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)>
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
     Ok((key, login))
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    /// **Security.** Bug this prevents: `gea auth export --web --output /dev/tty` printing the
+    /// session on the screen, the one place the command refuses to put it, because only stdout
+    /// was checked. An `--output` that is a terminal counts as one; a file does not.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_that_is_a_terminal_counts_as_one() {
+        let ptmx = std::path::PathBuf::from("/dev/ptmx");
+        if !crate::output::tty::path_is_terminal(&ptmx) {
+            return; // no pseudo-terminals here
+        }
+        let to_tty = GlobalOpts { output: Some(ptmx), ..GlobalOpts::default() };
+        assert!(goes_to_a_terminal(&to_tty));
+        let dir = tempfile::tempdir().unwrap();
+        let to_file =
+            GlobalOpts { output: Some(dir.path().join("session.json")), ..GlobalOpts::default() };
+        assert!(!goes_to_a_terminal(&to_file));
+        let null = GlobalOpts { output: Some("/dev/null".into()), ..GlobalOpts::default() };
+        assert!(!goes_to_a_terminal(&null));
+    }
 }

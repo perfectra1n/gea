@@ -9,6 +9,7 @@
 //! Everything else this command does is orchestration: one API call, then up to four `git`
 //! invocations for `--source`, `--push` and `--clone`.
 
+use crate::output::table::Cell;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -32,6 +33,7 @@ use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Compare, Emit, SetEdit};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// The visibility values the interactive picker offers, in the order it offers them.
@@ -335,7 +337,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if let Some(team) = team {
         let granted = api.repo().add_team(owner, name, &team.name).await;
         steps.record(
-            format!("give team {} access", team.name),
+            format!("give team {} access", defang_line(&team.name)),
             retry.gea(
                 Command::new("raw repo add-team").operand(owner).operand(name).operand(&team.name),
             ),
@@ -544,7 +546,7 @@ pub(crate) fn visibility(rt: &Runtime, public: bool, private: bool) -> Result<bo
             support::interact::why_not_asked_rt(rt)
         )));
     }
-    let labels: Vec<String> = VISIBILITY.iter().map(|s| (*s).to_owned()).collect();
+    let labels: Vec<Cell> = VISIBILITY.iter().map(|s| Cell::prose(*s)).collect();
     Ok(support::interact::select(
         support::interact::Needed::Flag("--public or --private"),
         "Visibility",
@@ -722,6 +724,7 @@ fn after(
     if args.clone {
         let cloned = rt.git().clone_repo(&CloneSpec::new(&url).into_dir(&repo.name)).map(drop);
         steps.record(
+            // raw on purpose: the repository the user just created, by the name the user gave it
             format!("clone it into {}", repo.name),
             retry.gea(args.protocol.carried(Command::new("repo clone").operand(&repo.full_name))),
             cloned,
@@ -743,7 +746,7 @@ fn wire_source(
 ) -> Result<()> {
     wire_source_with(git, remote, url, repo, rt.remote_target(), exists)?;
     let said = if exists { "already names" } else { "added for" };
-    support::note(rt.term(), &format!("remote {remote} {said} {}", repo.full_name));
+    support::note(rt.term(), &format!("remote {remote} {said} {}", defang_line(&repo.full_name)));
     Ok(())
 }
 
@@ -793,7 +796,7 @@ fn wire_source_with(
         Some(other) => Err(usage(format!(
             "remote {remote} already exists and points at {other}, which gea cannot confirm is \
              {}; it was left alone",
-            repo.full_name
+            defang_line(&repo.full_name)
         ))),
     }
 }

@@ -57,6 +57,7 @@
 //! pattern that no check has reported yet is shown as a pending row named after the pattern, so
 //! `--required` exits 8 until it reports, exactly as the server keeps the merge button disabled.
 
+use crate::output::table::Cell;
 use std::io::Write;
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -432,10 +433,10 @@ pub fn table(status: &CombinedStatus, term: &Term) -> String {
         // Anything holding a token can post a status, so its name and URL are defanged; the
         // state cell is coloured on purpose and is a word this module chose.
         t.row([
-            defang_line(&display_name(check)),
-            support::render::state_cell(term, defang_line(&state_word(check))),
-            support::render::ago(check.updated_at.as_ref(), Blank::Empty),
-            defang_line(&check.target_url),
+            Cell::name(display_name(check)),
+            support::render::state_cell(term, state_word(check)),
+            Cell::name(support::render::ago(check.updated_at.as_ref(), Blank::Empty)),
+            Cell::name(check.target_url.clone()),
         ]);
     }
     t.render_to_string()
@@ -678,6 +679,7 @@ fn footer(status: &CombinedStatus, at: &Checked<'_>) -> String {
         Some(&at.host.to_string()),
         Some(at.slug),
     );
+    // raw on purpose: a printed command, which `ci_command` defangs
     out.push_str(&format!("next: {next}\n"));
     out
 }

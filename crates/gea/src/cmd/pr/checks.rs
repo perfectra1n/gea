@@ -4,6 +4,7 @@
 //! codes 0/1/8 — are [`crate::cmd::status_checks`], shared with `gea commit status`. This module
 //! is the pull-request glue: which commit is the pull request's head, and the `pr status` view.
 
+use crate::output::table::Cell;
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
@@ -250,25 +251,28 @@ pub async fn run_status(
         let mut view = common::detail(&found.pr, term, false);
         let mut table = Table::new(term);
         table.row([
-            "mergeable".to_owned(),
-            if found.pr.merged {
+            Cell::name("mergeable".to_owned()),
+            Cell::name(if found.pr.merged {
                 "already merged".to_owned()
             } else if found.pr.mergeable {
                 "yes".to_owned()
             } else {
                 "no (conflict or merge rule)".to_owned()
-            },
+            }),
         ]);
         table.row([
-            "checks".to_owned(),
-            match &checks {
+            Cell::name("checks".to_owned()),
+            Cell::prose(match &checks {
                 Some(s) if s.statuses.is_empty() => "none configured".to_owned(),
                 Some(s) => status_checks::summary(s),
                 None => "unknown".to_owned(),
-            },
+            }),
         ]);
-        table.row(["comments".to_owned(), found.pr.comments.to_string()]);
-        table.row(["review comments".to_owned(), found.pr.review_comments.to_string()]);
+        table.row([Cell::name("comments".to_owned()), Cell::name(found.pr.comments.to_string())]);
+        table.row([
+            Cell::name("review comments".to_owned()),
+            Cell::name(found.pr.review_comments.to_string()),
+        ]);
         view.push('\n');
         view.push_str(&table.render_to_string());
         view

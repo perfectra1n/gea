@@ -142,7 +142,8 @@ fn a_runner_is_viewed_disabled_enabled_and_deleted_by_name_at_each_scope() {
         };
         let minted = inst.gea(with(&["runner", "token"]));
         minted.assert_ok(&format!("runner token {scope:?}"));
-        let token = minted.stdout.strip_suffix('\n').expect("one trailing newline");
+        // Into a pipe, exact bytes: the token and nothing else, as every credential printer.
+        let token = minted.stdout.as_str();
         assert!(!token.is_empty() && !token.contains('\n'), "{scope:?}: {:?}", minted.stdout);
         let name = inst.unique_repo_name("scoped-runner");
         inst.redeem_runner_token(token, &name, &["ubuntu-latest"]);

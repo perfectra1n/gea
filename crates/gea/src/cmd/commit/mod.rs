@@ -15,6 +15,7 @@ pub mod status;
 pub mod target;
 pub mod view;
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::fields;
 use gitea_core::error::Result;
@@ -106,14 +107,19 @@ pub(crate) fn subject(message: &str) -> &str {
 
 /// Who wrote a commit, as a column shows it: the Gitea login when the author has an account,
 /// else the name in the commit.
-pub(crate) fn author(commit: &gitea_model::Commit) -> String {
-    commit
-        .author
-        .as_ref()
-        .map(|u| u.login.clone())
-        .filter(|l| !l.is_empty())
-        .or_else(|| commit.commit.as_ref().and_then(|c| c.author.as_ref()).map(|a| a.name.clone()))
-        .unwrap_or_default()
+pub(crate) fn author(commit: &gitea_model::Commit) -> Cell {
+    match commit.author.as_ref().map(|u| u.login.as_str()).filter(|l| !l.is_empty()) {
+        // A login is a name; a display name, when there is no account, is prose.
+        Some(login) => Cell::name(login),
+        None => Cell::prose(
+            commit
+                .commit
+                .as_ref()
+                .and_then(|c| c.author.as_ref())
+                .map(|a| a.name.clone())
+                .unwrap_or_default(),
+        ),
+    }
 }
 
 /// The `commit list` table, shared with `commit compare`: `SHA SUBJECT AUTHOR DATE`, every cell
@@ -122,12 +128,14 @@ pub(crate) fn table(table: &mut crate::output::Table, commits: &[gitea_model::Co
     use crate::cmd::support::render::{Blank, ago};
     table.headers(["SHA", "SUBJECT", "AUTHOR", "DATE"]);
     for c in commits {
-        table.text_row([
-            gitea_core::types::sha::abbreviate(&c.sha, gitea_core::types::CommitSha::SHORT)
-                .to_owned(),
-            subject(c.commit.as_ref().map_or("", |rc| rc.message.as_str())).to_owned(),
+        table.row([
+            Cell::name(gitea_core::types::sha::abbreviate(
+                &c.sha,
+                gitea_core::types::CommitSha::SHORT,
+            )),
+            Cell::prose(subject(c.commit.as_ref().map_or("", |rc| rc.message.as_str()))),
             author(c),
-            ago(c.created.as_ref(), Blank::Empty),
+            Cell::name(ago(c.created.as_ref(), Blank::Empty)),
         ]);
     }
 }

@@ -338,7 +338,9 @@ const STAT_BAR: usize = 40;
 pub fn summarise(files: &[FileDiff<'_>], how: Summary, term: &Term, allow_escapes: bool) -> String {
     let path = |p: &str| sanitize_line(p, allow_escapes);
     match how {
-        Summary::Diff => sanitize(&files.iter().map(|f| f.text).collect::<String>(), allow_escapes),
+        Summary::Diff => {
+            sanitize_for(&files.iter().map(|f| f.text).collect::<String>(), term, allow_escapes)
+        }
         Summary::NameOnly => files.iter().map(|f| format!("{}\n", path(&f.new_path))).collect(),
         Summary::NameStatus => files.iter().map(|f| name_status(f, &path)).collect(),
         Summary::Stat => stat(files, term, allow_escapes),
@@ -436,7 +438,7 @@ fn totals(files: &[FileDiff<'_>]) -> String {
 /// In that order, deliberately: colourising first and sanitising afterwards would mangle the SGR
 /// codes we had just added.
 pub fn render(diff: &str, term: &Term, allow_escapes: bool) -> String {
-    let safe = sanitize(diff, allow_escapes);
+    let safe = sanitize_for(diff, term, allow_escapes);
     if !term.color {
         return safe;
     }
@@ -558,12 +560,16 @@ pub fn for_output<'a>(
     match (kind, dest) {
         (DiffKind::Patch, Dest::File) => Cow::Borrowed(body),
         (DiffKind::Patch, Dest::Pipe | Dest::Terminal) if allow_escapes => Cow::Borrowed(body),
-        // Read by a program: defanged, but never coloured, whatever colour was forced.
+        // Read by a program: defanged, but never coloured, whatever colour was forced, and
+        // drawn as for a pipe, which keeps every carriage return.
         (DiffKind::Diff, Dest::File) | (DiffKind::Patch, Dest::Pipe) => {
-            filtered(&Term { color: false, ..*term })
+            filtered(&Term { color: false, tty: false, ..*term })
         }
-        (DiffKind::Patch, Dest::Terminal) | (DiffKind::Diff, Dest::Terminal | Dest::Pipe) => {
-            filtered(term)
+        (DiffKind::Diff, Dest::Pipe) => filtered(&Term { tty: false, ..*term }),
+        // A terminal, drawn for as one: `term` is the console, which may be a pipe when the
+        // terminal is `--output`'s (`--output /dev/tty | …`).
+        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal) => {
+            filtered(&Term { tty: true, ..*term })
         }
     }
 }
@@ -572,6 +578,17 @@ pub fn for_output<'a>(
 /// `--allow-escape-sequences`): [`crate::output::table::defang_block`], which says what survives.
 pub fn sanitize(text: &str, allow: bool) -> String {
     if allow { text.to_owned() } else { crate::output::table::defang_block(text) }
+}
+
+/// [`sanitize`] for a diff drawn for `term`: on a terminal a lone `\r` is shown as `^M`, since
+/// it would overwrite the line it ends; anything else (a pipe, a file) keeps it, because a lone
+/// `\r` is content `git apply` must see ([`crate::output::table::defang_block_for_pipe`]).
+pub fn sanitize_for(text: &str, term: &Term, allow: bool) -> String {
+    match (allow, term.tty) {
+        (true, _) => text.to_owned(),
+        (false, true) => crate::output::table::defang_block(text),
+        (false, false) => crate::output::table::defang_block_for_pipe(text),
+    }
 }
 
 /// [`sanitize`] for a value printed as one line (a file name, a path): `\t`, `\n` and `\r` become
@@ -749,6 +766,21 @@ mod tests {
         let piped = String::from_utf8(piped.into_owned()).expect("shown text is UTF-8");
         assert!(!piped.contains('\x1b') && !piped.contains('\x07'), "{piped:?}");
         assert!(piped.contains("^[") && piped.contains("owned"), "{piped:?}");
+    }
+
+    /// **Security.** Bug this prevents: `gea pr diff 5 --output /dev/tty | …` (stdout piped,
+    /// `--output` a terminal) drawing the diff for the piped console, which keeps a lone `\r`,
+    /// so a contributor's carriage return overwrote a line on the terminal it reached. A
+    /// terminal destination is drawn for as one, whatever the console is.
+    #[test]
+    fn a_terminal_output_is_drawn_for_as_a_terminal() {
+        let how = DiffFilterArgs::default();
+        for kind in [DiffKind::Diff, DiffKind::Patch] {
+            let out =
+                for_output(b"+fake\rreal\n", &how, &Term::piped(), kind, Dest::Terminal, false);
+            let out = String::from_utf8(out.into_owned()).unwrap();
+            assert!(out.contains("^M") && !out.contains('\r'), "{out:?}");
+        }
     }
 
     /// Bug this prevents: colour forced into a pipe (`--color always`, `CLICOLOR_FORCE=1`)

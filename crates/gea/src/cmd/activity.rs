@@ -229,11 +229,18 @@ pub(crate) mod feed {
             t.headers(["WHEN", "WHO", "WHAT", "REPOSITORY", "DETAIL"]);
             for a in &fetched.items {
                 t.row([
-                    support::render::ago(a.created.as_ref(), Blank::Empty),
-                    a.act_user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                    phrase(&a.op_type).into_owned(),
-                    a.repo.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                    detail(a),
+                    crate::output::table::Cell::name(support::render::ago(
+                        a.created.as_ref(),
+                        Blank::Empty,
+                    )),
+                    crate::output::table::Cell::name(
+                        a.act_user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                    ),
+                    crate::output::table::Cell::name(phrase(&a.op_type).into_owned()),
+                    crate::output::table::Cell::name(
+                        a.repo.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
+                    ),
+                    crate::output::table::Cell::prose(detail(a)),
                 ]);
             }
         })
@@ -335,7 +342,9 @@ pub(crate) mod feed {
 
     /// The rest of the line: `#12 Crash on start`, `2 commits to main: Fix x`, `v1.2 (v1.2)`.
     pub fn detail(a: &Activity) -> String {
-        let reference = short_ref(&a.ref_name);
+        // A ref is a name inside a prose cell: defanged as a name before the detail is built, so
+        // an invisible character in it is shown, not kept.
+        let reference = &crate::output::table::defang_line(short_ref(&a.ref_name));
         match content(&a.op_type) {
             Content::Push => push_detail(&a.content, reference),
             Content::Ref => reference.to_owned(),
@@ -574,6 +583,23 @@ pub(crate) mod feed {
             assert_eq!(detail(&activity("publish_release", "Version 1.2", "")), "Version 1.2");
             assert_eq!(detail(&activity("publish_release", "", "")), "");
             assert_eq!(detail(&activity("delete_branch", "", "refs/heads/topic")), "topic");
+        }
+
+        #[test]
+        fn a_ref_in_a_detail_is_defanged_as_a_name() {
+            // Bug this prevents: a branch named in the prose detail of an activity row keeping
+            // a zero-width space, so `main\u{200b}` read as `main`.
+            let a: Activity = serde_json::from_value(serde_json::json!({
+                "op_type": "delete_branch", "ref_name": "refs/heads/main\u{200b}", "content": "",
+            }))
+            .unwrap();
+            assert_eq!(detail(&a), "main\\u{200b}");
+            let pushed: Activity = serde_json::from_value(serde_json::json!({
+                "op_type": "commit_repo", "ref_name": "refs/heads/main\u{200b}",
+                "content": r#"{"Len":1,"Commits":[{"Message":"Fix it"}]}"#,
+            }))
+            .unwrap();
+            assert_eq!(detail(&pushed), "1 commit to main\\u{200b}: Fix it");
         }
 
         #[test]

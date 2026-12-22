@@ -28,6 +28,7 @@
 //! `doer`/`recipient` pair out of it. Reporting "no transfer pending" from a successful read is
 //! deliberate — a missing `repo_transfer` is an answer, not a 404.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::gitea_model::{Repository, TransferRepoOption};
 use gitea_core::error::Result;
@@ -37,6 +38,7 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 const OP_REPO: &str = "repoGet";
@@ -140,7 +142,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     support::Action::Fragment(&format!("accept ownership of {slug}")),
                 )?;
                 let repo = api.repo().accept_repo_transfer(&slug.owner, &slug.name).await?;
-                emit.done(&format!("accepted transfer of {slug} to {}", repo.full_name));
+                emit.done(&format!(
+                    "accepted transfer of {slug} to {}",
+                    defang_line(&repo.full_name)
+                ));
                 emit.one(&repo, |t| detail(t, &repo, &slug))
             }
 
@@ -167,33 +172,35 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
 /// The two-sided view: who is offering, who is being offered to, and what is still needed.
 fn detail(table: &mut Table, repo: &Repository, slug: &RepoSlug) {
-    table.row(["repository".to_owned(), repo.full_name.clone()]);
+    table.row([Cell::name("repository".to_owned()), Cell::name(repo.full_name.clone())]);
     match &repo.repo_transfer {
         None => {
-            table.row(["transfer".to_owned(), "none pending".to_owned()]);
+            table.row([Cell::name("transfer".to_owned()), Cell::name("none pending".to_owned())]);
         }
         Some(t) => {
-            table.row(["transfer".to_owned(), "pending".to_owned()]);
+            table.row([Cell::name("transfer".to_owned()), Cell::name("pending".to_owned())]);
             table.row([
-                "offered by".to_owned(),
-                t.doer.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                Cell::name("offered by".to_owned()),
+                Cell::name(t.doer.as_ref().map(|u| u.login.clone()).unwrap_or_default()),
             ]);
             table.row([
-                "offered to".to_owned(),
-                t.recipient.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                Cell::name("offered to".to_owned()),
+                Cell::name(t.recipient.as_ref().map(|u| u.login.clone()).unwrap_or_default()),
             ]);
             if !t.teams.is_empty() {
                 table.row([
-                    "teams".to_owned(),
-                    t.teams.iter().map(|team| team.name.clone()).collect::<Vec<_>>().join(", "),
+                    Cell::name("teams".to_owned()),
+                    Cell::name(
+                        t.teams.iter().map(|team| team.name.clone()).collect::<Vec<_>>().join(", "),
+                    ),
                 ]);
             }
             table.row([
-                "next step".to_owned(),
-                format!(
+                Cell::name("next step".to_owned()),
+                Cell::name(format!(
                     "the recipient runs `gea transfer accept -R {slug}` (or `reject`) with \
                      their own token"
-                ),
+                )),
             ]);
         }
     }

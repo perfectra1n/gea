@@ -47,6 +47,7 @@ use crate::cmd::support;
 use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Window};
 use crate::global::GlobalOpts;
+use crate::output::table::Cell;
 use crate::output::{Table, Term, project::FieldKind, project::FieldSpec};
 use crate::runtime::Runtime;
 
@@ -472,7 +473,7 @@ fn is_excluded(full_name: Option<&str>, excluded: &[RepoSlug]) -> bool {
 
 fn write_human(board: &Dashboard, term: &Term, out: &mut dyn Write) -> std::io::Result<()> {
     let mut first = true;
-    let mut section = |title: &str, rows: Vec<Vec<String>>| -> std::io::Result<()> {
+    let mut section = |title: &str, rows: Vec<Vec<Cell>>| -> std::io::Result<()> {
         // A section with nothing in it is still printed, with a dash. Omitting it would make the
         // layout jump around between runs, and "no review requests" is information.
         if !first {
@@ -517,41 +518,43 @@ fn write_human(board: &Dashboard, term: &Term, out: &mut dyn Write) -> std::io::
 /// The repository is part of the *first* column rather than a column of its own because the whole
 /// point of this command is that rows come from different repositories, and a reader scanning it
 /// needs `owner/repo#42` as one token they can paste into `gea issue view`.
-fn issue_row(issue: &Issue) -> Vec<String> {
+fn issue_row(issue: &Issue) -> Vec<Cell> {
     let repo = issue.repository.as_ref().map_or("", |r| r.full_name.as_str());
     vec![
-        format!("{repo}#{}", issue.number),
-        issue.title.clone(),
-        render::ago(issue.updated_at.as_ref(), Blank::Empty),
+        // raw on purpose: a table cell, which `Table::row` defangs
+        Cell::name(format!("{repo}#{}", issue.number)),
+        Cell::prose(issue.title.as_str()),
+        Cell::name(render::ago(issue.updated_at.as_ref(), Blank::Empty)),
     ]
 }
 
 /// A notification thread. The subject's *type* is shown next to the repository because `issue` and
 /// `pull` are what tell a reader which command to reach for next.
-fn activity_row(thread: &NotificationThread) -> Vec<String> {
+fn activity_row(thread: &NotificationThread) -> Vec<Cell> {
     let repo = thread.repository.as_ref().map_or("", |r| r.full_name.as_str());
     let (kind, title) =
         thread.subject.as_ref().map_or(("", ""), |s| (s.r#type.as_str(), s.title.as_str()));
     vec![
-        match (repo.is_empty(), kind.is_empty()) {
+        Cell::name(match (repo.is_empty(), kind.is_empty()) {
             (true, _) => kind.to_owned(),
             (false, true) => repo.to_owned(),
+            // raw on purpose: a table cell, which `Table::row` defangs
             (false, false) => format!("{repo} ({kind})"),
-        },
-        title.to_owned(),
-        render::ago(thread.updated_at.as_ref(), Blank::Empty),
+        }),
+        Cell::prose(title),
+        Cell::name(render::ago(thread.updated_at.as_ref(), Blank::Empty)),
     ]
 }
 
 /// A failing run: its id, how it ended, the workflow file, the branch, its title, and when.
-fn run_row(run: &ActionWorkflowRun, term: &Term) -> Vec<String> {
+fn run_row(run: &ActionWorkflowRun, term: &Term) -> Vec<Cell> {
     vec![
-        run.id.to_string(),
+        Cell::name(run.id.to_string()),
         render::state_cell(term, outcome(&run.status, &run.conclusion)),
-        workflow_file(&run.path).to_owned(),
-        run_ref(run).to_owned(),
-        run.display_title.clone(),
-        render::ago(run.started_at.as_ref().or(run.created_at.as_ref()), Blank::Empty),
+        Cell::name(workflow_file(&run.path)),
+        Cell::name(run_ref(run)),
+        Cell::prose(run.display_title.as_str()),
+        Cell::name(render::ago(run.started_at.as_ref().or(run.created_at.as_ref()), Blank::Empty)),
     ]
 }
 
@@ -737,7 +740,7 @@ mod tests {
     #[test]
     fn rows_name_their_repository_and_subject_kind() {
         let row = issue_row(&issue("them/proj", 42, ""));
-        assert_eq!((row[0].as_str(), row[1].as_str()), ("them/proj#42", "t"));
+        assert_eq!((row[0].raw_unsafe(), row[1].raw_unsafe()), ("them/proj#42", "t"));
         let thread =
             |v: Value| -> NotificationThread { serde_json::from_value(v).expect("a thread") };
         let row = activity_row(&thread(json!({
@@ -745,9 +748,16 @@ mod tests {
             "repository": { "id": 1, "full_name": "them/proj" },
             "subject": { "type": "Pull", "title": "needs your review" },
         })));
-        assert_eq!((row[0].as_str(), row[1].as_str()), ("them/proj (Pull)", "needs your review"));
+        assert_eq!(
+            (row[0].raw_unsafe(), row[1].raw_unsafe()),
+            ("them/proj (Pull)", "needs your review")
+        );
         let row = activity_row(&thread(json!({ "id": 2, "subject": { "type": "Issue" } })));
-        assert_eq!(row[0], "Issue", "a thread with no repository still names its kind");
+        assert_eq!(
+            row[0].raw_unsafe(),
+            "Issue",
+            "a thread with no repository still names its kind"
+        );
     }
 
     /// "Failing" means what is failing now: a workflow fixed by a later run on the same branch

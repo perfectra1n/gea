@@ -34,6 +34,7 @@ use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::defang_line;
 
 /// Everything `login::run` has already worked out.
 pub struct Ctx<'a> {
@@ -149,7 +150,8 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         }
 
         let mut out = Emit::plain(ctx.globals);
-        out.line(&format!("Logged in to {} as {}", ctx.key, me.login))?;
+        out.line(&format!("Logged in to {} as {}", ctx.key, defang_line(&me.login)))?;
+        // raw on purpose: where gea stored the credential, a store gea chose
         out.line(&format!("OAuth session stored in {}", common::stored_in(&source)))
     })
 }

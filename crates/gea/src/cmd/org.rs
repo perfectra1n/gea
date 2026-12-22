@@ -23,6 +23,7 @@
 //! Nothing here resolves a repository, so `gea org list` works anywhere — which is required by
 //! `docs/porcelain-conventions.md` and asserted by a test in `tests/porcelain.rs`.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
@@ -271,11 +272,11 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&orgs)?, orgs.len(), Shown::truncated("organizations"), |t| {
         t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
         for o in &orgs {
-            t.text_row([
-                o.username.clone(),
-                o.full_name.clone(),
-                o.visibility.to_string(),
-                o.description.clone(),
+            t.row([
+                Cell::name(o.username.as_str()),
+                Cell::prose(o.full_name.as_str()),
+                Cell::name(o.visibility.to_string()),
+                Cell::prose(o.description.as_str()),
             ]);
         }
     })
@@ -290,14 +291,14 @@ fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
     emit.detail(
         support::to_value(&org)?,
         vec![
-            ("name".to_owned(), defang_line(&org.username)),
-            ("full name".to_owned(), defang_line(&org.full_name)),
-            ("description".to_owned(), defang_line(&org.description)),
-            ("visibility".to_owned(), org.visibility.to_string()),
-            ("website".to_owned(), defang_line(&org.website)),
-            ("location".to_owned(), defang_line(&org.location)),
-            ("email".to_owned(), defang_line(&org.email)),
-            ("id".to_owned(), org.id.to_string()),
+            ("name".to_owned(), Cell::name(org.username.to_string())),
+            ("full name".to_owned(), Cell::prose(org.full_name.to_string())),
+            ("description".to_owned(), Cell::prose(org.description.to_string())),
+            ("visibility".to_owned(), Cell::name(org.visibility.to_string())),
+            ("website".to_owned(), Cell::name(org.website.to_string())),
+            ("location".to_owned(), Cell::prose(org.location.to_string())),
+            ("email".to_owned(), Cell::name(org.email.to_string())),
+            ("id".to_owned(), Cell::name(org.id.to_string())),
         ],
     )
 }
@@ -394,11 +395,11 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN"]);
         for u in &members {
-            t.text_row([
-                u.login.clone(),
-                u.full_name.clone(),
-                u.email.clone(),
-                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
+            t.row([
+                Cell::name(u.login.as_str()),
+                Cell::prose(u.full_name.as_str()),
+                Cell::name(u.email.as_str()),
+                Cell::name(support::render::yes_no(u.is_admin, YesNo::YesBlank)),
             ]);
         }
     })
@@ -423,7 +424,10 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
     let team = support::resolve::team(api, &args.org, team_name).await?;
     let user = args.user.resolve(api).await?;
     api.org().add_team_member(team.id.get(), &user).await?;
-    support::note(rt.term(), &format!("added {user} to the team {} in {}", team.name, args.org));
+    support::note(
+        rt.term(),
+        &format!("added {user} to the team {} in {}", defang_line(&team.name), args.org),
+    );
     Ok(())
 }
 
@@ -849,11 +853,11 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
                             for o in &orgs {
-                                t.text_row([
-                                    o.username.clone(),
-                                    o.full_name.clone(),
-                                    o.visibility.to_string(),
-                                    o.description.clone(),
+                                t.row([
+                                    Cell::name(o.username.as_str()),
+                                    Cell::prose(o.full_name.as_str()),
+                                    Cell::name(o.visibility.to_string()),
+                                    Cell::prose(o.description.as_str()),
                                 ]);
                             }
                         },

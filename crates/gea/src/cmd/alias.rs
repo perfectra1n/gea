@@ -21,6 +21,7 @@
 //!   `gea pr checkout 42 --force`, and `gea co` fails naming how many arguments `co` needs
 //!   rather than sending a request with a literal `$1` in the path.
 
+use crate::output::table::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
@@ -167,7 +168,9 @@ fn set(args: &SetArgs) -> Result<()> {
         config.save()?;
     }
     let note = match outcome {
+        // raw on purpose: the alias name the user typed
         Set::Replaced { old } => format!("{name} was {old:?}, now {expansion:?}"),
+        // raw on purpose: the alias name the user typed
         Set::Added | Set::Unchanged => format!("{name} expands to {expansion:?}"),
     };
     support::note(&Term::detect(), &note);
@@ -310,7 +313,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     emit.value(payload, |table| {
         table.headers(["NAME", "EXPANSION"]);
         for (name, expansion) in &aliases {
-            table.row([name.as_str(), expansion.as_str()]);
+            table.row([Cell::name(name.as_str()), Cell::name(expansion.as_str())]);
         }
     })
 }

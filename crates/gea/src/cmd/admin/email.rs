@@ -9,6 +9,7 @@
 //! That is the same command with the argument left off rather than a second verb, because "list
 //! them all" and "find one" differ only in whether you know what you are looking for.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
@@ -70,10 +71,10 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
         table.headers(["EMAIL", "ACCOUNT", "PRIMARY", "VERIFIED"]);
         for e in &emails {
             table.row([
-                e.email.clone(),
-                e.username.clone(),
-                e.primary.to_string(),
-                e.verified.to_string(),
+                Cell::name(e.email.clone()),
+                Cell::name(e.username.clone()),
+                Cell::name(e.primary.to_string()),
+                Cell::name(e.verified.to_string()),
             ]);
         }
     })

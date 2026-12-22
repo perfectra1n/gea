@@ -204,7 +204,8 @@ pub enum Walked {
 /// `fetch(page)` reads one page and answers its items and `total_count`; the page size is the
 /// caller's, on its query. Each page's items go to `visit`, whose `Break` ends the walk (a match
 /// found, a page past what can match). Otherwise the walk ends on an empty page or once
-/// `total_count` items were seen, and after `max_pages` pages when that is given.
+/// `total_count` items were seen, and after `max_pages` pages when that is given (one page more
+/// when the last of them was short, as the shared paginator allows).
 pub async fn envelope<T>(
     max_pages: Option<i32>,
     mut fetch: impl AsyncFnMut(i32) -> Result<(Vec<T>, i64)>,
@@ -212,12 +213,20 @@ pub async fn envelope<T>(
 ) -> Result<Walked> {
     let mut seen: i64 = 0;
     let mut page: i32 = 1;
+    // The most items a page held, and whether the last page held fewer: the paginator's rule
+    // (f), which reads one page past the cap after a short page, so the empty page that
+    // confirms it was the last can end the walk.
+    let mut largest = 0;
+    let mut last_short = false;
     loop {
-        if max_pages.is_some_and(|max| page > max) {
+        let grace = last_short && max_pages.is_some_and(|max| page == max.saturating_add(1));
+        if max_pages.is_some_and(|max| page > max) && !grace {
             return Ok(Walked::Capped);
         }
         let (items, total) = fetch(page).await?;
         let got = items.len();
+        last_short = got < largest;
+        largest = largest.max(got);
         seen = seen.saturating_add(i64::try_from(got).unwrap_or(i64::MAX));
         if visit(items).is_break() {
             return Ok(Walked::Stopped);
@@ -647,6 +656,21 @@ mod tests {
         .await
         .unwrap();
         (walked, asked)
+    }
+
+    /// Bug this prevents: a walk whose short last page is its `max_pages`-th (no total to end
+    /// it) reported as capped before the empty page that confirms the end could be read, as the
+    /// shared paginator's rule (f) already allows (`wiki revisions` walks this way). One page
+    /// more after a short one; a full page at the cap, or anything past that page, is capped.
+    #[tokio::test]
+    async fn an_envelope_reads_one_page_past_the_cap_after_a_short_one() {
+        let all = |_: Vec<u32>| ControlFlow::Continue(());
+        let short_last = walk(&[&[1, 2], &[3, 4], &[5]], i64::MAX, Some(3), all).await;
+        assert_eq!(short_last, (Walked::Ended, vec![1, 2, 3, 4]));
+        let full = walk(&[&[1, 2], &[3, 4], &[5, 6]], i64::MAX, Some(3), all).await;
+        assert_eq!(full, (Walked::Capped, vec![1, 2, 3]));
+        let on_and_on = walk(&[&[1, 2], &[3, 4], &[5], &[6]], i64::MAX, Some(3), all).await;
+        assert_eq!(on_and_on, (Walked::Capped, vec![1, 2, 3, 4]));
     }
 
     #[tokio::test]

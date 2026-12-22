@@ -20,14 +20,15 @@
 //! # The `sha1` is shown once, and only once
 //!
 //! Gitea returns the token's plaintext exactly once, in the creation response; there is no route
-//! that can ever show it again. So `token create` prints it as its *result* on stdout (which is
-//! what makes `TOKEN=$(gea user token create ci --jq .sha1)` work) and says on stderr that this
-//! was the only chance. It is never written to a log, a config file, or a keyring by this command:
+//! that can ever show it again. So `token create` prints it as its *result* on stdout, the token
+//! alone (exact bytes into a pipe, so `TOKEN=$(gea user token create ci)` works, as does
+//! `--jq .sha1`), and says on stderr that this was the only chance, with its name, id and scopes. It is never written to a log, a config file, or a keyring by this command:
 //! storing it is `gea auth login`'s job, and doing it in two places would mean two places to leak
 //! from.
 
 mod keys;
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::{ErrorKind, Result};
@@ -43,7 +44,7 @@ use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -231,6 +232,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    // `token create` prints the token's value: `--output`'s file keeps it from other users.
+    let creates_token = matches!(args.command, Cmd::Token(TokenCmd::Create(_)));
+    let emit = if creates_token { emit.secret() } else { emit };
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {
@@ -311,24 +315,30 @@ async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
     emit.detail(
         support::to_value(&user)?,
         vec![
-            ("login".to_owned(), user.login.clone()),
-            ("name".to_owned(), user.full_name.clone()),
-            ("id".to_owned(), user.id.to_string()),
-            ("email".to_owned(), user.email.clone()),
-            ("bio".to_owned(), user.description.clone()),
-            ("location".to_owned(), user.location.clone()),
-            ("website".to_owned(), user.website.clone()),
-            ("followers".to_owned(), user.followers_count.to_string()),
-            ("following".to_owned(), user.following_count.to_string()),
-            ("starred".to_owned(), user.starred_repos_count.to_string()),
+            ("login".to_owned(), Cell::name(user.login.clone())),
+            ("name".to_owned(), Cell::prose(user.full_name.clone())),
+            ("id".to_owned(), Cell::name(user.id.to_string())),
+            ("email".to_owned(), Cell::name(user.email.clone())),
+            ("bio".to_owned(), Cell::prose(user.description.clone())),
+            ("location".to_owned(), Cell::prose(user.location.clone())),
+            ("website".to_owned(), Cell::name(user.website.clone())),
+            ("followers".to_owned(), Cell::name(user.followers_count.to_string())),
+            ("following".to_owned(), Cell::name(user.following_count.to_string())),
+            ("starred".to_owned(), Cell::name(user.starred_repos_count.to_string())),
             (
                 "admin".to_owned(),
-                support::render::yes_no(user.is_admin, YesNo::YesBlank).to_owned(),
+                Cell::name(support::render::yes_no(user.is_admin, YesNo::YesBlank)),
             ),
-            ("visibility".to_owned(), user.visibility.to_string()),
-            ("created".to_owned(), support::render::ago(user.created.as_ref(), Blank::Empty)),
-            ("last login".to_owned(), support::render::ago(user.last_login.as_ref(), Blank::Empty)),
-            ("url".to_owned(), user.html_url.clone()),
+            ("visibility".to_owned(), Cell::name(user.visibility.to_string())),
+            (
+                "created".to_owned(),
+                Cell::name(support::render::ago(user.created.as_ref(), Blank::Empty)),
+            ),
+            (
+                "last login".to_owned(),
+                Cell::name(support::render::ago(user.last_login.as_ref(), Blank::Empty)),
+            ),
+            ("url".to_owned(), Cell::name(user.html_url.clone())),
         ],
     )
 }
@@ -349,11 +359,11 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN", "CREATED"]);
         for u in &users {
             t.row([
-                u.login.clone(),
-                u.full_name.clone(),
-                u.email.clone(),
-                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
-                support::render::ago(u.created.as_ref(), Blank::Empty),
+                Cell::name(u.login.clone()),
+                Cell::prose(u.full_name.clone()),
+                Cell::name(u.email.clone()),
+                Cell::name(support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned()),
+                Cell::name(support::render::ago(u.created.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -390,12 +400,12 @@ async fn ssh_list(
 pub(crate) fn ssh_key_table(t: &mut crate::output::Table, keys: &[PublicKey]) {
     t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
     for k in keys {
-        t.text_row([
-            k.id.to_string(),
-            k.title.clone(),
-            key_type(&k.key),
-            k.fingerprint.clone(),
-            support::render::ago(k.created_at.as_ref(), Blank::Empty),
+        t.row([
+            Cell::name(k.id.to_string()),
+            Cell::prose(k.title.as_str()),
+            Cell::name(key_type(&k.key)),
+            Cell::name(k.fingerprint.as_str()),
+            Cell::name(support::render::ago(k.created_at.as_ref(), Blank::Empty)),
         ]);
     }
 }
@@ -406,14 +416,14 @@ async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) ->
     let created = api.user().current_post_key(&key).await?;
     support::note(
         rt.term(),
-        &format!("added SSH key {} ({})", created.id, defang_line(&created.title)),
+        &format!("added SSH key {} ({})", created.id, defang_prose_line(&created.title)),
     );
     emit.detail(
         support::to_value(&created)?,
         vec![
-            ("id".to_owned(), created.id.to_string()),
-            ("title".to_owned(), defang_line(&created.title)),
-            ("fingerprint".to_owned(), defang_line(&created.fingerprint)),
+            ("id".to_owned(), Cell::name(created.id.to_string())),
+            ("title".to_owned(), Cell::prose(created.title.to_string())),
+            ("fingerprint".to_owned(), Cell::name(created.fingerprint.to_string())),
         ],
     )
 }
@@ -499,12 +509,12 @@ async fn gpg_list(
         t.headers(["ID", "KEY ID", "EMAILS", "CAN SIGN", "VERIFIED", "EXPIRES"]);
         for k in &keys {
             t.row([
-                k.id.to_string(),
-                k.key_id.clone(),
-                k.emails.iter().map(|e| e.email.clone()).collect::<Vec<_>>().join(", "),
-                support::render::yes_no(k.can_sign, YesNo::YesBlank).to_owned(),
-                support::render::yes_no(k.verified, YesNo::YesBlank).to_owned(),
-                support::render::ago(k.expires_at.as_ref(), Blank::Empty),
+                Cell::name(k.id.to_string()),
+                Cell::name(k.key_id.clone()),
+                Cell::name(k.emails.iter().map(|e| e.email.clone()).collect::<Vec<_>>().join(", ")),
+                Cell::name(support::render::yes_no(k.can_sign, YesNo::YesBlank).to_owned()),
+                Cell::name(support::render::yes_no(k.verified, YesNo::YesBlank).to_owned()),
+                Cell::name(support::render::ago(k.expires_at.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -543,11 +553,11 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
     emit.detail(
         support::to_value(&created)?,
         vec![
-            ("id".to_owned(), created.id.to_string()),
-            ("key id".to_owned(), defang_line(&created.key_id)),
+            ("id".to_owned(), Cell::name(created.id.to_string())),
+            ("key id".to_owned(), Cell::name(created.key_id.to_string())),
             (
                 "verified".to_owned(),
-                support::render::yes_no(created.verified, YesNo::YesBlank).to_owned(),
+                Cell::name(support::render::yes_no(created.verified, YesNo::YesBlank)),
             ),
         ],
     )
@@ -594,13 +604,13 @@ async fn token_list(
         t.headers(["ID", "NAME", "SCOPES", "LAST EIGHT", "CREATED"]);
         for tok in &tokens {
             t.row([
-                tok.id.to_string(),
-                tok.name.clone(),
-                tok.scopes.join(", "),
+                Cell::name(tok.id.to_string()),
+                Cell::name(tok.name.clone()),
+                Cell::name(tok.scopes.join(", ")),
                 // The last eight characters are all Gitea keeps of the value, and they are what
                 // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
-                tok.token_last_eight.clone(),
-                support::render::ago(tok.created_at.as_ref(), Blank::Empty),
+                Cell::name(tok.token_last_eight.clone()),
+                Cell::name(support::render::ago(tok.created_at.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -633,25 +643,43 @@ async fn token_create(
 
     let basic = basic_client(rt, globals, &username, Then::Write)?;
     let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.as_str())).collect();
+    // The token exists once it is minted, and is shown only now: its destination first.
+    emit.open_now()?;
     let created = mint::mint(&basic, &username, &args.name, &scopes).await?;
 
-    // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
-    support::note(rt.term(), "save this token now; Gitea will not show it again");
+    announce(&created, emit.machine());
+    print_created(emit, &created)
+}
+
+/// What is said beside the token, on stderr whenever that is a terminal ([`support::aside`]),
+/// so `TOKEN=$(gea user token create ci)` still tells the person it is the only chance to see
+/// it: that, a missing scope, and (unless `machine`, whose record carries them) the token's
+/// name, id and scopes.
+fn announce(created: &AccessToken, machine: bool) {
+    support::aside("save this token now; Gitea will not show it again");
     if created.scopes.is_empty() {
-        support::note(
-            rt.term(),
+        support::aside(
             "note: no --scope was specified. Token access is limited, and scopes cannot be changed later.",
         );
     }
-    emit.detail(
-        support::to_value(&created)?,
-        vec![
-            ("name".to_owned(), created.name.clone()),
-            ("id".to_owned(), created.id.to_string()),
-            ("scopes".to_owned(), created.scopes.join(", ")),
-            ("token".to_owned(), created.sha1.clone()),
-        ],
-    )
+    if !machine {
+        support::aside(&format!(
+            "created token {} (id {}) with scopes {}",
+            crate::output::table::defang_line(&created.name),
+            created.id,
+            crate::output::table::defang_line(&support::render::dash(&created.scopes.join(", "))),
+        ));
+    }
+}
+
+/// The created token as the command's output: with `--json`, `--jq` or `--template` the whole
+/// record; otherwise the token alone, through the one credential printer (exact bytes into a
+/// pipe or `--output`, a line on a terminal), as `auth token` and `runner token` print theirs.
+fn print_created(emit: &mut Emit, created: &AccessToken) -> Result<()> {
+    if emit.machine() {
+        return emit.detail_names(support::to_value(created)?, vec![]);
+    }
+    emit.credential(&created.sha1)
 }
 
 async fn token_delete(
@@ -763,10 +791,10 @@ async fn stars(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &StarsArg
             t.headers(["REPOSITORY", "STARS", "DESCRIPTION", "UPDATED"]);
             for r in &repos {
                 t.row([
-                    r.full_name.clone(),
-                    r.stars_count.to_string(),
-                    r.description.clone(),
-                    support::render::ago(r.updated_at.as_ref(), Blank::Empty),
+                    Cell::name(r.full_name.clone()),
+                    Cell::name(r.stars_count.to_string()),
+                    Cell::prose(r.description.clone()),
+                    Cell::name(support::render::ago(r.updated_at.as_ref(), Blank::Empty)),
                 ]);
             }
         },
@@ -917,7 +945,9 @@ mod tests {
 
     /// `token create` prints the value once and says so. Bug this prevents: the `sha1` being
     /// dropped from the output (Gitea can never show it again), or being written to stderr where
-    /// `$(…)` cannot capture it.
+    /// `$(…)` cannot capture it; and, into a pipe or `--output`, a `name<TAB>…` table instead of
+    /// the token, so `TOKEN=$(gea user token create ci)` held four rows. The token is the
+    /// output, through the one credential printer, exact bytes into a pipe.
     #[tokio::test]
     async fn a_created_token_reports_its_value_on_stdout() {
         let created = AccessToken {
@@ -932,25 +962,36 @@ mod tests {
             &GlobalOpts::default(),
             FieldTable::Op("userCreateToken"),
             &Term::piped(),
-            |e| {
-                e.detail(
-                    serde_json::to_value(&created).unwrap(),
-                    vec![
-                        ("name".to_owned(), created.name.clone()),
-                        ("token".to_owned(), created.sha1.clone()),
-                    ],
-                )
-            },
+            |e| print_created(e, &created),
         );
-        assert!(out.contains("0123456789abcdef"), "{out}");
+        assert_eq!(out, "0123456789abcdef");
+        let out = crate::cmd::support::testing::emitted(
+            &GlobalOpts::default(),
+            FieldTable::Op("userCreateToken"),
+            &crate::cmd::support::testing::plain_tty(),
+            |e| print_created(e, &created),
+        );
+        assert_eq!(out, "0123456789abcdef\n");
         // And `--jq .sha1` is the scriptable form, which requires the field to survive projection.
         let out = crate::cmd::support::testing::emitted(
             &GlobalOpts { jq: Some(".sha1".into()), ..Default::default() },
             FieldTable::Op("userCreateToken"),
             &Term::piped(),
-            |e| e.detail(serde_json::to_value(&created).unwrap(), vec![]),
+            |e| print_created(e, &created),
         );
         assert_eq!(out, "0123456789abcdef\n");
+    }
+
+    /// Bug this prevents: `TOKEN=$(gea user token create ci)` showing nothing on the terminal,
+    /// not even that this is the only time the token can be seen, because the notes were gated
+    /// on stdout being a terminal. They go to stderr whenever stderr is one, whatever stdout is.
+    #[test]
+    fn the_token_notes_do_not_depend_on_stdout() {
+        let created = AccessToken { id: 3, name: "ci".into(), ..Default::default() };
+        let said = crate::cmd::support::testing::asides(|| announce(&created, false));
+        assert!(said.iter().any(|l| l.contains("save this token now")), "{said:?}");
+        assert!(said.iter().any(|l| l.contains("created token ci (id 3)")), "{said:?}");
+        assert!(said.iter().any(|l| l.contains("no --scope")), "{said:?}");
     }
 
     #[test]
@@ -994,11 +1035,11 @@ mod tests {
                             t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
                             for k in &keys {
                                 t.row([
-                                    k.id.to_string(),
-                                    k.title.clone(),
-                                    key_type(&k.key),
-                                    k.fingerprint.clone(),
-                                    String::new(),
+                                    Cell::name(k.id.to_string()),
+                                    Cell::prose(k.title.clone()),
+                                    Cell::name(key_type(&k.key)),
+                                    Cell::name(k.fingerprint.clone()),
+                                    Cell::name(String::new()),
                                 ]);
                             }
                         },

@@ -55,6 +55,7 @@ use std::path::PathBuf;
 
 use crate::cmd::issue::{meta, shared};
 use crate::cmd::support::follow_ups::{self, FollowUps};
+use crate::output::table::defang_line;
 use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
@@ -305,7 +306,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             pr
         }
     };
-    emit.one_text(&pr, |_| format!("{}\n", pr.html_url))?;
+    emit.one_text(&pr, |_| format!("{}\n", defang_line(&pr.html_url)))?;
     steps.finish()
 }
 
@@ -459,6 +460,7 @@ fn fill(git: &dyn GitCtx, mode: Fill, range: &str) -> Result<Filled> {
                 if m.body.is_empty() {
                     m.subject.clone()
                 } else {
+                    // raw on purpose: the pull request's body, sent to the server and opened in the editor
                     format!("{}\n\n{}", m.subject, m.body)
                 }
             })
@@ -486,6 +488,7 @@ fn fill(git: &dyn GitCtx, mode: Fill, range: &str) -> Result<Filled> {
         return Err(empty_range(range));
     }
     let body =
+        // raw on purpose: the pull request's body, sent to the server and opened in the editor
         with_subject.iter().map(|m| format!("* {}", m.subject)).collect::<Vec<_>>().join("\n")
             + "\n";
     Ok(Filled { draft: Draft { title: with_subject[0].subject.clone(), body }, commits })

@@ -19,6 +19,7 @@
 //! that page with the query filled in. A subcommand that explains a gap and then does the next
 //! best thing beats "unrecognized subcommand", which reads as a spelling mistake.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::render::command_with;
@@ -318,11 +319,11 @@ async fn repos(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ReposArg
             t.headers(["REPOSITORY", "VISIBILITY", "STARS", "DESCRIPTION", "UPDATED"]);
             for r in &repos {
                 t.row([
-                    r.full_name.clone(),
-                    crate::cmd::repo::list::access(r).to_owned(),
-                    r.stars_count.to_string(),
-                    r.description.clone(),
-                    support::render::ago(r.updated_at.as_ref(), Blank::Empty),
+                    Cell::name(r.full_name.clone()),
+                    Cell::name(crate::cmd::repo::list::access(r).to_owned()),
+                    Cell::name(r.stars_count.to_string()),
+                    Cell::prose(r.description.clone()),
+                    Cell::name(support::render::ago(r.updated_at.as_ref(), Blank::Empty)),
                 ]);
             }
         },
@@ -469,12 +470,12 @@ async fn issues(
         t.headers(["REPOSITORY", "#", "STATE", "TITLE", "LABELS", "UPDATED"]);
         for i in &found {
             t.row([
-                i.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                i.number.to_string(),
+                Cell::name(i.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default()),
+                Cell::name(i.number.to_string()),
                 support::render::state_cell(&drawn, i.state.as_str()),
-                i.title.clone(),
-                i.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", "),
-                support::render::ago(i.updated_at.as_ref(), Blank::Empty),
+                Cell::prose(i.title.clone()),
+                Cell::name(i.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(", ")),
+                Cell::name(support::render::ago(i.updated_at.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -496,10 +497,10 @@ async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArg
         t.headers(["LOGIN", "NAME", "LOCATION", "FOLLOWERS"]);
         for u in &found {
             t.row([
-                u.login.clone(),
-                u.full_name.clone(),
-                u.location.clone(),
-                u.followers_count.to_string(),
+                Cell::name(u.login.clone()),
+                Cell::prose(u.full_name.clone()),
+                Cell::name(u.location.clone()),
+                Cell::name(u.followers_count.to_string()),
             ]);
         }
     })
@@ -517,9 +518,9 @@ async fn topics(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryAr
         t.headers(["TOPIC", "REPOSITORIES", "UPDATED"]);
         for topic in &found {
             t.row([
-                topic.topic_name.clone(),
-                topic.repo_count.to_string(),
-                support::render::ago(topic.updated.as_ref(), Blank::Empty),
+                Cell::name(topic.topic_name.clone()),
+                Cell::name(topic.repo_count.to_string()),
+                Cell::name(support::render::ago(topic.updated.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -1102,11 +1103,11 @@ mod tests {
                             ]);
                             for r in &repos {
                                 t.row([
-                                    r.full_name.clone(),
-                                    crate::cmd::repo::list::access(r).to_owned(),
-                                    r.stars_count.to_string(),
-                                    r.description.clone(),
-                                    String::new(),
+                                    Cell::name(r.full_name.clone()),
+                                    Cell::name(crate::cmd::repo::list::access(r).to_owned()),
+                                    Cell::name(r.stars_count.to_string()),
+                                    Cell::prose(r.description.clone()),
+                                    Cell::name(String::new()),
                                 ]);
                             }
                         },

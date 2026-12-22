@@ -7,6 +7,7 @@
 //!
 //! `run delete` never picks: choosing something to destroy from a menu is too easy to get wrong.
 
+use crate::output::table::Cell;
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_core::types::RepoSlug;
@@ -19,7 +20,7 @@ use crate::args::ActionsOutcome;
 use crate::cmd::support::interact::{self, Needed};
 use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{self, usage};
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 /// How many of the newest runs the picker offers.
@@ -72,7 +73,8 @@ pub(crate) async fn run_or_pick(
             }
         }));
     }
-    let labels: Vec<String> = choices.iter().map(|(_, label)| label.clone()).collect();
+    // Each label is built from defanged parts (see `pick_choices`): drawn as it is.
+    let labels: Vec<Cell> = choices.iter().map(|(_, label)| Cell::drawn(label.as_str())).collect();
     let needed = needed(slug);
     let chosen = interact::select(Needed::Flag(&needed), "Select a run", &labels)?;
     choices
@@ -90,7 +92,7 @@ pub(crate) fn pick_choices(runs: &[ActionWorkflowRun], pickable: Pickable) -> Ve
             let label = format!(
                 "{} {} · {} · {} (run {}, {})",
                 defang_line(outcome(&r.status, &r.conclusion)),
-                defang_line(&r.display_title),
+                defang_prose_line(&r.display_title),
                 defang_line(workflow_file(&r.path)),
                 defang_line(&r.head_branch),
                 r.id,

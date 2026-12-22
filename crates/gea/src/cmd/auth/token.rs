@@ -76,7 +76,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     };
 
     let term = Term::detect();
-    let out = Emit::plain(globals).bind(&term);
+    let out = Emit::plain(globals).secret().bind(&term);
     if let Some(warning) = scrollback_warning(&out) {
         support::note(&term, warning);
     }
@@ -106,7 +106,7 @@ fn scrollback_warning(out: &Emit) -> Option<&'static str> {
 /// Whether it is a human is [`Emit::term`]'s answer: the terminal, or a pipe for `--output`'s
 /// file.
 fn print(mut out: Emit, token: &str) -> Result<()> {
-    if out.term().tty { out.line(token) } else { out.text(token) }
+    out.credential(token)
 }
 
 #[cfg(test)]

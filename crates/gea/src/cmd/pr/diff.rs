@@ -101,8 +101,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         while let Some(item) = stream.next().await {
             let file = item?;
             // Sanitised as well: a *filename* can carry an escape sequence just as a hunk can,
-            // and this is the path that would otherwise print it raw.
-            emit.line(&sanitize_line(&file.filename, args.allow_escape_sequences))?;
+            // and this is the path that would otherwise print it raw. Screened, not a `line`:
+            // `--allow-escape-sequences` is the user's to give, and the human-view filter would
+            // take it back.
+            let name = sanitize_line(&file.filename, args.allow_escape_sequences);
+            emit.screened(&format!("{name}\n"))?;
         }
         return Ok(());
     }
@@ -124,7 +127,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         Dest::of(globals),
         args.allow_escape_sequences,
     );
-    emit.render_text(|w| w.write_all(&out))
+    emit.render_screened(|w| w.write_all(&out))
 }
 
 #[cfg(test)]

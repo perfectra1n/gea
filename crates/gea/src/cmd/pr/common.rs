@@ -42,7 +42,8 @@ use crate::cmd::support::resolve::{self, PrForBranch};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
-use crate::output::table::{defang_block, defang_line};
+use crate::output::table::Cell;
+use crate::output::table::{defang_block, defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 /// Gitea's default work-in-progress title prefixes.
@@ -439,13 +440,13 @@ pub fn add_wip(title: &str) -> String {
 
 /// The `NUMBER  TITLE  BRANCH  STATE  UPDATED` row shared by `pr list` and `pr status`. The
 /// title and the branch are the author's text, defanged; the state is styled on purpose.
-pub fn row(pr: &PullRequest, term: &Term) -> Vec<String> {
+pub fn row(pr: &PullRequest, term: &Term) -> Vec<Cell> {
     vec![
-        format!("#{}", pr.number),
-        defang_line(&pr.title),
-        defang_line(&pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default()),
+        Cell::name(format!("#{}", pr.number)),
+        Cell::prose(pr.title.clone()),
+        Cell::name(pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default()),
         support::render::state_cell(term, PrState::from(pr)),
-        support::render::ago(pr.updated_at.as_ref(), Blank::Empty),
+        Cell::name(support::render::ago(pr.updated_at.as_ref(), Blank::Empty)),
     ]
 }
 
@@ -470,6 +471,7 @@ pub fn team_path(team: &gitea_model::Team, owner: Option<&str>) -> String {
         .and_then(|o| [o.name.as_str(), o.username.as_str()].into_iter().find(|n| !n.is_empty()))
         .or(owner.filter(|o| !o.is_empty()))
         .unwrap_or_default();
+    // raw on purpose: the caller defangs the team path
     if org.is_empty() { team.name.clone() } else { format!("{org}/{}", team.name) }
 }
 
@@ -482,7 +484,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     let dim = style_by_name("gray").unwrap_or_default();
     let mut out = String::new();
 
-    out.push_str(&paint(term, bold, &defang_line(&pr.title)));
+    out.push_str(&paint(term, bold, &defang_prose_line(&pr.title)));
     out.push_str(&paint(term, dim, &format!(" #{}", pr.number)));
     out.push('\n');
 
@@ -495,6 +497,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
         &format!(
             "{} • {} wants to merge into {} from {} • +{} -{}\n",
             PrState::from(pr),
+            // name on purpose: `author` is the author's login here
             defang_line(&author),
             defang_line(&base),
             defang_line(&head),
@@ -531,8 +534,9 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     if !facts.is_empty() {
         let mut table = crate::output::table::Table::new(term);
         for (k, v) in facts {
-            let (k, v) = support::render::fact(k, v);
-            table.row([k, v]);
+            // A milestone's title is prose; the rest are names.
+            let v = if k == "milestone" { Cell::prose(v) } else { Cell::name(v) };
+            table.row([Cell::name(k), v]);
         }
         out.push('\n');
         out.push_str(&table.render_to_string());
@@ -1144,7 +1148,9 @@ mod tests {
         let shown = detail(&pr, &Term::piped(), true);
         assert!(!shown.contains('\u{1b}') && !shown.contains('\u{7}'), "{shown:?}");
         assert!(shown.contains("title ^[]0;pwned^G"), "{shown:?}");
-        let cells = row(&pr, &Term::piped()).join(" ");
+        let mut table = crate::output::Table::new(&Term::piped());
+        table.row(row(&pr, &Term::piped()));
+        let cells = table.render_to_string();
         assert!(!cells.contains('\u{1b}') && !cells.contains('\u{7}'), "{cells:?}");
     }
 }

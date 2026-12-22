@@ -156,6 +156,7 @@ async fn keep_archives(
     let mut wanted = Vec::with_capacity(live.len());
     let mut claimed: BTreeMap<String, &str> = BTreeMap::new();
     for artifact in live {
+        // raw on purpose: a file name, which `destination` checks before anything is written
         let name = format!("{}.zip", artifact.name);
         let to = dest.destination(&name)?;
         if let Dest::File(path) = &to {

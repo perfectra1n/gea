@@ -33,6 +33,7 @@
 
 pub(crate) mod yaml;
 
+use crate::output::table::Cell;
 use std::collections::BTreeMap;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -51,7 +52,7 @@ use crate::cmd::run::follow::{Followed, Tail, follow_jobs};
 use crate::cmd::run::log_shape::for_terminal;
 use crate::cmd::run::{self};
 use crate::cmd::support;
-use crate::cmd::support::render::{Blank, YesNo, fact};
+use crate::cmd::support::render::{Blank, YesNo, fact_name, fact_prose};
 use crate::cmd::support::resolve::{Matching, Miss};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::cmd::support::{Interval, Tick, Ticker, Timeout};
@@ -253,13 +254,15 @@ async fn list(
         t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
         for (entry, parsed) in &rows {
             t.row([
-                parsed.display_name(&entry.path),
-                entry.name.clone(),
-                state_of(entry),
-                support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
-                join(&parsed.runs_on),
-                join(&parsed.events),
-                join(&parsed.jobs),
+                Cell::name(parsed.display_name(&entry.path)),
+                Cell::name(entry.name.clone()),
+                Cell::name(state_of(entry)),
+                Cell::name(
+                    support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
+                ),
+                Cell::name(join(&parsed.runs_on)),
+                Cell::name(join(&parsed.events)),
+                Cell::name(join(&parsed.jobs)),
             ]);
         }
     })?;
@@ -299,15 +302,15 @@ async fn view(
     let parsed = yaml::parse(&source);
     let state = states(api, &slug).await.remove(&entry.name).unwrap_or_default();
     let mut rows = vec![
-        ("name".to_owned(), parsed.display_name(&entry.path)),
-        ("path".to_owned(), entry.path.clone()),
-        ("state".to_owned(), state.clone()),
-        ("events".to_owned(), join(&parsed.events)),
-        ("runs-on".to_owned(), join(&parsed.runs_on)),
-        ("jobs".to_owned(), join(&parsed.jobs)),
+        ("name".to_owned(), Cell::name(parsed.display_name(&entry.path))),
+        ("path".to_owned(), Cell::name(entry.path.clone())),
+        ("state".to_owned(), Cell::name(state.clone())),
+        ("events".to_owned(), Cell::name(join(&parsed.events))),
+        ("runs-on".to_owned(), Cell::name(join(&parsed.runs_on))),
+        ("jobs".to_owned(), Cell::name(join(&parsed.jobs))),
         (
             "dispatch".to_owned(),
-            if parsed.dispatchable() {
+            Cell::name(if parsed.dispatchable() {
                 let run = rt.repo(globals)?.command_with("workflow run", &[&entry.name]);
                 let run = match args.git_ref.as_deref() {
                     Some(r) => run.flag_value("--ref", r),
@@ -316,7 +319,7 @@ async fn view(
                 format!("yes: `{run}`")
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
-            },
+            }),
         ),
     ];
     // The inputs are the reason to run `view` before `run`: they are the only place the legal
@@ -332,9 +335,10 @@ async fn view(
         if !input.default.is_empty() {
             described.push_str(&format!(" default {}", input.default));
         }
-        rows.push((format!("input {}", input.name), described));
+        // raw on purpose: a detail label, defanged by `Table::row`
+        rows.push((format!("input {}", input.name), Cell::name(described)));
     }
-    rows.push(("url".to_owned(), entry.html_url.clone()));
+    rows.push(("url".to_owned(), Cell::name(entry.html_url.clone())));
     // The newest runs, for a person only: `--json` keeps the file's own fields.
     if !emit.machine() {
         rows.extend(recent_runs(api, &slug, &entry.name).await);
@@ -343,13 +347,19 @@ async fn view(
     emit.detail(as_json(&entry, &parsed, &state), rows)
 }
 
+/// The lines `workflow run --follow` says on stderr before the logs: each value as a cell of its
+/// kind shows it, defanged, never as the server sent it.
+fn follow_summary(rows: &[(String, Cell)], term: &crate::output::Term) -> Vec<String> {
+    rows.iter().map(|(key, value)| format!("{key}: {}", value.shown(term))).collect()
+}
+
 /// How many of a workflow's newest runs `workflow view` lists.
 const RECENT_RUNS: i32 = 5;
 
 /// `run 6442` → `failure Fix the table · main · 3 minutes ago`, for the newest runs of `file`.
 ///
 /// Best-effort, as [`states`] is: a few rows of context should cost those rows, not the view.
-async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, String)> {
+async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, Cell)> {
     let q = query::ActionsListWorkflowRunsQuery {
         page: Some(1),
         limit: Some(RECENT_RUNS),
@@ -362,16 +372,16 @@ async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, Str
         .workflow_runs
         .iter()
         .map(|r| {
-            fact(
-                &format!("run {}", r.id),
-                format!(
-                    "{} {} · {} · {}",
-                    run::outcome(&r.status, &r.conclusion),
-                    r.display_title,
-                    r.head_branch,
-                    support::render::ago(r.started_at.as_ref(), Blank::Dash)
-                ),
-            )
+            // The branch, a name inside the line, is defanged as a name first.
+            // raw on purpose: `fact_prose` defangs the whole line as the table shows it
+            let line = format!(
+                "{} {} · {} · {}",
+                run::outcome(&r.status, &r.conclusion),
+                r.display_title,
+                defang_line(&r.head_branch),
+                support::render::ago(r.started_at.as_ref(), Blank::Dash)
+            );
+            fact_prose(&format!("run {}", r.id), line)
         })
         .collect()
 }
@@ -436,19 +446,19 @@ async fn dispatch(
     // The file name and the ref are what was asked for; the URL is the server's: every value
     // reaches the terminal defanged.
     let rows = vec![
-        fact("workflow", &filename),
-        fact("ref", &git_ref),
-        ("run".to_owned(), started.workflow_run_id.to_string()),
-        fact("url", &started.html_url),
-        ("next".to_owned(), here.command(&format!("run watch {}", started.workflow_run_id))),
+        fact_name("workflow", &filename),
+        fact_name("ref", &git_ref),
+        fact_name("run", started.workflow_run_id.to_string()),
+        fact_name("url", &started.html_url),
+        fact_name("next", here.command(&format!("run watch {}", started.workflow_run_id))),
     ];
     if !args.follow {
         return emit.detail(support::to_value(&started)?, rows);
     }
     // Following: the logs are the output, so the summary goes to stderr, always: a script that
     // captures the logs still needs to know which run they are.
-    for (key, value) in &rows[..4] {
-        support::warn(&format!("{key}: {value}"));
+    for line in follow_summary(&rows[..4], rt.term()) {
+        support::warn(&line);
     }
     if started.workflow_run_id == 0 {
         // The dispatch went through, so this is not a failure of the command: there is only no
@@ -497,14 +507,25 @@ async fn follow(
         Waited::Finished(run) => return run::exit_status(true, here, &run, &[]),
         Waited::TimedOut => return Err(pending(&ticker)),
     };
-    let term = *rt.term();
-    let tail = Tail { api, here, run: id, stamps: false, interval: args.interval, timeout };
+    // The log is drawn for where it goes (`--output /dev/tty` is a terminal even with stdout
+    // piped), as `run watch` draws it; the progress notes follow the console.
+    let term = *emit.term();
+    let console = *rt.term();
+    let tail = Tail {
+        api,
+        here,
+        run: id,
+        stamps: false,
+        overprint: term.tty,
+        interval: args.interval,
+        timeout,
+    };
     let followed = follow_jobs(
         &tail,
         &jobs,
         &mut ticker,
         &mut |text| emit.text(&for_terminal(&term, text)),
-        &|line| support::note(&term, line),
+        &|line| support::note(&console, line),
     )
     .await?;
     if followed == Followed::TimedOut {
@@ -621,13 +642,14 @@ const INPUT_FLAG: support::interact::Needed<'static> =
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
         // `prompt_inputs` asks only for inputs with no default, so there is none to pre-fill.
-        let help = Some(defang_line(&input.description)).filter(|d| !d.is_empty());
+        // The prompt shows its help as prose; the name is a name, defanged here as one.
+        let help = Some(input.description.as_str()).filter(|d| !d.is_empty());
         let name = defang_line(&input.name);
-        support::interact::ask_with_help(INPUT_FLAG, &name, None, help.as_deref())
+        support::interact::ask_with_help(INPUT_FLAG, &name, None, help)
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
-        let shown: Vec<String> = input.options.iter().map(|o| defang_line(o)).collect();
+        let shown: Vec<Cell> = input.options.iter().map(|o| Cell::name(o.as_str())).collect();
         let name = defang_line(&input.name);
         let chosen = support::interact::select(INPUT_FLAG, &name, &shown)?;
         input
@@ -837,7 +859,7 @@ fn check_inputs(
 fn flag_for(input: &yaml::Input) -> String {
     format!(
         "-f {}=<value>{}",
-        input.name,
+        defang_line(&input.name),
         if input.options.is_empty() {
             String::new()
         } else {
@@ -1118,6 +1140,16 @@ fn read_input(source: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// **Security.** Bug this prevents: `workflow run --follow` printing the run's URL, as
+    /// the server sent it, in the summary it writes before the logs: an SGR or a hyperlink in it
+    /// passed the stderr filter. Each value is shown as its cell shows it, defanged.
+    #[test]
+    fn the_follow_summary_shows_values_defanged() {
+        let rows = vec![("url".to_owned(), Cell::name("https://x\x1b[8mhidden\x1b[0m"))];
+        let lines = super::follow_summary(&rows, &crate::output::Term::tty(80));
+        assert_eq!(lines, ["url: https://x^[[8mhidden^[[0m"]);
+    }
+
     /// The repository the tests' commands run against.
     fn here() -> RepoContext {
         crate::cmd::support::testing::here("o", "r")
@@ -1396,6 +1428,33 @@ mod tests {
         assert!(out.contains("run 42") && out.contains("success Fix · main"), "{out}");
         let runs = t::calls(&fake, "GET", "/api/v1/repos/o/r/actions/workflows/ci.yml/runs");
         assert_eq!(runs[0].query_param("limit"), Some("5"));
+    }
+
+    /// Bug this prevents: a run's title shown through the name filter inside a prose fact, so
+    /// an RLM in a Hebrew title came out as `\u{200f}`. The fact is built from the raw values
+    /// and defanged once, as prose, by the table.
+    #[test]
+    fn a_run_title_in_view_is_prose() {
+        use crate::cmd::support::testing as t;
+        let fake = dispatchable("active", "success");
+        let fake = Arc::new(t::on(
+            Arc::try_unwrap(fake).unwrap_or_else(|_| unreachable!()),
+            "GET",
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/runs",
+            Canned::json(
+                200,
+                r#"{"total_count":1,"workflow_runs":[{"id":42,"status":"completed","conclusion":"success","display_title":"\u05e9\u200f 1 2","head_branch":"main\u200b"}]}"#,
+            ),
+        ));
+        let (result, out) = t::run_captured(
+            &["workflow", "view", "ci.yml", "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("\u{5e9}\u{200f} 1 2"), "{out}");
+        // The branch is a name inside the prose line: its zero-width space is shown.
+        assert!(out.contains("main\\u{200b}"), "{out}");
     }
 
     /// Two workflows, `ci.yml` named "CI" and `release.yml` and `nightly.yml` both named
@@ -1870,13 +1929,13 @@ on: push
                                 "NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS",
                             ]);
                             t.row([
-                                parsed.display_name(&entry.path),
-                                entry.name.clone(),
-                                "active".to_owned(),
-                                "yes".to_owned(),
-                                join(&parsed.runs_on),
-                                join(&parsed.events),
-                                join(&parsed.jobs),
+                                Cell::name(parsed.display_name(&entry.path)),
+                                Cell::name(entry.name.clone()),
+                                Cell::name("active".to_owned()),
+                                Cell::name("yes".to_owned()),
+                                Cell::name(join(&parsed.runs_on)),
+                                Cell::name(join(&parsed.events)),
+                                Cell::name(join(&parsed.jobs)),
                             ]);
                         },
                     )

@@ -25,6 +25,7 @@ use super::protocol::{ProtocolArgs, remote_url};
 use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
 use crate::output::Term;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -118,7 +119,7 @@ fn wire_parent(
     if args.no_upstream {
         support::note(
             term,
-            &format!("{slug} is a fork; leaving {} unconfigured", parent.full_name),
+            &format!("{slug} is a fork; leaving {} unconfigured", defang_line(&parent.full_name)),
         );
         return Ok(());
     }
@@ -143,7 +144,7 @@ fn wire_parent(
         term,
         &format!(
             "{} added as {upstream}, and set as the base repository for gea commands",
-            parent.full_name
+            defang_line(&parent.full_name)
         ),
     );
     Ok(())

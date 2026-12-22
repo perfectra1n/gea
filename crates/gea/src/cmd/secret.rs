@@ -25,6 +25,7 @@
 //! encrypted for the runner and has no read route at all. The subcommand exists only to say so,
 //! because "unrecognized subcommand" would leave a user wondering whether they typed it wrong.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
@@ -232,7 +233,10 @@ async fn list(
     emit.list_value(support::to_value(&secrets)?, secrets.len(), Shown::truncated("secrets"), |t| {
         t.headers(["NAME", "UPDATED"]);
         for s in &secrets {
-            t.row([s.name.clone(), support::render::ago(s.created_at.as_ref(), Blank::Empty)]);
+            t.row([
+                Cell::name(s.name.clone()),
+                Cell::name(support::render::ago(s.created_at.as_ref(), Blank::Empty)),
+            ]);
         }
     })
 }
@@ -351,10 +355,12 @@ pub(crate) fn read_env_file(file: &support::FileArg) -> Result<Vec<(String, Stri
         }
         check_name(&entry.name).map_err(at)?;
         if entry.value.is_empty() {
+            // raw on purpose: a name from the user's own --env-file
             return Err(at(format!("{} has an empty value", entry.name)));
         }
         match pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&entry.name)) {
             Some(earlier) => {
+                // raw on purpose: a name from the user's own --env-file
                 support::warn(&format!(
                     "warning: --env-file {file} sets {} more than once; line {} wins",
                     entry.name, entry.line

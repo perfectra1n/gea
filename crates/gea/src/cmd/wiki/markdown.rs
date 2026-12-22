@@ -24,8 +24,17 @@ use anstyle::{AnsiColor, Style};
 use crate::output::color::paint;
 use crate::output::{Term, display_width};
 
-/// Render markdown for a terminal.
-pub fn render(source: &str, term: &Term) -> String {
+/// Render markdown for a terminal, with no page to resolve a relative link against: such a
+/// link is shown as its text. The tests' form; a command renders a page it has the address of.
+#[cfg(test)]
+fn render(source: &str, term: &Term) -> String {
+    render_page_links(source, term, None)
+}
+
+/// Render markdown for a terminal, for the page at `page` (its http(s) address), against which
+/// a relative link target (`Setup`, `#intro`, `/o/r/src/README.md`) is resolved before it is
+/// drawn. With no page, such a link is shown as its text.
+pub fn render_page_links(source: &str, term: &Term, page: Option<&str>) -> String {
     let mut out = String::with_capacity(source.len() + source.len() / 8);
     let mut in_fence = false;
     let mut fence_marker = String::new();
@@ -59,7 +68,7 @@ pub fn render(source: &str, term: &Term) -> String {
             continue;
         }
         if let Some((level, text)) = heading(trimmed) {
-            out.push_str(&paint(term, heading_style(level), &inline(text, term)));
+            out.push_str(&paint(term, heading_style(level), &inline(text, term, page)));
             out.push('\n');
             continue;
         }
@@ -67,7 +76,7 @@ pub fn render(source: &str, term: &Term) -> String {
             out.push_str(&format!(
                 "{indent}{} {}",
                 paint(term, bullet_style(), &marker),
-                inline(rest, term)
+                inline(rest, term, page)
             ));
             out.push('\n');
             continue;
@@ -77,7 +86,7 @@ pub fn render(source: &str, term: &Term) -> String {
             out.push('\n');
             continue;
         }
-        out.push_str(&inline(trimmed, term));
+        out.push_str(&inline(trimmed, term, page));
         out.push('\n');
     }
     out
@@ -169,7 +178,7 @@ fn horizontal_rule(line: &str, term: &Term) -> Option<String> {
 ///
 /// One pass, no nesting, and anything unmatched is emitted verbatim — an unclosed `**` must not
 /// swallow the rest of the paragraph.
-fn inline(line: &str, term: &Term) -> String {
+fn inline(line: &str, term: &Term, page: Option<&str>) -> String {
     if !term.color && !term.hyperlinks {
         // Nothing to do, and stripping the markers without styling would *lose* information:
         // `**important**` would become `important` with no emphasis at all.
@@ -192,11 +201,11 @@ fn inline(line: &str, term: &Term) -> String {
         if c == '['
             && let Some((text, url, next)) = link(&bytes, i)
         {
-            out.push_str(&crate::output::color::hyperlink(
-                term,
-                &url,
-                &paint(term, link_style(), &text),
-            ));
+            let styled = paint(term, link_style(), &text);
+            match resolve(&url, page) {
+                Some(url) => out.push_str(&crate::output::color::hyperlink(term, &url, &styled)),
+                None => out.push_str(&styled),
+            }
             i = next;
             continue;
         }
@@ -206,7 +215,7 @@ fn inline(line: &str, term: &Term) -> String {
             && let Some(end) = find_pair(&bytes, i + 2)
         {
             let text: String = bytes[i + 2..end].iter().collect();
-            out.push_str(&paint(term, Style::new().bold(), &inline(&text, term)));
+            out.push_str(&paint(term, Style::new().bold(), &inline(&text, term, page)));
             i = end + 2;
             continue;
         }
@@ -269,9 +278,59 @@ pub fn title(text: &str, term: &Term) -> String {
     format!("{}\n{}\n", paint(term, Style::new().bold(), text), paint(term, quote_style(), &bar))
 }
 
+/// `target` as an absolute http(s) address: kept when it is one, resolved against `page` when
+/// it is relative (another wiki page, `#anchor`, `/path` on the same host), and `None` when it
+/// cannot be one (`mailto:`, no page to resolve against).
+fn resolve(target: &str, page: Option<&str>) -> Option<String> {
+    if crate::output::color::linkable(target) {
+        return Some(target.to_owned());
+    }
+    let page = page.filter(|p| crate::output::color::linkable(p))?;
+    let page = page.split('#').next().unwrap_or(page);
+    // A scheme of its own (`mailto:`, `ftp:`) before any `/`: not a page here.
+    if target.split('/').next().is_some_and(|first| first.contains(':')) {
+        return None;
+    }
+    if let Some(anchor) = target.strip_prefix('#') {
+        return Some(format!("{page}#{anchor}"));
+    }
+    if target.starts_with('/') {
+        let after_scheme = page.find("://").map_or(0, |i| i + 3);
+        let origin_end = page[after_scheme..].find('/').map_or(page.len(), |i| after_scheme + i);
+        return Some(format!("{}{target}", &page[..origin_end]));
+    }
+    // Another page of the same wiki: next to this one.
+    let dir = page.rfind('/').map_or(page, |i| &page[..i]);
+    Some(format!("{dir}/{target}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `wiki view` on a terminal that draws links printing
+    /// `^[]8;;Setup^[\` for a link to another page, because the output filter keeps only an
+    /// http(s) link and the page's own targets are relative. A relative target is resolved
+    /// against the page's address; one that cannot be made http(s) (`mailto:`) is plain text.
+    #[test]
+    fn a_relative_link_is_resolved_against_the_page() {
+        let term = Term { hyperlinks: true, ..Term::tty(80) };
+        let page = "https://git.example.org/o/r/wiki/Home";
+        let out = render_page_links(
+            "[Setup](Setup) [top](#intro) [doc](/o/r/src/README.md) [me](mailto:a@b.c)\n",
+            &term,
+            Some(page),
+        );
+        assert!(out.contains("\x1b]8;;https://git.example.org/o/r/wiki/Setup\x1b\\"), "{out:?}");
+        assert!(
+            out.contains("\x1b]8;;https://git.example.org/o/r/wiki/Home#intro\x1b\\"),
+            "{out:?}"
+        );
+        assert!(out.contains("\x1b]8;;https://git.example.org/o/r/src/README.md\x1b\\"), "{out:?}");
+        assert!(!out.contains("mailto"), "no link for mailto: {out:?}");
+        let shown = crate::output::table::inert(&out);
+        assert!(!shown.contains("^["), "{shown:?}");
+    }
 
     /// A colourless TTY, so goldens are readable: the *structure* is what is under test, and
     /// escape sequences in an assertion are unreviewable.

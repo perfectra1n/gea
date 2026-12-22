@@ -376,7 +376,7 @@ async fn list(
 pub(crate) fn fill_list(t: &mut Table, packages: &[Package]) {
     t.headers(["NAME", "VERSION", "TYPE", "LINKED REPO", "CREATED"]);
     for p in packages {
-        t.text_row([
+        t.name_row([
             p.name.clone(),
             support::render::dash(&p.version),
             support::render::dash(&p.r#type),
@@ -541,7 +541,7 @@ async fn files(
 pub(crate) fn fill_files(t: &mut Table, files: &[gitea_model::PackageFile]) {
     t.headers(["NAME", "SIZE", "SHA256"]);
     for f in files {
-        t.text_row([
+        t.name_row([
             f.name.clone(),
             crate::cmd::support::size::human(f.size),
             // Twelve characters: enough to recognise, short enough not to eat the terminal. The
@@ -595,7 +595,7 @@ async fn versions(
 pub(crate) fn fill_versions(t: &mut Table, versions: &[Package]) {
     t.headers(["VERSION", "CREATED", "CREATOR"]);
     for p in versions {
-        t.text_row([
+        t.name_row([
             p.version.clone(),
             support::render::when(p.created_at),
             support::render::dash(p.creator.as_ref().map(|u| u.login.as_str()).unwrap_or("")),

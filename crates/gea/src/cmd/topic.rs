@@ -44,6 +44,7 @@
 //! that was never sent. It is a [`gitea_core::ErrorKind::Usage`] — the command line named something the
 //! command cannot use — which is also what the sibling [`MAX_TOPICS`] check already returns.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::RepoTopicOptions;
@@ -179,7 +180,7 @@ fn show(emit: &mut Emit, topics: &[String]) -> Result<()> {
     }
     emit.value(serde_json::json!({ "topics": topics }), |table| {
         for t in topics {
-            table.row([t.clone()]);
+            table.row([Cell::name(t.clone())]);
         }
     })
 }

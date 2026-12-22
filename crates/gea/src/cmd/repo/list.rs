@@ -11,6 +11,7 @@
 //! Walking `ItemStream` and filtering here means `-L` is honoured exactly, at the cost of fetching
 //! rows we then discard.
 
+use crate::output::table::Cell;
 use clap::Args as ClapArgs;
 use futures::TryStreamExt;
 use gitea_client::Api;
@@ -26,6 +27,7 @@ use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -255,9 +257,9 @@ impl Selectable for Row<'_> {
     fn label(&self) -> String {
         let about = self.repo.description.lines().next().unwrap_or_default().trim();
         if about.is_empty() {
-            self.repo.full_name.clone()
+            defang_line(&self.repo.full_name)
         } else {
-            format!("{}  {about}", self.repo.full_name)
+            format!("{}  {}", defang_line(&self.repo.full_name), defang_prose_line(about))
         }
     }
 
@@ -367,10 +369,10 @@ pub(crate) fn table(repos: &[Repository], term: &Term) -> String {
     t.headers(["NAME", "DESCRIPTION", "VISIBILITY", "UPDATED"]);
     for repo in repos {
         t.row([
-            repo.full_name.clone(),
-            repo.description.clone(),
+            Cell::name(repo.full_name.clone()),
+            Cell::prose(repo.description.clone()),
             support::render::state_cell(term, visibility(repo)),
-            support::render::ago(repo.updated_at.as_ref(), Blank::Empty),
+            Cell::name(support::render::ago(repo.updated_at.as_ref(), Blank::Empty)),
         ]);
     }
     t.render_to_string()
@@ -401,6 +403,38 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// **Security.** Bug this prevents: a repository's name or description reaching the
+    /// terminal raw as a `--select` choice. The picker draws its labels itself, past the output
+    /// filter, so each label is defanged where it is built (and the picker defangs every choice
+    /// again).
+    #[test]
+    fn a_select_label_is_defanged() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        for description in [String::new(), format!("about{h}\nmore")] {
+            let repo = Repository {
+                full_name: format!("o/r{h}"),
+                description: description.clone(),
+                ..Repository::default()
+            };
+            let label = Row { repo: &repo, mine: false }.label();
+            crate::cmd::support::testing::assert_inert(&label);
+        }
+    }
+
+    /// Bug this prevents: a description in a `--select` label shown through the name filter,
+    /// so an emoji joined with a zero-width joiner came out escaped. A description is prose.
+    #[test]
+    fn a_select_label_keeps_a_joined_emoji() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let repo = Repository {
+            full_name: "o/r".to_owned(),
+            description: format!("for the {family}"),
+            ..Repository::default()
+        };
+        let label = Row { repo: &repo, mine: false }.label();
+        assert!(label.contains(family), "{label:?}");
+    }
 
     fn args(words: &[&str]) -> Args {
         #[derive(clap::Parser)]

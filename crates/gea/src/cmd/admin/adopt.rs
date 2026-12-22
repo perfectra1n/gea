@@ -21,6 +21,7 @@
 //! inventing an `{"owner": …, "name": …}` shape would break the promise that `--json` field names
 //! are the API's own (`docs/output.md`).
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
@@ -95,7 +96,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             let paths = paths.items;
             emit.list(&paths, shown, |table| {
                 for p in &paths {
-                    table.row([p.clone()]);
+                    table.row([Cell::name(p.clone())]);
                 }
             })
         }
@@ -104,12 +105,14 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             let RepoSlug { owner, name } = &a.path;
             support::confirm(
                 a.yes,
+                // raw on purpose: the directory path the user typed
                 support::Action::Fragment(&format!(
                     "adopt the directory {}/{} as a repository owned by {}",
                     owner, name, owner
                 )),
             )?;
             api.admin().adopt_repository(owner, name).await?;
+            // raw on purpose: the directory path the user typed
             emit.done(&format!("adopted repository {owner}/{name}"));
             Ok(())
         }
@@ -118,11 +121,13 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             let RepoSlug { owner, name } = &a.path;
             support::confirm(
                 a.yes,
+                // raw on purpose: the directory path the user typed
                 support::Action::Fragment(&format!(
                     "permanently delete the git directory {owner}/{name} from this server's disk"
                 )),
             )?;
             api.admin().delete_unadopted_repository(owner, name).await?;
+            // raw on purpose: the directory path the user typed
             emit.done(&format!("deleted the unadopted directory {owner}/{name}"));
             Ok(())
         }

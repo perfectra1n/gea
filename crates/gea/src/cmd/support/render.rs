@@ -54,11 +54,16 @@ pub const fn yes_no(b: bool, style: YesNo) -> &'static str {
     }
 }
 
-/// One row of a detail view whose value the server sent (a name, a message), defanged as
-/// [`crate::output::Table::text_row`] defangs a table row: the detail-view constructor for
-/// untrusted text.
-pub fn fact(key: &str, value: impl AsRef<str>) -> (String, String) {
-    (key.to_owned(), crate::output::table::defang_line(value.as_ref()))
+/// One row of a detail view whose value is a name (a branch, a login, a URL), as the server
+/// sent it: the table defangs it as a [`Cell::Name`](crate::output::table::Cell::Name).
+pub fn fact_name(key: &str, value: impl AsRef<str>) -> (String, crate::output::table::Cell) {
+    (key.to_owned(), crate::output::table::Cell::name(value.as_ref()))
+}
+
+/// One row of a detail view whose value is prose (a title, a description, a message), as the
+/// server sent it: the table defangs it as a [`Cell::Prose`](crate::output::table::Cell::Prose).
+pub fn fact_prose(key: &str, value: impl AsRef<str>) -> (String, crate::output::table::Cell) {
+    (key.to_owned(), crate::output::table::Cell::prose(value.as_ref()))
 }
 
 /// `-` for an absent value, so a column never collapses.
@@ -116,10 +121,17 @@ pub fn rfc3339(ts: Option<&Timestamp>) -> String {
     ts.map(ToString::to_string).unwrap_or_default()
 }
 
-/// A state word (`open`, `merged`, `failure`, `running`, ...) coloured by the shared state map;
-/// a word the map does not know is printed unchanged.
-pub fn state_cell(term: &Term, state: impl Display) -> String {
-    autocolor(term, &state.to_string())
+/// A state word (`open`, `merged`, `failure`, `running`, ...) coloured by the shared state map,
+/// as a table cell gea drew; a word the map does not know is printed unchanged. Defanged before
+/// it is painted, since the server may have sent it.
+pub fn state_cell(term: &Term, state: impl Display) -> crate::output::table::Cell {
+    crate::output::table::Cell::drawn(state_word(term, state))
+}
+
+/// [`state_cell`] as text, for a state printed in a sentence or a detail view rather than a
+/// table.
+pub fn state_word(term: &Term, state: impl Display) -> String {
+    autocolor(term, &crate::output::table::defang_line(&state.to_string()))
 }
 
 /// A label's name, painted in the label's own colour on a colour terminal.
@@ -133,8 +145,10 @@ pub fn label_chip(term: &Term, label: &Label) -> String {
 }
 
 /// [`label_chip`] for a label that is not a [`Label`] (a label set's template): `name` painted in
-/// `color` on a colour terminal, plain otherwise.
+/// `color` on a colour terminal, plain otherwise, and [defanged](crate::output::table::defang_line)
+/// either way.
 pub fn chip(term: &Term, name: &str, color: &str) -> String {
+    let name = &crate::output::table::defang_line(name);
     match (term.color, color.parse::<HexColor>()) {
         (true, Ok(color)) => {
             let (r, g, b) = color.rgb();
@@ -152,12 +166,20 @@ pub fn chip(term: &Term, name: &str, color: &str) -> String {
 /// subset is small. Headings become bold, list bullets become `•`, fenced code is indented and
 /// dimmed, and inline emphasis markers are dropped. Everything else is passed through
 /// verbatim, because mangling text nobody asked to be reformatted is worse than leaving a `*`
-/// on screen. When output is not a terminal the text is returned unchanged — a piped body must
-/// stay byte-identical to what the server holds.
+/// on screen. When output is not a terminal the text is not reformatted at all.
+///
+/// Either way it is [defanged](crate::output::table::defang_block): a body is any user's text,
+/// a pipe so often ends on a terminal (`| less -R`), and its lines survive but its escape
+/// sequences and other controls do not, a lone carriage return included (unlike a diff in a
+/// pipe, a view's output goes through the output filter, which shows one). `--json` is how to
+/// read the body exactly as the server holds it.
 pub fn markdown(term: &Term, text: &str) -> String {
+    let text = crate::output::table::defang_block(text);
     if !term.tty {
-        return text.to_owned();
+        return text;
     }
+    // A terminal draws a leading byte-order mark as nothing, or as a box.
+    let text = crate::output::table::without_bom(&text).to_owned();
     let bold = anstyle::Style::new().bold();
     let dim = anstyle::Style::new().dimmed();
     let mut out = String::with_capacity(text.len() + 32);
@@ -271,13 +293,18 @@ mod tests {
         assert_eq!(chip("#12345"), "bug");
     }
 
-    /// A piped body must be byte-identical to what the server holds: a script doing
-    /// `gea issue view 1 --json body --jq .body > file` and one doing `gea issue view 1`
-    /// should not disagree about the text.
+    /// A piped body is not reformatted: its lines, indentation and markers are as the server
+    /// holds them, so `gea issue view 1 | grep` finds what the author wrote. It is defanged, as
+    /// a diff in a pipe is, because a pipe so often ends on a terminal (`| less -R`) that an
+    /// escape sequence planted in it would reach one; `--json body` is the exact bytes.
     #[test]
     fn markdown_is_untouched_when_output_is_not_a_terminal() {
         let src = "# Title\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
         assert_eq!(markdown(&Term::piped(), src), src);
+        assert_eq!(markdown(&Term::piped(), "a\x1b[8mhidden\n"), "a^[[8mhidden\n");
+        // Unlike a diff's, a lone carriage return is shown in a pipe: a view's output is
+        // filtered on its way out, a pipe included, and the filter would show it anyway.
+        assert_eq!(markdown(&Term::piped(), "a\rb\n"), "a^Mb\n");
         let rendered = markdown(&Term::tty(80), src);
         assert!(rendered.contains("Title"), "{rendered}");
         assert!(rendered.contains("• one"), "{rendered}");
@@ -350,10 +377,14 @@ mod tests {
 
     #[test]
     fn a_state_cell_is_coloured_only_on_a_colour_terminal_and_unknown_words_pass_through() {
+        use crate::output::table::Cell;
         let colour = Term { color: true, ..Term::tty(80) };
-        assert_eq!(state_cell(&colour, "open"), "\x1b[32mopen\x1b[0m");
-        assert_eq!(state_cell(&colour, "needs_rebase"), "needs_rebase");
-        assert_eq!(state_cell(&Term::piped(), "open"), "open");
+        assert_eq!(state_word(&colour, "open"), "\x1b[32mopen\x1b[0m");
+        assert_eq!(state_word(&colour, "needs_rebase"), "needs_rebase");
+        assert_eq!(state_word(&Term::piped(), "open"), "open");
+        assert_eq!(state_cell(&colour, "open"), Cell::drawn("\x1b[32mopen\x1b[0m"));
+        // A state the server sent is defanged before it is painted.
+        assert_eq!(state_word(&colour, "x\x1b[8m"), "x^[[8m");
     }
 
     /// Bug this prevents: a column and `--template '{{timeago .updated_at}}'` printing

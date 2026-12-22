@@ -9,6 +9,7 @@
 //! belongs to. Reads of a preference prefer the override and fall back to the top-level value,
 //! which is what makes `editor` global while `pager` differs for one slow instance.
 
+use crate::output::table::Cell;
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -467,7 +468,7 @@ fn list(globals: &GlobalOpts, _args: &ListArgs) -> Result<()> {
     emit.bind(&term).value(payload, |table| {
         table.headers(["KEY", "VALUE", "SOURCE"]);
         for (k, v, s) in &rows {
-            table.row([k.as_str(), v.as_str(), s.as_str()]);
+            table.row([Cell::name(k.as_str()), Cell::name(v.as_str()), Cell::name(s.as_str())]);
         }
     })
 }

@@ -104,7 +104,8 @@ fn token_prints_only_the_token() {
     let (result, out) =
         t::run_captured(&["runner", "token", "-R", "o/r"], every_scope(), t::checkout);
     result.unwrap();
-    assert_eq!(out, "tok-123\n");
+    // Exact bytes into a pipe, as every credential printer writes them: no newline added.
+    assert_eq!(out, "tok-123");
 }
 
 /// The older spellings print what `runner list` prints.
@@ -362,4 +363,220 @@ fn the_skipped_name_check_warning_is_one_line_of_prose() {
     );
     assert!(!w.contains("  "), "{w}");
     assert!(w.contains("whether 7 is also a runner's name (forbidden)"), "{w}");
+}
+
+/// **Security.** Bug this prevents: `gea runner token --output token.txt` leaving the
+/// registration token in a file every local user can read. It is created owner-only, and so is
+/// the file `gea user token create --output` writes.
+#[cfg(unix)]
+#[test]
+fn a_registration_token_saved_with_output_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = on(
+        t::transport(),
+        "POST",
+        "/api/v1/repos/o/r/actions/runners/registration-token",
+        Canned::json(200, r#"{"token":"s3cret"}"#),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token.txt");
+    let path_arg = path.display().to_string();
+    let (result, printed) =
+        t::run_captured(&["runner", "token", "--output", &path_arg], Arc::new(fake), t::checkout);
+    result.unwrap();
+    assert_eq!(printed, "");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "s3cret");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+/// Bug this prevents: `gea runner token --output` minting a registration token and only then
+/// failing to open the file, so the token was spent (and live on the server) with nowhere to
+/// go. The file is opened first; a destination that cannot be opened stops the command before
+/// anything is sent.
+#[test]
+fn an_unopenable_output_stops_before_the_token_is_minted() {
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake =
+        Arc::new(on(t::transport(), "POST", route, Canned::json(200, r#"{"token":"s3cret"}"#)));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing").join("token.txt");
+    let path_arg = path.display().to_string();
+    let (result, _) = t::run_captured(
+        &["runner", "token", "--output", &path_arg],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    assert!(result.is_err(), "an unopenable --output is an error");
+    assert!(
+        t::calls(&fake, "POST", route).is_empty(),
+        "nothing was minted: {:?}",
+        t::requests(&fake)
+    );
+}
+
+/// Bug this prevents: a registration token passed through the human-view filter, which would
+/// change any byte of it the filter escapes. A credential is written exactly as the server
+/// sent it.
+#[test]
+fn a_registration_token_is_written_exactly() {
+    let fake = on(
+        t::transport(),
+        "POST",
+        "/api/v1/repos/o/r/actions/runners/registration-token",
+        Canned::json(200, r#"{"token":"ab\u001b]c\u0007d"}"#),
+    );
+    let (result, printed) = t::run_captured(&["runner", "token"], Arc::new(fake), t::checkout);
+    result.unwrap();
+    assert_eq!(printed, "ab\x1b]c\x07d");
+}
+
+/// Bug this prevents: a refused request emptying the `--output` file that held the last good
+/// token, so a failed `gea runner token --output token.txt` lost the credential a script still
+/// needed. The file is emptied only by the first write of the new token; a failure leaves the
+/// old file as it was.
+#[cfg(unix)]
+#[test]
+fn a_failed_request_keeps_the_old_credential() {
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake = on(t::transport(), "POST", route, Canned::json(409, r#"{"message":"conflict"}"#));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token.txt");
+    std::fs::write(&path, "the old token\n").unwrap();
+    let path_arg = path.display().to_string();
+    let (result, _) =
+        t::run_captured(&["runner", "token", "--output", &path_arg], Arc::new(fake), t::checkout);
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "the old token\n");
+    let left: Vec<_> =
+        std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("token.txt")], "a stray file was left behind");
+}
+
+fn mint_into(path: &std::path::Path, reply: Canned) -> gitea_core::Result<()> {
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake = Arc::new(on(t::transport(), "POST", route, reply));
+    let arg = path.display().to_string();
+    t::run_captured(&["runner", "token", "--output", &arg], fake, t::checkout).0
+}
+
+fn minted() -> Canned {
+    Canned::json(200, r#"{"token":"s3cret"}"#)
+}
+
+/// **Security.** Bug this prevents: a credential written into a world-readable file. The file,
+/// the user's own, is made readable by its owner alone before the credential goes in.
+#[cfg(unix)]
+#[test]
+fn a_credential_makes_a_readable_file_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let readable = dir.path().join("readable.txt");
+    std::fs::write(&readable, "old\n").unwrap();
+    std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o666)).unwrap();
+    mint_into(&readable, minted()).unwrap();
+    let meta = std::fs::symlink_metadata(&readable).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&readable).unwrap(), "s3cret");
+}
+
+/// Bug this prevents: `--output ~/.token`, a symlink into a dotfiles repository, replaced by a
+/// regular file, so the dotfiles copy kept the old token and the link was gone. The link is
+/// followed, as any program follows it: its target gets the new token and is made private, and
+/// the link stays a link.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_destination_keeps_its_link_and_its_target_gets_the_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let dotfiles = home.path().join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
+    let target = dotfiles.join("token");
+    std::fs::write(&target, "the old token\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = home.path().join(".token");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    mint_into(&link, minted()).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "s3cret");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let left: Vec<_> =
+        std::fs::read_dir(&dotfiles).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("token")], "a stray file was left behind");
+}
+
+/// Bug this prevents: `--output` naming a file the user owns in a directory they cannot write
+/// (a read-only config directory) failing, as anything that needed a new file beside it would.
+/// The file is narrowed to 0600 and written in place, emptied only when the credential is
+/// written, so a refused request still leaves the old one.
+#[cfg(unix)]
+#[test]
+fn a_file_in_a_directory_you_cannot_write_is_narrowed_and_written_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let file = locked.join("token");
+    std::fs::write(&file, "the old token\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let restore = || std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    if std::fs::write(locked.join("probe"), "").is_ok() {
+        restore().unwrap();
+        return; // running as root: no directory is unwritable
+    }
+    let refused = mint_into(&file, Canned::json(409, r#"{"message":"conflict"}"#));
+    let kept = std::fs::read_to_string(&file).unwrap();
+    let written = mint_into(&file, minted());
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    let now = std::fs::read_to_string(&file).unwrap();
+    restore().unwrap();
+    assert!(refused.is_err());
+    assert_eq!(kept, "the old token\n", "a refused request emptied the file");
+    written.unwrap();
+    assert_eq!(now, "s3cret");
+    assert_eq!(mode, 0o600);
+}
+
+/// Bug this prevents: `gea runner token --dry-run --output token.txt` opening the file before
+/// the (withheld) request, creating it, narrowing it to 0600 and recording it as written, all
+/// for a token that was never asked for. A dry run does not touch the destination before the
+/// report: an existing file keeps its mode, and gets only the dry run's report.
+#[cfg(unix)]
+#[test]
+fn a_dry_run_does_not_open_a_credentials_destination() {
+    use std::os::unix::fs::PermissionsExt;
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake = Arc::new(on(t::transport(), "POST", route, minted()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token.txt");
+    std::fs::write(&path, "the old token\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let arg = path.display().to_string();
+    let (result, _) = t::run_captured(
+        &["runner", "token", "--dry-run", "--output", &arg],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    let _ = result;
+    assert!(t::calls(&fake, "POST", route).is_empty(), "a dry run sent the request");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "a dry run narrowed the file");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "the old token\n");
+}
+
+/// Bug this prevents: a refused `gea runner token --output new.txt` leaving an empty
+/// `new.txt` behind, made before the request, so a script that checks for the file takes the
+/// empty one for a token. A file the command created and never wrote is removed again; an
+/// existing one is never removed.
+#[cfg(unix)]
+#[test]
+fn a_refused_request_removes_the_file_it_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.txt");
+    let refused = mint_into(&path, Canned::json(409, r#"{"message":"conflict"}"#));
+    assert!(refused.is_err());
+    assert!(!path.exists(), "an empty file was left behind");
 }

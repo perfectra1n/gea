@@ -43,6 +43,7 @@
 //! allowlist would make a newer Gitea's fourth hook unreachable through the porcelain while
 //! `gea raw` kept working. Guessing wrong costs one 404 that names the hook.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::gitea_model::{EditGitHookOption, GitHook};
 use gitea_core::error::{Error, Result};
@@ -51,6 +52,7 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// The git hooks Gitea ships. Advisory — see the module comment.
@@ -179,7 +181,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 emit.list(&hooks, Shown::counted("git hooks").total(None), |table| {
                     table.headers(["NAME", "ACTIVE", "SCRIPT"]);
                     for h in &hooks {
-                        table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
+                        table.row([
+                            Cell::name(h.name.clone()),
+                            Cell::name(active(h).to_owned()),
+                            Cell::prose(summary(h)),
+                        ]);
                     }
                 })
             }
@@ -191,8 +197,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 }
                 // The human rendering of a script is the script. See the module comment.
                 if hook.content.is_empty() {
-                    return emit
-                        .empty(&format!("{} is not active: its script is empty", hook.name));
+                    return emit.empty(&format!(
+                        "{} is not active: its script is empty",
+                        defang_line(&hook.name)
+                    ));
                 }
                 emit.text(&verbatim(&hook.content))
             }
@@ -213,7 +221,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let body = EditGitHookOption { content: Some(content) };
                 let hook =
                     api.repo().edit_git_hook(&slug.owner, &slug.name, &a.hook, &body).await?;
-                emit.done(&format!("{} is now {} ({})", hook.name, active(&hook), summary(&hook)));
+                emit.done(&format!(
+                    "{} is now {} ({})",
+                    defang_line(&hook.name),
+                    active(&hook),
+                    defang_line(&summary(&hook))
+                ));
                 emit.one(&hook, |t| detail(t, &hook))
             }
 
@@ -363,9 +376,9 @@ fn summary(h: &GitHook) -> String {
 }
 
 fn detail(table: &mut Table, h: &GitHook) {
-    table.row(["name".to_owned(), h.name.clone()]);
-    table.row(["active".to_owned(), h.is_active.to_string()]);
-    table.row(["script".to_owned(), summary(h)]);
+    table.row([Cell::name("name".to_owned()), Cell::name(h.name.clone())]);
+    table.row([Cell::name("active".to_owned()), Cell::name(h.is_active.to_string())]);
+    table.row([Cell::name("script".to_owned()), Cell::prose(summary(h))]);
 }
 
 /// The whole point of the hidden `delete` subcommand.
@@ -436,7 +449,7 @@ mod tests {
 
         // ...and the table it is deliberately not going through would have flattened it.
         let mut table = Table::new(&crate::output::Term::piped());
-        table.row([SCRIPT.to_owned()]);
+        table.row([Cell::name(SCRIPT.to_owned())]);
         let flattened = table.render_to_string();
         assert!(!flattened.contains('\n') || flattened.lines().count() == 1);
         assert!(flattened.contains("exec >&2 echo no force pushes"), "{flattened:?}");
@@ -469,7 +482,11 @@ mod tests {
                 e.list(&hooks, Shown::counted("git hooks").total(None), |table| {
                     table.headers(["NAME", "ACTIVE", "SCRIPT"]);
                     for h in &hooks {
-                        table.row([h.name.clone(), active(h).to_owned(), summary(h)]);
+                        table.row([
+                            Cell::name(h.name.clone()),
+                            Cell::name(active(h).to_owned()),
+                            Cell::prose(summary(h)),
+                        ]);
                     }
                 })
             },

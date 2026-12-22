@@ -7,6 +7,7 @@
 //! only the most recent [`CLOSED_SCAN`] are looked at, so a repository with thousands of old pull
 //! requests is not walked. Each open match's checks are read, at most four at a time.
 
+use crate::output::table::Cell;
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
 use gitea_core::Result;
@@ -234,12 +235,12 @@ pub fn table(rows: &[LocalRow], term: &Term) -> String {
     for r in rows {
         let dash = || "-".to_owned();
         t.row([
-            if r.current { "*".to_owned() } else { String::new() },
-            defang_line(&r.branch),
-            r.number.map_or_else(dash, |n| format!("#{n}")),
-            r.state.map_or_else(dash, str::to_owned),
-            r.checks.map_or_else(dash, str::to_owned),
-            r.title.as_deref().map_or_else(dash, defang_line),
+            Cell::name(if r.current { "*".to_owned() } else { String::new() }),
+            Cell::name(r.branch.clone()),
+            Cell::name(r.number.map_or_else(dash, |n| format!("#{n}"))),
+            Cell::name(r.state.map_or_else(dash, str::to_owned)),
+            Cell::name(r.checks.map_or_else(dash, str::to_owned)),
+            Cell::prose(r.title.clone().unwrap_or_else(dash)),
         ]);
     }
     t.render_to_string()

@@ -113,12 +113,44 @@ impl Dest {
     /// The terminal what is written here is drawn for, by a command running on `console`:
     /// `console` itself for stdout, and a pipe for a file. A file is read by a program
     /// (`git apply`, `cut`, `jq`) as a pipe is, so it gets no colour, padding, banner or
-    /// pretty-printing, whatever terminal wrote it.
+    /// pretty-printing, whatever terminal wrote it. A path that is a terminal (`/dev/tty`, a
+    /// `/dev/pts/N`) is one, though, and is drawn for, and filtered, as a terminal.
     pub fn drawn_for(&self, console: &Term) -> Term {
         match self {
             Self::Stdout => *console,
+            // The dry-run report owns this file's text, which goes where stdout's would
+            // (stderr): drawn for that stream, the console.
+            Self::File(path) if crate::session::report_owns_output(path) => *console,
+            Self::File(path) if tty::path_is_terminal(path) => Term { tty: true, ..*console },
             Self::File(_) => Term::piped(),
         }
+    }
+}
+
+/// Whether what is written to `dest` really reaches a terminal: the stream stdout's text goes
+/// to in this run ([`Stream::current`]), stderr for an `--output` the dry-run report owns, or
+/// otherwise the file `--output` names. Ignores `GEA_FORCE_TTY`: it decides where a secret may
+/// go, not how to draw.
+pub fn reaches_a_terminal(dest: &Dest) -> bool {
+    reaches(
+        dest,
+        crate::session::report_owns_output,
+        tty::stream_is_terminal,
+        tty::path_is_terminal,
+    )
+}
+
+/// [`reaches_a_terminal`] with its three questions passed in.
+fn reaches(
+    dest: &Dest,
+    report_owns: impl Fn(&Path) -> bool,
+    stream_is_terminal: impl Fn(Stream) -> bool,
+    path_is_terminal: impl Fn(&Path) -> bool,
+) -> bool {
+    match dest {
+        Dest::Stdout => stream_is_terminal(Stream::current()),
+        Dest::File(path) if report_owns(path) => stream_is_terminal(Stream::Stderr),
+        Dest::File(path) => path_is_terminal(path),
     }
 }
 
@@ -332,12 +364,39 @@ pub fn write_bytes(
 
 /// The `--output <file>` destination for a text or JSON payload.
 pub fn open_dest(dest: &Dest) -> io::Result<Box<dyn Write>> {
+    open_dest_as(dest, Secrecy::Plain)
+}
+
+/// Whether what is written to a file is a credential.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Secrecy {
+    /// Ordinary output: the file is created with the umask's permissions.
+    #[default]
+    Plain,
+    /// A token, a session or another credential: a regular file is made readable by its owner
+    /// alone (mode 0600 on Unix), new or existing, and emptied only by the first write, so it
+    /// survives a command that fails first; one owned by someone else is refused. See
+    /// `secret_dest` for pipes, terminals and the shell's own descriptors.
+    ///
+    /// The limit: an existing file is narrowed in place, so a process that opened it while it
+    /// was still readable keeps its descriptor and can read what is written. Rename would close
+    /// that, at the cost of the cases in-place writing gets right (a symlink kept, a file in a
+    /// directory you cannot write, the shell's own redirection), so the advice instead is to
+    /// write a credential to a new path when an existing reader matters (docs/output.md).
+    Secret,
+}
+
+/// [`open_dest`] for output that may be a credential.
+pub fn open_dest_as(dest: &Dest, secrecy: Secrecy) -> io::Result<Box<dyn Write>> {
     match dest {
         Dest::Stdout => Ok(stdout()),
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
         Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
-        Dest::File(path) => Ok(Box::new(create_file(path)?)),
+        Dest::File(path) => match secrecy {
+            Secrecy::Plain => Ok(Box::new(create_file(path)?)),
+            Secrecy::Secret => secret_dest(path),
+        },
     }
 }
 
@@ -445,18 +504,395 @@ pub mod capture {
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
-    let file = std::fs::File::create(path)?;
+    let file = opening().write(true).create(true).truncate(true).open(path)?;
     crate::session::note_opened(path);
     Ok(file)
+}
+
+/// Where a [`Secrecy::Secret`] goes. Opened before anything is asked of the server, and
+/// judged by what was opened (the descriptor, not the path, so a symlink is followed as any
+/// program follows it and nothing can be swapped in between):
+///
+/// - a descriptor the shell already opened (`/dev/stdout`, `/dev/fd/N`, `/proc/self/fd/N`,
+///   which is what `>(cmd)` passes): written to as the shell opened it, appended to, never
+///   emptied or narrowed, since the shell owns that file (`--output /dev/stdout >> log`);
+/// - anything else is opened for writing, created 0600 if it is new, never truncated on open:
+///   - not a regular file (`/dev/null`, a terminal, a pipe): written to directly;
+///   - a regular file this user owns: narrowed to 0600 now, and emptied only by the first real
+///     write, after the server answered, so a refused request leaves the old credential;
+///   - a regular file someone else owns: refused, since it cannot be made private.
+fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
+    let out: Box<dyn Write> = if inherited(path) {
+        Box::new(opening().append(true).open(path)?)
+    } else {
+        // Whether this opening made the file: one it made and never wrote is removed again,
+        // and so is one an error below leaves behind.
+        let (file, made) = open_secret_file(path)?;
+        let gone = made.clone();
+        removing_on_error(gone.as_deref(), move || -> io::Result<Box<dyn Write>> {
+            let meta = file.metadata()?;
+            let kind = Kind::of(&meta);
+            let origin = if made.is_some() { Origin::Made } else { Origin::Found };
+            match verdict(kind, origin, owner(&meta), effective_uid(), || narrow(&file)) {
+                Verdict::Write => {}
+                Verdict::WriteAndWarn(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "warning: {} could not be made readable by you alone ({e}); its \
+                         filesystem may not keep Unix permissions. Writing the credential anyway.",
+                        table::defang_line(&path.display().to_string())
+                    );
+                }
+                Verdict::Refuse => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to write a credential to {}: it belongs to someone else. \
+                             Choose a file of your own.",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            if kind != Kind::Regular {
+                return Ok(Box::new(file));
+            }
+            Ok(Box::new(InPlace { file, emptied: false, made }))
+        })?
+    };
+    crate::session::note_opened(path);
+    Ok(out)
+}
+
+/// What kind of file a credential is bound for, as far as who may own it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A regular file: held to its owner, and narrowed to them.
+    Regular,
+    /// A character device (a terminal, `/dev/null`): the system's or the user's own to write
+    /// to, never another user's terminal.
+    Device,
+    /// Anything else that opens (a FIFO): held to its owner, written as it is.
+    Other,
+}
+
+impl Kind {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if meta.file_type().is_char_device() {
+                return Self::Device;
+            }
+        }
+        if meta.is_file() { Self::Regular } else { Self::Other }
+    }
+}
+
+/// Whether the file a credential is bound for was made by this run's open or was there before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Made,
+    Found,
+}
+
+/// What becomes of a file a credential is bound for.
+#[derive(Debug)]
+enum Verdict {
+    /// Written (a regular file now readable by its owner alone).
+    Write,
+    /// The user's regular file, but its mode could not be narrowed (a filesystem without Unix
+    /// modes).
+    WriteAndWarn(io::Error),
+    /// Someone else's: never written, whatever `chmod` would do.
+    Refuse,
+}
+
+/// The verdict on a file of `kind` owned by `file_uid` for a process whose effective uid is
+/// `euid`. Every kind but a device that was there before (`origin`) is held to its owner, read
+/// from the owner rather than from whether `narrow` works; `narrow` runs only on the user's own
+/// regular file, or one this run made.
+fn verdict(
+    kind: Kind,
+    origin: Origin,
+    file_uid: u32,
+    euid: u32,
+    narrow: impl FnOnce() -> io::Result<()>,
+) -> Verdict {
+    // A character device the system owns (`/dev/null`, `/dev/tty`) or the user's own terminal;
+    // never another user's (`/dev/pts/N` belongs to whoever is logged in on it).
+    if kind == Kind::Device {
+        return if file_uid == euid || file_uid == 0 { Verdict::Write } else { Verdict::Refuse };
+    }
+    // A file this run made is the user's, whatever owner the filesystem reports for it (CIFS,
+    // vfat with `uid=`, NFS with root squash report another).
+    if origin == Origin::Found && file_uid != euid {
+        return Verdict::Refuse;
+    }
+    if kind != Kind::Regular {
+        return Verdict::Write;
+    }
+    match narrow() {
+        Ok(()) => Verdict::Write,
+        Err(e) => Verdict::WriteAndWarn(e),
+    }
+}
+
+/// `f`'s result, with the file at `made` (one this run created) removed when it fails.
+fn removing_on_error<T>(made: Option<&Path>, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let result = f();
+    if result.is_err()
+        && let Some(path) = made
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// The uid that owns `meta`'s file.
+#[cfg(unix)]
+fn owner(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid()
+}
+
+/// The process's effective uid: the one its files are owned by.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Elsewhere there is no uid to compare, so every file counts as the user's.
+#[cfg(not(unix))]
+fn owner(_meta: &std::fs::Metadata) -> u32 {
+    0
+}
+
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
+}
+
+/// Whether `path` names a descriptor this process inherited from the shell.
+fn inherited(path: &Path) -> bool {
+    path.starts_with("/dev/fd")
+        || path.starts_with("/proc/self/fd")
+        || ["/dev/stdout", "/dev/stderr"].iter().any(|p| path == Path::new(p))
+}
+
+/// `path` opened for writing, never truncated, and the file this open created, if it did: an
+/// exclusive create first (only its owner can read the new file), then the file already there,
+/// then, for a symlink to a file not there yet, its target created through it. The
+/// answer is what the open did, not a look beforehand that another process could overtake.
+///
+/// Opened without waiting, so a FIFO nobody reads fails here rather than hanging the command
+/// before it has asked the server for anything; the descriptor then blocks again, as a write
+/// should.
+fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)> {
+    let new = || {
+        let mut options = opening();
+        without_waiting(private(options.write(true)));
+        options
+    };
+    let opened = match new().create_new(true).open(path) {
+        Ok(file) => (file, Some(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            match without_waiting(opening().write(true)).open(path) {
+                Ok(file) => (file, None),
+                // A symlink to a file not there yet (a dotfiles link): the exclusive create does
+                // not follow it, so its target is created, exclusively, by its own path.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let (file, target) = create_through(path)?;
+                    (file, Some(target))
+                }
+                Err(e) if nobody_reads(&e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!(
+                            "{} is a FIFO nobody is reading; start its reader first",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    settled(opened, blocking)
+}
+
+/// `opened` once `block` has made its descriptor wait again, or the error, with the file this
+/// run made removed: nothing it created is left behind by a failure after the open.
+fn settled(
+    opened: (std::fs::File, Option<PathBuf>),
+    block: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<(std::fs::File, Option<PathBuf>)> {
+    if let Err(e) = block(&opened.0) {
+        if let Some(made) = &opened.1 {
+            let _ = std::fs::remove_file(made);
+        }
+        return Err(e);
+    }
+    Ok(opened)
+}
+
+/// The file a symlink at `link` names, created exclusively (0600, without waiting) by its
+/// resolved path, and that path. A target that appeared since the link was found dangling is
+/// not this run's, so it is an error rather than a file gea would remove as its own.
+fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+    let mut target = link.to_path_buf();
+    // Follow a chain of links (a dotfiles link to another), as the kernel would, to the name
+    // that does not exist yet.
+    for _ in 0..40 {
+        match std::fs::read_link(&target) {
+            Ok(next) => {
+                // A relative target is relative to the directory the link really is in, so
+                // `..` climbs from there, not from how the link's path is spelled.
+                target = match target.parent() {
+                    Some(dir) if next.is_relative() => real_dir(dir)?.join(next),
+                    _ => next,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    // The name that does not exist yet, under its real directory: the path recorded as made
+    // is the file that was created, however the links spelled it.
+    if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
+        target = real_dir(dir)?.join(name);
+    }
+    let mut options = opening();
+    without_waiting(private(options.write(true).create_new(true)));
+    Ok((options.open(&target)?, target))
+}
+
+/// Where `dir` really is: canonicalized, the empty parent of a bare name (`token`) being the
+/// working directory.
+fn real_dir(dir: &Path) -> io::Result<PathBuf> {
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    std::fs::canonicalize(dir)
+}
+
+/// Options for opening an output file: with `O_NOCTTY`, so a terminal named by `--output`
+/// (`/dev/pts/N`) never becomes the process's controlling terminal by being opened.
+#[cfg(unix)]
+fn opening() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new(); // the one open: every other goes through here
+    options.custom_flags(libc::O_NOCTTY);
+    options
+}
+
+#[cfg(not(unix))]
+fn opening() -> std::fs::OpenOptions {
+    std::fs::OpenOptions::new() // the one open: every other goes through here
+}
+
+/// `options` (from [`opening`]) opening without waiting for a FIFO's reader. The custom flags
+/// are replaced, not added to, so `O_NOCTTY` is set again with `O_NONBLOCK`.
+#[cfg(unix)]
+fn without_waiting(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+}
+
+#[cfg(not(unix))]
+fn without_waiting(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    options
+}
+
+/// Writes to `file` wait again, once it is open.
+#[cfg(unix)]
+fn blocking(file: &std::fs::File) -> io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(file)?;
+    fcntl_setfl(file, flags - OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn blocking(_file: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether `e` is a non-waiting open of a FIFO that has no reader.
+fn nobody_reads(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ENXIO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// `options` creating a file only its owner can read.
+#[cfg(unix)]
+fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600)
+}
+
+/// Elsewhere the file's permissions are its directory's: there is no mode bit to set.
+#[cfg(not(unix))]
+fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    options
+}
+
+/// Make `file` readable by its owner alone. It fails on a filesystem without Unix modes.
+#[cfg(unix)]
+fn narrow(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn narrow(_file: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// A credential's regular file, emptied by its first real write and not before: a command that
+/// fails before it prints leaves the old content, and a file this command made, then never
+/// wrote, is removed when it is dropped, so a refused request leaves nothing behind.
+struct InPlace {
+    file: std::fs::File,
+    emptied: bool,
+    /// The path, when this command created the file: removed on drop unless written.
+    made: Option<PathBuf>,
+}
+
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        if let Some(path) = self.made.take().filter(|_| !self.emptied) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Write for InPlace {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.emptied {
+            self.file.set_len(0)?;
+            self.emptied = true;
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// `--output`'s file for the dry-run report, which comes after the command: appended to when the
 /// command already wrote there, so neither overwrites the other, and created otherwise.
 pub fn open_report_file(path: &Path) -> io::Result<std::fs::File> {
     if crate::session::output_written() {
-        std::fs::OpenOptions::new().create(true).append(true).open(path)
+        opening().create(true).append(true).open(path)
     } else {
-        std::fs::File::create(path)
+        opening().write(true).create(true).truncate(true).open(path)
     }
 }
 
@@ -681,6 +1117,1020 @@ mod tests {
             "print through crate::output::stdout or the output facade:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// Bug this prevents: a command writing its answer through [`stdout`] itself, which is
+    /// stdout whatever `--output` says. `gea web … --output page.json` printed the response and
+    /// left the file unwritten, and so did `gea raw search`, `gea auth export --web` and the
+    /// web sign-in's confirmation. A command's output goes through the output facade
+    /// (`cmd::support::emit`), whose sink is `--output`'s file or stdout; only the places listed
+    /// here, each of which `--output` cannot apply to, call [`stdout`] themselves.
+    #[test]
+    fn only_the_output_facade_reaches_stdout_past_output() {
+        // (file, why `--output` does not apply to what it writes)
+        const EXEMPT: &[(&str, &str)] = &[
+            (
+                "cmd/support/emit.rs",
+                "the facade itself, and the bare --json field listing documented as stdout",
+            ),
+            ("raw.rs", "the bare --json field listing, documented as stdout like the facade's"),
+            ("cmd/completion/engine.rs", "the shell's completion protocol, which takes no flags"),
+            ("cmd/auth/git_credential.rs", "git's credential-helper protocol, which git reads"),
+        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs")
+                    || test_file
+                    || rel.starts_with("output/")
+                    || EXEMPT.iter().any(|(f, _)| *f == rel)
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.contains("output::stdout()") {
+                        offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "write a command's output through cmd::support::Emit, so --output reaches it:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// **Security.** Bug this prevents: a credential written with `--output` into a file every
+    /// local user can read. A new file is created 0600, and an existing one of the user's (left
+    /// 0644 by an earlier run, or by `touch`) is narrowed to 0600 before the credential goes in.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_lands_in_a_file_only_its_owner_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let fresh = dir.path().join("fresh");
+        let old = dir.path().join("old");
+        std::fs::write(&old, "an earlier run's output, longer than the token\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for path in [&fresh, &old] {
+            let mut out = open_dest_as(&Dest::File(path.clone()), Secrecy::Secret).unwrap();
+            out.write_all(b"s3cret\n").unwrap();
+            out.flush().unwrap();
+            drop(out);
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "s3cret\n");
+        }
+    }
+
+    /// **Security.** Bug this prevents: ownership read from whether `chmod` worked. A file of
+    /// the user's on a filesystem without Unix modes (vfat, CIFS, some FUSE) was refused as
+    /// someone else's; and a foreign file whose `chmod` happened to work would be written. The
+    /// owner is compared with the effective uid: someone else's file is refused whatever
+    /// `chmod` does, and the user's own is written, with a warning when it cannot be narrowed.
+    #[cfg(unix)]
+    #[test]
+    fn ownership_is_read_from_the_owner_not_from_chmod() {
+        let failed = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let regular = Kind::Regular;
+        assert!(matches!(verdict(regular, Origin::Found, 1000, 1000, || Ok(())), Verdict::Write));
+        assert!(matches!(
+            verdict(regular, Origin::Found, 1000, 1000, failed),
+            Verdict::WriteAndWarn(_)
+        ));
+        assert!(matches!(verdict(regular, Origin::Found, 0, 1000, || Ok(())), Verdict::Refuse));
+        assert!(matches!(verdict(regular, Origin::Found, 0, 1000, failed), Verdict::Refuse));
+        // The effective uid is the owner of a file this process makes.
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        std::fs::write(&mine, "").unwrap();
+        assert_eq!(effective_uid(), std::fs::metadata(&mine).unwrap().uid());
+    }
+
+    /// **Security.** Bug this prevents: `--output /dev/pts/7`, another user's terminal,
+    /// receiving the credential, because every character device was accepted whoever owned
+    /// it. A device the system owns (`/dev/null`, `/dev/tty`) or the user's own terminal is
+    /// written; one another user owns is refused.
+    #[test]
+    fn another_users_terminal_is_refused() {
+        let never = || -> io::Result<()> { panic!("a device is not narrowed") };
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 1001, 1000, never), Verdict::Refuse));
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 0, 1000, never), Verdict::Write));
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 1000, 1000, never), Verdict::Write));
+    }
+
+    /// Bug this prevents: `--output` on CIFS, a vfat mount with `uid=` or NFS with root
+    /// squash, where a file reports an owner other than whoever made it: gea made the file,
+    /// read the owner as someone else's, removed it and refused. A file this run created is
+    /// the user's by construction; only one that was there before is held to its owner.
+    #[test]
+    fn a_file_this_run_made_is_not_held_to_its_reported_owner() {
+        let failed = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(matches!(verdict(Kind::Regular, Origin::Made, 0, 1000, || Ok(())), Verdict::Write));
+        assert!(matches!(
+            verdict(Kind::Regular, Origin::Made, 0, 1000, failed),
+            Verdict::WriteAndWarn(_)
+        ));
+        assert!(matches!(
+            verdict(Kind::Regular, Origin::Found, 0, 1000, || Ok(())),
+            Verdict::Refuse
+        ));
+    }
+
+    /// **Security.** Bug this prevents: a credential written into a FIFO or a socket someone
+    /// else owns, because only a regular file's owner was checked; whoever made it reads the
+    /// token. Every kind of file is held to its owner but a character device (a terminal,
+    /// `/dev/null`), which belongs to the system and is the user's to write to. Only a regular
+    /// file is narrowed.
+    #[test]
+    fn every_kind_of_file_but_a_device_is_held_to_its_owner() {
+        let never = || -> io::Result<()> { panic!("only a regular file is narrowed") };
+        assert!(matches!(verdict(Kind::Other, Origin::Found, 0, 1000, never), Verdict::Refuse));
+        assert!(matches!(verdict(Kind::Other, Origin::Found, 1000, 1000, never), Verdict::Write));
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 0, 1000, never), Verdict::Write));
+    }
+
+    /// Bug this prevents: `--output fifo` with nobody reading it hanging the command in `open`,
+    /// before it has even asked the server. The open does not wait: it fails, saying so.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_nobody_reads_fails_instead_of_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_dest_as(&Dest::File(fifo), Secrecy::Secret).map(drop));
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("no hang");
+        let e = opened.expect_err("nobody reads it");
+        assert!(e.to_string().contains("nobody is reading"), "{e}");
+    }
+
+    /// Bug this prevents: `--output ~/.config/tool/token`, a dotfiles symlink to a file not
+    /// written yet, refused with "No such file" because the exclusive create does not follow a
+    /// link and the fallback did not create. The target is created through the link, readable
+    /// by its owner alone, and the owner and kind checks apply to what was opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_missing_file_creates_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-token");
+        let link = dir.path().join("token");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut out = open_dest_as(&Dest::File(link.clone()), Secrecy::Secret).expect("opens");
+        out.write_all(b"s3cret\n").unwrap();
+        drop(out);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "s3cret\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        // Made and never written, the target is removed again; the link stays.
+        let other = dir.path().join("other");
+        let link2 = dir.path().join("token2");
+        std::os::unix::fs::symlink(&other, &link2).unwrap();
+        drop(open_dest_as(&Dest::File(link2.clone()), Secrecy::Secret).unwrap());
+        assert!(!other.exists());
+        assert!(std::fs::symlink_metadata(&link2).is_ok());
+    }
+
+    /// Bug this prevents: `--output /dev/pts/N` (a terminal the process has none of) made the
+    /// process's controlling terminal by the open that writes to it, so a hangup there reaches
+    /// gea. Every open of an output file here goes through [`opening`], which sets `O_NOCTTY`.
+    #[test]
+    fn every_output_open_sets_o_noctty() {
+        let src = include_str!("mod.rs");
+        let shipping = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let bare: Vec<&str> = shipping
+            .lines()
+            .filter(|l| {
+                (l.contains("OpenOptions::new()") || l.contains("File::create("))
+                    && !l.contains("// the one open")
+            })
+            .collect();
+        assert!(bare.is_empty(), "open through `opening()`:\n{}", bare.join("\n"));
+    }
+
+    /// Bug this prevents: a symlink's target that another process made between gea's two opens
+    /// recorded as gea's own, so a failure then deleted a file gea never created. The target is
+    /// created exclusively, by its resolved path, and one already there is not gea's.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_is_created_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("token");
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let (_, made) = create_through(&link).unwrap();
+        assert_eq!(made, dir.path().join("target"));
+        // Appeared in between: not created, and not touched.
+        std::fs::write(dir.path().join("target"), "theirs").unwrap();
+        let e = create_through(&link).map(drop).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(dir.path().join("target")).unwrap(), "theirs");
+    }
+
+    /// Bug this prevents: a dotfiles link whose target climbs out of a symlinked directory
+    /// (`~/.config/tool -> dotfiles/tool`, `token -> ../shared/token`) resolved as text, so
+    /// `..` went up from the link's spelling rather than from where the directory really is,
+    /// and the credential was created somewhere else. The parent is resolved first.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_climbs_from_the_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dotfiles/tool")).unwrap();
+        std::fs::create_dir_all(root.join("dotfiles/shared")).unwrap();
+        std::fs::create_dir_all(root.join("home/.config")).unwrap();
+        std::os::unix::fs::symlink(root.join("dotfiles/tool"), root.join("home/.config/tool"))
+            .unwrap();
+        // A link in the real directory, then a second one in the chain, relative to the first.
+        std::os::unix::fs::symlink("hop", root.join("dotfiles/tool/token")).unwrap();
+        std::os::unix::fs::symlink("../shared/token", root.join("dotfiles/tool/hop")).unwrap();
+        let link = root.join("home/.config/tool/token");
+        let (_, made) = create_through(&link).unwrap();
+        assert_eq!(made, root.join("dotfiles/shared/token").canonicalize().unwrap());
+        assert!(root.join("dotfiles/shared/token").exists());
+    }
+
+    /// Bug this prevents: `--output token`, a bare name that is a dangling relative symlink,
+    /// failing with "No such file", because the link's parent is the empty path and that does
+    /// not resolve. An empty parent is the working directory. Run in a child process whose
+    /// working directory is a scratch one, so this process's own is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_link_name_resolves_from_the_working_directory() {
+        const CHILD: &str = "GEA_TEST_BARE_LINK_DIR";
+        if let Ok(dir) = std::env::var(CHILD) {
+            // The child: its working directory is `dir`, and `token -> target` is in it.
+            let (_, made) = create_through(Path::new("token")).unwrap();
+            let made = made.canonicalize().unwrap();
+            assert_eq!(made, Path::new(&dir).join("target").canonicalize().unwrap());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("token")).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::tests::a_bare_link_name_resolves_from_the_working_directory",
+            ])
+            .arg("--nocapture")
+            .env(CHILD, dir.path())
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child failed");
+        assert!(dir.path().join("target").exists());
+    }
+
+    /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
+    /// block again failed after the open.
+    #[test]
+    fn a_failure_after_the_open_removes_the_file_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made");
+        let file = std::fs::File::create(&made).unwrap();
+        let failing = |_: &std::fs::File| -> io::Result<()> { Err(io::Error::other("fcntl")) };
+        assert!(settled((file, Some(made.clone())), failing).is_err());
+        assert!(!made.exists());
+        let had = dir.path().join("had");
+        let file = std::fs::File::create(&had).unwrap();
+        assert!(settled((file, None), failing).is_err());
+        assert!(had.exists());
+    }
+
+    /// **Security.** Bug this prevents: `gea auth export --web --dry-run --json --output f`
+    /// (the report owns stdout, so `--output`'s text goes to stderr) printing a full-account
+    /// session to a terminal stderr, because only `f` was asked whether it is a terminal. What
+    /// is asked is the stream the text really reaches.
+    #[test]
+    fn a_terminal_is_judged_by_the_stream_the_text_reaches() {
+        let path = PathBuf::from("/tmp/session.json");
+        let file = Dest::File(path.clone());
+        let tty_stderr = |s: Stream| s == Stream::Stderr;
+        let not_a_tty = |_: &Path| false;
+        // The report owns the file's text: it goes to stderr, a terminal.
+        assert!(reaches(&file, |p| p == path.as_path(), tty_stderr, not_a_tty));
+        // Not owned: the file itself is asked.
+        assert!(!reaches(&file, |_| false, tty_stderr, not_a_tty));
+        assert!(reaches(&file, |_| false, |_| false, |_| true));
+        // Stdout: the stream it is in this run.
+        assert!(!reaches(&Dest::Stdout, |_| false, tty_stderr, not_a_tty));
+    }
+
+    /// Bug this prevents: whether this run made the file decided by a look before the open, so
+    /// a file another process created in between counted as this run's, and was removed when
+    /// the command failed. The open itself says: an exclusive create first, then the existing
+    /// file.
+    #[test]
+    fn whether_the_file_is_new_is_what_the_open_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh");
+        let (_, made) = open_secret_file(&fresh).unwrap();
+        assert!(made.as_deref() == Some(fresh.as_path()) && fresh.exists());
+        let old = dir.path().join("old");
+        std::fs::write(&old, "kept").unwrap();
+        let (_, made) = open_secret_file(&old).unwrap();
+        assert!(made.is_none());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "kept");
+    }
+
+    /// Bug this prevents: a refused or failed `--output` leaving behind an empty file this run
+    /// made. Every error after the file is created removes it again; a file that was there
+    /// before is left alone.
+    #[test]
+    fn an_error_removes_a_file_this_run_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made");
+        let had = dir.path().join("had");
+        std::fs::write(&made, "").unwrap();
+        std::fs::write(&had, "kept").unwrap();
+        let fail = || -> io::Result<()> { Err(io::Error::other("refused")) };
+        assert!(removing_on_error(Some(&made), fail).is_err());
+        assert!(!made.exists());
+        assert!(removing_on_error(None, fail).is_err());
+        assert_eq!(std::fs::read_to_string(&had).unwrap(), "kept");
+        let made = dir.path().join("ok");
+        std::fs::write(&made, "").unwrap();
+        removing_on_error(Some(&made), || Ok(())).unwrap();
+        assert!(made.exists());
+    }
+
+    /// Bug this prevents: `gea auth token --output /dev/null` (or a pipe, a terminal, a bash
+    /// process substitution) failing, because a secret's file was chmodded and truncated
+    /// whatever it was. Only a regular file is narrowed; anything else is written as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_can_go_to_a_device_or_a_pipe() {
+        let null = PathBuf::from("/dev/null");
+        let mut out = open_dest_as(&Dest::File(null), Secrecy::Secret).expect("/dev/null opens");
+        out.write_all(b"s3cret\n").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here: /dev/null has made the point
+        }
+        // A reader already there, as a shell's `<(…)` or a waiting `cat` would be: the FIFO is
+        // the user's own, so it is written.
+        let mut reader = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo)
+        }
+        .unwrap();
+        let mut out = open_dest_as(&Dest::File(fifo), Secrecy::Secret).expect("a pipe opens");
+        out.write_all(b"s3cret\n").unwrap();
+        drop(out);
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "s3cret\n");
+    }
+
+    /// **Security.** Bug this prevents: a human view, a confirmation or a note formatting a
+    /// value the server sent (a title, a login, a URL) into what it prints without defanging it.
+    /// The output filter catches every control but the SGR and OSC 8 sequences gea draws itself,
+    /// so such a value can still hide text or fake a link; `notification view` and `wiki view`
+    /// did. Every `format!`, `write!`, `writeln!` or `push_str` here that puts one of the fields
+    /// below into its text must defang it (`defang_line`, `defang_block`,
+    /// `render::markdown`, `sanitize`), format it with `{:?}` (which escapes controls), or say on
+    /// its line, or the one above, `// raw on purpose: <why>` (a request body, a value that
+    /// is defanged where it is printed).
+    #[test]
+    fn server_text_is_defanged_where_it_is_formatted() {
+        const FIELDS: &[&str] = &[
+            "title",
+            "login",
+            "user",
+            "name",
+            "full_name",
+            "body",
+            "html_url",
+            "description",
+            "message",
+            "content",
+            "display_title",
+            "tag_name",
+            "website",
+            "subject",
+            "filename",
+            "email",
+            "location",
+        ];
+        // `paint` and `cell` draw their text past the table's defanging, as `push_str` does.
+        const SINKS: &[&str] =
+            &["format!(", "writeln!(", "write!(", "push_str(", "paint(", "cell("];
+        // `encode::seg` percent-encodes a path segment, so a value in it is not shown raw.
+        const SAFE: &[&str] = &[
+            "defang",
+            "sanitize",
+            "markdown(",
+            "escape_unprintable",
+            "prose_name",
+            "encode::seg(",
+        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                // Shipping code only, comments blanked so a field named in prose is not code.
+                let mut code_lines = Vec::new();
+                for (n, line) in lines.iter().enumerate() {
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    code_lines.push(strip_comment(line));
+                }
+                let code = code_lines.join("\n");
+                for sink in SINKS {
+                    for (at, _) in code.match_indices(sink) {
+                        if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                            continue;
+                        }
+                        let call = call_text(&code[at..], sink.len());
+                        let shown = shown_raw(call, sink.len());
+                        // Locals bound earlier in the same function from a server field and not
+                        // defanged where they were bound (`let name = author.name.clone();`): a
+                        // sink showing one is showing the field.
+                        let tainted =
+                            tainted_locals(&code[fn_start(&code[..at])..at], FIELDS, SAFE);
+                        // Judged argument by argument: one defanged value beside a raw one
+                        // does not make the raw one safe.
+                        let names_field = shown.iter().any(|arg| {
+                            (FIELDS.iter().any(|f| names(arg, f))
+                                || tainted.iter().any(|local| mentions(arg, local)))
+                                && !SAFE.iter().any(|s| arg.contains(s))
+                        });
+                        // A whole call defanged where it is used: `defang_line(&format!(..))`.
+                        let wrapped = ["defang_line(&", "defang_prose_line(&", "defang_block(&"]
+                            .iter()
+                            .any(|f| code[..at].trim_end().ends_with(f));
+                        if !names_field || wrapped {
+                            continue;
+                        }
+                        let line = code[..at].matches('\n').count();
+                        let marked = |n: usize| {
+                            lines.get(n).is_some_and(|l| l.contains("// raw on purpose:"))
+                        };
+                        if marked(line) || (line > 0 && marked(line - 1)) {
+                            continue;
+                        }
+                        offenders.push(format!("{rel}:{}: {}", line + 1, lines[line].trim()));
+                    }
+                }
+            }
+        }
+        offenders.sort();
+        offenders.dedup();
+        assert!(
+            offenders.is_empty(),
+            "defang the server's text where it is formatted, or mark the line \
+             `// raw on purpose: <why>`:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Bug this prevents: an issue title, a description, a commit subject or a user's display
+    /// name shown through the name filter, which escapes every zero-width joiner, so `👨‍👩‍👧`
+    /// in a title came out as `👨\u{200d}👩\u{200d}👧`. Prose is shown with `defang_prose_line`
+    /// (or `Cell::prose`, `fact_prose`), which keeps the joiners and marks prose needs. A repository's
+    /// `full_name` is `owner/name`, a name, so it is held to the name filter. Mark a line that
+    /// means it `// name on purpose: <why>`.
+    #[test]
+    fn prose_is_not_shown_through_the_name_filter() {
+        const PROSE: &[&str] =
+            &["title", "display_title", "body", "description", "message", "subject", "full_name"];
+        const SINKS: &[&str] = &["defang_line(", "Cell::name(", "fact_name(", "name_row("];
+        // The receivers whose `full_name` is a repository's `owner/name`.
+        const REPOS: &[&str] = &["repo", "r", "fork", "parent", "source", "updated"];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                let mut code_lines = Vec::new();
+                for (n, line) in lines.iter().enumerate() {
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    code_lines.push(strip_comment(line));
+                }
+                let code = code_lines.join("\n");
+                for sink in SINKS {
+                    for (at, _) in code.match_indices(sink) {
+                        if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                            continue;
+                        }
+                        let call = call_text(&code[at..], sink.len());
+                        if !reads_prose(call, PROSE, REPOS) {
+                            continue;
+                        }
+                        let line = code[..at].matches('\n').count();
+                        let marked = |n: usize| {
+                            lines.get(n).is_some_and(|l| l.contains("// name on purpose:"))
+                        };
+                        if marked(line) || (line > 0 && marked(line - 1)) {
+                            continue;
+                        }
+                        offenders.push(format!("{rel}:{}: {}", line + 1, lines[line].trim()));
+                    }
+                }
+            }
+        }
+        offenders.sort();
+        offenders.dedup();
+        assert!(
+            offenders.is_empty(),
+            "show prose with defang_prose_line, Cell::prose or fact_prose, or mark the line \
+             `// name on purpose: <why>`:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Whether `call` reads one of the `prose` fields (`x.title`), a local named after one
+    /// (`title`, or `{title}` in a format string), a `full_name` of a receiver not in `repos`, a
+    /// person's display name (an author's, a committer's), or a local named for a title.
+    fn reads_prose(call: &str, prose: &[&str], repos: &[&str]) -> bool {
+        // String literals blanked, so a label such as `"title"` is not a read, but their inline
+        // captures (`{subject}`) kept.
+        let mut bare = String::new();
+        let mut captures = String::new();
+        let (mut in_str, mut escaped) = (false, false);
+        for c in call.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if in_str => escaped = true,
+                '"' => in_str = !in_str,
+                _ if in_str => captures.push(c),
+                _ => bare.push(c),
+            }
+        }
+        // A person's display name: `.name` of an author, committer or tagger (or a `person`), or a
+        // local holding one; and a local named for a title (`issue_title`).
+        const PEOPLE: &[&str] = &["author", "committer", "tagger", "person"];
+        let words: Vec<&str> = bare.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+        // A people word used as a value itself (`&author`, `person(..)`), not to reach a field.
+        let whole = |p: &str| {
+            bare.match_indices(p).any(|(at, _)| {
+                let before = bare[..at].chars().next_back();
+                let after = bare[at + p.len()..].chars().next();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            })
+        };
+        let person = PEOPLE.iter().any(|p| words.contains(p))
+            && (names(&bare, "name") || PEOPLE.iter().any(|p| whole(p)));
+        let titled = words.iter().any(|word| word.ends_with("_title"));
+        if person || titled {
+            return true;
+        }
+        prose.iter().any(|f| {
+            let field = if *f == "full_name" {
+                bare.match_indices(".full_name").any(|(at, _)| {
+                    let head = &bare[..at];
+                    let from = head
+                        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .map_or(0, |i| i + 1);
+                    names(&bare[from..], "full_name") && !repos.contains(&&head[from..])
+                })
+            } else {
+                names(&bare, f)
+            };
+            field
+                || mentions(&bare, f)
+                || captures.contains(&format!("{{{f}}}"))
+                || captures.contains(&format!("{{{f}:"))
+        })
+    }
+
+    #[test]
+    fn the_prose_scan_reads_fields_locals_and_captures() {
+        let prose = &["title", "subject", "full_name"];
+        let repos = &["repo"];
+        assert!(reads_prose("defang_line(&issue.title)", prose, repos));
+        assert!(reads_prose("defang_line(title)", prose, repos));
+        assert!(reads_prose(r#"defang_line(&format!("{short} {subject}"))"#, prose, repos));
+        assert!(reads_prose("Cell::name(u.full_name.clone())", prose, repos));
+        assert!(!reads_prose("Cell::name(repo.full_name.clone())", prose, repos));
+        assert!(!reads_prose(r#"Cell::name("title")"#, prose, repos));
+        assert!(!reads_prose("defang_line(&pr.title_len)", prose, repos));
+        // A person's display name: a commit's author or committer, a wiki page's author.
+        assert!(reads_prose("defang_line(&author.name)", prose, repos));
+        assert!(reads_prose("defang_line(&person.name)", prose, repos));
+        assert!(reads_prose("Cell::name(author.map(|a| a.name.clone()))", prose, repos));
+        assert!(reads_prose("Cell::name(dash(&author))", prose, repos));
+        assert!(!reads_prose("Cell::name(branch.name.clone())", prose, repos));
+        // A local holding a title under another name.
+        assert!(reads_prose("defang_line(issue_title)", prose, repos));
+    }
+
+    /// `line` without its `//` comment, ignoring a `//` inside a string literal.
+    fn strip_comment(line: &str) -> String {
+        let mut in_str = false;
+        let mut escaped = false;
+        let bytes = line.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'/' if !in_str && bytes.get(i + 1) == Some(&b'/') => return line[..i].to_owned(),
+                _ => {}
+            }
+        }
+        line.to_owned()
+    }
+
+    /// The call starting at `from` (whose opening parenthesis ends at `open`), up to its closing
+    /// parenthesis, with parentheses inside string literals ignored.
+    fn call_text(from: &str, open: usize) -> &str {
+        let (mut depth, mut in_str, mut escaped) = (1, false, false);
+        for (i, b) in from.bytes().enumerate().skip(open) {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'(' if !in_str => depth += 1,
+                b')' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &from[..=i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        from
+    }
+
+    /// The arguments of `call` that it shows as they are: for `push_str`, its argument (unless
+    /// that is itself a `format!`, which is scanned on its own); for a formatting macro, each
+    /// positional argument a `{}`-style placeholder takes. `{:?}` escapes control characters, so
+    /// an argument shown only that way is not raw; an inline `{name}` takes no argument.
+    fn shown_raw(call: &str, open: usize) -> Vec<&str> {
+        let args = split_args(&call[open..call.len().saturating_sub(1)]);
+        if ["push_str(", "paint(", "cell("].iter().any(|s| call.starts_with(s)) {
+            return args.into_iter().filter(|a| !a.contains("format!(")).collect();
+        }
+        // The first argument of `write!`/`writeln!` is the writer; the literal follows it.
+        let Some(literal_at) = args.iter().position(|a| a.trim_start().starts_with('"')) else {
+            return Vec::new();
+        };
+        let literal = args[literal_at].trim();
+        let positional = &args[literal_at + 1..];
+        let mut shown = Vec::new();
+        let mut next = 0;
+        let mut rest = literal;
+        while let Some(open) = rest.find('{') {
+            if rest[open + 1..].starts_with('{') {
+                rest = &rest[open + 2..];
+                continue;
+            }
+            let close = rest[open..].find('}').map_or(rest.len(), |c| open + c);
+            let inner = &rest[open + 1..close];
+            let (name, spec) = inner.split_once(':').unwrap_or((inner, ""));
+            let arg = if name.is_empty() {
+                next += 1;
+                positional.get(next - 1).copied()
+            } else if let Ok(i) = name.parse::<usize>() {
+                positional.get(i).copied()
+            } else {
+                // An inline capture (`{name}`) shows the local of that name.
+                Some(name)
+            };
+            if let Some(arg) = arg.filter(|_| !spec.ends_with('?')) {
+                shown.push(arg);
+            }
+            rest = &rest[(close + 1).min(rest.len())..];
+        }
+        shown
+    }
+
+    /// `args` split at its top-level commas, with commas inside strings, brackets and closures'
+    /// parentheses left alone.
+    fn split_args(args: &str) -> Vec<&str> {
+        let (mut depth, mut in_str, mut escaped, mut from) = (0i32, false, false, 0);
+        let mut out = Vec::new();
+        for (i, b) in args.bytes().enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'(' | b'[' | b'{' if !in_str => depth += 1,
+                b')' | b']' | b'}' if !in_str => depth -= 1,
+                b',' if !in_str && depth == 0 => {
+                    out.push(&args[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if !args[from..].trim().is_empty() {
+            out.push(&args[from..]);
+        }
+        out
+    }
+
+    /// The names of the locals in `code` bound (`let x = ...;`) from an expression that reads one
+    /// of `fields` without any of `safe` in it.
+    fn tainted_locals(code: &str, fields: &[&str], safe: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (at, _) in code.match_indices("let ") {
+            if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let rest = code[at + 4..].trim_start_matches("mut ");
+            // A tuple rebound from defanged values (`let (a, b) = (defang_line(a), ..);`)
+            // shadows whatever those names held.
+            if let Some(names_bound) = rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                let rhs = &names_bound.1[..statement_end(names_bound.1)];
+                if safe.iter().any(|s| rhs.contains(s)) {
+                    for bound in names_bound.0.split(',') {
+                        let bound = bound.trim().trim_start_matches("mut ");
+                        out.retain(|t: &String| t != bound);
+                    }
+                }
+                continue;
+            }
+            // A destructured struct (`let Issue { number, title: name, .. } = &x;`): each
+            // server field it binds is a local holding that field.
+            if let Some(fields_bound) = destructured(rest) {
+                for (field, local) in fields_bound {
+                    if fields.contains(&field) {
+                        out.push(local.to_owned());
+                    }
+                }
+                continue;
+            }
+            let name: String =
+                rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let after = rest[name.len()..].trim_start();
+            if name.is_empty() || !(after.starts_with('=') || after.starts_with(':')) {
+                continue;
+            }
+            let Some(eq) = after.find('=') else { continue };
+            let rhs = &after[eq + 1..];
+            let rhs = &rhs[..statement_end(rhs)];
+            // A plain read only (`x.name.clone()`, `a.map(|u| u.login.clone()).unwrap_or_default()`):
+            // a block, a `match` or a long computation makes something else of the field.
+            // An awaited call is a whole response, whatever the request named.
+            let plain = rhs.len() < 160
+                && !rhs.contains('{')
+                && !rhs.contains("format!(")
+                && !rhs.contains(".await");
+            if plain
+                && fields.iter().any(|f| names(rhs, f))
+                && !safe.iter().any(|s| rhs.contains(s))
+            {
+                out.push(name);
+            } else {
+                // Rebound from something else: it no longer holds the field.
+                out.retain(|t| *t != name);
+            }
+        }
+        out
+    }
+
+    /// The `(field, local)` pairs a struct pattern binds, when `pattern` (what follows `let `)
+    /// starts with one: `Issue { number, title: name, .. }` gives `number`/`number` and
+    /// `title`/`name`.
+    fn destructured(pattern: &str) -> Option<Vec<(&str, &str)>> {
+        let open = pattern.find('{')?;
+        let path = pattern[..open].trim();
+        let is_path = path.starts_with(|c: char| c.is_ascii_uppercase())
+            || path
+                .rsplit("::")
+                .next()
+                .is_some_and(|l| l.starts_with(|c: char| c.is_ascii_uppercase()));
+        if path.is_empty()
+            || !is_path
+            || !path.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        {
+            return None;
+        }
+        let close = pattern[open..].find('}')? + open;
+        let mut out = Vec::new();
+        for entry in pattern[open + 1..close].split(',') {
+            let entry = entry.trim().trim_start_matches("ref ").trim_start_matches("mut ");
+            if entry.is_empty() || entry == ".." {
+                continue;
+            }
+            let (field, local) =
+                entry.split_once(':').map_or((entry, entry), |(f, l)| (f.trim(), l.trim()));
+            out.push((field, local.trim_start_matches("ref ").trim_start_matches("mut ")));
+        }
+        Some(out)
+    }
+
+    /// Where the statement `text` starts ends: its first `;` outside brackets and strings.
+    fn statement_end(text: &str) -> usize {
+        let (mut depth, mut in_str, mut escaped) = (0i32, false, false);
+        for (i, b) in text.bytes().enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'(' | b'[' | b'{' if !in_str => depth += 1,
+                b')' | b']' | b'}' if !in_str => depth -= 1,
+                b';' if !in_str && depth <= 0 => return i,
+                _ => {}
+            }
+        }
+        text.len()
+    }
+
+    /// Where the function `code` ends inside starts: its last `fn ` keyword.
+    fn fn_start(code: &str) -> usize {
+        code.match_indices("fn ")
+            .filter(|(at, _)| !code[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+            .map(|(at, _)| at)
+            .last()
+            .unwrap_or(0)
+    }
+
+    /// Whether `arg` shows the local `name`: as a whole word (not `x.name`, not `name_len`), and
+    /// as itself or through a method (`name.as_str()`), not through one of its fields
+    /// (`page.commit_count` is another value).
+    fn mentions(arg: &str, name: &str) -> bool {
+        arg.match_indices(name).any(|(at, _)| {
+            let before = arg[..at].chars().next_back();
+            let rest = &arg[at + name.len()..];
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                || rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                return false;
+            }
+            match rest.strip_prefix('.') {
+                None => true,
+                Some(member) => {
+                    let id = member
+                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .unwrap_or(member.len());
+                    member[id..].starts_with('(')
+                }
+            }
+        })
+    }
+
+    /// Whether `call` reads the field `.name` (not a method `.name(`, and not a longer name).
+    fn names(call: &str, name: &str) -> bool {
+        let needle = format!(".{name}");
+        call.match_indices(&needle).any(|(at, _)| {
+            // A field of a value (`x.name`, `f().name`, `v[0].name`), not a range (`..name`).
+            let before = call[..at].chars().next_back();
+            let after = call[at + needle.len()..].chars().next();
+            before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '?'))
+                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
+        })
+    }
+
+    #[test]
+    fn the_server_text_scan_reads_placeholders_and_fields() {
+        let shown = |call: &'static str| shown_raw(call, call.find('(').unwrap() + 1);
+        assert_eq!(shown(r#"format!("{} {x}", a.title)"#), [" a.title", "x"]);
+        assert!(shown(r#"format!("Deleted {:?}", a.title)"#).is_empty());
+        assert_eq!(shown(r#"format!("{{lit}} {} {:?}", n, a.title)"#), [" n"]);
+        assert_eq!(shown(r#"writeln!(out, "{1} {0:?}", a.title, b.login)"#), [" b.login"]);
+        assert_eq!(shown(r#"push_str(&x.body)"#), ["&x.body"]);
+        assert!(shown(r#"push_str(&format!("{}", x.body))"#).is_empty());
+        assert!(names("format!(\"{}\", pr.title)", "title"));
+        assert!(!names("format!(\"{}\", pr.title_len)", "title"));
+        assert!(!names("format!(\"{}\", pr.title())", "title"));
+        assert_eq!(call_text("format!(\"a ) b\", x) tail", 8), "format!(\"a ) b\", x)");
+        assert_eq!(strip_comment(r#"let x = "a // b"; // note"#), r#"let x = "a // b"; "#);
+        let code = "let who = c.user.map(|u| u.login.clone()); let ok = defang_line(&u.login);";
+        assert_eq!(tainted_locals(code, &["login"], &["defang"]), ["who"]);
+        let code = "let Issue { number, title: name, .. } = &outcome.issue;";
+        assert_eq!(tainted_locals(code, &["title"], &["defang"]), ["name"]);
+        let code = "let Issue { title, .. } = &i; let (title, n) = (defang_line(title), 1);";
+        assert!(tainted_locals(code, &["title"], &["defang"]).is_empty(), "a defanged rebinding");
+        assert!(!names("&body[..body.len()]", "body"), "a range is not a field");
+        assert_eq!(shown(r##"format!("#{number} ({name}) {title:?}")"##), ["number", "name"]);
+        assert!(mentions("&who", "who") && mentions("who.as_str()", "who"));
+        assert!(!mentions("who.len", "who") && !mentions("x.who", "who"));
+        assert!(!mentions("whom", "who"));
+    }
+
+    /// Bug this prevents: `gea auth token --output /dev/stdout >> tokens.log` replacing the log,
+    /// because `/dev/stdout` led to a regular file and that file was rewritten. A path under
+    /// `/dev/fd`, `/dev/stdout` or `/proc/self/fd` is a descriptor the shell opened, so it is
+    /// written to as the shell opened it: appended to, never emptied or narrowed.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_to_an_inherited_descriptor_is_appended() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tokens.log");
+        std::fs::write(&log, "earlier\n").unwrap();
+        let shell = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", shell.as_raw_fd()));
+        let mut out = open_dest_as(&Dest::File(path), Secrecy::Secret).unwrap();
+        out.write_all(b"s3cret\n").unwrap();
+        out.flush().unwrap();
+        drop(out);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "earlier\ns3cret\n");
+    }
+
+    /// Bug this prevents: `gea auth token --output /dev/stdout` (or `/dev/fd/N`, which is what
+    /// bash's `>(cmd)` passes) replaced or refused because the path is a symlink. It is followed
+    /// to what it names, and a pipe or a terminal there is written to directly.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_follows_dev_fd_to_a_pipe() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", writer.as_raw_fd()));
+        let mut out = open_dest_as(&Dest::File(path), Secrecy::Secret).expect("/dev/fd/N opens");
+        out.write_all(b"s3cret\n").unwrap();
+        out.flush().unwrap();
+        drop(out);
+        drop(writer);
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "s3cret\n");
+        // `/dev/stdout` is a symlink to what this process's stdout is, never a file to replace.
+        let stdout = PathBuf::from("/dev/stdout");
+        if std::fs::metadata(&stdout).is_ok_and(|m| !m.is_file()) {
+            assert!(open_dest_as(&Dest::File(stdout), Secrecy::Secret).is_ok());
+        }
+    }
+
+    /// **Security.** Bug this prevents: `--output /dev/tty` (or a `/dev/pts/N`) treated as a
+    /// file, so a human view was written to the screen unfiltered, escapes and all. A path that
+    /// is a terminal is drawn for as the terminal it is, and so is filtered.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_that_is_a_terminal_is_drawn_for_as_one() {
+        let ptmx = PathBuf::from("/dev/ptmx");
+        if !tty::path_is_terminal(&ptmx) {
+            return; // no pseudo-terminals here
+        }
+        assert!(Dest::File(ptmx).drawn_for(&Term::tty(80)).tty);
+        assert!(Dest::File(ptmx_free()).drawn_for(&Term::tty(80)) == Term::piped());
+    }
+
+    /// A path that is not a terminal: a plain file.
+    fn ptmx_free() -> PathBuf {
+        std::env::temp_dir().join("gea-not-a-terminal")
     }
 
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write

@@ -12,6 +12,7 @@
 //! `--json` fields are `User`'s own. Blocking takes an optional `--note`, which Gitea stores
 //! alongside the block and shows in the web UI's blocklist.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::User;
@@ -144,7 +145,7 @@ async fn list(api: &Api, org: Option<&str>, globals: &GlobalOpts, emit: &mut Emi
     emit.list(&blocked, shown, |table| {
         table.headers(["USER", "NAME"]);
         for u in &blocked {
-            table.row([u.login.clone(), u.full_name.clone()]);
+            table.row([Cell::name(u.login.clone()), Cell::prose(u.full_name.clone())]);
         }
     })
 }

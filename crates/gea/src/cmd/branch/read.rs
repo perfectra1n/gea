@@ -9,9 +9,10 @@ use gitea_model::{Branch, BranchProtection};
 
 use crate::args::RefName;
 use crate::cmd::protection::{self, RuleLookup};
-use crate::cmd::support::render::{Blank, YesNo, ago, dash, fact, yes_no};
+use crate::cmd::support::render::{Blank, YesNo, ago, dash, fact_name, fact_prose, yes_no};
 use crate::cmd::support::{self, Emit, Shown, resolve};
 use crate::global::GlobalOpts;
+use crate::output::table::Cell;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -109,7 +110,7 @@ pub async fn list(rt: &Runtime, globals: &GlobalOpts, a: &ListArgs, emit: &mut E
         table.headers(["BRANCH", "COMMIT", "UPDATED", ""]);
         for b in &branches {
             let commit = b.commit.as_ref();
-            table.text_row([
+            table.name_row([
                 b.name.clone(),
                 commit.map(|c| abbreviate(&c.id, CommitSha::SHORT).to_owned()).unwrap_or_default(),
                 ago(commit.and_then(|c| c.timestamp.as_ref()), Blank::Empty),
@@ -162,10 +163,10 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
 }
 
 /// A branch as a detail view: its tip, its protection, and what the caller may do on it. Every
-/// value is defanged ([`fact`]): the message and the author are whatever the committer typed.
-pub(crate) fn branch_rows(b: &Branch) -> Vec<(String, String)> {
+/// value is defanged by the table ([`fact_name`], [`fact_prose`]): the message is prose.
+pub(crate) fn branch_rows(b: &Branch) -> Vec<(String, Cell)> {
     let commit = b.commit.as_ref();
-    let row = |k: &str, v: String| fact(k, v);
+    let row = |k: &str, v: String| if k == "message" { fact_prose(k, v) } else { fact_name(k, v) };
     vec![
         row("branch", b.name.clone()),
         row("commit", commit.map(|c| c.id.clone()).unwrap_or_default()),
@@ -204,7 +205,7 @@ pub async fn protection_list(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit
     emit.list(&all, shown, |table| {
         table.headers(["RULE", "APPROVALS", "PUSH", "STATUS CHECKS", "PRIORITY"]);
         for r in &all {
-            table.text_row([
+            table.name_row([
                 protection::Rule::pattern(r).to_owned(),
                 r.required_approvals.to_string(),
                 pushers(r),
@@ -283,9 +284,9 @@ pub(crate) fn pushers(r: &BranchProtection) -> String {
 }
 
 /// A protection rule as a detail view: what it protects and every setting gea can change, every
-/// value defanged ([`fact`]).
-pub(crate) fn rule_rows(r: &BranchProtection) -> Vec<(String, String)> {
-    let row = |k: &str, v: String| fact(k, v);
+/// value defanged by the table as a name ([`fact_name`]).
+pub(crate) fn rule_rows(r: &BranchProtection) -> Vec<(String, Cell)> {
+    let row = |k: &str, v: String| fact_name(k, v);
     let mut rows = vec![
         row("rule", protection::Rule::pattern(r).to_owned()),
         row("required approvals", r.required_approvals.to_string()),

@@ -45,7 +45,7 @@ use crate::cmd::support::interact::Action;
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 /// `branch.<name>.<key>`: the pull request a backport branch is for, and where it goes.
@@ -342,7 +342,7 @@ fn kept_conflict(
     Error::new(ErrorKind::StateConflict {
         resource: Some(format!("backport of #{n}")),
         state: Some("stopped at a conflict".to_owned()),
-        server_message: defang_line(&message),
+        server_message: defang_prose_line(&message),
     })
 }
 
@@ -1018,7 +1018,9 @@ async fn finish(at: &Opening<'_>, to: &str, branch: &str) -> Result<PullRequest>
     )?;
     let n = pr.number.get();
     let body = CreatePullRequestOption {
+        // raw on purpose: the new pull request's title, sent to the server
         title: Some(format!("{} (backport of #{n} to {to})", pr.title)),
+        // raw on purpose: the new pull request's body, sent to the server
         body: Some(format!("Backport of #{n} to {to}.\n\n{}", pr.body).trim_end().to_owned()),
         base: Some(to.to_owned()),
         head: Some(branch.to_owned()),

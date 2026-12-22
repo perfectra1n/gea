@@ -71,18 +71,55 @@ pub fn stdout_is_terminal() -> bool {
 /// Whether the file `--output` names is a terminal device (`/dev/tty`, or `/dev/stdout` in one),
 /// so text a contributor chose is written to it defanged. Opened for writing without creating or
 /// truncating it, and only when it is a character device, so a regular file is never touched and
-/// a FIFO never blocks.
+/// a FIFO never blocks; with `O_NOCTTY`, so the probe never makes a terminal the process's
+/// controlling one.
+///
+/// Decided once per path for the process: every write that asks how to draw gets the same
+/// answer, from one probe.
 #[cfg(unix)]
 pub fn path_is_terminal(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
+    static DECIDED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, bool>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut decided = DECIDED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *decided.entry(path.to_path_buf()).or_insert_with(|| probe(path))
+}
+
+#[cfg(unix)]
+fn probe(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    #[cfg(test)]
+    {
+        let mut probes = PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *probes.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
     std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
-        && std::fs::OpenOptions::new().write(true).open(path).is_ok_and(|f| f.is_terminal())
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+            .is_ok_and(|f| f.is_terminal())
+}
+
+#[cfg(all(unix, test))]
+static PROBES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How many times this process has probed `path`.
+#[cfg(all(unix, test))]
+fn probes(path: &std::path::Path) -> usize {
+    let probes = PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    probes.get(path).copied().unwrap_or(0)
 }
 
 /// Whether the file `--output` names is a terminal device: never, off Unix.
 #[cfg(not(unix))]
 pub fn path_is_terminal(_path: &std::path::Path) -> bool {
     false
+}
+
+/// Whether `stream` really is a terminal, ignoring `GEA_FORCE_TTY`.
+pub fn stream_is_terminal(stream: Stream) -> bool {
+    is_terminal(stream)
 }
 
 fn is_terminal(stream: Stream) -> bool {
@@ -238,6 +275,22 @@ fn real_width(stream: Stream) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--output PATH` probed again for every write that asks how to draw
+    /// (each probe an `open` of the device), and a probe of a terminal the process has none of
+    /// making it the process's controlling terminal. It is probed once per path, without
+    /// `O_NOCTTY` left off.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_is_probed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, "").unwrap();
+        // Counted for this path alone: another test probing another path cannot race it.
+        assert!(!path_is_terminal(&path));
+        assert!(!path_is_terminal(&path));
+        assert_eq!(probes(&path), 1);
+    }
 
     /// A file `--output` names is a terminal only when it is one: a regular file (which must not
     /// be created or emptied by the check), a missing path and `/dev/null` are not.

@@ -69,9 +69,9 @@ fn the_same_data_renders_as_a_table_on_a_tty_and_as_tsv_when_piped() {
 fn wide_characters_do_not_break_column_alignment() {
     let mut table = Table::new(&Term::tty(80));
     table.headers(["A", "B"]);
-    table.row(["日本語", "1"]);
-    table.row(["ab", "2"]);
-    table.row(["🚀x", "3"]);
+    table.name_row(["日本語", "1"]);
+    table.name_row(["ab", "2"]);
+    table.name_row(["🚀x", "3"]);
     let out = table.render_to_string();
     // The second column must begin at the same *display* column on every row. Byte offsets
     // would differ here by construction, which is the whole point of the test.

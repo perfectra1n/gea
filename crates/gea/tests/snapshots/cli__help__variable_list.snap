@@ -4,6 +4,11 @@ expression: help
 ---
 List variables and their values
 
+The table is for reading, not for copying a value. On a terminal a value's tabs, line breaks and
+other control characters are shown escaped (a tab as `^I`). In a pipe a tab or line break becomes a
+space, so each variable stays one row, and other control characters are escaped. For the exact
+bytes, use `--json name,data` or `gea variable get` in a pipe.
+
 Usage: gea variable list [OPTIONS]
 
 Options:

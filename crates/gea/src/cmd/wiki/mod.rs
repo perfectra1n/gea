@@ -22,6 +22,9 @@
 
 pub(crate) mod markdown;
 
+use crate::output::table::Cell;
+use std::ops::ControlFlow;
+
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::context::RepoContext;
@@ -35,6 +38,7 @@ use crate::args::YesArg;
 use crate::cmd::support::BodyOpts;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -198,7 +202,7 @@ pub struct RevisionsArgs {
     #[arg(value_name = "PAGE")]
     pub page: String,
 
-    /// Which page of history (1-based)
+    /// The page of history to start from (1-based), in the wiki's own page size
     #[arg(long, value_name = "N", default_value = "1")]
     pub page_number: i32,
 }
@@ -273,10 +277,10 @@ pub(crate) fn fill_list(t: &mut Table, pages: &[WikiPageMetaData]) {
             None => (String::new(), String::new(), String::new()),
         };
         t.row([
-            p.title.clone(),
-            support::render::dash(&short_date(&when)),
-            support::render::dash(&author),
-            support::render::dash(&message),
+            Cell::prose(p.title.clone()),
+            Cell::name(support::render::dash(&short_date(&when))),
+            Cell::prose(support::render::dash(&author)),
+            Cell::prose(support::render::dash(&message)),
         ]);
     }
 }
@@ -307,7 +311,7 @@ async fn view(
     };
     let content = base64::decode_lossy(raw);
     if content.trim().is_empty() {
-        return emit.empty(&format!("{} has no {what} content", page.title));
+        return emit.empty(&format!("{} has no {what} content", defang_prose_line(&page.title)));
     }
 
     // Piped: the committed bytes, verbatim, with nothing added. This is the contract that makes
@@ -323,6 +327,7 @@ async fn view(
         page.commit_count,
         !args.sidebar && !args.footer,
         rt.repo(globals)?,
+        Some(page.html_url.as_str()).filter(|u| !u.is_empty()),
     );
 
     // A wiki page is the one thing in this wave long enough to want a pager.
@@ -331,7 +336,8 @@ async fn view(
         rt.term(),
         rt.config().pager(Some(rt.host().as_str())).as_deref(),
     );
-    pager.finish(|out| out.write_all(body.as_bytes()))?;
+    // Past the output facade, so made inert here: `less -R` obeys what reaches it.
+    pager.finish(|out| out.write_all(crate::output::table::inert(&body).as_bytes()))?;
     Ok(())
 }
 
@@ -357,13 +363,18 @@ pub(crate) fn render_page(
     commit_count: i64,
     with_title: bool,
     here: &RepoContext,
+    page_url: Option<&str>,
 ) -> String {
+    // Defanged before rendering, so the markdown pass sees no control to carry through and
+    // the only escape sequences in the result are the styling it adds.
+    let content = crate::output::table::defang_block(content);
     let mut body = String::new();
     if with_title {
-        body.push_str(&markdown::title(title, term));
+        body.push_str(&markdown::title(&defang_prose_line(title), term));
         body.push('\n');
     }
-    body.push_str(&markdown::render(content, term));
+    // A relative link (another page, an anchor) is resolved against the page's own address.
+    body.push_str(&markdown::render_page_links(&content, term, page_url));
     if commit_count > 0 {
         body.push_str(&format!(
             "\n{commit_count} revision{} — `{}`\n",
@@ -379,22 +390,30 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
     let mut o = String::new();
     let commit = page.last_commit.as_ref();
     let author = commit.and_then(|c| c.author.as_ref());
-    let date = author.map(|a| a.date.clone()).unwrap_or_default();
-    let name = author.map(|a| a.name.clone()).unwrap_or_default();
-    let sha = commit.map(|c| c.sha.clone()).unwrap_or_default();
+    // Defanged as they are read, so both branches print them safely.
+    let date = defang_line(&author.map(|a| a.date.clone()).unwrap_or_default());
+    let name = defang_prose_line(&author.map(|a| a.name.clone()).unwrap_or_default());
+    let sha = defang_line(&commit.map(|c| c.sha.clone()).unwrap_or_default());
     if term.tty {
-        let _ = writeln!(o, "title      {}", page.title);
+        let _ = writeln!(o, "title      {}", defang_prose_line(&page.title));
         let _ = writeln!(o, "repository {slug}");
         let _ = writeln!(o, "revisions  {}", page.commit_count);
         let _ = writeln!(o, "last       {}", support::render::dash(&date));
         let _ = writeln!(o, "author     {}", support::render::dash(&name));
         let _ = writeln!(o, "commit     {}", support::render::dash(&sha));
-        let _ = writeln!(o, "url        {}", support::render::dash(&page.html_url));
+        let _ = writeln!(o, "url        {}", support::render::dash(&defang_line(&page.html_url)));
         // The decoded length, not the base64 one: `content_base64.len()` is a third larger and
         // would not match what `gea wiki view Home | wc -c` reports.
         let _ = writeln!(o, "bytes      {}", base64::decode_lossy(&page.content_base64).len());
     } else {
-        let _ = writeln!(o, "{}\t{}\t{}\t{}", page.title, page.commit_count, sha, page.html_url);
+        let _ = writeln!(
+            o,
+            "{}\t{}\t{}\t{}",
+            defang_prose_line(&page.title),
+            page.commit_count,
+            sha,
+            defang_line(&page.html_url)
+        );
     }
     o
 }
@@ -444,7 +463,7 @@ async fn create(
         .create_wiki_page(&slug.owner, &slug.name, &body)
         .await
         .map_err(|e| explain(e, slug, Some(&title)))?;
-    report(emit, &page, &format!("Created {} in {slug}'s wiki", page.title))
+    report(emit, &page, &format!("Created {} in {slug}'s wiki", defang_prose_line(&page.title)))
 }
 
 async fn edit(
@@ -469,6 +488,7 @@ async fn edit(
 
     let body = CreateWikiPageOptions {
         content_base64: Some(base64::encode(&content)),
+        // raw on purpose: the commit message sent to the server
         message: Some(args.message.clone().unwrap_or_else(|| format!("Update {title}"))),
         // Never omitted, though the spec marks it optional: an absent title renamed the page to
         // `unnamed` on Gitea 1.27, and Gitea 28 rejects it with `422 [Title]: Required`. Not
@@ -482,8 +502,8 @@ async fn edit(
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
 
     let what = match &args.title {
-        Some(t) => format!("Renamed {} to {t}", current.title),
-        None => format!("Updated {}", page.title),
+        Some(t) => format!("Renamed {} to {t}", defang_prose_line(&current.title)),
+        None => format!("Updated {}", defang_prose_line(&page.title)),
     };
     report(emit, &page, &what)
 }
@@ -510,22 +530,88 @@ async fn revisions(
     args: &RevisionsArgs,
     emit: &mut Emit,
 ) -> Result<()> {
-    let query =
-        gitea_client::query::RepoGetWikiPageRevisionsQuery::default().with_page(args.page_number);
-    let list = api
-        .repo()
-        .get_wiki_page_revisions(&slug.owner, &slug.name, &wire_name(&args.page), &query)
-        .await
-        .map_err(|e| explain(e, slug, Some(&args.page)))?;
+    // The route ignores `limit` and serves the history in pages of its own size (Gitea's
+    // `[git] COMMITS_RANGE_SIZE`), so a page shorter than any size asked for says nothing about
+    // whether it was the last. The walk ends on an empty page, once the history's `count`
+    // commits were read, or when the window is full; never on a short page. A history that
+    // repeats its previous page (a server that ignores `page`) ends there, and one that never
+    // ends at all stops at the paginator's page ceiling, with its error: what was read is not
+    // printed as if it were all.
+    let max_pages = gitea_core::http::paginate::MAX_PAGES;
+    let window = support::Window::new(None, globals);
+    let reach = window.reach();
+    let start = args.page_number.max(1);
+    let mut count = None;
+    let mut commits: Vec<gitea_model::WikiCommit> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut last_first: Option<String> = None;
+    let mut read: u32 = 0; // pages read, which the cap's one page more can make MAX_PAGES + 1
+    let walked = support::envelope(
+        Some(i32::try_from(max_pages).unwrap_or(i32::MAX)),
+        async |page| {
+            read += 1;
+            let query = gitea_client::query::RepoGetWikiPageRevisionsQuery::default()
+                .with_page(start.saturating_add(page - 1));
+            let list = api
+                .repo()
+                .get_wiki_page_revisions(&slug.owner, &slug.name, &wire_name(&args.page), &query)
+                .await
+                .map_err(|e| explain(e, slug, Some(&args.page)))?;
+            // The history's size, stated only for a walk from its start: from page 3, "20 of
+            // 120" would read as the first 20.
+            if start == 1 {
+                count = Some(list.count);
+            }
+            // `count` is the whole history's, so it ends a walk that starts at its beginning;
+            // one that starts further in reads on to the empty page.
+            let total = if start == 1 { list.count } else { i64::MAX };
+            Ok((list.commits, total))
+        },
+        |got| {
+            // A page that starts where the last one did is the same page again (a server that
+            // ignores `page`): the history ends there. A commit seen already is not listed twice.
+            let first = got.first().map(|c| c.sha.clone());
+            if first.is_some() && first == last_first {
+                return ControlFlow::Break(());
+            }
+            last_first = first;
+            for c in got {
+                if seen.insert(c.sha.clone()) {
+                    commits.push(c);
+                }
+            }
+            if commits.len() >= reach { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        },
+    )
+    .await?;
+    if walked == support::Walked::Capped {
+        return Err(Error::new(gitea_core::ErrorKind::PaginationDidNotTerminate {
+            pages: read,
+            items: commits.len(),
+        }));
+    }
+    window.apply_vec(&mut commits);
 
-    let take = support::Window::new(None, globals).cap();
-    let commits: Vec<_> = list.commits.iter().take(take).cloned().collect();
     // The wiki's own `count`, so this is one of the few tables that can honestly say "N of M"
     // rather than only counting what it printed.
-    let shown = Shown::counted("revisions").total(u64::try_from(list.count).ok()).when_empty(
-        format!("No revisions on page {} of {}'s history", args.page_number, args.page),
-    );
+    let total = count.and_then(|c| u64::try_from(c).ok());
+    let shown = Shown::counted("revisions")
+        .total(total)
+        .when_empty(empty_revisions(window, total, start, &args.page));
     emit.list(&commits, shown, |t| fill_revisions(t, &commits))
+}
+
+/// What an empty `revisions` list says: a `--page` past the end of the history says so, as
+/// every list does ([`support::Window::empty_note`]); otherwise the page the walk started on
+/// (`start`, which `--page-number 0` makes 1) had nothing.
+fn empty_revisions(window: support::Window, total: Option<u64>, start: i32, page: &str) -> String {
+    let page = defang_prose_line(page);
+    let otherwise = if start > 1 {
+        format!("No revisions on page {start} of {page}'s history")
+    } else {
+        format!("{page} has no revisions")
+    };
+    window.empty_note(total, otherwise)
 }
 
 /// The `revisions` table.
@@ -534,10 +620,12 @@ pub(crate) fn fill_revisions(t: &mut Table, commits: &[gitea_model::WikiCommit])
     for c in commits {
         let author = c.author.as_ref();
         t.row([
-            abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned(),
-            support::render::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
-            support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
-            support::render::dash(&first_line(&c.message)),
+            Cell::name(abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned()),
+            Cell::name(support::render::dash(&short_date(
+                &author.map(|a| a.date.clone()).unwrap_or_default(),
+            ))),
+            Cell::prose(support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default())),
+            Cell::prose(support::render::dash(&first_line(&c.message))),
         ]);
     }
 }
@@ -775,7 +863,7 @@ mod tests {
         let here = crate::cmd::support::testing::here("o", "r");
         insta::assert_snapshot!(
             "wiki_view_human",
-            render_page(&testing::term(), "Home", markdown, 3, true, &here)
+            render_page(&testing::term(), "Home", markdown, 3, true, &here, None)
         );
     }
 
@@ -784,11 +872,252 @@ mod tests {
     #[test]
     fn the_history_pointer_names_this_wiki_on_this_instance() {
         let here = crate::cmd::support::testing::here("o", "r");
-        let page = render_page(&testing::term(), "Release Process", "x", 2, false, &here);
+        let page = render_page(&testing::term(), "Release Process", "x", 2, false, &here, None);
         assert!(
             page.contains("`gea wiki revisions 'Release Process' --host git.example.org -R o/r`"),
             "{page}"
         );
+    }
+
+    /// The wiki's history as Gitea serves it: `per_page` commits a page whatever `limit` asks
+    /// for (the route ignores it), with the history's size in both `count` and
+    /// `x-total-count`, and no `Link` header.
+    fn history(total: usize, per_page: usize) -> Arc<FakeTransport> {
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            move |call| {
+                let page: usize =
+                    call.query_param("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+                let from = (page - 1) * per_page;
+                let commits: Vec<String> = (from..total.min(from + per_page))
+                    .map(|n| format!(r#"{{"sha":"{n:040x}","message":"edit {n}"}}"#))
+                    .collect();
+                Canned::json(
+                    200,
+                    format!(r#"{{"commits":[{}],"count":{total}}}"#, commits.join(",")),
+                )
+                .with_header("x-total-count", total.to_string())
+            },
+        );
+        Arc::new(fake)
+    }
+
+    fn revisions_listed(argv: &[&str], fake: &Arc<FakeTransport>) -> usize {
+        let (result, out) = crate::cmd::support::testing::run_captured(
+            argv,
+            Arc::clone(fake),
+            crate::cmd::support::testing::checkout,
+        );
+        result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        let listed: serde_json::Value = serde_json::from_str(&out).expect("a JSON array");
+        listed.as_array().map_or(0, Vec::len)
+    }
+
+    /// Bug this prevents: `wiki revisions` reading one page of a history the route serves 50
+    /// commits at a time whatever `limit` says, so `--limit 120` and `--paginate` listed the first 50
+    /// and exited 0. The pages are walked until the window is full or the history ends.
+    #[test]
+    fn revisions_are_read_past_the_routes_own_page_size() {
+        let fake = history(120, 50);
+        let base = ["wiki", "revisions", "Home", "--json", "sha"];
+        let with = |extra: &[&'static str]| [&base[..], extra].concat();
+        assert_eq!(revisions_listed(&with(&["--limit", "120"]), &fake), 120);
+        assert_eq!(revisions_listed(&with(&["--limit", "70"]), &fake), 70);
+        assert_eq!(revisions_listed(&with(&["--paginate"]), &fake), 120);
+        assert_eq!(revisions_listed(&base, &fake), 30, "the default limit still applies");
+        // `--page-number` still starts where it says: the third page holds the last 20.
+        assert_eq!(revisions_listed(&with(&["--page-number", "3", "--paginate"]), &fake), 20);
+    }
+
+    /// Bug this prevents: a wiki history that never ends (new commits on every page, and a count
+    /// it never reaches) walked for ever. The walk stops at the paginator's
+    /// page ceiling and says so with the paginator's error, rather than printing what it read
+    /// as if it were all.
+    #[test]
+    fn a_history_that_never_ends_stops_at_the_page_ceiling_and_says_so() {
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            // A new commit on every page, so nothing repeats and only the ceiling can end it.
+            |c| {
+                let page = c.query_param("page").unwrap_or("1").to_owned();
+                Canned::json(
+                    200,
+                    format!(r#"{{"commits":[{{"sha":"{page:0>40}"}}],"count":999999999}}"#),
+                )
+            },
+        );
+        let fake = Arc::new(fake);
+        let (result, _) = crate::cmd::support::testing::run_captured(
+            &["wiki", "revisions", "Home", "--paginate", "--json", "sha"],
+            Arc::clone(&fake),
+            crate::cmd::support::testing::checkout,
+        );
+        let err = result.expect_err("a walk that never ends is an error");
+        assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
+        let pages = gitea_core::http::paginate::MAX_PAGES;
+        assert_eq!(fake.call_count(), usize::try_from(pages).unwrap());
+    }
+
+    /// Bug this prevents: a capped walk that read the page past the cap (after a short last
+    /// page) reporting `MAX_PAGES` pages read. The error names the pages actually read.
+    #[test]
+    fn a_capped_walk_reports_the_pages_it_read() {
+        let max = gitea_core::http::paginate::MAX_PAGES;
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            // Two new commits a page, then one from the cap's page on: short, and never empty.
+            move |c| {
+                let page: u32 = c.query_param("page").unwrap_or("1").parse().unwrap();
+                let commits = if page >= max {
+                    format!(r#"{{"sha":"{page:0>40}"}}"#)
+                } else {
+                    format!(r#"{{"sha":"{page:0>39}a"}},{{"sha":"{page:0>39}b"}}"#)
+                };
+                Canned::json(200, format!(r#"{{"commits":[{commits}],"count":999999999}}"#))
+            },
+        );
+        let fake = Arc::new(fake);
+        let (result, _) = crate::cmd::support::testing::run_captured(
+            &["wiki", "revisions", "Home", "--paginate", "--json", "sha"],
+            Arc::clone(&fake),
+            crate::cmd::support::testing::checkout,
+        );
+        let err = result.expect_err("a walk that never ends is an error");
+        let ErrorKind::PaginationDidNotTerminate { pages, .. } = err.kind() else {
+            panic!("{err:?}")
+        };
+        assert_eq!(fake.call_count(), usize::try_from(max).unwrap() + 1);
+        assert_eq!(usize::try_from(*pages).unwrap(), fake.call_count());
+    }
+
+    /// Bug this prevents: a server that ignores `page` and serves the first page again (with a
+    /// count it never reaches) walked to the page ceiling and failed, and listed every commit
+    /// once per page. A page that starts where the previous one did ends the walk, and a commit
+    /// is listed once.
+    #[test]
+    fn a_repeated_page_ends_the_walk_and_commits_are_listed_once() {
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            |_| Canned::json(200, r#"{"commits":[{"sha":"01"},{"sha":"02"}],"count":100}"#),
+        );
+        let fake = Arc::new(fake);
+        let (result, out) = crate::cmd::support::testing::run_captured(
+            &["wiki", "revisions", "Home", "--paginate", "--json", "sha"],
+            Arc::clone(&fake),
+            crate::cmd::support::testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"[{"sha":"01"},{"sha":"02"}]"#);
+        assert_eq!(fake.call_count(), 2);
+    }
+
+    /// **Security.** Bug this prevents: `wiki view --meta` printing the last commit's author,
+    /// date and sha as the server sent them, on a terminal and in a pipe.
+    #[test]
+    fn the_metadata_view_defangs_the_last_commit() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        let page: WikiPage = serde_json::from_value(serde_json::json!({
+            "title": format!("Home{h}"),
+            "html_url": format!("https://git.example.org/o/r/wiki/Home{h}"),
+            "last_commit": {
+                "sha": format!("0123{h}"),
+                "author": {"name": format!("eve{h}"), "date": format!("2026{h}")},
+            },
+        }))
+        .expect("a page");
+        let slug = RepoSlug::new("o", "r");
+        for term in [crate::cmd::support::testing::plain_tty(), Term::piped()] {
+            crate::cmd::support::testing::assert_inert(&render_meta(&term, &slug, &page));
+        }
+    }
+
+    /// Bug this prevents: a link whose address is not ASCII (`/über`) losing its hyperlink on a
+    /// terminal, because the output filter took the non-ASCII target for something gea did not
+    /// draw and escaped the sequence. gea's own links are percent-encoded to ASCII, which the
+    /// filter accepts; a target gea did not encode is not one gea drew.
+    #[test]
+    fn a_link_to_a_non_ascii_page_stays_a_link() {
+        let here = crate::cmd::support::testing::here("o", "r");
+        let term = Term { tty: true, width: 80, color: true, hyperlinks: true };
+        let page = render_page(
+            &term,
+            "Home",
+            "see [it](https://git.example.org/über)\n",
+            0,
+            false,
+            &here,
+            None,
+        );
+        let shown = crate::output::table::inert(&page);
+        assert!(shown.contains("\x1b]8;;https://git.example.org/%C3%BCber\x1b\\"), "{shown:?}");
+        assert!(!shown.contains("^["), "{shown:?}");
+        // A target gea did not encode is not gea's, so it is shown rather than drawn.
+        let raw = "\x1b]8;;https://h/über\x1b\\x\x1b]8;;\x1b\\";
+        assert!(crate::output::table::inert(raw).starts_with("^[]8;;"));
+    }
+
+    /// Bug this prevents: `wiki revisions Home --page-number 0` saying "no revisions on page
+    /// 0" (the walk starts at 1), and a `--page` past the end of a history called empty. The
+    /// message names the page the walk started on, and a window past the end says so, as
+    /// every other list does.
+    #[test]
+    fn an_empty_revisions_list_says_what_was_read() {
+        let plain = support::Window::new(None, &GlobalOpts::default());
+        assert_eq!(empty_revisions(plain, None, 1, "Home"), "Home has no revisions");
+        assert_eq!(
+            empty_revisions(plain, None, 4, "Home"),
+            "No revisions on page 4 of Home's history"
+        );
+        let past = support::Window::new(
+            None,
+            &GlobalOpts { page: "3".parse().ok(), limit: Some(30), ..GlobalOpts::default() },
+        );
+        assert_eq!(empty_revisions(past, Some(41), 1, "Home"), "page 3 is empty (41 total)");
+    }
+
+    /// **Security.** Bug this prevents: a wiki page reaching the terminal (through the pager,
+    /// which runs `less -R`) with the escape sequences its author committed, so a page could
+    /// retitle the window, hide text or fake a link. The title and the page are defanged before
+    /// they are rendered; the page keeps its lines.
+    #[test]
+    fn a_page_is_defanged_before_it_is_rendered() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        let here = crate::cmd::support::testing::here("o", "r");
+        let content = format!("# Heading{h}\n\nfirst line\nsecond{h}\n\n```\ncode{h}\n```\n");
+        let term = crate::cmd::support::testing::plain_tty();
+        let out = render_page(&term, &format!("Home{h}"), &content, 3, true, &here, None);
+        crate::cmd::support::testing::assert_inert(&out);
+        assert!(out.contains("first line\n"), "{out}");
+    }
+
+    /// Bug this prevents: `wiki revisions --page-number 3` saying "Showing 20 of 120", which
+    /// reads as the first 20 of the history. Started further in, the table states only what it
+    /// shows.
+    #[test]
+    fn a_walk_started_further_in_states_no_total() {
+        let fake = history(120, 50);
+        let run = |argv: &[&str]| {
+            crate::runtime::testing::draw_for(Term::tty(80));
+            let (result, out) = crate::cmd::support::testing::run_captured(
+                argv,
+                Arc::clone(&fake),
+                crate::cmd::support::testing::checkout,
+            );
+            result.unwrap();
+            out
+        };
+        let first = run(&["wiki", "revisions", "Home"]);
+        assert!(first.contains("Showing 30 of 120 revisions"), "{first}");
+        let later = run(&["wiki", "revisions", "Home", "--page-number", "3", "--paginate"]);
+        assert!(later.contains("Showing 20 revisions"), "{later}");
     }
 
     #[test]
@@ -968,12 +1297,11 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/them/empty/wiki/pages", t::one_page("[]"));
         let fake =
             t::on(fake, "GET", "/api/v1/repos/them/proj/wiki/page/Home", Canned::json(200, page()));
-        let fake = t::on(
-            fake,
-            "GET",
-            "/api/v1/repos/them/proj/wiki/revisions/Home",
-            Canned::json(200, REVISIONS),
-        );
+        // The history's first page, and nothing after it: the walk reads on to an empty page
+        // when the commits listed fall short of `count`.
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/them/proj/wiki/revisions/Home", |call| {
+            t::numbered(call, REVISIONS, r#"{"count":5,"commits":[]}"#)
+        });
         let fake = t::on(
             fake,
             "GET",

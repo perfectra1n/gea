@@ -155,7 +155,7 @@ pub(crate) fn states(selected: &[&ActionWorkflowRun]) -> Vec<State> {
         .map(|(name, r)| State {
             key: (r.path.clone(), r.event.clone()),
             name,
-            outcome: outcome(&r.status, &r.conclusion).to_owned(),
+            outcome: crate::output::table::defang_line(outcome(&r.status, &r.conclusion)),
         })
         .collect()
 }

@@ -54,6 +54,7 @@ use tokio::time::Instant;
 
 use crate::args::Refusal;
 use crate::args::duration;
+use crate::output::table::defang_line;
 
 /// The shortest interval: one poll a second.
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -344,8 +345,8 @@ pub fn changes<K: PartialEq>(before: &[Observation<K>], now: &[Observation<K>]) 
     now.iter()
         .filter_map(|s| match before.iter().find(|b| b.key == s.key) {
             Some(b) if b.outcome == s.outcome => None,
-            Some(b) => Some(format!("{}: {} → {}", s.name, b.outcome, s.outcome)),
-            None => Some(format!("{}: {}", s.name, s.outcome)),
+            Some(b) => Some(format!("{}: {} → {}", defang_line(&s.name), b.outcome, s.outcome)),
+            None => Some(format!("{}: {}", defang_line(&s.name), s.outcome)),
         })
         .collect()
 }

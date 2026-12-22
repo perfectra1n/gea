@@ -22,6 +22,7 @@ use crate::cmd::run::{LOG_CONCURRENCY, concat_logs, fetch_jobs, fetch_logs, work
 use crate::cmd::run_ref::{JobRef, pick_job};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// A job, with the run it belongs to.
@@ -73,7 +74,7 @@ pub(crate) fn assemble(picked: &[Picked<'_>], logs: &[String]) -> String {
         let header = format!(
             "==> {} / {} (run {}, job {}) <==",
             workflow_file(&run.path),
-            job.name,
+            defang_line(&job.name),
             run.id,
             job.id
         );
@@ -124,7 +125,7 @@ fn job_of<'x>(p: &'x Picked<'_>) -> &'x ActionWorkflowJob {
 
 /// A `--job` candidate, labelled with its workflow so two `build` jobs can be told apart.
 fn describe(p: &Picked<'_>) -> String {
-    format!("{} / {} (id {})", workflow_file(&p.0.path), p.1.name, p.1.id)
+    format!("{} / {} (id {})", workflow_file(&p.0.path), defang_line(&p.1.name), p.1.id)
 }
 
 /// Why there is nothing to print. The exit code is [`view::verdict`]'s, so a run that failed

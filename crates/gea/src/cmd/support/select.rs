@@ -13,6 +13,7 @@
 //! hand the window's rows to [`pick`], running the [`Picked`] it returns once `in_runtime` is
 //! done.
 
+use crate::output::table::Cell;
 use std::ffi::OsString;
 
 use gitea_core::Result;
@@ -50,7 +51,8 @@ impl Next {
 
 /// A row a list can offer under `--select`.
 pub trait Selectable {
-    /// The picker line, e.g. `acme/core  The core library`.
+    /// The picker line, e.g. `acme/core  The core library`, built from defanged parts (each
+    /// name with `defang_line`, prose with `defang_prose_line`): the picker draws it as it is.
     fn label(&self) -> String;
     /// How to show it: `repo view acme/core`.
     fn view(&self) -> Next;
@@ -75,8 +77,8 @@ impl Picked {
     /// command line builds its own runtime.
     pub fn run(self) -> Result<()> {
         self.dispatch(&self.view)?;
-        let mut options: Vec<String> = self.actions.iter().map(|n| n.label.to_owned()).collect();
-        options.push(DONE.to_owned());
+        let mut options: Vec<Cell> = self.actions.iter().map(|n| Cell::prose(n.label)).collect();
+        options.push(Cell::prose(DONE));
         let chosen = interact::select(Needed::Flag("--select"), "What next?", &options)?;
         match self.actions.get(chosen) {
             Some(next) => self.dispatch(next),
@@ -146,7 +148,8 @@ pub fn pick<T: Selectable>(
     if let Some(note) = slice_note(window, items.len()) {
         super::note(rt.term(), &note);
     }
-    let labels: Vec<String> = items.iter().map(Selectable::label).collect();
+    // A label is built defanged (see `Selectable::label`): drawn as it is.
+    let labels: Vec<Cell> = items.iter().map(|item| Cell::drawn(item.label())).collect();
     let chosen = interact::select(Needed::Flag("--select"), &format!("Which {noun}?"), &labels)?;
     Ok(items.get(chosen).map(|item| Picked { view: item.view(), actions: item.actions(), carry }))
 }

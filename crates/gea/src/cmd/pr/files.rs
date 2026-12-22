@@ -16,6 +16,7 @@ use crate::cmd::diff_view::sanitize_line;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::Cell;
 use crate::output::table::Table;
 use crate::runtime::Runtime;
 
@@ -63,7 +64,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         support::empty_note(rt.term(), "changed files");
     }
     let drawn = *emit.term();
-    emit.text(&table(&files, &drawn, args.allow_escape_sequences))
+    emit.screened(&table(&files, &drawn, args.allow_escape_sequences))
 }
 
 /// How many files to list.
@@ -83,11 +84,14 @@ pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> 
     let mut t = Table::new(term);
     t.headers(["FILE", "STATUS", "+", "-"]);
     for file in files {
+        // Under --allow-escape-sequences the path is the user's to see raw, so it is not text
+        // for the row to defang again.
+        let path = sanitize_line(&display_path(file), allow_escapes);
         t.row([
-            sanitize_line(&display_path(file), allow_escapes),
+            if allow_escapes { Cell::drawn(path) } else { Cell::name(display_path(file)) },
             support::render::state_cell(term, &file.status),
-            format!("+{}", file.additions),
-            format!("-{}", file.deletions),
+            Cell::name(format!("+{}", file.additions)),
+            Cell::name(format!("-{}", file.deletions)),
         ]);
     }
     t.render_to_string()
@@ -98,6 +102,7 @@ fn display_path(file: &ChangedFile) -> String {
     if file.previous_filename.is_empty() || file.previous_filename == file.filename {
         file.filename.clone()
     } else {
+        // raw on purpose: the caller defangs the whole path, or not under --allow-escape-sequences
         format!("{} => {}", file.previous_filename, file.filename)
     }
 }
@@ -106,13 +111,33 @@ fn display_path(file: &ChangedFile) -> String {
 mod tests {
     use super::*;
 
+    /// Bug this prevents: `pr files --allow-escape-sequences` defanging the new name of a
+    /// renamed file anyway, so the flag gave raw bytes for one half of `old => new` only.
+    #[test]
+    fn a_renamed_files_names_are_raw_under_allow_escape_sequences() {
+        let file: ChangedFile = serde_json::from_value(serde_json::json!({
+            "filename": "new\u{1b}]0;x\u{7}",
+            "previous_filename": "old\u{1b}]0;y\u{7}",
+            "status": "renamed",
+        }))
+        .expect("a changed file");
+        let raw = table(std::slice::from_ref(&file), &Term::tty(80), true);
+        assert!(raw.contains("old\x1b]0;y\x07 => new\x1b]0;x\x07"), "{raw:?}");
+        let safe = table(std::slice::from_ref(&file), &Term::tty(80), false);
+        assert!(safe.contains("old^[]0;y^G => new^[]0;x^G"), "{safe:?}");
+    }
+
     /// **Security.** Bug this prevents: a file name holding a newline forging a row of its own
     /// (a file the pull request does not touch) in the table a reviewer reads.
     #[test]
     fn a_file_name_is_one_line() {
         let out = table(&[file("a.txt\nevil.rs\tadded", "added", 1, 0)], &Term::piped(), false);
         assert_eq!(out.lines().count(), 1, "one row: {out:?}");
-        assert!(out.contains("a.txt^Jevil.rs^I"), "{out:?}");
+        // Piped, a newline or a tab is a space; on a terminal, caret notation.
+        assert!(out.contains("a.txt evil.rs added"), "{out:?}");
+        let shown = table(&[file("a.txt\nevil.rs\tadded", "added", 1, 0)], &Term::tty(80), false);
+        assert_eq!(shown.lines().count(), 2, "a header and one row: {shown:?}");
+        assert!(shown.contains("a.txt^Jevil.rs^I"), "{shown:?}");
     }
 
     fn file(name: &str, status: &str, add: i64, del: i64) -> ChangedFile {

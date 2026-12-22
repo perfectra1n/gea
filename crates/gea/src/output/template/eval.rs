@@ -32,21 +32,122 @@ pub struct Ctx<'a> {
     /// The `tablerow` buffer. Shared with [`Table`] so `tablerender` and the default human
     /// renderer lay out identically.
     pub table: Table,
+    /// The private marker this render puts before every escape sequence gea draws (`color`,
+    /// `autocolor`, `hyperlink`, and what the table and `truncate` add): an OSC no terminal
+    /// acts on, carrying a nonce the data cannot know. A sequence is gea's by where it came
+    /// from, then, not by how it is spelled: the same bytes in the data (a `range` key) have no
+    /// marker and are shown, not obeyed. The marker travels with the sequence through a
+    /// variable, `printf`, `join` or `truncate`, and is removed where the text is written.
+    mark: String,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
-        Self { term, root, vars: Vec::new(), table: Table::new(term) }
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(0u8);
+        Self {
+            term,
+            root,
+            vars: Vec::new(),
+            table: Table::new(term),
+            mark: format!("\x1b]9999;gea:{nonce:016x}\x1b\\"),
+        }
     }
 
-    /// Render the buffered rows and clear the buffer.
+    /// `sequences` (one or several, as a style that sets two attributes renders), each marked
+    /// as one gea drew.
+    pub fn drawn(&self, sequences: &str) -> String {
+        self.mark_all(sequences)
+    }
+
+    /// `text` with every escape sequence in it marked as gea's: for text gea built whole (a
+    /// rendered table, whose cells were defanged, and the tail `truncate` adds).
+    pub fn mark_all(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            if rest.starts_with(self.mark.as_str()) {
+                out.push_str(&self.mark);
+                i += self.mark.len();
+                continue;
+            }
+            if let Some(len) = crate::output::color::escape_len(rest) {
+                out.push_str(&self.mark);
+                out.push_str(&rest[..len]);
+                i += len;
+                continue;
+            }
+            let c = rest.chars().next().map_or(1, char::len_utf8);
+            out.push_str(&rest[..c]);
+            i += c;
+        }
+        out
+    }
+
+    /// Whether `text` holds any sequence gea drew.
+    pub fn holds_drawn(&self, text: &str) -> bool {
+        text.contains(self.mark.as_str())
+    }
+
+    /// `text` as segments: a sequence gea drew (`true`, marker removed) or the data between.
+    fn segments<'t>(&self, text: &'t str) -> Vec<(bool, &'t str)> {
+        let mut out = Vec::new();
+        let mut plain = 0;
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            if let Some(after) = rest.strip_prefix(self.mark.as_str())
+                && let Some(len) = crate::output::color::escape_len(after)
+            {
+                out.push((false, &text[plain..i]));
+                let start = i + self.mark.len();
+                out.push((true, &text[start..start + len]));
+                i = start + len;
+                plain = i;
+                continue;
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+        out.push((false, &text[plain..]));
+        out
+    }
+
+    /// `text` as it is shown: every sequence gea drew kept as it is (its marker removed), and
+    /// everything else, the data's, defanged by `defang`, whatever escapes it holds.
+    pub fn shown(&self, text: &str, defang: fn(&str) -> String) -> String {
+        self.segments(text)
+            .into_iter()
+            .map(|(drawn, s)| if drawn { s.to_owned() } else { defang(s) })
+            .collect()
+    }
+
+    /// [`Ctx::shown`] keeping the markers: for text a styling call wraps, so an inner call's
+    /// sequences are still gea's when the outer one's value is shown.
+    pub fn defanged_data(&self, text: &str, defang: fn(&str) -> String) -> String {
+        self.segments(text)
+            .into_iter()
+            .map(|(drawn, s)| if drawn { format!("{}{s}", self.mark) } else { defang(s) })
+            .collect()
+    }
+
+    /// `text` with the markers removed and nothing else changed: what a pipe gets.
+    pub fn unmarked(&self, text: &str) -> String {
+        text.replace(self.mark.as_str(), "")
+    }
+
+    /// Render the buffered rows and clear the buffer: the one flush, for `{{tablerender}}`
+    /// (whose value the table is, written where the call is) and for the rows left at the end
+    /// alike. Its cells are defanged one by one, and every sequence in it is one gea drew (a
+    /// cell's styling, the reset or link close the renderer adds when it truncates), so
+    /// [`Ctx::shown`] keeps them.
     pub fn flush_table(&mut self) -> String {
         if self.table.is_empty() {
             return String::new();
         }
         let rendered = self.table.render_to_string();
         self.table = Table::new(self.term);
-        rendered
+        self.mark_all(&rendered)
     }
 }
 
@@ -63,7 +164,8 @@ pub fn render(nodes: &[Node], data: &Value, term: &Term) -> Result<String, Error
     let mut out = String::new();
     let dot = data.clone();
     walk(&mut ctx, nodes, &dot, &mut out)?;
-    out.push_str(&ctx.flush_table());
+    let rest = ctx.flush_table();
+    out.push_str(&ctx.unmarked(&rest));
     Ok(out)
 }
 
@@ -73,7 +175,17 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
             Node::Text(t) => out.push_str(t),
             Node::Emit { expr, .. } => {
                 let v = eval(ctx, expr, dot)?;
-                out.push_str(&to_text(&v));
+                let text = to_text(&v);
+                // On a terminal, what is printed is defanged here, the last step before the
+                // output, all but the sequences gea drew (`color`, `autocolor`, `hyperlink`), known by
+                // their markers.
+                // The data's strings are defanged already, so this catches a `range` key, which
+                // is bound raw, and whatever a function built from one.
+                if ctx.term.tty {
+                    out.push_str(&ctx.shown(&text, crate::output::table::defang_block));
+                } else {
+                    out.push_str(&ctx.unmarked(&text));
+                }
             }
             Node::Assign { name, value, .. } => {
                 let v = eval(ctx, value, dot)?;
@@ -202,6 +314,9 @@ pub fn truthy(v: &Value) -> bool {
 /// `(key, value)` pairs for `range`. Arrays yield integer indices, objects yield their keys in
 /// document order (`serde_json`'s `preserve_order` feature keeps it). Anything else yields
 /// nothing, so `{{range .not_a_list}}` is empty rather than an error.
+///
+/// A key is bound as it is, so a function given it works on the key itself; it is defanged
+/// where it is printed (see [`walk`]).
 fn iterate(v: &Value) -> Vec<(Value, Value)> {
     match v {
         Value::Array(items) => {
@@ -284,6 +399,18 @@ mod tests {
     fn range_with_index_and_element() {
         let d = json!(["a", "b"]);
         assert_eq!(r("{{range $i, $v := .}}{{$i}}={{$v}} {{end}}", d), "0=a 1=b ");
+    }
+
+    /// Bug this prevents: `range` binding a key already defanged, so a function given `$k`
+    /// (`printf`, a lookup by it) worked on text that is not the key. The key is bound as it is
+    /// and defanged where it is printed, on a terminal, `printf` included.
+    #[test]
+    fn a_range_key_is_bound_raw_and_defanged_where_printed() {
+        let data = json!({"k\u{1b}": 1});
+        assert_eq!(iterate(&data)[0].0, json!("k\u{1b}"));
+        let term = Term::tty(80);
+        let nodes = parse(r#"{{range $k, $v := .}}{{printf "%s!" $k}}{{end}}"#).unwrap();
+        assert_eq!(render(&nodes, &data, &term).unwrap(), "k^[!");
     }
 
     #[test]

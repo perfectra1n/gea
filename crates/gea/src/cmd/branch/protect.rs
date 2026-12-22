@@ -32,6 +32,7 @@ use crate::cmd::support::set_edit::{Compare, SetEdit};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// What a new rule requires when `--required-approvals` is not given.
@@ -366,7 +367,11 @@ async fn apply_one(
     let rule = match t.action {
         Action::Create(body) => {
             let rule = ops.create_branch_protection(&slug.owner, &slug.name, &body).await?;
-            emit.done(&format!("Protected {} of {slug} ({})", t.pattern, summary(&rule)));
+            emit.done(&format!(
+                "Protected {} of {slug} ({})",
+                defang_line(&t.pattern.to_string()),
+                defang_line(&summary(&rule))
+            ));
             rule
         }
         Action::Unchanged(current) => {
@@ -380,8 +385,8 @@ async fn apply_one(
             let rule = ops.edit_branch_protection(&slug.owner, &slug.name, &name, &body).await?;
             emit.done(&format!(
                 "Updated the protection of {} of {slug} ({})",
-                t.pattern,
-                summary(&rule)
+                defang_line(&t.pattern.to_string()),
+                defang_line(&summary(&rule))
             ));
             rule
         }

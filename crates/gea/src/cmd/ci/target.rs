@@ -201,6 +201,7 @@ pub(crate) async fn resolve_target(
 /// any place in a command meant to be pasted.
 fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> String {
     let base = redact::without_sensitive_params(web_base);
+    // raw on purpose: a URL built from the repository as the user named it
     format!("{}/{}/{}/pulls/{index}", base.trim_end_matches('/'), slug.owner, slug.name)
 }
 
@@ -219,7 +220,8 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
         .map(|h| if h.label.is_empty() { h.r#ref.clone() } else { h.label.clone() })
         .filter(|b| !b.is_empty() && !b.starts_with("refs/"));
     let label = match branch {
-        Some(b) => format!("PR #{} ({b})", pr.number),
+        // The server's text: defanged where it is built, since the label is printed as is.
+        Some(b) => format!("PR #{} ({})", pr.number, crate::output::table::defang_line(&b)),
         None => format!("PR #{}", pr.number),
     };
     Ok(Found { slug, sha, label, selector })
@@ -414,6 +416,20 @@ mod tests {
 
     const SHA: &str = "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed";
     const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// **Security.** Bug this prevents: a pull request's head label (`user:branch`, the
+    /// server's text) reaching the `ci` headline raw, so a branch name could retitle the window.
+    /// The label is defanged where it is built.
+    #[test]
+    fn a_pr_head_label_is_defanged_in_the_headline() {
+        let pr: PullRequest = serde_json::from_value(serde_json::json!({
+            "number": 7,
+            "head": {"label": "eve:fix\u{1b}]0;x\u{7}", "ref": "fix", "sha": SHA},
+        }))
+        .expect("a pull request");
+        let found = from_pr(RepoSlug::new("o", "r"), &pr, None).unwrap();
+        assert_eq!(found.label, "PR #7 (eve:fix^[]0;x^G)");
+    }
 
     fn full(sha: &str) -> CommitSha {
         sha.parse().expect("a whole commit id")

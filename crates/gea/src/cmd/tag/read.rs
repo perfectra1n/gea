@@ -1,5 +1,6 @@
 //! `gea tag list`, `view`, and `protection list`.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::{Resource, Result};
 use gitea_core::http::encode;
@@ -8,7 +9,7 @@ use gitea_core::types::sha::abbreviate;
 use gitea_model::{Tag, TagProtection};
 
 use crate::args::RefName;
-use crate::cmd::support::render::{dash, fact};
+use crate::cmd::support::render::{dash, fact_name};
 use crate::cmd::support::{self, Emit, Shown, resolve};
 use crate::global::GlobalOpts;
 use crate::output::table::defang_block;
@@ -84,7 +85,11 @@ pub async fn list(rt: &Runtime, globals: &GlobalOpts, a: &ListArgs, emit: &mut E
     emit.list(&tags, shown, |table| {
         table.headers(["TAG", "COMMIT", "MESSAGE"]);
         for t in &tags {
-            table.text_row([t.name.clone(), commit_of(t), first_line(&t.message).to_owned()]);
+            table.row([
+                Cell::name(t.name.as_str()),
+                Cell::name(commit_of(t)),
+                Cell::prose(first_line(&t.message)),
+            ]);
         }
     })
 }
@@ -112,8 +117,8 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
 /// message as a block (defanged, its lines kept), as `commit view` prints a commit message.
 pub(crate) fn tag_view(t: &Tag, term: &Term) -> String {
     let mut facts = Table::new(term);
-    facts.text_row(["tag", &t.name]);
-    facts.text_row(["commit", t.commit.as_ref().map(|c| c.sha.as_str()).unwrap_or_default()]);
+    facts.name_row(["tag", &t.name]);
+    facts.name_row(["commit", t.commit.as_ref().map(|c| c.sha.as_str()).unwrap_or_default()]);
     let mut out = facts.render_to_string();
     let message = t.message.trim_end();
     if !message.is_empty() {
@@ -149,7 +154,7 @@ pub async fn protection_list(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit
     emit.list(&all, shown, |table| {
         table.headers(["PATTERN", "USERS", "TEAMS"]);
         for r in &all {
-            table.text_row([
+            table.name_row([
                 r.name_pattern.clone(),
                 dash(&r.whitelist_usernames.join(", ")),
                 dash(&r.whitelist_teams.join(", ")),
@@ -158,11 +163,12 @@ pub async fn protection_list(rt: &Runtime, globals: &GlobalOpts, emit: &mut Emit
     })
 }
 
-/// A tag protection rule as a detail view, every value defanged ([`fact`]).
-pub(crate) fn rule_rows(r: &TagProtection) -> Vec<(String, String)> {
+/// A tag protection rule as a detail view, every value defanged by the table as a name
+/// ([`fact_name`]).
+pub(crate) fn rule_rows(r: &TagProtection) -> Vec<(String, crate::output::table::Cell)> {
     vec![
-        fact("pattern", &r.name_pattern),
-        fact("users", dash(&r.whitelist_usernames.join(", "))),
-        fact("teams", dash(&r.whitelist_teams.join(", "))),
+        fact_name("pattern", &r.name_pattern),
+        fact_name("users", dash(&r.whitelist_usernames.join(", "))),
+        fact_name("teams", dash(&r.whitelist_teams.join(", "))),
     ]
 }

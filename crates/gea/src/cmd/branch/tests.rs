@@ -660,3 +660,22 @@ fn every_leaf_in_every_output_mode() {
     ];
     insta::assert_snapshot!(t::output_report(runs, &fake, t::checkout));
 }
+
+/// **Security.** Bug this prevents: a branch named alef, ZWNJ, lam listed as alef-lam, a name
+/// that reads the same as another. A branch is a name, and a name shows every joiner, on a
+/// terminal and in a pipe.
+#[test]
+fn a_branch_name_shows_its_joiner() {
+    let fake = t::on_fn(t::transport(), "GET", "/api/v1/repos/o/r/branches", |c| {
+        t::paged(c, &format!("[{}]", branch("\u{627}\u{200c}\u{644}", false)))
+    });
+    let fake = Arc::new(server_from(fake));
+    for tty in [false, true] {
+        if tty {
+            crate::runtime::testing::draw_for(crate::output::Term::tty(80));
+        }
+        let (result, out) = t::run_captured(&["branch", "list"], Arc::clone(&fake), t::checkout);
+        result.unwrap();
+        assert!(out.contains("\u{627}\\u{200c}\u{644}"), "tty={tty}: {out:?}");
+    }
+}

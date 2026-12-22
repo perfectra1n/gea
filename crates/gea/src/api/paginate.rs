@@ -72,6 +72,11 @@ pub async fn walk(client: &Client, base: &Request, limit: Option<usize>) -> Resu
         }
     };
 
+    // The empty page that confirmed the end is not a page of the collection: dropped, unless it
+    // is the whole collection, which `--slurp` prints as one empty page.
+    if pages.len() > 1 && pages.last().is_some_and(|p| p.as_array().is_some_and(Vec::is_empty)) {
+        pages.pop();
+    }
     Ok(Pages { pages, items, stopped })
 }
 
@@ -109,8 +114,9 @@ mod tests {
     /// The highest-consequence silent bug in the tool, at layer 1: Gitea clamps the requested
     /// `limit` to `max_response_items`, so a page shorter than what we asked for is **not**
     /// evidence that it is the last page. Terminating on that would drop everything past the
-    /// clamp. Here the server clamps 100 to 50 across three pages and we must see all 120
-    /// items.
+    /// clamp. Here the server pages by 50 across three pages and we must see all 120 items;
+    /// with no `Link`, no total and no page size of ours it honoured, the walk ends on the
+    /// empty page after the short one.
     #[tokio::test]
     async fn a_server_that_clamps_the_page_size_does_not_truncate_the_walk() {
         let t = Arc::new(
@@ -122,6 +128,7 @@ mod tests {
                         Canned::json(200, page_of(50, 0)),
                         Canned::json(200, page_of(50, 50)),
                         Canned::json(200, page_of(20, 100)),
+                        Canned::json(200, "[]"),
                     ],
                 )
                 .fallback(Canned::json(404, r#"{"message":"no"}"#)),
@@ -133,9 +140,57 @@ mod tests {
 
         let out = walk(&client, &Request::get("/repos/o/r/issues"), None).await.unwrap();
         assert_eq!(out.items, 120, "items past the clamp were dropped");
+        // Three pages for --slurp: the empty page that confirmed the end is not one of them.
         assert_eq!(out.pages.len(), 3, "page boundaries must survive for --slurp");
-        assert_eq!(out.stopped, StopReason::ShortPageWithoutLink);
+        assert_eq!(out.stopped, StopReason::EmptyPage);
         assert_eq!(flatten(out.pages).as_array().map(Vec::len), Some(120));
+    }
+
+    /// `gea api --paginate 'repos/o/r/issues?limit=10'`: the `limit` in the path is the page size
+    /// each request carries, and a short page is confirmed as the last by the empty one after
+    /// it, as on any walk without a `Link` or a total.
+    #[tokio::test]
+    async fn a_limit_in_the_path_walks_to_the_empty_page() {
+        let t = Arc::new(
+            FakeTransport::new()
+                .on_sequence(
+                    method("GET"),
+                    "/api/v1/repos/o/r/issues",
+                    vec![
+                        Canned::json(200, page_of(10, 0)),
+                        Canned::json(200, page_of(4, 10)),
+                        Canned::json(200, "[]"),
+                    ],
+                )
+                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+        );
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let req = Request::get("/repos/o/r/issues").query("limit", "10");
+        let out = walk(&client, &req, None).await.unwrap();
+        assert_eq!(out.items, 14);
+        assert_eq!(out.stopped, StopReason::EmptyPage);
+        assert_eq!(out.pages.len(), 2, "the empty page that ended the walk is not a page");
+        let sent = t.calls_to(&method("GET"), "/api/v1/repos/o/r/issues");
+        assert!(sent.iter().all(|c| c.query.contains("limit=10")), "{sent:?}");
+    }
+
+    /// A collection that is empty is one empty page, for `--slurp` to print as `[[]]`.
+    #[tokio::test]
+    async fn an_empty_collection_is_one_empty_page() {
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(method("GET"), "/api/v1/repos/o/r/issues", Canned::json(200, "[]"))
+                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+        );
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let out = walk(&client, &Request::get("/repos/o/r/issues"), None).await.unwrap();
+        assert_eq!(out.pages, [serde_json::json!([])]);
     }
 
     #[tokio::test]

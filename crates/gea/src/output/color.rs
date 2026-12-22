@@ -140,11 +140,42 @@ pub fn autocolor(term: &Term, text: &str) -> String {
 /// already visible in another column, and appending it would break the column widths that
 /// were computed from the styled string.
 pub fn hyperlink(term: &Term, url: &str, text: &str) -> String {
-    if !term.hyperlinks || url.is_empty() {
+    if !term.hyperlinks || !linkable(url) {
         return text.to_string();
     }
-    // ESC ] 8 ; params ; URI ST  <text>  ESC ] 8 ; ; ST
-    format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+    let (open, close) = hyperlink_sequences(url);
+    format!("{open}{text}{close}")
+}
+
+/// Whether `url` can be drawn as a link: an absolute http(s) address, the only kind the output
+/// filter keeps (`crate::output::table::inert`). Anything else (`mailto:`, a relative path) is
+/// shown as its text.
+pub fn linkable(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// The OSC 8 sequences that open and close a hyperlink to `url`, its target percent-encoded to
+/// printable ASCII ([`ascii_uri`]): `ESC ] 8 ; ; URI ST` and `ESC ] 8 ; ; ST`.
+pub fn hyperlink_sequences(url: &str) -> (String, String) {
+    (format!("\x1b]8;;{}\x1b\\", ascii_uri(url)), "\x1b]8;;\x1b\\".to_owned())
+}
+
+/// `url` with every byte outside printable ASCII percent-encoded (`/über` as `/%C3%BCber`): the
+/// form RFC 3986 gives it, and one a terminal cannot mistake for the end of the sequence. A `%`
+/// already there is kept, so an encoded URL is not encoded twice.
+fn ascii_uri(url: &str) -> std::borrow::Cow<'_, str> {
+    if url.bytes().all(|b| b.is_ascii_graphic()) {
+        return std::borrow::Cow::Borrowed(url);
+    }
+    let mut out = String::with_capacity(url.len() + 8);
+    for b in url.bytes() {
+        if b.is_ascii_graphic() {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Byte length of the ANSI escape sequence `s` starts with, if it starts with one.
@@ -156,7 +187,7 @@ pub fn hyperlink(term: &Term, url: &str, text: &str) -> String {
 ///
 /// The length always ends on a character boundary: every terminator is ASCII, and an
 /// unterminated sequence runs to the end of `s`.
-fn escape_len(s: &str) -> Option<usize> {
+pub(crate) fn escape_len(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     if b.first() != Some(&0x1b) {
         return None;
@@ -261,10 +292,15 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len());
     let mut w = 0;
     let mut styled = false;
+    let mut linked = false; // an OSC 8 link opened and not yet closed
     for piece in pieces(s) {
         match piece {
             Piece::Escape(escape) => {
-                styled = true;
+                if let Some(target) = escape.strip_prefix("\x1b]8;") {
+                    linked = !target.trim_start_matches(|c| c != ';').starts_with(";\x1b");
+                } else {
+                    styled = true;
+                }
                 out.push_str(escape);
             }
             Piece::Char(c) => {
@@ -278,6 +314,9 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
         }
     }
     out.push(ELLIPSIS);
+    if linked {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
     if styled {
         out.push_str("\x1b[0m");
     }
@@ -288,6 +327,17 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::output::tty::MapEnv;
+
+    /// Bug this prevents: a link to a target that is not http(s) (`mailto:`, a relative path)
+    /// drawn as OSC 8, which the output filter then shows as `^[]8;;…` instead of a link. Only
+    /// an http(s) target is drawn; any other is plain text.
+    #[test]
+    fn only_an_http_target_is_drawn_as_a_link() {
+        let term = Term { hyperlinks: true, ..Term::tty(80) };
+        assert!(hyperlink(&term, "https://h/x", "t").starts_with("\x1b]8;;https://h/x"));
+        assert_eq!(hyperlink(&term, "mailto:a@b.c", "t"), "t");
+        assert_eq!(hyperlink(&term, "Setup", "t"), "t");
+    }
 
     /// Bug this prevents: an ESC followed by a multi-byte character (a stray escape in a
     /// server-supplied title) put the scan mid-character, and slicing there panicked.

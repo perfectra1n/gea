@@ -14,6 +14,7 @@
 //!   set` is idempotent. So `set` reads the variable first and then chooses. That costs one extra
 //!   GET and removes an error nobody can act on.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
@@ -22,7 +23,7 @@ use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 use crate::args::YesArg;
 use crate::cmd::secret::{self, Scope, ScopeArgs};
 use crate::cmd::support;
-use crate::cmd::support::render::fact;
+use crate::cmd::support::render::{fact_name, fact_prose};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -37,8 +38,17 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List variables and their values
+    ///
+    /// The table is for reading, not for copying a value. On a terminal a value's tabs, line
+    /// breaks and other control characters are shown escaped (a tab as `^I`). In a pipe a tab or
+    /// line break becomes a space, so each variable stays one row, and other control characters
+    /// are escaped. For the exact bytes, use `--json name,data` or `gea variable get` in a pipe.
     List(ListArgs),
     /// Print one variable's value
+    ///
+    /// In a pipe or with `--output`, this prints the value's exact bytes, with no newline
+    /// added. On a terminal it shows two rows, the name and the value, with the value's control
+    /// characters shown escaped (a tab as `^I`). `--json data` gives the value as JSON.
     Get(GetArgs),
     /// Show one variable: its value and its description
     View(GetArgs),
@@ -149,7 +159,7 @@ async fn list(
     emit.list_value(support::to_value(&vars)?, vars.len(), Shown::truncated("variables"), |t| {
         t.headers(["NAME", "VALUE"]);
         for v in &vars {
-            t.row([v.name.clone(), v.data.clone()]);
+            t.row([Cell::name(v.name.clone()), Cell::prose(v.data.clone())]);
         }
     })
 }
@@ -163,11 +173,16 @@ async fn get(
 ) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let var = fetch(api, &scope, &args.name).await?;
-    // Two columns rather than the bare value, because `--jq .data` (or `--json data`) is the
-    // scriptable form and a human wants to see which name they asked for.
+    // A value is data a script reads, so a pipe or a file gets its exact bytes (no newline is
+    // added, so `$(gea variable get X)` and `gea variable get X > f` both round-trip). A
+    // terminal gets the name and the value, the value defanged as prose so it cannot drive the
+    // terminal.
+    if !emit.machine() && !emit.term().tty {
+        return emit.screened(&var.data);
+    }
     emit.detail(
         support::to_value(&var)?,
-        vec![("name".to_owned(), var.name.clone()), ("value".to_owned(), var.data.clone())],
+        vec![fact_name("name", &var.name), fact_prose("value", &var.data)],
     )
 }
 
@@ -184,10 +199,10 @@ async fn view(
     emit.detail(
         support::to_value(&var)?,
         vec![
-            fact("name", &var.name),
-            fact("value", &var.data),
-            fact("description", support::render::dash(&var.description)),
-            fact("scope", scope.to_string()),
+            fact_name("name", &var.name),
+            fact_prose("value", &var.data),
+            fact_prose("description", support::render::dash(&var.description)),
+            fact_name("scope", scope.to_string()),
         ],
     )
 }
@@ -575,7 +590,7 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "VALUE"]);
                             for v in &vars {
-                                t.row([v.name.clone(), v.data.clone()]);
+                                t.row([Cell::name(v.name.clone()), Cell::prose(v.data.clone())]);
                             }
                         },
                     )
@@ -598,6 +613,46 @@ mod output_contract {
     const VARS: &str =
         r#"[{"name":"REGISTRY","data":"ghcr.io"},{"name":"DEPLOY_ENV","data":"staging"}]"#;
     const VAR: &str = r#"{"name":"REGISTRY","data":"ghcr.io"}"#;
+
+    /// Bug this prevents: `gea variable get NAME | cmd` handing the script a two-row TSV with
+    /// the value defanged as a name, a tab turned into a space and an escape into `^[`, when the
+    /// help says it prints the value. Into a pipe it is the value, byte for byte; on a terminal
+    /// it is the name and the value, the value defanged as prose.
+    #[test]
+    fn get_prints_the_value_exactly_into_a_pipe() {
+        let value = "a\tb\u{1b}]0;x\u{7}";
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/variables/HOSTILE",
+            Canned::json(200, serde_json::json!({"name": "HOSTILE", "data": value}).to_string()),
+        );
+        let fake = Arc::new(fake);
+        let (result, piped) =
+            t::run_captured(&["variable", "get", "HOSTILE"], Arc::clone(&fake), t::checkout);
+        result.unwrap();
+        assert_eq!(piped, value);
+        crate::runtime::testing::draw_for(crate::output::Term::tty(80));
+        let (result, shown) =
+            t::run_captured(&["variable", "get", "HOSTILE"], Arc::clone(&fake), t::checkout);
+        result.unwrap();
+        assert!(shown.contains("a^Ib^[]0;x^G"), "{shown:?}");
+    }
+
+    /// What `variable list`'s help says of a value in a pipe: a tab or line break is a space,
+    /// so the row stays one line, and any other control character is escaped.
+    #[test]
+    fn list_in_a_pipe_is_as_its_help_says() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/variables",
+            t::one_page(&serde_json::json!([{"name": "V", "data": "a\tb\nc\u{1b}"}]).to_string()),
+        );
+        let (result, piped) = t::run_captured(&["variable", "list"], Arc::new(fake), t::checkout);
+        result.unwrap();
+        assert_eq!(piped, "V\ta b c^[\n");
+    }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
     /// that print no document.

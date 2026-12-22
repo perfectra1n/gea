@@ -48,6 +48,7 @@ use crate::cmd::support::{self, BodyOpts, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 // ---------------------------------------------------------------------------------------- threads
@@ -608,7 +609,7 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
         out.push_str(&paint(term, bold, &location(root)));
         out.push_str(&paint(term, dim, &format!(" · comment {} · ", root.id)));
         out.push_str(&match thread.resolver() {
-            Some(who) => paint(term, green, &format!("resolved by {}", who.login)),
+            Some(who) => paint(term, green, &format!("resolved by {}", defang_line(&who.login))),
             None => paint(term, yellow, "unresolved"),
         });
         out.push('\n');
@@ -623,7 +624,7 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
             } else {
                 format!(" • {when} • comment {}\n", comment.id)
             };
-            out.push_str(&format!("  {}", paint(term, bold, who)));
+            out.push_str(&format!("  {}", paint(term, bold, &defang_line(who))));
             out.push_str(&paint(term, dim, &meta));
             for line in sanitize(&comment.body, false).lines() {
                 out.push_str(&format!("    {line}\n"));

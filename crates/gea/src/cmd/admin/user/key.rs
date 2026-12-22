@@ -8,6 +8,7 @@
 //! takes the account and the id, and an id copied from the wrong listing must be refused rather
 //! than answered with a 404 that reads like the account is missing.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
@@ -19,7 +20,7 @@ use crate::args::{UserArg, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable, FileArg, Shape, Shown};
 use crate::cmd::user::{ssh_key_body, ssh_key_table};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -103,14 +104,14 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
     emit.done(&format!(
         "added SSH key {} ({}) to {username}",
         created.id,
-        defang_line(&created.title),
+        defang_prose_line(&created.title),
     ));
     emit.detail(
         support::to_value(&created)?,
         vec![
-            ("id".to_owned(), created.id.to_string()),
-            ("title".to_owned(), defang_line(&created.title)),
-            ("fingerprint".to_owned(), defang_line(&created.fingerprint)),
+            ("id".to_owned(), Cell::name(created.id.to_string())),
+            ("title".to_owned(), Cell::prose(created.title.clone())),
+            ("fingerprint".to_owned(), Cell::name(defang_line(&created.fingerprint))),
         ],
     )
 }
@@ -160,7 +161,7 @@ fn refused_as_not_theirs(e: &Error) -> bool {
 /// text, chosen by the key's owner, so it is defanged: an escape sequence in it must not reach
 /// the terminal that asks an administrator to confirm.
 fn describe(key: &PublicKey, username: &str) -> String {
-    format!("SSH key {} (id {}) of {username}", defang_line(&key.title), key.id)
+    format!("SSH key {} (id {}) of {username}", defang_prose_line(&key.title), key.id)
 }
 
 /// An id the account's listing does not show, for the refusal: whose keys were looked at, the

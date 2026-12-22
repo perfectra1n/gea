@@ -45,7 +45,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         (Some(_) | None, _) => {}
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
-    support::confirm(args.yes, support::Action::Question(&format!("Log {login} out of {key}?")))?;
+    let shown = crate::output::table::defang_line(&login);
+    support::confirm(args.yes, support::Action::Question(&format!("Log {shown} out of {key}?")))?;
 
     let mut creds = setup.credentials(Some(&key));
     // `forget` before `remove_login`, not after: the file store finds the token *through* the
@@ -71,11 +72,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     let mut out = Emit::plain(globals);
     if removed {
-        out.line(&format!("Logged {login} out of {key}"))?;
+        out.line(&format!("Logged {} out of {key}", crate::output::table::defang_line(&login)))?;
     } else {
         // Idempotent on purpose: `auth logout` in a teardown script must not fail because an
         // earlier run already did the job.
-        out.line(&format!("No login {login} was recorded for {key}; nothing to remove"))?;
+        out.line(&format!(
+            "No login {} was recorded for {key}; nothing to remove",
+            crate::output::table::defang_line(&login)
+        ))?;
     }
     if host_gone {
         out.line(&format!("{key} had no other logins and was removed from hosts.toml"))?;

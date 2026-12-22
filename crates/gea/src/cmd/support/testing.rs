@@ -118,6 +118,28 @@ pub fn assert_pasteable(said: &str) {
     }
 }
 
+/// Server text that tries every trick a terminal falls for: a window-title OSC ended by BEL, a
+/// conceal SGR that hides what follows, a screen clear, a right-to-left override, and a bare
+/// carriage return that would overwrite the line it ends.
+pub const HOSTILE: &str = "\x1b]0;owned\x07\x1b[8mhidden\x1b[0m\x1b[2J\u{202e}rtl\rover";
+
+/// A terminal that is one (so a view draws its terminal layout) but takes no colour, so
+/// anything that controls it in what was printed came from the server.
+pub fn plain_tty() -> Term {
+    Term { tty: true, width: 80, color: false, hyperlinks: false }
+}
+
+/// `out`, a human view drawn for [`plain_tty`] or a pipe, holds no character that controls a
+/// terminal: no escape, BEL, lone carriage return or bidi override, only newlines and tabs.
+#[track_caller]
+pub fn assert_inert(out: &str) {
+    let bad: Vec<char> = out
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\t') && gitea_core::text::unprintable_in_prose(*c))
+        .collect();
+    assert!(bad.is_empty(), "server text reached the terminal raw ({bad:?}):\n{out}");
+}
+
 /// A canned JSON page that the paginator can *terminate* on.
 ///
 /// A bare `Canned::json` repeats for ever, and `http::paginate` deliberately refuses to treat a
@@ -438,4 +460,26 @@ pub fn leaf_values(matches: &clap::ArgMatches, path: &[&str], id: &str) -> Vec<S
         .and_then(|leaf| leaf.get_raw(id))
         .map(|raw| raw.map(|v| v.to_string_lossy().into_owned()).collect())
         .unwrap_or_default()
+}
+
+thread_local! {
+    static ASIDES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What [`super::aside`] said while `run` ran on this thread, as if stderr were a terminal.
+pub fn asides(run: impl FnOnce()) -> Vec<String> {
+    ASIDES.with(|a| *a.borrow_mut() = Some(Vec::new()));
+    run();
+    ASIDES.with(|a| a.borrow_mut().take().unwrap_or_default())
+}
+
+/// Record `message` when a test is collecting asides; whether it did.
+pub(super) fn aside(message: &str) -> bool {
+    ASIDES.with(|a| match a.borrow_mut().as_mut() {
+        Some(said) => {
+            said.push(crate::output::table::inert(message).into_owned());
+            true
+        }
+        None => false,
+    })
 }

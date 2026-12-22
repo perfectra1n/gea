@@ -705,6 +705,7 @@ fn checkout_repos(ctx: &Context) -> Vec<Item> {
                         true => slug.to_string(),
                         false => format!("{host}/{slug}"),
                     };
+                    // raw on purpose: a completion candidate naming a local git remote
                     Some(Item::new(value, format!("remote {} on {host}", r.name)))
                 }
                 _ => None,

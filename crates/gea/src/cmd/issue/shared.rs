@@ -71,6 +71,7 @@ use crate::cmd::support::follow_ups;
 use crate::cmd::support::resolve::LabelScope;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 /// Everything a porcelain command in these four groups needs.
@@ -326,6 +327,7 @@ impl Outcome {
     /// already {state}` when it did not; then the URL. `noun` is `issue` or `pull request`.
     pub fn line(&self, noun: &str, done: &str, state: &str) -> String {
         let Issue { number, title, html_url, .. } = &self.issue;
+        let (title, html_url) = (defang_prose_line(title), defang_line(html_url));
         if self.changed {
             format!("{done} {noun} #{number} ({title})\n{html_url}\n")
         } else {
@@ -598,7 +600,7 @@ pub async fn release_for(cx: &Cx, tag: Option<&str>) -> Result<Release> {
             let release = latest_release(cx).await?;
             // Always, not only on a terminal: a script that left the tag out still has to be
             // able to tell which release it got.
-            support::warn(&format!("using the latest release, {}", release.tag_name));
+            support::warn(&format!("using the latest release, {}", defang_line(&release.tag_name)));
             Ok(release)
         }
     }

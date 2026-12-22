@@ -1,5 +1,6 @@
 //! The `--template` function library: `gh`'s helper set, and nothing more.
 
+use crate::output::table::Cell;
 use gitea_core::Error;
 use gitea_core::types::Timestamp;
 use jiff::tz::TimeZone;
@@ -30,7 +31,22 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         // template without printing anything, exactly like `gh`.
         "tablerow" => {
             arity(name, args, 1.., line)?;
-            ctx.table.row(args.iter().map(to_text));
+            // Only what gea drew (`color`, `autocolor`, `hyperlink`, around text defanged first)
+            // is drawn as it is; every other cell is prose, defanged by the table wherever the
+            // output goes, a pipe included (it may end on `less -R`). A tab or a line break is
+            // a space in a drawn cell, so a value cannot forge a column or a row.
+            let cells: Vec<Cell> = args
+                .iter()
+                .map(|v| {
+                    let text = to_text(v).replace(['\t', '\n', '\r'], " ");
+                    if ctx.holds_drawn(&text) {
+                        Cell::drawn(ctx.shown(&text, crate::output::table::defang_prose_line))
+                    } else {
+                        Cell::prose(text)
+                    }
+                })
+                .collect();
+            ctx.table.row(cells);
             Ok(Value::String(String::new()))
         }
         "tablerender" => {
@@ -49,7 +65,16 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "truncate" => {
             arity(name, args, 2..=2, line)?;
             let max = as_usize(&args[0], name, line)?;
-            Ok(Value::String(color::truncate_visible(&to_text(&args[1]), max)))
+            let text = to_text(&args[1]);
+            let cut = color::truncate_visible(&text, max);
+            // What truncation adds after its ellipsis (a reset, a link's close) is gea's.
+            Ok(Value::String(match (cut != text).then(|| cut.rfind(color::ELLIPSIS)).flatten() {
+                Some(at) => {
+                    let tail = at + color::ELLIPSIS.len_utf8();
+                    format!("{}{}", &cut[..tail], ctx.mark_all(&cut[tail..]))
+                }
+                None => cut,
+            }))
         }
         "color" => {
             arity(name, args, 2..=2, line)?;
@@ -60,7 +85,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
                     format!("color {spec:?} is not one of: {}", color::STYLE_NAMES.join(", ")),
                 )
             })?;
-            Ok(Value::String(color::paint(ctx.term, style, &to_text(&args[1]))))
+            Ok(Value::String(paint(ctx, style, &to_text(&args[1]))))
         }
         // Two arities. One argument is `gea`'s own form: look the value up in the state →
         // color map. Two arguments is `gh`'s form (`autocolor "green" .x`), accepted so a
@@ -68,12 +93,16 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "autocolor" => {
             arity(name, args, 1..=2, line)?;
             if args.len() == 1 {
-                Ok(Value::String(color::autocolor(ctx.term, &to_text(&args[0]))))
+                let text = to_text(&args[0]);
+                match color::autocolor_style(&text) {
+                    Some(style) => Ok(Value::String(paint(ctx, style, &text))),
+                    None => Ok(Value::String(text)),
+                }
             } else {
                 let spec = to_text(&args[0]);
                 let text = to_text(&args[1]);
                 match color::style_by_name(&spec) {
-                    Some(style) => Ok(Value::String(color::paint(ctx.term, style, &text))),
+                    Some(style) => Ok(Value::String(paint(ctx, style, &text))),
                     None => Ok(Value::String(text)),
                 }
             }
@@ -101,13 +130,34 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             arity(name, args, 1..=2, line)?;
             let url = to_text(&args[0]);
             let text = args.get(1).map_or_else(|| url.clone(), to_text);
-            Ok(Value::String(color::hyperlink(ctx.term, &url, &text)))
+            if !ctx.term.hyperlinks || !color::linkable(&url) {
+                return Ok(Value::String(text));
+            }
+            let (open, close) = color::hyperlink_sequences(&url);
+            // The text's data defanged, an inner call's styling kept as gea's.
+            let text = ctx.defanged_data(&text, crate::output::table::defang_block);
+            Ok(Value::String(format!("{}{text}{}", ctx.drawn(&open), ctx.drawn(&close))))
         }
         other => Err(template_err(
             line,
             format!("unknown function {other:?}; available: {}", FUNCTIONS.join(", ")),
         )),
     }
+}
+
+/// `text` in `style`, as [`color::paint`] draws it, with the sequences it emits marked as gea's
+/// ([`Ctx::drawn`]) and only the data in the text defanged ([`Ctx::defanged_data`]): an inner
+/// call's styling stays gea's, and nothing the data holds is.
+fn paint(ctx: &mut Ctx, style: anstyle::Style, text: &str) -> String {
+    if !ctx.term.color || style == anstyle::Style::new() || text.is_empty() {
+        return text.to_owned();
+    }
+    format!(
+        "{}{}{}",
+        ctx.drawn(&style.render().to_string()),
+        ctx.defanged_data(text, crate::output::table::defang_block),
+        ctx.drawn(&style.render_reset().to_string()),
+    )
 }
 
 /// Treat a non-array as a one-element list.

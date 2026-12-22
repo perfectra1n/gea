@@ -14,6 +14,7 @@
 pub mod model;
 pub mod ops;
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use gitea_client::Api;
@@ -29,6 +30,7 @@ use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
+use crate::output::table::defang_prose_line;
 use crate::runtime::Runtime;
 use ops::{By, Scope};
 
@@ -470,9 +472,9 @@ fn write_boards(emit: &mut Emit, boards: &[ProjectRef]) -> Result<()> {
         table.headers(["TITLE", "STATE", "ID"]);
         for b in boards {
             table.row([
-                b.title.clone(),
-                if b.closed { "closed" } else { "open" }.to_owned(),
-                b.id.to_string(),
+                Cell::prose(b.title.clone()),
+                Cell::name(if b.closed { "closed" } else { "open" }.to_owned()),
+                Cell::name(b.id.to_string()),
             ]);
         }
     })
@@ -503,20 +505,32 @@ fn write_board(emit: &mut Emit, board: &Board) -> Result<()> {
         table.headers(["COLUMN", "ISSUE", "TITLE"]);
         for column in &board.columns {
             if column.cards.is_empty() {
-                table.row([column.title.clone(), "-".to_owned(), "(empty)".to_owned()]);
+                table.row([
+                    Cell::prose(column.title.clone()),
+                    Cell::name("-".to_owned()),
+                    Cell::name("(empty)".to_owned()),
+                ]);
                 continue;
             }
             for card in &column.cards {
-                table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
+                table.row([
+                    Cell::prose(column.title.clone()),
+                    Cell::name(format!("#{}", card.number)),
+                    Cell::prose(card.title.clone()),
+                ]);
             }
         }
         let n = board.columns.len();
         table.banner(match board.card_type {
             Some(card_type) => {
-                format!("{} — {n} columns, {} cards", board.title, card_type.words())
+                format!(
+                    "{} — {n} columns, {} cards",
+                    defang_prose_line(&board.title),
+                    card_type.words()
+                )
             }
             // An older server says nothing of the card type: nothing is better than "unknown".
-            None => format!("{} — {n} columns", board.title),
+            None => format!("{} — {n} columns", defang_prose_line(&board.title)),
         });
     })
 }
@@ -591,6 +605,7 @@ async fn cmd_create(
     };
     if let Some(taken) = taken {
         if !a.update_existing {
+            // raw on purpose: the title goes into a printed command, which `Command` defangs
             return Err(usage(format!(
                 "there is already a board called {:?} (id {}); pass --update-existing to update \
                  it, or `{}` to change it",
@@ -601,6 +616,7 @@ async fn cmd_create(
         }
         // Columns come only with a new board; an existing one keeps the columns it has.
         if a.template != Template::None {
+            // raw on purpose: the title goes into a printed command, which `Command` defangs
             return Err(usage(format!(
                 "board {:?} already exists, and --from-template only sets up a new board's \
                  columns; add columns with `{}`",
@@ -795,6 +811,7 @@ async fn cmd_card(
                 board_of(rt, globals, api, a.scope.owner.as_deref(), &a.project).await?;
             let issue = issue_id(rt, globals, api, a.issue).await?;
             let column = ops::column_holding(&board, issue).ok_or_else(|| {
+                // raw on purpose: the title goes into a printed command, which `Command` defangs
                 usage(format!(
                     "#{} is not on {:?}; `{}` shows what is",
                     a.issue,
@@ -840,6 +857,7 @@ async fn locate(
                 .flag("--project <BOARD>")
         ))),
         1 => Ok(hits.remove(0)),
+        // raw on purpose: each title is `{:?}`-formatted, which escapes it
         _ => Err(usage(format!(
             "that issue is on {} open boards ({}); name the one you mean with --project",
             hits.len(),

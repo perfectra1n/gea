@@ -62,15 +62,16 @@ async fn follow(
     }
     let timeout = args.timeout.unwrap_or(Timeout::NEVER);
     let mut ticker = Ticker::start(args.interval, timeout)?;
+    let term = *emit.term();
     let tail = Tail {
         api,
         here,
         run: run.id,
         stamps: args.shape.timestamps,
+        overprint: term.tty,
         interval: args.interval,
         timeout,
     };
-    let term = *emit.term();
     let followed = follow_jobs(
         &tail,
         &followed,
@@ -178,7 +179,12 @@ pub(super) fn logged_jobs(
 /// `run logs`' per-job header: `==> build (job 11, failure)`. Prefixed with `==>` like `tail -f`
 /// on several files.
 pub(super) fn job_header(job: &ActionWorkflowJob) -> String {
-    format!("==> {} (job {}, {})", job.name, job.id, outcome(&job.status, &job.conclusion))
+    format!(
+        "==> {} (job {}, {})",
+        defang_line(&job.name),
+        job.id,
+        outcome(&job.status, &job.conclusion)
+    )
 }
 
 /// Join job logs into one text stream, each under its header line when it has one.

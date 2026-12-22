@@ -21,6 +21,7 @@ use gitea_core::error::Result;
 
 use crate::cmd::support::{Emit, FieldTable, Prepared, in_runtime};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 
 #[derive(Debug, ClapArgs)]
 #[command(long_about = "\
@@ -130,12 +131,12 @@ pub(crate) fn protection_hint(
     }
     let unprotect = ctx.command_with("branch unprotect", &[rule]);
     let hint = if crate::cmd::protection::RulePattern::is_exactly(rule, &b.name) {
-        format!("{} is protected: `{unprotect}`", b.name)
+        format!("{} is protected: `{unprotect}`", defang_line(&b.name))
     } else {
         format!(
             "{} is protected by the rule {rule}, which covers every branch it matches, not only \
              this one: `{unprotect}` unprotects them all",
-            b.name
+            defang_line(&b.name)
         )
     };
     // The rule name is the server's text: quoted for the shell, then defanged for the terminal.

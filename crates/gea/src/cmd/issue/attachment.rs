@@ -9,6 +9,7 @@
 //! Attachments are named by file name. Gitea allows two with one name, so an ambiguous name is
 //! refused with the ids listed, and `--id` picks one: the same escape hatch `gea project` has.
 
+use crate::output::table::Cell;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -32,6 +33,7 @@ use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, Holder, SaveArgs, Sink};
 use crate::cmd::support::{self, Emit, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// The five attachment leaves, over whatever positional `T` names the issue or pull request.
@@ -407,15 +409,16 @@ impl Here<'_> {
 
 async fn list(here: &Here<'_>, emit: &mut Emit) -> Result<()> {
     let items = here.items().await?;
+    // raw on purpose: what the attachments hang on, as the user named it
     let noun = format!("attachments on {}", here.holder.name);
     emit.list(&items, Shown::counted(&noun), |table| {
         table.headers(["NAME", "SIZE", "ID", "UPLOADED"]);
         for a in &items {
             table.row([
-                a.name.clone(),
-                support::size::human(a.size),
-                a.id.to_string(),
-                render::ago(a.created_at.as_ref(), Blank::EmDash),
+                Cell::name(a.name.clone()),
+                Cell::name(support::size::human(a.size)),
+                Cell::name(a.id.to_string()),
+                Cell::name(render::ago(a.created_at.as_ref(), Blank::EmDash)),
             ]);
         }
     })
@@ -473,12 +476,19 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
     // Said by how many went up: "every file was checked" over a report of failures read as
     // success. With none up there is nothing to print: `[]` would read as success too.
     let (up, total) = (uploaded.len(), names.len());
+    // raw on purpose: what the attachments hang on, as the user named it
     steps.retitle(format!("{up} of {total} files went up to {}", here.holder.name));
     if up > 0 || steps.is_done() {
         emit.one_text(&uploaded, |_| {
             uploaded
                 .iter()
-                .map(|a| format!("Uploaded {} ({})\n", a.name, support::size::human(a.size)))
+                .map(|a| {
+                    format!(
+                        "Uploaded {} ({})\n",
+                        defang_line(&a.name),
+                        support::size::human(a.size)
+                    )
+                })
                 .collect()
         })?;
     }
@@ -550,7 +560,7 @@ async fn download(
         (Some(id), _) => vec![items.iter().find(|i| i.id == id).ok_or_else(|| {
             support::usage(format!(
                 "{} has no attachment with id {id}; `{}` lists them",
-                holder.name,
+                defang_line(holder.name),
                 here.gea("list")
             ))
         })?],
@@ -564,6 +574,7 @@ async fn download(
         }
     };
     if wanted.is_empty() {
+        // raw on purpose: what the attachments hang on, as the user named it
         support::note(rt.term(), &format!("{} has no attachments", holder.name));
         return Ok(());
     }
@@ -589,7 +600,7 @@ async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
     refuse_taken(here.host, &others, std::slice::from_ref(&a.name), "pick another name")?;
     let renamed = here.host.rename(here.api, here.slug, old.id, &a.name).await?;
     emit.one_text(&renamed, |_| {
-        format!("Renamed {:?} to {:?} on {}\n", old.name, renamed.name, holder.name)
+        format!("Renamed {:?} to {:?} on {}\n", old.name, renamed.name, defang_line(holder.name))
     })
 }
 
@@ -603,12 +614,12 @@ async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> 
     )
     .await?;
     plan.confirm(a.yes, |attachment| {
-        format!("delete attachment {:?} from {}", attachment.name, holder.name)
+        format!("delete attachment {:?} from {}", attachment.name, defang_line(holder.name))
     })?;
     plan.run(async |attachment| {
         host.delete(api, slug, attachment.id).await?;
         emit.one_text(&attachment, |_| {
-            format!("Deleted {:?} from {}\n", attachment.name, holder.name)
+            format!("Deleted {:?} from {}\n", attachment.name, defang_line(holder.name))
         })
     })
     .await
@@ -627,7 +638,7 @@ fn named<'a>(
         return items.iter().find(|a| a.id == id && a.name == name).ok_or_else(|| {
             support::usage(format!(
                 "{} has no attachment {name:?} with id {id}; `{}` lists them",
-                holder.name,
+                defang_line(holder.name),
                 here.gea("list")
             ))
         });
@@ -636,7 +647,7 @@ fn named<'a>(
         Miss::None { known } => known_miss(known, name, holder),
         Miss::Ambiguous { hits } => support::usage(format!(
             "{} has {} attachments called {name:?} (ids {}); pick one with --id",
-            holder.name,
+            defang_line(holder.name),
             hits.len(),
             hits.iter().map(|a| a.id.to_string()).collect::<Vec<_>>().join(", ")
         )),

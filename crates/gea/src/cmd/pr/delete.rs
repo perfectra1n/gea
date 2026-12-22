@@ -13,7 +13,7 @@ use crate::args::{PrSelector, YesArg};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::defang_prose_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -69,7 +69,7 @@ pub async fn run(
         format!(
             "delete pull request #{} ({}) from {}",
             found.pr.number,
-            defang_line(&found.pr.title),
+            defang_prose_line(&found.pr.title),
             found.slug
         )
     })?;
@@ -81,7 +81,7 @@ pub async fn run(
 }
 
 fn said(pr: &PullRequest) -> String {
-    format!("Deleted pull request #{} ({})\n", pr.number, defang_line(&pr.title))
+    format!("Deleted pull request #{} ({})\n", pr.number, defang_prose_line(&pr.title))
 }
 
 #[cfg(test)]

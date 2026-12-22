@@ -56,8 +56,34 @@ impl Template {
     ///
     /// Table rows buffered by `tablerow` are flushed at the end even if the template never
     /// calls `tablerender`. See [`eval::render`].
+    ///
+    /// Drawn for a terminal, every string in `data` is [defanged](crate::output::table::defang_block)
+    /// first, and a key where `range` prints it: the server's text reaches the template clean,
+    /// so what `color`, `autocolor` and `hyperlink` add is the only control in the output and is
+    /// trusted as it is. Numbers, booleans and the shape of the data are untouched, so truthiness and
+    /// `printf` see what they always saw. Into a pipe or an `--output` file the data is used as
+    /// it came: those get the exact bytes. (`--json` and `--jq` never come here, and stay raw.)
     pub fn render(&self, data: &Value, term: &Term) -> Result<String, Error> {
-        eval::render(&self.nodes, data, term)
+        if term.tty {
+            eval::render(&self.nodes, &defanged(data), term)
+        } else {
+            eval::render(&self.nodes, data, term)
+        }
+    }
+}
+
+/// `value` with every string in it, at any depth, defanged as a block (its lines and tabs kept).
+/// Object keys are left as they are, so a lookup finds the field it names; `range`, the one
+/// place a template prints a key, defangs it there.
+fn defanged(value: &Value) -> Value {
+    use crate::output::table::defang_block;
+    match value {
+        Value::String(s) => Value::String(defang_block(s)),
+        Value::Array(items) => Value::Array(items.iter().map(defanged).collect()),
+        Value::Object(map) => {
+            Value::Object(map.iter().map(|(k, v)| (k.clone(), defanged(v))).collect())
+        }
+        other => other.clone(),
     }
 }
 
@@ -80,6 +106,215 @@ mod tests {
 
     fn render(src: &str, term: &Term) -> String {
         Template::parse(src).expect(src).render(&prs(), term).expect(src)
+    }
+
+    /// Bug this prevents: object keys rewritten in the data a template looks up, so a key the
+    /// name filter changes (one with an RLM, a zero-width space) no longer matched the field the
+    /// template named, and a key printed by `range` escaped the marks prose keeps. Keys are
+    /// left as they are for lookups and defanged, as prose, only where `range` prints one.
+    #[test]
+    fn keys_are_looked_up_as_they_are_and_defanged_where_printed() {
+        let term = Term::tty(80);
+        let data = json!({"x\u{200f}y": 1, "k\u{1b}": 2});
+        let t = Template::parse("{{range $k, $v := .}}{{$k}}={{$v}} {{end}}").unwrap();
+        assert_eq!(t.render(&data, &term).unwrap(), "x\u{200f}y=1 k^[=2 ");
+        assert_eq!(defanged(&data), json!({"x\u{200f}y": 1, "k\u{1b}": 2}));
+    }
+
+    #[test]
+    fn tablerow_cells_are_defanged_and_only_styling_is_drawn() {
+        // **Security.** Bug this prevents: a value the server sent passing into a template's
+        // table with its escapes, so an SGR in a title could hide the row. The data is
+        // defanged before the template sees it, so only what `color`, `autocolor` and
+        // `hyperlink` add reaches the terminal as a sequence.
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!([{"title": "x\u{1b}[8mhidden", "state": "open\u{1b}]0;t\u{7}"}, {"title": "y", "state": "open"}]);
+        let out = Template::parse("{{range .}}{{tablerow .title (autocolor .state)}}{{end}}")
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("x^[[8mhidden"), "{out:?}");
+        assert!(out.contains("open^[]0;t^G"), "{out:?}");
+        // Gea's own colour around the defanged state survives.
+        assert!(out.contains('\x1b'), "{out:?}");
+    }
+
+    /// **Security.** Bug this prevents: a `--template` table piped to `less -R` passing a
+    /// title's escape sequences through: in a pipe the data is raw, and every
+    /// `tablerow` cell was drawn as it was. A cell is prose wherever it goes, and only what
+    /// `color`, `autocolor` or `hyperlink` made is drawn.
+    #[test]
+    fn tablerow_cells_are_prose_in_a_pipe_too() {
+        let data = serde_json::json!([{"title": "x\u{1b}[8mhidden\tcol", "state": "open"}]);
+        let piped = Template::parse("{{range .}}{{tablerow .title .state}}{{end}}")
+            .unwrap()
+            .render(&data, &Term::piped())
+            .unwrap();
+        assert_eq!(piped, "x^[[8mhidden col\topen\n");
+    }
+
+    /// Bug this prevents: gea's own colour escaped once it passed through a variable
+    /// (`{{$s := autocolor .state}}{{$s}}`, `{{tablerow $s}}`), because whether text was drawn
+    /// was read from the expression's syntax. What gea drew is known by the value itself.
+    #[test]
+    fn styling_survives_a_variable() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!([{"title": "t", "state": "open"}]);
+        let render = |src: &str| Template::parse(src).unwrap().render(&data, &term).unwrap();
+        let direct = render("{{range .}}{{$s := autocolor .state}}{{$s}}{{end}}");
+        assert!(direct.contains("\u{1b}[") && !direct.contains("^["), "{direct:?}");
+        let row = render("{{range .}}{{$s := autocolor .state}}{{tablerow $s .title}}{{end}}");
+        assert!(row.contains("\u{1b}[") && !row.contains("^["), "{row:?}");
+    }
+
+    /// **Security.** Bug this prevents: a `range` key wrapped in `color` skipping the last
+    /// defang, so `{{color "red" $k}}` ran an OSC sequence a key held. Only gea's own
+    /// sequences are drawn; the text inside them is defanged.
+    #[test]
+    fn a_coloured_key_is_still_defanged() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!({"k\u{1b}]0;x\u{7}": 1});
+        let out = Template::parse(r#"{{range $k, $v := .}}{{color "red" $k}}{{end}}"#)
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("k^[]0;x^G"), "{out:?}");
+        assert!(out.contains("\u{1b}["), "gea's colour stays: {out:?}");
+    }
+
+    /// **Security.** Bug this prevents: in a pipe, a `tablerow` cell holding any styling call
+    /// passing the rest of the cell raw (`printf "%s %s" .title (autocolor .state)`). The parts
+    /// gea did not draw are defanged there too.
+    #[test]
+    fn a_mixed_tablerow_cell_is_defanged_in_a_pipe() {
+        let data = serde_json::json!([{"title": "x\u{1b}[8mhidden", "state": "open"}]);
+        let out = Template::parse(
+            r#"{{range .}}{{tablerow (printf "%s %s" .title (autocolor .state))}}{{end}}"#,
+        )
+        .unwrap()
+        .render(&data, &Term::piped())
+        .unwrap();
+        assert_eq!(out, "x^[[8mhidden open\n");
+    }
+
+    /// Bug this prevents: an explicit `{{tablerender}}` on a terminal escaping the reset the
+    /// table adds when it truncates a styled cell, so the row ended `^[[0m`, while the implicit
+    /// flush at the end of the template did not; and a truncated link left open, so every line
+    /// after it was part of the link. Both flushes are one, and a truncation closes a link.
+    #[test]
+    fn a_truncated_styled_cell_ends_cleanly_however_the_table_is_flushed() {
+        let term = Term { color: true, hyperlinks: true, width: 24, tty: true };
+        let long = "a title long enough to be cut at this width";
+        let data = serde_json::json!([{"title": long, "url": "https://git.example.org/o/r"}]);
+        for src in [
+            r#"{{range .}}{{tablerow "x" (color "red" .title)}}{{end}}{{tablerender}}"#,
+            r#"{{range .}}{{tablerow "x" (color "red" .title)}}{{end}}"#,
+            r#"{{range .}}{{tablerow "x" (hyperlink .url .title)}}{{end}}{{tablerender}}"#,
+        ] {
+            let out = Template::parse(src).unwrap().render(&data, &term).unwrap();
+            assert!(!out.contains("^["), "{src}: {out:?}");
+            let opened = out.matches("\x1b]8;;https").count();
+            assert_eq!(opened, out.matches("\x1b]8;;\x1b\\").count(), "{src}: {out:?}");
+        }
+    }
+
+    /// Bug this prevents: `{{printf "%s== end ==" tablerender}}` printing `== end ==` before
+    /// the table, because `tablerender` held its table until the action was written. The table
+    /// is the call's value, written where the call is.
+    #[test]
+    fn tablerender_writes_its_table_where_it_is_called() {
+        let out = render(
+            r#"{{range .}}{{tablerow .number}}{{end}}{{printf "%s== end ==" tablerender}}"#,
+            &Term::piped(),
+        );
+        assert_eq!(out, "1\n22\n== end ==");
+    }
+
+    /// Bug this prevents: a styling call around another (`hyperlink .url (color "cyan" .title)`,
+    /// `color "bold" (autocolor .state)`) escaping the inner call's sequences as `^[[36m`,
+    /// because the outer one defanged its whole argument. Only the data in it is defanged.
+    #[test]
+    fn styling_nests() {
+        let term = Term { color: true, hyperlinks: true, ..Term::tty(80) };
+        let data = serde_json::json!({"title": "t", "state": "open", "url": "https://h/x"});
+        for src in [
+            r#"{{hyperlink .url (color "cyan" .title)}}"#,
+            r#"{{color "bold" (autocolor .state)}}"#,
+        ] {
+            let out = Template::parse(src).unwrap().render(&data, &term).unwrap();
+            assert!(!out.contains("^["), "{src}: {out:?}");
+            assert!(out.matches('\u{1b}').count() >= 4, "{src}: {out:?}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: a `range` key holding exactly a sequence gea draws
+    /// (`\x1b[0m`, or a colour a call in the same template drew) passing through as gea's own,
+    /// because what gea drew was recognised by its text. It is recognised by where it came
+    /// from: the key's copy is shown, not obeyed.
+    #[test]
+    fn a_key_spelling_a_drawn_sequence_is_still_shown() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!({"\u{1b}[0m\u{1b}[31mk": "open"});
+        let out = Template::parse(r#"{{range $k, $v := .}}{{autocolor $v}}{{$k}}{{end}}"#)
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("^[[0m^[[31mk"), "{out:?}");
+    }
+
+    /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
+    /// template truncated, formatted or joined it. Styling survives `truncate`, `printf` and
+    /// `join`, and the server text mixed into it was defanged before the template saw it.
+    #[test]
+    fn styling_survives_truncate_printf_and_join() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!([{"title": "t\u{1b}]0;x\u{7}", "state": "open"}]);
+        for src in [
+            "{{range .}}{{tablerow (truncate 3 (autocolor .state))}}{{end}}",
+            "{{range .}}{{tablerow (printf \"%s %s\" .title (autocolor .state))}}{{end}}",
+            "{{range .}}{{tablerow (join \", \" (pluck \"state\" $))}}{{end}}",
+        ] {
+            let out = Template::parse(src).unwrap().render(&data, &term).unwrap();
+            assert!(!out.contains("^[["), "{src}: gea's colour was escaped: {out:?}");
+            assert!(!out.contains("\x1b]0;x"), "{src}: the title reached the terminal: {out:?}");
+        }
+        let out = Template::parse("{{range .}}{{tablerow (truncate 3 (autocolor .state))}}{{end}}")
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("\x1b[32m"), "{out:?}");
+    }
+
+    /// Bug this prevents: styled values carried as marker objects, which made an empty styled
+    /// value truthy (`{{if autocolor .missing}}` ran its body) and changed what `printf`
+    /// saw. Every server string is defanged before the template sees it, so values stay what
+    /// they are and styling is trusted as it comes.
+    #[test]
+    fn values_are_plain_and_already_defanged() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!({"title": "t\u{1b}]0;x\u{7}", "state": "open", "n": 1.7});
+        let render = |src: &str| Template::parse(src).unwrap().render(&data, &term);
+        assert_eq!(render("{{if autocolor .missing}}X{{end}}").unwrap(), "");
+        assert!(render("{{printf \"%d\" .n}}").is_err(), "%d on a float is still an error");
+        assert_eq!(render("{{printf \"%s\" .title}}").unwrap(), "t^[]0;x^G");
+        let row = render("{{tablerow .title (truncate 3 (autocolor .state))}}").unwrap();
+        assert!(row.contains("t^[]0;x^G") && row.contains("\x1b[32m"), "{row:?}");
+    }
+
+    /// Bug this prevents: a template's output defanged into a pipe or an `--output` file,
+    /// which the docs promise exact bytes, and a map key reaching a terminal raw. Only output
+    /// drawn for a terminal is defanged, and there the keys are too.
+    #[test]
+    fn data_is_defanged_for_a_terminal_only_keys_included() {
+        let data = serde_json::json!({"title": "t\u{1b}]0;x\u{7}", "k\u{1b}[2J": 1});
+        let render =
+            |term: &Term, src: &str| Template::parse(src).unwrap().render(&data, term).unwrap();
+        let tty = Term::tty(80);
+        assert_eq!(render(&Term::piped(), "{{.title}}"), "t\u{1b}]0;x\u{7}");
+        assert_eq!(render(&tty, "{{.title}}"), "t^[]0;x^G");
+        let keys = "{{range $k, $v := .}}{{$k}};{{end}}";
+        assert!(render(&tty, keys).contains("k^[[2J;"), "{}", render(&tty, keys));
+        assert!(render(&Term::piped(), keys).contains("k\u{1b}[2J;"));
     }
 
     /// Bug this prevents: a template that builds rows but never calls `{{tablerender}}`

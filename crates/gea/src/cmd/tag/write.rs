@@ -9,6 +9,7 @@ use crate::args::{RefName, RevArg, YesArg};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -91,7 +92,7 @@ pub async fn create(
         }
     })?;
     let kind = if a.message.is_some() { "annotated tag" } else { "tag" };
-    emit.done(&format!("Created {kind} {} of {slug}", tag.name));
+    emit.done(&format!("Created {kind} {} of {slug}", defang_line(&tag.name)));
     emit.one_text(&tag, |term| tag_view(&tag, term))
 }
 
@@ -115,14 +116,15 @@ pub async fn delete(
         |t: &gitea_model::Tag| t.name.clone(),
     )
     .await?;
-    plan.confirm(a.yes, |t| format!("delete tag {} of {slug}", t.name))?;
+    plan.confirm(a.yes, |t| format!("delete tag {} of {slug}", defang_line(&t.name)))?;
     plan.run(async |t| {
         api.repo().delete_tag(&slug.owner, &slug.name, &t.name).await.map_err(|e| {
             let kind = e.kind();
             if matches!(kind, ErrorKind::Conflict { .. }) {
+                // raw on purpose: the tag goes into a printed command, which `Command` defangs
                 let hint = format!(
                     "a release uses {}: `{}` deletes both",
-                    t.name,
+                    defang_line(&t.name),
                     ctx.command_with("release delete", &[&t.name]).flag("--cleanup-tag")
                 );
                 e.with_hint(hint)
@@ -136,7 +138,7 @@ pub async fn delete(
                 e
             }
         })?;
-        emit.done(&format!("Deleted tag {} of {slug}", t.name));
+        emit.done(&format!("Deleted tag {} of {slug}", defang_line(&t.name)));
         Ok(())
     })
     .await

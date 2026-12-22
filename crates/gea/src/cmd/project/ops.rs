@@ -267,6 +267,7 @@ fn matching(name: &str, hits: &[&ProjectRef]) -> String {
 
 /// The advice to rename one of `hits`, as a command that acts on the same boards.
 fn rename_one(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> String {
+    // raw on purpose: the title goes into a printed command, which `Command` defangs
     format!(
         "rename one of them with `{}`",
         scope
@@ -688,6 +689,7 @@ pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
         .or_else(|| board.columns.first())
         .map(|c| c.id)
         .ok_or_else(|| {
+            // raw on purpose: the title goes into a printed command, which `Command` defangs
             usage(format!(
                 "{:?} has no columns to put the issue in; add one with `{}`",
                 board.title,

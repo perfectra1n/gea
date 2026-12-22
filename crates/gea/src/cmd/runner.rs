@@ -29,12 +29,13 @@ use gitea_core::error::render::{Command, command_with};
 use gitea_model::{ActionRunner, EditActionRunnerOption};
 
 use crate::args::{OwnerScope, Refusal, RunnerStatus, YesArg, open_enum};
-use crate::cmd::support::render::{YesNo, fact};
+use crate::cmd::support::render::YesNo;
 use crate::cmd::support::resolve::{Matching, Miss, Noun, pick};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Scan, Scanned, Shown, Window, usage};
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::Cell;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
@@ -208,6 +209,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let Prepared::Ready(emit) = Emit::prepare(globals, fields_for(&args.command))? else {
         return Ok(());
     };
+    // A registration token registers runners until it is reset: `--output`'s file keeps it
+    // from other users.
+    let emit = if matches!(args.command, Cmd::Token(_)) { emit.secret() } else { emit };
     support::in_runtime(globals, emit, async |rt, emit| {
         let api = support::api(rt);
         match &args.command {
@@ -228,8 +232,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Token(a) => {
                 let runners = Runners { api: &api, scope: a.scope.resolve(rt, globals)? };
+                // The token is minted by asking for it: its destination first.
+                emit.open_now()?;
                 let token = runners.registration_token().await?;
-                emit.line(&token)
+                emit.credential(&token)
             }
         }
     })
@@ -416,7 +422,7 @@ impl Runners<'_> {
                         defang_line(typed),
                         runner.id,
                         defang_line(&runner.name),
-                        named.join(", "),
+                        defang_line(&named.join(", ")),
                         self.scope
                     ))),
                     // The scope's listing answered, so a 404 here is the runner, even where the
@@ -505,12 +511,12 @@ pub(crate) async fn list(
             t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
             for r in &items {
                 t.row([
-                    r.id.to_string(),
-                    defang_line(&r.name),
-                    support::render::state_cell(term, defang_line(&r.status)),
-                    defang_line(&labels(r)),
-                    support::render::yes_no(r.busy, YesNo::YesBlank).to_owned(),
-                    support::render::yes_no(r.disabled, YesNo::YesBlank).to_owned(),
+                    Cell::name(r.id.to_string()),
+                    Cell::name(r.name.clone()),
+                    support::render::state_cell(term, &r.status),
+                    Cell::name(labels(r)),
+                    Cell::name(support::render::yes_no(r.busy, YesNo::YesBlank)),
+                    Cell::name(support::render::yes_no(r.disabled, YesNo::YesBlank)),
                 ]);
             }
         },
@@ -547,15 +553,15 @@ pub(crate) fn labels(r: &ActionRunner) -> String {
     crate::cmd::run::labels(&names)
 }
 
-fn rows(term: &Term, r: &ActionRunner) -> Vec<(String, String)> {
+fn rows(term: &Term, r: &ActionRunner) -> Vec<(String, Cell)> {
     vec![
-        ("id".to_owned(), r.id.to_string()),
-        fact("name", &r.name),
-        ("status".to_owned(), support::render::state_cell(term, defang_line(&r.status))),
-        ("busy".to_owned(), support::render::yes_no(r.busy, YesNo::YesNo).to_owned()),
-        ("disabled".to_owned(), support::render::yes_no(r.disabled, YesNo::YesNo).to_owned()),
-        ("ephemeral".to_owned(), support::render::yes_no(r.ephemeral, YesNo::YesNo).to_owned()),
-        fact("labels", labels(r)),
+        ("id".to_owned(), Cell::name(r.id.to_string())),
+        ("name".to_owned(), Cell::name(r.name.clone())),
+        ("status".to_owned(), support::render::state_cell(term, &r.status)),
+        ("busy".to_owned(), Cell::name(support::render::yes_no(r.busy, YesNo::YesNo))),
+        ("disabled".to_owned(), Cell::name(support::render::yes_no(r.disabled, YesNo::YesNo))),
+        ("ephemeral".to_owned(), Cell::name(support::render::yes_no(r.ephemeral, YesNo::YesNo))),
+        ("labels".to_owned(), Cell::name(labels(r))),
     ]
 }
 

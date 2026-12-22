@@ -32,6 +32,7 @@ use crate::args::RepoArg;
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -85,7 +86,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let source_slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
     let Forked { fork, adopted, source } = forked(&api, args, &source_slug).await?;
     if adopted {
-        support::note(rt.term(), &format!("{} already exists; using it", fork.full_name));
+        support::note(
+            rt.term(),
+            &format!("{} already exists; using it", defang_line(&fork.full_name)),
+        );
     }
 
     // `source` is `Some` exactly when `--clone` was given, which is the only thing that reads
@@ -185,7 +189,9 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
         rt.term(),
         &format!(
             "cloned {} into ./{}; {} is {upstream} and is the base repository",
-            fork.full_name, fork.name, source.full_name
+            defang_line(&fork.full_name),
+            defang_line(&fork.name),
+            defang_line(&source.full_name)
         ),
     );
     Ok(())
@@ -254,6 +260,7 @@ fn source_url(rt: &Runtime, source: &RepoSlug, protocol: GitProtocol) -> Result<
     }
     Ok(crate::cmd::support::WebUrl::root(rt)
         .segment(&source.owner)?
+        // raw on purpose: a URL path segment, which `segment` encodes
         .segment(&format!("{}.git", source.name))?
         .into())
 }

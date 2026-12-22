@@ -178,14 +178,69 @@ async fn execute(
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
-    let resp = request(rt, m, &path, body).await?;
-    // The body is written first even on a failure when `-i` asked for it, so the user sees what
-    // the server said rather than only that it said no.
-    let shown = args.include || resp.status.is_success() || resp.status.is_redirection();
-    if shown {
-        write_response(rt, globals, args, &triad, &resp)?;
-    }
+    let mut reached = Reached::No;
+    let sent = request(rt, m, &path, body, &mut reached).await;
+    let resp = after_request(rt.term(), globals, sent, reached)?;
+    outcome(rt.term(), globals, args, &triad, &resp)?;
     classify(&resp, &path)
+}
+
+/// [`write_outcome`], with `--output`'s file emptied when writing it fails (a `--jq` or
+/// `--template` that fails on the answer, a full disk), as every error after the request is.
+/// A failure reported after the response was written on purpose leaves what was written.
+fn outcome(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    args: &WebArgs,
+    triad: &crate::cmd::support::machine::Triad,
+    resp: &WebResponse,
+) -> Result<()> {
+    match emptied_on_error(term, globals, write_outcome(term, globals, args, triad, resp))? {
+        Some(after_writing) => Err(after_writing),
+        None => Ok(()),
+    }
+}
+
+/// How far a request got: whether anything went out on the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reached {
+    /// Nothing was sent: no session stored, no client, a sign-in prompt refused, a dry run.
+    No,
+    /// A sign-in or the request itself went out.
+    Network,
+}
+
+/// The request's `result`, with `--output`'s file emptied on an error once something `reached`
+/// the network ([`emptied_on_error`]). An error before anything was sent leaves the file as it
+/// was: this run produced no answer to replace it with, and was never going to.
+fn after_request<T>(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    result: Result<T>,
+    reached: Reached,
+) -> Result<T> {
+    match reached {
+        Reached::Network => emptied_on_error(term, globals, result),
+        Reached::No => result,
+    }
+}
+
+/// `result`, with `--output`'s file emptied when it is an error: once the request has been
+/// tried, a failure must not leave an earlier run's response there for a script to read as this
+/// one's. A dry run never touches the file, so neither a withheld write nor any other error in
+/// one empties it.
+fn emptied_on_error<T>(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    result: Result<T>,
+) -> Result<T> {
+    if let Err(e) = &result
+        && !gitea_core::dry_run::withheld(e)
+        && crate::session::dry_run().is_none()
+    {
+        let _ = crate::cmd::support::Emit::plain(globals).bind(term).nothing();
+    }
+    result
 }
 
 /// One authenticated web request, with the whole session lifecycle around it.
@@ -198,6 +253,7 @@ pub(crate) async fn request(
     method: Method,
     path: &str,
     body: WebBody,
+    reached: &mut Reached,
 ) -> Result<WebResponse> {
     let client = rt.web_client()?;
     // Withheld before the session is touched, so a dry run of a board move neither moves the
@@ -223,9 +279,11 @@ pub(crate) async fn request(
     // may since have been dropped. Minting now rather than sending a cookie-less request, which
     // would take the lapsed path anyway one round trip later.
     if cred.session.is_none() {
+        *reached = Reached::Network;
         cred = renew(rt, &client, cred).await?;
     }
 
+    *reached = Reached::Network;
     let resp = send(&client, method.clone(), path, body.clone(), &cred).await?;
     if !worth_renewing(&resp) {
         return Ok(resp);
@@ -280,7 +338,7 @@ fn warn_if_expiring(cred: &WebCredential) {
         crate::cmd::support::warn(&format!(
             "warning: the web session for {} lapses on {}; renew it with `gea auth login \
              --with-password`",
-            cred.user,
+            crate::output::table::defang_line(&cred.user),
             cred.remember_expires_at.strftime("%Y-%m-%d")
         ));
     }
@@ -335,14 +393,40 @@ fn substitute(path: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<String> 
     Ok(path.replace("{owner}", &repo.slug.owner).replace("{repo}", &repo.slug.name))
 }
 
-fn write_response(
-    rt: &Runtime,
+/// What a response leaves on `--output`'s file or stdout. The body is written first even on a
+/// failure when `-i` asked for it, so the user sees what the server said rather than only that it
+/// said no; otherwise a failure writes nothing, but still replaces `--output`'s file, so a
+/// script does not read an earlier run's answer as this one's.
+fn write_outcome(
+    term: &crate::output::Term,
     globals: &GlobalOpts,
     args: &WebArgs,
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
-) -> Result<()> {
-    let mut out = crate::output::stdout();
+) -> Result<Option<gitea_core::Error>> {
+    if args.include || resp.status.is_success() || resp.status.is_redirection() {
+        write_response(term, globals, args, triad, resp)
+    } else {
+        crate::cmd::support::Emit::plain(globals).bind(term).nothing().map(|()| None)
+    }
+}
+
+/// The response, on `--output`'s file or stdout: as it came under `-i`, through the
+/// `--json`/`--jq`/`--template` pipeline when it is JSON, verbatim otherwise. `term` is the
+/// terminal the command runs on; a file is drawn for as a pipe is.
+///
+/// `Ok(Some(e))` is a failure reported after what there was to write was written (an HTML
+/// answer to `--jq`, whose `-i` headers are still shown): the caller fails with it, leaving the
+/// file as written.
+fn write_response(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    args: &WebArgs,
+    triad: &crate::cmd::support::machine::Triad,
+    resp: &WebResponse,
+) -> Result<Option<gitea_core::Error>> {
+    let mut emit = crate::cmd::support::Emit::plain(globals).bind(term);
+    let mut out: Vec<u8> = Vec::new();
     if args.include {
         writeln!(out, "HTTP/1.1 {}", resp.status)?;
         for (name, value) in &resp.headers {
@@ -363,24 +447,36 @@ fn write_response(
     // Whether the answer is HTML is known only once it has come back; the request has been
     // sent by then, and the message says so rather than reading as a refusal to send it.
     if wants_pipeline && !looks_json {
-        return Err(usage(format!(
+        // `-i` still shows the status and headers it asked for.
+        emit.render_text(|w| w.write_all(&out))?;
+        return Ok(Some(usage(format!(
             "the request was sent ({}), but this route answered HTML, which --json, --jq and \
              --template cannot filter. Drop them, or use -i to see the response as it came.",
             resp.status
-        )));
+        ))));
     }
 
     if looks_json {
-        let value: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
-        triad.render(value, rt.term(), &mut out)?;
-        out.flush()?;
-        return Ok(());
+        let value: serde_json::Value = match serde_json::from_slice(&resp.body) {
+            Ok(value) => value,
+            // `-i` asked to see the response as it came: written, then the error reported.
+            Err(e) if args.include => {
+                out.extend_from_slice(&resp.body);
+                emit.render_text(|w| w.write_all(&out))?;
+                return Ok(Some(usage(format!("the response is not valid JSON: {e}"))));
+            }
+            Err(e) => return Err(usage(format!("the response is not valid JSON: {e}"))),
+        };
+        triad.render(value, emit.term(), &mut out)?;
+        // What `--json`, `--jq` or `--template` made is a document, written exactly as every
+        // command writes its machine output; only the bare response is a view to filter.
+        if wants_pipeline {
+            return emit.render_screened(|w| w.write_all(&out)).map(|()| None);
+        }
+    } else {
+        out.extend_from_slice(resp.text().as_bytes());
     }
-
-    out.write_all(resp.text().as_bytes())?;
-    out.flush()?;
-    Ok(())
+    emit.render_text(|w| w.write_all(&out)).map(|()| None)
 }
 
 /// Turn a non-success status into a failure, the way `gea api` does.
@@ -405,6 +501,191 @@ fn classify(resp: &WebResponse, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `gea web … --output page.json` printing the response on stdout and
+    /// leaving the file unwritten, because the response bypassed the output facade.
+    #[test]
+    fn the_response_goes_to_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(br#"{"ok":true}"#),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let printed = crate::output::capture::install();
+        let tty = crate::output::Term { tty: true, width: 80, color: true, hyperlinks: true };
+        let written = write_response(&tty, &globals, &args(&["o/r/projects"]), &triad, &resp);
+        crate::output::capture::release();
+        written.unwrap();
+        assert_eq!(printed.text(), "", "nothing reaches stdout when --output names a file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}\n");
+    }
+
+    /// Bug this prevents: `gea web … --jq .name` on a terminal writing the filter's answer
+    /// through the human-view filter, so a value came out escaped where every other command's
+    /// `--jq` prints it as it is. `--json` and `--jq` output is a document, written exactly.
+    #[test]
+    fn jq_output_on_a_terminal_is_exact() {
+        let globals = GlobalOpts { jq: Some(".name".to_owned()), ..GlobalOpts::default() };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"{\"name\":\"a\\u202eb\"}"),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let printed = crate::output::capture::install();
+        let tty = crate::output::Term { tty: true, width: 80, color: false, hyperlinks: false };
+        let written = write_response(&tty, &globals, &args(&["o/r/projects"]), &triad, &resp);
+        crate::output::capture::release();
+        written.unwrap();
+        assert_eq!(printed.text(), "a\u{202e}b\n");
+    }
+
+    /// Bug this prevents: a refused request leaving an earlier run's response in `--output`'s
+    /// file, so a script that reads it after a 404 takes the old answer for this one.
+    #[test]
+    fn a_failed_request_still_replaces_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let resp = WebResponse {
+            status: "404".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"not found"),
+        };
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let term = crate::output::Term::piped();
+        write_outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: a request that failed on the way (the connection refused) or a JSON
+    /// answer that would not parse leaving an earlier run's response in `--output`'s file, for
+    /// a script to read as this one's. Every error after the request is tried empties it.
+    #[test]
+    fn every_error_after_the_request_empties_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let term = crate::output::Term::piped();
+
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let failed: Result<()> = Err(usage("connection refused"));
+        assert!(emptied_on_error(&term, &globals, failed).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"{not json"),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let written = outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp);
+        assert!(written.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: `gea web POST … --dry-run --output f` emptying `f`, an earlier
+    /// run's answer, though a dry run touches nothing: the withheld write came back as an
+    /// error, and every error emptied the file. A dry run, and a withheld write, leave it.
+    #[test]
+    fn a_dry_run_leaves_the_output_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        std::fs::write(&path, "kept\n").unwrap();
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let term = crate::output::Term::piped();
+        let withheld = gitea_core::Error::new(gitea_core::error::ErrorKind::DryRunWithheld {
+            what: "POST /o/r/projects".to_owned(),
+        });
+        assert!(emptied_on_error::<()>(&term, &globals, Err(withheld)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
+        crate::session::begin(&GlobalOpts { dry_run: true, ..globals.clone() });
+        assert!(emptied_on_error::<()>(&term, &globals, Err(usage("refused"))).is_err());
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
+    }
+
+    /// Bug this prevents: a `--jq` that fails on the answer (`.a.b` where `.a` is a number)
+    /// leaving an earlier run's response in `--output`'s file. Writing the outcome is under the
+    /// same rule as the request: an error empties the file.
+    #[test]
+    fn a_filter_that_fails_on_the_answer_empties_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let globals = GlobalOpts {
+            output: Some(path.clone()),
+            jq: Some(".a.b".to_owned()),
+            ..GlobalOpts::default()
+        };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(br#"{"a":1}"#),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let term = crate::output::Term::piped();
+        assert!(outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: `gea web … --output f` with no web session stored emptying `f`,
+    /// an earlier run's answer, though nothing was sent: the missing session, a client that
+    /// could not be built and a refused sign-in prompt all fail before the network. Only an
+    /// error after a request (or a sign-in) went out empties the file.
+    #[test]
+    fn an_error_before_anything_is_sent_leaves_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let term = crate::output::Term::piped();
+        let missing = || -> Result<()> {
+            Err(gitea_core::Error::new(gitea_core::error::ErrorKind::WebSessionMissing {
+                host: "git.example.org".to_owned(),
+            }))
+        };
+        std::fs::write(&path, "kept\n").unwrap();
+        assert!(after_request(&term, &globals, missing(), Reached::No).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
+        assert!(after_request(&term, &globals, missing(), Reached::Network).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: `gea web -i …` on a route that says JSON but sends something else
+    /// losing the status line, the headers and the body `-i` asked to see, and emptying
+    /// `--output`, because the parse error returned before anything was written. Under `-i`
+    /// the response is written as it came, then the error reported.
+    #[test]
+    fn include_keeps_the_response_when_its_json_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"{not json"),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let mut with_i = args(&["o/r/projects"]);
+        with_i.include = true;
+        let term = crate::output::Term::piped();
+        assert!(outcome(&term, &globals, &with_i, &triad, &resp).is_err());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with("HTTP/1.1 200"), "{written:?}");
+        assert!(written.contains("content-type: application/json"), "{written:?}");
+        assert!(written.ends_with("{not json"), "{written:?}");
+    }
 
     fn args(target: &[&str]) -> WebArgs {
         WebArgs {

@@ -514,6 +514,7 @@ impl Runtime {
             }
         }
         if rt.debug && matches!(mode, Mode::Command) {
+            // raw on purpose: a --debug trace of this host's own configuration
             rt.trace(&format!(
                 "host {} (login {}), credential {}",
                 rt.host,

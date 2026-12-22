@@ -162,17 +162,33 @@ enum Dest {
     /// `sink`, opened on the first write and held for the rest of the run: `--output`'s file is
     /// created (truncated) whenever it is opened, so reopening it per write would keep only the
     /// last write. Lazily, so a command that fails before printing leaves an existing file alone.
-    Lazy { sink: Sink, open: Option<Box<dyn Write>> },
+    /// `secrecy` decides how `--output`'s file is created.
+    Lazy { sink: Sink, open: Option<Box<dyn Write>>, secrecy: output::Secrecy },
 }
 
 impl Dest {
     fn shared(sink: Sink) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self::Lazy { sink, open: None }))
+        Rc::new(RefCell::new(Self::Lazy { sink, open: None, secrecy: output::Secrecy::Plain }))
     }
 
     /// The terminal output written here is drawn for, on a command running on `console`: the
     /// pipe's plain form for `--output`'s file (see [`output::Dest::drawn_for`]), and `console`
     /// for stdout or a test's buffer.
+    /// Whether what is written here really reaches a terminal
+    /// ([`output::reaches_a_terminal`]), whatever `GEA_FORCE_TTY` says; a test's buffer is a
+    /// terminal when `console` is one.
+    fn reaches_a_terminal(&self, console: &Term) -> bool {
+        let Self::Lazy { sink, .. } = self;
+        match sink {
+            Sink::Output(path) => {
+                let _ = console; // a real destination is asked, not the console
+                output::reaches_a_terminal(&output::dest_for(path.as_deref()))
+            }
+            #[cfg(test)]
+            Sink::Buffer(_) | Sink::ClosedPipe => console.tty,
+        }
+    }
+
     fn drawn_for(&self, console: &Term) -> Term {
         let Self::Lazy { sink, .. } = self;
         match sink {
@@ -200,6 +216,10 @@ pub struct Emit {
     dest: Rc<RefCell<Dest>>,
     /// Whether [`Emit::record`] has written a record yet, so `--csv` writes its header once.
     streaming: bool,
+    /// Whether [`Emit::bind`] (or [`Emit::to`]) has said what the output is drawn for. Writing
+    /// before then would draw for a pipe whatever the terminal, skipping the filter a terminal
+    /// gets: a debug build refuses it.
+    bound: bool,
 }
 
 impl Emit {
@@ -235,12 +255,16 @@ impl Emit {
             machine_flag: globals.machine_flag(),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
             streaming: false,
+            bound: false,
         }))
     }
 
     /// The output channel of a command that never looks at the output flags
     /// ([`FieldTable::Ignored`]): its human output goes to `--output` or stdout, and nothing is
     /// listed or refused. For a leaf whose output is a confirmation or a generated text.
+    ///
+    /// Bound from the start to the process's terminal (with `--color` applied), so its output is
+    /// drawn, and filtered, for where it goes; [`Emit::bind`] still overrides that.
     pub fn plain(globals: &GlobalOpts) -> Self {
         Emit {
             term: Term::piped(),
@@ -249,7 +273,9 @@ impl Emit {
             machine_flag: globals.machine_flag(),
             dest: Dest::shared(Sink::Output(globals.output.clone())),
             streaming: false,
+            bound: false,
         }
+        .bind(&crate::runtime::term_without_runtime(globals, None, None))
     }
 
     /// Attach the terminal the command runs on (`rt.term()`). The human view is drawn for it on
@@ -258,7 +284,35 @@ impl Emit {
     pub fn bind(mut self, term: &Term) -> Self {
         self.console = *term;
         self.term = self.dest.borrow().drawn_for(term);
+        self.bound = true;
         self
+    }
+
+    /// This command prints a credential (a token, a session): `--output`'s file is created
+    /// readable by its owner alone (see [`output::Secrecy::Secret`]). Call it before the first
+    /// write.
+    #[must_use]
+    pub fn secret(self) -> Self {
+        {
+            let Dest::Lazy { secrecy, .. } = &mut *self.dest.borrow_mut();
+            *secrecy = output::Secrecy::Secret;
+        }
+        self
+    }
+
+    /// Open the destination now rather than on the first write: for a command whose answer is
+    /// made on the server (a token minted, a session created), so a `--output` that cannot be
+    /// written stops it before the server does anything, rather than after, with the answer
+    /// gone. For a secret this opens (or creates) the file and makes it private, or refuses one
+    /// someone else owns; it is emptied only once the answer is written.
+    ///
+    /// Not under a dry run: the request it guards is withheld, so the destination is left
+    /// exactly as it is (not created, not narrowed, not recorded as written) for the report.
+    pub fn open_now(&mut self) -> Result<()> {
+        if crate::session::dry_run().is_some() {
+            return Ok(());
+        }
+        open(&mut self.dest.borrow_mut()).map(|_| ())
     }
 
     /// Write somewhere other than `--output`/stdout: a test's `Sink::Buffer`.
@@ -266,6 +320,7 @@ impl Emit {
     pub fn to(mut self, sink: Sink) -> Self {
         self.dest = Dest::shared(sink);
         self.term = self.dest.borrow().drawn_for(&self.console);
+        self.bound = true;
         self
     }
 }
@@ -330,7 +385,7 @@ impl Emit {
             return self.json(value);
         }
         let text = human(&self.term);
-        self.write_bytes(text.as_bytes())
+        self.write_human(&text)
     }
 
     /// [`Emit::one`] for a view the command assembled itself as a [`Value`].
@@ -401,12 +456,22 @@ impl Emit {
 
     /// Emit one object: the document under machine output, otherwise an aligned label/value
     /// block — a headerless [`Table`], so it pads on a terminal and is TSV in a pipe.
-    pub fn detail(&mut self, value: Value, rows: Vec<(String, String)>) -> Result<()> {
+    ///
+    /// Each value is a [`Cell`](output::table::Cell), so each says whether it is a name, prose
+    /// or what gea drew; the labels are gea's own words.
+    pub fn detail(&mut self, value: Value, rows: Vec<(String, output::table::Cell)>) -> Result<()> {
         self.value(value, |table| {
             for (label, v) in rows {
-                table.row([label, v]);
+                table.row([output::table::Cell::name(label), v]);
             }
         })
+    }
+
+    /// [`Emit::detail`] for a view whose every value is a name (an id, a login, a URL): the
+    /// call site's way of saying none of them is prose.
+    pub fn detail_names(&mut self, value: Value, rows: Vec<(String, String)>) -> Result<()> {
+        let rows = rows.into_iter().map(|(k, v)| (k, output::table::Cell::name(v))).collect();
+        self.detail(value, rows)
     }
 
     /// The machine path on its own: for a document with no human view (`mirror add` reports
@@ -434,7 +499,7 @@ impl Emit {
     ) -> Result<()> {
         if !self.machine() {
             let line = human(&self.term);
-            return self.write_bytes(format!("{line}\n").as_bytes());
+            return self.write_human(&format!("{line}\n"));
         }
         let value = super::to_value(item)?;
         let header = if std::mem::replace(&mut self.streaming, true) {
@@ -457,10 +522,12 @@ impl Emit {
                 self.machine_flag
             )));
         }
-        self.write_bytes(format!("{text}\n").as_bytes())
+        self.write_human(&format!("{text}\n"))
     }
 
-    /// Text that is not a JSON document (job logs, a page's markdown), written **verbatim**.
+    /// Text that is not a JSON document (a page's markdown, a report), written **verbatim** into
+    /// a pipe or a file, and [made inert](output::table::inert) on a terminal, where a leading
+    /// byte-order mark is [dropped](output::table::without_bom).
     ///
     /// No newline is added: log text already ends with one, and a byte appended to a file
     /// someone redirected would corrupt a byte-for-byte comparison. Refused under machine
@@ -475,11 +542,64 @@ impl Emit {
         &mut self,
         render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<()> {
+        self.plain_text(true, render)
+    }
+
+    /// [`Emit::render_text`] for text the command has already made safe for the terminal in its
+    /// own way, because it lets the user ask for the escape sequences in it
+    /// (`--allow-escape-sequences` on a diff or a job log). Written as it is everywhere.
+    pub fn render_screened(
+        &mut self,
+        render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.plain_text(false, render)
+    }
+
+    /// A credential (a token, an exported session): written exactly into a pipe or a file,
+    /// which a program reads byte for byte, with nothing added; and on a terminal, which a
+    /// person reads and which would act on an escape sequence in it, through the human-view
+    /// filter and ended with a newline. Every credential printer goes through here, so they
+    /// write the same bytes; whether it is a terminal is where the text really goes
+    /// ([`Emit::term`], drawn for the destination).
+    ///
+    /// An empty credential is refused: it is the server's mistake, and writing nothing would
+    /// leave `--output`'s file holding the previous one while the command reported success.
+    pub fn credential(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Err(gitea_core::Error::new(gitea_core::ErrorKind::Decode {
+                pointer: String::new(),
+                expected: "a credential, but the server's answer held an empty one".to_owned(),
+                body_excerpt: String::new(),
+            }));
+        }
+        // Where the bytes really go decides, not a forced terminal: a pipe or a file always gets
+        // the exact bytes.
+        let terminal = self.term.tty && self.dest.borrow().reaches_a_terminal(&self.term);
+        if terminal { self.text(&format!("{text}\n")) } else { self.screened(text) }
+    }
+
+    /// [`Emit::render_screened`] for a string.
+    pub fn screened(&mut self, body: &str) -> Result<()> {
+        self.render_screened(|out| out.write_all(body.as_bytes()))
+    }
+
+    fn plain_text(
+        &mut self,
+        guard: bool,
+        render: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<()> {
+        debug_assert!(self.bound, "an Emit wrote before it was bound to a terminal");
         if self.machine() {
             return Err(usage(format!(
                 "this command returns plain text, so {} has nothing to work on; drop it",
                 self.machine_flag
             )));
+        }
+        if guard && self.term.tty {
+            let mut text = Vec::new();
+            render(&mut text)?;
+            let text = String::from_utf8_lossy(&text);
+            return self.write_human(output::table::without_bom(&text));
         }
         let mut dest = self.dest.borrow_mut();
         let out = open(&mut dest)?;
@@ -514,19 +634,26 @@ impl Emit {
     /// The pipeline half: the document through the compiled triad to the destination, or, while
     /// a plan acts on several targets, [`held`] to be printed with the others as one array.
     fn render_machine(&mut self, value: Value) -> Result<()> {
+        debug_assert!(self.bound, "an Emit wrote before it was bound to a terminal");
         let Some(value) = held::offer(value, self) else { return Ok(()) };
         self.triad.render(value, &self.term, &mut open(&mut self.dest.borrow_mut())?)
     }
 
     fn write_table(&mut self, table: &Table) -> Result<()> {
-        let mut dest = self.dest.borrow_mut();
-        let mut out = open(&mut dest)?;
-        table.render(&mut out)?;
-        out.flush()?;
-        Ok(())
+        self.write_human(&table.render_to_string())
+    }
+
+    /// A human view, [made inert](output::table::inert): whatever server text a renderer let
+    /// through raw cannot retitle the window, move the cursor or reach the clipboard (on the
+    /// terminal, or on the `less -R` a pipe leads to). An SGR or OSC 8 in it can still style the
+    /// text: those are stopped where the text is rendered, by `Table::row` and the defang
+    /// helpers, not here.
+    fn write_human(&mut self, text: &str) -> Result<()> {
+        self.write_bytes(output::table::inert(text).as_bytes())
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        debug_assert!(self.bound, "an Emit wrote before it was bound to a terminal");
         let mut dest = self.dest.borrow_mut();
         let out = open(&mut dest)?;
         out.write_all(bytes)?;
@@ -541,9 +668,11 @@ impl Emit {
 fn open(dest: &mut Dest) -> Result<&mut dyn Write> {
     match dest {
         Dest::Lazy { open: Some(out), .. } => Ok(out.as_mut()),
-        Dest::Lazy { sink, open: open @ None } => {
+        Dest::Lazy { sink, open: open @ None, secrecy } => {
             let writer: Box<dyn Write> = match sink {
-                Sink::Output(path) => output::open_dest(&output::dest_for(path.as_deref()))?,
+                Sink::Output(path) => {
+                    output::open_dest_as(&output::dest_for(path.as_deref()), *secrecy)?
+                }
                 #[cfg(test)]
                 Sink::Buffer(buf) => Box::new(buf.clone()),
                 #[cfg(test)]
@@ -737,6 +866,7 @@ impl<'a> Shown<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::output::table::Cell;
     use gitea_core::error::ErrorKind;
     use serde_json::json;
 
@@ -766,7 +896,7 @@ mod tests {
         let value = json!([{"username": "acme", "visibility": "public"}]);
         e.list_value(value, 1, Shown::truncated("organizations").total(Some(4)), |t| {
             t.headers(["NAME", "VISIBILITY"]);
-            t.row(["acme", "public"]);
+            t.row([Cell::name("acme"), Cell::name("public")]);
         })
         .unwrap();
         buf.text()
@@ -960,11 +1090,128 @@ mod tests {
     fn the_counted_banner_states_the_size_on_a_terminal() {
         let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::tty(80));
         e.list(&[1, 2], Shown::counted("entries"), |t| {
-            t.row(["1"]);
-            t.row(["2"]);
+            t.row([Cell::name("1")]);
+            t.row([Cell::name("2")]);
         })
         .unwrap();
         assert!(buf.text().starts_with("Showing 2 entries\n"), "{}", buf.text());
+    }
+
+    /// **Security.** Bug this prevents: an `Emit::plain` that was never bound drawing for a
+    /// pipe whatever the terminal, so `auth export --web --force` on a terminal skipped the
+    /// filter a credential gets there. A plain Emit is bound to the process's terminal from the
+    /// start, and one that writes before it is bound fails in a debug build.
+    #[test]
+    fn a_plain_emit_is_drawn_for_the_process_terminal() {
+        crate::runtime::testing::draw_for(Term::tty(80));
+        let e = Emit::plain(&GlobalOpts::default());
+        assert!(e.term().tty, "an unbound Emit::plain drew for a pipe");
+    }
+
+    /// **Security.** Bug this prevents: a credential the server sent written raw to a terminal,
+    /// where an escape sequence in it would act. A credential is written exactly into a pipe or
+    /// a file, which a program reads, and filtered on a terminal, which a person reads.
+    #[test]
+    fn a_credential_is_exact_in_a_pipe_and_filtered_on_a_terminal() {
+        let g = GlobalOpts::default();
+        // The newline is the printer's, added on a terminal only: every credential printer
+        // writes the same bytes into a pipe, the credential and nothing else.
+        let token = "ab\x1b]0;x\x07cd";
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
+        e.credential(token).unwrap();
+        assert_eq!(buf.text(), token);
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::tty(80));
+        e.credential(token).unwrap();
+        assert_eq!(buf.text(), "ab^[]0;x^Gcd\n");
+    }
+
+    /// **Security.** Bug this prevents: `GEA_FORCE_TTY=1 gea auth token | cmd` writing the
+    /// token filtered and with a newline into the pipe, because a credential's form followed
+    /// the forced terminal rather than where the bytes really go. A pipe or a file always gets
+    /// the exact bytes.
+    #[test]
+    fn a_forced_terminal_does_not_change_a_piped_credential() {
+        let printed = crate::output::capture::install();
+        let mut e = Emit::plain(&GlobalOpts::default()).bind(&Term::tty(80));
+        assert!(e.term().tty, "the console is a (forced) terminal");
+        let written = e.credential("ab\tcd");
+        crate::output::capture::release();
+        written.unwrap();
+        assert_eq!(printed.text(), "ab\tcd");
+    }
+
+    /// Bug this prevents: a server answering with an empty token and gea reporting success
+    /// while `--output`'s file still held the previous credential (an empty write never
+    /// emptied it) or a script got an empty string. An empty credential is the server's
+    /// mistake, and an error.
+    #[test]
+    fn an_empty_credential_is_refused() {
+        let g = GlobalOpts::default();
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
+        let err = e.credential("").unwrap_err();
+        let gitea_core::ErrorKind::Decode { expected, .. } = err.kind() else { panic!("{err:?}") };
+        assert!(expected.contains("empty"), "{expected}");
+        assert_eq!(buf.text(), "");
+    }
+
+    /// Bug this prevents: a tab in a detail view's value becoming `^I` in the TSV a script
+    /// reads, because the value was defanged as one terminal line before the table saw it. A
+    /// value goes in raw and the table decides: a space in a pipe, `^I` on a terminal.
+    #[test]
+    fn a_fact_with_a_tab_is_a_space_in_a_pipe() {
+        let g = GlobalOpts::default();
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
+        e.detail(json!({}), vec![super::super::render::fact_prose("note", "a\tb\x07")]).unwrap();
+        assert_eq!(buf.text(), "note\ta b^G\n");
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::tty(80));
+        e.detail(json!({}), vec![super::super::render::fact_prose("note", "a\tb")]).unwrap();
+        assert!(buf.text().contains("a^Ib"), "{:?}", buf.text());
+    }
+
+    /// **Security.** Bug this prevents: a renderer that forgot to defang server text letting
+    /// it reprogram the terminal. Every human view is made inert on its way out, a pipe
+    /// included (it may lead to `less -R`); text written verbatim stays verbatim in a pipe; and
+    /// text a command screened itself, for `--allow-escape-sequences`, is written as it is.
+    #[test]
+    fn human_output_is_made_inert_on_its_way_out() {
+        let hostile = "a\x1b]0;owned\x07b\n";
+        let inert = "a^[]0;owned^Gb\n";
+        let g = GlobalOpts::default();
+        let tty = Term { tty: true, width: 80, color: false, hyperlinks: false };
+        let run = |term: &Term, write: &dyn Fn(&mut Emit) -> Result<()>| {
+            let (mut e, buf) = ready(&g, FieldTable::Ignored, term);
+            write(&mut e).unwrap();
+            buf.text()
+        };
+        for term in [tty, Term::piped()] {
+            assert_eq!(run(&term, &|e| e.one_text(&json!({}), |_| hostile.to_owned())), inert);
+            assert_eq!(run(&term, &|e| e.line(hostile.trim_end())), inert);
+            assert_eq!(run(&term, &|e| e.record(&json!({}), |_| hostile.trim_end().into())), inert);
+            let table =
+                run(&term, &|e| e.one(&json!({}), |t| _ = t.row([Cell::name(hostile.trim_end())])));
+            super::super::testing::assert_inert(&table);
+            assert_eq!(run(&term, &|e| e.screened(hostile)), hostile);
+        }
+        assert_eq!(run(&tty, &|e| e.text(hostile)), inert);
+        assert_eq!(run(&Term::piped(), &|e| e.text(hostile)), hostile);
+    }
+
+    /// Bug this prevents: a README saved with a byte-order mark printed on a terminal with a
+    /// literal `\u{feff}` in front of its first heading, and a Hebrew body's RLM escaped. A
+    /// leading BOM is dropped on a terminal only, a body's marks print, and into a pipe the
+    /// body is its exact bytes.
+    #[test]
+    fn a_body_keeps_its_marks_and_loses_its_bom_only_on_a_terminal() {
+        let readme = "\u{feff}# proj\n\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} 1 2\n";
+        let g = GlobalOpts::default();
+        let tty = Term { tty: true, width: 80, color: false, hyperlinks: false };
+        let run = |term: &Term| {
+            let (mut e, buf) = ready(&g, FieldTable::Ignored, term);
+            e.text(readme).unwrap();
+            buf.text()
+        };
+        assert_eq!(run(&Term::piped()), readme);
+        assert_eq!(run(&tty), &readme['\u{feff}'.len_utf8()..]);
     }
 
     /// Bug this prevents: printing the human table *and* the machine output, which is what
@@ -1011,11 +1258,11 @@ mod tests {
     fn a_detail_view_is_label_value_rows_or_the_document() {
         let rows = || vec![("name".to_owned(), "acme".to_owned())];
         let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Op("orgGet"), &Term::piped());
-        e.detail(json!({"username": "acme"}), rows()).unwrap();
+        e.detail_names(json!({"username": "acme"}), rows()).unwrap();
         assert_eq!(buf.text(), "name\tacme\n");
         let (mut e, buf) =
             ready(&globals(Some("username")), FieldTable::Op("orgGet"), &Term::piped());
-        e.detail(json!({"username": "acme", "id": 1}), rows()).unwrap();
+        e.detail_names(json!({"username": "acme", "id": 1}), rows()).unwrap();
         assert_eq!(buf.text(), "{\"username\":\"acme\"}\n");
     }
 

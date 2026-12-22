@@ -50,6 +50,7 @@
 mod badge;
 mod key;
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateUserOption, RenameUserOption, User, VisibilityMode};
@@ -445,7 +446,7 @@ async fn list(api: &Api, globals: &GlobalOpts, emit: &mut Emit, args: &ListArgs)
     emit.list(&users, shown, |table| {
         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
         for u in &users {
-            table.text_row([
+            table.name_row([
                 u.login.clone(),
                 u.email.clone(),
                 if u.is_admin { "admin" } else { "user" }.to_owned(),
@@ -464,8 +465,14 @@ async fn view(rt: &Runtime, api: &Api, emit: &mut Emit, args: &ViewArgs) -> Resu
     }
     emit.one(&user, |t| {
         detail(t, &user);
-        t.row(["created".to_owned(), support::render::rfc3339(user.created.as_ref())]);
-        t.row(["last_login".to_owned(), support::render::rfc3339(user.last_login.as_ref())]);
+        t.row([
+            Cell::name("created".to_owned()),
+            Cell::name(support::render::rfc3339(user.created.as_ref())),
+        ]);
+        t.row([
+            Cell::name("last_login".to_owned()),
+            Cell::name(support::render::rfc3339(user.last_login.as_ref())),
+        ]);
     })
 }
 
@@ -802,15 +809,15 @@ fn state_of(u: &User) -> String {
 }
 
 fn detail(table: &mut Table, u: &User) {
-    table.text_row(["login".to_owned(), u.login.clone()]);
-    table.text_row(["id".to_owned(), u.id.to_string()]);
-    table.text_row(["email".to_owned(), u.email.clone()]);
-    table.text_row(["full_name".to_owned(), u.full_name.clone()]);
-    table.text_row(["site_admin".to_owned(), u.is_admin.to_string()]);
-    table.text_row(["state".to_owned(), state_of(u)]);
-    table.text_row(["visibility".to_owned(), u.visibility.to_string()]);
+    table.name_row(["login".to_owned(), u.login.clone()]);
+    table.name_row(["id".to_owned(), u.id.to_string()]);
+    table.name_row(["email".to_owned(), u.email.clone()]);
+    table.row([Cell::name("full_name"), Cell::prose(u.full_name.as_str())]);
+    table.name_row(["site_admin".to_owned(), u.is_admin.to_string()]);
+    table.name_row(["state".to_owned(), state_of(u)]);
+    table.name_row(["visibility".to_owned(), u.visibility.to_string()]);
     if !u.login_name.is_empty() {
-        table.text_row(["login_name".to_owned(), u.login_name.clone()]);
+        table.name_row(["login_name".to_owned(), u.login_name.clone()]);
     }
 }
 
@@ -1360,11 +1367,11 @@ mod tests {
                         table.headers(["LOGIN", "EMAIL", "ROLE", "STATE", "LAST LOGIN"]);
                         for u in &users {
                             table.row([
-                                u.login.clone(),
-                                u.email.clone(),
-                                if u.is_admin { "admin" } else { "user" }.to_owned(),
-                                state_of(u),
-                                String::new(),
+                                Cell::name(u.login.clone()),
+                                Cell::name(u.email.clone()),
+                                Cell::name(if u.is_admin { "admin" } else { "user" }.to_owned()),
+                                Cell::name(state_of(u)),
+                                Cell::name(String::new()),
                             ]);
                         }
                     },
