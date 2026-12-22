@@ -205,21 +205,31 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // any client is built; like everything else here, they reach disk only on success.
     let mut cleared = apply_settings(&mut setup, &key, args)?;
     let mut connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
-    // A new host at an http:// address: asked first, with no credential, whether the instance
+    // An http:// address, new or saved: asked first, with no credential, whether the instance
     // moves to https, so the credential never crosses plain http and the https address is saved.
-    if url.starts_with("http://") && setup.hosts.keys().len() > saved {
+    if url.starts_with("http://") {
         let moved = crate::runtime::block_on_value(gitea_core::http::https_address(
             &url,
             &crate::runtime::user_agent(),
             &connection,
         ))?;
         if let Some(https) = moved {
+            let new = setup.hosts.keys().len() > saved;
             // name on purpose: both are addresses the user or the instance's own redirect gave
             support::warn(&format!("note: {url} moves to {https}; logging in there"));
-            setup.hosts.remove_host(&key);
-            let entry = setup.hosts.add_host(&https)?;
-            (key, url, settings_url) =
-                (entry.name.clone(), entry.url.clone(), entry.token_settings_url());
+            if new {
+                setup.hosts.remove_host(&key);
+                let entry = setup.hosts.add_host(&https)?;
+                key = entry.name.clone();
+            } else if let Some(entry) = setup.hosts.get_mut(&key) {
+                // A saved host keeps its name, logins and settings, at its https address.
+                entry.url = https;
+            }
+            let entry = setup
+                .hosts
+                .get(&key)
+                .ok_or_else(|| support::usage(format!("{key} is not saved")))?;
+            (url, settings_url) = (entry.url.clone(), entry.token_settings_url());
             cleared = apply_settings(&mut setup, &key, args)?;
             connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
         }

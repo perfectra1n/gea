@@ -1710,11 +1710,9 @@ fn a_login_with_a_key_another_host_has_names_that_host() {
     assert!(second.contains(&format!(":{port}")), "names the other host: {second}");
 }
 
-/// Bug this prevents: `auth login` at an `http://` address of an instance that moved to https
-/// sending the token over plain http before the redirect, and saving the `http://` address.
-/// fjo's login asks first, with no credential, and logs in at the https address.
-#[test]
-fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
+/// A loopback instance that moved to https: every request answered with a 301 to the same
+/// path over https on the same port. Its address, and each request head it read.
+fn moved_to_https() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("an address");
@@ -1743,6 +1741,15 @@ fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
             );
         }
     });
+    (addr, rx)
+}
+
+/// Bug this prevents: `auth login` at an `http://` address of an instance that moved to https
+/// sending the token over plain http before the redirect, and saving the `http://` address.
+/// fjo's login asks first, with no credential, and logs in at the https address.
+#[test]
+fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
+    let (addr, rx) = moved_to_https();
     let dir = tmp();
     let out = cmd(dir.path())
         .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
@@ -1763,4 +1770,36 @@ fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
             !saved.contains("http://")
         }
     );
+}
+
+/// Bug this prevents: logging in again to a host saved as `http://` sending the token over
+/// plain http, as only a new host's address was asked about first. Any `http://` address is.
+#[test]
+fn a_login_again_at_a_saved_http_host_on_https_sends_no_token_over_http() {
+    let (addr, rx) = moved_to_https();
+    let dir = tmp();
+    let hosts = format!(
+        "[[hosts]]\nname = \"{addr}\"\nurl = \"http://{addr}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"old-token\"\n"
+    );
+    let path = dir.path().join("hosts.toml");
+    std::fs::write(&path, hosts).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    let heads: Vec<String> = rx.try_iter().collect();
+    assert!(!heads.is_empty(), "the instance was never asked");
+    for head in &heads {
+        assert!(!head.contains("sekrit-token"), "the token crossed plain http:\n{head}");
+        assert!(!head.to_ascii_lowercase().contains("authorization"), "{head}");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("https://{addr}")), "{stderr}");
 }
