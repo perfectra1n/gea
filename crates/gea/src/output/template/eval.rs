@@ -32,11 +32,20 @@ pub struct Ctx<'a> {
     /// The `tablerow` buffer. Shared with [`Table`] so `tablerender` and the default human
     /// renderer lay out identically.
     pub table: Table,
+    /// What `color`, `autocolor` and `hyperlink` drew in this render, each from defanged text:
+    /// the only values `tablerow` keeps as drawn. Anything else is text, defanged by the row.
+    pub drawn: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
-        Self { term, root, vars: Vec::new(), table: Table::new(term) }
+        Self {
+            term,
+            root,
+            vars: Vec::new(),
+            table: Table::new(term),
+            drawn: std::collections::BTreeSet::new(),
+        }
     }
 
     /// Render the buffered rows and clear the buffer.

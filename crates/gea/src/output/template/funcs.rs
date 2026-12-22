@@ -1,5 +1,6 @@
 //! The `--template` function library: `gh`'s helper set, and nothing more.
 
+use crate::output::table::{Cell, defang_line};
 use gitea_core::Error;
 use gitea_core::types::Timestamp;
 use jiff::tz::TimeZone;
@@ -24,14 +25,26 @@ pub const FUNCTIONS: &[&str] = &[
     "truncate",
 ];
 
+/// `text`, which a styling function made from defanged text, recorded as drawn for `tablerow`.
+fn drawn(ctx: &mut Ctx, text: String) -> Value {
+    ctx.drawn.insert(text.clone());
+    Value::String(text)
+}
+
 pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Value, Error> {
     match name {
         // `tablerow` evaluates to the empty string so that it can be used in the middle of a
         // template without printing anything, exactly like `gh`.
         "tablerow" => {
             arity(name, args, 1.., line)?;
-            // A template's own output, `autocolor` included: written as the template made it.
-            ctx.table.row(args.iter().map(|v| super::super::table::Cell::drawn(to_text(v))));
+            // What the template drew (`autocolor`, `color`, `hyperlink`) keeps its styling;
+            // every other value is text, the server's, and is defanged by the row.
+            let cells: Vec<Cell> = args
+                .iter()
+                .map(to_text)
+                .map(|t| if ctx.drawn.contains(&t) { Cell::drawn(t) } else { Cell::Text(t) })
+                .collect();
+            ctx.table.row(cells);
             Ok(Value::String(String::new()))
         }
         "tablerender" => {
@@ -61,7 +74,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
                     format!("color {spec:?} is not one of: {}", color::STYLE_NAMES.join(", ")),
                 )
             })?;
-            Ok(Value::String(color::paint(ctx.term, style, &to_text(&args[1]))))
+            Ok(drawn(ctx, color::paint(ctx.term, style, &defang_line(&to_text(&args[1])))))
         }
         // Two arities. One argument is `gea`'s own form: look the value up in the state →
         // color map. Two arguments is `gh`'s form (`autocolor "green" .x`), accepted so a
@@ -69,12 +82,14 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "autocolor" => {
             arity(name, args, 1..=2, line)?;
             if args.len() == 1 {
-                Ok(Value::String(color::autocolor(ctx.term, &to_text(&args[0]))))
+                Ok(drawn(ctx, color::autocolor(ctx.term, &defang_line(&to_text(&args[0])))))
             } else {
                 let spec = to_text(&args[0]);
                 let text = to_text(&args[1]);
                 match color::style_by_name(&spec) {
-                    Some(style) => Ok(Value::String(color::paint(ctx.term, style, &text))),
+                    Some(style) => {
+                        Ok(drawn(ctx, color::paint(ctx.term, style, &defang_line(&text))))
+                    }
                     None => Ok(Value::String(text)),
                 }
             }
@@ -102,7 +117,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             arity(name, args, 1..=2, line)?;
             let url = to_text(&args[0]);
             let text = args.get(1).map_or_else(|| url.clone(), to_text);
-            Ok(Value::String(color::hyperlink(ctx.term, &url, &text)))
+            Ok(drawn(ctx, color::hyperlink(ctx.term, &url, &defang_line(&text))))
         }
         other => Err(template_err(
             line,

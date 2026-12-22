@@ -85,6 +85,23 @@ mod tests {
     /// Bug this prevents: a template that builds rows but never calls `{{tablerender}}`
     /// exiting 0 with no output, which reads exactly like "the API returned nothing".
     #[test]
+    fn tablerow_cells_are_text_and_only_styling_is_drawn() {
+        // **Security.** Bug this prevents: a value the server sent passing into a template's
+        // table as if the template had drawn it, so an SGR in a title could hide the row. Only
+        // what `color`, `autocolor` and `hyperlink` make is drawn, from defanged text.
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!([{"title": "x\u{1b}[8mhidden", "state": "open\u{1b}]0;t\u{7}"}, {"title": "y", "state": "open"}]);
+        let out = Template::parse("{{range .}}{{tablerow .title (autocolor .state)}}{{end}}")
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("x^[[8mhidden"), "{out:?}");
+        assert!(out.contains("open^[]0;t^G"), "{out:?}");
+        // Gea's own colour around the defanged state survives.
+        assert!(out.contains('\x1b'), "{out:?}");
+    }
+
+    #[test]
     fn tablerow_without_tablerender_auto_flushes() {
         let src = "{{range .}}{{tablerow .number .state .title}}{{end}}";
         let with = "{{range .}}{{tablerow .number .state .title}}{{end}}{{tablerender}}";
