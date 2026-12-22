@@ -187,64 +187,51 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
 ///
 /// This one evaluates nothing. The words are the parsed command's elements up to the cursor,
 /// each as its text (a quoted string's value, never expanded); a redirection is not an element.
-/// The word under the cursor is its index (`_CLAP_COMPLETE_INDEX`), so an empty word to complete
-/// needs no empty argument, which PowerShell 5.1 drops. The variables are put back in `finally`,
-/// whatever happens.
+/// They reach gea in one variable, `_GEA_COMP_WORDS`, joined by U+001F with the word under the
+/// cursor last, rather than as arguments, which PowerShell 5.1 (and 7 with Legacy argument
+/// passing) passes without the empty ones. The variables and `$LASTEXITCODE` are put back in
+/// `finally`, whatever happens.
 const POWERSHELL: &str = r#"
 Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    $prevComplete = $env:GEA_COMPLETE
-    $prevIndex = $env:_CLAP_COMPLETE_INDEX
-    $results = @()
-    try {
-        $words = [System.Collections.Generic.List[string]]::new()
-        $index = -1
-        foreach ($element in $commandAst.CommandElements) {
-            $extent = $element.Extent
-            if ($extent.StartOffset -gt $cursorPosition) { break }
-            if ($extent.EndOffset -ge $cursorPosition) {
-                # The word under the cursor, cut at it, as typed, and the last word passed.
-                # Empty, it is not passed at all: gea completes an empty word past the last.
-                $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
-                $text = $text.TrimStart([char[]]@([char]39, [char]34))
-                $index = $words.Count
-                if ($text -ne '') { $words.Add($text) }
-                break
-            }
-            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
-                $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
-                $text = $element.Value
-            } else {
-                $text = $extent.Text
-            }
-            # PowerShell 5.1 (and 7 with Legacy argument passing) drops an empty argument to a
-            # native command, which would move every later word, the cursor's included. A space
-            # stands in for it: still a word, still empty of anything to complete from.
-            if ($text -eq '') { $text = ' ' }
-            $words.Add($text)
+    # The words up to the cursor, read from the parsed line and never run: the word under the
+    # cursor cut at it, as typed, and last; an empty one after a space.
+    $words = [System.Collections.Generic.List[string]]::new()
+    $current = $false
+    foreach ($element in $commandAst.CommandElements) {
+        $extent = $element.Extent
+        if ($extent.StartOffset -gt $cursorPosition) { break }
+        if ($extent.EndOffset -ge $cursorPosition) {
+            $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+            $words.Add($text.TrimStart([char[]]@([char]39, [char]34)))
+            $current = $true
+            break
         }
-        # The cursor past every word (after a space): an empty word, after the last.
-        if ($index -lt 0) { $index = $words.Count }
-        $env:GEA_COMPLETE = 'powershell'
-        $env:_CLAP_COMPLETE_INDEX = [string]$index
-        $results = & gea -- @words
-    } finally {
-        if ($null -eq $prevComplete) {
-            Remove-Item Env:\GEA_COMPLETE -ErrorAction SilentlyContinue
+        if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+            $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+            $words.Add($element.Value)
         } else {
-            $env:GEA_COMPLETE = $prevComplete
-        }
-        if ($null -eq $prevIndex) {
-            Remove-Item Env:\_CLAP_COMPLETE_INDEX -ErrorAction SilentlyContinue
-        } else {
-            $env:_CLAP_COMPLETE_INDEX = $prevIndex
+            $words.Add($extent.Text)
         }
     }
-    $results | ForEach-Object {
-        $split = $_.Split("`t")
-        $value = $split[0]
-        $help = if ($split.Length -eq 2) { $split[1] } else { $split[0] }
+    if (-not $current) { $words.Add('') }
+
+    # Passed in one variable, joined by U+001F, not as arguments: PowerShell 5.1 (and 7 with
+    # Legacy argument passing) drops an empty argument to a native command.
+    $before = $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS, $global:LASTEXITCODE
+    $results = @()
+    try {
+        $env:GEA_COMPLETE = 'powershell'
+        $env:_GEA_COMP_WORDS = $words -join [char]31
+        $results = @(& gea -- gea 2>$null)
+    } catch {
+    } finally {
+        $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS, $global:LASTEXITCODE = $before
+    }
+    foreach ($line in $results) {
+        $value, $help = $line -split "`t", 2
+        if (-not $help) { $help = $value }
         [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $help)
     }
 }
@@ -545,7 +532,9 @@ mod tests {
         assert!(!ps.contains("Invoke-Expression") && !ps.contains("iex "), "{ps}");
         assert!(ps.contains("CommandElements"), "{ps}");
         let finally = ps.find("finally").expect("a finally");
-        let restore = ps.find("Remove-Item Env:\\GEA_COMPLETE").expect("the restore");
+        let restore = ps
+            .rfind("$env:GEA_COMPLETE, $env:_GEA_COMP_WORDS, $global:LASTEXITCODE = $before")
+            .expect("the restore");
         assert!(restore > finally, "{ps}");
         assert!(!ps.contains("Extent.Text\n"), "the whole line is never taken: {ps}");
         for shell in <Shell as ValueEnum>::value_variants() {

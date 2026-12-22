@@ -398,7 +398,7 @@ fn server_text_with_escapes_is_defanged_in_help_and_dropped_as_a_value() {
 /// Writes `found` as `shell`'s script reads it.
 fn written(shell: Shell, found: &[CompletionCandidate]) -> String {
     let mut out = Vec::new();
-    let protocol = Protocol { index: None, ifs: Some("\n".into()), bash: None };
+    let protocol = Protocol { index: None, ifs: Some("\n".into()), bash: None, powershell: None };
     write(shell, found, &protocol, &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
@@ -500,7 +500,7 @@ fn with_no_words_the_registration_script_is_printed() {
 fn powershell_reads_the_cursor_from_the_protocol() {
     seam::install(seam::Seam { transport: silent(), git: t::checkout });
     let mut out = Vec::new();
-    let protocol = Protocol { index: Some(2), ifs: None, bash: None };
+    let protocol = Protocol { index: Some(2), ifs: None, bash: None, powershell: None };
     respond(Shell::PowerShell, &words(&["gea", "--", "gea", "issue"]), &protocol, None, &mut out)
         .unwrap();
     seam::clear();
@@ -508,6 +508,29 @@ fn powershell_reads_the_cursor_from_the_protocol() {
     let text = String::from_utf8(out).unwrap();
     let found: Vec<&str> = text.lines().map(|l| l.split('\t').next().unwrap()).collect();
     assert!(found.contains(&"view") && found.contains(&"list"), "{found:?}");
+}
+
+/// Bug this prevents: PowerShell 5.1 (and 7 with Legacy argument passing) dropping an empty
+/// argument to a native command, so an empty word on the line (`--search ''`) moved every later
+/// word and the wrong one was completed. gea's PowerShell script passes the words in one
+/// variable, joined by U+001F, the word under the cursor last, however empty.
+#[test]
+fn powershell_reads_its_words_from_the_variable() {
+    seam::install(seam::Seam { transport: silent(), git: t::checkout });
+    let mut out = Vec::new();
+    let line = ["gea", "issue", "list", "--search", "", "--sta"].join("\u{1f}");
+    let protocol = Protocol {
+        index: None,
+        ifs: None,
+        bash: None,
+        powershell: Protocol::powershell_words(Some(line)),
+    };
+    respond(Shell::PowerShell, &words(&["gea", "--", "gea"]), &protocol, None, &mut out).unwrap();
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    let text = String::from_utf8(out).unwrap();
+    let found: Vec<&str> = text.lines().map(|l| l.split('\t').next().unwrap()).collect();
+    assert!(found.contains(&"--state") && !found.contains(&"--web"), "{found:?}");
 }
 
 /// **Security.** Bug this prevents: `GEA_COMPLETE` left set in a shell (a completion that threw
@@ -530,7 +553,8 @@ fn only_the_scripts_call_is_a_completion_request() {
 fn bash_reads_the_cursor_from_the_protocol() {
     seam::install(seam::Seam { transport: silent(), git: t::checkout });
     let mut out = Vec::new();
-    let protocol = Protocol { index: Some(2), ifs: Some("\u{b}".into()), bash: None };
+    let protocol =
+        Protocol { index: Some(2), ifs: Some("\u{b}".into()), bash: None, powershell: None };
     respond(Shell::Bash, &words(&["gea", "--", "gea", "issue", ""]), &protocol, None, &mut out)
         .unwrap();
     seam::clear();
@@ -699,6 +723,7 @@ fn bash_completes_after_a_break_character_as_readline_inserts_it() {
         index: Some(4),
         ifs: Some("\n".into()),
         bash: Some(bash("gea issue list --json=numb")),
+        powershell: None,
     };
     let mut out = Vec::new();
     let argv = words(&["gea", "--", "gea", "issue", "list", "--json", "=", "numb"]);
@@ -707,6 +732,7 @@ fn bash_completes_after_a_break_character_as_readline_inserts_it() {
         index: Some(3),
         ifs: Some("\n".into()),
         bash: Some(bash("gea --repo=forge.test:o")),
+        powershell: None,
     };
     let mut out2 = Vec::new();
     respond(Shell::Bash, &words(&["gea", "--", "gea"]), &protocol, None, &mut out2).unwrap();

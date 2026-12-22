@@ -60,7 +60,7 @@ Check 'gea runs before any completion' ($version -like 'gea *') $version
 # every later `gea` printed the registration script and did nothing.
 try { $null = Complete 'gea issue create --title "Fix' } catch { }
 Check 'GEA_COMPLETE is not left set after a TAB in an open quote' ($null -eq $env:GEA_COMPLETE) "$env:GEA_COMPLETE"
-Check '_CLAP_COMPLETE_INDEX is not left set' ($null -eq $env:_CLAP_COMPLETE_INDEX) "$env:_CLAP_COMPLETE_INDEX"
+Check '_GEA_COMP_WORDS is not left set' ($null -eq $env:_GEA_COMP_WORDS) "$env:_GEA_COMP_WORDS"
 $after = (gea --version | Out-String).Trim()
 Check 'gea still runs after a TAB in an open quote' ($after -eq $version) $after
 
@@ -69,6 +69,11 @@ $env:GEA_COMPLETE = 'mine'
 $null = Complete 'gea iss'
 Check 'a GEA_COMPLETE the user set is put back' ($env:GEA_COMPLETE -eq 'mine') "$env:GEA_COMPLETE"
 Remove-Item Env:\GEA_COMPLETE
+
+# A TAB runs gea, a native command, which sets $LASTEXITCODE: the user's is put back.
+& sh -c 'exit 3'
+$null = Complete 'gea iss'
+Check 'the last exit code is what it was before the TAB' ($LASTEXITCODE -eq 3) "$LASTEXITCODE"
 
 # (b) Nothing on the line runs. clap's script rebuilt the line and ran it through
 # Invoke-Expression, so a redirect truncated the file and a subexpression ran.
@@ -125,7 +130,7 @@ foreach ($mode in 'Legacy', 'Standard') {
 }
 $global:PSNativeCommandArgumentPassing = 'Standard'
 
-Check 'nothing was left set after all of it' (($null -eq $env:GEA_COMPLETE) -and ($null -eq $env:_CLAP_COMPLETE_INDEX))
+Check 'nothing was left set after all of it' (($null -eq $env:GEA_COMPLETE) -and ($null -eq $env:_GEA_COMP_WORDS))
 
 Set-Location /
 Remove-Item -Recurse -Force $config

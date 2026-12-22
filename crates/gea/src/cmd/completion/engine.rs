@@ -85,6 +85,8 @@ pub struct Protocol {
     pub ifs: Option<String>,
     /// bash's line, as gea's bash script passes it.
     pub bash: Option<BashLine>,
+    /// `_GEA_COMP_WORDS`: PowerShell's words, as gea's PowerShell script passes them.
+    pub powershell: Option<Vec<String>>,
 }
 
 /// What bash knows about the line that its words lose: `COMP_LINE`, `COMP_POINT` (a count of
@@ -172,10 +174,18 @@ impl BashLine {
 }
 
 impl Protocol {
+    /// The words in `_GEA_COMP_WORDS`'s value, joined by U+001F, the word under the cursor last
+    /// (empty after a space). One variable rather than arguments, which PowerShell 5.1 (and 7 with
+    /// Legacy argument passing) passes without the empty ones.
+    pub fn powershell_words(joined: Option<String>) -> Option<Vec<String>> {
+        joined.map(|j| j.split('\u{1f}').map(str::to_owned).collect())
+    }
+
     fn from_env() -> Self {
         Self {
             index: std::env::var("_CLAP_COMPLETE_INDEX").ok().and_then(|i| i.parse().ok()),
             ifs: std::env::var("_CLAP_IFS").ok(),
+            powershell: Self::powershell_words(std::env::var("_GEA_COMP_WORDS").ok()),
             bash: BashLine::from_env(),
         }
     }
@@ -203,6 +213,14 @@ pub fn respond(
     if words.is_empty() {
         return super::write_dynamic(shell, out);
     }
+    if let (Shell::PowerShell, Some(line)) = (shell, &protocol.powershell)
+        && line.len() > 1
+    {
+        let words: Vec<OsString> = line.iter().map(OsString::from).collect();
+        let index = words.len() - 1;
+        let found = complete(shell, words, index, cwd);
+        return write(shell, &found, protocol, out);
+    }
     if let (Shell::Bash, Some(line)) = (shell, &protocol.bash) {
         let Read { words, kept } = line.read();
         let index = words.len() - 1;
@@ -220,8 +238,8 @@ pub fn respond(
     }
     let index = match shell {
         Shell::Bash | Shell::Zsh | Shell::Elvish => protocol.index.unwrap_or_default(),
-        // gea's PowerShell script names the word under the cursor, so an empty one needs no
-        // empty argument (PowerShell 5.1 drops it).
+        // gea's PowerShell script passes its words in `_GEA_COMP_WORDS` (above); this is for a
+        // script from before that, which named the cursor's word in `_CLAP_COMPLETE_INDEX`.
         Shell::PowerShell => protocol.index.unwrap_or(words.len() - 1),
         Shell::Fish => words.len() - 1,
     };
