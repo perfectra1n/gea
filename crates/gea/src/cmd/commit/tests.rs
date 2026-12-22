@@ -57,7 +57,10 @@ fn server(status: &str) -> FakeTransport {
         fake,
         "GET",
         "/api/v1/repos/o/r/git/commits/nope",
-        Canned::json(404, r#"{"message":"object does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"object does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     );
     let fake = t::on(
         fake,
@@ -384,7 +387,10 @@ fn commit_pr_404_keeps_not_found_and_adds_the_hint() {
         fake,
         "GET",
         &format!("/api/v1/repos/o/r/commits/{PARENT}/pull"),
-        Canned::json(404, r#"{"message":"pull request does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"pull request does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     ));
     let (result, _) = t::run_captured(&["commit", "pr", PARENT], fake, t::checkout);
     let err = result.unwrap_err();
@@ -443,7 +449,10 @@ fn list_of_an_unpushed_branch_is_branch_not_found() {
         server(&green()),
         "GET",
         "/api/v1/repos/o/r/branches/local-only",
-        Canned::json(404, r#"{"message":"branch does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"branch does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     ));
     let (result, _) = t::run_captured(&["commit", "list"], fake.clone(), unpushed_checkout);
     let err = result.unwrap_err();
@@ -513,7 +522,10 @@ fn commit_status_on_an_unpushed_detached_head_is_not_found() {
         server(&green()),
         "GET",
         &format!("/api/v1/repos/o/r/git/commits/{PARENT}"),
-        Canned::json(404, r#"{"message":"object does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"object does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     ));
     let (result, _) = t::run_captured(&["commit", "status"], fake.clone(), detached_unpushed);
     let err = result.unwrap_err();
@@ -533,7 +545,10 @@ fn commit_list_on_an_unpushed_detached_head_is_not_found() {
         server(&green()),
         "GET",
         &format!("/api/v1/repos/o/r/git/commits/{PARENT}"),
-        Canned::json(404, r#"{"message":"object does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"object does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     ));
     let (result, _) = t::run_captured(&["commit", "list"], fake.clone(), detached_unpushed);
     assert_eq!(result.unwrap_err().exit_code(), 5);
@@ -558,7 +573,12 @@ fn a_subject_cannot_forge_a_row() {
 
 /// A server that has no `nope` or `gone` and answers a comparison naming one with a 404.
 fn missing_refs() -> Arc<FakeTransport> {
-    let gone = || Canned::json(404, r#"{"message":"object does not exist"}"#);
+    let gone = || {
+        Canned::json(
+            404,
+            r#"{"message":"object does not exist","url":"https://git.example.org/api/swagger"}"#,
+        )
+    };
     let fake = t::on(server(&green()), "GET", "/api/v1/repos/o/r/git/commits/nope", gone());
     let fake = t::on(fake, "GET", "/api/v1/repos/o/r/git/commits/gone", gone());
     Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/compare/main...gone", gone()))
@@ -624,7 +644,10 @@ fn commit_diff_takes_the_same_filters() {
 /// to exist reads a 404 for its statuses as none.
 #[test]
 fn a_status_in_a_repository_that_does_not_exist_fails() {
-    let fake = Arc::new(t::transport().fallback(Canned::json(404, r#"{"message":"Not Found"}"#)));
+    let fake = Arc::new(t::transport().fallback(Canned::json(
+        404,
+        r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+    )));
     let (result, _) =
         t::run_captured(&["commit", "status", SHA, "-R", "typo/repo"], fake.clone(), t::checkout);
     let err = result.expect_err("no such repository");

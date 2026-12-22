@@ -1068,7 +1068,10 @@ mod tests {
             testing::transport(),
             "GET",
             "/api/v1/repos/them/proj/git/refs/pull/7/head",
-            Canned::json(404, r#"{"message":"Not Found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let api = testing::api(Arc::new(fake));
         let slug = RepoSlug::new("them", "proj");

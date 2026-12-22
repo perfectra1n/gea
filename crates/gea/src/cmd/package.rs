@@ -2483,7 +2483,8 @@ mod whole_package {
         argv
     }
 
-    const NO_VERSION: &str = r#"{"message":"package does not exist"}"#;
+    const NO_VERSION: &str =
+        r#"{"message":"package does not exist","url":"https://git.example.org/api/swagger"}"#;
 
     #[test]
     fn upload_puts_each_file_under_api_packages() {
@@ -2837,7 +2838,10 @@ mod whole_package {
             fake,
             "PUT",
             "/api/packages/acme/generic/tool/1.0/a.bin",
-            Canned::json(404, r#"{"message":"user does not exist"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"user does not exist","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let (result, _) = run(&upload_argv(&files), fake);
         let err = result.unwrap_err();

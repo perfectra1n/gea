@@ -1769,7 +1769,10 @@ mod tests {
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/tags/v9",
-                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
             "[]",
@@ -2626,7 +2629,10 @@ mod tests {
     /// download that failed (a 404 for the asset) left an empty directory behind.
     #[tokio::test]
     async fn a_failed_download_creates_no_directory() {
-        let fake = Arc::new(by_tag().fallback(Canned::json(404, r#"{"message":"Not Found"}"#)));
+        let fake = Arc::new(by_tag().fallback(Canned::json(
+            404,
+            r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+        )));
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
@@ -2668,7 +2674,10 @@ mod tests {
             by_tag().on(
                 method!("GET"),
                 "/api/v1/repos/perf3ct/gea/releases/tags/v9",
-                Canned::json(404, r#"{"message":"Not Found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             ),
             &format!("[{RELEASE}]"),
         ));
@@ -2767,12 +2776,18 @@ mod tests {
             .on(
                 method!("GET"),
                 "/api/v1/repos/perf3ct/gea/releases/tags/V1.0.0",
-                Canned::json(404, r#"{"message":"not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             )
             .on(
                 method!("GET"),
                 "/api/v1/repos/perf3ct/gea/releases/tags/v9",
-                Canned::json(404, r#"{"message":"not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             )
             .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}"))
             .on(method!("GET"), REFS, refs(&["v1.0.0", "V1.0.0", "v2.0.0"]));
@@ -2841,7 +2856,13 @@ mod tests {
             (Canned::json(500, r#"{"message":"boom"}"#), false),
             (Canned::json(401, r#"{"message":"token is required"}"#), false),
             (Canned::json(403, r#"{"message":"forbidden"}"#), true),
-            (Canned::json(404, r#"{"message":"not found"}"#), true),
+            (
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
+                true,
+            ),
         ] {
             let fake = Arc::new(
                 FakeTransport::new()
@@ -3006,7 +3027,10 @@ mod tests {
     /// DELETE is sent, and the line says it had none.
     #[tokio::test]
     async fn a_draft_with_no_tag_sends_no_tag_delete() {
-        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+        );
         let (result, out, deletes) = delete_a_draft(missing, false).await;
         result.unwrap();
         assert_eq!(out, "Deleted release v1.0.0, which had no git tag\n");
@@ -3022,7 +3046,10 @@ mod tests {
         assert_eq!(previewed.len(), 2, "{previewed:?}");
         assert!(previewed[1].contains("tags/v1.0.0"), "{previewed:?}");
 
-        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+        );
         let (result, _, previewed) = delete_a_draft(missing, true).await;
         assert!(gitea_core::dry_run::withheld(&result.unwrap_err()));
         assert_eq!(previewed.len(), 1, "{previewed:?}");
@@ -3066,7 +3093,10 @@ mod tests {
                 .on(
                     method!("DELETE"),
                     "/api/v1/repos/perf3ct/gea/tags/v1.0.0",
-                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 ),
         );
         let buf = Buffer::default();
@@ -3516,7 +3546,10 @@ mod tests {
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/latest",
-                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 // The classifier asks whether the repository is there before blaming the release.
                 .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),

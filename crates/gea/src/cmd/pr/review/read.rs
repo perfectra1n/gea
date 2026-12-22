@@ -242,7 +242,10 @@ mod tests {
             f,
             "GET",
             "/api/v1/repos/o/r/pulls/42/reviews/99",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         Arc::new(f)
     }

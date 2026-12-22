@@ -1014,7 +1014,10 @@ mod output_contract {
                 fake,
                 "GET",
                 &format!("{ISSUES}/4"),
-                Canned::json(404, r#"{"message":"not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             );
             let fake = t::on(fake, "GET", ISSUES, t::one_page("[]"));
             let mut fake = fake;

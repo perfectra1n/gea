@@ -3121,11 +3121,17 @@ mod tests {
         let e = c.value(Request::get("/user")).await.unwrap_err();
         assert!(!e.to_string().contains("clock"), "{e}");
         // Gitea's own refusal: the clock, and the status it came with.
-        let t = Arc::new(FakeTransport::new().on(
-            Method::GET,
-            "/api/v1/repos/o/r",
-            Canned::json(404, r#"{"message":"not found"}"#).with_header("date", off),
-        ));
+        let t = Arc::new(
+            FakeTransport::new().on(
+                Method::GET,
+                "/api/v1/repos/o/r",
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                )
+                .with_header("date", off),
+            ),
+        );
         let c = Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
         let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
         assert!(e.to_string().contains("clock"), "{e}");
@@ -3460,7 +3466,10 @@ mod tests {
                 .on(
                     Method::GET,
                     "/api/v1/repos/o/r/pulls/4212",
-                    Canned::json(404, r#"{"message":"not found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 .on(Method::GET, "/api/v1/repos/o/r", Canned::json(200, r#"{"id":1}"#)),
         );
@@ -3482,7 +3491,10 @@ mod tests {
                 .on(
                     Method::GET,
                     "/api/v1/users/alice/heatmap",
-                    Canned::json(404, r#"{"message":"not found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 .on(Method::GET, "/api/v1/users/alice", Canned::json(200, r#"{"id":1}"#)),
         );
@@ -3495,9 +3507,19 @@ mod tests {
                 .on(
                     Method::GET,
                     "/api/v1/users/alice/heatmap",
-                    Canned::json(404, r#"{"message":"not found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
-                .on(Method::GET, "/api/v1/users/alice", Canned::json(404, r#"{"message":"x"}"#)),
+                .on(
+                    Method::GET,
+                    "/api/v1/users/alice",
+                    Canned::json(
+                        404,
+                        r#"{"message":"x","url":"https://git.example.org/api/swagger"}"#,
+                    ),
+                ),
         );
         let c = client_from(t.clone());
         let e = c.value(Request::get("/users/alice/heatmap")).await.unwrap_err();
@@ -3513,7 +3535,10 @@ mod tests {
         let t = Arc::new(FakeTransport::new().on(
             Method::DELETE,
             "/api/v1/orgs/acme/members/bob",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let c = client_from(t.clone());
         let _ = c.value(Request::delete("/orgs/acme/members/bob")).await.unwrap_err();
@@ -3525,7 +3550,10 @@ mod tests {
         let t = Arc::new(FakeTransport::new().on(
             Method::GET,
             "/api/v1/repos/o/r/pulls/4212",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let c = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(t.clone())
@@ -4371,7 +4399,10 @@ mod tests {
     async fn a_runaway_listing_names_its_collection_with_its_query() {
         let t = FakeTransport::new()
             .on(Method::GET, "/api/v1/repos/o/r/issues", Canned::json(200, "[1,2,3]"))
-            .fallback(Canned::json(404, r#"{"message":"no"}"#));
+            .fallback(Canned::json(
+                404,
+                r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+            ));
         let req = Request::get("/repos/o/r/issues").query("state", "closed").query("token", "s3");
         use futures::TryStreamExt;
         let err = client(t).items::<u32>(req).try_collect::<Vec<_>>().await.unwrap_err();

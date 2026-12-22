@@ -311,7 +311,10 @@ mod tests {
         for n in 1..=3 {
             let path = format!("{ISSUE}/{n}");
             let read = if Some(n) == missing {
-                Canned::json(404, r#"{"message":"issue does not exist"}"#)
+                Canned::json(
+                    404,
+                    r#"{"message":"issue does not exist","url":"https://git.example.org/api/swagger"}"#,
+                )
             } else {
                 issue(n)
             };
@@ -733,7 +736,10 @@ mod tests {
     /// as acting says a failure before a stop.
     #[tokio::test]
     async fn a_stopping_check_after_a_failed_one_is_the_answer() {
-        let missing = Canned::json(404, r#"{"message":"issue does not exist"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"issue does not exist","url":"https://git.example.org/api/swagger"}"#,
+        );
         let fake = reading(&[(9, missing), (1, token_refused())]);
         let api = testing::api(fake.clone());
         let mut lines = Vec::new();
@@ -757,7 +763,10 @@ mod tests {
     /// 2 was typed twice. Only what was neither checked nor failed is not tried, once each.
     #[tokio::test]
     async fn not_tried_lists_each_unchecked_target_once() {
-        let missing = Canned::json(404, r#"{"message":"issue does not exist"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"issue does not exist","url":"https://git.example.org/api/swagger"}"#,
+        );
         let fake = reading(&[(9, missing), (1, token_refused())]);
         let api = testing::api(fake.clone());
         let mut lines = Vec::new();

@@ -418,7 +418,10 @@ mod tests {
             FakeTransport::new()
                 .on(testing::method("GET"), "/api/v1/version", Canned::json(200, VERSION))
                 .on(testing::method("GET"), "/api/v1/settings/api", Canned::json(200, SETTINGS))
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         // Built by hand rather than through `testing::api`, because that one attaches a token and
         // the absence of one is exactly what is under test.
@@ -463,7 +466,10 @@ mod tests {
             FakeTransport::new()
                 .on(testing::method("GET"), "/api/v1/version", Canned::json(200, VERSION))
                 .on(testing::method("GET"), "/api/v1/settings/api", Canned::json(200, SETTINGS))
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         )
     }
 

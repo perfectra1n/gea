@@ -1298,7 +1298,10 @@ mod tests {
             FakeTransport::new(),
             "GET",
             "/api/v1/repos/acme/widget/hooks/4",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let api = testing::api(fake);
         let globals = GlobalOpts::default();

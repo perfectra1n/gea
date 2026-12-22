@@ -183,7 +183,10 @@ mod tests {
             fake,
             "GET",
             "/api/v1/notifications/threads/9",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         Arc::new(t::on(
             fake,

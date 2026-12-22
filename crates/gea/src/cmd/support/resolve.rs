@@ -1475,7 +1475,10 @@ mod tests {
         let slug = RepoSlug::new("o", "r");
         let names = ["nope".to_owned()];
 
-        let api = with_org(Canned::json(404, r#"{"message":"GetOrgByName"}"#));
+        let api = with_org(Canned::json(
+            404,
+            r#"{"message":"GetOrgByName","url":"https://git.example.org/api/swagger"}"#,
+        ));
         let e = label_ids(&api, &slug, &names).await.unwrap_err();
         assert!(e.to_string().contains(r#"no label named "nope""#), "{e}");
 
@@ -1934,7 +1937,10 @@ mod tests {
             ),
             "GET",
             "/api/v1/repos/o/r/branches/nope",
-            Canned::json(404, r#"{"message":"branch does not exist"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"branch does not exist","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let api = testing::api(fake);
         let slug = RepoSlug::new("o", "r");

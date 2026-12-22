@@ -631,8 +631,15 @@ mod command_tests {
             t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
         let fake = t::on(fake, "GET", "/api/v1/users/me/activities/feeds", t::one_page(FEED));
         let fake = t::on(fake, "GET", "/api/v1/users/ann/activities/feeds", t::one_page("[]"));
-        let fake =
-            t::on(fake, "GET", "/api/v1/orgs/ann", Canned::json(404, r#"{"message":"not found"}"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/orgs/ann",
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
+        );
         let fake =
             t::on(fake, "GET", "/api/v1/orgs/acme", Canned::json(200, r#"{"id":3,"name":"acme"}"#));
         let fake = t::on(fake, "GET", "/api/v1/orgs/acme/activities/feeds", t::one_page(FEED));

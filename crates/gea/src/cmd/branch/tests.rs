@@ -86,7 +86,10 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         fake,
         "GET",
         "/api/v1/repos/o/r/branches/nope",
-        Canned::json(404, r#"{"message":"branch does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"branch does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     );
     let fake = t::on(
         fake,
@@ -341,7 +344,10 @@ fn a_team_on_a_user_owned_repository_is_refused_before_any_write() {
         server(),
         "GET",
         "/api/v1/orgs/o",
-        Canned::json(404, r#"{"message":"org does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"org does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     );
     let fake =
         Arc::new(t::on(fake, "GET", "/api/v1/users/o", Canned::json(200, r#"{"login":"o"}"#)));
@@ -589,7 +595,10 @@ fn create_from_a_missing_source_names_the_source() {
         t::transport(),
         "GET",
         "/api/v1/repos/o/r/git/commits/nope",
-        Canned::json(404, r#"{"message":"object does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"object does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     )));
     let (result, _) =
         t::run_captured(&["branch", "create", "topic", "-s", "nope"], fake.clone(), t::checkout);

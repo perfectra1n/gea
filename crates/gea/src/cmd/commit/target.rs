@@ -349,7 +349,12 @@ mod tests {
         branch: Option<&str>,
         commit: Option<&str>,
     ) -> Arc<gitea_core::http::FakeTransport> {
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            )
+        };
         let fake = on(
             testing::transport(),
             "GET",
@@ -424,7 +429,10 @@ mod tests {
         };
         let got = resolved(fake(Canned::json(200, format!(r#"{{"sha":"{SHA}"}}"#))), "f36d1a7");
         assert_eq!(got.await.unwrap().as_str(), SHA);
-        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+        );
         let err = resolved(fake(missing), "f36d1a7").await.unwrap_err();
         assert_ne!(err.exit_code(), 0, "{err}");
         assert_ne!(err.exit_code(), 5, "the refusal, not a not-found: {err}");
@@ -463,7 +471,10 @@ mod tests {
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/git/commits/nope",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let err = revision(None, &testing::api(fake), &RepoSlug::new("o", "r"), &rev("nope"))
             .await

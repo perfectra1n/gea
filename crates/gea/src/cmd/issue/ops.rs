@@ -1553,7 +1553,10 @@ mod tests {
             let state = if Some(n) == closed { "closed" } else { "open" };
             let extra = if Some(n) == pull { r#","pull_request":{"merged":false}"# } else { "" };
             let read = if Some(n) == missing {
-                Canned::json(404, r#"{"message":"issue does not exist"}"#)
+                Canned::json(
+                    404,
+                    r#"{"message":"issue does not exist","url":"https://git.example.org/api/swagger"}"#,
+                )
             } else {
                 Canned::json(
                     200,
@@ -2346,7 +2349,10 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/o/r/issues/8",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = testing::on(
             fake,
@@ -3271,7 +3277,10 @@ mod tests {
     async fn label_notes_come_back_only_after_the_last_write() {
         let routes = |patch: Canned| {
             let issue = r#"{"number":4,"title":"t","state":"open","labels":[]}"#;
-            let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+            let fake = FakeTransport::new().fallback(Canned::json(
+                404,
+                r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+            ));
             let fake = testing::on(
                 fake,
                 "GET",

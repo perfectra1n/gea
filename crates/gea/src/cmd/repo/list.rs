@@ -469,7 +469,10 @@ mod tests {
                 t::transport(),
                 "GET",
                 "/api/v1/users/acme/repos",
-                Canned::json(404, r#"{"message":"not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             );
             let fake = t::on(fake, "GET", "/api/v1/users/acme", probe);
             let fake = t::on_fn(fake, "GET", "/api/v1/orgs/acme/repos", |c| {
@@ -504,7 +507,10 @@ mod tests {
                 t::transport(),
                 "GET",
                 "/api/v1/users/acme/repos",
-                Canned::json(404, r#"{"message":"not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             );
             let fake = t::on(fake, "GET", "/api/v1/users/acme", probe);
             let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/orgs/acme/repos", |c| {
@@ -680,7 +686,10 @@ mod tests {
                 t::transport(),
                 "GET",
                 "/api/v1/orgs/ann",
-                Canned::json(404, r#"{"message":"not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             ),
             "GET",
             "/api/v1/orgs/acme",

@@ -276,7 +276,10 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/o/r/commits/2222222222222222222222222222222222222222/status",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         Arc::new(testing::on(
             fake,
@@ -330,7 +333,10 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/o/r/commits/2222222222222222222222222222222222222222/status",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         // `feature`'s status route is not answered: the read fails.
         let api = testing::api(fake);

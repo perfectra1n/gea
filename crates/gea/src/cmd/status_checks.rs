@@ -934,7 +934,10 @@ mod tests {
                         r#"{{"sha":"{id}","statuses":[{{"id":1,"context":"ci","status":"failure"}}]}}"#
                     ),
                 ),
-                Some(_) => Canned::json(404, r#"{"message":"not found"}"#),
+                Some(_) => Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             }
         }));
         let api = t::api_at(t::EXAMPLE, fake);

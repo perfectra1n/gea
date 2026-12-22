@@ -729,7 +729,7 @@ fn two_workflows() -> FakeTransport {
         fake,
         "GET",
         "/api/v1/repos/o/r/contents/.github/workflows",
-        Canned::json(404, r#"{"message":"not found"}"#),
+        Canned::json(404, r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#),
     );
     on(
         on(
@@ -1523,7 +1523,10 @@ fn a_workflow_that_is_not_there_is_never_a_pass() {
         ("status", "docs.yml", 0),
         ("rerun", "docs.yml", 0),
     ] {
-        let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"not found"}"#));
+        let fake = FakeTransport::new().fallback(Canned::json(
+            404,
+            r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+        ));
         let fake = on(
             fake,
             "GET",
@@ -1548,17 +1551,26 @@ fn a_workflow_is_refused_only_when_it_is_known_not_to_be_there() {
     let contents = "/api/v1/repos/o/r/contents/.gitea/workflows";
     let runs = || Canned::json(200, runs_body(&[run(1, "ci.yml", "completed", "success")]));
     // Not listable: unknown, so the commit's status stands.
-    let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"not found"}"#));
+    let fake = FakeTransport::new().fallback(Canned::json(
+        404,
+        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+    ));
     let fake = on(fake, "GET", RUNS, runs());
     let fake = on(fake, "GET", contents, Canned::json(403, r#"{"message":"forbidden"}"#));
     let argv = ["ci", "status", SHA, "--workflow", "nope.yml", "-R", "o/r"];
     testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect("unknown is no refusal");
     // No workflow directory on either ref: unknown too.
-    let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"not found"}"#));
+    let fake = FakeTransport::new().fallback(Canned::json(
+        404,
+        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+    ));
     let fake = on(fake, "GET", RUNS, runs());
     testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect("unknown is no refusal");
     // Listed without it: refused, with nothing printed first.
-    let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"not found"}"#));
+    let fake = FakeTransport::new().fallback(Canned::json(
+        404,
+        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+    ));
     let fake = on(fake, "GET", RUNS, runs());
     let files = r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"}]"#;
     let fake = on(fake, "GET", contents, Canned::json(200, files));

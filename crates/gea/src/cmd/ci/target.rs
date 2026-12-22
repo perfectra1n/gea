@@ -491,7 +491,10 @@ mod tests {
             "/api/v1/repos/o/r/pulls",
             testing::one_page("[]"),
         )
-        .fallback(Canned::json(404, r#"{"message":"not found"}"#));
+        .fallback(Canned::json(
+            404,
+            r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+        ));
         let fake = std::sync::Arc::new(fake);
         let api = testing::api(std::sync::Arc::clone(&fake));
         let slug = RepoSlug::new("o", "r");
@@ -710,7 +713,10 @@ mod tests {
             }),
             "GET",
             "/api/v1/repos/o/r/branches/nope",
-            Canned::json(404, r#"{"message":"branch does not exist"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"branch does not exist","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let err = resolve_branch(&testing::api(fake), &slug(), "nope", None).await.unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err}");
@@ -826,7 +832,10 @@ mod tests {
                 }),
                 "GET",
                 "/api/v1/repos/o/r/git/commits/defaced",
-                Canned::json(404, r#"{"message":"sha not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"sha not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             ),
             "GET",
             "/api/v1/repos/o/r/branches/defaced",

@@ -401,7 +401,7 @@ mod tests {
                 .on(
                     "GET".parse().unwrap(),
                     "/api/v1/repos/o/r/actions/variables/REGISTRY",
-                    Canned::json(404, r#"{"message":"variable not found"}"#),
+                    Canned::json(404, r#"{"message":"variable not found","url":"https://git.example.org/api/swagger"}"#),
                 )
                 .on(
                     "POST".parse().unwrap(),
@@ -523,7 +523,12 @@ mod tests {
             (Some("us"), Some("where"))
         );
 
-        let fake = t::on(t::transport(), "GET", path, Canned::json(404, r#"{"message":"no"}"#));
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            path,
+            Canned::json(404, r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#),
+        );
         let fake = Arc::new(t::on(fake, "POST", path, Canned::new(201)));
         let (result, _) = t::run_captured(
             &["variable", "set", "REGION", "us", "-d", "new", "-R", "o/r"],

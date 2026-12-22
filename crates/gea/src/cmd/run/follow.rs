@@ -388,7 +388,10 @@ mod tests {
     /// ending the follow with "was it rerun?".
     #[tokio::test(start_paused = true)]
     async fn a_log_missing_for_a_poll_is_read_again() {
-        let missing = Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+        );
         let fake = FakeTransport::new()
             .on_sequence(
                 testing::method("GET"),
@@ -431,7 +434,10 @@ mod tests {
         let fake = FakeTransport::new().on(testing::method("GET"), JOB_11, status("queued")).on(
             testing::method("GET"),
             LOG_11,
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let started = tokio::time::Instant::now();
         let (got, out, notes) = follow(fake, &[job(11, "build")], "5s", true).await;
@@ -492,7 +498,12 @@ mod tests {
     /// unprinted. The log is read again with the grace a vanished log gets.
     #[tokio::test(start_paused = true)]
     async fn a_finished_jobs_first_missing_log_is_read_again() {
-        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let missing = || {
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            )
+        };
         let fake = FakeTransport::new()
             .on(testing::method("GET"), JOB_11, ran_and_finished())
             .on_sequence(
@@ -512,7 +523,10 @@ mod tests {
         let fake = FakeTransport::new().on(testing::method("GET"), JOB_11, ran_and_finished()).on(
             testing::method("GET"),
             LOG_11,
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let (got, out, notes) = follow(fake, &[job(11, "build")], "0", true).await;
         assert_eq!(got.unwrap(), Followed::Done);
@@ -529,7 +543,14 @@ mod tests {
                 JOB_11,
                 Canned::json(200, r#"{"id":11,"status":"completed","conclusion":"cancelled"}"#),
             )
-            .on(testing::method("GET"), LOG_11, Canned::json(404, r#"{"message":"not found"}"#));
+            .on(
+                testing::method("GET"),
+                LOG_11,
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
+            );
         let (got, out, notes) = follow(fake, &[job(11, "build")], "0", true).await;
         assert_eq!(got.unwrap(), Followed::Done);
         assert_eq!(out, "");

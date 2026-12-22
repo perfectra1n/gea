@@ -1288,7 +1288,13 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_ambiguous_or_mismatched_commit_is_refused() {
         for (reply, says) in [
-            (Canned::json(404, r#"{"message":"commit doesn't exist"}"#), "is not a commit"),
+            (
+                Canned::json(
+                    404,
+                    r#"{"message":"commit doesn't exist","url":"https://git.example.org/api/swagger"}"#,
+                ),
+                "is not a commit",
+            ),
             (Canned::json(500, r#"{"message":"internal"}"#), "more than one commit"),
             (Canned::json(200, format!(r#"{{"sha":"{}"}}"#, "f".repeat(40))), "branch or tag"),
         ] {
@@ -1585,7 +1591,10 @@ mod tests {
             fake,
             "DELETE",
             "/api/v1/repos/o/r/pulls/5/merge",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let err = run_merge(&fake, &["--disable-auto"]).expect_err("nothing scheduled");
         assert!(matches!(err.kind(), ErrorKind::StateConflict { .. }), "{err:?}");

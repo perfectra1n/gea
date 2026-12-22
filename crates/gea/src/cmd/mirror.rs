@@ -572,7 +572,10 @@ mod tests {
                     "/api/v1/repos/them/proj",
                     Canned::json(200, r#"{"full_name":"them/proj","name":"proj","mirror":true}"#),
                 )
-                .fallback(Canned::json(404, r#"{"message":"Not Found"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let (repo, has_push) =
             sync_state(&testing::api(pull_only.clone()), &slug).await.expect("sync");
@@ -673,7 +676,10 @@ mod tests {
                     "/api/v1/repos/them/proj/push_mirrors-sync",
                     Canned::new(200),
                 )
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let api = testing::api(fake.clone());
         api.repo().mirror_sync("them", "proj").await.unwrap();
