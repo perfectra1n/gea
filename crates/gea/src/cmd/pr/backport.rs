@@ -662,30 +662,7 @@ fn push_remote_in(
     host: gitea_core::context::remote_url::RemoteTarget<'_>,
     found: &common::Found,
 ) -> Result<String> {
-    use crate::cmd::repo::{RemoteUse, remote_in};
-    if let Some(pushes) = remote_in(git, host, &found.slug, RemoteUse::Push)? {
-        return Ok(pushes);
-    }
-    let Some(fetches) = remote_in(git, host, &found.slug, RemoteUse::Fetch)? else {
-        return Err(no_remote(found));
-    };
-    let remote = git.remotes()?.into_iter().find(|r| r.name == fetches);
-    let pushes = remote.as_ref().map(|r| r.push_urls.clone()).unwrap_or_default();
-    let url = remote.and_then(|r| r.fetch).unwrap_or_else(|| "URL".to_owned());
-    let set = support::git_hint(&["remote", "set-url", "--push", &fetches, &url]);
-    // `set-url --push` changes one push URL: with several, they are all unset first.
-    let fix = if pushes.len() > 1 {
-        let key = format!("remote.{fetches}.pushurl");
-        format!("{} && {set}", support::git_hint(&["config", "--unset-all", &key]))
-    } else {
-        set
-    };
-    Err(usage(defang_line(&format!(
-        "{fetches} fetches from {} but pushes to {}, so no remote here pushes there; push it \
-         there with `{fix}`, or add a remote that does",
-        found.slug,
-        pushes.join(", ")
-    ))))
+    crate::cmd::repo::push_remote_or_explain(git, host, &found.slug, || no_remote(found))
 }
 
 /// No remote in this clone points at the pull request's repository.

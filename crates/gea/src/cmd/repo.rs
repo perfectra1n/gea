@@ -229,10 +229,40 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
     remote_in(rt.git(), rt.remote_target(), slug, RemoteUse::Fetch)
 }
 
-/// The name of the git remote that pushes to `slug`, if this checkout has one: [`remote_for`]
-/// by push URL, for `pr create --agit` and `pr backport`'s push.
-pub fn push_remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
-    remote_in(rt.git(), rt.remote_target(), slug, RemoteUse::Push)
+/// The remote that pushes to `slug` (by push URL), or why there is none: with a remote that
+/// fetches from `slug` but pushes elsewhere, that one is named, where it pushes, and how to push
+/// there instead (with several push URLs, all unset first); with none at all, `no_remote`.
+/// For the commands that push to a repository: `pr backport`, `pr create --agit`.
+pub fn push_remote_or_explain(
+    git: &dyn GitCtx,
+    host: gitea_core::context::remote_url::RemoteTarget<'_>,
+    slug: &RepoSlug,
+    no_remote: impl FnOnce() -> gitea_core::Error,
+) -> Result<String> {
+    use crate::cmd::support;
+    use crate::output::table::defang_line;
+    if let Some(pushes) = remote_in(git, host, slug, RemoteUse::Push)? {
+        return Ok(pushes);
+    }
+    let Some(fetches) = remote_in(git, host, slug, RemoteUse::Fetch)? else {
+        return Err(no_remote());
+    };
+    let remote = git.remotes()?.into_iter().find(|r| r.name == fetches);
+    let pushes = remote.as_ref().map(|r| r.push_urls.clone()).unwrap_or_default();
+    let url = remote.and_then(|r| r.fetch).unwrap_or_else(|| "URL".to_owned());
+    let set = support::git_hint(&["remote", "set-url", "--push", &fetches, &url]);
+    // `set-url --push` changes one push URL: with several, they are all unset first.
+    let fix = if pushes.len() > 1 {
+        let key = format!("remote.{fetches}.pushurl");
+        format!("{} && {set}", support::git_hint(&["config", "--unset-all", &key]))
+    } else {
+        set
+    };
+    Err(support::usage(defang_line(&format!(
+        "{fetches} fetches from {slug} but pushes to {}, so no remote here pushes there; push it \
+         there with `{fix}`, or add a remote that does",
+        pushes.join(", ")
+    ))))
 }
 
 /// What a remote is wanted for, which decides the URL that has to name the repository.
