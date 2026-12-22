@@ -670,13 +670,21 @@ fn push_remote_in(
         return Err(no_remote(found));
     };
     let remote = git.remotes()?.into_iter().find(|r| r.name == fetches);
-    let elsewhere = remote.as_ref().map(|r| r.push_urls.join(", ")).unwrap_or_default();
+    let pushes = remote.as_ref().map(|r| r.push_urls.clone()).unwrap_or_default();
     let url = remote.and_then(|r| r.fetch).unwrap_or_else(|| "URL".to_owned());
+    let set = support::git_hint(&["remote", "set-url", "--push", &fetches, &url]);
+    // `set-url --push` changes one push URL: with several, they are all unset first.
+    let fix = if pushes.len() > 1 {
+        let key = format!("remote.{fetches}.pushurl");
+        format!("{} && {set}", support::git_hint(&["config", "--unset-all", &key]))
+    } else {
+        set
+    };
     Err(usage(defang_line(&format!(
-        "{fetches} fetches from {} but pushes to {elsewhere}, so no remote here pushes there; \
-         push it there with `{}`, or add a remote that does",
+        "{fetches} fetches from {} but pushes to {}, so no remote here pushes there; push it \
+         there with `{fix}`, or add a remote that does",
         found.slug,
-        support::git_hint(&["remote", "set-url", "--push", &fetches, &url])
+        pushes.join(", ")
     ))))
 }
 
@@ -2344,6 +2352,18 @@ mod tests {
             "{said}"
         );
         testing::assert_pasteable(&said);
+        // Bug this prevents: with several push URLs, `set-url --push` changing only the first
+        // (or refusing), the others still pushing elsewhere. They are unset first.
+        let several = FakeGit::repo().with_push_urls(
+            "origin",
+            "https://forge.test/o/r.git",
+            &["https://forge.test/me/fork.git", "https://mirror.test/me/r.git"],
+        );
+        let said =
+            push_remote_in(&several, target, &found).expect_err("none pushes here").to_string();
+        let unset = "git config --unset-all remote.origin.pushurl";
+        let set = "git remote set-url --push origin https://forge.test/o/r.git";
+        assert!(said.contains(&format!("`{unset} && {set}`")), "{said}");
     }
 
     /// Bug this prevents: a pick the user skipped on purpose (the target has its change in a form
