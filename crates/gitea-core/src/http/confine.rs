@@ -119,7 +119,18 @@ pub(crate) fn is_within(url: &Url, base: &Url) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
     base: Url,
-    below: Vec<Url>,
+    /// The roots known below this one, each with its path as decoded segments: read once, as
+    /// a request's path is read, so the two are compared alike.
+    below: Vec<(Url, Vec<String>)>,
+}
+
+/// `url`'s path as a proxy routing it reads it: percent-decoded, `\\` a `/`, by whole segments.
+fn decoded_segments(url: &Url) -> Vec<String> {
+    percent_decoded_path(url.path())
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 impl Instance {
@@ -132,18 +143,16 @@ impl Instance {
     /// one's path are not on it. Any other root, or one that is not a URL, changes nothing.
     #[must_use]
     pub fn with_below<'a>(mut self, roots: impl IntoIterator<Item = &'a str>) -> Self {
-        let segments = |url: &Url| -> Vec<String> {
-            url.path().split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect()
-        };
-        let own = segments(&self.base);
+        let own = decoded_segments(&self.base);
         self.below = roots
             .into_iter()
             .filter_map(|root| Url::parse(root).ok())
             .filter(|root| root.host() == self.base.host())
-            .filter(|root| {
-                let theirs = segments(root);
-                theirs.len() > own.len() && theirs.starts_with(&own)
+            .map(|root| {
+                let segments = decoded_segments(&root);
+                (root, segments)
             })
+            .filter(|(_, theirs)| theirs.len() > own.len() && theirs.starts_with(&own))
             .collect();
         self
     }
@@ -164,11 +173,9 @@ impl Instance {
     /// scheme and port, or http and https each on its own default port, in either direction
     /// (one usually redirects to the other); `https://h:3000` and `http://h` are two services.
     pub(crate) fn is_below(&self, url: &Url) -> bool {
-        let path = percent_decoded_path(url.path());
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        self.below.iter().any(|root| {
-            let prefix: Vec<&str> = root.path().split('/').filter(|s| !s.is_empty()).collect();
-            root.host() == url.host() && same_service(root, url) && segments.starts_with(&prefix)
+        let segments = decoded_segments(url);
+        self.below.iter().any(|(root, prefix)| {
+            root.host() == url.host() && same_service(root, url) && segments.starts_with(prefix)
         })
     }
 
@@ -372,6 +379,18 @@ mod tests {
             .with_below(["http://h.example:3000/sub", "http://h.example/sub2"]);
         assert!(odd.confine("https://h.example:3000/sub2/o/r").is_ok(), "another service");
         assert!(odd.contains(&base("https://h.example:3000/sub/o/r")), "another scheme on 3000");
+
+        // A root whose path a URL encodes is compared decoded, as the request's path is.
+        for (sub, off) in [
+            ("https://h.example/bücher", "https://h.example/bücher/o/r"),
+            ("https://h.example/b%C3%BCcher", "https://h.example/bücher/o/r"),
+            ("https://h.example/my%20git", "https://h.example/my%20git/o/r"),
+            ("https://h.example/my git", "https://h.example/my%20git/o/r"),
+        ] {
+            let root = Instance::new(base("https://h.example")).with_below([sub]);
+            assert!(root.confine(off).is_err(), "{sub}: {off}");
+            assert!(root.confine("https://h.example/o/r").is_ok(), "{sub}");
+        }
 
         // The instance below is its own, and nothing is below it.
         let sub = Instance::new(base("https://h.example/sub")).with_below(["https://h.example"]);
