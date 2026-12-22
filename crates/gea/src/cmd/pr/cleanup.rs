@@ -659,10 +659,22 @@ async fn in_use_by(
     pr: &PullRequest,
     branch: &str,
 ) -> Result<Vec<UsedBy>> {
+    branch_used_by(api, slug, branch, Some(pr.number)).await
+}
+
+/// The open pull requests that use `branch` of `slug`, all but `except`: based on it, or with
+/// it as their head (in `slug`, or in its parent, for a fork's branch). Deleting it closes every
+/// one of them, which is what `pr clean`, `pr close -d` and `branch delete` keep it for.
+pub async fn branch_used_by(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    except: Option<IssueIndex>,
+) -> Result<Vec<UsedBy>> {
     let ours = || async {
         let mut used = Vec::new();
         for other in open_pull_requests(api, slug).await? {
-            if other.number == pr.number {
+            if Some(other.number) == except {
                 continue;
             }
             let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
