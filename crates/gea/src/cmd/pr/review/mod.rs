@@ -35,6 +35,8 @@ Review a pull request, or work with its reviews.
 Given no verb, reviews it. Choose one of --approve, --comment, or --request-changes, or
 --pending to start a review you submit later. Comments, change requests and pending
 reviews require a body or at least one inline comment. Supply a body with -b, -F, or the interactive prompt.
+While you have a pending review on the pull request, a verdict is refused: Gitea would publish
+the draft with it. Finish the draft with `gea pr review submit`.
 
 Add inline comments with --line PATH:LINE=TEXT, or --old-line for a removed line, from a
 JSON file with --comments-file, or by writing them on the diff with --in-editor. With

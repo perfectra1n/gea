@@ -11,6 +11,11 @@
 //! **pending** review — a draft only its author sees, finished later with `gea pr review submit`
 //! — is held to the same rule (measured on 28.4).
 //!
+//! **A verdict never publishes a draft.** Gitea folds any review that is not pending into the
+//! author's pending review, if there is one, and publishes it with that verdict and the new body
+//! (`SubmitReview`, 28.4). A draft started in the browser or with `--pending` would go out
+//! unfinished, so a verdict is refused while one exists, naming it and `gea pr review submit`.
+//!
 //! # Inline comments
 //!
 //! Four sources, one shape ([`LineComment`]):
@@ -253,7 +258,16 @@ async fn send(
         None => pinned,
     };
     let comments = check_paths(api, found, rt.host(), &comments).await?;
+    // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
+    // and again after it closes: a draft started in the browser meanwhile is folded in as well.
+    let publishes = event != ReviewStateType::Pending;
+    if publishes {
+        refuse_over_drafts(api, found, rt.host(), &event).await?;
+    }
     let body = body(rt, args, &event, comments.is_empty())?;
+    if publishes && args.body.editor {
+        refuse_over_drafts(api, found, rt.host(), &event).await?;
+    }
 
     let options = CreatePullReviewOptions {
         body: Some(body),
@@ -281,6 +295,43 @@ async fn send(
     };
     support::note(rt.term(), &note);
     Ok(())
+}
+
+/// Refuse a review that is not pending while I have a pending one on the pull request.
+///
+/// Gitea's `SubmitReview` (28.4) looks for the author's pending review first and, finding one,
+/// publishes it with the new verdict, its body replaced by the new one: a draft started in the
+/// browser, or with `--pending`, would go out unfinished under an approval that never saw it.
+async fn refuse_over_drafts(
+    api: &Api,
+    found: &common::Found,
+    host: &HostKey,
+    event: &ReviewStateType,
+) -> Result<()> {
+    let (_, drafts) = super::lifecycle::my_drafts(api, found).await?;
+    let Some(first) = drafts.first() else { return Ok(()) };
+    let n = found.pr.number;
+    let named: Vec<String> = drafts
+        .iter()
+        .map(|d| {
+            let s = if d.comments_count == 1 { "" } else { "s" };
+            format!("pending review {} ({} inline comment{s})", d.id, d.comments_count)
+        })
+        .collect();
+    let flag = match event {
+        ReviewStateType::Approved => "--approve",
+        ReviewStateType::RequestChanges => "--request-changes",
+        _ => "--comment",
+    };
+    let submit = found.command(host, &format!("pr review submit {n} --review {} {flag}", first.id));
+    let delete = found.command(host, &format!("pr review delete {n} --review {}", first.id));
+    Err(usage(format!(
+        "you have {} on #{n}, and Gitea would publish it as this {} review, its body replaced; \
+         nothing was sent",
+        named.join(" and "),
+        event.as_str()
+    ))
+    .with_hint(format!("finish the draft with `{submit}`, or discard it with `{delete}`")))
 }
 
 /// The review's body: given, asked for, or empty where Gitea allows that.
@@ -589,11 +640,23 @@ mod tests {
     const REVIEW: &str = r#"{"id":10,"state":"PENDING","body":"","user":{"login":"me"}}"#;
 
     fn fake() -> Arc<gitea_core::http::FakeTransport> {
+        fake_with("[]")
+    }
+
+    /// [`fake`], whose pull request has the reviews `reviews`, read by `me`.
+    fn fake_with(reviews: &str) -> Arc<gitea_core::http::FakeTransport> {
         let fake = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/42",
             Canned::json(200, PR),
+        );
+        let fake = testing::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/42/reviews",
+            testing::one_page(reviews),
         );
         let fake =
             testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/42/files", testing::one_page(FILES));
@@ -650,6 +713,46 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("--body"), "{e}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// My draft: pending, written by me (`Me`, as Gitea may spell it), with a body and two
+    /// inline comments; and someone else's, which an admin can see.
+    const MY_DRAFT: &str = r#"[{"id":7,"state":"PENDING","body":"half-written","comments_count":2,"user":{"login":"Me"}},
+                           {"id":8,"state":"PENDING","user":{"login":"someone"}}]"#;
+
+    /// Bug this prevents — read from Gitea 28.4's `SubmitReview`: any review that is not pending
+    /// finds the author's pending review (`GetCurrentReview`) and publishes it with this verdict,
+    /// replacing its body. So `gea pr review -a` with a draft started in the browser approved,
+    /// and published, comments nobody had finished writing. Refused, naming the draft and the
+    /// command that finishes it; nothing is sent.
+    #[test]
+    fn a_verdict_over_my_pending_draft_is_refused_naming_it() {
+        for verdict in [
+            &["-a"][..],
+            &["-c", "-b", "x"][..],
+            &["-r", "-b", "x"][..],
+            &["--line", "README.md:1=x"][..],
+        ] {
+            let fake = fake_with(MY_DRAFT);
+            let mut argv = vec!["pr", "review", "42", "-R", "o/r"];
+            argv.extend_from_slice(verdict);
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{verdict:?}: {e}");
+            let said = format!("{e} {:?}", e.ctx.hint);
+            assert!(said.contains("pending review 7"), "{said}");
+            assert!(said.contains("2 inline comments"), "{said}");
+            assert!(said.contains("pr review submit 42"), "{said}");
+            assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        }
+        // Someone else's draft is theirs: Gitea's lookup is by author, so it is not touched.
+        let fake = fake_with(r#"[{"id":8,"state":"PENDING","user":{"login":"someone"}}]"#);
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["event"], "APPROVED");
     }
 
     /// Bug this prevents: `pr review --in-editor -b "looks good"` with no comment written and no

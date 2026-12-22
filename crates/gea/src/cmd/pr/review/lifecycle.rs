@@ -198,19 +198,7 @@ pub(crate) async fn my_pending(
     found: &common::Found,
     host: &HostKey,
 ) -> Result<PullReview> {
-    let query = gitea_client::query::RepoListPullReviewsQuery::default();
-    let (owner, name) = (&found.slug.owner, &found.slug.name);
-    let (me, reviews) = futures::try_join!(
-        crate::args::user::me(api),
-        api.repo().list_pull_reviews(owner, name, found.index(), &query).try_collect::<Vec<_>>(),
-    )?;
-    let mut mine: Vec<PullReview> = reviews
-        .into_iter()
-        .filter(|r| {
-            r.state == ReviewStateType::Pending
-                && r.user.as_ref().is_some_and(|u| u.login.eq_ignore_ascii_case(&me))
-        })
-        .collect();
+    let (me, mut mine) = my_drafts(api, found).await?;
     match mine.len() {
         // The id is one word, as a headline shows it plainly; the hint says whose and where.
         0 => Err(support::not_found(Resource::Review, "pending", &found.slug).with_hint(format!(
@@ -230,6 +218,30 @@ pub(crate) async fn my_pending(
             )))
         }
     }
+}
+
+/// The authenticated user's login, and their pending reviews on this pull request: the drafts
+/// Gitea's `GetCurrentReview` finds, which any review they write next is folded into.
+pub(crate) async fn my_drafts(
+    api: &Api,
+    found: &common::Found,
+) -> Result<(String, Vec<PullReview>)> {
+    let query = gitea_client::query::RepoListPullReviewsQuery::default();
+    let (owner, name) = (&found.slug.owner, &found.slug.name);
+    let (me, reviews) = futures::try_join!(
+        crate::args::user::me(api),
+        api.repo().list_pull_reviews(owner, name, found.index(), &query).try_collect::<Vec<_>>(),
+    )?;
+    let mine = reviews
+        .into_iter()
+        .filter(|r| r.state == ReviewStateType::Pending && is_by(r, &me))
+        .collect();
+    Ok((me, mine))
+}
+
+/// Whether `review` was written by `login` (Gitea compares logins without case).
+pub(crate) fn is_by(review: &PullReview, login: &str) -> bool {
+    review.user.as_ref().is_some_and(|u| u.login.eq_ignore_ascii_case(login))
 }
 
 pub async fn run_delete(rt: &Runtime, globals: &GlobalOpts, args: &DeleteArgs) -> Result<()> {
