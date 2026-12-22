@@ -107,10 +107,14 @@ fn credentials(raw: &str, how: Sureness) -> bool {
         }
         // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
         // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
-        let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-        // `localhost` is a host whatever follows it: a branch named so is still named in the
-        // OWNER/REPO:BRANCH form, where `--head` takes it.
-        if real_host(authority, rest.contains('/')) || authority == "localhost" {
+        // The authority ends at a `/`, `?` or `#`, as a URL's does; the path is what a `/`
+        // starts.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let after = &rest[authority.len()..];
+        let path = after.strip_prefix('/').map_or("", |p| p.split(['?', '#']).next().unwrap_or(p));
+        // `localhost` (any case) is a host whatever follows it: a branch named so is still
+        // named in the OWNER/REPO:BRANCH form, where `--head` takes it.
+        if real_host(authority, !after.is_empty()) || authority.eq_ignore_ascii_case("localhost") {
             return true;
         }
         // Or, carried, a one-word host (`gitea`) before an OWNER/NAME path, which is how a
@@ -730,6 +734,16 @@ mod tests {
             assert!(carries_credentials(core), "{address}");
             assert!(!echoed(address).contains(":pw@"), "{address}");
             assert!(!masked(address).contains(":pw@"), "{address}");
+        }
+        // The host ends at a `?` or `#` as at a `/`, and `localhost` is any case.
+        for address in [
+            "ada:pw@LOCALHOST",
+            "ada:pw@Localhost/o/r",
+            "ada:pw@localhost#x",
+            "ada:pw@forge.test?ref=main",
+            "ada:pw@forge.test#readme",
+        ] {
+            assert!(surely_carries_credentials(address), "{address}");
         }
     }
 
