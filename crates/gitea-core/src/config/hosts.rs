@@ -554,6 +554,10 @@ struct HostsFile {
     active: Option<HostKey>,
     #[serde(default)]
     hosts: Vec<HostEntry>,
+    /// Keys this build does not know, written by a newer gea, kept so a save does not drop
+    /// them, as a host's and a login's are.
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 /// What [`Hosts::save`] writes: [`HostsFile`] without the hosts adopted for one run.
@@ -561,6 +565,9 @@ struct HostsFile {
 struct SavedHosts<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     active: Option<&'a HostKey>,
+    /// Before `hosts`, so its plain values come before the `[[hosts]]` tables, as TOML needs.
+    #[serde(flatten)]
+    extra: &'a toml::Table,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<&'a HostEntry>,
 }
@@ -799,6 +806,7 @@ impl Hosts {
         // is for this run alone.
         let saved = SavedHosts {
             active: self.data.active.as_ref(),
+            extra: &self.data.extra,
             hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
         };
         let text = toml::to_string_pretty(&saved)
@@ -2713,6 +2721,20 @@ kind = "pat"
         let saved = save_text(&mut h);
         assert!(saved.contains("future_host = 7"), "{saved}");
         assert!(saved.contains("future_login = \"x\""), "{saved}");
+    }
+
+    /// Bug this prevents: a newer gea's keys at the top of `hosts.toml` vanishing the first time
+    /// this one saves: a host's and a login's were kept already.
+    #[test]
+    fn an_unknown_top_level_key_survives_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = load_text(&dir, &format!("future_top = \"kept\"\n{V026}"));
+        let key = HostKey::parse("git.example.org").unwrap();
+        h.set_active(&key).unwrap();
+        let saved = save_text(&mut h);
+        assert!(saved.contains("future_top = \"kept\""), "{saved}");
+        let reread = Hosts::load_at(h.path()).unwrap();
+        assert!(reread.get(&key).is_some());
     }
 
     /// Bug this prevents: `auth login` against a known host wiping the CA it was told to trust.
