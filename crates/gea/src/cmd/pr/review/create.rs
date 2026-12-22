@@ -350,15 +350,14 @@ async fn send(
         // draft changed meanwhile, in the browser or by another run, would be overwritten with
         // what was read before.
         let now = drafted(api, found, rt.host(), &event, login, (args, comments.len())).await?;
-        // Without a login, only the draft this review would be folded into is compared, when
-        // one is in view: the others are someone else's, as an admin sees them.
-        let shape = |d: &[PullReview]| -> Vec<(ReviewId, String, i64, String)> {
-            let compared = if me.is_some() || d.len() == 1 { d } else { &[] };
-            compared
-                .iter()
-                .map(|d| (d.id, d.body.clone(), d.comments_count, d.commit_id.clone()))
-                .collect()
-        };
+        // Compared by id, whatever order they are listed in: the same drafts, each unchanged.
+        // Without a login every one in view may be the caller's, so every one is compared.
+        let shape =
+            |d: &[PullReview]| -> std::collections::BTreeMap<ReviewId, (String, i64, String)> {
+                d.iter()
+                    .map(|d| (d.id, (d.body.clone(), d.comments_count, d.commit_id.clone())))
+                    .collect()
+            };
         if shape(&now) != shape(&drafts) {
             return Err(usage(format!(
                 "your pending review on #{} changed while this review was being written; \
@@ -1537,6 +1536,38 @@ mod tests {
         assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls/42.diff").is_empty());
     }
 
+    /// Without a login every draft in view may be the caller's, so each is compared, by id:
+    /// listed in another order is no change, and a change to any of them refuses the review.
+    #[test]
+    fn with_no_login_drafts_are_compared_by_id() {
+        let two = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}},{"id":8,"state":"PENDING","body":"b","user":{"login":"other"}}]"#;
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "-b",
+            "mine",
+            "--line",
+            "README.md:1=x",
+        ];
+        // The same drafts listed in another order: nothing changed.
+        let swapped = r#"[{"id":8,"state":"PENDING","body":"b","user":{"login":"other"}},{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}}]"#;
+        let fake = fake_listing(two, swapped, no_read_user(), "abc");
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["body"], "mine");
+
+        // Bug this prevents: with two in view, a change to either went unseen, though either
+        // may be the caller's draft (whose is whose cannot be told without a login).
+        let changed = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}},{"id":8,"state":"PENDING","body":"b, edited","user":{"login":"other"}}]"#;
+        let fake = fake_listing(two, changed, no_read_user(), "abc");
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
     /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
     /// `git/refs/pull/42/head`, and that stopped the review. It is taken as no ref.
     #[test]
@@ -1596,38 +1627,6 @@ mod tests {
         testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
         assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
         assert_eq!(sent(&fake)["body"], "b");
-    }
-
-    /// Bug this prevents: without a login, a change to any draft in view (someone else's, as
-    /// an admin sees) refused the review. Only the one draft it would be folded into, when one
-    /// is in view, is compared.
-    #[test]
-    fn with_no_login_changes_to_other_drafts_are_ignored() {
-        let two = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}},{"id":8,"state":"PENDING","body":"b","user":{"login":"other"}}]"#;
-        let changed = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}},{"id":8,"state":"PENDING","body":"b, edited","user":{"login":"other"}}]"#;
-        let fake = fake_listing(two, changed, no_read_user(), "abc");
-        let argv = [
-            "pr",
-            "review",
-            "42",
-            "-R",
-            "o/r",
-            "--pending",
-            "-b",
-            "mine",
-            "--line",
-            "README.md:1=x",
-        ];
-        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
-        assert_eq!(sent(&fake)["body"], "mine");
-
-        // The one draft in view changing is still refused.
-        let one = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}}]"#;
-        let one_changed =
-            r#"[{"id":7,"state":"PENDING","body":"a, edited","user":{"login":"someone"}}]"#;
-        let fake = fake_listing(one, one_changed, no_read_user(), "abc");
-        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
-        assert!(e.to_string().contains("changed"), "{e}");
     }
 
     /// Bug this prevents: the draft's body given back with a trailing newline (an editor saved
