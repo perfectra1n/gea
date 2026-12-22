@@ -365,6 +365,9 @@ async fn send(
         false => e,
     })?;
 
+    if event == ReviewStateType::Approved && review.stale {
+        stale_note(api, found, &review).await;
+    }
     if emit.machine() {
         return emit.json(&review);
     }
@@ -378,6 +381,50 @@ async fn send(
     };
     support::note(rt.term(), &note);
     Ok(())
+}
+
+/// Say that `review`, an approval Gitea filed as stale (pinned with `--commit` to a commit
+/// older than the head), may not count: Gitea 28.4 leaves a stale approval out of the required
+/// approvals only when the base branch's protection sets `ignore_stale_approvals`. Read from the
+/// branch's effective protection when it can be; said either way.
+async fn stale_note(api: &Api, found: &common::Found, review: &PullReview) {
+    let n = found.pr.number;
+    let base = found.pr.base.as_ref().map(|b| b.r#ref.clone()).unwrap_or_default();
+    let (o, r) = (&found.slug.owner, &found.slug.name);
+    let lead = format!(
+        "review {} is a stale approval: it is on {}, not #{n}'s head",
+        review.id,
+        review.commit_id.chars().take(7).collect::<String>()
+    );
+    let counts = match api.repo().get_branch(o, r, &base).await {
+        Ok(branch) if !branch.protected => {
+            format!("{base} is not protected, so no approvals are required of it")
+        }
+        Ok(branch) => {
+            let rule = branch.effective_branch_protection_name;
+            match api.repo().get_branch_protection(o, r, &rule).await {
+                Ok(p) if p.ignore_stale_approvals => format!(
+                    "{base}'s protection ({rule}) sets ignore_stale_approvals, so it does not \
+                     count toward the required approvals"
+                ),
+                Ok(_) => format!(
+                    "{base}'s protection ({rule}) leaves ignore_stale_approvals off, so it \
+                     counts toward the required approvals"
+                ),
+                Err(_) => unreadable(&base),
+            }
+        }
+        Err(_) => unreadable(&base),
+    };
+    support::aside(&defang_line(&format!("{lead}; {counts}")));
+}
+
+/// [`stale_note`]'s ending when the protection cannot be read.
+fn unreadable(base: &str) -> String {
+    format!(
+        "whether it counts toward the required approvals is {base}'s protection's \
+         ignore_stale_approvals, which could not be read"
+    )
 }
 
 /// What a draft lends this review's body.
@@ -1293,6 +1340,81 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("pending review 7"), "{e}");
+    }
+
+    /// Bug this prevents: an approval pinned with `--commit` to an older commit went in stale
+    /// without a word, though whether a stale approval counts toward the required approvals is
+    /// the base branch's protection's `ignore_stale_approvals`. A note says so, read from it.
+    #[test]
+    fn a_stale_approval_says_whether_it_counts() {
+        for (ignore, says) in [(true, "does not count"), (false, "counts")] {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls/42",
+                Canned::json(200, PR),
+            );
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/git/refs/pull/42/head",
+                pull_ref("abc"),
+            );
+            let fake =
+                testing::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/pulls/42/reviews",
+                testing::one_page("[]"),
+            );
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/commits/abc1234",
+                Canned::json(200, r#"{"sha":"abc1234000000000000000000000000000000000"}"#),
+            );
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/git/commits/abc1234",
+                Canned::json(200, r#"{"sha":"abc1234000000000000000000000000000000000"}"#),
+            );
+            let fake = testing::on(
+                fake,
+                "POST",
+                "/api/v1/repos/o/r/pulls/42/reviews",
+                Canned::json(
+                    200,
+                    r#"{"id":10,"state":"APPROVED","stale":true,"user":{"login":"me"}}"#,
+                ),
+            );
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/branches/main",
+                Canned::json(
+                    200,
+                    r#"{"name":"main","protected":true,"effective_branch_protection_name":"main"}"#,
+                ),
+            );
+            let fake = Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/branch_protections/main",
+                Canned::json(
+                    200,
+                    format!(r#"{{"rule_name":"main","ignore_stale_approvals":{ignore}}}"#),
+                ),
+            ));
+            let said = testing::asides(|| {
+                let argv = ["pr", "review", "42", "-R", "o/r", "-a", "--commit", "abc1234"];
+                testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+            });
+            let note =
+                said.iter().find(|s| s.contains("stale")).unwrap_or_else(|| panic!("{said:?}"));
+            assert!(note.contains(says) && note.contains("ignore_stale_approvals"), "{note}");
+        }
     }
 
     /// Bug this prevents: with `refs/pull/42/head` unreadable, the review was pinned to the
