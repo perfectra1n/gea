@@ -394,7 +394,8 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         ));
     }
 
-    let existing = support::resolve::milestone(&cx.api, cx.repo()?, &a.target.title).await?;
+    let existing =
+        support::resolve::milestone_exactly(&cx.api, cx.repo()?, &a.target.title).await?;
     // A title another milestone has exactly would make a second one, as create refuses to.
     if let Some(title) = new_title
         && let Some(other) =
@@ -508,11 +509,12 @@ fn answer_lost(e: &gitea_core::Error) -> bool {
     )
 }
 
-/// Every milestone named, looked up by title before any is changed.
+/// Every milestone named, looked up by its exact title before any is changed: a verb that
+/// changes or deletes one does not take `V2` for `v2`.
 async fn titled(cx: &Cx, title: &str) -> Result<Plan<Milestone>> {
     Plan::resolve(
         &[title],
-        async |title: &&str| support::resolve::milestone(&cx.api, cx.repo()?, title).await,
+        async |title: &&str| support::resolve::milestone_exactly(&cx.api, cx.repo()?, title).await,
         |milestone| milestone.id,
     )
     .await
@@ -929,6 +931,62 @@ mod tests {
         let deletes = fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/milestones/7");
         assert_eq!(deletes.len(), 1);
         assert_eq!(text(&buf), "");
+    }
+
+    /// Bug this prevents: `milestone delete v2 --yes` run a second time deleting `V2`, which a
+    /// case-blind lookup found. Every verb that changes or deletes a milestone wants the title
+    /// exactly, and points at the one differing only in case.
+    #[tokio::test]
+    async fn a_title_differing_only_in_case_is_refused_by_the_verbs_that_change_one() {
+        for verb in ["delete", "close", "edit"] {
+            let fake = Arc::new(
+                FakeTransport::new()
+                    .on(
+                        method!("GET"),
+                        "/api/v1/settings/api",
+                        Canned::json(200, r#"{"max_response_items":50}"#),
+                    )
+                    .on_sequence(
+                        method!("GET"),
+                        "/api/v1/repos/perf3ct/gea/milestones",
+                        Vec::from([
+                            Canned::json(200, r#"[{"id":7,"title":"V2","state":"open"}]"#),
+                            Canned::json(200, "[]"),
+                        ]),
+                    ),
+            );
+            let buf = Buffer::default();
+            let globals = GlobalOpts::default();
+            let mut cx = cx(
+                fake.clone(),
+                &buf,
+                &globals,
+                Term::piped(),
+                gitea_client::fields::FIELDS_MILESTONE,
+            );
+            let title = TitleArgs { title: "v2".to_owned() };
+            let e = match verb {
+                "delete" => delete(&mut cx, &delete_args("v2")).await,
+                "close" => set_state(&mut cx, &title, OpenClosed::Closed).await,
+                _ => {
+                    let a = EditArgs {
+                        target: title,
+                        new_title: None,
+                        deadline: None,
+                        description: Some("x".to_owned()),
+                        state: None,
+                    };
+                    edit(&mut cx, &a).await
+                }
+            }
+            .unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{verb}");
+            assert!(e.to_string().contains(r#"did you mean "V2"?"#), "{verb}: {e}");
+            assert!(
+                fake.calls().iter().all(|c| c.method.as_str() == "GET"),
+                "{verb}: nothing is changed"
+            );
+        }
     }
 
     #[tokio::test]

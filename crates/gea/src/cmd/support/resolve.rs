@@ -496,6 +496,30 @@ pub async fn milestone(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milest
     })
 }
 
+/// [`milestone`], for a verb that changes or deletes it (`edit`, `close`, `reopen`, `delete`):
+/// the title must match exactly, case included. `milestone delete v2 --yes` run a second time
+/// must not find `V2`, which a case-blind match would, and delete it. A title that matches only
+/// ignoring case is refused, naming the milestone it would have been.
+pub async fn milestone_exactly(api: &Api, slug: &RepoSlug, title: &str) -> Result<Milestone> {
+    let all = milestones(api, slug).await?;
+    let miss = match pick(&all, title, milestone_title, Matching::Exact) {
+        Ok(hit) => return Ok(hit.clone()),
+        Err(miss) => miss,
+    };
+    let near: Vec<String> = all
+        .iter()
+        .filter(|m| same_name_ci(title, &m.title))
+        .map(|m| format!("{:?}", crate::output::table::defang_prose_line(&m.title)))
+        .collect();
+    if matches!(miss, Miss::None { .. }) && !near.is_empty() {
+        return Err(usage(format!(
+            "{slug} has no milestone titled exactly {title:?}; did you mean {}?",
+            near.join(" or ")
+        )));
+    }
+    Err(miss.into_error(MILESTONE, title, slug, &milestones_route(slug), |m| m.id.to_string()))
+}
+
 /// The milestone titled exactly `title`, case included, or `None` when there is none: whether a
 /// title is taken, for `milestone create`. A title differing only in case is another milestone,
 /// so creating `beta` beside `Beta` is not refused, and `--update-existing` never changes `Beta`.
