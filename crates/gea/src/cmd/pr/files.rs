@@ -18,7 +18,6 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Cell;
 use crate::output::table::Table;
-use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -103,13 +102,30 @@ fn display_path(file: &ChangedFile) -> String {
     if file.previous_filename.is_empty() || file.previous_filename == file.filename {
         file.filename.clone()
     } else {
-        format!("{} => {}", file.previous_filename, defang_line(&file.filename))
+        // raw on purpose: the caller defangs the whole path, or not under --allow-escape-sequences
+        format!("{} => {}", file.previous_filename, file.filename)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `pr files --allow-escape-sequences` defanging the new name of a
+    /// renamed file anyway, so the flag gave raw bytes for one half of `old => new` only.
+    #[test]
+    fn a_renamed_files_names_are_raw_under_allow_escape_sequences() {
+        let file: ChangedFile = serde_json::from_value(serde_json::json!({
+            "filename": "new\u{1b}]0;x\u{7}",
+            "previous_filename": "old\u{1b}]0;y\u{7}",
+            "status": "renamed",
+        }))
+        .expect("a changed file");
+        let raw = table(std::slice::from_ref(&file), &Term::tty(80), true);
+        assert!(raw.contains("old\x1b]0;y\x07 => new\x1b]0;x\x07"), "{raw:?}");
+        let safe = table(std::slice::from_ref(&file), &Term::tty(80), false);
+        assert!(safe.contains("old^[]0;y^G => new^[]0;x^G"), "{safe:?}");
+    }
 
     /// **Security.** Bug this prevents: a file name holding a newline forging a row of its own
     /// (a file the pull request does not touch) in the table a reviewer reads.
