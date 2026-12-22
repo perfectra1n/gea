@@ -509,6 +509,8 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
     let mut unread: Vec<String> = Vec::new();
     // Up: each parent read in turn, for its own parent.
     let mut lineage: Vec<(RepoSlug, i64)> = Vec::new();
+    // Whether `slug` is a fork, as its own read says: its parent may be out of sight.
+    let mut is_fork = false;
     let mut next = Some(slug.clone());
     while let Some(repo) = next.take() {
         if lineage.len() > NETWORK_DEPTH {
@@ -517,6 +519,9 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
         }
         match api.repo().get(&repo.owner, &repo.name).await {
             Ok(read) => {
+                if lineage.is_empty() {
+                    is_fork = read.fork || read.parent.is_some();
+                }
                 next = read.parent.and_then(|p| p.full_name.parse::<RepoSlug>().ok());
                 lineage.push((repo, read.forks_count));
             }
@@ -527,7 +532,6 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
             }
         }
     }
-    let is_fork = lineage.len() > 1;
     // Where to look: the parents, then the forks of each repository of the lineage.
     let parents: Vec<RepoSlug> = lineage.iter().skip(1).map(|(s, _)| s.clone()).collect();
     let mut places: Vec<RepoSlug> = parents.clone();
@@ -1516,6 +1520,39 @@ mod tests {
         assert_eq!((why, elsewhere.note.clone()), (None, None));
         let debug = elsewhere.debug_note.expect("for --debug");
         assert!(debug.contains("the 500 forks of o/r"), "{debug}");
+    }
+
+    /// A fork whose parent is out of sight is still a fork: forks of it too many to read are a
+    /// note, not the `--debug` one a repository that is no fork gets.
+    #[test]
+    fn a_fork_with_its_parent_out_of_sight_is_still_a_fork() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let many: Vec<String> = (0..=NETWORK_REPOS)
+            .map(|i| format!(r#"{{"full_name":"f{i}/r","forks_count":0}}"#))
+            .collect();
+        let fork =
+            r#"{"full_name":"o/r","fork":true,"forks_count":40,"parent":{"full_name":"up/r"}}"#;
+        let fake = closable_fake(Some("abc"), None, fork);
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/up/r",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/forks",
+            testing::one_page(&format!("[{}]", many.join(","))),
+        );
+        let (why, elsewhere) = kept_b9_all(fake);
+        let elsewhere = elsewhere.expect("read");
+        assert_eq!(why, None);
+        assert!(elsewhere.note.is_some_and(|n| n.contains("the 40 forks of o/r")));
+        assert_eq!(elsewhere.debug_note, None);
     }
 
     /// Bug this prevents: a branch kept for ever because the token cannot read the parent of the
