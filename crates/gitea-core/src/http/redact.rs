@@ -478,7 +478,71 @@ pub fn url(u: &str) -> Cow<'_, str> {
     {
         spans.push(span);
     }
+    spans.extend(encoded_userinfo_spans(u));
     masked(u, spans)
+}
+
+/// The userinfo of every URL written percent-encoded in `value`, as it is when a name that is a
+/// URL is one segment of a request's path (`/repos/o/https%3A%2F%2Fme%3Apw%40h%2Fr`) or the
+/// value of a query parameter.
+///
+/// Each is read decoded, by rule 2 like any other, within the stretch up to the next `/`, `?` or
+/// `#` that is not encoded (and in a query the next `&`). A URL whose own `/` were left as they
+/// are is split at them, so the stretch after an encoded `%3A//` is that URL's authority.
+fn encoded_userinfo_spans(value: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    if !value.contains('%') {
+        return spans;
+    }
+    let query = value.find('?').unwrap_or(value.len());
+    let mut start = 0;
+    let mut at = 0;
+    // An `&` ends a stretch only in the query: in a path it is the path's own character.
+    let ends = |c: char| {
+        let here = at;
+        at += c.len_utf8();
+        matches!(c, '/' | '?' | '#') || (c == '&' && here > query)
+    };
+    for part in value.split_inclusive(ends) {
+        let end = start + part.len();
+        let opened = value[..start].strip_suffix("//").is_some_and(|before| {
+            before.as_bytes().last_chunk::<3>().is_some_and(|b| b.eq_ignore_ascii_case(b"%3A"))
+        });
+        let stretch = part.trim_end_matches(['/', '?', '&', '#']);
+        let (text, from) = decoded(stretch);
+        let authority = if opened { Some(0) } else { text.find("://").map(|i| i + 3) };
+        if let Some(a) = authority
+            && let Some(at) = text[a..].rfind('@').map(|i| a + i)
+            && at > a
+            && let (Some(first), Some(last)) = (from.get(a), from.get(at))
+        {
+            spans.push(start + first..start + last);
+        }
+        start = end;
+    }
+    spans
+}
+
+/// `s` percent-decoded, and where in `s` each byte of that came from. Only ASCII is decoded;
+/// anything else stays one byte, so the text stays UTF-8 whatever is encoded in it.
+fn decoded(s: &str) -> (String, Vec<usize>) {
+    let bytes = s.as_bytes();
+    let (mut out, mut from) = (Vec::with_capacity(s.len()), Vec::with_capacity(s.len()));
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+        let (byte, len) = match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                let byte = u8::try_from(hi * 16 + lo).unwrap_or(b'x');
+                (if byte.is_ascii() { byte } else { b'x' }, 3)
+            }
+            (byte, ..) => (byte, 1),
+        };
+        out.push(byte);
+        from.push(i);
+        i += len;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), from)
 }
 
 /// `u` with each of `spans` replaced by [`MASK`], spans that overlap or abut written as one.
@@ -1039,6 +1103,66 @@ mod tests {
             (" o/r ", " o/r "),
         ] {
             assert_eq!(typed(value), kept, "{value:?}");
+        }
+    }
+
+    /// Bug this prevents: a URL given as a name and so percent-encoded in a request's path or
+    /// query printed with its password: `--debug`, the request line and a connection failure's
+    /// cause all quote the path.
+    #[test]
+    fn a_url_percent_encoded_in_a_path_or_query_loses_its_userinfo() {
+        for (value, want) in [
+            (
+                "/api/v1/repos/o/https%3A%2F%2Fme%3As3cret%40h.test%2Fr",
+                "/api/v1/repos/o/https%3A%2F%2F<redacted>%40h.test%2Fr",
+            ),
+            (
+                "/repos/o/https%3A//me%3As3cret%40h.test/r",
+                "/repos/o/https%3A//<redacted>%40h.test/r",
+            ),
+            (
+                "/x?next=https%3A%2F%2Fme%3As3cret%40h&y=1",
+                "/x?next=https%3A%2F%2F<redacted>%40h&y=1",
+            ),
+            ("/repos/o/a%2Fb%40c", "/repos/o/a%2Fb%40c"),
+            ("/repos/o/%E6%97%A5%2F%2Fx", "/repos/o/%E6%97%A5%2F%2Fx"),
+        ] {
+            assert_eq!(url(value), want, "{value}");
+        }
+    }
+
+    /// Bug this prevents: a crash on a path with a character of several bytes next to what the
+    /// masking looks for, as in `gea api 'repos/o/r/contents/日本a//b%20c'`. Everything here
+    /// cuts strings at places it found, so every mix of what it looks for with what is several
+    /// bytes wide is tried.
+    #[test]
+    fn no_masking_function_panics_on_any_text() {
+        const PARTS: [&str; 16] = [
+            "日", "é", "🦀", "a", "%", "%3A", "%2F", "%e6", "//", "/", "@", ":", "https://", "?",
+            "token=", " ",
+        ];
+        let try_all = |s: &str| {
+            let cx = BodyContext::for_request("https://h.example/");
+            let _ = (url(s), typed(s), userinfo(s), urls_in_text(s), text(s, &["é"]));
+            let _ = (without_sensitive_params(s), without_credential_params(s), authority(s));
+            let _ = (body_value(cx, "clone_url", s), body_value(cx, s, s));
+            let _ = (foreign_url_path_masked(Some("h.example"), s), percent_decoded(s));
+            let _ = (header_value("set-cookie", s), header_value("authorization", s));
+            let _ = (is_actions_secret_route(s), is_single_url(s), is_sensitive_query(s));
+        };
+        try_all("repos/o/r/contents/日本a//b%20c");
+        let n = PARTS.len();
+        for i in 0..n.pow(4) {
+            let part = |power: u32| PARTS[i / n.pow(power) % n];
+            try_all(&[part(0), part(1), part(2), part(3)].concat());
+        }
+        let mut state = 1u32;
+        for _ in 0..20_000 {
+            let mut next = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                PARTS[(state >> 24) as usize % n]
+            };
+            try_all(&(0..12).map(|_| next()).collect::<String>());
         }
     }
 

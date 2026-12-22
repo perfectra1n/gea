@@ -777,10 +777,12 @@ fn oauth_reason(error: &str, description: &Option<String>) -> String {
 }
 
 fn request_line(ctx: &RequestCtx) -> Option<String> {
-    let path = ctx.path.as_deref()?;
+    // Masked here, where it is printed: a URL named as one segment of the path carries its
+    // credentials percent-encoded.
+    let path = crate::http::redact::url(ctx.path.as_deref()?);
     Some(match &ctx.method {
         Some(m) => format!("{m} {path}"),
-        None => path.to_owned(),
+        None => path.into_owned(),
     })
 }
 

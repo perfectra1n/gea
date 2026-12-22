@@ -593,3 +593,25 @@ fn saving_an_instance_beside_one_set_up_for_git_keeps_git_answered() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!said.contains("without the repository's path"), "{said}");
 }
+
+/// Bug this prevents: a URL given as a name (`raw repo get o https://me:pw@h/r`) printed with
+/// its password by `--debug`, the request line and the connection failure's cause, all of which
+/// quote the request's path, where the URL is percent-encoded.
+#[test]
+fn a_url_given_as_a_name_is_masked_wherever_the_request_is_quoted() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:1"),
+        &[host_entry("127.0.0.1:1", "http://127.0.0.1:1", "t")],
+    );
+    for args in [
+        &["raw", "repo", "get", "o", "https://me:s3cret@h.test/r", "--debug", "--no-retry"][..],
+        &["api", "repos/o/https:%2F%2Fme:s3cret@h.test%2Fr", "--debug", "--no-retry"],
+    ] {
+        let out = cmd(dir.path()).args(args).output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("cause:"), "{args:?}: {said}");
+        assert!(!said.contains("s3cret"), "{args:?}: {said}");
+    }
+}

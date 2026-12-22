@@ -24,6 +24,7 @@ use futures::StreamExt;
 use gea_raw::PlannedRequest;
 use gitea_client::meta_types::{self, OpMeta, Produces};
 use gitea_core::error::{Result, usage};
+use gitea_core::http::redact;
 use gitea_core::http::{Accept, Body, Part, Request};
 use gitea_core::types::RepoSlug;
 use serde_json::Value;
@@ -122,7 +123,7 @@ async fn execute(
     fields: Option<&[String]>,
 ) -> Result<()> {
     let req = build_request(plan)?;
-    rt.trace(&format!("{} {}", plan.method(), plan.path_and_query()));
+    rt.trace(&format!("{} {}", plan.method(), redact::url(&plan.path_and_query())));
 
     let triad = Triad::compile(globals, fields.map(<[String]>::to_vec))?;
     let pipeline = triad.pipeline();
