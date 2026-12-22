@@ -955,6 +955,16 @@ fn watch_matches_runs_across_polls_by_identity_not_name() {
     assert_eq!(changes(&now, &later), ["ci.yml (push, v1): queued → failure"]);
 }
 
+/// **Security.** Bug this prevents: a run's status word, which the server sends, printed raw
+/// in `ci watch`'s transition line, so a crafted one could drive the terminal. It is defanged
+/// where the observation is made, as `pr checks --watch`'s is.
+#[test]
+fn watch_defangs_a_run_outcome() {
+    let hostile = run(1, "ci.yml", "completed", "fail\x1b]0;x\x07");
+    let now = states(&[&hostile]);
+    assert_eq!(now[0].outcome, "fail^[]0;x^G");
+}
+
 /// A run that appears after a few empty polls is followed like any other.
 #[tokio::test]
 async fn watch_follows_a_run_that_appears_late() {
