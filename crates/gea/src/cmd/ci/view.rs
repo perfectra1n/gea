@@ -248,9 +248,14 @@ pub(crate) fn render(
         out.push_str(&render_runs(views, term));
     }
     if let Some(cmd) = next {
-        out.push_str(&format!("\nnext: {cmd}\n"));
+        out.push_str(&format!("\nnext: {cmd}{}\n", beside(resolved)));
     }
     out
+}
+
+/// What to print beside a hint about it, after two spaces: [`Resolved::note`], if any.
+pub(crate) fn beside(resolved: &Resolved) -> String {
+    resolved.note.as_ref().map(|note| format!("  ({note})")).unwrap_or_default()
 }
 
 fn render_runs(views: &[RunView<'_>], term: &Term) -> String {

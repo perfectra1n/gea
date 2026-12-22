@@ -32,8 +32,22 @@ fn resolved(selector: Option<&str>) -> Resolved {
         sha: SHA.parse().expect("a whole commit id"),
         label: "PR #2626 (renovate/zip-9.x)".into(),
         selector: selector.map(str::to_owned),
+        note: None,
         host: gitea_core::config::HostKey::parse("git.example.org").expect("a host"),
     }
+}
+
+/// A hint pinned to a commit says so beside it, on the `next:` line, as it is printed: the
+/// command stays pasteable, and the note is outside it.
+#[test]
+fn a_pinned_hint_says_so_beside_it() {
+    let note = "pinned to commit f36d1a7; pushes to the branch are not followed";
+    let r = Resolved { note: Some(note.into()), ..resolved(Some(SHA)) };
+    let out =
+        view::render(&r, &[], &testing::term(), Some(&hint("logs", &r, &GlobalOpts::default())));
+    let next = out.lines().find(|l| l.starts_with("next: ")).expect("a next line");
+    assert_eq!(next, format!("next: gea ci logs {SHA} --host git.example.org  ({note})"));
+    assert!(!out.lines().next().unwrap_or_default().contains("pinned"), "{out}");
 }
 
 /// A run as the API sends one. Built from JSON so the timestamps go through the real

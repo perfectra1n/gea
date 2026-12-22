@@ -150,6 +150,9 @@ pub(crate) struct Resolved {
     /// What to put after `gea ci <verb>` in a hint so it resolves to the same thing: the target
     /// as the user gave it, or `None` for "here", which must stay implicit.
     pub selector: Option<String>,
+    /// What to say beside a hint about it, printed next to the command and never in it: that
+    /// a hint naming a commit for a branch does not follow pushes to it.
+    pub note: Option<String>,
     /// The instance the runs live on, as saved: a follow-up command that carries `-R` always
     /// names it with `--host`, so it reaches this instance wherever it is run.
     pub host: HostKey,
@@ -163,12 +166,13 @@ struct Found {
     sha: CommitSha,
     label: String,
     selector: Option<String>,
+    note: Option<String>,
 }
 
 impl Found {
     fn on(self, host: &HostKey) -> Resolved {
-        let Self { slug, sha, label, selector } = self;
-        Resolved { slug, sha, label, selector, host: host.clone() }
+        let Self { slug, sha, label, selector, note } = self;
+        Resolved { slug, sha, label, selector, note, host: host.clone() }
     }
 }
 
@@ -250,7 +254,7 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
         ),
         None => format!("PR #{}", pr.number),
     };
-    Ok(Found { slug, sha, label, selector })
+    Ok(Found { slug, sha, label, selector, note: None })
 }
 
 /// A branch: its open pull request's head when it has one, else its tip.
@@ -277,17 +281,14 @@ async fn resolve_branch(
     // Looked up as typed; shown as typed too, so a hint pastes back, but masked when it surely
     // holds a password.
     let shown = gitea_core::types::echoed(branch);
-    let mut label = format!("branch {shown}");
-    // A hint pinned to the commit is said to be: it does not follow a push to the branch.
-    let pinned = selector.as_ref().is_some_and(hidden);
-    if pinned {
-        label.push_str(&format!(
-            " (hints pinned to commit {}; pushes to it are not followed)",
-            sha.short()
-        ));
-    }
+    let label = format!("branch {shown}");
+    // A hint pinned to the commit is said to be, beside it: it does not follow a push to the
+    // branch.
+    let note = selector.as_ref().filter(|s| hidden(s)).map(|_| {
+        format!("pinned to commit {}; pushes to the branch are not followed", sha.short())
+    });
     let selector = selector.map(|s| if hidden(&s) { sha.to_string() } else { s });
-    Ok(Found { slug: slug.clone(), label, sha, selector })
+    Ok(Found { slug: slug.clone(), label, sha, selector, note })
 }
 
 /// A commit, expanded to its full SHA.
@@ -325,6 +326,7 @@ async fn resolve_commit(
         label: format!("commit {}", full.short()),
         sha: full,
         selector: Some(given.to_string()),
+        note: None,
     })
 }
 
@@ -340,6 +342,7 @@ async fn resolve_here(git: &dyn GitCtx, api: &Api, slug: &RepoSlug, here: Here) 
             label: format!("commit {} (detached HEAD)", sha.short()),
             sha,
             selector: None,
+            note: None,
         }),
     }
 }
@@ -761,12 +764,13 @@ mod tests {
             .unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert_eq!(r.selector.as_deref(), Some(SHA));
-        // A hint pinned to the commit says so: a push to the branch is not followed.
-        assert!(!r.label.contains("alice:deps@"), "{}", r.label);
+        // A hint pinned to the commit says so, beside the hint: a push to the branch is not
+        // followed. The label names the branch alone.
+        assert!(!r.label.contains("alice:deps@") && !r.label.contains("pinned"), "{}", r.label);
+        let note = r.note.as_deref().unwrap_or_default();
         assert!(
-            r.label.contains("pinned to commit f36d1a7") && r.label.contains("not followed"),
-            "{}",
-            r.label
+            note.contains("pinned to commit f36d1a7") && note.contains("not followed"),
+            "{note}"
         );
 
         // A branch that reads as none is named as typed, and its label says nothing of pins.
@@ -791,6 +795,7 @@ mod tests {
         .unwrap();
         assert_eq!(r.selector.as_deref(), Some("renovate/zip-9.x"));
         assert_eq!(r.label, "branch renovate/zip-9.x");
+        assert_eq!(r.note, None);
     }
 
     #[tokio::test]
