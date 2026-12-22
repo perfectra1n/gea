@@ -467,6 +467,7 @@ fn env_note(entry: &HostEntry) -> Option<String> {
             .iter()
             .find(|v| common::env().get(v).is_some())
             .unwrap_or(&"GITEA_TOKEN");
+        // raw on purpose: a host as the environment names it, not the server's text
         format!(
             "note: {} is not saved; git gets the token in ${var}, and only while it is set",
             entry.name
