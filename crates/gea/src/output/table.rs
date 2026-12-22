@@ -423,16 +423,21 @@ enum Keep {
 /// them (C0 and DEL as `^X`, the rest as `\u{..}`): visible, harmless, and reversible by eye.
 /// `keep` spares the layout characters of a block.
 fn escape(text: &str, keep: Keep) -> String {
-    let dangerous = |c: char, next: Option<char>| match (c, keep) {
+    let dangerous = |prev: Option<char>, c: char, next: Option<char>| match (c, keep) {
         ('\t' | '\n', Keep::Layout | Keep::LayoutAndCr) | ('\r', Keep::LayoutAndCr) => false,
         ('\r', Keep::Layout) => next != Some('\n'),
-        (c, Keep::Layout | Keep::LayoutAndCr | Keep::Nothing) => gitea_core::text::unprintable(c),
+        (c, Keep::Layout | Keep::LayoutAndCr | Keep::Nothing) => {
+            gitea_core::text::unprintable_at(prev, c, next)
+        }
     };
     let mut chars = text.chars().peekable();
     let mut out: Option<String> = None;
     let mut at = 0;
+    let mut prev = None;
     while let Some(c) = chars.next() {
-        if dangerous(c, chars.peek().copied()) {
+        let unsafe_here = dangerous(prev, c, chars.peek().copied());
+        prev = Some(c);
+        if unsafe_here {
             let out = out.get_or_insert_with(|| {
                 let mut s = String::with_capacity(text.len() + 8);
                 s.push_str(&text[..at]);
@@ -478,10 +483,11 @@ pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         let next = rest[c.len_utf8()..].chars().next();
+        let prev = text[..i].chars().next_back();
         let keep = match c {
             '\t' | '\n' => true,
             '\r' => next == Some('\n'),
-            c => !gitea_core::text::unprintable(c),
+            c => !gitea_core::text::unprintable_at(prev, c, next),
         };
         if !keep {
             out.push_str(&text[copied..i]);

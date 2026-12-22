@@ -18,20 +18,71 @@
 /// - a line or paragraph separator (U+2028, U+2029), which a script's line splitting may honour.
 ///
 /// A reversed or disguised name in a command or a confirmation reads as something other than
-/// what it is. Only ZWNJ and ZWJ (U+200C, U+200D) print: they join the letters on either side,
-/// build emoji sequences and are part of how Persian, Hindi and other scripts are spelled, and
-/// they move nothing.
+/// what it is.
+///
+/// ZWNJ and ZWJ (U+200C, U+200D) are unprintable here too, because on their own they disguise
+/// a name as well as any (`main` and a ZWJ reads as `main`). Text decides them in context with
+/// [`unprintable_at`], which lets one print between the characters it joins: emoji sequences,
+/// and the letters of Persian, Hindi and the other joining scripts.
 pub fn unprintable(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{061C}'
-                | '\u{200B}'
-                | '\u{200E}'..='\u{200F}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
         )
+}
+
+/// [`unprintable`] for `c` between `prev` and `next` (`None` at either end of the text).
+///
+/// A ZWJ prints between an emoji (or an emoji's presentation selector or skin-tone modifier)
+/// and an emoji, and a ZWJ or a ZWNJ between two letters of a joining script. Anywhere else,
+/// at either end of the text or beside ASCII, a joiner joins nothing a reader can see, and is
+/// escaped like any other invisible character.
+pub fn unprintable_at(prev: Option<char>, c: char, next: Option<char>) -> bool {
+    let both = |f: fn(char) -> bool| prev.is_some_and(f) && next.is_some_and(f);
+    match c {
+        '\u{200D}' => !(prev.is_some_and(emoji_side) && next.is_some_and(emoji) || both(joining)),
+        '\u{200C}' => !both(joining),
+        c => unprintable(c),
+    }
+}
+
+/// An emoji, approximately: the pictographic blocks emoji sequences are built from.
+fn emoji(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2300}'..='\u{23FF}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2B00}'..='\u{2BFF}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+/// What may stand before a ZWJ in an emoji sequence: an emoji, its presentation selector
+/// (U+FE0F), or a skin-tone modifier (part of the emoji block).
+fn emoji_side(c: char) -> bool {
+    emoji(c) || c == '\u{FE0F}'
+}
+
+/// A letter (or combining sign) of a script whose letters a joiner joins or keeps apart:
+/// Arabic, Syriac, Thaana, N'Ko, the Indic scripts, Myanmar, Khmer and Mongolian.
+fn joining(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0600}'..='\u{061B}'
+            | '\u{061D}'..='\u{07FF}'
+            | '\u{0860}'..='\u{08FF}'
+            | '\u{0900}'..='\u{0DFF}'
+            | '\u{1000}'..='\u{109F}'
+            | '\u{1780}'..='\u{18AF}'
+            | '\u{A8E0}'..='\u{A8FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFE}'
+    )
 }
 
 /// Append `c`, an [`unprintable`] character, as text: C0 and DEL in caret notation (`ESC` as
@@ -52,12 +103,17 @@ pub fn push_escaped(out: &mut String, c: char) {
 
 /// `s` with every [`unprintable`] character [escaped](push_escaped), borrowed when there is none.
 pub fn escape_unprintable(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.chars().any(unprintable) {
+    let chars: Vec<char> = s.chars().collect();
+    let shown = |i: usize| {
+        let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+        !unprintable_at(prev, chars[i], chars.get(i + 1).copied())
+    };
+    if (0..chars.len()).all(shown) {
         return std::borrow::Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        if unprintable(c) { push_escaped(&mut out, c) } else { out.push(c) }
+    for (i, c) in chars.iter().enumerate() {
+        if shown(i) { out.push(*c) } else { push_escaped(&mut out, *c) }
     }
     std::borrow::Cow::Owned(out)
 }
@@ -76,7 +132,7 @@ mod tests {
         ] {
             assert!(unprintable(c), "{c:?}");
         }
-        for c in ['a', 'é', '\u{a0}', '\u{2027}', '\u{202f}', '\u{206a}', '\u{2010}', '\u{200d}'] {
+        for c in ['a', 'é', '\u{a0}', '\u{2027}', '\u{202f}', '\u{206a}', '\u{2010}'] {
             assert!(!unprintable(c), "{c:?}");
         }
         assert_eq!(escape_unprintable("a\u{1b}b\u{7f}\u{202e}c"), "a^[b^?\\u{202e}c");
@@ -93,6 +149,26 @@ mod tests {
         for text in [family, persian] {
             assert_eq!(escape_unprintable(text), text);
         }
+    }
+
+    /// **Security.** Bug this prevents: a joiner used to disguise a name. `main` followed by a
+    /// ZWJ reads as `main`, so a joiner prints only between characters it actually joins: two
+    /// emoji (ZWJ), or two letters of a joining script (ZWNJ or ZWJ). At either end of the text,
+    /// or beside ASCII, it is escaped.
+    #[test]
+    fn a_joiner_prints_only_between_what_it_joins() {
+        assert_eq!(escape_unprintable("main\u{200d}"), "main\\u{200d}");
+        assert_eq!(escape_unprintable("ma\u{200c}in"), "ma\\u{200c}in");
+        assert_eq!(escape_unprintable("\u{200d}\u{1f468}"), "\\u{200d}\u{1f468}");
+        assert_eq!(escape_unprintable("\u{645}\u{200c}"), "\u{645}\\u{200c}");
+        // A joiner between an emoji and a letter joins nothing.
+        assert_eq!(escape_unprintable("\u{1f468}\u{200d}a"), "\u{1f468}\\u{200d}a");
+        // A heart with its emoji presentation selector, then a joiner, is a real sequence.
+        let couple = "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}";
+        assert_eq!(escape_unprintable(couple), couple);
+        // Devanagari uses both: क्‍ष and क्‌ष.
+        let hindi = "\u{915}\u{94d}\u{200d}\u{937} \u{915}\u{94d}\u{200c}\u{937}";
+        assert_eq!(escape_unprintable(hindi), hindi);
     }
 
     /// **Security.** Bug this prevents: an invisible mark changing what a printed name or
