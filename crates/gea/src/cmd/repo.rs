@@ -307,39 +307,58 @@ pub(crate) fn is_checkout_of(
 /// `ssh -G` prints it. `None` when ssh cannot say.
 ///
 /// Asked only as a last resort, for a remote on a host gea does not know whose `owner/name` is
-/// the repository's. `ssh -G` connects to nothing, but evaluates the configuration, a
-/// `Match exec` included, which runs a command: so it runs with no stdin, in batch mode (it
-/// asks nothing), and is given [`SSH_CONFIG_TIMEOUT`] before it is stopped and taken for no
-/// answer.
+/// the repository's, and once per alias for a run: the answer is kept, so several remotes, or
+/// several checks, naming one alias ask once. `ssh -G` connects to nothing, but evaluates the
+/// configuration, a `Match exec` included, which runs a command: so it runs with no stdin, in
+/// batch mode (it asks nothing), and is given [`SSH_CONFIG_TIMEOUT`] before it is killed and
+/// taken for no answer.
 #[cfg(not(test))]
 fn ssh_hostname(alias: &str) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-G", "--", alias])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + SSH_CONFIG_TIMEOUT;
-    let status = loop {
-        match child.try_wait().ok()? {
-            Some(status) => break status,
-            None if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    static ASKED: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
+    if let Some(known) = ASKED.lock().ok().and_then(|asked| asked.get(alias).cloned()) {
+        return known;
+    }
+    let found = ask_ssh(alias);
+    if let Ok(mut asked) = ASKED.lock() {
+        asked.insert(alias.to_owned(), found.clone());
+    }
+    found
+}
+
+/// `ssh -G alias`, through `tokio::process` with a timeout, on a thread of its own: this is
+/// asked from synchronous code that may be running on the command's runtime, which must not be
+/// blocked from inside, and nothing polls. ssh still running at the deadline is killed (the
+/// child is dropped with `kill_on_drop`).
+#[cfg(not(test))]
+fn ask_ssh(alias: &str) -> Option<String> {
+    use std::process::Stdio;
+    let alias = alias.to_owned();
+    let asking = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        rt.block_on(async {
+            let child = tokio::process::Command::new("ssh")
+                .args(["-o", "BatchMode=yes", "-G", "--", &alias])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            let out = tokio::time::timeout(SSH_CONFIG_TIMEOUT, child.wait_with_output())
+                .await
+                .ok()?
+                .ok()?;
+            if !out.status.success() {
                 return None;
             }
-            None => std::thread::sleep(std::time::Duration::from_millis(20)),
-        }
-    };
-    if !status.success() {
-        return None;
-    }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    out.lines().find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_owned()))
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_owned()))
+        })
+    });
+    asking.join().ok().flatten()
 }
 
 /// How long `ssh -G` may take to print its configuration (see [`ssh_hostname`]).

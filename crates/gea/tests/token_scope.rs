@@ -1354,6 +1354,55 @@ fn a_slow_ssh_configuration_never_hangs_a_command() {
     assert!(said.contains("not a checkout of o/r"), "{said}");
 }
 
+/// Bug this prevents: `ssh -G` run again for every remote naming the same alias, each run up to
+/// a few seconds. ssh is asked once per alias for a run.
+#[cfg(unix)]
+#[test]
+fn ssh_is_asked_once_per_alias() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let stub = tmp();
+    let log = stub.path().join("asked");
+    let ssh = stub.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh
+echo \"$@\" >> '{}'
+echo 'hostname not-it.invalid'
+",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    let work = tmp();
+    let clone = checkout(work.path(), "git@alias-only.invalid:o/r.git");
+    let ok = std::process::Command::new("git")
+        .args(["remote", "add", "upstream", "git@alias-only.invalid:o/r.git"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("PATH", &path)
+        .args(["pr", "view", "-R", "o/r", "--no-retry"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("not a checkout of o/r"), "{said}");
+    let asked = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(asked.lines().count(), 1, "{asked}");
+}
+
 /// Bug this prevents: on a git older than 2.22, which has no `branch --show-current`, every
 /// checkout read as a detached HEAD, so a command that takes the current branch (`pr view` with
 /// no argument) refused for want of one. The branch is read with `symbolic-ref`, which every git
