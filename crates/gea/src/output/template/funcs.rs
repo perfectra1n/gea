@@ -31,11 +31,9 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         // template without printing anything, exactly like `gh`.
         "tablerow" => {
             arity(name, args, 1.., line)?;
-            // What the template drew (`autocolor`, `color`, `hyperlink`) keeps its styling;
-            // every other value is text, the server's, and is defanged by the row.
-            // Every value is clean already (see `Template::render`) and the styling is gea's,
-            // so each cell is shown as it is; a tab or a line break is a space, so a value
-            // cannot forge a column or a row.
+            // On a terminal every value is clean already (see `Template::render`) and the
+            // styling is gea's, so each cell is shown as it is; a tab or a line break is a
+            // space, so a value cannot forge a column or a row.
             let cells: Vec<Cell> = args
                 .iter()
                 .map(|v| Cell::drawn(to_text(v).replace(['\t', '\n', '\r'], " ")))

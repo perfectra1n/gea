@@ -110,10 +110,11 @@ mod tests {
     /// Bug this prevents: a template that builds rows but never calls `{{tablerender}}`
     /// exiting 0 with no output, which reads exactly like "the API returned nothing".
     #[test]
-    fn tablerow_cells_are_text_and_only_styling_is_drawn() {
+    fn tablerow_cells_are_defanged_and_only_styling_is_drawn() {
         // **Security.** Bug this prevents: a value the server sent passing into a template's
-        // table as if the template had drawn it, so an SGR in a title could hide the row. Only
-        // what `color`, `autocolor` and `hyperlink` make is drawn, from defanged text.
+        // table with its escapes, so an SGR in a title could hide the row. The data is
+        // defanged before the template sees it, so only what `color`, `autocolor` and
+        // `hyperlink` add reaches the terminal as a sequence.
         let term = Term { color: true, ..Term::tty(80) };
         let data = serde_json::json!([{"title": "x\u{1b}[8mhidden", "state": "open\u{1b}]0;t\u{7}"}, {"title": "y", "state": "open"}]);
         let out = Template::parse("{{range .}}{{tablerow .title (autocolor .state)}}{{end}}")
@@ -127,9 +128,8 @@ mod tests {
     }
 
     /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
-    /// template truncated, formatted or joined it, because only the exact string a styling
-    /// function returned counted as drawn. Drawn-ness goes with the value through `truncate`,
-    /// `printf` and `join`, and the server text mixed into it is defanged.
+    /// template truncated, formatted or joined it. Styling survives `truncate`, `printf` and
+    /// `join`, and the server text mixed into it was defanged before the template saw it.
     #[test]
     fn styling_survives_truncate_printf_and_join() {
         let term = Term { color: true, ..Term::tty(80) };
