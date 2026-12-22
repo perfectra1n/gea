@@ -277,8 +277,8 @@ impl Emit {
     /// Open the destination now rather than on the first write: for a command whose answer is
     /// made on the server (a token minted, a session created), so a `--output` that cannot be
     /// written stops it before the server does anything, rather than after, with the answer
-    /// gone. For a secret this creates the private temporary file beside the destination; the
-    /// destination itself is replaced only once the answer is written.
+    /// gone. For a secret this opens (or creates) the file and makes it private, or refuses one
+    /// someone else owns; it is emptied only once the answer is written.
     pub fn open_now(&mut self) -> Result<()> {
         open(&mut self.dest.borrow_mut()).map(|_| ())
     }

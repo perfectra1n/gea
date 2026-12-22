@@ -432,8 +432,8 @@ fn a_registration_token_is_written_exactly() {
 
 /// Bug this prevents: a refused request emptying the `--output` file that held the last good
 /// token, so a failed `gea runner token --output token.txt` lost the credential a script still
-/// needed. The new token goes to a private temporary file, renamed over the old one only once
-/// it is written; a failure leaves the old file as it was, and no temporary file behind.
+/// needed. The file is emptied only by the first write of the new token; a failure leaves the
+/// old file as it was.
 #[cfg(unix)]
 #[test]
 fn a_failed_request_keeps_the_old_credential() {
@@ -449,7 +449,7 @@ fn a_failed_request_keeps_the_old_credential() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "the old token\n");
     let left: Vec<_> =
         std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
-    assert_eq!(left, [std::ffi::OsString::from("token.txt")], "a temporary file was left behind");
+    assert_eq!(left, [std::ffi::OsString::from("token.txt")], "a stray file was left behind");
 }
 
 fn mint_into(path: &std::path::Path, reply: Canned) -> gitea_core::Result<()> {
@@ -463,11 +463,11 @@ fn minted() -> Canned {
     Canned::json(200, r#"{"token":"s3cret"}"#)
 }
 
-/// **Security.** Bug this prevents: a credential written through a world-readable file. It
-/// is replaced by a file only its owner can read.
+/// **Security.** Bug this prevents: a credential written into a world-readable file. The file,
+/// the user's own, is made readable by its owner alone before the credential goes in.
 #[cfg(unix)]
 #[test]
-fn a_credential_replaces_a_readable_file() {
+fn a_credential_makes_a_readable_file_private() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let readable = dir.path().join("readable.txt");
@@ -482,7 +482,8 @@ fn a_credential_replaces_a_readable_file() {
 
 /// Bug this prevents: `--output ~/.token`, a symlink into a dotfiles repository, replaced by a
 /// regular file, so the dotfiles copy kept the old token and the link was gone. The link is
-/// followed: its target gets the new token, as a private file, and the link stays a link.
+/// followed, as any program follows it: its target gets the new token and is made private, and
+/// the link stays a link.
 #[cfg(unix)]
 #[test]
 fn a_symlinked_destination_keeps_its_link_and_its_target_gets_the_token() {
@@ -502,13 +503,13 @@ fn a_symlinked_destination_keeps_its_link_and_its_target_gets_the_token() {
     assert_eq!(mode, 0o600);
     let left: Vec<_> =
         std::fs::read_dir(&dotfiles).unwrap().flatten().map(|e| e.file_name()).collect();
-    assert_eq!(left, [std::ffi::OsString::from("token")], "a temporary file was left behind");
+    assert_eq!(left, [std::ffi::OsString::from("token")], "a stray file was left behind");
 }
 
 /// Bug this prevents: `--output` naming a file the user owns in a directory they cannot write
-/// (a read-only config directory) failing, because the private temporary file could not be
-/// made beside it. The file is narrowed to 0600 and written in place, emptied only when the
-/// credential is written, so a refused request still leaves the old one.
+/// (a read-only config directory) failing, as anything that needed a new file beside it would.
+/// The file is narrowed to 0600 and written in place, emptied only when the credential is
+/// written, so a refused request still leaves the old one.
 #[cfg(unix)]
 #[test]
 fn a_file_in_a_directory_you_cannot_write_is_narrowed_and_written_in_place() {

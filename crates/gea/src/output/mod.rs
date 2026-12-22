@@ -341,11 +341,10 @@ pub enum Secrecy {
     /// Ordinary output: the file is created with the umask's permissions.
     #[default]
     Plain,
-    /// A token, a session or another credential: written to a new file only its owner can read
-    /// (mode 0600 on Unix) and renamed over the destination once written, so an existing file is
-    /// replaced, never written through, and survives a command that fails first. A symlink is
-    /// followed to its target; see `secret_dest` for a pipe, a terminal, and a directory that
-    /// cannot be written.
+    /// A token, a session or another credential: a regular file is made readable by its owner
+    /// alone (mode 0600 on Unix), new or existing, and emptied only by the first write, so it
+    /// survives a command that fails first; one owned by someone else is refused. See
+    /// `secret_dest` for pipes, terminals and the shell's own descriptors.
     Secret,
 }
 
@@ -472,88 +471,65 @@ fn create_file(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Where a [`Secrecy::Secret`] goes. A symlink is followed and the rules apply to what it
-/// names, so the link itself is never replaced (`~/.token` into a dotfiles repository stays a
-/// link, and its target gets the credential):
+/// Where a [`Secrecy::Secret`] goes. Opened before anything is asked of the server, and
+/// judged by what was opened (the descriptor, not the path, so a symlink is followed as any
+/// program follows it and nothing can be swapped in between):
 ///
-/// - not a regular file (`/dev/null`, a terminal, a pipe, `/dev/fd/N`, `/dev/stdout`): written
-///   to directly, as any `--output` is;
-/// - a regular file, or none yet, in a directory this user can write: a [`SecretFile`], written
-///   to a private temporary file beside it and renamed over it once written, so nothing anyone
-///   else can read ever holds the credential and a failure first leaves the old file as it was;
-/// - a regular file in a directory this user cannot write: narrowed to 0600 when this user owns
-///   it and written in place ([`InPlace`], emptied only by the first real write), and refused
-///   when someone else does, since it can neither be replaced nor made private.
+/// - a descriptor the shell already opened (`/dev/stdout`, `/dev/fd/N`, `/proc/self/fd/N`,
+///   which is what `>(cmd)` passes): written to as the shell opened it, appended to, never
+///   emptied or narrowed, since the shell owns that file (`--output /dev/stdout >> log`);
+/// - anything else is opened for writing, created 0600 if it is new, never truncated on open:
+///   - not a regular file (`/dev/null`, a terminal, a pipe): written to directly;
+///   - a regular file this user owns: narrowed to 0600 now, and emptied only by the first real
+///     write, after the server answered, so a refused request leaves the old credential;
+///   - a regular file someone else owns: refused, since it cannot be made private.
 fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
-    let out: Box<dyn Write> = match std::fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => {
-            Box::new(std::fs::OpenOptions::new().write(true).open(path)?)
-        }
-        Ok(_) => {
-            let target = std::fs::canonicalize(path)?;
-            match SecretFile::create(&target) {
-                Ok(file) => Box::new(file),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    Box::new(InPlace::open(&target)?)
-                }
-                Err(e) => return Err(e),
+    let out: Box<dyn Write> = if inherited(path) {
+        Box::new(std::fs::OpenOptions::new().append(true).open(path)?)
+    } else {
+        let file = open_private(path)?;
+        if file.metadata()?.is_file() {
+            if let Err(e) = narrow(&file) {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "refusing to write a credential to {}: it belongs to someone else, so it \
+                         cannot be made readable by you alone ({e}). Choose a file of your own.",
+                        path.display()
+                    ),
+                ));
             }
+            Box::new(InPlace { file, emptied: false })
+        } else {
+            Box::new(file)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Box::new(SecretFile::create(&link_target(path)?)?)
-        }
-        Err(e) => return Err(e),
     };
     crate::session::note_opened(path);
     Ok(out)
 }
 
-/// What `path` names once its symlinks are followed, for a path whose final target does not
-/// exist yet (a dangling link is followed to the file it will create). A path that is not a
-/// link is itself.
-fn link_target(path: &Path) -> io::Result<PathBuf> {
-    let mut at = path.to_path_buf();
-    for _ in 0..40 {
-        match std::fs::read_link(&at) {
-            Ok(next) => {
-                at = match at.parent() {
-                    Some(dir) if next.is_relative() => dir.join(next),
-                    _ => next,
-                };
-            }
-            Err(_) => return Ok(at),
-        }
-    }
-    Err(io::Error::other(format!("{}: too many levels of symbolic links", path.display())))
+/// Whether `path` names a descriptor this process inherited from the shell.
+fn inherited(path: &Path) -> bool {
+    path.starts_with("/dev/fd")
+        || path.starts_with("/proc/self/fd")
+        || ["/dev/stdout", "/dev/stderr"].iter().any(|p| path == Path::new(p))
 }
 
-/// A credential written into a file this user owns in a directory they cannot write: the file
-/// is narrowed to 0600 when opened (before anything is asked of the server) and emptied only by
-/// the first write, so a command that fails before it prints leaves the old content.
-struct InPlace {
-    file: std::fs::File,
-    emptied: bool,
+/// `path` opened for writing: created only its owner can read if it is new, never truncated.
+#[cfg(unix)]
+fn open_private(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)
 }
 
-impl InPlace {
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = std::fs::OpenOptions::new().write(true).open(path)?;
-        if let Err(e) = narrow(&file) {
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "refusing to write a credential to {}: it belongs to someone else, and its \
-                     directory cannot be written to put a private file in its place ({e}). \
-                     Choose a file of your own.",
-                    path.display()
-                ),
-            ));
-        }
-        Ok(Self { file, emptied: false })
-    }
+/// Elsewhere the file's permissions are its directory's: there is no mode bit to set.
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)
 }
 
-/// Make `file` readable by its owner alone; only its owner may.
+/// Make `file` readable by its owner alone. Only its owner may, so a file someone else owns
+/// fails here.
 #[cfg(unix)]
 fn narrow(file: &std::fs::File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -563,6 +539,13 @@ fn narrow(file: &std::fs::File) -> io::Result<()> {
 #[cfg(not(unix))]
 fn narrow(_file: &std::fs::File) -> io::Result<()> {
     Ok(())
+}
+
+/// A credential's regular file, emptied by its first real write and not before: a command that
+/// fails before it prints leaves the old content.
+struct InPlace {
+    file: std::fs::File,
+    emptied: bool,
 }
 
 impl Write for InPlace {
@@ -576,81 +559,6 @@ impl Write for InPlace {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
-    }
-}
-
-/// A credential on its way to `dest`: written to `temp`, a private file beside it, and renamed
-/// over `dest` on the first flush, which [`crate::cmd::support::Emit`] makes after each complete
-/// write. Dropped unflushed (the command failed before it printed), the temporary file is
-/// removed and `dest` is untouched.
-struct SecretFile {
-    file: std::fs::File,
-    /// `Some` until the rename: the temporary file to rename, or to remove on drop.
-    temp: Option<PathBuf>,
-    dest: PathBuf,
-}
-
-impl SecretFile {
-    /// The temporary file, created now (so a directory that cannot take it fails before
-    /// anything is asked of the server): `O_EXCL`, an unpredictable name, mode 0600.
-    fn create(dest: &Path) -> io::Result<Self> {
-        let dir = match dest.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        let stem = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut attempt = 0u32;
-        loop {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let temp = dir.join(format!(".{stem}.{}.{nonce:x}.{attempt}.tmp", std::process::id()));
-            match open_private(&temp) {
-                Ok(file) => return Ok(Self { file, temp: Some(temp), dest: dest.to_path_buf() }),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => attempt += 1,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
-/// A new file only its owner can read, failing if the name is taken.
-#[cfg(unix)]
-fn open_private(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-}
-
-/// Elsewhere the file's permissions are its directory's: there is no mode bit to set.
-#[cfg(not(unix))]
-fn open_private(path: &Path) -> io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-impl Write for SecretFile {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        if let Some(temp) = self.temp.take() {
-            self.file.sync_all()?;
-            // `rename` replaces `dest` itself: a symlink is replaced, not followed.
-            if let Err(e) = std::fs::rename(&temp, &self.dest) {
-                let _ = std::fs::remove_file(&temp);
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SecretFile {
-    fn drop(&mut self) {
-        if let Some(temp) = self.temp.take() {
-            let _ = std::fs::remove_file(temp);
-        }
     }
 }
 
@@ -949,8 +857,8 @@ mod tests {
     }
 
     /// **Security.** Bug this prevents: a credential written with `--output` into a file every
-    /// local user can read. A secret goes into a new 0600 file, which replaces an existing one
-    /// (left 0644 by an earlier run, or by `touch`) once it is written.
+    /// local user can read. A new file is created 0600, and an existing one of the user's (left
+    /// 0644 by an earlier run, or by `touch`) is narrowed to 0600 before the credential goes in.
     #[cfg(unix)]
     #[test]
     fn a_secret_lands_in_a_file_only_its_owner_can_read() {
@@ -1332,6 +1240,26 @@ mod tests {
         assert!(mentions("&who", "who") && mentions("who.as_str()", "who"));
         assert!(!mentions("who.len", "who") && !mentions("x.who", "who"));
         assert!(!mentions("whom", "who"));
+    }
+
+    /// Bug this prevents: `gea auth token --output /dev/stdout >> tokens.log` replacing the log,
+    /// because `/dev/stdout` led to a regular file and that file was rewritten. A path under
+    /// `/dev/fd`, `/dev/stdout` or `/proc/self/fd` is a descriptor the shell opened, so it is
+    /// written to as the shell opened it: appended to, never emptied or narrowed.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_to_an_inherited_descriptor_is_appended() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tokens.log");
+        std::fs::write(&log, "earlier\n").unwrap();
+        let shell = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", shell.as_raw_fd()));
+        let mut out = open_dest_as(&Dest::File(path), Secrecy::Secret).unwrap();
+        out.write_all(b"s3cret\n").unwrap();
+        out.flush().unwrap();
+        drop(out);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "earlier\ns3cret\n");
     }
 
     /// Bug this prevents: `gea auth token --output /dev/stdout` (or `/dev/fd/N`, which is what
