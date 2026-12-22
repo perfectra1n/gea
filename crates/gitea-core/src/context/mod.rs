@@ -191,7 +191,7 @@ impl std::fmt::Display for RepoSource {
             // The value as typed, masked: a URL there may hold a password, and this is printed
             // by `--debug` and `gea doctor`.
             Self::GitConfig { remote, value } => {
-                let value = crate::http::redact::typed(value);
+                let value = crate::types::masked(value);
                 write!(f, "git config remote.{remote}.{RESOLVED_SUFFIX}={value}")
             }
             Self::Remote { remote, score } => write!(f, "remote {remote:?} (score {score})"),
@@ -743,6 +743,11 @@ mod tests {
         let shown = source.to_string();
         assert!(!shown.contains("s3cret"), "{shown}");
         assert!(shown.contains("forge.test/o/r"), "{shown}");
+        let source = RepoSource::GitConfig {
+            remote: "origin".into(),
+            value: "ada:s3cret@forge.test/o/r".into(),
+        };
+        assert!(!source.to_string().contains("s3cret"), "{source}");
     }
     use crate::config::{InstanceKey, MapEnv};
 

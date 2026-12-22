@@ -3,9 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
-use gitea_core::http::redact;
+use gitea_core::types::InstanceUrl;
 use gitea_core::types::ids::IssueIndex;
-use gitea_core::types::{InstanceUrl, written_as_url};
 
 /// A pull request as the user named it: a number, a URL, or a branch.
 ///
@@ -61,14 +60,14 @@ impl FromStr for PrSelector {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // A value with a scheme or a leading `//` is a URL, never a branch (git refuses `:` and
         // `//` in a branch name), so its credentials are masked wherever it is kept.
-        let typed = if written_as_url(s) { redact::typed(s) } else { s.to_owned() };
+        let typed = gitea_core::types::masked(s);
         let named = if let Some(url) = Self::parse_url(s) {
             PrRef::Url(url)
         } else if let Ok(index) = s.parse::<IssueIndex>() {
             PrRef::Number(index)
         } else if written_as_number(s) {
             let e = s.parse::<IssueIndex>().err().map(|e| e.to_string()).unwrap_or_default();
-            return Err(super::Refusal::new(format!("{e}; a pull request is numbered from 1")));
+            return Err(super::Refusal::new(e));
         } else {
             PrRef::Branch(typed.clone())
         };
@@ -112,6 +111,16 @@ mod tests {
         assert!(e.contains("numbered from 1"), "{e}");
         assert_eq!(named("##3"), PrRef::Branch("##3".to_owned()));
         assert_eq!(named("fix-3"), PrRef::Branch("fix-3".to_owned()));
+    }
+
+    /// Bug this prevents: a selector echoed back with the password of an address written with
+    /// no scheme, which a branch name may well be.
+    #[test]
+    fn a_selector_is_echoed_masked() {
+        let sel = "ada:s3cret@forge.test/o/r".parse::<PrSelector>().unwrap();
+        assert!(!sel.as_str().contains("s3cret"), "{}", sel.as_str());
+        let e = "0".parse::<PrSelector>().unwrap_err().to_string();
+        assert_eq!(e.matches("numbered from 1").count(), 1, "{e}");
     }
 
     #[test]

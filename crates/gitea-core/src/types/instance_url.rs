@@ -25,42 +25,33 @@ pub fn written_as_url(raw: &str) -> bool {
     raw.contains("://") || raw.starts_with("//")
 }
 
-/// Whether `raw` is written as an address with credentials and no scheme:
-/// `USER:PASS@HOST[:PORT][/…]`. A `:` before the **last** `@` (a password may hold an `@`), and
-/// after it a host — one with a dot whose last label is a name or a dotted IPv4, a `[…]` IPv6, or
-/// any name with a `:PORT` — followed by `/` or nothing. `fix@v2`, `a:b`, `x@y` and
-/// `owner:fix@v2.1` are not addresses; a branch may well be called any of them.
-pub fn written_with_credentials(raw: &str) -> bool {
-    let Some((userinfo, rest)) = raw.trim().rsplit_once('@') else { return false };
-    if !userinfo.contains(':') {
-        return false;
-    }
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(v6) => match v6.split_once(']') {
-            Some((inside, after)) if !inside.is_empty() => {
-                return after.is_empty() || after.strip_prefix(':').is_some_and(digits);
-            }
-            _ => return false,
-        },
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        },
-    };
+/// Where the credentials of `word` end, read broadly for display: the last `@` with a `:`
+/// somewhere before it and a host after it — a dotted name, a `[…]` IPv6 address, a name with a
+/// `:PORT`, or a one-word name with a path after it. Every `@` is looked at, so a password
+/// holding one, or a path holding one after the host, is still found. A guess for masking only:
+/// hiding a name that was not a credential costs nothing, and no command is refused by it.
+fn credentials_end(word: &str) -> Option<usize> {
+    word.match_indices('@').map(|(i, _)| i).filter(|&i| word[..i].contains(':')).rfind(|&i| {
+        let after = &word[i + 1..];
+        let (authority, path) = after.split_once('/').map_or((after, false), |(a, _)| (a, true));
+        host(authority, path)
+    })
+}
+
+/// Whether `authority` is a host [`credentials_end`] takes, with or without a path after it.
+fn host(authority: &str, path: bool) -> bool {
     let name = |h: &str| {
         !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
     };
-    match port {
-        Some(port) => name(host) && digits(port),
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split_once(']').is_some_and(|(inside, after)| {
+            !inside.is_empty() && (after.is_empty() || after.strip_prefix(':').is_some_and(digits))
+        });
+    }
+    match authority.rsplit_once(':') {
+        Some((h, port)) => name(h) && digits(port),
         None => {
-            let labels: Vec<&str> = host.split('.').collect();
-            let ipv4 = labels.len() == 4 && labels.iter().all(|l| digits(l));
-            name(host)
-                && labels.len() > 1
-                && labels.iter().all(|l| !l.is_empty())
-                && (ipv4
-                    || labels.last().is_some_and(|l| !l.starts_with(|c: char| c.is_ascii_digit())))
+            name(authority) && (path || authority.split('.').filter(|l| !l.is_empty()).count() > 1)
         }
     }
 }
@@ -70,20 +61,30 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `raw` as gea quotes a value back: an address masked, whether written with a scheme
-/// ([`redact::typed`]) or as `USER:PASS@HOST/…` ([`written_with_credentials`], everything before
-/// the last `@` hidden), and anything else as typed.
+/// Punctuation a word may be wrapped in, which is not part of it.
+const WRAPPING: &[char] =
+    &['(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '.', ':', '!', '?', '"', '\'', '`'];
+
+/// `raw` as gea shows a typed value: an address masked, whether written with a scheme
+/// ([`redact::typed`]) or as `USER:PASS@HOST/…` with none (everything up to the end of its
+/// credentials hidden), and anything else as typed. Broad on purpose: it only ever hides text.
 pub fn masked(raw: &str) -> String {
-    if written_with_credentials(raw) {
-        let (_, rest) = raw.trim().rsplit_once('@').unwrap_or_default();
-        return format!("<redacted>@{rest}");
+    let wrapping = |c: char| c.is_whitespace() || WRAPPING.contains(&c);
+    let start = raw.len() - raw.trim_start_matches(wrapping).len();
+    let end = raw.trim_end_matches(wrapping).len().max(start);
+    let (lead, core, trail) = (&raw[..start], &raw[start..end], &raw[end..]);
+    if written_as_url(core) {
+        return format!("{lead}{}{trail}", redact::typed(core));
     }
-    if written_as_url(raw) { redact::typed(raw) } else { raw.to_owned() }
+    if let Some(at) = credentials_end(core) {
+        return format!("{lead}<redacted>{}{trail}", &core[at..]);
+    }
+    raw.to_owned()
 }
 
 /// `text` with every address it quotes masked: a `scheme://` one wherever it stands
-/// ([`redact::urls_in_text`]), and each word (split at whitespace and quotes) that is an address
-/// of any shape [`masked`] knows. Everything else is left byte for byte.
+/// ([`redact::urls_in_text`]), and each word (split at whitespace and quotes) [`masked`] would
+/// mask. Everything else is left byte for byte.
 pub fn masked_text(text: &str) -> String {
     let text = redact::urls_in_text(text);
     let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
@@ -272,28 +273,44 @@ pub fn refuse_plain_http(typed: &str, named: &str, web_base: &str) -> Result<()>
 mod tests {
     use super::*;
 
-    /// Bug this prevents: `USER:PASS@HOST/…` with no scheme passing every "is it an address"
-    /// check, so it was sent or echoed as a branch, a workflow or a page, password and all.
+    /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a
+    /// one-word host counts when a path follows, and a word is read without the punctuation
+    /// around it.
     #[test]
-    fn a_credentialed_address_is_known_by_its_shape() {
+    fn display_masking_hides_any_credential_it_might_be() {
+        for (text, secret) in [
+            ("(ada:s3cret@forge.test/o/r),", "s3cret"),
+            ("u:s3cret@localhost/o/r", "s3cret"),
+            ("u:s3cret@host.io/path@v2", "s3cret"),
+            ("ada:p@ss@forge.test/o/r", "p@ss"),
+            ("<u:s3cret@gitea:3000/o>", "s3cret"),
+            ("\"u:s3cret@gitea/o/r\";", "s3cret"),
+        ] {
+            let shown = masked_text(text);
+            assert!(!shown.contains(secret), "{text:?}: {shown}");
+        }
+        for text in ["fix@v2", "a:b", "x@y", "ada:fix@v2", "mail me@home", "see a:b@c"] {
+            assert_eq!(masked_text(text), text);
+        }
+    }
+
+    /// Bug this prevents: `USER:PASS@HOST/…` with no scheme shown with its password.
+    #[test]
+    fn a_credentialed_address_is_masked_in_any_shape() {
         for raw in [
             "ada:s3cret@forge.test/o/r",
             "ada:p@ss@forge.test/o/r",
             "ada:s3cret@forge.test",
-            "u:p@10.0.0.1/o/r",
-            "u:p@host:3000/o/r",
-            "u:p@[::1]:3000/o",
+            "u:s3cret@10.0.0.1/o/r",
+            "u:s3cret@host:3000/o/r",
+            "u:s3cret@[::1]:3000/o",
             " ada:s3cret@forge.test/o/r ",
         ] {
-            assert!(written_with_credentials(raw), "{raw:?}");
             let shown = masked(raw);
-            assert!(!shown.contains("s3cret") && !shown.contains(":p@"), "{raw:?}: {shown}");
+            assert!(!shown.contains("s3cret") && !shown.contains("p@ss"), "{raw:?}: {shown}");
             assert!(shown.contains('@'), "{raw:?}: {shown}");
         }
-        for raw in
-            ["fix@v2", "a:b", "x@y", "ada:fix@v2", "ada:fix@v2.1", "feature/x@1.0", "a@b.c", ""]
-        {
-            assert!(!written_with_credentials(raw), "{raw:?}");
+        for raw in ["fix@v2", "a:b", "x@y", "ada:fix@v2", ""] {
             assert_eq!(masked(raw), raw);
         }
         assert!(!masked("https://ada:s3cret@forge.test/o/r").contains("s3cret"));
