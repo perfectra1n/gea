@@ -239,7 +239,10 @@ pub async fn run(
     if let Some(before) = &before {
         check_against(&slug, before, args, body)?;
         if let Some(forks) = settle_visibility(&slug, before, &mut sending)? {
-            if args.yes.given() || !support::interact::can_prompt(rt) {
+            // Publishing forks is asked, and off a terminal needs `--yes`; making them private
+            // is said and done.
+            let publishes = sending.private == Some(false);
+            if args.yes.given() || (!publishes && !support::interact::can_prompt(rt)) {
                 support::warn(&format!("warning: {forks}"));
             } else {
                 let question = format!("{forks} Go ahead?");
@@ -989,6 +992,28 @@ mod tests {
         let said = settle_visibility(&RepoSlug::new("o", "r"), &now, &mut sending).unwrap();
         assert_eq!(sending.private, Some(false), "the base's is sent");
         assert!(said.unwrap_or_default().contains("its 3 forks become public with it"));
+    }
+
+    /// Bug this prevents: a script's `--visibility public` publishing every private fork of a
+    /// repository with a warning on stderr alone. Making forks public asks, and off a terminal
+    /// needs `--yes`; making them private is said and done.
+    #[test]
+    fn publishing_forks_off_a_terminal_needs_yes() {
+        let owner = serde_json::json!({"login": "o", "visibility": "public"});
+        let repo = |private| {
+            a_repo(serde_json::json!({"private": private, "forks_count": 2, "owner": owner}))
+        };
+        let (result, _, sent) = edit_from(&["--visibility", "public"], &repo(true), &repo(false));
+        let e = result.expect_err("forks published unasked");
+        assert_eq!((e.exit_code(), sent), (2, None), "{e}");
+        assert!(e.to_string().contains("--yes"), "{e}");
+        let (result, _, sent) =
+            edit_from(&["--visibility", "public", "--yes"], &repo(true), &repo(false));
+        result.expect("--yes");
+        assert_eq!(sent, Some(serde_json::json!({"private": false})));
+        let (result, _, sent) = edit_from(&["--visibility", "private"], &repo(false), &repo(true));
+        result.expect("forks made private");
+        assert_eq!(sent, Some(serde_json::json!({"private": true})));
     }
 
     /// Bug this prevents: `gea repo rename other/thing` being read as a rename *to* `other/thing`,
