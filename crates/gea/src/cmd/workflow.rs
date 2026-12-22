@@ -1015,6 +1015,21 @@ pub(crate) async fn resolve_file(
     }
 }
 
+/// Refuse a `--workflow` that names no file: not at `sha`, the commit the runs were looked up
+/// for, and not on the default branch, whose files run for `pull_request_target`. A commit with
+/// no run of a workflow that is not there says nothing about the commit, and must not pass.
+pub(crate) async fn must_exist(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &str,
+    sha: &gitea_core::types::CommitSha,
+) -> Result<()> {
+    match resolve_file(api, slug, given, Some(sha.as_str())).await {
+        Err(e) if e.is_not_found() => resolve_file(api, slug, given, None).await.map(drop),
+        found => found.map(drop),
+    }
+}
+
 /// A workflow file for a command that can act on the name as typed when it cannot be read (no
 /// contents permission, a file since removed): the file when it was found, `None` otherwise — but
 /// an ambiguous display name is still refused, since acting on it would act on a guess.
