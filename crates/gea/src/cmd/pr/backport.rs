@@ -519,7 +519,13 @@ fn failure(
     let targets: Vec<String> =
         failed.iter().map(|(to, _)| to.clone()).filter(|to| !is_kept(to)).collect();
     let retry = (!targets.is_empty()).then(|| again.command(&targets));
-    Error::new(ErrorKind::TargetsFailed { phase: TargetsPhase::Act, failed, total, retry })
+    Error::new(ErrorKind::TargetsFailed {
+        phase: TargetsPhase::Act,
+        failed,
+        total,
+        retry,
+        retry_note: None,
+    })
 }
 
 /// Whether `err` is git refusing a push as not a fast-forward: the server's branch of that name
@@ -3854,7 +3860,7 @@ mod tests {
         ];
         let e = failure(failed, 3, &again, &[], &RESUME, &[]);
         assert_eq!(e.exit_code(), 1);
-        let ErrorKind::TargetsFailed { phase, failed, total, retry } = e.kind() else {
+        let ErrorKind::TargetsFailed { phase, failed, total, retry, .. } = e.kind() else {
             panic!("several targets fail as TargetsFailed: {:?}", e.kind())
         };
         assert_eq!((*phase, failed.len(), *total), (TargetsPhase::Act, 2, 3));

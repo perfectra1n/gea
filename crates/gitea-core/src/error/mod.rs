@@ -1678,6 +1678,9 @@ pub enum ErrorKind {
         failed: Vec<(String, StepFailure)>,
         total: usize,
         retry: Option<render::Command>,
+        /// What to say beside `retry`, never in it: that a command naming a commit for a
+        /// branch does not follow pushes to it.
+        retry_note: Option<String>,
     },
     /// The command's main write happened (`what`, e.g. `acme/x was created`), and some of the
     /// steps after it did not. `done` names the steps that ran, `failed` each one that failed
@@ -2420,8 +2423,14 @@ mod tests {
                     ("t".to_owned(), why)
                 })
                 .collect();
-            Error::new(ErrorKind::TargetsFailed { phase, failed, total: 3, retry: None })
-                .exit_code()
+            Error::new(ErrorKind::TargetsFailed {
+                phase,
+                failed,
+                total: 3,
+                retry: None,
+                retry_note: None,
+            })
+            .exit_code()
         };
         for phase in [TargetsPhase::Check, TargetsPhase::Act] {
             assert_eq!(failed(phase, &[5, 5, 5]), 5, "{phase:?}");

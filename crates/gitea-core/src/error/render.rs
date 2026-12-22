@@ -3257,7 +3257,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         // ones that passed. A failure while acting left the rest done, and acting on them again
         // is not a no-op for every verb (a second delete is a 404), so the retry is only what
         // failed, or a command that redoes only what is undone.
-        TargetsFailed { phase, failed, retry, .. } => {
+        TargetsFailed { phase, failed, retry, retry_note, .. } => {
+            let beside = beside(retry_note.as_deref());
             let a = failures(a, failed);
             let names = || {
                 let quoted: Vec<String> =
@@ -3270,7 +3271,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "nothing was changed. Fix what each failure names, then run the whole \
                          command again:",
                     ))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
+                    .todo(Line::step(1, reaching(ctx, cmd)).and_text(beside.clone())),
                 (TargetsPhase::Check, None) => a.todo(Line::text(
                     "nothing was changed. Fix what each failure names, then run the whole \
                      command again, every target included.",
@@ -3282,7 +3283,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "the other targets are done. Fix what each failure names, then run:",
                     ))
-                    .todo(Line::step(1, reaching(ctx, cmd))),
+                    .todo(Line::step(1, reaching(ctx, cmd)).and_text(beside)),
                 (TargetsPhase::Act, None) => a
                     .todo(Line::text(
                         "the other targets are done. Fix what each failure names, then run the \
@@ -4378,12 +4379,14 @@ mod tests {
                 ],
                 total: 3,
                 retry: None,
+                retry_note: None,
             },
             TargetsFailed {
                 phase: TargetsPhase::Check,
                 failed: vec![("4".into(), crate::error::StepFailure::from("issue #4 was not found in perf3ct/gea"))],
                 total: 3,
                 retry: Some(Command::new("issue delete 1 4 7")),
+                retry_note: None,
             },
             PartlyDone {
                 what: "acme/x was created".into(),
@@ -5644,6 +5647,7 @@ mod tests {
                 ],
                 total: 3,
                 retry: None,
+                retry_note: None,
             },
             RequestCtx::default()
         ));
@@ -5660,6 +5664,7 @@ mod tests {
                     )],
                     total: 3,
                     retry: Some(Command::new("issue delete 4")),
+                    retry_note: None,
                 },
                 RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
             )
@@ -5680,6 +5685,7 @@ mod tests {
                 )],
                 total: 3,
                 retry: Some(Command::new("issue delete 1 2 3")),
+                retry_note: None,
             },
             RequestCtx { instance: Some("git.example.org".into()), ..RequestCtx::default() }
         ));
@@ -5694,6 +5700,7 @@ mod tests {
                     )],
                     total: 3,
                     retry: None,
+                    retry_note: None,
                 },
                 RequestCtx::default()
             )

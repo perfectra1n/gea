@@ -569,6 +569,7 @@ impl Reruns {
                     failed,
                     total: self.tried,
                     retry: Some(command("rerun", resolved, repo.as_ref())),
+                    retry_note: resolved.note.clone(),
                 }))
             }
         }

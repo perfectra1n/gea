@@ -141,7 +141,13 @@ impl<T> Plan<T> {
             // `run` counts them.
             let total = targets.len() + failed.len();
             let phase = TargetsPhase::Check;
-            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
+            Err(Error::new(ErrorKind::TargetsFailed {
+                phase,
+                failed,
+                total,
+                retry: None,
+                retry_note: None,
+            }))
         }
     }
 
@@ -226,7 +232,13 @@ impl<T> Plan<T> {
         } else {
             settle(holding, withheld, report);
             let phase = TargetsPhase::Act;
-            Err(Error::new(ErrorKind::TargetsFailed { phase, failed, total, retry: None }))
+            Err(Error::new(ErrorKind::TargetsFailed {
+                phase,
+                failed,
+                total,
+                retry: None,
+                retry_note: None,
+            }))
         }
     }
 }

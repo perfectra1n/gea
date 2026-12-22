@@ -1133,12 +1133,17 @@ async fn every_failed_run_is_rerun_and_a_refusal_fails_the_command_after_the_res
     assert_eq!(said[0], "reran failed jobs of lint.yml (run 6445)");
     assert!(said[1].starts_with("skipped none.yml (run 6447): "), "{said:?}");
     assert!(said[2].starts_with("skipped odd.yml (run 6446): "), "{said:?}");
-    let err = reruns.into_result(&resolved(None), None).unwrap_err();
+    // For a target pinned to a commit, the retry carries the note beside it.
+    let note = "pinned to commit f36d1a7; pushes to the branch are not followed";
+    let pinned = Resolved { note: Some(note.into()), ..resolved(Some(SHA)) };
+    let err = reruns.into_result(&pinned, None).unwrap_err();
     assert_eq!(err.exit_code(), 1, "{err}");
     let ErrorKind::TargetsFailed { failed, total, .. } = err.kind() else { panic!("{err:?}") };
     assert_eq!((failed.len(), *total), (1, 2), "{err}");
     let text = rendered(&err);
     assert_eq!(text.matches("ci.yml (run 6442)").count(), 1, "{text}");
+    let retry = text.lines().find(|l| l.contains("gea ci rerun")).expect("a retry");
+    assert!(retry.ends_with(&format!("  ({note})")), "{text}");
 }
 
 /// Bug this prevents: a refusal said as it happened, then lost when a refused token stopped
