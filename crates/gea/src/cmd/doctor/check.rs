@@ -121,8 +121,9 @@ impl Status {
     }
 }
 
-/// A remedy a reader can run: a command line, quoted for a shell when it was built. Never
-/// prose, so a script can hand `fix` to a shell and a person can paste it.
+/// A remedy a reader can run: a command line, quoted for a shell when it was built, or advice
+/// written as a shell comment (`# …`). Never bare prose, so a script can hand `fix` to a shell
+/// and a person can paste it, and what is pasted either does what it says or nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fix(String);
 
@@ -176,20 +177,46 @@ impl Fix {
     }
 
     /// A command gea's error renderer already wrote out ([`render::first_remedy`]), kept from
-    /// an error that could not be.
+    /// an error that could not be. One that cannot run as it is shown is [advice](Fix::advice).
     pub fn rendered(command: String) -> Self {
-        Self(command)
+        if runs_as_shown(&command) { Self(command) } else { Self::advice(&command) }
     }
 
     /// The first command of the remedy gea prints for `err`, so a check and a command that fails
-    /// the same way say the same thing. `None` when that remedy has no command in it.
+    /// the same way say the same thing. `None` when that remedy has no command in it; advice
+    /// when it cannot run as it is shown ([`Fix::rendered`]).
     pub fn from_error(err: &Error) -> Option<Self> {
-        render::first_remedy(err).map(Self)
+        render::first_remedy(err).map(Self::rendered)
+    }
+
+    /// What to do, said rather than a command: a shell comment (`# …`), which does nothing if
+    /// pasted, so a `fix` is never something that runs other than as meant.
+    pub fn advice(text: &str) -> Self {
+        let text = text.replace(['\n', '\r'], " ");
+        Self(format!("# {}", text.trim()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The words a remedy writes for something the reader fills in.
+const PLACEHOLDERS: &[&str] = &[
+    "VALUE", "FILE", "NAME", "ALIAS", "TITLE", "REMOTE", "NEW-URL", "PATH", "TOKEN", "HOST",
+    "NUMBER", "KEY", "OWNER", "REPO",
+];
+
+/// Whether `command`, as a remedy shows it, can be run as it is: not when it holds a placeholder
+/// to fill in ([`PLACEHOLDERS`], `/path/to/`), and not `config set headers`, which replaces every
+/// header with the one given. (An upper-case word that is a real argument, `-X POST`, is not a
+/// placeholder.)
+fn runs_as_shown(command: &str) -> bool {
+    let placeholder = command.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+        PLACEHOLDERS.contains(&word)
+    });
+    !placeholder && !command.contains("/path/to/") && !command.contains("config set headers")
 }
 
 impl std::fmt::Display for Fix {
@@ -377,6 +404,30 @@ mod tests {
         let fix = Fix::from_error(&e).expect("a command");
         assert!(fix.as_str().starts_with("gea auth login"), "{fix}");
         assert!(fix.as_str().contains("forge.test"), "{fix}");
+    }
+
+    /// **Security.** Bug this prevents: a `fix` that pastes into something other than a fix: a
+    /// placeholder (`gea config set pager VALUE`, `config set ca_file /path/to/ca.pem`) that sets
+    /// the literal word, or `gea config set headers x:`, which replaces every header with one and
+    /// so drops the others. A remedy that is not a command to run as it is shown is advice: a
+    /// shell comment, which does nothing pasted.
+    #[test]
+    fn a_remedy_that_cannot_run_as_shown_is_advice() {
+        for advice in [
+            "gea config set pager VALUE --host forge.test",
+            "gea config set ca_file /path/to/ca.pem --host forge.test",
+            "gea config set headers x-proxy: --host forge.test",
+            "gea config set headers 'NAME:' --host forge.test",
+            "gea config set ssh_host ALIAS --host forge.test",
+        ] {
+            let fix = Fix::rendered(advice.to_owned());
+            assert!(fix.as_str().starts_with("# "), "{advice} -> {fix}");
+        }
+        let fix = Fix::rendered("gea auth login --host 'forge.test'".to_owned());
+        assert_eq!(fix.as_str(), "gea auth login --host 'forge.test'");
+        // An upper-case word that is a real argument is not a placeholder.
+        let api = "gea api -X DELETE repos/o/r/labels/1 --host forge.test";
+        assert_eq!(Fix::rendered(api.to_owned()).as_str(), api);
     }
 
     #[test]
