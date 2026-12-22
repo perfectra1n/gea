@@ -152,6 +152,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
         return Err(support::usage("--all configures every host; drop --host"));
     }
+    // The helper git runs answers for the host's active login and is never given `--login`, so
+    // judging it with one would judge a different helper from the one git asks.
+    if let Some(login) = &globals.login {
+        return Err(support::usage(format!(
+            "--login does not apply: the git credential helper answers git with the host's active \
+             login. To have it use {login}, make that login active first: {}",
+            gitea_core::error::render::command(
+                &format!("auth switch --login {}", gitea_core::dry_run::shell_word(login)),
+                globals.host.as_deref(),
+                None
+            )
+        )));
+    }
     let mut setup = Setup::load()?;
     let scope =
         if args.local { ConfigScope::Local(local_checkout()?) } else { ConfigScope::Global };

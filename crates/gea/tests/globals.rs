@@ -719,6 +719,91 @@ fn the_refusing_askpass_is_false() {
     assert_eq!(std::fs::read_to_string(&log).unwrap_or_default().trim(), "false|false|force");
 }
 
+/// Bug this prevents: setup-git judging the helper with `--login`, which the helper git runs is
+/// never given, so the two answered differently. setup-git configures the helper for the host's
+/// active login, and refuses `--login`.
+#[test]
+fn setup_git_refuses_login() {
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", "http://127.0.0.1:9")
+        .env("GEA_TOKEN", "t")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["--login", "bob", "auth", "setup-git"])
+        .assert()
+        .code(2)
+        .stderr(contains("--login").and(contains("auth switch")));
+    assert!(!dir.path().join(".gitconfig").exists());
+}
+
+/// Bug this prevents: setup-git refusing a host without the real reason: several logins with
+/// none active read as "no token".
+#[test]
+fn setup_git_says_why_the_helper_would_not_answer() {
+    let dir = tmp();
+    saved_active_host(
+        dir.path(),
+        "http://127.0.0.1:9",
+        "\n[[hosts.logins]]\nuser = \"a\"\ntoken = \"ta\"\n\n[[hosts.logins]]\nuser = \"b\"\ntoken = \"tb\"\n",
+    );
+    cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git", "--host", "http://127.0.0.1:9"])
+        .assert()
+        .code(2)
+        .stderr(contains("none is active").and(contains("auth switch")));
+}
+
+/// Bug this prevents: a held-back token's warning naming `$GEA_HOST` for an instance named by
+/// the official Gitea CLI's spelling, `GITEA_CLI_HOST`, which is the variable the user set.
+#[test]
+fn a_held_back_token_names_the_variable_that_was_set() {
+    let dir = tmp();
+    saved_active_host(dir.path(), "http://127.0.0.1:9", "");
+    let out = cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .env("GITEA_CLI_HOST", "https://ci.example")
+        .env("GITEA_TOKEN", "t")
+        .args(["api", "user", "--no-retry", "--host", "http://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("($GITEA_CLI_HOST names it)"), "{stderr}");
+}
+
+/// The helper's fallback for a saved login whose own stores hold nothing: the environment's token,
+/// only when the environment names this very instance, as documented.
+#[test]
+fn the_helper_falls_back_to_a_bound_environment_token_for_an_empty_login() {
+    let dir = tmp();
+    saved_active_host(
+        dir.path(),
+        "http://127.0.0.1:9",
+        "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n",
+    );
+    let get = |env: &[(&str, &str)]| {
+        let mut c = cmd(dir.path());
+        c.env_remove("GEA_CREDENTIAL_STORE");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c
+            .args(["auth", "git-credential", "get"])
+            .write_stdin("protocol=http\nhost=127.0.0.1:9\n\n")
+            .output()
+            .expect("runs");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(
+        get(&[("GEA_HOST", "http://127.0.0.1:9"), ("GEA_TOKEN", "bound")])
+            .contains("password=bound")
+    );
+    assert_eq!(get(&[("GEA_TOKEN", "bare")]), "");
+}
+
 /// Bug this prevents: an environment token for `https://h` adopting a `--host http://h` it is not
 /// for, because the scheme was checked only against saved entries, and the candidate was not yet
 /// one.

@@ -688,12 +688,16 @@ impl<'a> EnvStore<'a> {
             })
         })?;
         let users_own = found.starts_with("GEA_");
+        // By the variable that actually answered: an aliasing environment answers `GEA_HOST` from
+        // the official Gitea CLI's `GITEA_CLI_HOST`, and the warning must name what was set.
         let named = ["GEA_HOST", "GITEA_HOST"]
             .into_iter()
-            .find_map(|var| self.env.get(var).map(|url| (var, url)))
+            .find_map(|var| self.env.lookup(var).map(|found| (found.name, found.value)))
             .or_else(|| {
                 let typed = users_own && self.typed_host.as_ref() == Some(host);
-                env_fallback_instance(self.env).filter(|_| !typed)
+                env_fallback_instance(self.env)
+                    .filter(|_| !typed)
+                    .map(|(var, url)| (var.to_owned(), url))
             });
         // The host as a later run reads it: its whole address where its name alone would read
         // back with another scheme.

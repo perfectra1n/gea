@@ -116,8 +116,9 @@ not configured.
 
 The git credential helper `gea auth setup-git` installs is stricter, since git runs it for
 any host it is configured for: it answers with an environment token only for the instance
-the environment names, only when that instance has no saved login, and never for a --login
-it cannot find. In a job with only GITEA_SERVER_URL and GITEA_TOKEN, `gea auth setup-git`
+the environment names, never for one named only by --host. There it answers for an instance
+with no saved login, and for a saved login whose own stores hold no token, as their
+fallback; never for a --login it cannot find, nor for several logins with none active. In a job with only GITEA_SERVER_URL and GITEA_TOKEN, `gea auth setup-git`
 configures the helper for the job's instance, and the helper gives git the token while it
 is set in git's environment. A bare GEA_TOKEN, naming no instance, is never given to git.
 

@@ -122,28 +122,6 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
     Ok(out)
 }
 
-/// The credential for the host git is asking about, or `None`.
-///
-/// Longest-prefix matching through [`gitea_core::config::Hosts::match_prefix`] rather than a
-/// bare hostname lookup, because two Gitea instances can sit behind one authority at different
-/// path prefixes — the case `setup-git` enables `credential.useHttpPath` for. Matching on the
-/// authority alone would hand instance A's token to instance B.
-/// Resolve a credential for the host git is asking about, renewing an OAuth session first.
-///
-/// # Why the refresh belongs here and not only in `Runtime`
-///
-/// `git` invokes this helper whenever it needs a password, which is typically hours after
-/// `auth login` and never through `Runtime`. An OAuth access token lives an hour, so without
-/// this every `git push` after the first would hand git a token the server has already stopped
-/// accepting.
-///
-/// # Why a failed refresh is a warning, not an error
-///
-/// The module contract above: on `get`, a helper that cannot answer says nothing on stdout and
-/// exits 0. Returning an error here would make one lapsed session break `git push` outright
-/// instead of letting git fall through to the next helper or prompt. So the old token is
-/// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
-/// a push is about to be refused.
 /// Whether [`lookup`] is answering git, or only saying whether it would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -196,6 +174,28 @@ pub(crate) fn would_answer(
     (answers, said)
 }
 
+/// The credential for the host git is asking about, or `None`.
+///
+/// Longest-prefix matching through [`gitea_core::config::Hosts::match_prefix`] rather than a
+/// bare hostname lookup, because two Gitea instances can sit behind one authority at different
+/// path prefixes — the case `setup-git` enables `credential.useHttpPath` for. Matching on the
+/// authority alone would hand instance A's token to instance B. An OAuth session about to lapse
+/// is renewed first (not in [`Mode::Dry`]).
+///
+/// # Why the refresh belongs here and not only in `Runtime`
+///
+/// `git` invokes this helper whenever it needs a password, which is typically hours after
+/// `auth login` and never through `Runtime`. An OAuth access token lives an hour, so without
+/// this every `git push` after the first would hand git a token the server has already stopped
+/// accepting.
+///
+/// # Why a failed refresh is a warning, not an error
+///
+/// The module contract above: on `get`, a helper that cannot answer says nothing on stdout and
+/// exits 0. Returning an error here would make one lapsed session break `git push` outright
+/// instead of letting git fall through to the next helper or prompt. So the old token is
+/// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
+/// a push is about to be refused.
 ///
 /// `None` is no answer; a credential of `None` (only in [`Mode::Dry`]) is a login whose token
 /// may sit in a store out of reach for now.
@@ -243,6 +243,19 @@ fn lookup(
         // An instance with no saved login, that the environment names: the environment's token
         // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved, or a choice
         // between saved logins, is not answered with a token that belongs to no login.
+        // Several logins, none of them active: the choice is the user's, and nothing is answered.
+        Err(_)
+            if globals.login.is_none()
+                && setup.hosts.get(&key).is_some_and(|e| e.logins.len() > 1) =>
+        {
+            if mode == Mode::Dry {
+                say(format!(
+                    "{key} has several logins and none is active: {}",
+                    gitea_core::error::render::command("auth switch", Some(key.as_str()), None)
+                ));
+            }
+            return None;
+        }
         Err(_) if globals.login.is_none() => {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
             for kind in why {
@@ -280,6 +293,13 @@ fn lookup(
         Ok(None) | Err(_) if mode == Mode::Dry && out_of_reach => return Some((login, None)),
         Ok(None) if mode == Mode::Dry => {
             say(format!("{login} has no token stored for {key}"));
+            return None;
+        }
+        Err(e) if mode == Mode::Dry => {
+            say(format!(
+                "{login}'s token could not be read: {}",
+                gitea_core::error::render::headline(e.kind())
+            ));
             return None;
         }
         _ => return None,
