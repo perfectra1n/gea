@@ -524,46 +524,92 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 /// `cmd`'s output, as [`Command::output`] gives it, but stopped (and an error of kind
 /// `TimedOut`) once it has run longer than `limit`. Its stdout and stderr are read as it runs,
 /// so a process that writes a lot cannot block on a full pipe.
+///
+/// git runs in a process group of its own, and the whole group is stopped at the limit, so a
+/// hook or helper it started stops with it. Reading the output also ends at the limit: a process
+/// git started can hold the pipes open after git itself has exited.
 fn output_within(
     mut cmd: Command,
     limit: Option<std::time::Duration>,
 ) -> std::io::Result<std::process::Output> {
     use std::io::Read as _;
     let Some(limit) = limit else { return cmd.output() };
+    own_group(&mut cmd);
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.read_to_end(&mut buf);
             }
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     };
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let deadline = std::time::Instant::now() + limit;
+    let timed_out = |child: &mut std::process::Child| {
+        stop_group(child);
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("git took longer than {}ms and was stopped", limit.as_millis()),
+        )
+    };
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            // This run's own child, by its handle.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("git took longer than {}ms and was stopped", limit.as_millis()),
-            ));
+            return Err(timed_out(&mut child));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    Ok(std::process::Output {
-        status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    })
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    match (stdout.recv_timeout(left()), stderr.recv_timeout(left())) {
+        (Ok(stdout), Ok(stderr)) => Ok(std::process::Output { status, stdout, stderr }),
+        _ => Err(timed_out(&mut child)),
+    }
+}
+
+/// Start `cmd` in a process group of its own, which [`stop_group`] stops whole.
+#[cfg(unix)]
+fn own_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn own_group(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn own_group(_: &mut Command) {}
+
+/// Stop `child` and every process in its group, then reap it.
+fn stop_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = i32::try_from(child.id()).ok().and_then(rustix::process::Pid::from_raw) {
+        // The group `own_group` made, whose id is the child's own pid: this run's processes only.
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(windows)]
+    {
+        // The tree under this run's own child, by its pid; `kill` below is the fallback.
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -586,6 +632,49 @@ mod tests {
         quick.args(["-c", "echo ok"]);
         let out = output_within(quick, Some(std::time::Duration::from_secs(5))).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+    }
+
+    /// Bug this prevents: a git that exits while something it started (a hook's background
+    /// job) still holds its stdout keeping completion waiting until that ends, past the limit,
+    /// since the output was read until every writer had closed it.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_left_holding_the_output_does_not_outlast_the_limit() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5 & echo ok"]);
+        let started = std::time::Instant::now();
+        let _ = output_within(cmd, Some(std::time::Duration::from_millis(500)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    /// Bug this prevents: a git stopped at its limit leaving what it started (a hook, a
+    /// credential helper) running. git runs in a process group of its own, which is stopped
+    /// whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_process_takes_what_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()));
+        let e = output_within(cmd, Some(std::time::Duration::from_millis(300))).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = pid.trim();
+        // Reaped by init once killed; give it a moment.
+        let mut alive = true;
+        for _ in 0..50 {
+            let status = std::process::Command::new("sh")
+                .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+                .status()
+                .unwrap();
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive, "the background sleep {pid} outlived the stopped process");
     }
     use crate::context::git::{Checkout, in_the_way};
 

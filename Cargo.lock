@@ -1591,6 +1591,7 @@ dependencies = [
  "jiff",
  "keyring",
  "reqwest",
+ "rustix",
  "secrecy",
  "serde",
  "serde_json",
