@@ -23,33 +23,61 @@ use std::str::FromStr;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseIdError {
     pub input: String,
+    grammar: Grammar,
+}
+
+/// What was being read, for the refusal's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grammar {
+    /// A per-repository number, written with or without one `#`.
+    Number { noun: &'static str },
+    /// A database id, never written with `#`; `hash` is what a `#` marks where this id is used.
+    Id { noun: &'static str, hash: &'static str },
 }
 
 impl fmt::Display for ParseIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let input = &self.input;
+        let (noun, hash) = match self.grammar {
+            Grammar::Number { noun } => (noun, None),
+            Grammar::Id { noun, hash } => (noun, Some(hash)),
+        };
         let trimmed = input.trim();
-        if trimmed.starts_with("##") {
-            return write!(f, "{input:?} is not a number: write it with at most one `#`");
+        match hash {
+            // An id written as a number: `#` marks something else where this id is used.
+            Some(hash) if trimmed.strip_prefix('#').and_then(positive).is_some() => {
+                return write!(
+                    f,
+                    "{input:?} is not {noun}: `#` marks {hash}, so write the id without it"
+                );
+            }
+            None if trimmed.starts_with("##") => {
+                return write!(f, "{input:?} is not {noun}: write it with at most one `#`");
+            }
+            _ => {}
         }
-        let hashed = trimmed.strip_prefix('#');
-        let digits = hashed.unwrap_or(trimmed);
+        let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return write!(f, "{input:?} is not a number");
+            return write!(f, "{input:?} is not {noun}");
         }
         if digits.bytes().all(|b| b == b'0') {
-            return write!(f, "{input:?} is not an id: they are numbered from 1");
+            return write!(f, "{input:?} is not {noun}: they are numbered from 1");
         }
-        if digits.parse::<i64>().is_err() {
-            return write!(f, "{input:?} is too large to be an id");
-        }
-        // Digits that parse: only a database id refuses them, for their `#`.
-        write!(
-            f,
-            "{input:?} is not an id: `#` marks an issue or pull request number, so write the id \
-             without it"
-        )
+        write!(f, "{input:?} is too large to be {noun}")
     }
+}
+
+impl std::error::Error for ParseIdError {}
+
+/// `s` as an id: ASCII digits, at least 1, after the one leading `#` a number may have. `+3`
+/// and `-3` are what `i64` would take, and neither is anything a user means.
+fn parse_id(s: &str, grammar: Grammar) -> Result<i64, ParseIdError> {
+    let t = s.trim();
+    let t = match grammar {
+        Grammar::Number { .. } => t.strip_prefix('#').unwrap_or(t),
+        Grammar::Id { .. } => t,
+    };
+    positive(t).ok_or_else(|| ParseIdError { input: crate::types::masked(s), grammar })
 }
 
 /// `s` as a strictly positive decimal number: ASCII digits and nothing else, no sign.
@@ -60,19 +88,9 @@ fn positive(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
-impl std::error::Error for ParseIdError {}
-
-/// `s` as an id, with one leading `#` taken off only when `hash` allows it: ASCII digits, at
-/// least 1. `+3` and `-3` are what `i64` would take, and neither is anything a user means.
-fn parse_id(s: &str, hash: bool) -> Result<i64, ParseIdError> {
-    let t = s.trim();
-    let t = if hash { t.strip_prefix('#').unwrap_or(t) } else { t };
-    positive(t).ok_or_else(|| ParseIdError { input: crate::http::redact::typed(s) })
-}
-
 /// A per-repository number, the `#42` users see: parses with or without one leading `#`.
 macro_rules! number_id {
-    ($(#[$m:meta])* $name:ident) => {
+    ($noun:literal, $(#[$m:meta])* $name:ident) => {
         int_id!(@base $(#[$m])* $name);
 
         impl FromStr for $name {
@@ -80,7 +98,7 @@ macro_rules! number_id {
 
             /// Accepts one leading `#`, so `gea issue view '#42'` works as users expect.
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                parse_id(s, true).map(Self)
+                parse_id(s, Grammar::Number { noun: $noun }).map(Self)
             }
         }
     };
@@ -89,14 +107,17 @@ macro_rules! number_id {
 /// A global database id. Never written with `#`, which is how a *number* is written: reading
 /// `#3` as id 3 would act on whatever row has that id.
 macro_rules! int_id {
-    ($(#[$m:meta])* $name:ident) => {
+    ($noun:literal, $(#[$m:meta])* $name:ident) => {
+        int_id!($noun, hash "an issue or pull request number", $(#[$m])* $name);
+    };
+    ($noun:literal, hash $hash:literal, $(#[$m:meta])* $name:ident) => {
         int_id!(@base $(#[$m])* $name);
 
         impl FromStr for $name {
             type Err = ParseIdError;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                parse_id(s, false).map(Self)
+                parse_id(s, Grammar::Id { noun: $noun, hash: $hash }).map(Self)
             }
         }
     };
@@ -134,62 +155,54 @@ macro_rules! int_id {
     };
 }
 
-int_id!(
-    /// Global database id of an issue. **Not** the number users see — that is [`IssueIndex`].
-    IssueId
-);
-number_id!(
-    /// Per-repository issue or pull-request number. This is what `#42` means, and what
+int_id!("an issue id", /// Global database id of an issue. **Not** the number users see — that is [`IssueIndex`].
+    IssueId);
+number_id!("an issue or pull request number", /// Per-repository issue or pull-request number. This is what `#42` means, and what
     /// `/issues/{index}` and `/pulls/{index}` want.
-    IssueIndex
-);
-int_id!(
-    /// Global database id of a pull request. Differs from the pull request's [`IssueIndex`].
-    PullRequestId
-);
-int_id!(/// Global database id of a repository.
+    IssueIndex);
+int_id!("a pull request id", /// Global database id of a pull request. Differs from the pull request's [`IssueIndex`].
+    PullRequestId);
+int_id!("a repository id", /// Global database id of a repository.
     RepoId);
-int_id!(/// Global database id of a user.
+int_id!("a user id", /// Global database id of a user.
     UserId);
-int_id!(/// Global database id of an organization.
+int_id!("an organization id", /// Global database id of an organization.
     OrgId);
-int_id!(/// Global database id of a team.
+int_id!("a team id", /// Global database id of a team.
     TeamId);
-int_id!(/// Global database id of a comment.
+int_id!("a comment id", /// Global database id of a comment.
     CommentId);
-int_id!(/// Global database id of a label.
+int_id!("a label id", /// Global database id of a label.
     LabelId);
-int_id!(/// Global database id of a milestone.
+int_id!("a milestone id", /// Global database id of a milestone.
     MilestoneId);
-int_id!(/// Global database id of a release.
+int_id!("a release id", /// Global database id of a release.
     ReleaseId);
-int_id!(/// Global database id of an attachment.
+int_id!("an attachment id", /// Global database id of an attachment.
     AttachmentId);
-int_id!(/// Global database id of an Actions run.
+int_id!("a run id", hash "a run number", /// Global database id of an Actions run.
     RunId);
-int_id!(/// Global database id of an Actions job.
+int_id!("a job id", /// Global database id of an Actions job.
     JobId);
-int_id!(/// Global database id of an Actions artifact.
+int_id!("an artifact id", /// Global database id of an Actions artifact.
     ArtifactId);
-int_id!(/// Global database id of a webhook.
+int_id!("a webhook id", /// Global database id of a webhook.
     HookId);
-int_id!(/// Global database id of an SSH or deploy key.
+int_id!("a key id", /// Global database id of an SSH or deploy key.
     KeyId);
-int_id!(/// Global database id of a tracked-time entry.
+int_id!("a tracked time id", /// Global database id of a tracked-time entry.
     TrackedTimeId);
-int_id!(/// Global database id of a pull-request review.
+int_id!("a review id", /// Global database id of a pull-request review.
     ReviewId);
-int_id!(/// Global database id of a project board.
+int_id!("a project id", /// Global database id of a project board.
     ProjectId);
-int_id!(/// Global database id of a column on a project board.
+int_id!("a project column id", /// Global database id of a column on a project board.
     ColumnId);
-int_id!(/// Global database id of a notification thread.
+int_id!("a notification thread id", /// Global database id of a notification thread.
     NotificationId);
-int_id!(
-    /// Global database id of a tag protection rule. Users name a rule by its pattern; this is
+int_id!("a tag protection rule id", /// Global database id of a tag protection rule. Users name a rule by its pattern; this is
     /// what the routes take once `gea` has found it.
-    TagProtectionId
-);
+    TagProtectionId);
 
 impl TryFrom<TagProtectionId> for i32 {
     type Error = crate::Error;
@@ -205,11 +218,9 @@ impl TryFrom<TagProtectionId> for i32 {
     }
 }
 
-number_id!(
-    /// Per-repository Actions run number, the `#3623` the web UI shows. **Not** the id the
+number_id!("a run number", /// Per-repository Actions run number, the `#3623` the web UI shows. **Not** the id the
     /// run routes take; that is [`RunId`].
-    RunNumber
-);
+    RunNumber);
 
 #[cfg(test)]
 mod tests {
@@ -279,6 +290,17 @@ mod tests {
             assert!(!said(not_zero).contains("numbered from 1"), "{not_zero}: {}", said(not_zero));
         }
         assert!(said("##3").contains("one `#`"), "{}", said("##3"));
+        // Each type says what it is, and what a `#` would have meant there.
+        assert!(said("0").contains("is not an issue or pull request number"), "{}", said("0"));
+        let run = "0".parse::<RunNumber>().unwrap_err().to_string();
+        assert!(run.contains("is not a run number") && run.contains("numbered from 1"), "{run}");
+        let id = "#3".parse::<RunId>().unwrap_err().to_string();
+        assert!(id.contains("`#` marks a run number"), "{id}");
+        let id = "#3".parse::<CommentId>().unwrap_err().to_string();
+        assert!(
+            id.contains("is not a comment id") && id.contains("an issue or pull request number"),
+            "{id}"
+        );
         assert_eq!(" 3 ".parse::<CommentId>().unwrap(), CommentId::new(3));
     }
 
