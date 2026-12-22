@@ -1066,7 +1066,13 @@ fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) 
     if let Some(tree) = tree {
         let busy = match tree.operation_in_progress() {
             Ok(Some(op)) => Some(format!("{} is stopped there", op.noun())),
-            Ok(None) => match tree.try_run(&["status", "--porcelain", "--untracked-files=all"]) {
+            Ok(None) => match tree.try_run(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                // A submodule's own changes and commits too, whatever the configuration hides.
+                "--ignore-submodules=none",
+            ]) {
                 Ok(out) if out.ok && out.stdout.trim().is_empty() => hidden_files(tree, worktree)
                     .map(|files| format!("git was told to look away from {}", files.join(", "))),
                 Ok(out) if out.ok => Some("it holds changes or untracked files".to_owned()),
@@ -1084,12 +1090,47 @@ fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) 
         Ok(out) if out.ok => remove_empty_parents(worktree),
         // git refuses any worktree holding a submodule, work or none; the checks above found
         // none here, so that refusal alone is no reason to keep it.
-        Ok(out) if tree.is_some() && out.stderr.contains("containing submodules") => {
-            remove_scratch_worktree(git, worktree);
-        }
+        Ok(out) if out.stderr.contains("containing submodules") => match tree {
+            Some(tree) => match submodule_work(tree) {
+                None => remove_scratch_worktree(git, worktree),
+                Some(why) => warn_kept(worktree, &why),
+            },
+            None => warn_kept(worktree, out.stderr.trim()),
+        },
         Ok(out) => warn_kept(worktree, out.stderr.trim()),
         Err(e) if gitea_core::dry_run::withheld(&e) => {}
         Err(e) => warn_kept(worktree, &e.to_string()),
+    }
+}
+
+/// What a worktree's submodules hold that `--force` would throw away, or `None` when there is
+/// nothing: a submodule whose HEAD is off the commit the worktree records for it (`+`, a commit
+/// made there; `U`, a conflict), or one with changes or untracked files of its own, nested ones
+/// included. Asked before git is told to remove a worktree with submodules by force.
+fn submodule_work(tree: &dyn GitCtx) -> Option<String> {
+    let Ok(listed) = tree.run(&["submodule", "status", "--recursive"]) else {
+        return Some("its submodules could not be read".to_owned());
+    };
+    let moved: Vec<&str> = listed
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with(['+', 'U']))
+        .filter_map(|l| l[1..].split_whitespace().nth(1))
+        .collect();
+    if !moved.is_empty() {
+        return Some(format!("its submodule {} has commits of its own", moved.join(", ")));
+    }
+    let inside = [
+        "submodule",
+        "foreach",
+        "--quiet",
+        "--recursive",
+        "git status --porcelain --untracked-files=all --ignore-submodules=none",
+    ];
+    match tree.run(&inside) {
+        Ok(out) if out.stdout.trim().is_empty() => None,
+        Ok(_) => Some("its submodules hold changes or untracked files".to_owned()),
+        Err(e) => Some(e.to_string()),
     }
 }
 
@@ -3244,6 +3285,19 @@ mod tests {
         sh(scratch.path(), &["worktree", "add", "--quiet", "-b", "fix/back", &path, "HEAD"]);
         sh(Path::new(&path), &["submodule", "update", "-q", "--init"]);
         let tree = gitea_core::context::git::GitCli::in_dir(&path);
+        // Bug this prevents: the `--force` that git needs for a submodule throwing away work
+        // inside it: a commit made there (its HEAD off the recorded commit), or an untracked
+        // file. Either keeps the worktree, whatever the configuration hides from `git status`.
+        sh(scratch.path(), &["config", "diff.ignoreSubmodules", "all"]);
+        let sub = Path::new(&path).join("lib");
+        sh(&sub, &["commit", "-q", "--allow-empty", "-m", "work in the submodule"]);
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).exists(), "a commit in the submodule keeps it");
+        sh(&sub, &["checkout", "-q", "HEAD~1"]);
+        std::fs::write(sub.join("notes"), "mine\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(sub.join("notes").is_file(), "an untracked file in the submodule keeps it");
+        std::fs::remove_file(sub.join("notes")).unwrap();
         remove_worktree(&git, Some(&tree), &path);
         assert!(!Path::new(&path).exists(), "removed");
     }

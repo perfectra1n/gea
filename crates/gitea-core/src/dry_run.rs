@@ -562,6 +562,7 @@ const READ_FORMS: &[ReadForm] = &[
             "--branch",
             "-z",
             "--untracked-files=",
+            "--ignore-submodules=",
         ],
         positionals: Positionals::Any,
     },
