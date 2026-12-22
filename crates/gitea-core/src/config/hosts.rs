@@ -1580,16 +1580,21 @@ impl Hosts {
 }
 
 /// `url` without the userinfo in its authority, cut at the authority's last `@`: `None` when
-/// it has none, an `Err` when it has an `@` the authority cannot be read around (one past the
-/// first `/`, as a password with a `/` in it puts it), which nothing should rewrite.
+/// it has none (an `@` in its path included), an `Err` when what stands before an `@` past the
+/// authority reads as a userinfo cut short (`me:s3cr/et@h`, a `/` in the password), which
+/// nothing should rewrite.
 fn without_userinfo(url: &str) -> Option<std::result::Result<String, ()>> {
     let (scheme, rest) = url.split_once("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     match authority.rfind('@') {
         Some(at) => Some(Ok(format!("{scheme}://{}{tail}", &authority[at + 1..]))),
-        None if tail.contains('@') => Some(Err(())),
-        None => None,
+        // An `@` past the authority is a path's own unless what stands before the first one
+        // reads as a userinfo cut short at a `/` in its password (`me:s3cr/et@h`).
+        None => {
+            let before = rest.split_once('@')?.0;
+            before.contains(':').then_some(Err(()))
+        }
     }
 }
 
@@ -2514,6 +2519,13 @@ mod tests {
             assert_eq!(hosts.hosts()[0].url, want, "{url}");
             assert!(!format!("{:?}", hosts.warnings()).contains("cannot read around"), "{url}");
         }
+        // An `@` in a path is no userinfo: the address is left alone, and nothing said.
+        let url = "https://h.example/gitea@2";
+        std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
+            .unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        assert_eq!(hosts.hosts()[0].url, url);
+        assert!(!format!("{:?}", hosts.warnings()).contains("cannot read around"));
         // One whose `@` cannot be read around is left as it is, never masked, and said.
         let url = "https://me:s3cr/et@h.example";
         std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
