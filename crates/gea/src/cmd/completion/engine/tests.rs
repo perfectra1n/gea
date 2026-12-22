@@ -896,3 +896,22 @@ fn typed_text_is_sent_where_the_server_filters() {
     tab(&["gea", "branch", "view", ""], &fake);
     assert_eq!(last("/api/v1/repos/o/r/branches", "q"), None);
 }
+
+/// Bug this prevents: `gea issue view --repo=o<TAB>` completing the issue-number argument too,
+/// with `--repo=o` as what was typed: the issues were fetched for nothing (twice the time), and a
+/// searching source sent `--repo=o` to the server as its query. A word that starts with `-` is a
+/// flag, so no positional argument is completed for it.
+#[test]
+fn a_flag_with_its_value_completes_only_the_flag() {
+    let fake = Arc::new(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/issues",
+        Canned::json(200, ISSUES),
+    ));
+    let found = tab(&["gea", "issue", "view", "--repo=o"], &fake);
+    assert!(found.iter().all(|f| f.starts_with("--repo=")), "{found:?}");
+    let calls = fake.calls();
+    assert!(calls.iter().all(|c| !c.path.ends_with("/issues")), "{calls:?}");
+    assert!(calls.iter().all(|c| !c.query.contains("--repo")), "{calls:?}");
+}

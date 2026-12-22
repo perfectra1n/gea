@@ -386,8 +386,15 @@ fn walk(cmd: Command, path: &str, ctx: &Arc<Context>) -> Command {
         Some(source) => {
             let ctx = Arc::clone(ctx);
             let id = arg.get_id().as_str().to_owned();
+            let positional = arg.is_positional();
             arg.add(ArgValueCompleter::new(move |current: &std::ffi::OsStr| {
-                candidates(source, &ctx, &id, &current.to_string_lossy())
+                let current = current.to_string_lossy();
+                // A word that starts with `-` is a flag (`--repo=o`), which clap also offers to
+                // the positional: nothing is fetched for it, and it is never sent as a query.
+                if positional && current.starts_with('-') {
+                    return Vec::new();
+                }
+                candidates(source, &ctx, &id, &current)
             }))
         }
         None => arg,
