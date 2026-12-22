@@ -41,7 +41,7 @@
 //! will ever show it (measured on 28.1), so without the check a typo is a comment that silently
 //! never existed.
 
-use crate::output::table::Cell;
+use crate::output::table::{Cell, defang_line};
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -208,8 +208,11 @@ pub async fn run(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Read once, so its notice (when it cannot be read) is said once.
+    let me = super::lifecycle::whoami(&api, &found).await?;
+    let me = me.as_deref();
     if !args.in_editor {
-        return send(rt, globals, args, &api, &found, checked, emit).await;
+        return send(rt, globals, args, (&api, &found, me), checked, emit).await;
     }
     let event = checked.event;
     // A verdict given with the flags is refused over a pending draft before the editor opens,
@@ -218,7 +221,7 @@ pub async fn run(
     if let Some(event) = &event
         && *event != ReviewStateType::Pending
     {
-        drafted(&api, &found, rt.host(), event, (args, 0)).await?;
+        drafted(&api, &found, rt.host(), event, me, (args, 0)).await?;
     }
     let edited = edit_on_diff(rt, &api, &found).await?;
     if nothing_to_send(edited.comments.is_empty(), event.is_none(), args.body.given()) {
@@ -234,9 +237,11 @@ pub async fn run(
         };
         let pinned = edited.commit;
         let checked = Checked { event: Some(event), comments: edited.comments, pinned };
-        send(rt, globals, args, &api, &found, checked, emit).await
+        send(rt, globals, args, (&api, &found, me), checked, emit).await
     };
-    sent.await.map_err(|e| keep_draft_on(e, || save_draft(rt, &found, &edited.text)))
+    sent.await.map_err(|e| {
+        keep_draft_on(e, "your review comments", || save_draft(rt, &found, &edited.text, "diff"))
+    })
 }
 
 /// Whether an editor review has nothing to send: no comment written, no verdict, and no body
@@ -245,14 +250,14 @@ fn nothing_to_send(no_comments: bool, no_verdict: bool, body_given: bool) -> boo
     no_comments && no_verdict && !body_given
 }
 
-/// `err`, naming where the editor session was saved. A dry run's withheld write lost nothing,
-/// and is returned as it is.
-fn keep_draft_on(mut err: Error, keep: impl FnOnce() -> Option<PathBuf>) -> Error {
+/// `err`, naming where `what` (text typed in an editor or a prompt) was saved. A dry run's
+/// withheld write lost nothing, and is returned as it is.
+fn keep_draft_on(mut err: Error, what: &str, keep: impl FnOnce() -> Option<PathBuf>) -> Error {
     if gitea_core::dry_run::withheld(&err) {
         return err;
     }
     let Some(path) = keep() else { return err };
-    let saved = format!("your review comments are saved in {}", path.display());
+    let saved = format!("{what} is saved in {}", path.display());
     let hint = match err.ctx.hint.take() {
         Some(hint) => format!("{hint}; {saved}"),
         None => saved,
@@ -261,13 +266,12 @@ fn keep_draft_on(mut err: Error, keep: impl FnOnce() -> Option<PathBuf>) -> Erro
 }
 
 /// Resolve the verdict, the commit (`--commit`, or the head an editor review was written on)
-/// and the body, and send the review.
+/// and the body, and send the review. `me` is my login, `None` when it cannot be read.
 async fn send(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &Args,
-    api: &Api,
-    found: &common::Found,
+    (api, found, me): (&Api, &common::Found, Option<&str>),
     Checked { event, comments, pinned }: Checked,
     emit: &mut Emit,
 ) -> Result<()> {
@@ -287,60 +291,140 @@ async fn send(
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
     // and again before sending: a draft started in the browser meanwhile is folded in as well.
     // A pending review is added to the draft, if there is one: Gitea's `GetCurrentReview` again.
-    let draft = drafted(api, found, rt.host(), &event, (args, comments.len())).await?;
-    let body = body(rt, args, &event, comments.is_empty(), draft.as_ref())?;
-
-    // Added to a draft, the draft keeps its commit: Gitea moves the whole draft to the commit
-    // sent, which would hide from `submit` that it was written on an older head.
-    if let Some(draft) = &draft {
-        if comments.is_empty() && body == draft.body {
-            return Err(usage(format!(
-                "nothing to add to pending review {} on #{}: no inline comment, and the body is \
-                 the draft's own; nothing was sent",
-                draft.id, found.pr.number
-            )));
-        }
-        if !comments.is_empty() && named.is_none() {
-            confirm_moved_draft(draft, head.as_deref().unwrap_or_default(), found, args.yes)?;
-        }
-    }
-    // Read again once every question is answered (an editor, a prompt, a confirmation): a draft
-    // changed meanwhile, in the browser or by another run, would be overwritten with what was
-    // read before.
-    let now = drafted(api, found, rt.host(), &event, (args, comments.len())).await?;
-    let shape =
-        |d: &Option<PullReview>| d.as_ref().map(|d| (d.id, d.body.clone(), d.comments_count));
-    if shape(&now) != shape(&draft) {
+    let drafts = drafted(api, found, rt.host(), &event, me, (args, comments.len())).await?;
+    // A draft is reused (its body, its commit) only when it is known to be mine.
+    let draft = me.and(drafts.first().cloned());
+    let unknown = me.is_none() && !drafts.is_empty();
+    if unknown && !args.body.given() {
         return Err(usage(format!(
-            "your pending review on #{} changed while this review was being written; nothing \
-             was sent, so run it again",
-            found.pr.number
+            "who you are could not be read (GET /user needs a token with read:user), so pending \
+             review {} on #{} may not be yours and its body is not kept, while Gitea would \
+             replace yours with the one sent; pass -b/--body, -F/--body-file or -e/--editor, or \
+             use a token with read:user",
+            drafts[0].id, found.pr.number
         )));
     }
-    let kept = draft.as_ref().map(|d| d.commit_id.clone()).filter(|c| !c.is_empty());
-    let commit_id = named.or(kept).or(head);
-
-    let options = CreatePullReviewOptions {
-        body: Some(body),
-        event: Some(event.clone()),
-        comments: (!comments.is_empty()).then_some(comments),
-        commit_id,
+    let keep = Keep::of(draft.as_ref(), unknown);
+    let (body, typed) = body(rt, args, &event, comments.is_empty(), &keep)?;
+    let kept_text = body.clone();
+    let finish = async {
+        // Added to a draft, the draft keeps its commit: Gitea moves the whole draft to the
+        // commit sent, which would hide from `submit` that it was written on an older head.
+        if let Some(draft) = &draft {
+            if comments.is_empty() && body == draft.body {
+                return Err(usage(format!(
+                    "nothing to add to pending review {} on #{}: no inline comment, and the body \
+                     is the draft's own; nothing was sent",
+                    draft.id, found.pr.number
+                )));
+            }
+            match &named {
+                Some(named) => confirm_moved_commit(draft, named, found, args.yes)?,
+                None if !comments.is_empty() => {
+                    confirm_moved_draft(
+                        draft,
+                        head.as_deref().unwrap_or_default(),
+                        found,
+                        args.yes,
+                    )?;
+                }
+                None => {}
+            }
+        }
+        // Read again once every question is answered (an editor, a prompt, a confirmation): a
+        // draft changed meanwhile, in the browser or by another run, would be overwritten with
+        // what was read before.
+        let now = drafted(api, found, rt.host(), &event, me, (args, comments.len())).await?;
+        let shape = |d: &[PullReview]| -> Vec<(ReviewId, String, i64)> {
+            d.iter().map(|d| (d.id, d.body.clone(), d.comments_count)).collect()
+        };
+        if shape(&now) != shape(&drafts) {
+            return Err(usage(format!(
+                "your pending review on #{} changed while this review was being written; \
+                 nothing was sent, so run it again",
+                found.pr.number
+            )));
+        }
+        let kept = draft.as_ref().map(|d| d.commit_id.clone()).filter(|c| !c.is_empty());
+        let options = CreatePullReviewOptions {
+            body: Some(body),
+            event: Some(event.clone()),
+            comments: (!comments.is_empty()).then_some(comments),
+            commit_id: named.or(kept).or(head),
+        };
+        api.repo()
+            .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
+            .await
     };
-    let review = api
-        .repo()
-        .create_pull_review(&found.slug.owner, &found.slug.name, found.index(), &options)
-        .await?;
+    // Whatever refuses it from here on, a body typed in an editor or a prompt is kept.
+    let review = finish.await.map_err(|e| match typed {
+        true => keep_draft_on(e, "your review body", || save_draft(rt, found, &kept_text, "md")),
+        false => e,
+    })?;
 
     if emit.machine() {
         return emit.json(&review);
     }
     let note = match event {
         // raw on purpose: numbers and a printed command, which `command` defangs
-        ReviewStateType::Pending => pending_note(found, rt.host(), review.id, draft.is_some()),
+        ReviewStateType::Pending => {
+            let added = drafts.iter().any(|d| d.id == review.id);
+            pending_note(found, rt.host(), review.id, added)
+        }
         _ => format!("{} review submitted on #{}", event.as_str(), found.pr.number),
     };
     support::note(rt.term(), &note);
     Ok(())
+}
+
+/// What a draft lends this review's body.
+#[derive(Default)]
+struct Keep<'a> {
+    /// The body sent when none is given, and the editor's seed: the draft's own.
+    body: &'a str,
+    /// The draft has the words Gitea asks for already (a body or an inline comment).
+    has_words: bool,
+    /// An empty body would wipe a draft's: refused from a flag, cancelled from an editor.
+    guard: bool,
+}
+
+impl<'a> Keep<'a> {
+    /// What `draft` (mine) lends; with none, but drafts in view that may be mine (`unknown`),
+    /// nothing, and an empty body is guarded against.
+    fn of(draft: Option<&'a PullReview>, unknown: bool) -> Self {
+        match draft {
+            Some(d) => Self {
+                body: &d.body,
+                has_words: d.comments_count > 0 || !d.body.trim().is_empty(),
+                guard: !d.body.trim().is_empty(),
+            },
+            None => Self { guard: unknown, ..Self::default() },
+        }
+    }
+}
+
+/// Confirm `--commit` moving a draft written on another commit: Gitea moves the whole draft to
+/// the commit sent, so `submit` would no longer see what it was written on.
+fn confirm_moved_commit(
+    draft: &PullReview,
+    named: &str,
+    found: &common::Found,
+    yes: YesArg,
+) -> Result<()> {
+    let was = draft.commit_id.as_str();
+    if was.is_empty() || was == named {
+        return Ok(());
+    }
+    let short = |sha: &str| sha.chars().take(7).collect::<String>();
+    let question = format!(
+        "Pending review {} on #{} was written on {}; --commit moves the whole draft to {}. Move \
+         it?",
+        draft.id,
+        found.pr.number,
+        short(was),
+        short(named)
+    );
+    interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
 
 /// The pull request's head as its base repository has it: `refs/pull/N/head`, the commit Gitea
@@ -351,6 +435,18 @@ pub(crate) async fn base_head(api: &Api, found: &common::Found) -> Result<Option
     let pulled = crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await?;
     let branch = || found.pr.head.as_ref().map(|h| h.sha.clone());
     Ok(pulled.or_else(branch).filter(|sha| !sha.is_empty()))
+}
+
+/// [`base_head`] read afresh: with no `refs/pull/N/head`, the pull request is read again rather
+/// than taken from `found`, which was read before whatever has happened since.
+pub(crate) async fn base_head_now(api: &Api, found: &common::Found) -> Result<Option<String>> {
+    let pulled = crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await?;
+    if let Some(sha) = pulled.filter(|sha| !sha.is_empty()) {
+        return Ok(Some(sha));
+    }
+    let (o, n) = (&found.slug.owner, &found.slug.name);
+    let pr = api.repo().get_pull_request(o, n, found.index()).await?;
+    Ok(pr.head.map(|h| h.sha).filter(|sha| !sha.is_empty()))
 }
 
 /// Confirm new inline comments on a draft written on another commit than `head`: Gitea places
@@ -392,8 +488,8 @@ fn pending_note(found: &common::Found, host: &HostKey, id: ReviewId, added: bool
     }
 }
 
-/// My pending review on the pull request, which Gitea's `SubmitReview` (28.4) folds this review
-/// into: `None` when there is none.
+/// The pending reviews on the pull request this review would be folded into by Gitea's
+/// `SubmitReview` (28.4): mine, or, with no login (`me`), every one in view.
 ///
 /// A review that is not pending is refused while there is one: Gitea would publish the draft
 /// with the new verdict, its body replaced by the new one, so a draft started in the browser or
@@ -404,13 +500,15 @@ async fn drafted(
     found: &common::Found,
     host: &HostKey,
     event: &ReviewStateType,
+    me: Option<&str>,
     (args, comments): (&Args, usize),
-) -> Result<Option<PullReview>> {
-    let mut drafts = super::lifecycle::my_drafts(api, found).await?.mine;
+) -> Result<Vec<PullReview>> {
+    let drafts = super::lifecycle::my_drafts(api, found, me).await?;
     if *event != ReviewStateType::Pending {
-        return refuse_over(found, host, event, &drafts, args, comments).map(|()| None);
+        refuse_over(found, host, event, (&drafts, me.is_some()), args, comments)?;
+        return Ok(drafts);
     }
-    if drafts.len() > 1 {
+    if me.is_some() && drafts.len() > 1 {
         let ids: Vec<String> = drafts.iter().map(|r| r.id.to_string()).collect();
         return Err(usage(format!(
             "you have {} pending reviews on #{} ({}), and Gitea would add to one of them; submit \
@@ -420,10 +518,12 @@ async fn drafted(
             ids.join(", ")
         )));
     }
-    Ok(drafts.pop())
+    Ok(drafts)
 }
 
-/// Refuse a review that is not pending while `drafts`, my pending reviews, are not empty.
+/// Refuse a review that is not pending while `drafts`, the pending reviews that may be mine, are
+/// not empty. `known` is whether they are known to be mine (my login could be read); if not,
+/// each is named with its author, and no delete is offered.
 ///
 /// The refusal says that this run's own words (`comments` inline comments, and the body given
 /// with `args`) were not sent either, how to add the comments to the draft first, and carries the
@@ -432,7 +532,7 @@ fn refuse_over(
     found: &common::Found,
     host: &HostKey,
     event: &ReviewStateType,
-    drafts: &[PullReview],
+    (drafts, known): (&[PullReview], bool),
     args: &Args,
     comments: usize,
 ) -> Result<()> {
@@ -443,7 +543,8 @@ fn refuse_over(
         .iter()
         .map(|d| {
             let k = d.comments_count;
-            format!("pending review {} ({k} inline comment{})", d.id, plural(k))
+            let by = d.user.as_ref().map_or("someone".into(), |u| defang_line(&u.login));
+            format!("pending review {} by {by} ({k} inline comment{})", d.id, plural(k))
         })
         .collect();
     let flag = match event {
@@ -459,21 +560,36 @@ fn refuse_over(
     if args.body.given() {
         own.push("its body".to_owned());
     }
-    let mut submit =
-        found.command(host, &format!("pr review submit {n} --review {} {flag}", first.id));
+    let words = if known {
+        format!("pr review submit {n} --review {} {flag}", first.id)
+    } else {
+        // Without a login, `--review` is refused: Gitea finds the caller's own draft itself.
+        format!("pr review submit {n} {flag}")
+    };
+    let mut submit = found.command(host, &words);
     match (&args.body.body, &args.body.body_file) {
         (Some(text), _) => submit = submit.flag_value("-b", text),
         (None, Some(file)) if file != "-" => submit = submit.flag_value("-F", file),
         _ if args.body.editor => submit = submit.flag("-e"),
         _ => {}
     }
-    let delete = found.command(host, &format!("pr review delete {n} --review {}", first.id));
-    let mut said = format!(
-        "you have {} on #{n}, and Gitea would publish it as this {} review, its body replaced; \
-         nothing was sent",
-        named.join(" and "),
-        event.as_str()
-    );
+    let mut said = if known {
+        format!(
+            "you have {} on #{n}, and Gitea would publish it as this {} review, its body \
+             replaced; nothing was sent",
+            named.join(" and "),
+            event.as_str()
+        )
+    } else {
+        format!(
+            "{} {} pending on #{n}, and who you are could not be read (GET /user needs a token \
+             with read:user), so any of them may be yours, which Gitea would publish as this {} \
+             review, its body replaced; nothing was sent",
+            named.join(" and "),
+            if drafts.len() == 1 { "is" } else { "are" },
+            event.as_str()
+        )
+    };
     if !own.is_empty() {
         said.push_str(&format!(": this review's {} were not sent", own.join(" and ")));
     }
@@ -485,38 +601,56 @@ fn refuse_over(
     } else {
         String::new()
     };
-    Err(usage(said).with_hint(format!(
-        "{keep}finish the draft with `{submit}`, or discard it with `{delete}`"
-    )))
+    let hint = if known {
+        let delete = found.command(host, &format!("pr review delete {n} --review {}", first.id));
+        format!("{keep}finish the draft with `{submit}`, or discard it with `{delete}`")
+    } else {
+        format!(
+            "{keep}finish your draft with `{submit}`, or use a token with read:user to tell whose \
+             each draft is"
+        )
+    };
+    Err(usage(said).with_hint(hint))
 }
 
-/// The review's body: given, asked for, or empty where Gitea allows that.
+/// The review's body: given, asked for, or empty where Gitea allows that; and whether it was
+/// typed here (in an editor or at a prompt), to be kept if the review is refused after.
 ///
-/// Added to a `draft`, it is the draft's body unless a new one is given (`-e` opens on it):
-/// Gitea replaces the draft's body with the one sent, so an empty one would wipe it. A draft
-/// with a body or an inline comment already has the words Gitea asks for.
+/// What a draft lends is in `keep`: added to a draft, the body is the draft's unless a new one is
+/// given (`-e` opens on it), since Gitea replaces the draft's body with the one sent. An empty
+/// one never wipes it: `-b ''` is refused, and an emptied editor cancels.
 fn body(
     rt: &Runtime,
     args: &Args,
     event: &ReviewStateType,
     no_comments: bool,
-    draft: Option<&PullReview>,
-) -> Result<String> {
-    let kept = draft.map_or("", |d| d.body.as_str());
-    let has_words = draft.is_some_and(|d| d.comments_count > 0 || !d.body.trim().is_empty());
-    let needs_body = needs_body(event) && no_comments && !has_words;
+    keep: &Keep<'_>,
+) -> Result<(String, bool)> {
+    let needs_body = needs_body(event) && no_comments && !keep.has_words;
+    let flagged = super::flagged(&args.body);
     // The whole buffer: a review has no title for an editor's first line to become.
-    let read = args.body.read(rt, kept, Ext::Markdown)?;
-    let read = if needs_body {
-        super::needed_words(read, super::flagged(&args.body), "review body")?
-    } else {
-        read
-    };
-    let body = match read {
-        Some(b) => b,
-        None if !needs_body => kept.to_owned(),
+    let read = args.body.read(rt, keep.body, Ext::Markdown)?;
+    let blank = |text: &str| text.trim().is_empty();
+    let (body, typed) = match read {
+        Some(text) if blank(&text) && keep.guard && flagged => {
+            return Err(usage(
+                "the review body is empty, and it would replace your pending review's; give one \
+                 with words, or leave -b/-F out to keep the draft's",
+            ));
+        }
+        Some(text) if blank(&text) && flagged && needs_body => {
+            return Err(usage(
+                "the review body is empty; give it with -b/--body, -F/--body-file or -e/--editor",
+            ));
+        }
+        // An emptied editor is "never mind", as an emptied prompt is.
+        Some(text) if blank(&text) && (keep.guard || needs_body) => {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
+        Some(text) => (text, args.body.editor),
+        None if !needs_body => (keep.body.to_owned(), false),
         None if support::can_prompt(rt) => {
-            interact::ask(Needed::Flag("--body"), "Review body", None)?
+            (interact::ask(Needed::Flag("--body"), "Review body", None)?, true)
         }
         None => {
             return Err(usage(format!(
@@ -526,10 +660,10 @@ fn body(
             )));
         }
     };
-    if needs_body && body.trim().is_empty() {
+    if (needs_body || keep.guard) && blank(&body) {
         return Err(Error::new(ErrorKind::Cancelled));
     }
-    Ok(body)
+    Ok((body, typed))
 }
 
 /// `--commit`, expanded: by the checkout's git when the pull request is the checkout's
@@ -572,7 +706,8 @@ fn ask_verdict() -> Result<ReviewStateType> {
 /// is not lost (re-opening the editor in a loop is impossible under `--no-input` and a trap
 /// otherwise).
 async fn edit_on_diff(rt: &Runtime, api: &Api, found: &common::Found) -> Result<Edited> {
-    comments_on_diff(api, found, &Interact::of(rt), |text| save_draft(rt, found, text)).await
+    comments_on_diff(api, found, &Interact::of(rt), |text| save_draft(rt, found, text, "diff"))
+        .await
 }
 
 /// [`edit_on_diff`] with the editor and the draft keeper given, so a test can drive it.
@@ -590,7 +725,7 @@ async fn comments_on_diff(
     // The review is pinned to `commit`, so the diff has to be that commit's: a push between
     // reading the head and the download would show the new head's lines and file the comments
     // on the old one's. Read the head again, and refuse if it moved.
-    let now = base_head(api, found).await?.unwrap_or_default();
+    let now = base_head_now(api, found).await?.unwrap_or_default();
     let now = now.as_str();
     if let Some(was) = commit.as_deref()
         && !now.is_empty()
@@ -634,20 +769,36 @@ struct Edited {
     commit: Option<String>,
 }
 
-/// Keep an editor session whose diff was changed, so its comments survive the refusal.
+/// Keep text typed for a review that was then refused (an editor session's comments, a body),
+/// so it survives the refusal: in the configuration's `recover` directory, or, when that cannot
+/// be written, a private file in the temporary directory.
 ///
 /// Best effort: a failure to save is reported by not naming a path.
-fn save_draft(rt: &Runtime, found: &common::Found, text: &str) -> Option<PathBuf> {
-    keep_draft_in(&rt.config().dir().join("recover"), found, text)
+fn save_draft(rt: &Runtime, found: &common::Found, text: &str, ext: &str) -> Option<PathBuf> {
+    keep_draft_in(&rt.config().dir().join("recover"), found, text, ext).or_else(|| {
+        let prefix = draft_prefix(found);
+        let target = support::fs::Target::Fresh { prefix: &prefix, ext };
+        support::fs::write_private(target, text.as_bytes()).ok()
+    })
+}
+
+/// The name a kept draft of `found`'s review starts with.
+fn draft_prefix(found: &common::Found) -> String {
+    let safe: String =
+        found.slug.to_string().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    format!("pr-review-{safe}-{}", found.pr.number)
 }
 
 /// [`save_draft`] in `dir`: a file of its own for each session, so a second refusal never
 /// replaces the comments the first one kept.
-fn keep_draft_in(dir: &std::path::Path, found: &common::Found, text: &str) -> Option<PathBuf> {
-    let safe: String =
-        found.slug.to_string().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    let prefix = format!("pr-review-{safe}-{}", found.pr.number);
-    let target = support::fs::Target::FreshIn { dir, prefix: &prefix, ext: "diff" };
+fn keep_draft_in(
+    dir: &std::path::Path,
+    found: &common::Found,
+    text: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    let prefix = draft_prefix(found);
+    let target = support::fs::Target::FreshIn { dir, prefix: &prefix, ext };
     support::fs::write_private(target, text.as_bytes()).ok()
 }
 
@@ -1107,6 +1258,159 @@ mod tests {
         assert!(e.to_string().contains("pending review 7"), "{e}");
     }
 
+    /// Bug this prevents: reading `GET /user` once per draft lookup (twice a run, so its notice
+    /// twice), and taking any failure of it, a server error too, as "no read:user scope". It is
+    /// read once, and only a 403 falls back.
+    #[test]
+    fn the_login_is_read_once_and_only_a_refusal_falls_back() {
+        let fake = fake_as("[]", no_read_user());
+        let argv =
+            ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "b", "--line", "README.md:1=x"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/user").len(), 1);
+
+        let fake = fake_as("[]", Canned::json(500, r#"{"message":"boom"}"#));
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_ne!(e.exit_code(), 2, "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: with no login (an admin sees every draft), the refusal of a verdict
+    /// called the visible drafts "yours" and offered to delete them. It names each draft's author,
+    /// and offers no delete.
+    #[test]
+    fn with_no_login_a_refused_verdict_names_authors_and_offers_no_delete() {
+        let fake = fake_as(MY_DRAFT, no_read_user());
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = format!("{e} {}", e.ctx.hint.clone().unwrap_or_default());
+        assert!(said.contains("by Me") && said.contains("by someone"), "{said}");
+        assert!(!said.contains("review delete"), "{said}");
+    }
+
+    /// Bug this prevents: with no login, a `--pending` took a visible draft's body and commit,
+    /// which may be another user's. It sends only what this run gives, and with a draft in view
+    /// it needs a body, since an empty one would wipe the draft's if it is the caller's.
+    #[test]
+    fn with_no_login_a_pending_review_reuses_nothing_of_a_draft() {
+        let theirs = r#"[{"id":7,"state":"PENDING","body":"theirs","commit_id":"0ld","comments_count":1,"user":{"login":"someone"}}]"#;
+        let fake = fake_as(theirs, no_read_user());
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "-b",
+            "mine",
+            "--line",
+            "README.md:1=x",
+        ];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["body"], "mine");
+        assert_eq!(sent(&fake)["commit_id"], "abc");
+
+        let fake = fake_as(theirs, no_read_user());
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("read:user"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: `--pending --commit SHA` on a draft moved the whole draft to SHA without
+    /// a word. Moving it is confirmed first (`--yes`).
+    #[test]
+    fn a_named_commit_never_silently_moves_a_draft() {
+        let old =
+            r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"0ld","user":{"login":"me"}}]"#;
+        let mut argv = vec![
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--commit",
+            "abc1234",
+            "-b",
+            "new",
+            "--no-input",
+        ];
+        let fake = fake_with(old);
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("0ld") && e.to_string().contains("--yes"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+
+        argv.push("--yes");
+        let fake = fake_with(old);
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
+    }
+
+    /// Bug this prevents: `-b ''`, or an editor seeded with the draft's body and emptied, sent
+    /// `""` over the draft's body. The flag is refused; the emptied editor cancels.
+    #[test]
+    fn an_empty_body_never_replaces_the_drafts() {
+        let mine = r#"[{"id":7,"state":"PENDING","body":"half-written","comments_count":2,"user":{"login":"me"}}]"#;
+        let fake = fake_with(mine);
+        let argv =
+            ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "", "--line", "README.md:1=x"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+
+        let fake = fake_with(mine);
+        crate::runtime::testing::configure("editor", ": >");
+        let argv =
+            ["pr", "review", "42", "-R", "o/r", "--pending", "-e", "--line", "README.md:1=x"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Cancelled), "{e:?}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: a body typed in the editor lost to a refusal that came after it (a
+    /// draft started meanwhile). It is saved in a file the refusal names.
+    #[test]
+    fn a_body_typed_before_a_refusal_is_kept() {
+        let fake = fake_listing("[]", MY_DRAFT, Canned::json(200, r#"{"login":"me"}"#), "abc");
+        crate::runtime::testing::configure("editor", "printf 'typed words' >");
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-c", "-e"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        let path = hint.rsplit("saved in ").next().expect("a path").trim();
+        let kept = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{hint}: {e}"));
+        let _ = std::fs::remove_file(path);
+        assert_eq!(kept, "typed words", "{hint}");
+    }
+
     /// Bug this prevents: `pr review --in-editor -b "looks good"` with no comment written and no
     /// verdict saying "nothing to send" and dropping the body. A body given is something to
     /// send: the verdict is asked for (or, unable to ask, refused with exit 2).
@@ -1343,6 +1647,13 @@ mod tests {
         });
         let f =
             testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42/reviews", testing::one_page("[]"));
+        // Read again when there is no ref: a pull request that says no head.
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/pulls/42",
+            Canned::json(200, r#"{"number":42}"#),
+        );
         testing::api(Arc::new(f))
     }
 
@@ -1393,14 +1704,42 @@ mod tests {
         assert!(e.to_string().contains("moved") && e.to_string().contains("bbbbbbb"), "{e}");
     }
 
+    /// Bug this prevents: with `refs/pull/42/head` missing, the head read after the download was
+    /// the pull request as read before it, so a push in between went unseen. It is read again.
+    #[tokio::test]
+    async fn with_no_pull_ref_the_head_is_read_again_after_the_diff() {
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: "a".repeat(40), ..Default::default() });
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42.diff",
+            Canned::text(200, DIFF),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/git/refs/pull/42/head",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let moved =
+            format!(r#"{{"number":42,"head":{{"ref":"feature","sha":"{}"}}}}"#, "b".repeat(40));
+        let f = testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42", Canned::json(200, moved));
+        let api = testing::api(Arc::new(f));
+        let e =
+            comments_on_diff(&api, &at, &Interact::for_test("false"), |_| None).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("bbbbbbb"), "{e}");
+    }
+
     /// Bug this prevents: a second refused editor session replacing the first one's saved
     /// comments, since both were kept in one file per pull request. Each session's draft is a
     /// file of its own, named in the refusal.
     #[test]
     fn each_kept_draft_is_a_file_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        let first = keep_draft_in(dir.path(), &found(), "# first\n").expect("kept");
-        let second = keep_draft_in(dir.path(), &found(), "# second\n").expect("kept");
+        let first = keep_draft_in(dir.path(), &found(), "# first\n", "diff").expect("kept");
+        let second = keep_draft_in(dir.path(), &found(), "# second\n", "diff").expect("kept");
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "# first\n");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "# second\n");
@@ -1431,13 +1770,15 @@ mod tests {
     /// write does not (nothing was lost), and nothing is saved for it.
     #[test]
     fn a_failure_after_the_editor_keeps_the_draft() {
-        let e = keep_draft_on(usage("refused by the server"), || Some(PathBuf::from("/kept.diff")));
+        let e = keep_draft_on(usage("refused by the server"), "your review comments", || {
+            Some(PathBuf::from("/kept.diff"))
+        });
         let hint = e.ctx.hint.clone().unwrap_or_default();
         assert!(hint.contains("/kept.diff"), "{hint}");
 
         let withheld = Error::new(ErrorKind::DryRunWithheld { what: "POST x".to_owned() });
         let mut saved = false;
-        let e = keep_draft_on(withheld, || {
+        let e = keep_draft_on(withheld, "your review comments", || {
             saved = true;
             None
         });
