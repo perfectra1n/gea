@@ -203,8 +203,9 @@ impl Fix {
 
 /// The words a remedy writes for something the reader fills in.
 const PLACEHOLDERS: &[&str] = &[
-    "VALUE", "FILE", "NAME", "ALIAS", "TITLE", "REMOTE", "NEW-URL", "PATH", "TOKEN", "HOST",
-    "NUMBER", "KEY", "OWNER", "REPO",
+    // An example one-time code.
+    "123456", "VALUE", "FILE", "NAME", "ALIAS", "TITLE", "REMOTE", "NEW-URL", "PATH", "TOKEN",
+    "HOST", "NUMBER", "KEY", "OWNER", "REPO",
 ];
 
 /// Whether `command`, as a remedy shows it, can be run as it is: not when it holds a placeholder
@@ -212,12 +213,18 @@ const PLACEHOLDERS: &[&str] = &[
 /// header with the one given. (An upper-case word that is a real argument, `-X POST`, is not a
 /// placeholder.)
 fn runs_as_shown(command: &str) -> bool {
+    // `<CODE>`, `<key file>`: something to fill in, and a redirect to a shell. A real value with
+    // `<` or `>` in it is quoted, and rare enough in a remedy that advice costs nothing.
+    let angled = command.contains(['<', '>']);
     let placeholder = command.split_whitespace().any(|word| {
-        // `<CODE>`, `<command>`: a word to fill in, which a shell reads as a redirection.
-        let angled = word.starts_with('<') && word.ends_with('>');
+        // `SHA256:…`: a key's fingerprint, to be filled in.
+        if word.starts_with("SHA256:") {
+            return true;
+        }
         let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-        angled || PLACEHOLDERS.contains(&word)
+        PLACEHOLDERS.contains(&word)
     });
+    let placeholder = angled || placeholder;
     !placeholder && !command.contains("/path/to/") && !command.contains("config set headers")
 }
 
@@ -422,6 +429,10 @@ mod tests {
             "gea config set headers 'NAME:' --host forge.test",
             "gea config set ssh_host ALIAS --host forge.test",
             "gea --otp <CODE> <command>",
+            "gea auth login --ssh-key <key file> --host forge.test",
+            "ssh-add <key file>",
+            "gea auth login --with-password --otp 123456 --host forge.test",
+            "gea auth login --ssh-agent-key SHA256:… --host forge.test",
             "gea <command> -R owner/name --host forge.test",
         ] {
             let fix = Fix::rendered(advice.to_owned());
