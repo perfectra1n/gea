@@ -514,6 +514,13 @@ fn classify(
         let shown = gitea_core::http::redact::url(location);
         let write = !gitea_core::dry_run::is_read(method);
         // Gitea's sign-in and account pages are where it sends a request it did not act on.
+        // A form Gitea refused redirects back with its error in the flash cookie.
+        if let Some(said) = resp.flash_error() {
+            return Err(Error::new(ErrorKind::UnexpectedStatus {
+                status: resp.status.as_u16(),
+                body_excerpt: format!("{path}: Gitea refused it: {said}"),
+            }));
+        }
         if write
             && matches!(resp.status.as_u16(), 302 | 303)
             && client.holds(location)
@@ -792,6 +799,25 @@ mod tests {
             assert_eq!(e.exit_code(), 1, "{status} {location:?}: {e}");
             assert!(!e.to_string().contains("s3cret"), "{e}");
         }
+        // A form Gitea refused comes back to itself with the error in its flash cookie: no
+        // success, and Gitea's words said.
+        for cookie in [
+            "gitea_flash=error%3DThe%2Bname%2Bis%2Balready%2Btaken; Path=/",
+            "gitea_flash=error=The+name+is+already+taken; Path=/",
+        ] {
+            let mut refused = answer(303, Some("/gitea/o/r/projects/new"));
+            refused.headers.insert("set-cookie", cookie.parse().unwrap());
+            let e = classify(&refused, "o/r/projects/new", &post, &client).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{cookie}");
+            let shown = gitea_core::error::render::render(
+                &e,
+                gitea_core::error::render::Color::from_tty(false),
+            );
+            assert!(shown.contains("The name is already taken"), "{cookie}: {shown}");
+        }
+        let mut done = answer(303, Some("/gitea/o/r/projects/3"));
+        done.headers.insert("set-cookie", "gitea_flash=success%3DCreated; Path=/".parse().unwrap());
+        assert!(classify(&done, "o/r/projects/new", &post, &client).unwrap().is_some());
     }
 
     #[test]

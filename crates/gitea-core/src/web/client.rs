@@ -84,6 +84,23 @@ impl WebResponse {
         self.set_cookie_attrs(name).map(|(v, _)| v)
     }
 
+    /// The error a Gitea form left in its flash cookie (`gitea_flash`, `error=…` URL-encoded),
+    /// which it sets on the redirect that answers a form it refused: a write's `303` back to
+    /// the form is no success when it carries one.
+    pub fn flash_error(&self) -> Option<String> {
+        let raw = self.set_cookie("gitea_flash")?;
+        let mut value = raw.expose_secret().to_owned();
+        // A cookie value may be escaped once more over the query it holds.
+        if !value.contains('=') {
+            value = crate::http::redact::percent_decoded(&value).into_owned();
+        }
+        value.split('&').find_map(|pair| {
+            let (name, said) = pair.split_once('=')?;
+            (name == "error" && !said.is_empty())
+                .then(|| crate::http::redact::percent_decoded(&said.replace('+', " ")).into_owned())
+        })
+    }
+
     /// The cookie's value and its raw attribute string (`Path=/; Max-Age=2592000; …`).
     ///
     /// # The LAST header for a name wins, and that is load-bearing
