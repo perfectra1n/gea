@@ -63,6 +63,8 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// A config key (its ending) whose write git refuses, for a test of what a failed write does.
+    refused_config: Option<String>,
     /// What `commits_only_in` finds for a revision, as `<id> <subject>` lines.
     only_in: BTreeMap<String, Vec<String>>,
     branches: RefCell<Vec<LocalBranch>>,
@@ -295,6 +297,14 @@ impl FakeGit {
     #[must_use]
     pub fn with_commits_only_in(mut self, rev: &str, lines: &[&str]) -> Self {
         self.only_in.insert(rev.to_owned(), lines.iter().map(|l| (*l).to_owned()).collect());
+        self
+    }
+
+    /// Make every `config --local` write of a key ending in `key` fail, as a locked config file
+    /// does.
+    #[must_use]
+    pub fn with_refused_config(mut self, key: &str) -> Self {
+        self.refused_config = Some(key.to_owned());
         self
     }
 
@@ -565,6 +575,9 @@ impl GitCtx for FakeGit {
             argv: vec!["config".to_owned(), "--local".to_owned(), key.to_owned(), value.to_owned()],
             io: GitIo::Capture,
         });
+        if self.refused_config.as_deref().is_some_and(|k| key.ends_with(k)) {
+            return Err(crate::error::usage(format!("error: could not lock config file ({key})")));
+        }
         self.config.borrow_mut().insert(key.to_owned(), value.to_owned());
         Ok(())
     }

@@ -918,7 +918,7 @@ impl Job<'_> {
             if !keep {
                 self.undo(tree, worktree);
             } else {
-                self.record_skipped(&passed_over)?;
+                self.record_skipped_or_warn(&passed_over);
             }
             return Ok(Outcome::Conflict {
                 branch: branch.to_owned(),
@@ -945,6 +945,20 @@ impl Job<'_> {
         // gea's own worktree, which only its pick ran in, a moment ago: no one's work is there.
         remove_scratch_worktree(self.git, worktree);
         Ok(Outcome::Picked)
+    }
+
+    /// [`Job::record_skipped`] for a conflict kept with `--keep`: a failure is a warning, never
+    /// an error that would undo the conflict the user is about to resolve. (`--continue` then
+    /// finds the pick missing, and `--skip-missing` lets it go on.)
+    fn record_skipped_or_warn(&self, passed_over: &[String]) {
+        if let Err(e) = self.record_skipped(passed_over) {
+            support::warn(&defang_line(&format!(
+                "warning: could not record {} as passed over ({e}); `--continue` will ask about \
+                 {}",
+                passed_over.join(", "),
+                if passed_over.len() == 1 { "it" } else { "them" }
+            )));
+        }
     }
 
     /// Record the picks passed over as empty, for `--continue` to count present
@@ -2354,6 +2368,21 @@ mod tests {
             recorded.get(&format!("branch.b.{KEY_SKIPPED}")).map(String::as_str),
             Some("aaaa")
         );
+    }
+
+    /// Bug this prevents: a conflict stopped with `--keep` undone (worktree removed, branch
+    /// deleted, the resolution the user was about to make lost) because recording the picks passed
+    /// over as empty failed. That record is a convenience for `--continue`: its failure is a
+    /// warning, and the conflict stays kept.
+    #[test]
+    fn a_failed_record_of_the_skipped_picks_never_undoes_a_kept_conflict() {
+        let picks = vec!["c1".to_owned(), "c2".to_owned()];
+        let git = conflicting().with_refused_config(KEY_SKIPPED).with_rev("CHERRY_PICK_HEAD");
+        let job = job(&git, &picks);
+        job.record_skipped_or_warn(&["c1".to_owned()]);
+        let key = format!("branch.backport-42-release-1.{KEY_SKIPPED}");
+        assert!(!git.config_snapshot().contains_key(&key), "not recorded");
+        assert!(!git.command_lines().iter().any(|l| l.contains("branch -D")), "nothing undone");
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
