@@ -39,11 +39,14 @@ checks, it says so and exits 0: nothing stands in the merge's way.
 the pull request's head when someone pushes. It exits 8 if --timeout comes first.
 It waits while no check has reported, because CI registers a moment after a push, so
 on a repository with no CI it waits until --timeout: run it without --watch there.
+When the checks pass it names the head commit they passed on: merge that commit, and
+nothing pushed after it, with `gea pr merge --match-head-commit SHA`.
 
   gea pr checks
   gea pr checks 42
   gea pr checks --json state,statuses
-  gea pr checks --watch --required && gea pr merge
+  sha=$(gea pr checks 42 --watch --required --json sha --jq .sha) &&
+    gea pr merge 42 --match-head-commit \"$sha\"
   gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac";
 
 #[derive(Debug, ClapArgs)]
@@ -121,8 +124,12 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     let observe = async || {
         let sha = current_head(&api, &found).await?.unwrap_or_else(|| sha.clone());
-        let status = status_checks::combined(&api, &found.slug, &sha).await?;
-        Ok(Observed { sha, status: narrowed(required.as_ref(), status) })
+        let mut status =
+            narrowed(required.as_ref(), status_checks::combined(&api, &found.slug, &sha).await?);
+        // The commit these checks are on, whatever the server filled in: what `--json sha`
+        // names for a merge pinned to it.
+        status.sha = sha.to_string();
+        Ok(Observed { sha, status })
     };
     let (last, ended) = if args.watch {
         let ticker = Ticker::start(args.interval, args.timeout)?;
@@ -132,7 +139,22 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     let at = Checked { host: rt.host(), slug: &found.slug, sha: &last.sha, subject: subject() };
     let shown = status_checks::present(rt, emit, &last.status, at);
+    if args.watch && shown.is_ok() && ended == Ended::Settled {
+        support::note(rt.term(), &passed_on(&found, rt.host(), &last.sha));
+    }
     after_watch(shown, ended, || timed_out(args, &found, rt.host(), waited_of(ended)))
+}
+
+/// What a watch whose checks passed says: the head commit they passed on, which may not be the
+/// head by the time anyone merges, and the merge of exactly that commit. A merge without it takes
+/// whatever was pushed since, which no check has seen.
+fn passed_on(found: &common::Found, host: &HostKey, sha: &CommitSha) -> String {
+    let n = found.pr.number;
+    let merge = found.command(host, &format!("pr merge {n} --match-head-commit {sha}"));
+    format!(
+        "the checks passed on {}; merge that commit, and nothing pushed after it, with `{merge}`",
+        sha.short()
+    )
 }
 
 /// How long a watch that `ended` waited (zero when it settled).
@@ -390,6 +412,37 @@ mod tests {
             &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
             Canned::json(200, format!(r#"{{"sha":"{SHA}","statuses":{checks}}}"#)),
         ))
+    }
+
+    /// Bug this prevents: the documented `pr checks --watch && pr merge` merging whatever was
+    /// pushed after the checks passed, which no check had seen. The watch names the commit the
+    /// checks passed on (`--json sha` for a script), and the merge pinned to it.
+    #[test]
+    fn a_watch_that_passed_names_the_commit_and_the_merge_pinned_to_it() {
+        let fake = forge(
+            r#"{"name":"main","enable_status_check":false}"#,
+            r#"[{"context":"ci/build","status":"success"}]"#,
+        );
+        let (result, out) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--watch", "--json", "sha", "--jq", ".sha"],
+            fake,
+            testing::checkout,
+        );
+        result.expect("passed");
+        assert_eq!(out.trim(), SHA);
+        let found = common::Found {
+            slug: RepoSlug::new("o", "r"),
+            pr: gitea_model::PullRequest { number: 7.into(), ..Default::default() },
+        };
+        let host = HostKey::parse("forge.test").unwrap();
+        let said = passed_on(&found, &host, &SHA.parse().unwrap());
+        assert!(
+            said.contains(&format!(
+                "`gea pr merge 7 --match-head-commit {SHA} --host forge.test -R o/r`"
+            )),
+            "{said}"
+        );
+        testing::assert_pasteable(&said);
     }
 
     /// E5: a base branch that requires nothing has nothing to wait for, so `--required` exits 0

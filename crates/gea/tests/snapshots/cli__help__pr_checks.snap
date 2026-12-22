@@ -16,11 +16,14 @@ checks, it says so and exits 0: nothing stands in the merge's way.
 the pull request's head when someone pushes. It exits 8 if --timeout comes first.
 It waits while no check has reported, because CI registers a moment after a push, so
 on a repository with no CI it waits until --timeout: run it without --watch there.
+When the checks pass it names the head commit they passed on: merge that commit, and
+nothing pushed after it, with `gea pr merge --match-head-commit SHA`.
 
   gea pr checks
   gea pr checks 42
   gea pr checks --json state,statuses
-  gea pr checks --watch --required && gea pr merge
+  sha=$(gea pr checks 42 --watch --required --json sha --jq .sha) &&
+    gea pr merge 42 --match-head-commit "$sha"
   gea pr checks; case $? in 0) echo green;; 8) echo waiting;; *) echo red;; esac
 
 Usage: gea pr checks [OPTIONS] [PR]
