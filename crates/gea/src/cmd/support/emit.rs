@@ -541,11 +541,13 @@ impl Emit {
     }
 
     /// A credential (a token, an exported session): written exactly into a pipe or a file,
-    /// which a program reads byte for byte, and through the human-view filter on a terminal,
-    /// which a person reads and which would act on an escape sequence in it. Every credential
-    /// printer goes through here.
+    /// which a program reads byte for byte, with nothing added; and on a terminal, which a
+    /// person reads and which would act on an escape sequence in it, through the human-view
+    /// filter and ended with a newline. Every credential printer goes through here, so they
+    /// write the same bytes; whether it is a terminal is where the text really goes
+    /// ([`Emit::term`], drawn for the destination).
     pub fn credential(&mut self, text: &str) -> Result<()> {
-        if self.term.tty { self.text(text) } else { self.screened(text) }
+        if self.term.tty { self.text(&format!("{text}\n")) } else { self.screened(text) }
     }
 
     /// [`Emit::render_screened`] for a string.
@@ -1084,7 +1086,9 @@ mod tests {
     #[test]
     fn a_credential_is_exact_in_a_pipe_and_filtered_on_a_terminal() {
         let g = GlobalOpts::default();
-        let token = "ab\x1b]0;x\x07cd\n";
+        // The newline is the printer's, added on a terminal only: every credential printer
+        // writes the same bytes into a pipe, the credential and nothing else.
+        let token = "ab\x1b]0;x\x07cd";
         let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
         e.credential(token).unwrap();
         assert_eq!(buf.text(), token);

@@ -81,7 +81,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
-    Emit::plain(globals).secret().credential(&format!("{}\n", cred.to_export_json()?))
+    Emit::plain(globals).secret().credential(&cred.to_export_json()?)
 }
 
 /// Whether the export would land on a terminal: stdout when it is one, or an `--output` that

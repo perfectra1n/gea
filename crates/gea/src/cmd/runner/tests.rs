@@ -104,7 +104,8 @@ fn token_prints_only_the_token() {
     let (result, out) =
         t::run_captured(&["runner", "token", "-R", "o/r"], every_scope(), t::checkout);
     result.unwrap();
-    assert_eq!(out, "tok-123\n");
+    // Exact bytes into a pipe, as every credential printer writes them: no newline added.
+    assert_eq!(out, "tok-123");
 }
 
 /// The older spellings print what `runner list` prints.
@@ -384,7 +385,7 @@ fn a_registration_token_saved_with_output_is_owner_only() {
         t::run_captured(&["runner", "token", "--output", &path_arg], Arc::new(fake), t::checkout);
     result.unwrap();
     assert_eq!(printed, "");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "s3cret\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "s3cret");
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
@@ -427,7 +428,7 @@ fn a_registration_token_is_written_exactly() {
     );
     let (result, printed) = t::run_captured(&["runner", "token"], Arc::new(fake), t::checkout);
     result.unwrap();
-    assert_eq!(printed, "ab\x1b]c\x07d\n");
+    assert_eq!(printed, "ab\x1b]c\x07d");
 }
 
 /// Bug this prevents: a refused request emptying the `--output` file that held the last good
@@ -477,7 +478,7 @@ fn a_credential_makes_a_readable_file_private() {
     let meta = std::fs::symlink_metadata(&readable).unwrap();
     assert!(meta.is_file());
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-    assert_eq!(std::fs::read_to_string(&readable).unwrap(), "s3cret\n");
+    assert_eq!(std::fs::read_to_string(&readable).unwrap(), "s3cret");
 }
 
 /// Bug this prevents: `--output ~/.token`, a symlink into a dotfiles repository, replaced by a
@@ -498,7 +499,7 @@ fn a_symlinked_destination_keeps_its_link_and_its_target_gets_the_token() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     mint_into(&link, minted()).unwrap();
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "s3cret\n");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "s3cret");
     let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     let left: Vec<_> =
@@ -535,7 +536,7 @@ fn a_file_in_a_directory_you_cannot_write_is_narrowed_and_written_in_place() {
     assert!(refused.is_err());
     assert_eq!(kept, "the old token\n", "a refused request emptied the file");
     written.unwrap();
-    assert_eq!(now, "s3cret\n");
+    assert_eq!(now, "s3cret");
     assert_eq!(mode, 0o600);
 }
 

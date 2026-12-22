@@ -678,11 +678,7 @@ fn print_created(emit: &mut Emit, created: &AccessToken) -> Result<()> {
     if emit.machine() {
         return emit.detail_names(support::to_value(created)?, vec![]);
     }
-    if emit.term().tty {
-        emit.credential(&format!("{}\n", created.sha1))
-    } else {
-        emit.credential(&created.sha1)
-    }
+    emit.credential(&created.sha1)
 }
 
 async fn token_delete(
