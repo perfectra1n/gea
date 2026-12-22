@@ -448,6 +448,7 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
     on_this_address.sort_by_key(|u| *u != own);
     let Some(first) = on_this_address.first().copied() else { return check };
     // Said beside what the helper check found, which it does not replace.
+    // raw on purpose: saved addresses, masked, and a saved host's authority, none the server's.
     let note = format!(
         "git asks gea about {} without the repository's path, which gea needs to tell apart the \
          instances on {}",

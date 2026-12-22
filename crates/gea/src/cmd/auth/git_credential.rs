@@ -518,6 +518,7 @@ fn unnamed_among_several(
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                // raw on purpose: a host name saved in hosts.toml, quoted by `command`.
                 format!(
                     "run `{}`, which has git send it",
                     gitea_core::error::render::command(
