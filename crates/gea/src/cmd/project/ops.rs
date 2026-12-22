@@ -310,10 +310,11 @@ pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
                 "no column called {} on {}. It has: {}",
                 crate::output::table::defang_quoted_prose(name),
                 crate::output::table::defang_quoted_prose(&board.title),
-                // The server's titles, defanged as prose.
+                // The server's titles, each quoted and defanged as prose, so a comma in one
+                // cannot pass for two.
                 known
                     .iter()
-                    .map(|t| crate::output::table::defang_prose_line(t))
+                    .map(|t| crate::output::table::defang_quoted_prose(t))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -840,6 +841,8 @@ mod tests {
         let b = Board { id: ProjectId::new(1), title: "B".into(), card_type: None, columns };
         let e = column_of(&b, "Nope").unwrap_err().to_string();
         assert!(e.contains("Back^[]0;x^Glog") && !e.contains('\u{1b}'), "{e:?}");
+        // Each title is quoted, so a comma inside one cannot split it into two.
+        assert!(e.contains("\"To Do\", \"Doing\""), "{e:?}");
     }
 
     fn board() -> Vec<Column> {
