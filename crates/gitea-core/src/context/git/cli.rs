@@ -827,8 +827,8 @@ mod tests {
     /// Bug this prevents: a branch name the server supplied (a pull request's head called `-f`)
     /// reaching git where it reads a revision, so `git checkout -f --` threw away the staged and
     /// unstaged work in the checkout and exited 0. No write a [`GitCtx`] method makes hands git
-    /// such a name, and where git reads a revision it follows `--end-of-options`, so one that got
-    /// past the check would still be a name.
+    /// such a name; `branch`, `merge`, `merge-base` and `worktree add` also put it after
+    /// `--end-of-options` (which `checkout` mishandles before git 2.44).
     #[test]
     fn a_name_that_reads_as_an_option_never_reaches_git_as_one() {
         let repo = tempfile::tempdir().expect("a scratch directory");
@@ -870,11 +870,6 @@ mod tests {
             assert!(e.to_string().contains("would read a word starting with '-'"), "#{i}: {e}");
         }
         assert_eq!(work(), before, "nothing was touched");
-        // Past the check, `--end-of-options` keeps it a name: the switch keeps the work.
-        let out = git.exec(&Checkout::Rev("-f".into()).argv(), GitIo::Capture).unwrap();
-        assert!(out.ok, "{}", out.stderr);
-        assert_eq!(git.current_branch().unwrap().as_deref(), Some("-f"));
-        assert_eq!(work(), before, "switched with the work kept");
     }
 
     /// Every operation git can leave stopped half-way in a work tree is found, from the state it

@@ -1229,9 +1229,7 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
-            lines.contains(
-                "checkout --no-overwrite-ignore -B feature --end-of-options fresh^{commit}"
-            ),
+            lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
             "{lines}"
         );
     }
@@ -1288,9 +1286,7 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
-            lines.contains(
-                "checkout --no-overwrite-ignore -B feature --end-of-options fresh^{commit}"
-            ),
+            lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
             "{lines}"
         );
     }

@@ -347,19 +347,16 @@ impl Checkout {
     ///
     /// They end with `--`, so every name before it is a revision: without it, `git checkout
     /// docs` with no branch `docs` reads `docs` as a path and silently replaces the edits under
-    /// it with the index's copy. And the revision follows `--end-of-options`, so it is never an
-    /// option: a branch called `-f` would otherwise make `git checkout -f --`, which throws the
-    /// work tree's changes away.
+    /// it with the index's copy. No `--end-of-options`: git before 2.44 counts it as a revision
+    /// ("only one reference expected"). A name that would read as an option (a branch called `-f`
+    /// makes `git checkout -f --`, which throws the work tree's changes away) is refused before
+    /// git runs, by [`super::refname::refuse_option`] on [`Checkout::operands`].
     pub fn argv(&self) -> Vec<OsString> {
         let mut argv: Vec<OsString> = vec!["checkout".into(), "--no-overwrite-ignore".into()];
         match self {
-            Self::Rev(rev) => {
-                argv.push("--end-of-options".into());
-                argv.push(OsString::from(rev));
-            }
+            Self::Rev(rev) => argv.push(OsString::from(rev)),
             Self::Detach(rev) => {
                 argv.push("--detach".into());
-                argv.push("--end-of-options".into());
                 argv.push(OsString::from(rev));
             }
             Self::NewBranch { branch, start_point, force, track } => {
@@ -369,7 +366,6 @@ impl Checkout {
                 // `-b`'s value is the branch, whatever it starts with.
                 argv.push(if *force { "-B".into() } else { OsString::from("-b") });
                 argv.push(OsString::from(branch));
-                argv.push("--end-of-options".into());
                 if let Some(start) = start_point {
                     argv.push(OsString::from(start));
                 }
@@ -467,30 +463,15 @@ mod tests {
         };
         assert_eq!(
             render(Checkout::Rev("main".into())),
-            ["checkout", "--no-overwrite-ignore", "--end-of-options", "main", "--"]
+            ["checkout", "--no-overwrite-ignore", "main", "--"]
         );
         assert_eq!(
             render(Checkout::Detach("FETCH_HEAD".into())),
-            [
-                "checkout",
-                "--no-overwrite-ignore",
-                "--detach",
-                "--end-of-options",
-                "FETCH_HEAD",
-                "--"
-            ]
+            ["checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD", "--"]
         );
         assert_eq!(
             render(Checkout::new_branch("pr/7").from_point("FETCH_HEAD")),
-            [
-                "checkout",
-                "--no-overwrite-ignore",
-                "-b",
-                "pr/7",
-                "--end-of-options",
-                "FETCH_HEAD",
-                "--"
-            ]
+            ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD", "--"]
         );
         assert_eq!(
             render(
@@ -502,7 +483,6 @@ mod tests {
                 "--no-track",
                 "-B",
                 "main",
-                "--end-of-options",
                 "upstream/main",
                 "--"
             ]
@@ -510,8 +490,25 @@ mod tests {
         // `-B` and not `-b --force`: the latter is not a thing, and would fail at runtime.
         assert_eq!(
             render(Checkout::new_branch("pr/7").forced(true)),
-            ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--end-of-options", "--"]
+            ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--"]
         );
+    }
+
+    /// Bug this prevents: every checkout failing on git before 2.44 ("only one reference
+    /// expected, 2 given"), which counts `--end-of-options` as a revision. A checkout's names are
+    /// kept from git's options by [`super::refname::refuse_option`] and the trailing `--`.
+    #[test]
+    fn a_checkout_carries_no_end_of_options() {
+        for c in [
+            Checkout::Rev("main".into()),
+            Checkout::Detach("x".into()),
+            Checkout::new_branch("b").from_point("x").forced(true).no_track(),
+            Checkout::new_branch("b"),
+        ] {
+            let argv = c.argv();
+            assert!(!argv.iter().any(|a| a == "--end-of-options"), "{argv:?}");
+            assert_eq!(argv.last().map(OsString::as_os_str), Some("--".as_ref()), "{argv:?}");
+        }
     }
 
     /// Bug this prevents: an error that printed nothing because `git merge --ff-only` put its

@@ -1031,12 +1031,8 @@ mod tests {
         let pruned = prune(&refused, &found("them/proj"), Some("origin"), Match::Name).unwrap();
         assert_eq!(pruned, Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Refused });
         let lines = refused.command_lines();
-        let back = lines
-            .iter()
-            .rposition(|l| l == "checkout --no-overwrite-ignore --end-of-options topic --");
-        let away = lines
-            .iter()
-            .position(|l| l == "checkout --no-overwrite-ignore --end-of-options main --");
+        let back = lines.iter().rposition(|l| l == "checkout --no-overwrite-ignore topic --");
+        let away = lines.iter().position(|l| l == "checkout --no-overwrite-ignore main --");
         assert!(back.is_some() && back > away, "switched back: {lines:?}");
     }
 

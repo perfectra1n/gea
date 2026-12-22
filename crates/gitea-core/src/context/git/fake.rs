@@ -410,7 +410,7 @@ impl GitCtx for FakeGit {
                 return Ok(GitOutput::success().with_stdout(tracked.join("\n")));
             }
             // git checks a branch out in one worktree at a time.
-            ["checkout", "--no-overwrite-ignore", "--end-of-options", rev, "--"]
+            ["checkout", "--no-overwrite-ignore", rev, "--"]
                 if self.worktree_branches.iter().any(|b| b == rev) =>
             {
                 return Ok(GitOutput::failure(

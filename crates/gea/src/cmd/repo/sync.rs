@@ -422,11 +422,7 @@ mod tests {
             "Reset main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
-        assert!(
-            lines
-                .contains("checkout --no-overwrite-ignore --no-track -B main --end-of-options tip"),
-            "{lines}"
-        );
+        assert!(lines.contains("checkout --no-overwrite-ignore --no-track -B main tip"), "{lines}");
         assert!(!lines.contains("reset --hard"), "{lines}");
     }
 
@@ -462,7 +458,7 @@ mod tests {
             .with_diverged_branch();
         move_branch(&git, "upstream", "main", true).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains(&format!("--no-track -B main --end-of-options {tip}")), "{lines}");
+        assert!(lines.contains(&format!("--no-track -B main {tip}")), "{lines}");
 
         // A remote without the branch is said so, not taken for a divergence.
         let e = move_branch(&FakeGit::repo().with_branch("main"), "upstream", "main", true)
