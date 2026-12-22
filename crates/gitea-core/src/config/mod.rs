@@ -321,38 +321,75 @@ fn key_named(rest: &str) -> Option<&str> {
     rest.split_once("`, ").map_or_else(|| rest.strip_suffix('`'), |(key, _)| Some(key))
 }
 
-/// Writes `contents` to `path` via a same-directory temporary file plus `rename`.
+/// Writes `contents` to `path` via a temporary file beside it plus `rename`.
 ///
 /// The rename is what makes this safe: a crash or a full disk mid-write leaves the previous
 /// file intact rather than a truncated `hosts.toml`, which would look exactly like "you are
-/// logged out". `mode` is applied to the temporary file *before* any bytes are written, so a
-/// 0600 file is never briefly world-readable — creating it 0644 and chmod-ing afterwards
-/// leaves a window in which another local user can read the token.
+/// logged out". The temporary file is created anew (`create_new`, so nothing already at its
+/// name, a planted symlink included, is opened) with `mode`, or 0600, *before* any bytes are
+/// written, so a 0600 file is never briefly world-readable.
+///
+/// A `path` that is a symlink (a `hosts.toml` kept in a dotfiles checkout) is written through:
+/// the temporary file goes beside the link's target and is renamed onto it. Renamed onto the
+/// link, it would replace the link with a regular file, and the old contents, a token `auth
+/// logout` removed included, would stay in the target.
 pub(crate) fn write_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Result<()> {
     use std::io::Write;
 
+    let path = &through_links(path)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
 
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("gea.tmp");
-    let tmp = dir.join(format!(".{}.{}.tmp", file_name, std::process::id()));
-
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    if let Some(m) = mode {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, m);
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode.unwrap_or(0o600));
     #[cfg(not(unix))]
     let _ = mode;
 
-    {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
+    // A name of this process's own; one left by a run that died is passed over.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut attempt = 0u32;
+    let (tmp, mut f) = loop {
+        let tmp = dir.join(format!(".{file_name}.{}.{stamp}.{attempt}.tmp", std::process::id()));
+        match opts.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let written = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// `path`, or, when it is a symlink, the file it finally points at (a relative link read from
+/// the link's own directory), which need not exist yet. A chain longer than 40 links, as the
+/// kernel counts, is a loop.
+fn through_links(path: &Path) -> Result<std::path::PathBuf> {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = std::fs::read_link(&at)?;
+                at = match at.parent() {
+                    Some(dir) if to.is_relative() => dir.join(to),
+                    _ => to,
+                };
+            }
+            _ => return Ok(at),
+        }
+    }
+    Err(std::io::Error::other(format!("{} is a loop of symlinks", path.display())).into())
 }
 
 // ------------------------------------------------------------------------------ prefs
@@ -930,6 +967,33 @@ fn render_scalar(v: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a `hosts.toml` that is a symlink (into a dotfiles checkout) replaced by
+    /// a regular file on the first save, so `auth logout` left the token in the link's target,
+    /// which the link no longer pointed at. The write goes through to the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_is_written_through_to_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("hosts.toml");
+        std::fs::write(&target, "token = \"old\"\n").unwrap();
+        let link = dir.path().join("hosts.toml");
+        std::os::unix::fs::symlink("dotfiles/hosts.toml", &link).unwrap();
+        write_atomic(&link, "token = \"new\"\n", Some(0o600)).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "token = \"new\"\n");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // No temporary file is left beside the link or the target.
+        for d in [dir.path(), real.as_path()] {
+            let names: Vec<_> =
+                std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert!(names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")), "{names:?}");
+        }
+    }
     use crate::error::ErrorKind;
 
     fn tmp() -> tempfile::TempDir {
