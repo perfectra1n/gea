@@ -309,7 +309,7 @@ fn lookup(
             None => Some(asked.to_owned()),
         }
     });
-    let selected = globals.login_selected(env);
+    let selected = globals.login_for(env, &setup.hosts, &key);
     let wanted = match (named.as_deref(), selected.as_deref()) {
         (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => return None,
         (git, flag) => git.or(flag),

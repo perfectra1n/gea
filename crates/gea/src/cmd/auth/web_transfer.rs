@@ -145,7 +145,7 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
     let key = common::resolve_host(globals, setup)?;
     // An instance known only from the environment has no login a web session is filed under.
-    let selected = globals.login_selected(common::env());
+    let selected = globals.login_for(common::env(), &setup.hosts, &key);
     if selected.is_none() && common::known_only_from_env(&setup.hosts, &key) {
         return Err(usage(format!(
             "{key} is known only from the environment, with no login saved for it, so there is no \

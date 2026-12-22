@@ -180,18 +180,35 @@ impl FromStr for WorkDir {
     }
 }
 
+/// `GEA_USER` or `GITEA_USER` (or `gt`'s spelling) in `env`, when set to something.
+fn from_env_user(env: &dyn gitea_core::config::Env) -> Option<String> {
+    ["GEA_USER", "GITEA_USER"].into_iter().find_map(|name| {
+        crate::env::lookup(name, |k| env.get(k)).map(|v| v.value).filter(|v| !v.trim().is_empty())
+    })
+}
+
 impl GlobalOpts {
     /// The login that selects the credential: `--login`, else `GEA_USER` (or `GITEA_USER`, or
     /// `gt`'s spelling), as `--help` says. For where a credential is chosen; a command that acts
     /// on logins themselves (`auth login`, `logout`, `switch`) reads `--login` alone.
     pub fn login_selected(&self, env: &dyn gitea_core::config::Env) -> Option<String> {
-        self.login.clone().or_else(|| {
-            ["GEA_USER", "GITEA_USER"].into_iter().find_map(|name| {
-                crate::env::lookup(name, |k| env.get(k))
-                    .map(|v| v.value)
-                    .filter(|v| !v.trim().is_empty())
-            })
-        })
+        self.login.clone().or_else(|| from_env_user(env))
+    }
+
+    /// [`GlobalOpts::login_selected`] for `key` among `hosts`: the environment's user selects
+    /// among the logins saved for it, and is no login where none is saved (an instance known only
+    /// from a CI job's environment, whose token is the answer). `--login` is always what it says.
+    pub fn login_for(
+        &self,
+        env: &dyn gitea_core::config::Env,
+        hosts: &gitea_core::config::Hosts,
+        key: &gitea_core::config::HostKey,
+    ) -> Option<String> {
+        if self.login.is_some() {
+            return self.login.clone();
+        }
+        let saved = hosts.get(key).is_some_and(|e| !e.logins.is_empty());
+        if saved { from_env_user(env) } else { None }
     }
 
     /// The globals a command line gea runs on the user's behalf (a `--select` follow-up) takes

@@ -377,7 +377,7 @@ impl Runtime {
         // An explicitly named login that does not exist is a usage error. An *absent* default
         // is not: `gea api version` needs no credential, and a 401 from the server carries a
         // far better message than anything we could say here.
-        let login = match globals.login_selected(env).as_deref() {
+        let login = match globals.login_for(env, &hosts, &host).as_deref() {
             Some(u) => Some(hosts.resolve_login(&host, Some(u))?),
             None => hosts.resolve_login(&host, None).ok(),
         };

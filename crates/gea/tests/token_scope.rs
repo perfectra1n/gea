@@ -1765,3 +1765,38 @@ fn a_pin_with_its_host_settles_a_tied_checkout_for_either_instance() {
         assert_eq!(asked(seen), before + 1, "{pinned}: {said}");
     }
 }
+
+/// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the
+/// environment (no saved login at all) failing every command as an unknown login, where the
+/// job's token was the answer. The variable selects among saved logins; with none, the
+/// environment's token is used, for requests, `auth token` and the credential helper alike.
+#[test]
+fn gea_user_on_a_host_with_no_saved_login_uses_the_jobs_token() {
+    let (base, seen) = recording_host();
+    let host = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let job = |c: &mut Command| {
+        c.env("GITEA_ACTIONS", "true")
+            .env("GITEA_SERVER_URL", &base)
+            .env("GITEA_TOKEN", "job-token")
+            .env("GEA_USER", "bot");
+    };
+    let mut api = cmd(dir.path());
+    job(&mut api);
+    let out = api.args(["api", "user", "--no-retry"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(heads(&seen).iter().any(|h| h.contains("job-token")), "{:?}", heads(&seen));
+    let mut token = cmd(dir.path());
+    job(&mut token);
+    let out = token.args(["auth", "token"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("job-token"));
+    let mut helper = cmd(dir.path());
+    job(&mut helper);
+    let out = helper
+        .args(["auth", "git-credential", "get"])
+        .write_stdin(format!("protocol=http\nhost={host}\n\n"))
+        .output()
+        .expect("runs");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("password=job-token\n"));
+}
