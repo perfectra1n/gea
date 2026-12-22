@@ -759,9 +759,15 @@ impl ReqwestTransport {
             // A server that chose what the key signs could use the signature on another
             // instance that has the key: only a read of the same path and query goes on signed.
             if signed && !off_instance && !same_request(&sent_as, status, &current, &next) {
-                let renamed = renamed(scope, &current, &next);
-                let refused = redirect_refused(RedirectRefusal::Signed { renamed }, &next);
-                return Err(unread(refused, &course, &asked));
+                // A link that carries its own authorisation is followed bare, as a hop off the
+                // instance is: no signature, no credential, and an answer that is nobody's.
+                if matches!(sent_as, Method::GET | Method::HEAD) && self_authorised(scope, &next) {
+                    off_instance = true;
+                } else {
+                    let renamed = renamed(scope, &current, &next);
+                    let refused = redirect_refused(RedirectRefusal::Signed { renamed }, &next);
+                    return Err(unread(refused, &course, &asked));
+                }
             }
             followed += 1;
 
@@ -1119,6 +1125,24 @@ fn same_request(
 /// scheme it is plainly the same port. (`Url::port` is `None` for a scheme's default.)
 fn same_port_upgraded(from: &reqwest::Url, to: &reqwest::Url) -> bool {
     from.port() == to.port()
+}
+
+/// Whether `url`, on the instance of `scope`, is an address that carries its own authorisation,
+/// so it can be read with none of gea's: an Actions artifact's raw download, which Gitea checks by
+/// its `sig` and `expires` alone (`/repos/{owner}/{repo}/actions/artifacts/{id}/zip/raw`,
+/// routers/api/v1/api.go; `DownloadArtifactRaw` and `buildSigURL` in
+/// routers/api/v1/repo/action.go), where a `GET` of the artifact's `zip` route sends a reader.
+fn self_authorised(scope: &InstanceScope, url: &reqwest::Url) -> bool {
+    let repos = format!("{}/api/v1/repos/", scope.base().path().trim_end_matches('/'));
+    let Some(rest) = url.path().strip_prefix(repos.as_str()) else { return false };
+    let route = matches!(
+        rest.split('/').collect::<Vec<_>>().as_slice(),
+        [owner, name, "actions", "artifacts", id, "zip", "raw"]
+            if !owner.is_empty() && !name.is_empty() && !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_digit())
+    );
+    let has = |key: &str| url.query_pairs().any(|(k, v)| k == key && !v.is_empty());
+    route && has("sig") && has("expires")
 }
 
 /// The repository's name in `next`, when it is `current` with another one: what Gitea answers
@@ -2463,6 +2487,37 @@ mod tests {
         let e = resp.expect_err("not followed");
         assert!(matches!(e.kind(), ErrorKind::RedirectedWrite { .. }), "{e:?}");
         assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    /// Bug this prevents: `gea run download` failing for an SSH-key login. Gitea answers an
+    /// artifact download with a redirect to a raw route that carries its own authorisation
+    /// (`sig` and `expires`), which is followed without the signature or any credential. Any
+    /// other address the server chose is still refused.
+    #[tokio::test]
+    async fn a_signed_read_follows_an_artifact_link_bare() {
+        let raw = "/api/v1/repos/o/r/actions/artifacts/7/zip/raw?sig=abc&expires=123";
+        let (port, seen) = recording_server(302, raw);
+        let req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+        let (resp, seen) = send_signed(req, port, &seen).await;
+        let resp = resp.expect("followed");
+        assert_eq!(resp.status, 200);
+        assert!(resp.course.bare_hop.is_some(), "its answer is no account's");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].line, format!("GET {raw}"));
+        assert_eq!(seen[1].header("signature"), None);
+        assert_eq!(seen[1].header("authorization"), None);
+        for other in [
+            "/api/v1/repos/o/r/actions/artifacts/7/zip/raw",
+            "/api/v1/repos/o/r/actions/artifacts/7/zip/raw?sig=abc",
+            "/api/v1/repos/o/r/actions/artifacts/7/zip?sig=abc&expires=123",
+            "/api/v1/orgs/o/members?sig=abc&expires=123",
+        ] {
+            let (port, seen) = recording_server(302, other);
+            let req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+            let (resp, seen) = send_signed(req, port, &seen).await;
+            assert!(resp.is_err(), "{other}");
+            assert_eq!(seen.len(), 1, "{other}");
+        }
     }
 
     /// Bug this prevents: a signed write redirected to itself again (over https, or with a
