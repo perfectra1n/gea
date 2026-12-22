@@ -1070,16 +1070,7 @@ async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<(Ve
     let attached = current.get(cx).await?.labels.clone();
     let (change, notes) =
         support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
-    let wrote = !change.add.is_empty() || !change.remove.is_empty();
-    if !change.add.is_empty() {
-        shared::add_labels(cx, a.target.number, &change.add).await?;
-    }
-    for id in change.remove {
-        cx.api
-            .issue()
-            .remove_label(cx.owner()?, cx.name()?, a.target.number.get(), id.get())
-            .await?;
-    }
+    let wrote = shared::write_label_change(&cx.api, cx.repo()?, a.target.number, &change).await?;
     Ok((notes, wrote))
 }
 

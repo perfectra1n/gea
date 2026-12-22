@@ -505,20 +505,49 @@ pub async fn issue_target(
     Ok(issue)
 }
 
+/// Write `change`, an `--add-label`/`--remove-label` edit, to issue or pull request `index`
+/// through the label endpoints: `POST …/labels` for the added labels, then a `DELETE` for each
+/// removed one. Answers whether anything was written.
+///
+/// Never the whole set, as `PUT …/labels` or a pull request's `PATCH` with `labels` would send
+/// it: Gitea replaces a whole set by keeping one label per exclusive scope, the *last* of them
+/// in name order, so `--add-label prio/high` on a pull request carrying `prio/low` would keep
+/// `prio/low`. Adding a label alone takes the other labels of its scope off, which is what
+/// adding a scoped label means. `gea issue edit` and `gea pr edit` both go through here.
+pub async fn write_label_change(
+    api: &Api,
+    slug: &RepoSlug,
+    index: IssueIndex,
+    change: &support::resolve::LabelChange,
+) -> Result<bool> {
+    if !change.add.is_empty() {
+        add_labels(api, slug, index, &change.add).await?;
+    }
+    for id in &change.remove {
+        api.issue().remove_label(&slug.owner, &slug.name, index.get(), id.get()).await?;
+    }
+    Ok(!change.add.is_empty() || !change.remove.is_empty())
+}
+
 /// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.
 ///
 /// The generated `IssueLabelsOption` carries names only, and a name lets the server choose
 /// between a repository label and an organization label of that name; an id is the label meant.
-pub async fn add_labels(cx: &Cx, index: IssueIndex, ids: &[LabelId]) -> Result<Vec<Label>> {
+async fn add_labels(
+    api: &Api,
+    slug: &RepoSlug,
+    index: IssueIndex,
+    ids: &[LabelId],
+) -> Result<Vec<Label>> {
     let path = format!(
         "/repos/{}/{}/issues/{}/labels",
-        gitea_core::http::encode::seg(cx.owner()?)?,
-        gitea_core::http::encode::seg(cx.name()?)?,
+        gitea_core::http::encode::seg(&slug.owner)?,
+        gitea_core::http::encode::seg(&slug.name)?,
         index
     );
     let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
     let body = serde_json::json!({ "labels": ids });
-    cx.api.client().json(Request::post(path).json_body(&body)?).await
+    api.client().json(Request::post(path).json_body(&body)?).await
 }
 
 pub async fn patch_milestone(

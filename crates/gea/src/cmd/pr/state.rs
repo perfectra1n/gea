@@ -17,12 +17,13 @@
 //!    "remove every label".
 //! 2. `--add-label`/`--remove-label` rather than `--label`, because the API replaces the whole set.
 //!    An edit with replace-semantics silently discards labels somebody else added between your read
-//!    and your write; the add/remove pair reads the current set first and sends the union.
+//!    and your write. The labels are not in the `PATCH` at all: they go through the issue label
+//!    routes, as `issue edit`'s do (`shared::write_label_change`), because a whole set keeps one
+//!    label per exclusive scope by name order rather than the one added.
 
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::LabelId;
 use gitea_core::{Error, Result, http::Request, http::encode};
 use gitea_model::{CreateIssueCommentOption, PullRequest};
 use serde_json::{Map, Value};
@@ -774,7 +775,7 @@ async fn edit(
         }
         support::resolve::plan_label_change(&api, &found.slug, &found.pr.labels, labels)
             .await
-            .map(|(change, notes)| Some((change.result, notes)))
+            .map(Some)
     };
     let resolve_assignees = async {
         if assignees.is_empty() {
@@ -801,12 +802,9 @@ async fn edit(
     if let Some(id) = resolved.0? {
         body.insert("milestone".to_owned(), Value::from(id));
     }
-    let mut notes = Vec::new();
-    if let Some((ids, label_notes)) = resolved.1? {
-        let ids: Vec<i64> = ids.into_iter().map(LabelId::get).collect();
-        body.insert("labels".to_owned(), Value::from(ids));
-        notes = label_notes;
-    }
+    // Not in the patch: see `shared::write_label_change`.
+    let (labels_change, notes) = resolved.1?.unzip();
+    let mut notes = notes.unwrap_or_default();
     if let Some(names) = resolved.2? {
         body.insert("assignees".to_owned(), Value::from(names));
     }
@@ -817,18 +815,31 @@ async fn edit(
         body.extend(due);
     }
 
-    if body.is_empty() && args.projects.is_empty() && links.is_empty() && reviewers.is_empty() {
+    if body.is_empty()
+        && labels_change.is_none()
+        && args.projects.is_empty()
+        && links.is_empty()
+        && reviewers.is_empty()
+    {
         return Err(usage(
             "no changes specified; see `gea pr edit --help` for settings".to_owned(),
         ));
     }
 
     let index = found.index();
-    let (mut updated, what) = if body.is_empty() {
-        (found.pr, format!("pull request #{this} was found"))
-    } else {
+    let relabelled = match &labels_change {
+        Some(change) => shared::write_label_change(&api, &found.slug, this, change).await?,
+        None => false,
+    };
+    let (mut updated, what) = if !body.is_empty() {
         let patched = patch(rt, &found.slug, index, Value::Object(body)).await?;
         (patched, format!("pull request #{this} was updated"))
+    } else if relabelled {
+        // The label routes answer with the labels alone: the pull request is read to show it.
+        let read = api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await?;
+        (read, format!("pull request #{this} was updated"))
+    } else {
+        (found.pr, format!("pull request #{this} was found"))
     };
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
@@ -1281,6 +1292,51 @@ mod tests {
             assert!(err.to_string().contains(pair), "{err}");
             assert_eq!(fake.call_count(), 0, "{argv:?} sent {:?}", fake.calls());
         }
+    }
+
+    /// Bug this prevents: `pr edit --add-label prio/high` on a pull request carrying `prio/low`
+    /// keeping `prio/low`. The whole set in the `PATCH` let Gitea keep one label per exclusive
+    /// scope, the last by name; the label routes add `prio/high` alone, which takes `prio/low`
+    /// off, and remove each removed label by its id, as `issue edit` does.
+    #[test]
+    fn labels_are_added_and_removed_through_the_label_routes() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":4,"title":"t","state":"open","labels":[
+            {"id":1,"name":"prio/low","exclusive":true},{"id":3,"name":"ci","exclusive":false}]}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/4",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(
+                r#"[{"id":1,"name":"prio/low","exclusive":true},
+                    {"id":2,"name":"prio/high","exclusive":true},{"id":3,"name":"ci"}]"#,
+            ),
+        );
+        let fake =
+            testing::on(fake, "POST", "/api/v1/repos/o/r/issues/4/labels", Canned::json(200, "[]"));
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/issues/4/labels/3",
+            testing::empty(),
+        ));
+        let argv = ["pr", "edit", "4", "--add-label", "prio/high", "--remove-label", "ci"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        let added = testing::body(&fake, "POST", "/api/v1/repos/o/r/issues/4/labels");
+        assert_eq!(added, serde_json::json!({"labels": [2]}));
+        assert_eq!(testing::calls(&fake, "DELETE", "/api/v1/repos/o/r/issues/4/labels/3").len(), 1);
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/4").is_empty());
     }
 
     /// Bug this prevents: `--add-reviewer @me --remove-reviewer TESTER` asking and withdrawing
