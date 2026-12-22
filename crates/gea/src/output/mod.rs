@@ -714,13 +714,20 @@ fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
     for _ in 0..40 {
         match std::fs::read_link(&target) {
             Ok(next) => {
+                // A relative target is relative to the directory the link really is in, so
+                // `..` climbs from there, not from how the link's path is spelled.
                 target = match target.parent() {
-                    Some(dir) if next.is_relative() => dir.join(next),
+                    Some(dir) if next.is_relative() => std::fs::canonicalize(dir)?.join(next),
                     _ => next,
                 }
             }
             Err(_) => break,
         }
+    }
+    // The name that does not exist yet, under its real directory: the path recorded as made
+    // is the file that was created, however the links spelled it.
+    if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
+        target = std::fs::canonicalize(dir)?.join(name);
     }
     let mut options = opening();
     without_waiting(private(options.write(true).create_new(true)));
@@ -1293,6 +1300,29 @@ mod tests {
         let e = create_through(&link).map(drop).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(dir.path().join("target")).unwrap(), "theirs");
+    }
+
+    /// Bug this prevents: a dotfiles link whose target climbs out of a symlinked directory
+    /// (`~/.config/tool -> dotfiles/tool`, `token -> ../shared/token`) resolved as text, so
+    /// `..` went up from the link's spelling rather than from where the directory really is,
+    /// and the credential was created somewhere else. The parent is resolved first.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_climbs_from_the_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dotfiles/tool")).unwrap();
+        std::fs::create_dir_all(root.join("dotfiles/shared")).unwrap();
+        std::fs::create_dir_all(root.join("home/.config")).unwrap();
+        std::os::unix::fs::symlink(root.join("dotfiles/tool"), root.join("home/.config/tool"))
+            .unwrap();
+        // A link in the real directory, then a second one in the chain, relative to the first.
+        std::os::unix::fs::symlink("hop", root.join("dotfiles/tool/token")).unwrap();
+        std::os::unix::fs::symlink("../shared/token", root.join("dotfiles/tool/hop")).unwrap();
+        let link = root.join("home/.config/tool/token");
+        let (_, made) = create_through(&link).unwrap();
+        assert_eq!(made, root.join("dotfiles/shared/token").canonicalize().unwrap());
+        assert!(root.join("dotfiles/shared/token").exists());
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
