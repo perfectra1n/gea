@@ -474,8 +474,12 @@ fn create_file_as(path: &Path, secrecy: Secrecy) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// A file only its owner can read: created 0600, and an existing file narrowed to 0600 before
-/// it is truncated, so the credential never lands in a file someone else can open.
+/// A file only its owner can read: created 0600, and an existing regular file narrowed to 0600
+/// before it is truncated, so the credential never lands in a file someone else can open.
+///
+/// Anything that is not a regular file (`/dev/null`, a terminal, a named pipe, bash's
+/// `>(...)`) is written as `File::create` would write it: it has no contents to truncate, and its
+/// permissions are not this command's to change.
 #[cfg(unix)]
 fn create_secret_file(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -486,8 +490,12 @@ fn create_secret_file(path: &Path) -> io::Result<std::fs::File> {
         .truncate(false)
         .mode(0o600)
         .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.set_len(0)?;
+    // The file just opened, not the path again: a path swapped between the two cannot redirect
+    // the chmod.
+    if file.metadata()?.is_file() {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.set_len(0)?;
+    }
     Ok(file)
 }
 
@@ -811,6 +819,32 @@ mod tests {
             assert_eq!(mode(path), 0o600, "{}", path.display());
             assert_eq!(std::fs::read_to_string(path).unwrap(), "s3cret\n");
         }
+    }
+
+    /// Bug this prevents: `gea auth token --output /dev/null` (or a pipe, a terminal, a bash
+    /// process substitution) failing, because a secret's file was chmodded and truncated
+    /// whatever it was. Only a regular file is narrowed; anything else is written as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_can_go_to_a_device_or_a_pipe() {
+        let null = PathBuf::from("/dev/null");
+        let mut out = open_dest_as(&Dest::File(null), Secrecy::Secret).expect("/dev/null opens");
+        out.write_all(b"s3cret\n").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here: /dev/null has made the point
+        }
+        let reader = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || std::fs::read_to_string(fifo).unwrap())
+        };
+        let mut out = open_dest_as(&Dest::File(fifo), Secrecy::Secret).expect("a pipe opens");
+        out.write_all(b"s3cret\n").unwrap();
+        drop(out);
+        assert_eq!(reader.join().unwrap(), "s3cret\n");
     }
 
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write
