@@ -203,14 +203,25 @@ pub struct BodySource<'a> {
 }
 
 impl BodySource<'_> {
-    /// The text, or `None` when neither flag was given. Both at once is a usage error: one of
-    /// them would silently lose. The reader is a parameter so a test needs no real stdin.
-    pub fn read(&self, stdin: &mut dyn Read) -> Result<Option<String>> {
+    /// Refuse both flags at once, as [`BodySource::read`] does, without reading anything: for a
+    /// command that reads the text only once what it is for is checked.
+    pub fn check(&self) -> Result<()> {
         let BodyNames { text, file, what } = self.names;
         match (self.text, self.file) {
             (Some(_), Some(_)) => {
                 Err(usage(format!("{text} and {file} both set the {what}; use one of them")))
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// The text, or `None` when neither flag was given. Both at once is a usage error: one of
+    /// them would silently lose. The reader is a parameter so a test needs no real stdin.
+    pub fn read(&self, stdin: &mut dyn Read) -> Result<Option<String>> {
+        self.check()?;
+        let file = self.names.file;
+        match (self.text, self.file) {
+            (Some(_), Some(_)) => Ok(None),
             (Some(t), None) => Ok(Some(t.to_owned())),
             (None, Some(path)) => read_flagged(file, path, stdin).map(Some),
             (None, None) => Ok(None),
