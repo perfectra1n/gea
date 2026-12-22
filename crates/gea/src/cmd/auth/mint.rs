@@ -211,7 +211,45 @@ pub async fn mint(
     let req = Request::post(format!("/users/{}/tokens", gitea_core::http::encode::seg(user)?))
         .scope("write:user")
         .json_body(&body)?;
-    basic_json(client, req, "the token request").await
+    // Gitea shows a token's value once. An answer that was lost, failed after the request went
+    // out, or came without the value may leave one on the account all the same, which only its
+    // name can find again.
+    let may_be_there = |e: Error| {
+        e.with_hint(format!(
+            "a token named {name} may have been made all the same; if {user} has it at {}, \
+             delete it",
+            client.settings_url()
+        ))
+    };
+    let made: AccessToken = match basic_json(client, req, "the token request").await {
+        Ok(made) => made,
+        Err(e) if may_have_been_sent(&e) => return Err(may_be_there(e)),
+        Err(e) => return Err(e),
+    };
+    if made.sha1.trim().is_empty() {
+        return Err(may_be_there(support::usage(
+            "the server answered the token request without the token's value".to_owned(),
+        )));
+    }
+    Ok(made)
+}
+
+/// Whether `e`, a failure of a request that makes something, leaves open whether it was made:
+/// the request went out and its answer was lost, unreadable or a failure of the server's own,
+/// rather than a refusal of it or a request that never left.
+fn may_have_been_sent(e: &Error) -> bool {
+    use gitea_core::error::Phase;
+    match e.kind() {
+        ErrorKind::Timeout { phase, .. } => *phase != Phase::Connect,
+        ErrorKind::ServerError { .. }
+        | ErrorKind::UnexpectedStatus { .. }
+        | ErrorKind::RedirectedWrite { .. }
+        | ErrorKind::Decode { .. }
+        | ErrorKind::Io(_) => true,
+        // `basic_json`'s own: the answer came and did not decode.
+        ErrorKind::Usage(message) => message.contains("did not decode"),
+        _ => false,
+    }
 }
 
 /// The login of the account a password-authenticated `client` signs in as (by login or
@@ -495,6 +533,28 @@ mod tests {
         ));
         let e = login_of(&client(t, None)).await.unwrap_err();
         assert!(matches!(e.kind(), ErrorKind::TwoFactorRequired { .. }), "{:?}", e.kind());
+    }
+
+    /// Bug this prevents: a token Gitea may have made, and shows once, left on the account
+    /// with nothing naming it, when its answer was lost or unreadable; and an answer without the
+    /// value saved, or printed, as an empty token.
+    #[tokio::test]
+    async fn a_token_that_may_have_been_made_is_named() {
+        for (reply, named) in [
+            (Canned::json(201, r#"{"id":3,"name":"n","scopes":[]}"#), true),
+            (Canned::json(201, r#"{"id":3,"name":"n","sha1":""}"#), true),
+            (Canned::json(201, r#"{"id":3,"name":"n","sha1":"#), true),
+            (Canned::json(500, r#"{"message":"boom"}"#), true),
+            (Canned::json(400, r#"{"message":"access token name has been used already"}"#), false),
+        ] {
+            let t = Arc::new(FakeTransport::new().on(gitea_core::http::Method::POST, PATH, reply));
+            let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+            let said = format!("{e}\n{}", e.ctx.hint.clone().unwrap_or_default());
+            assert_eq!(said.contains("a token named n may have been made"), named, "{said}");
+            if named {
+                assert!(said.contains("https://forge.test/user/settings/applications"), "{said}");
+            }
+        }
     }
 
     #[tokio::test]
