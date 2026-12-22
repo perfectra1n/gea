@@ -277,8 +277,17 @@ async fn resolve_branch(
     // Looked up as typed; shown as typed too, so a hint pastes back, but masked when it surely
     // holds a password.
     let shown = gitea_core::types::echoed(branch);
+    let mut label = format!("branch {shown}");
+    // A hint pinned to the commit is said to be: it does not follow a push to the branch.
+    let pinned = selector.as_ref().is_some_and(hidden);
+    if pinned {
+        label.push_str(&format!(
+            " (hints pinned to commit {}; pushes to it are not followed)",
+            sha.short()
+        ));
+    }
     let selector = selector.map(|s| if hidden(&s) { sha.to_string() } else { s });
-    Ok(Found { slug: slug.clone(), label: format!("branch {shown}"), sha, selector })
+    Ok(Found { slug: slug.clone(), label, sha, selector })
 }
 
 /// A commit, expanded to its full SHA.
@@ -751,6 +760,13 @@ mod tests {
             .unwrap();
         assert_eq!(r.sha.as_str(), SHA);
         assert_eq!(r.selector.as_deref(), Some(SHA));
+        // A hint pinned to the commit says so: a push to the branch is not followed.
+        assert!(!r.label.contains("alice:deps@"), "{}", r.label);
+        assert!(
+            r.label.contains("pinned to commit f36d1a7") && r.label.contains("not followed"),
+            "{}",
+            r.label
+        );
         // A branch that reads as none is still named as typed.
         assert!(!gitea_core::types::carries_credentials("renovate/zip-9.x"));
     }
