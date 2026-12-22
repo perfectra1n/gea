@@ -881,14 +881,14 @@ impl Job<'_> {
         // `picked`, until its pull request is open, so a failed push is finished with
         // `--continue`, which pushes it from the branch.
         BackportState::Picked.record(self.git, branch)?;
-        remove_worktree(self.git, worktree);
+        remove_worktree(self.git, Some(tree), worktree);
         Ok(Outcome::Picked)
     }
 
     /// Abort the cherry-pick, remove the worktree, and delete the backport branch.
     fn undo(&self, tree: &dyn GitCtx, worktree: &str) {
         abort_pick(tree);
-        remove_worktree(self.git, worktree);
+        remove_worktree(self.git, Some(tree), worktree);
         if !self.forget() {
             support::warn(&undo_left(self.branch));
         }
@@ -971,11 +971,29 @@ fn common_dir(git: &dyn GitCtx) -> Result<PathBuf> {
     git.common_git_dir()
 }
 
-/// Remove a backport's worktree, `--force` (the tree is gea's, and what it made is committed on
-/// the branch), and the directories above it that only held it. A removal that fails is said,
-/// with the command that does it, rather than dropped.
-fn remove_worktree(git: &dyn GitCtx, worktree: &str) {
-    match git.try_run(&["worktree", "remove", "--force", worktree]) {
+/// Remove a backport's worktree, and the directories above it that only held it. Never with work
+/// in it: `tree`, git in it, is asked first, and one with an operation stopped, a change, or any
+/// untracked file (`--untracked-files=all`, which `status.showUntrackedFiles=no` would otherwise
+/// hide from git's own check) is kept, with a warning. A removal that fails is said too, with the
+/// command that does it, rather than dropped.
+fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) {
+    if let Some(tree) = tree {
+        let busy = match tree.operation_in_progress() {
+            Ok(Some(op)) => Some(format!("{} is stopped there", op.noun())),
+            Ok(None) => match tree.try_run(&["status", "--porcelain", "--untracked-files=all"]) {
+                Ok(out) if out.ok && out.stdout.trim().is_empty() => None,
+                Ok(out) if out.ok => Some("it holds changes or untracked files".to_owned()),
+                Ok(out) => Some(out.detail().to_owned()),
+                Err(e) if gitea_core::dry_run::withheld(&e) => return,
+                Err(e) => Some(e.to_string()),
+            },
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = busy {
+            return warn_kept(worktree, &why);
+        }
+    }
+    match git.try_run(&["worktree", "remove", worktree]) {
         Ok(out) if out.ok => {
             // The empty directories it leaves under `gea/backport` (a branch named `fix/x` makes
             // `fix/`), up to and including `gea/` itself; a worktree outside it (recorded by an
@@ -1000,8 +1018,8 @@ fn remove_worktree(git: &dyn GitCtx, worktree: &str) {
 /// The warning for a worktree [`remove_worktree`] could not remove.
 fn warn_kept(worktree: &str, why: &str) {
     support::warn(&defang_line(&format!(
-        "warning: could not remove the backport's worktree {worktree} ({why}); remove it with \
-         `{}`",
+        "warning: kept the backport's worktree {worktree} ({why}); once nothing in it is \
+         needed, remove it with `{}`",
         support::git_hint(&["worktree", "remove", "--force", worktree])
     )));
 }
@@ -1171,7 +1189,7 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             );
         } else {
             // git removes the worktree even from inside it; the branch stays, pushed.
-            remove_worktree(git, &dir);
+            remove_worktree(git, Some(rt.git_in(&dir).as_ref()), &dir);
         }
     }
     Ok(opened)
@@ -2051,7 +2069,7 @@ mod tests {
             "{lines}"
         );
         assert!(lines.contains("cherry-pick --abort"), "{lines}");
-        assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
+        assert!(lines.contains(&format!("worktree remove {WORKTREE}")), "{lines}");
         assert!(lines.contains("branch -D --end-of-options backport-42-release-1"), "{lines}");
         assert!(!git.command_lines().iter().any(|l| l.starts_with("checkout")), "{lines}");
 
@@ -2075,9 +2093,7 @@ mod tests {
             "{lines}"
         );
         assert!(
-            lines.contains(
-                "worktree remove --force /fake/repo/.git/gea/backport/backport-42-release-2"
-            ),
+            lines.contains("worktree remove /fake/repo/.git/gea/backport/backport-42-release-2"),
             "{lines}"
         );
         assert!(!lines.contains("branch -D"), "the branch is kept, to push: {lines}");
@@ -2195,7 +2211,7 @@ mod tests {
         std::fs::create_dir_all(&parent).unwrap();
         let worktree = parent.join("wt");
         let git = FakeGit::repo(); // `worktree remove` succeeds
-        remove_worktree(&git, worktree.to_str().unwrap());
+        remove_worktree(&git, None, worktree.to_str().unwrap());
         assert!(parent.is_dir(), "an empty directory that is not gea's stays");
     }
 
@@ -2240,7 +2256,7 @@ mod tests {
             assert!(e.to_string().contains("two"), "{e}");
             let lines = git.command_lines().join("\n");
             assert!(lines.contains("cherry-pick --abort"), "keep={keep}: {lines}");
-            assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
+            assert!(lines.contains(&format!("worktree remove {WORKTREE}")), "{lines}");
             assert!(
                 lines.contains("branch -D --end-of-options backport-42-release-1"),
                 "keep={keep}: {lines}"
@@ -2421,7 +2437,7 @@ mod tests {
             kept_branch(&GitCli::in_dir(tree), None).unwrap().as_deref(),
             Some("backport-42-release-2")
         );
-        remove_worktree(&git, &worktree);
+        remove_worktree(&git, Some(&GitCli::in_dir(tree)), &worktree);
         assert!(!tree.exists());
     }
 
@@ -2682,12 +2698,13 @@ mod tests {
     fn real_clone() -> (tempfile::TempDir, gitea_core::context::git::GitCli) {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let sh = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(scratch.path())
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
-                .args(args)
-                .output()
-                .expect("git runs");
+            let mut git = std::process::Command::new("git");
+            let out =
+                gitea_core::context::git::find_repository_from_dir(git.current_dir(scratch.path()))
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                    .args(args)
+                    .output()
+                    .expect("git runs");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         sh(&["init", "-q", "-b", "main"]);
@@ -2698,14 +2715,42 @@ mod tests {
         (scratch, git)
     }
 
-    /// A branch named with `/` makes a directory per part under `gea/backport`; removing its
-    /// worktree removes those it alone filled, up to and including `gea/`, and nothing above.
+    /// Bug this prevents: a backport's worktree removed with `--force` though it held work: a
+    /// file the user added there, untracked (and hidden from `git status` by
+    /// `status.showUntrackedFiles=no`), or an edit, or a pick still stopped. Each keeps the
+    /// worktree, with a warning naming it.
+    #[test]
+    fn a_worktree_with_work_in_it_is_never_removed() {
+        let (scratch, git) = real_clone();
+        let sh = |dir: &Path, args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(dir));
+            assert!(c.args(args).status().unwrap().success(), "git {args:?}");
+        };
+        sh(scratch.path(), &["config", "status.showUntrackedFiles", "no"]);
+        let path = worktree_path(&git, "fix/back").unwrap();
+        sh(scratch.path(), &["worktree", "add", "--quiet", "-b", "fix/back", &path, "HEAD"]);
+        let tree = gitea_core::context::git::GitCli::in_dir(&path);
+        std::fs::write(Path::new(&path).join("notes.txt"), "mine\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).join("notes.txt").is_file(), "an untracked file keeps it");
+        std::fs::remove_file(Path::new(&path).join("notes.txt")).unwrap();
+        std::fs::write(Path::new(&path).join("a"), "edited\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).join("a").is_file(), "an edit keeps it");
+        sh(Path::new(&path), &["checkout", "--", "a"]);
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(!Path::new(&path).exists(), "clean, it goes");
+    }
+
+    /// Removing a backport's worktree removes the directories it alone filled under
+    /// `gea/backport`, up to and including `gea/`, and nothing above.
     #[test]
     fn removing_a_worktree_tidies_the_directories_it_alone_filled() {
         let (scratch, git) = real_clone();
         let path = worktree_path(&git, "fix/back").unwrap();
         assert!(git.run(&["worktree", "add", "--quiet", "-b", "fix/back", &path, "HEAD"]).is_ok());
-        remove_worktree(&git, &path);
+        remove_worktree(&git, None, &path);
         let common = scratch.path().join(".git");
         assert!(!common.join("gea").exists(), "gea/backport/fix/back and its parents are gone");
         assert!(common.join("HEAD").exists(), "the git directory itself stays");
