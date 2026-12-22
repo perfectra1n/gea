@@ -10,6 +10,7 @@
 //! `slug`, …). The generated client reads the spec's names and would see every badge as blank,
 //! so the account's badges are read here, accepting either spelling ([`worn`]).
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{Badge, UserBadgeOption};
@@ -85,7 +86,11 @@ async fn list(api: &Api, emit: &mut Emit, args: &ListArgs) -> Result<()> {
     emit.list(&badges, Shown::counted("badges"), |t| {
         t.headers(["SLUG", "DESCRIPTION", "IMAGE"]);
         for b in &badges {
-            t.name_row([&b.slug, &b.description, &b.image_url]);
+            t.row([
+                Cell::name(b.slug.as_str()),
+                Cell::prose(b.description.as_str()),
+                Cell::name(b.image_url.as_str()),
+            ]);
         }
     })
 }

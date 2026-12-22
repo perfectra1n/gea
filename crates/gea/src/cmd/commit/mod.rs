@@ -15,6 +15,7 @@ pub mod status;
 pub mod target;
 pub mod view;
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::fields;
 use gitea_core::error::Result;
@@ -122,12 +123,14 @@ pub(crate) fn table(table: &mut crate::output::Table, commits: &[gitea_model::Co
     use crate::cmd::support::render::{Blank, ago};
     table.headers(["SHA", "SUBJECT", "AUTHOR", "DATE"]);
     for c in commits {
-        table.name_row([
-            gitea_core::types::sha::abbreviate(&c.sha, gitea_core::types::CommitSha::SHORT)
-                .to_owned(),
-            subject(c.commit.as_ref().map_or("", |rc| rc.message.as_str())).to_owned(),
-            author(c),
-            ago(c.created.as_ref(), Blank::Empty),
+        table.row([
+            Cell::name(gitea_core::types::sha::abbreviate(
+                &c.sha,
+                gitea_core::types::CommitSha::SHORT,
+            )),
+            Cell::prose(subject(c.commit.as_ref().map_or("", |rc| rc.message.as_str()))),
+            Cell::prose(author(c)),
+            Cell::name(ago(c.created.as_ref(), Blank::Empty)),
         ]);
     }
 }

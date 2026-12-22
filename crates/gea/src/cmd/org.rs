@@ -272,11 +272,11 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&orgs)?, orgs.len(), Shown::truncated("organizations"), |t| {
         t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
         for o in &orgs {
-            t.name_row([
-                o.username.clone(),
-                o.full_name.clone(),
-                o.visibility.to_string(),
-                o.description.clone(),
+            t.row([
+                Cell::name(o.username.as_str()),
+                Cell::prose(o.full_name.as_str()),
+                Cell::name(o.visibility.to_string()),
+                Cell::prose(o.description.as_str()),
             ]);
         }
     })
@@ -395,11 +395,11 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN"]);
         for u in &members {
-            t.name_row([
-                u.login.clone(),
-                u.full_name.clone(),
-                u.email.clone(),
-                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
+            t.row([
+                Cell::name(u.login.as_str()),
+                Cell::prose(u.full_name.as_str()),
+                Cell::name(u.email.as_str()),
+                Cell::name(support::render::yes_no(u.is_admin, YesNo::YesBlank)),
             ]);
         }
     })
@@ -853,11 +853,11 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
                             for o in &orgs {
-                                t.name_row([
-                                    o.username.clone(),
-                                    o.full_name.clone(),
-                                    o.visibility.to_string(),
-                                    o.description.clone(),
+                                t.row([
+                                    Cell::name(o.username.as_str()),
+                                    Cell::prose(o.full_name.as_str()),
+                                    Cell::name(o.visibility.to_string()),
+                                    Cell::prose(o.description.as_str()),
                                 ]);
                             }
                         },

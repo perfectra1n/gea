@@ -1,5 +1,6 @@
 //! `gea tag list`, `view`, and `protection list`.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::{Resource, Result};
 use gitea_core::http::encode;
@@ -84,7 +85,11 @@ pub async fn list(rt: &Runtime, globals: &GlobalOpts, a: &ListArgs, emit: &mut E
     emit.list(&tags, shown, |table| {
         table.headers(["TAG", "COMMIT", "MESSAGE"]);
         for t in &tags {
-            table.name_row([t.name.clone(), commit_of(t), first_line(&t.message).to_owned()]);
+            table.row([
+                Cell::name(t.name.as_str()),
+                Cell::name(commit_of(t)),
+                Cell::prose(first_line(&t.message)),
+            ]);
         }
     })
 }

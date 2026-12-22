@@ -542,7 +542,11 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL"]);
         for u in &members {
-            t.name_row([&u.login, &u.full_name, &u.email]);
+            t.row([
+                Cell::name(u.login.as_str()),
+                Cell::prose(u.full_name.as_str()),
+                Cell::name(u.email.as_str()),
+            ]);
         }
     })
 }
@@ -581,10 +585,10 @@ async fn repo_list(
         |t| {
             t.headers(["NAME", "VISIBILITY", "DESCRIPTION"]);
             for r in &repos {
-                t.name_row([
-                    r.full_name.clone(),
-                    if r.private { "private".to_owned() } else { "public".to_owned() },
-                    r.description.clone(),
+                t.row([
+                    Cell::name(r.full_name.as_str()),
+                    Cell::name(if r.private { "private" } else { "public" }),
+                    Cell::prose(r.description.as_str()),
                 ]);
             }
         },

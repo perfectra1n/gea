@@ -1200,11 +1200,11 @@ async fn depends_list(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 
 fn push_dependencies(table: &mut Table, direction: &str, issues: &[Issue]) {
     for issue in issues {
-        table.name_row([
-            direction.to_owned(),
-            format!("#{}", issue.number),
-            issue.state.to_string(),
-            issue.title.clone(),
+        table.row([
+            Cell::name(direction),
+            Cell::name(format!("#{}", issue.number)),
+            Cell::name(issue.state.to_string()),
+            Cell::prose(issue.title.as_str()),
         ]);
     }
 }

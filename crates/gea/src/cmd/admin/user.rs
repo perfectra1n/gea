@@ -812,7 +812,7 @@ fn detail(table: &mut Table, u: &User) {
     table.name_row(["login".to_owned(), u.login.clone()]);
     table.name_row(["id".to_owned(), u.id.to_string()]);
     table.name_row(["email".to_owned(), u.email.clone()]);
-    table.name_row(["full_name".to_owned(), u.full_name.clone()]);
+    table.row([Cell::name("full_name"), Cell::prose(u.full_name.as_str())]);
     table.name_row(["site_admin".to_owned(), u.is_admin.to_string()]);
     table.name_row(["state".to_owned(), state_of(u)]);
     table.name_row(["visibility".to_owned(), u.visibility.to_string()]);

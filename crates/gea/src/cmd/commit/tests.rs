@@ -635,3 +635,20 @@ fn a_status_in_a_repository_that_does_not_exist_fails() {
         fake.calls()
     );
 }
+
+/// Bug this prevents: a commit subject in Persian, or with an emoji sequence, listed with its
+/// joiners escaped, because the row treated every cell as a name. A subject, an author's name,
+/// a tag message, a key's title and a badge's description are prose; an SHA is a name.
+#[test]
+fn subjects_and_messages_are_prose() {
+    let persian = "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}";
+    let commit: gitea_model::Commit = serde_json::from_value(serde_json::json!({
+        "sha": "0123456789abcdef0123456789abcdef01234567",
+        "commit": {"message": format!("{persian}\n\nbody"), "author": {"name": persian}},
+    }))
+    .expect("a commit");
+    let mut t = crate::output::Table::new(&crate::output::Term::tty(80));
+    super::table(&mut t, std::slice::from_ref(&commit));
+    let out = t.render_to_string();
+    assert_eq!(out.matches(persian).count(), 2, "{out:?}");
+}

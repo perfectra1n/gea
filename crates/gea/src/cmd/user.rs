@@ -400,12 +400,12 @@ async fn ssh_list(
 pub(crate) fn ssh_key_table(t: &mut crate::output::Table, keys: &[PublicKey]) {
     t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
     for k in keys {
-        t.name_row([
-            k.id.to_string(),
-            k.title.clone(),
-            key_type(&k.key),
-            k.fingerprint.clone(),
-            support::render::ago(k.created_at.as_ref(), Blank::Empty),
+        t.row([
+            Cell::name(k.id.to_string()),
+            Cell::prose(k.title.as_str()),
+            Cell::name(key_type(&k.key)),
+            Cell::name(k.fingerprint.as_str()),
+            Cell::name(support::render::ago(k.created_at.as_ref(), Blank::Empty)),
         ]);
     }
 }
