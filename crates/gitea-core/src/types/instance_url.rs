@@ -25,6 +25,51 @@ pub fn written_as_url(raw: &str) -> bool {
     raw.contains("://") || raw.starts_with("//")
 }
 
+/// Whether `raw` surely is `USER:PASS@HOST…` with no scheme: the one test a refusal may rest
+/// on, where [`masked`] is the broad one display uses.
+///
+/// True only when, at the last `@`, what comes before is a user name and a non-empty password
+/// with no whitespace or `/` in either, and what comes after is a real host — a dotted name
+/// ending in an alphabetic top-level domain, an IP address, or a name with a `:PORT` — then a
+/// `/` path or nothing. `ada:s3cret@gitea/o/r`, with a one-word host and no port, cannot be told
+/// from a branch called `s3cret@gitea/o/r` of the owner `ada`, so it is not one (and is masked
+/// for display all the same).
+pub fn carries_credentials(raw: &str) -> bool {
+    let raw = raw.trim();
+    let Some((userinfo, rest)) = raw.rsplit_once('@') else { return false };
+    let Some((user, password)) = userinfo.split_once(':') else { return false };
+    let plausible = |u: &str| {
+        !u.is_empty()
+            && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if !plausible(user)
+        || password.is_empty()
+        || userinfo.chars().any(|c| c.is_whitespace() || c == '/')
+    {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split_once(']').is_some_and(|(inside, after)| {
+            !inside.is_empty() && (after.is_empty() || after.strip_prefix(':').is_some_and(digits))
+        });
+    }
+    let name = |h: &str| {
+        !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    let labels: Vec<&str> = authority.split('.').collect();
+    let ipv4 = labels.len() == 4 && labels.iter().all(|l| digits(l) && l.len() <= 3);
+    let tld = labels.len() > 1
+        && labels.iter().all(|l| !l.is_empty())
+        && labels
+            .last()
+            .is_some_and(|l| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic()));
+    match authority.rsplit_once(':') {
+        Some((host, port)) => name(host) && digits(port),
+        None => name(authority) && (ipv4 || tld),
+    }
+}
+
 /// Where the credentials of `word` end, read broadly for display: the last `@` with a `:`
 /// somewhere before it and a host after it — a dotted name, a `[…]` IPv6 address, a name with a
 /// `:PORT`, or a one-word name with a path after it. Every `@` is looked at, so a password
@@ -277,6 +322,34 @@ pub fn refuse_plain_http(typed: &str, named: &str, web_base: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The strict test a refusal may rest on: only what is surely `USER:PASS@HOST…`.
+    #[test]
+    fn only_a_sure_credential_is_one() {
+        for yes in [
+            "ada:s3cret@forge.test/o/r",
+            "ada:s3cret@forge.test:3000/o/r",
+            "ada:s3cret@10.0.0.1/o/r",
+            "ada:p@ss@forge.test/o/r",
+            "ada:s3cret@[::1]:3000/o",
+            "ada:s3cret@forge.test",
+        ] {
+            assert!(carries_credentials(yes), "{yes:?}");
+        }
+        for no in [
+            "Publish: @acme/widgets",
+            "alice:deps@v2/bump",
+            "docs/a:b@c/d.md",
+            "ada:s3cret@gitea/o/r",
+            "ada:bump-node@v20.x",
+            "fix@v2",
+            "a:b",
+            ":s3cret@forge.test/o",
+            "ada:@forge.test/o",
+        ] {
+            assert!(!carries_credentials(no), "{no:?}");
+        }
+    }
 
     /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a
     /// one-word host counts when a path follows, and a word is read without the punctuation

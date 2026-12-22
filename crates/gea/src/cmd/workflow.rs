@@ -1083,11 +1083,13 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
     }
 }
 
-/// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`. Never an
-/// address: a URL would be matched by its last segment, and anything that looks enough like
-/// one to be masked for display ([`gitea_core::types::masked`]) is not sent either.
+/// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`, which may hold
+/// a `:` or an `@` (`Publish: @acme/widgets`). Refused only when written as a URL, which would be
+/// matched by its last segment, or surely holding a password
+/// ([`gitea_core::types::carries_credentials`]); `ada:s3cret@gitea/o/r`, with a one-word host,
+/// cannot be told from a name, so it is taken, and shown masked.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    if gitea_core::types::written_as_url(raw) || gitea_core::types::masked(raw) != raw {
+    if gitea_core::types::written_as_url(raw) || gitea_core::types::carries_credentials(raw) {
         return Err(crate::args::Refusal::new(format!(
             "{} is an address, not a workflow; name its file (ci.yml), its path or its name:",
             gitea_core::types::masked(raw)
@@ -1615,12 +1617,23 @@ mod tests {
     #[test]
     fn an_address_is_no_workflow_and_its_password_is_not_shown() {
         // Only what looks like an address is refused; a `:` is a name's or a file's.
-        for raw in ["ada:s3cret@forge.test/o/r/ci.yml", "ada:p@ss@forge.test/o/r"] {
+        for raw in [
+            "ada:s3cret@forge.test/o/r/ci.yml",
+            "ada:p@ss@forge.test/o/r",
+            "ada:s3cret@forge.test:3000/o/r",
+            "ada:s3cret@10.0.0.1/o/r",
+        ] {
             let e = workflow_arg(raw).unwrap_err().to_string();
             let shown = !e.contains("s3cret") && !e.contains("p@ss");
             assert!(e.contains("not a workflow") && shown, "{e}");
         }
-        for ok in ["deploy@prod.yml", ".gitea/workflows/ci.yml", "CI: lint", "x:y.yaml"] {
+        for ok in [
+            "deploy@prod.yml",
+            ".gitea/workflows/ci.yml",
+            "CI: lint",
+            "x:y.yaml",
+            "Publish: @acme/widgets",
+        ] {
             assert_eq!(workflow_arg(ok).unwrap(), ok);
         }
         let url = "https://ada:s3cret@forge.test/o/r/ci.yml";

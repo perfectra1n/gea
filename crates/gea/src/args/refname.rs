@@ -58,8 +58,10 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// Split as Gitea splits it (`parseHead`): at the first `:`, the part before it an owner or an
 /// owner/repo, each a name as Gitea spells one (ASCII letters, digits, `-`, `_` and `.`), and the
 /// branch after it held to git's rules ([`RefName`]). An scp address (`git@host:o/r`) has no
-/// owner there. Only a value written as a URL is refused for being one; any other is taken as
-/// those rules read it and shown masked.
+/// owner there. Refused besides: a value written as a URL, or one that surely holds a password
+/// ([`gitea_core::types::carries_credentials`]: `ada:s3cret@forge.test/o/r`). A value that
+/// cannot be told from a branch (`alice:deps@v2/bump`, or `ada:s3cret@gitea/o/r` with a one-word
+/// host and no port) is taken as written, and only ever shown masked.
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     if gitea_core::types::written_as_url(raw) {
         return Err(Refusal::new(format!(
@@ -68,8 +70,8 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
             gitea_core::types::masked(raw)
         )));
     }
-    // What looks enough like an address to be masked for display is not sent either.
-    if gitea_core::types::masked(raw) != raw {
+    // What surely holds a password is not sent; display masking, which is broad, decides none.
+    if gitea_core::types::carries_credentials(raw) {
         return Err(Refusal::new(format!(
             "{} looks like an address with a password in it, not a branch; --head takes BRANCH, \
              OWNER:BRANCH or OWNER/REPO:BRANCH",
@@ -156,14 +158,25 @@ mod tests {
         let e = branch("ada:s3cret@forge.test/o/r").unwrap_err().to_string();
         assert!(e.contains("not a valid branch or tag name") && !e.contains("s3cret"), "{e}");
         assert_eq!(branch("fix@v2").unwrap(), "fix@v2");
-        for ok in ["ada:bump-node@v20.x", "ada/widget-fork:feature", "a:b", "x@y", "feature/x"] {
+        for ok in [
+            "ada:bump-node@v20.x",
+            "ada/widget-fork:feature",
+            "a:b",
+            "x@y",
+            "feature/x",
+            "alice:deps@v2/bump",
+            // One word after the `@` and no port: no different from a branch, so taken, and
+            // only masked for display.
+            "ada:s3cret@gitea/o/r",
+        ] {
             assert_eq!(head_branch(ok).unwrap(), ok);
         }
-        // A value that looks enough like an address to be masked is not sent; nor shown, when a
-        // part of it is refused.
-        for credential in
-            ["ada:s3cret@forge.test/o/r", "ada:s3cret@forge.test:3000/o/r", "ada:s3cret@gitea/o/r"]
-        {
+        // A value that surely holds a password is not sent, and never shown.
+        for credential in [
+            "ada:s3cret@forge.test/o/r",
+            "ada:s3cret@forge.test:3000/o/r",
+            "ada:s3cret@10.0.0.1/o/r",
+        ] {
             let e = head_branch(credential).expect_err(credential).to_string();
             assert!(!e.contains("s3cret"), "{credential}: {e}");
         }

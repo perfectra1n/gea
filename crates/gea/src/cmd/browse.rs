@@ -210,8 +210,9 @@ impl FromStr for Target {
             ));
         }
         // An address is already a page: read as a path in the repository, it would be printed
-        // inside another one, password and all. Named masked.
-        if gitea_core::types::written_as_url(s) || gitea_core::types::masked(s) != s {
+        // inside another one, password and all. Only a URL or a sure credential is refused; a
+        // path may hold `:` and `@` (`docs/a:b@c/d.md`). Named masked.
+        if gitea_core::types::written_as_url(s) || gitea_core::types::carries_credentials(s) {
             return Err(Refusal::new(format!(
                 "{} is an address, not a page of this repository; open it as it is, or name a \
                  number, a commit id or a path",
@@ -578,6 +579,11 @@ mod tests {
             Ok(Target::Path { line: None, .. })
         ));
         assert!(matches!("a:b/c.rs".parse::<Target>(), Ok(Target::Path { .. })));
+        assert!(matches!("docs/a:b@c/d.md".parse::<Target>(), Ok(Target::Path { .. })));
+        for refused in ["ada:s3cret@forge.test:3000/o/r", "ada:s3cret@10.0.0.1/o/r"] {
+            let e = refused.parse::<Target>().unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
         // A number that is none says why, in the number's own words.
         let e = "0".parse::<Target>().unwrap_err().to_string();
         assert!(e.contains("numbered from 1") && e.contains("is not an issue"), "{e}");
