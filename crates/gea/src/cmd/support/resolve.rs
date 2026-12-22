@@ -114,15 +114,51 @@ pub struct Noun {
     pub keys: &'static str,
     /// The API field that holds what it is called by: `name`, `title`.
     pub field: &'static str,
+    /// Whether what it is called by is prose (a title, which keeps the joiners and marks a
+    /// writer meant) rather than a name (every invisible character shown).
+    pub prose: bool,
+}
+
+impl Noun {
+    /// `text`, one of these called by it, quoted as a message shows it: as prose for a title,
+    /// as a name otherwise.
+    fn quoted(self, text: &str) -> String {
+        if self.prose {
+            crate::output::table::defang_quoted_prose(text)
+        } else {
+            crate::output::table::defang_quoted(text)
+        }
+    }
+
+    /// `text`, one of these called by it, defanged as it is listed.
+    fn listed(self, text: &str) -> String {
+        if self.prose {
+            crate::output::table::defang_prose_line(text)
+        } else {
+            crate::output::table::defang_line(text)
+        }
+    }
 }
 
 /// A repository's or organization's label, called by its name.
-pub const LABEL: Noun =
-    Noun { one: "label", many: "labels", called: "named", keys: "names", field: "name" };
+pub const LABEL: Noun = Noun {
+    one: "label",
+    many: "labels",
+    called: "named",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 /// A repository's milestone, called by its title.
-pub const MILESTONE: Noun =
-    Noun { one: "milestone", many: "milestones", called: "titled", keys: "titles", field: "title" };
+pub const MILESTONE: Noun = Noun {
+    one: "milestone",
+    many: "milestones",
+    called: "titled",
+    keys: "titles",
+    field: "title",
+    prose: true,
+};
 
 impl<T> Miss<'_, T> {
     /// The convention's refusal (`docs/porcelain-conventions.md`): a `Usage` error naming
@@ -143,14 +179,13 @@ impl<T> Miss<'_, T> {
         match self {
             Miss::None { known } => {
                 // The names are the server's, and so are whatever control characters they hold.
-                let mut known: Vec<String> =
-                    known.into_iter().map(crate::output::table::defang_line).collect();
+                let mut known: Vec<String> = known.into_iter().map(|k| noun.listed(k)).collect();
                 known.sort_unstable();
                 usage(format!(
                     "{place} has no {} {} {}; it has: {}",
                     noun.one,
                     noun.called,
-                    crate::output::table::defang_quoted(name),
+                    noun.quoted(name),
                     if known.is_empty() { "none".to_owned() } else { known.join(", ") }
                 ))
             }
@@ -164,7 +199,7 @@ impl<T> Miss<'_, T> {
                     hits.len(),
                     noun.many,
                     noun.called,
-                    crate::output::table::defang_quoted(name),
+                    noun.quoted(name),
                     ids.join(", "),
                     noun.keys,
                     by_id(noun, collection, ids.first().map_or("", String::as_str)),
@@ -1089,6 +1124,21 @@ fn newest_open_first(candidates: Vec<PullRequest>) -> Option<PullRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a milestone title that matched nothing quoted with the name form,
+    /// so a joined emoji or a direction mark in it came out escaped. A noun called by its title
+    /// is prose; one called by its name is a name.
+    #[test]
+    fn a_title_noun_quotes_its_title_as_prose() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let title = format!("for the {family}");
+        let miss: Miss<'_, ()> = Miss::None { known: vec![] };
+        let e = miss.into_error(MILESTONE, &title, &"o/r", "milestones", |_| String::new());
+        assert!(e.to_string().contains(&title), "{e}");
+        let miss: Miss<'_, ()> = Miss::None { known: vec![] };
+        let e = miss.into_error(LABEL, "bug\u{200b}", &"o/r", "labels", |_| String::new());
+        assert!(e.to_string().contains("bug\\u{200b}"), "{e}");
+    }
 
     fn names<'a>(items: &[&'a str]) -> Vec<&'a str> {
         items.to_vec()

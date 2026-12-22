@@ -233,8 +233,14 @@ pub enum Host {
 }
 
 /// How an attachment is spoken of in a lookup's refusal.
-const ATTACHMENT: Noun =
-    Noun { one: "attachment", many: "attachments", called: "called", keys: "names", field: "name" };
+const ATTACHMENT: Noun = Noun {
+    one: "attachment",
+    many: "attachments",
+    called: "called",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 impl Host {
     /// The API route the attachments here live at, for the commands that pick one by id.

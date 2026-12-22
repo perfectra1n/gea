@@ -43,8 +43,14 @@ use crate::runtime::Runtime;
 pub(crate) const RUNNER_FIELDS: FieldTable = FieldTable::Op("getRepoRunner");
 
 /// A runner, called by its name.
-const RUNNER: Noun =
-    Noun { one: "runner", many: "runners", called: "named", keys: "names", field: "name" };
+const RUNNER: Noun = Noun {
+    one: "runner",
+    many: "runners",
+    called: "named",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {

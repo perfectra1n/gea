@@ -112,6 +112,7 @@ impl Rule for BranchProtection {
         called: "for",
         keys: "patterns",
         field: "rule_name",
+        prose: false,
     };
     /// A branch rule is addressed by its name, which is the pattern: two of them are one key.
     const ROUTE: Option<&'static str> = None;
@@ -135,6 +136,7 @@ impl Rule for TagProtection {
         called: "for",
         keys: "patterns",
         field: "name_pattern",
+        prose: false,
     };
     const ROUTE: Option<&'static str> = Some("tag_protections");
 

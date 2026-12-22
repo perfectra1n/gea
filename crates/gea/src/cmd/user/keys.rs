@@ -120,8 +120,14 @@ pub struct GpgVerifyArgs {
 }
 
 /// SSH key titles, as resolution messages say them.
-const SSH_KEY: Noun =
-    Noun { one: "SSH key", many: "SSH keys", called: "titled", keys: "titles", field: "title" };
+const SSH_KEY: Noun = Noun {
+    one: "SSH key",
+    many: "SSH keys",
+    called: "titled",
+    keys: "titles",
+    field: "title",
+    prose: true,
+};
 /// GPG keys, which have no title: they are called by their key id.
 const GPG_KEY: Noun = Noun {
     one: "GPG key",
@@ -129,6 +135,7 @@ const GPG_KEY: Noun = Noun {
     called: "with key id",
     keys: "key ids",
     field: "key_id",
+    prose: false,
 };
 
 /// Your SSH keys, from `/user/keys`.

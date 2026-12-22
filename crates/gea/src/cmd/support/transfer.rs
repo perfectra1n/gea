@@ -702,6 +702,7 @@ mod tests {
             called: "called",
             keys: "names",
             field: "name",
+            prose: false,
         },
         name: "v1.0.0",
         collection: "repos/o/r/releases/3/assets",

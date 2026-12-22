@@ -1010,8 +1010,14 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
 }
 
 /// A release's asset, called by its name.
-const ASSET: resolve::Noun =
-    resolve::Noun { one: "asset", many: "assets", called: "called", keys: "names", field: "name" };
+const ASSET: resolve::Noun = resolve::Noun {
+    one: "asset",
+    many: "assets",
+    called: "called",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 /// The one asset of `release` (of `repo`) that `name` names, by the rule every lookup by name
 /// follows: ignoring case, as the upload and download checks compare names, an exact match

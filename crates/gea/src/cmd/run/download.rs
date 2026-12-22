@@ -33,8 +33,14 @@ use crate::output::{Dest, Term};
 use crate::runtime::Runtime;
 
 /// An artifact, called by its name.
-const ARTIFACT: Noun =
-    Noun { one: "artifact", many: "artifacts", called: "named", keys: "names", field: "name" };
+const ARTIFACT: Noun = Noun {
+    one: "artifact",
+    many: "artifacts",
+    called: "named",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 pub(super) async fn download(
     rt: &Runtime,
