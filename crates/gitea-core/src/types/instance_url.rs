@@ -49,9 +49,10 @@ pub fn carries_credentials(raw: &str) -> bool {
 }
 
 /// [`carries_credentials`] without its one-word-host reading: a host that is surely one (a
-/// dotted name ending in a top-level domain, an IP address, `localhost`, or any with a
-/// `:PORT`). What a selector, which may be a fork's branch, is refused on; a one-word host
-/// before OWNER/NAME (`alice:deps@scope/pkg/v2`) may be such a branch, and is only masked.
+/// dotted name ending in a top-level domain, an IP address or `localhost`, with a path after
+/// it, or any with a `:PORT`). What a selector, which may be a fork's branch, is refused on; a
+/// one-word host before OWNER/NAME (`alice:deps@scope/pkg/v2`) may be such a branch, and is
+/// only masked.
 pub fn surely_carries_credentials(raw: &str) -> bool {
     credentials(raw, Sureness::Sure)
 }
@@ -106,7 +107,9 @@ fn credentials(raw: &str, how: Sureness) -> bool {
         // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
         // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
         let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-        if real_host(authority, rest.contains('/')) || authority == "localhost" {
+        // `localhost` as a dotted host is: with a path after it (a `:PORT` is `real_host`'s).
+        let path_follows = rest.contains('/');
+        if real_host(authority, path_follows) || (authority == "localhost" && path_follows) {
             return true;
         }
         // Or, carried, a one-word host (`gitea`) before an OWNER/NAME path, which is how a
@@ -650,6 +653,20 @@ mod tests {
 
     /// The sure test, which a selector refuses on, against the broad one, which only masks: a
     /// one-word host before OWNER/NAME may be a fork's branch (`alice:deps@scope/pkg/v2`).
+    /// Bug this prevents: `bob:hotfix@localhost`, a branch as much as anything, refused as an
+    /// address with a password. `localhost` is a host only with a path after it, as a dotted
+    /// host or an IP address is; with a `:PORT` it is one either way.
+    #[test]
+    fn localhost_with_nothing_after_it_is_no_address() {
+        for name in ["bob:hotfix@localhost", "see bob:hotfix@localhost"] {
+            assert!(!carries_credentials(name), "{name}");
+            assert!(!surely_carries_credentials(name), "{name}");
+        }
+        for address in ["ada:pw@localhost/o/r", "ada:pw@localhost:3000"] {
+            assert!(surely_carries_credentials(address), "{address}");
+        }
+    }
+
     #[test]
     fn a_sure_credential_is_narrower_than_a_carried_one() {
         for sure in [
