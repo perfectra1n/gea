@@ -7,7 +7,8 @@
 //!   as it is when submitted, so approving (or requesting changes on) a draft written on an older
 //!   head is confirmed first, naming both commits (`--yes` skips the question). Gitea replaces
 //!   the draft's body with the one sent, so with none given the draft's own is sent, and `-e`
-//!   opens on it.
+//!   opens on it. A `--review` naming someone else's pending review (an admin sees them) is
+//!   refused: Gitea would submit the caller's own draft instead.
 //! * **delete** removes reviews, several at once (each checked first, confirmed once). The server
 //!   refuses anything but a pending review or one of your own; its message is kept.
 //! * **dismiss** marks someone's review as no longer counting, with a reason (required: the
@@ -147,6 +148,17 @@ pub async fn run_submit(
                     found.pr.number,
                     review.state.as_str()
                 )));
+            }
+            // Gitea submits the caller's own draft whatever the id names, so another's (which
+            // only an admin sees) would publish mine instead.
+            let me = crate::args::user::me(&api).await?;
+            if !is_by(&review, &me) {
+                let whose = review.user.as_ref().map_or("someone else", |u| u.login.as_str());
+                return Err(usage(crate::output::table::defang_line(&format!(
+                    "review {id} on #{} is {whose}'s pending review, not yours ({me}); Gitea \
+                     submits only your own, so nothing was sent",
+                    found.pr.number
+                ))));
             }
             review
         }
@@ -441,7 +453,13 @@ mod tests {
             f,
             "GET",
             "/api/v1/repos/o/r/pulls/42/reviews/9",
-            Canned::json(200, r#"{"id":9,"state":"PENDING"}"#),
+            Canned::json(200, r#"{"id":9,"state":"PENDING","user":{"login":"me"}}"#),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/pulls/42/reviews/8",
+            Canned::json(200, r#"{"id":8,"state":"PENDING","user":{"login":"someone"}}"#),
         );
         let f = testing::on(
             f,
@@ -564,6 +582,25 @@ mod tests {
         // A draft of the head itself goes ahead.
         let f = fake(r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"commit_id":"abc"}]"#);
         run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap();
+    }
+
+    /// Bug this prevents — read from Gitea 28.4: `SubmitPullReview` checks only that the named
+    /// review is pending, then submits the *caller's own* draft, so an admin naming someone
+    /// else's pending review (which only an admin can see) published their own, or failed with
+    /// a message about content. Refused, naming whose it is; nothing is sent.
+    #[test]
+    fn submitting_someone_elses_pending_review_is_refused() {
+        let f = fake(MINE);
+        let e = run(&["pr", "review", "submit", "42", "--review", "8", "-a"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("someone"), "{e}");
+        assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/8").is_empty());
+        assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+
+        // My own, named, goes ahead.
+        let f = fake(MINE);
+        run(&["pr", "review", "submit", "42", "--review", "9", "-a"], &f).unwrap();
+        assert_eq!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").len(), 1);
     }
 
     #[test]
