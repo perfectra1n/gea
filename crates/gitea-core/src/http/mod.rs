@@ -1274,6 +1274,26 @@ impl Client {
             ..Response::from_bytes(code, headers, bytes.clone())
         };
         if status == 401 || is_giteas_json(&bytes) {
+            // A 401 while the clocks are close to the edge stays the 401 it is, which the clock
+            // may explain: said with it.
+            if status == 401
+                && let sign::Clock::Near { ahead_secs } = sign::read_clock(
+                    resp.headers.get(http::header::DATE),
+                    created,
+                    jiff::Timestamp::now(),
+                )
+            {
+                let way = if ahead_secs < 0 { "behind" } else { "ahead of" };
+                let classify = self.error_from(req, status, &resp.headers, &bytes, false);
+                let refused = Box::pin(classify).await;
+                return Err(refused.with_hint(format!(
+                    "the clock of {} is at least {}s {way} this machine's, close to what Gitea \
+                     takes of a signature: if it refused the signature for its age, set the \
+                     clock that is wrong",
+                    self.inner.host,
+                    ahead_secs.unsigned_abs()
+                )));
+            }
             self.check_clock(&resp, created).map_err(with_status)?;
         }
         Ok(resp)
@@ -1296,9 +1316,6 @@ impl Client {
         let (ahead_secs, missed) = match sign::read_clock(date, created, jiff::Timestamp::now()) {
             sign::Clock::Fine => return Ok(()),
             sign::Clock::Missed { ahead_secs } if !ok => {
-                return Err(sign::clock_error(&self.inner.host, &key, ahead_secs));
-            }
-            sign::Clock::Near { ahead_secs } if resp.status == http::StatusCode::UNAUTHORIZED => {
                 return Err(sign::clock_error(&self.inner.host, &key, ahead_secs));
             }
             sign::Clock::Missed { ahead_secs } => (ahead_secs, true),
@@ -2833,7 +2850,17 @@ mod tests {
             assert_eq!(got.is_ok(), answered, "{case}: {got:?}");
             if let Err(e) = got {
                 assert_eq!(e.exit_code(), 4, "{case}: {e:?}");
-                assert!(e.to_string().contains("clock"), "{case}: {e}");
+                let skew = matches!(
+                    e.kind(),
+                    ErrorKind::SshSigning {
+                        failure: crate::error::SignFailure::ClockSkew { .. },
+                        ..
+                    }
+                );
+                // A 401 near the edge stays a 401 (what the clock only may explain), with a hint.
+                assert_eq!(skew, status != 401, "{case}: {e:?}");
+                let said = format!("{e}\n{}", e.ctx.hint.clone().unwrap_or_default());
+                assert!(said.contains("clock"), "{case}: {said}");
             }
             let said = said.lock().unwrap().clone();
             assert_eq!(!said.is_empty(), warned, "{case}: {said:?}");
