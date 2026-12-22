@@ -1042,17 +1042,27 @@ const PARAM_KINDS: &[(&str, Resource)] = &[
 /// literal's before that run, or the first parameter's own.
 fn spec_named(segs: &[&str]) -> Option<(Resource, String, Option<String>)> {
     let routes = ROUTES.get()?;
-    let (params, _) = routes
+    let (template, (params, _)) = routes
         .iter()
-        .filter_map(|t| t.matches(segs))
-        .max_by_key(|(params, literals)| (*literals, usize::MAX - params.len()))?;
+        .filter_map(|t| t.matches(segs).map(|m| (t, m)))
+        .max_by_key(|(_, (params, literals))| (*literals, usize::MAX - params.len()))?;
     let repo_names = usize::from(segs.first() == Some(&"repos")) * 2;
     let params = params.get(repo_names.min(params.len())..).unwrap_or_default();
     // The last run: from the last parameter with a literal before it (one that is not a
     // position in its holder) up to the next such literal.
     let starts = |p: &Matched<'_>| p.before.is_some_and(|w| !POSITIONS.contains(&w));
     let Some(start) = params.iter().rposition(starts).or(params.len().checked_sub(1)) else {
-        let kind = segs.iter().rev().find_map(|s| kind_of(s)).map_or(UNNAMED, |(k, _)| k);
+        // The route's own words name the collection, never a value: a repository may be
+        // called `issues`.
+        let kind = template
+            .segs
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                TemplateSeg::Literal(word) => kind_of(word),
+                _ => None,
+            })
+            .map_or(UNNAMED, |(k, _)| k);
         return Some((kind, String::new(), None));
     };
     let end = params[start + 1..]
@@ -1753,6 +1763,8 @@ mod tests {
         check("/repos/o/r/pulls/main/feature", Resource::PullRequest, "main...feature");
         check("/repos/o/r/issues/5/comments", Resource::Issue, "5");
         check("/repos/o/r/hooks/git/pre-receive", Resource::Other("git hook"), "pre-receive");
+        // A repository called `issues` is no issue: the kind is the route's, never the names'.
+        assert_ne!(named("/repos/o/issues/languages").0, Resource::Issue);
         assert_eq!(named("/orgs/acme/hooks/3").2.as_deref(), Some("acme"));
         assert_eq!(named("/orgs/acme/teams").2, None);
         // The same by words alone, for a path no template matches.
