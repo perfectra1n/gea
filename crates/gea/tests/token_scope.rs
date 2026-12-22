@@ -1454,3 +1454,47 @@ fn the_callers_repository_is_left_alone() {
         "the_path_is_sent_only_where_gea_answers_git",
     ]);
 }
+
+/// Bug this prevents: git naming a user (`https://bob@host/…`, `credential.username`) and the
+/// helper answering with the active login's token, so the push went out as someone else. The
+/// user git names is answered with that login's token when it is saved for the host, and with
+/// nothing otherwise; never with another user's. An environment token is answered the same way.
+#[test]
+fn the_credential_helper_answers_only_for_the_user_git_names() {
+    let dir = tmp();
+    let entry = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n\
+                 active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+                 [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let said = get("");
+    assert!(said.contains("username=me\n") && said.contains("password=me-token\n"), "{said}");
+    let said = get("username=bob\n");
+    assert!(said.contains("username=bob\n") && said.contains("password=bob-token\n"), "{said}");
+    assert_eq!(get("username=eve\n"), "", "answered for a user not saved");
+
+    // An environment token, for an instance with no saved login: only without a user named,
+    // or for the user it is answered as.
+    let job = tmp();
+    let env_get = |request: &str| {
+        let out = cmd(job.path())
+            .env("GITEA_ACTIONS", "true")
+            .env("GITEA_SERVER_URL", "http://127.0.0.1:9")
+            .env("GITEA_TOKEN", "job-token")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
+            .output()
+            .expect("runs");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(env_get("").contains("password=job-token\n"));
+    assert_eq!(env_get("username=bob\n"), "", "the job's token answered as bob");
+}

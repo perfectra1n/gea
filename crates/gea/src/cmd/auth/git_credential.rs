@@ -292,13 +292,18 @@ fn lookup(
     }
     let url = entry.url.clone();
 
-    let login = match setup.hosts.resolve_login(&key, globals.login.as_deref()) {
+    // The user git names (`https://bob@host/…`, `credential.username`) is the only one answered
+    // for: that login's token when it is saved for this host, nothing otherwise. Never another
+    // user's, which would push as someone else.
+    let named = request.get("username").filter(|u| !u.is_empty());
+    let wanted = match (named, globals.login.as_deref()) {
+        (Some(git), Some(flag)) if git != flag => return None,
+        (git, flag) => git.or(flag),
+    };
+    let login = match setup.hosts.resolve_login(&key, wanted) {
         Ok(login) => login,
         // Several logins, none of them active: the choice is the user's, and nothing is answered.
-        Err(_)
-            if globals.login.is_none()
-                && setup.hosts.get(&key).is_some_and(|e| e.logins.len() > 1) =>
-        {
+        Err(_) if wanted.is_none() && setup.hosts.get(&key).is_some_and(|e| e.logins.len() > 1) => {
             if mode == Mode::Dry {
                 say(
                     format!(
@@ -313,7 +318,8 @@ fn lookup(
         // An instance with no saved login, that the environment names: the environment's token
         // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved is not
         // answered with a token that belongs to no login.
-        Err(_) if globals.login.is_none() => {
+        // Answered as `ENV_USERNAME`: only when git names no user, or that one.
+        Err(_) if globals.login.is_none() && wanted.is_none_or(|user| user == ENV_USERNAME) => {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
             if !answers && why.is_empty() && mode == Mode::Dry {
                 say(
