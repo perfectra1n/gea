@@ -1124,6 +1124,9 @@ fn same_request(
 /// (`http://h:3000` and `https://h`) is another origin, perhaps another instance. Within one
 /// scheme it is plainly the same port. (`Url::port` is `None` for a scheme's default.)
 fn same_port_upgraded(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    if from.scheme() == to.scheme() {
+        return from.port_or_known_default() == to.port_or_known_default();
+    }
     from.port() == to.port()
 }
 
