@@ -57,23 +57,30 @@ impl Template {
     /// Table rows buffered by `tablerow` are flushed at the end even if the template never
     /// calls `tablerender`. See [`eval::render`].
     ///
-    /// Every string in `data` is [defanged](crate::output::table::defang_block) first: a template
-    /// is a human view, and the server's text reaches it clean, so what `color`, `autocolor`
-    /// and `hyperlink` add is the only control in the output and is trusted as it is. Numbers,
-    /// booleans and the shape of the data are untouched, so truthiness and `printf` see what
-    /// they always saw. (`--json` and `--jq` never come here, and stay raw.)
+    /// Drawn for a terminal, every string in `data` is [defanged](crate::output::table::defang_block)
+    /// first, and every key as a name: the server's text reaches the template clean, so what
+    /// `color`, `autocolor` and `hyperlink` add is the only control in the output and is trusted
+    /// as it is. Numbers, booleans and the shape of the data are untouched, so truthiness and
+    /// `printf` see what they always saw. Into a pipe or an `--output` file the data is used as
+    /// it came: those get the exact bytes. (`--json` and `--jq` never come here, and stay raw.)
     pub fn render(&self, data: &Value, term: &Term) -> Result<String, Error> {
-        eval::render(&self.nodes, &defanged(data), term)
+        if term.tty {
+            eval::render(&self.nodes, &defanged(data), term)
+        } else {
+            eval::render(&self.nodes, data, term)
+        }
     }
 }
 
-/// `value` with every string in it, at any depth, defanged as a block (its lines and tabs kept).
+/// `value` with every string in it, at any depth, defanged as a block (its lines and tabs kept),
+/// and every object key as a name.
 fn defanged(value: &Value) -> Value {
+    use crate::output::table::{defang_block, defang_line};
     match value {
-        Value::String(s) => Value::String(crate::output::table::defang_block(s)),
+        Value::String(s) => Value::String(defang_block(s)),
         Value::Array(items) => Value::Array(items.iter().map(defanged).collect()),
         Value::Object(map) => {
-            Value::Object(map.iter().map(|(k, v)| (k.clone(), defanged(v))).collect())
+            Value::Object(map.iter().map(|(k, v)| (defang_line(k), defanged(v))).collect())
         }
         other => other.clone(),
     }
@@ -157,6 +164,22 @@ mod tests {
         assert_eq!(render("{{printf \"%s\" .title}}").unwrap(), "t^[]0;x^G");
         let row = render("{{tablerow .title (truncate 3 (autocolor .state))}}").unwrap();
         assert!(row.contains("t^[]0;x^G") && row.contains("\x1b[32m"), "{row:?}");
+    }
+
+    /// Bug this prevents: a template's output defanged into a pipe or an `--output` file,
+    /// which the docs promise exact bytes, and a map key reaching a terminal raw. Only output
+    /// drawn for a terminal is defanged, and there the keys are too.
+    #[test]
+    fn data_is_defanged_for_a_terminal_only_keys_included() {
+        let data = serde_json::json!({"title": "t\u{1b}]0;x\u{7}", "k\u{1b}[2J": 1});
+        let render =
+            |term: &Term, src: &str| Template::parse(src).unwrap().render(&data, term).unwrap();
+        let tty = Term::tty(80);
+        assert_eq!(render(&Term::piped(), "{{.title}}"), "t\u{1b}]0;x\u{7}");
+        assert_eq!(render(&tty, "{{.title}}"), "t^[]0;x^G");
+        let keys = "{{range $k, $v := .}}{{$k}};{{end}}";
+        assert!(render(&tty, keys).contains("k^[[2J;"), "{}", render(&tty, keys));
+        assert!(render(&Term::piped(), keys).contains("k\u{1b}[2J;"));
     }
 
     #[test]
