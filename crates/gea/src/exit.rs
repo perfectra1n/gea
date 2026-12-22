@@ -150,12 +150,12 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
 fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -> u8 {
     match (failure, format) {
         (Printed::Clap(e), ErrorFormat::Text) => {
-            let text = clap_text(e);
-            // clap's own styling, unless an address had to be masked in what it quoted.
-            if text == e.render().to_string() {
+            if clap_text(e) == e.render().to_string() {
                 let _ = e.print();
             } else {
-                let _ = write!(io::stderr(), "{text}");
+                // Masked, its styling kept; anstream drops the colours where stderr has none.
+                let mut err = anstream::stderr();
+                let _ = write!(err, "{}", clap_styled(e));
             }
             2
         }
@@ -283,6 +283,41 @@ fn clap_text(e: &clap::Error) -> String {
 /// ([`gitea_core::http::redact::typed`]). Anything else, `a:b` and `x@y` included, is left as it is.
 fn mask_addresses(text: &str) -> String {
     gitea_core::types::masked_text(text)
+}
+
+/// clap's own refusal styled as clap styles it, with each word [`clap_text`] masks masked in
+/// place, so only the address changes and the colours stay. Should a word be split by styling
+/// so that it cannot be found, the plain masked text is answered instead: never the password.
+fn clap_styled(e: &clap::Error) -> String {
+    let plain = e.render().to_string();
+    let mut styled = e.render().ansi().to_string();
+    let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
+    for word in plain.split(separator).filter(|w| !w.is_empty()) {
+        let shown = mask_addresses(word);
+        if shown != word {
+            styled = styled.replace(word, &shown);
+        }
+    }
+    let masked = clap_text(e);
+    if strip_ansi(&styled) == masked { styled } else { masked }
+}
+
+/// `s` without its ANSI escape sequences (`ESC [ … letter`).
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The same shape for clap's own refusals, which are always usage errors.
@@ -487,6 +522,18 @@ mod tests {
             assert!(!text.contains("ss@forge.test"), "{text}");
         }
         assert_eq!(mask_addresses("'fix@v2' 'ada:fix@v2'"), "'fix@v2' 'ada:fix@v2'");
+        // Masked in the styled rendering too, its colours kept.
+        let words: Vec<std::ffi::OsString> = ["gea", "ci", "view", "ada:s3cret@forge.test/o/r"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else { panic!() };
+        let styled = clap_styled(&e);
+        assert!(!styled.contains("s3cret"), "{styled}");
+        assert_eq!(strip_ansi(&styled), clap_text(&e), "only the address changed");
+        if e.render().ansi().to_string().contains('\u{1b}') {
+            assert!(styled.contains('\u{1b}'), "the colours were dropped: {styled}");
+        }
         // Text that only looks a little like an address is left alone.
         assert_eq!(
             mask_addresses("error: unexpected 'a:b' and 'x@y'"),
