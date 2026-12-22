@@ -159,17 +159,16 @@ impl Instance {
         is_within(url, &self.base) && !self.is_below(url)
     }
 
-    /// Whether `url` is on an instance known below this one, over either of http and https
-    /// (one usually redirects to the other), its path read as a proxy routing it would read it:
-    /// percent-decoded, by whole segments.
+    /// Whether `url` is on an instance known below this one, its path read as a proxy routing
+    /// it would read it: percent-decoded, by whole segments. The same service is the same
+    /// scheme and port, or http and https each on its own default port, in either direction
+    /// (one usually redirects to the other); `https://h:3000` and `http://h` are two services.
     pub(crate) fn is_below(&self, url: &Url) -> bool {
         let path = percent_decoded_path(url.path());
         let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         self.below.iter().any(|root| {
-            let same_port = root.port_or_known_default() == url.port_or_known_default()
-                || (root.scheme() == "http" && url.scheme() == "https");
             let prefix: Vec<&str> = root.path().split('/').filter(|s| !s.is_empty()).collect();
-            root.host() == url.host() && same_port && segments.starts_with(&prefix)
+            root.host() == url.host() && same_service(root, url) && segments.starts_with(&prefix)
         })
     }
 
@@ -185,6 +184,16 @@ impl Instance {
         }
         Ok(confined)
     }
+}
+
+/// Whether `a` and `b` reach one service: the same scheme on the same port (each scheme's
+/// default filled in), or http and https each on its own default port.
+fn same_service(a: &Url, b: &Url) -> bool {
+    if a.scheme() == b.scheme() {
+        return a.port_or_known_default() == b.port_or_known_default();
+    }
+    let web = |u: &Url| matches!(u.scheme(), "http" | "https");
+    web(a) && web(b) && a.port().is_none() && b.port().is_none()
 }
 
 /// `path` with its percent-escapes undone, and `\` read as `/`, as a proxy routes it.
@@ -349,6 +358,21 @@ mod tests {
             assert!(e.contains("another instance"), "{off}: {e}");
             assert!(!root.contains(&base(off)), "{off}");
         }
+        // http and https are one service on their default ports, in either direction, and two
+        // on any other port.
+        let plain = Instance::new(base("http://h.example")).with_below(["https://h.example/sub"]);
+        assert!(plain.confine("http://h.example/sub/o/r").is_err());
+        assert!(plain.confine("http://h.example/o/r").is_ok());
+        let tls = Instance::new(base("https://h.example")).with_below(["http://h.example/sub"]);
+        assert!(!tls.contains(&base("https://h.example/sub/o/r")));
+        let odd =
+            Instance::new(base("http://h.example")).with_below(["https://h.example:3000/sub"]);
+        assert!(odd.confine("http://h.example/sub/o/r").is_ok(), "another service");
+        let odd = Instance::new(base("https://h.example:3000"))
+            .with_below(["http://h.example:3000/sub", "http://h.example/sub2"]);
+        assert!(odd.confine("https://h.example:3000/sub2/o/r").is_ok(), "another service");
+        assert!(odd.contains(&base("https://h.example:3000/sub/o/r")), "another scheme on 3000");
+
         // The instance below is its own, and nothing is below it.
         let sub = Instance::new(base("https://h.example/sub")).with_below(["https://h.example"]);
         assert!(sub.confine("https://h.example/sub/o/r").is_ok());

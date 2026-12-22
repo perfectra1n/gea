@@ -439,8 +439,7 @@ impl Runtime {
 
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
         let kept = Kept::default();
-        let mut builder =
-            client_builder(&entry.url, http_creds, &conn).below(others(&hosts, &host));
+        let mut builder = client_builder(&entry.url, http_creds, &conn);
         builder = match mode {
             Mode::Command => {
                 let color = exit::color();
@@ -690,7 +689,7 @@ impl Runtime {
     pub fn web_client(&self) -> Result<WebClient> {
         let entry =
             self.hosts.get(&self.host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        Ok(web_client(&entry.url, &self.connection)?.with_below(others(&self.hosts, &self.host)))
+        web_client(&entry.url, &self.connection)
     }
 
     /// The login `gea web` stores and looks up its session under. Web credentials are
@@ -1392,19 +1391,33 @@ pub fn upkeep_client_builder(
     creds: impl Into<HttpCredentials>,
     conn: &Connection,
 ) -> ClientBuilder {
-    Client::builder(url, creds).user_agent(user_agent()).connection(conn.clone())
+    let roots = known_roots();
+    Client::builder(url, creds)
+        .user_agent(user_agent())
+        .connection(conn.clone())
+        .below(roots.iter().map(String::as_str))
 }
 
-/// The web roots of every saved instance but `host`: those on `host`'s address below its root
-/// are not `host`'s, and its credentials never reach them
-/// ([`Instance`](gitea_core::http::Instance)).
-fn others<'a>(hosts: &'a Hosts, host: &'a HostKey) -> impl Iterator<Item = &'a str> {
-    hosts.hosts().iter().filter(move |h| h.name != *host).map(|h| h.url.as_str())
+/// The web roots of every instance saved in `hosts.toml`: those on a client's address below its
+/// root are not its own, and its credentials never reach them
+/// ([`Instance`](gitea_core::http::Instance)). Read here, where every client starts, so no
+/// client can be built without them; one that does not load (said wherever it is loaded for its
+/// hosts) leaves none.
+fn known_roots() -> Vec<String> {
+    #[cfg(test)]
+    if testing::active() {
+        return Vec::new();
+    }
+    Hosts::load(SYS_ENV)
+        .map(|hosts| hosts.hosts().iter().map(|h| h.url.clone()).collect())
+        .unwrap_or_default()
 }
 
 /// A web-route client with gea's user agent and `conn`. The one place a [`WebClient`] starts.
 pub fn web_client(url: &str, conn: &Connection) -> Result<WebClient> {
-    WebClient::with_connection(url, &user_agent(), conn)
+    let roots = known_roots();
+    Ok(WebClient::with_connection(url, &user_agent(), conn)?
+        .with_below(roots.iter().map(String::as_str)))
 }
 
 /// A test seam: whole porcelain commands, run in-process against a fake transport.

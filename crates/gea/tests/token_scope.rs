@@ -481,3 +481,33 @@ fn a_host_named_over_https_by_any_source_is_refused_and_the_remedy_works() {
     let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
     assert!(!saved.contains("the-token"), "{saved}");
 }
+
+/// Bug this prevents: a client built outside the runtime (`auth status`'s token check, a login,
+/// a token refresh) not told of the instances saved below its own, so a redirect took the root
+/// instance's token to one of them. Every client is told where it is built.
+#[test]
+fn every_client_keeps_the_root_token_from_an_instance_below_it() {
+    let (base, seen) = recording_host_routing(|line| {
+        if line.starts_with("GET /api/v1/user ") {
+            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned())
+        } else {
+            ("200 OK", String::new())
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some(&name),
+        &[
+            host_entry(&name, &base, "root-token"),
+            host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let _ = cmd(dir.path()).args(["auth", "status", "--host", &name]).output().expect("runs");
+    let got = heads(&seen);
+    assert!(got.iter().any(|h| h.starts_with("GET /sub/")), "{got:?}");
+    for head in got.iter().filter(|h| h.starts_with("GET /sub/")) {
+        assert!(!head.contains("root-token"), "{head}");
+    }
+}
