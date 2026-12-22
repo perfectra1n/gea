@@ -279,7 +279,7 @@ async fn send(
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
     // and again before sending: a draft started in the browser meanwhile is folded in as well.
     // A pending review is added to the draft, if there is one: Gitea's `GetCurrentReview` again.
-    let draft = drafted(api, found, rt.host(), &event).await?;
+    let draft = drafted(api, found, rt.host(), &event, (args, comments.len())).await?;
     let body = body(rt, args, &event, comments.is_empty(), draft.as_ref())?;
 
     // Added to a draft, the draft keeps its commit: Gitea moves the whole draft to the commit
@@ -299,7 +299,7 @@ async fn send(
     // Read again once every question is answered (an editor, a prompt, a confirmation): a draft
     // changed meanwhile, in the browser or by another run, would be overwritten with what was
     // read before.
-    let now = drafted(api, found, rt.host(), &event).await?;
+    let now = drafted(api, found, rt.host(), &event, (args, comments.len())).await?;
     let shape =
         |d: &Option<PullReview>| d.as_ref().map(|d| (d.id, d.body.clone(), d.comments_count));
     if shape(&now) != shape(&draft) {
@@ -396,10 +396,11 @@ async fn drafted(
     found: &common::Found,
     host: &HostKey,
     event: &ReviewStateType,
+    (args, comments): (&Args, usize),
 ) -> Result<Option<PullReview>> {
     let mut drafts = super::lifecycle::my_drafts(api, found).await?.mine;
     if *event != ReviewStateType::Pending {
-        return refuse_over(found, host, event, &drafts).map(|()| None);
+        return refuse_over(found, host, event, &drafts, args, comments).map(|()| None);
     }
     if drafts.len() > 1 {
         let ids: Vec<String> = drafts.iter().map(|r| r.id.to_string()).collect();
@@ -415,19 +416,26 @@ async fn drafted(
 }
 
 /// Refuse a review that is not pending while `drafts`, my pending reviews, are not empty.
+///
+/// The refusal says that this run's own words (`comments` inline comments, and the body given
+/// with `args`) were not sent either, how to add the comments to the draft first, and carries the
+/// body into the `submit` it suggests.
 fn refuse_over(
     found: &common::Found,
     host: &HostKey,
     event: &ReviewStateType,
     drafts: &[PullReview],
+    args: &Args,
+    comments: usize,
 ) -> Result<()> {
     let Some(first) = drafts.first() else { return Ok(()) };
     let n = found.pr.number;
+    let plural = |k: i64| if k == 1 { "" } else { "s" };
     let named: Vec<String> = drafts
         .iter()
         .map(|d| {
-            let s = if d.comments_count == 1 { "" } else { "s" };
-            format!("pending review {} ({} inline comment{s})", d.id, d.comments_count)
+            let k = d.comments_count;
+            format!("pending review {} ({k} inline comment{})", d.id, plural(k))
         })
         .collect();
     let flag = match event {
@@ -435,15 +443,43 @@ fn refuse_over(
         ReviewStateType::RequestChanges => "--request-changes",
         _ => "--comment",
     };
-    let submit = found.command(host, &format!("pr review submit {n} --review {} {flag}", first.id));
+    let mut own = Vec::new();
+    if comments > 0 {
+        let k = i64::try_from(comments).unwrap_or(i64::MAX);
+        own.push(format!("{comments} inline comment{}", plural(k)));
+    }
+    if args.body.given() {
+        own.push("its body".to_owned());
+    }
+    let mut submit =
+        found.command(host, &format!("pr review submit {n} --review {} {flag}", first.id));
+    match (&args.body.body, &args.body.body_file) {
+        (Some(text), _) => submit = submit.flag_value("-b", text),
+        (None, Some(file)) if file != "-" => submit = submit.flag_value("-F", file),
+        _ if args.body.editor => submit = submit.flag("-e"),
+        _ => {}
+    }
     let delete = found.command(host, &format!("pr review delete {n} --review {}", first.id));
-    Err(usage(format!(
+    let mut said = format!(
         "you have {} on #{n}, and Gitea would publish it as this {} review, its body replaced; \
          nothing was sent",
         named.join(" and "),
         event.as_str()
-    ))
-    .with_hint(format!("finish the draft with `{submit}`, or discard it with `{delete}`")))
+    );
+    if !own.is_empty() {
+        said.push_str(&format!(": this review's {} were not sent", own.join(" and ")));
+    }
+    let keep = if comments > 0 {
+        format!(
+            "add this review's inline comments to the draft first by running it again with \
+             --pending in place of {flag}; then "
+        )
+    } else {
+        String::new()
+    };
+    Err(usage(said).with_hint(format!(
+        "{keep}finish the draft with `{submit}`, or discard it with `{delete}`"
+    )))
 }
 
 /// The review's body: given, asked for, or empty where Gitea allows that.
@@ -1102,6 +1138,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
+    }
+
+    /// Bug this prevents: the refusal of a verdict over a draft said how to finish the draft but
+    /// not that this run's body and comments were dropped, nor how to keep them. It says they
+    /// were not sent, how to add the comments to the draft first, and carries `-b` into the
+    /// `submit` it suggests.
+    #[test]
+    fn a_refused_verdict_says_its_own_words_were_not_sent_and_how_to_keep_them() {
+        let fake = fake_with(MY_DRAFT);
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "-r",
+            "-b",
+            "needs work",
+            "--line",
+            "README.md:1=x",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        let said = format!("{e} {}", e.ctx.hint.clone().unwrap_or_default());
+        assert!(said.contains("1 inline comment and its body were not sent"), "{said}");
+        assert!(said.contains("--pending"), "{said}");
+        let submit = said.split('`').find(|c| c.contains("review submit")).expect("a submit");
+        assert!(
+            submit.contains("--request-changes") && submit.contains("-b 'needs work'"),
+            "{said}"
+        );
     }
 
     /// Bug this prevents — read from Gitea 28.4's `CreatePullReview`: a review sent with no
