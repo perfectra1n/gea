@@ -502,10 +502,8 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
         let gone = made.clone();
         removing_on_error(gone.as_deref(), move || -> io::Result<Box<dyn Write>> {
             let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Ok(Box::new(file));
-            }
-            match verdict(owner(&meta), effective_uid(), || narrow(&file)) {
+            let kind = Kind::of(&meta);
+            match verdict(kind, owner(&meta), effective_uid(), || narrow(&file)) {
                 Verdict::Write => {}
                 Verdict::WriteAndWarn(e) => {
                     let _ = writeln!(
@@ -526,6 +524,9 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
                     ));
                 }
             }
+            if kind != Kind::Regular {
+                return Ok(Box::new(file));
+            }
             Ok(Box::new(InPlace { file, emptied: false, made }))
         })?
     };
@@ -533,23 +534,59 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
     Ok(out)
 }
 
-/// What becomes of an existing regular file a credential is bound for.
+/// What kind of file a credential is bound for, as far as who may own it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A regular file: held to its owner, and narrowed to them.
+    Regular,
+    /// A character device (a terminal, `/dev/null`): the system's, and the user's to write to.
+    Device,
+    /// Anything else that opens (a FIFO): held to its owner, written as it is.
+    Other,
+}
+
+impl Kind {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if meta.file_type().is_char_device() {
+                return Self::Device;
+            }
+        }
+        if meta.is_file() { Self::Regular } else { Self::Other }
+    }
+}
+
+/// What becomes of a file a credential is bound for.
 #[derive(Debug)]
 enum Verdict {
-    /// The user's, now readable by them alone.
+    /// Written (a regular file now readable by its owner alone).
     Write,
-    /// The user's, but its mode could not be narrowed (a filesystem without Unix modes).
+    /// The user's regular file, but its mode could not be narrowed (a filesystem without Unix
+    /// modes).
     WriteAndWarn(io::Error),
     /// Someone else's: never written, whatever `chmod` would do.
     Refuse,
 }
 
-/// The verdict on a file owned by `file_uid` for a process whose effective uid is `euid`.
-/// Ownership is read from the owner, not from whether `narrow` works: `narrow` runs only on the
-/// user's own file.
-fn verdict(file_uid: u32, euid: u32, narrow: impl FnOnce() -> io::Result<()>) -> Verdict {
+/// The verdict on a file of `kind` owned by `file_uid` for a process whose effective uid is
+/// `euid`. Every kind but a device is held to its owner, read from the owner rather than from
+/// whether `narrow` works; `narrow` runs only on the user's own regular file.
+fn verdict(
+    kind: Kind,
+    file_uid: u32,
+    euid: u32,
+    narrow: impl FnOnce() -> io::Result<()>,
+) -> Verdict {
+    if kind == Kind::Device {
+        return Verdict::Write;
+    }
     if file_uid != euid {
         return Verdict::Refuse;
+    }
+    if kind != Kind::Regular {
+        return Verdict::Write;
     }
     match narrow() {
         Ok(()) => Verdict::Write,
@@ -602,13 +639,73 @@ fn inherited(path: &Path) -> bool {
 /// `path` opened for writing, never truncated, and whether this open created it: an exclusive
 /// create first (only its owner can read the new file), then the file already there. The
 /// answer is what the open did, not a look beforehand that another process could overtake.
+///
+/// Opened without waiting, so a FIFO nobody reads fails here rather than hanging the command
+/// before it has asked the server for anything; the descriptor then blocks again, as a write
+/// should.
 fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, bool)> {
-    match private(std::fs::OpenOptions::new().write(true).create_new(true)).open(path) {
-        Ok(file) => Ok((file, true)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            Ok((std::fs::OpenOptions::new().write(true).open(path)?, false))
-        }
-        Err(e) => Err(e),
+    let opened =
+        match without_waiting(private(std::fs::OpenOptions::new().write(true).create_new(true)))
+            .open(path)
+        {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                match without_waiting(std::fs::OpenOptions::new().write(true)).open(path) {
+                    Ok(file) => (file, false),
+                    Err(e) if nobody_reads(&e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!(
+                                "{} is a FIFO nobody is reading; start its reader first",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+    blocking(&opened.0)?;
+    Ok(opened)
+}
+
+/// `options` opening without waiting for a FIFO's reader.
+#[cfg(unix)]
+fn without_waiting(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NONBLOCK)
+}
+
+#[cfg(not(unix))]
+fn without_waiting(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    options
+}
+
+/// Writes to `file` wait again, once it is open.
+#[cfg(unix)]
+fn blocking(file: &std::fs::File) -> io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(file)?;
+    fcntl_setfl(file, flags - OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn blocking(_file: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether `e` is a non-waiting open of a FIFO that has no reader.
+fn nobody_reads(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ENXIO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
     }
 }
 
@@ -995,16 +1092,50 @@ mod tests {
     #[test]
     fn ownership_is_read_from_the_owner_not_from_chmod() {
         let failed = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        assert!(matches!(verdict(1000, 1000, || Ok(())), Verdict::Write));
-        assert!(matches!(verdict(1000, 1000, failed), Verdict::WriteAndWarn(_)));
-        assert!(matches!(verdict(0, 1000, || Ok(())), Verdict::Refuse));
-        assert!(matches!(verdict(0, 1000, failed), Verdict::Refuse));
+        let regular = Kind::Regular;
+        assert!(matches!(verdict(regular, 1000, 1000, || Ok(())), Verdict::Write));
+        assert!(matches!(verdict(regular, 1000, 1000, failed), Verdict::WriteAndWarn(_)));
+        assert!(matches!(verdict(regular, 0, 1000, || Ok(())), Verdict::Refuse));
+        assert!(matches!(verdict(regular, 0, 1000, failed), Verdict::Refuse));
         // The effective uid is the owner of a file this process makes.
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let mine = dir.path().join("mine");
         std::fs::write(&mine, "").unwrap();
         assert_eq!(effective_uid(), std::fs::metadata(&mine).unwrap().uid());
+    }
+
+    /// **Security.** Bug this prevents: a credential written into a FIFO or a socket someone
+    /// else owns, because only a regular file's owner was checked; whoever made it reads the
+    /// token. Every kind of file is held to its owner but a character device (a terminal,
+    /// `/dev/null`), which belongs to the system and is the user's to write to. Only a regular
+    /// file is narrowed.
+    #[test]
+    fn every_kind_of_file_but_a_device_is_held_to_its_owner() {
+        let never = || -> io::Result<()> { panic!("only a regular file is narrowed") };
+        assert!(matches!(verdict(Kind::Other, 0, 1000, never), Verdict::Refuse));
+        assert!(matches!(verdict(Kind::Other, 1000, 1000, never), Verdict::Write));
+        assert!(matches!(verdict(Kind::Device, 0, 1000, never), Verdict::Write));
+    }
+
+    /// Bug this prevents: `--output fifo` with nobody reading it hanging the command in `open`,
+    /// before it has even asked the server. The open does not wait: it fails, saying so.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_nobody_reads_fails_instead_of_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_dest_as(&Dest::File(fifo), Secrecy::Secret).map(drop));
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("no hang");
+        let e = opened.expect_err("nobody reads it");
+        assert!(e.to_string().contains("nobody is reading"), "{e}");
     }
 
     /// Bug this prevents: whether this run made the file decided by a look before the open, so
@@ -1061,14 +1192,19 @@ mod tests {
         if !made.is_ok_and(|s| s.success()) {
             return; // no mkfifo here: /dev/null has made the point
         }
-        let reader = {
-            let fifo = fifo.clone();
-            std::thread::spawn(move || std::fs::read_to_string(fifo).unwrap())
-        };
+        // A reader already there, as a shell's `<(…)` or a waiting `cat` would be: the FIFO is
+        // the user's own, so it is written.
+        let mut reader = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo)
+        }
+        .unwrap();
         let mut out = open_dest_as(&Dest::File(fifo), Secrecy::Secret).expect("a pipe opens");
         out.write_all(b"s3cret\n").unwrap();
         drop(out);
-        assert_eq!(reader.join().unwrap(), "s3cret\n");
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "s3cret\n");
     }
 
     /// **Security.** Bug this prevents: a human view, a confirmation or a note formatting a
