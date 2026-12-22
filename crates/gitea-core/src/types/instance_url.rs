@@ -171,8 +171,9 @@ pub fn holds_a_url_token(raw: &str) -> bool {
 /// before an `@`. Ended at the authority's end (`/`, `?` or `#`) when an `@` comes before it,
 /// as a URL parser reads one; else, as [`credentials_before_a_repository`] reads a password
 /// with a `/` in it, at an `@` after a `user:` that a real host follows
-/// (`https://ada:pa/ss@forge.test/…`), so a password's `/`, `?` or `#` does not end it. An `@`
-/// in a path (`https://h/o/r/@x`) is no userinfo.
+/// (`https://ada:pa/ss@forge.test/…`), so a password's `/`, `?` or `#` does not end it; never
+/// after a `HOST:PORT`. An `@` in a path (`https://h/o/r/@x`, `https://h:4873/@acme.io`) is no
+/// userinfo.
 fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
     raw.match_indices("://").filter_map(|(i, _)| {
         let rest = &raw[i + 3..];
@@ -181,9 +182,15 @@ fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
             return Some(userinfo);
         }
-        // A user then a `:` before any `/`, `?` or `#`: what a password may hold follows.
-        let (user, _) = word.split_once(':')?;
+        // A user then a `:` before any `/`, `?` or `#`: what a password may hold follows. Not
+        // a `HOST:PORT` (`npm.example:4873/@acme.io/…`, a scoped package in a path): a port is
+        // all digits, where a password that is would hold no `/`, `?` or `#` to be read past.
+        let (user, after) = word.split_once(':')?;
         if user.is_empty() || user.contains(['/', '?', '#']) {
+            return None;
+        }
+        let port = after.split(['/', '?', '#']).next().unwrap_or_default();
+        if digits(port) {
             return None;
         }
         word.match_indices('@').map(|(at, _)| at).find_map(|at| {
@@ -758,8 +765,15 @@ mod tests {
         for slashed in ["x=https://a:p/ss@h.example/o", "x=https://a:p?ss@h.example/o"] {
             assert!(written_as_address(slashed), "{slashed}");
         }
-        // An `@` in a path is no userinfo.
+        // An `@` in a path is no userinfo, a dotted name after it (a scoped package) included.
         assert!(!written_as_address("Mirror to https://h.example:3000/o/@x"));
+        for scoped in [
+            "Publish to https://npm.example:4873/@acme.io/widgets",
+            "see https://npm.example:4873/@acme.io",
+        ] {
+            assert!(!written_as_address(scoped), "{scoped}");
+            assert!(!holds_a_url_password(scoped), "{scoped}");
+        }
     }
 
     /// A URL's user alone is a credential when it is shaped like a token: a forge's token
