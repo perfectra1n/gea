@@ -551,6 +551,20 @@ fn scheme_for(input: &str, key: &HostKey) -> &'static str {
 
 // -------------------------------------------------------------------------------- Hosts
 
+/// The `[[hosts]]` tables of a `hosts.toml` read as a table.
+fn hosts_in(file: &toml::Table) -> impl Iterator<Item = &toml::Table> {
+    file.get("hosts")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table)
+}
+
+/// Whether the `[[hosts]]` table `t` is the one saved under `key`.
+fn named(t: &toml::Table, key: &HostKey) -> bool {
+    t.get("name").and_then(toml::Value::as_str) == Some(key.as_str())
+}
+
 #[derive(Default, Deserialize)]
 struct HostsFile {
     #[serde(default, deserialize_with = "saved_active")]
@@ -901,7 +915,8 @@ impl Hosts {
             Some(theirs) => {
                 let mut base = self.base.clone();
                 self.forget_logged_in(&mut base, &theirs);
-                let (merged, _gone) = super::save::merged(&base, &ours, theirs);
+                let (mut merged, _gone) = super::save::merged(&base, &ours, theirs);
+                self.bring_back_logged_in(&mut merged, &ours);
                 toml::to_string_pretty(&merged).map_err(serialize)?
             }
         };
@@ -932,18 +947,13 @@ impl Hosts {
     }
 
     /// Takes the logins this run made out of `base`, so the merge reads them as this run's
-    /// additions; with their host, where the file has it no more.
+    /// additions. A host the file has no more is left as it is: removed meanwhile with every
+    /// login on it, it stays removed, and [`Hosts::bring_back_logged_in`] brings back this run's
+    /// logins alone.
     fn forget_logged_in(&self, base: &mut toml::Table, theirs: &toml::Table) {
-        let named = |t: &toml::Table, key: &HostKey| {
-            t.get("name").and_then(toml::Value::as_str) == Some(key.as_str())
-        };
         let Some(toml::Value::Array(hosts)) = base.get_mut("hosts") else { return };
         for (key, user) in &self.logged_in {
-            let there = theirs.get("hosts").and_then(toml::Value::as_array).is_some_and(|hs| {
-                hs.iter().filter_map(toml::Value::as_table).any(|t| named(t, key))
-            });
-            if !there {
-                hosts.retain(|h| !h.as_table().is_some_and(|t| named(t, key)));
+            if !hosts_in(theirs).any(|t| named(t, key)) {
                 continue;
             }
             for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
@@ -954,6 +964,42 @@ impl Hosts {
                         l.get("user").and_then(toml::Value::as_str) != Some(user.as_str())
                     });
                 }
+            }
+        }
+    }
+
+    /// Puts back into `merged` each host this run logged in to that another gea removed
+    /// meanwhile: as this run has it (`ours`), with this run's logins on it and no other, the
+    /// active one among them.
+    fn bring_back_logged_in(&self, merged: &mut toml::Table, ours: &toml::Table) {
+        for (key, _) in &self.logged_in {
+            if hosts_in(merged).any(|t| named(t, key)) {
+                continue;
+            }
+            let Some(mut host) = hosts_in(ours).find(|t| named(t, key)).cloned() else {
+                continue;
+            };
+            let mine: Vec<&str> = self
+                .logged_in
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, user)| user.as_str())
+                .collect();
+            if let Some(toml::Value::Array(logins)) = host.get_mut("logins") {
+                logins.retain(|l| {
+                    l.get("user").and_then(toml::Value::as_str).is_some_and(|u| mine.contains(&u))
+                });
+            }
+            let active = host.get("active_login").and_then(toml::Value::as_str);
+            if active.is_none_or(|a| !mine.contains(&a))
+                && let Some(first) = mine.first()
+            {
+                host.insert("active_login".to_owned(), toml::Value::String((*first).to_owned()));
+            }
+            let hosts =
+                merged.entry("hosts".to_owned()).or_insert_with(|| toml::Value::Array(Vec::new()));
+            if let toml::Value::Array(hosts) = hosts {
+                hosts.push(toml::Value::Table(host));
             }
         }
     }
@@ -2991,6 +3037,29 @@ kind = "pat"
         );
         // And what it read again is what the file holds.
         assert!(h.get(&HostKey::parse("b.example").unwrap()).is_some());
+    }
+
+    /// Bug this prevents: a login made while another gea logged the whole host out bringing
+    /// back the host's other logins, which that logout removed. Only this run's login returns.
+    #[test]
+    fn a_login_made_while_its_host_was_logged_out_brings_back_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.add_login(&a, "ada", Some("old".into()), vec![], None).unwrap();
+        h.add_login(&a, "bob", Some("bob-token".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea logs the host out entirely.
+        std::fs::write(&path, "").unwrap();
+        h.logged_in(&a, "ada");
+        h.add_login(&a, "ada", Some("new".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("a.example") && saved.contains("new"), "{saved}");
+        assert!(!saved.contains("bob"), "a removed login came back:\n{saved}");
     }
 
     /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
