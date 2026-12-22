@@ -941,6 +941,17 @@ mod tests {
         assert!(c.fix.is_none(), "{:?}", c.fix);
     }
 
+    /// Bug this prevents: a script this version wrote, with the user's own line added after it,
+    /// reported as needing attention though it is up to date.
+    #[test]
+    fn a_current_script_someone_added_to_is_current() {
+        let path = PathBuf::from("/c/gea.fish");
+        let marker = crate::cmd::completion::marker(crate::cmd::completion::Kind::Dynamic);
+        let edited = Some(format!("complete -c gea\n{marker}\ncomplete -c g -w gea\n"));
+        let c = completion(&[("fish".to_owned(), path, edited)], "gea");
+        assert_eq!(c.status, super::super::check::Status::Ok, "{}", c.detail);
+    }
+
     #[test]
     fn a_completion_file_from_an_older_version_warns_with_the_regenerate_command() {
         let path = PathBuf::from("/home/u/.local/share/bash-completion/completions/gea");

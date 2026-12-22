@@ -285,11 +285,24 @@ pub fn marker(kind: Kind) -> String {
     format!("# gea {} {} completion", env!("CARGO_PKG_VERSION"), kind.as_str())
 }
 
-/// Whether `script` was written by this version of gea: its last non-empty line is a marker of
-/// either kind.
+/// Whether `script` was written by this version of gea: its marker, of either kind, names this
+/// version. Lines the user added after it ([`edited`]) leave it current: it is up to date.
 pub fn is_current(script: &str) -> bool {
-    let last = last_line(script);
-    last.is_some_and(|l| l == marker(Kind::Dynamic) || l == marker(Kind::Static))
+    let current = [marker(Kind::Dynamic), marker(Kind::Static)];
+    script
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| is_marker(l))
+        .is_some_and(|l| current.iter().any(|m| m == l))
+}
+
+/// Whether `line` (trimmed) is gea's marker, of either kind, from any version.
+fn is_marker(line: &str) -> bool {
+    matches!(
+        line.split_whitespace().collect::<Vec<_>>().as_slice(),
+        ["#", "gea", _, "dynamic" | "static", "completion"]
+    )
 }
 
 /// Which kind of script `script` is, by its marker, whichever version wrote it: so a `--static`
@@ -312,12 +325,6 @@ pub fn kind_of(script: &str) -> Kind {
 /// end with it (a line was added after it). Such a script is never overwritten. One with no
 /// marker at all is an old gea's, from before markers.
 pub fn edited(script: &str) -> bool {
-    let is_marker = |line: &str| {
-        matches!(
-            line.split_whitespace().collect::<Vec<_>>().as_slice(),
-            ["#", "gea", _, "dynamic" | "static", "completion"]
-        )
-    };
     script.lines().any(|l| is_marker(l.trim())) && !last_line(script).is_some_and(is_marker)
 }
 
