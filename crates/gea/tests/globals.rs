@@ -1199,10 +1199,14 @@ fn the_credential_helper_matches_the_scheme_and_the_port() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
+    // An instance saved as http may be reached over https, on its own port (443 when it saved
+    // none): a token goes over the safer scheme, never the other way.
     for request in [
         "protocol=https\nhost=h.example",
         "protocol=https\nhost=h.example:443",
         "protocol=http\nhost=plain.example:3000",
+        "protocol=https\nhost=plain.example:3000",
+        "protocol=https\nhost=plainroot.example",
     ] {
         assert!(get(request).contains("password="), "{request}: answered");
     }
@@ -1211,8 +1215,9 @@ fn the_credential_helper_matches_the_scheme_and_the_port() {
         "protocol=http\nhost=h.example:443",
         "protocol=https\nhost=h.example:80",
         "protocol=https\nhost=h.example:8443",
-        "protocol=https\nhost=plain.example:3000",
+        "protocol=https\nhost=plain.example",
         "protocol=http\nhost=plain.example",
+        "protocol=https\nhost=plainroot.example:80",
         "host=h.example",
     ] {
         assert_eq!(get(request), "", "{request}: answered");
