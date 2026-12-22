@@ -238,6 +238,9 @@ pub struct Course {
     /// A write the server answered with a `303` to its result on the instance's API, which was
     /// followed: done, or maybe done, whatever the read that followed answered.
     pub confirmed: Option<RedirectedTo>,
+    /// The `created` of the signature of the request that answered, when it was signed: a hop
+    /// on the instance is signed afresh, so not always the first request's.
+    pub created: Option<jiff::Timestamp>,
 }
 
 /// The bare hop a response came from: where, and by which method (a `GET` after a `303`).
@@ -662,6 +665,8 @@ impl ReqwestTransport {
             if let Some(deadline) = deadline {
                 hop.timeout = Some(deadline.saturating_duration_since(Instant::now()));
             }
+            // The signature this hop carries, which its answer's `Date` is read against.
+            course.created = super::sign::created_of(&hop.headers);
             let resp = match self.send(hop, reach).await {
                 Ok(resp) => resp,
                 Err(e) => return Err(hop_failed(e, &course, &current, &method, &asked)),
@@ -2414,6 +2419,44 @@ mod tests {
             assert_eq!(hop.header("digest"), None, "{location}: the first request's digest");
             assert_eq!(seen.len(), 2, "{location}");
         }
+    }
+
+    /// Bug this prevents: the `Date` of a redirected signed request's answer read against the
+    /// `created` of its first signature, not that of the hop signed afresh that it answers, so
+    /// the clock was judged by a signature Gitea never saw. The course says which answered.
+    #[tokio::test]
+    async fn the_course_names_the_signature_its_answer_is_to() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Later;
+        impl HopSigner for Later {
+            fn sign(&self, req: &mut HttpRequest) -> Result<()> {
+                let value = r#"keyId="k",created=2000000000,signature="x""#;
+                req.headers.insert("signature", value.parse().expect("value"));
+                Ok(())
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            for answer in [
+                "HTTP/1.1 301 Moved\r\nLocation: /start/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let Ok((mut tcp, _)) = listener.accept().await else { return };
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let _ = tcp.write_all(answer.as_bytes()).await;
+            }
+        });
+        let mut req = get(&format!("http://127.0.0.1:{port}/start"));
+        let first = r#"keyId="k",created=1000000000,signature="x""#;
+        req.headers.insert("signature", first.parse().expect("value"));
+        let scope = scope(port, "").with_signer(std::sync::Arc::new(Later));
+        let t = ReqwestTransport::for_instance("gitea-core/test", &Connection::default(), scope)
+            .expect("transport");
+        let resp = t.execute(req).await.expect("answered");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.course.created, jiff::Timestamp::from_second(2_000_000_000).ok());
     }
 
     /// `req`, carrying a signature, sent through a transport for the instance on `port` that

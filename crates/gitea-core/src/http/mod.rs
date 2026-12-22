@@ -1187,7 +1187,7 @@ impl Client {
                 (resp, signed_at)
             }
         };
-        let transport::Course { bare_hop: hop, stopped_write, confirmed } =
+        let transport::Course { bare_hop: hop, stopped_write, confirmed, .. } =
             std::mem::take(&mut resp.course);
         if let (Some(to), OnRedirectedWrite::Refuse) = (&stopped_write, on_write) {
             return Err(redirected_write(&req.method, to).with_ctx(self.ctx(req, None)));
@@ -1218,6 +1218,9 @@ impl Client {
 
             match self.inner.transport.execute(http).await {
                 Ok(resp) => {
+                    // The signature of the hop that answered, signed afresh after a redirect,
+                    // when the transport says; the request's own otherwise.
+                    let signed_at = resp.course.created.or(signed_at);
                     if let Some(sent) = &sent {
                         self.note_upgrade(sent, &resp);
                     }
