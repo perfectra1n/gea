@@ -83,11 +83,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
         Cmd::Run(a) => {
             let known = task_names(api).await?;
             if !known.iter().any(|n| n == &a.task) {
-                return Err(support::usage(format!(
-                    "this instance has no scheduled task called {}.\nit knows: {}",
-                    crate::output::table::defang_quoted(&a.task),
-                    known.join(", ")
-                )));
+                return Err(no_such_task(&a.task, &known));
             }
             support::confirm(
                 a.yes,
@@ -112,9 +108,30 @@ async fn task_names(api: &Api) -> Result<Vec<String>> {
     api.admin().cron_list(&q).map_ok(|task| task.name).try_collect().await
 }
 
+/// The refusal for a task the instance does not have: the name typed, and the names it has,
+/// defanged (they are the server's).
+fn no_such_task(task: &str, known: &[String]) -> gitea_core::Error {
+    let known: Vec<String> = known.iter().map(|k| crate::output::table::defang_line(k)).collect();
+    support::usage(format!(
+        "this instance has no scheduled task called {}.\nit knows: {}",
+        crate::output::table::defang_quoted(task),
+        known.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: a task name that matched nothing answered with the
+    /// instance's task names as the server sent them, so one holding an escape sequence drove
+    /// the terminal from the error. The names are listed defanged.
+    #[test]
+    fn an_unknown_task_lists_the_tasks_defanged() {
+        let known = vec!["update\u{1b}]0;x\u{7}".to_owned(), "gc".to_owned()];
+        let e = no_such_task("nope", &known).to_string();
+        assert!(e.contains("update^[]0;x^G") && !e.contains('\u{1b}'), "{e:?}");
+    }
     use crate::cmd::support::testing;
     use gitea_core::http::FakeTransport;
     use gitea_core::http::transport::Canned;
