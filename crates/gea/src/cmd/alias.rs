@@ -567,7 +567,13 @@ pub fn expand_with(argv: &[OsString], shadowed: impl FnOnce(Error)) -> Result<Ve
     let Some(at) = command_word_index(argv) else { return Ok(argv.to_vec()) };
     let Some(word) = argv[at].to_str() else { return Ok(argv.to_vec()) };
 
-    let config = common::Setup::load_config()?;
+    let config = match common::Setup::load_config() {
+        Ok(config) => config,
+        // A command's own name needs no alias table: it runs, and one that reads the
+        // configuration says what is wrong with it (`gea doctor` reports it with the rest).
+        Err(_) if is_command(word) => return Ok(argv.to_vec()),
+        Err(e) => return Err(e),
+    };
     let user = config.aliases();
     let aliases = with_builtins(user.clone());
     if !aliases.contains_key(word) {
