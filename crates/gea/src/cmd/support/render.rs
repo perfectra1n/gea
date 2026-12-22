@@ -176,6 +176,8 @@ pub fn markdown(term: &Term, text: &str) -> String {
     if !term.tty {
         return text;
     }
+    // A terminal draws a leading byte-order mark as nothing, or as a box.
+    let text = crate::output::table::without_bom(&text).to_owned();
     let bold = anstyle::Style::new().bold();
     let dim = anstyle::Style::new().dimmed();
     let mut out = String::with_capacity(text.len() + 32);

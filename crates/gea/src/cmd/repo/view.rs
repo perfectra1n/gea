@@ -249,6 +249,8 @@ fn markdown(text: &str, term: &Term) -> String {
     if !term.tty {
         return text;
     }
+    // A terminal draws a leading byte-order mark as nothing, or as a box.
+    let text = crate::output::table::without_bom(&text).to_owned();
     let bold = style_by_name("bold").unwrap_or_default();
     let dim = style_by_name("gray").unwrap_or_default();
     let mut out = String::new();
@@ -404,6 +406,15 @@ mod tests {
 
     /// Bug this prevents: an unexplained blank space where a README would be, so the reader
     /// cannot tell "there is no README" from "gea failed to fetch it".
+    /// Bug this prevents: a README saved with a byte-order mark shown on a terminal with a
+    /// literal `\u{feff}` before its title.
+    #[test]
+    fn a_readme_bom_is_not_shown() {
+        let out = render(&repo(), Some("\u{feff}# proj\n\nDoes things.\n"), &testing::plain_tty());
+        assert!(!out.contains("feff") && !out.contains('\u{feff}'), "{out:?}");
+        assert!(out.contains("proj"), "{out:?}");
+    }
+
     #[test]
     fn a_missing_readme_is_stated_rather_than_left_blank() {
         let out = render(&repo(), None, &Term::tty(80));

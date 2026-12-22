@@ -135,7 +135,7 @@ pub fn plain_tty() -> Term {
 pub fn assert_inert(out: &str) {
     let bad: Vec<char> = out
         .chars()
-        .filter(|c| !matches!(c, '\n' | '\t') && gitea_core::text::unprintable(*c))
+        .filter(|c| !matches!(c, '\n' | '\t') && gitea_core::text::unprintable_in_prose(*c))
         .collect();
     assert!(bad.is_empty(), "server text reached the terminal raw ({bad:?}):\n{out}");
 }

@@ -40,8 +40,9 @@ pub enum Cell {
     /// label's name. Every control and every joiner is escaped, so two names that read the same
     /// are the same name ([`defang_line`]).
     Name(String),
-    /// Text a person wrote to be read: a title, a description. Controls are escaped, but a joiner
-    /// between the characters it joins (emoji, Persian, Hindi) is kept ([`defang_prose_line`]).
+    /// Text a person wrote to be read: a title, a description. Controls, bidi overrides and line
+    /// separators are escaped, but the joiners and marks prose needs (emoji, Persian, an RLM in
+    /// Hebrew) are kept ([`defang_prose_line`]).
     Prose(String),
     /// What gea drew: [`super::color::paint`]ed or hyperlinked around text that was itself
     /// defanged first (as `render::state_cell` and `render::chip` do). Written as it is.
@@ -359,8 +360,9 @@ pub fn defang_line(text: &str) -> String {
 }
 
 /// [`defang_line`] for prose on one line (a title, a description in a cell): every control is
-/// escaped, `\t`, `\n` and `\r` included, but a joiner between the characters it joins is kept,
-/// so an emoji sequence or a Persian word reads as written.
+/// escaped, `\t`, `\n` and `\r` included, and so are the bidi embeddings, overrides, isolates
+/// and line separators, but the marks a writer means are kept ([`gitea_core::text::unprintable_in_prose`]):
+/// the joiners of an emoji sequence or a Persian word, an RLM in Hebrew, a zero-width space.
 pub fn defang_prose_line(text: &str) -> String {
     escape(text, Keep::ProseLine)
 }
@@ -412,7 +414,7 @@ pub fn overprint(line: &str) -> Option<String> {
 enum Keep {
     /// None: the text is one name.
     Nothing,
-    /// None, but a joiner where it joins: the text is one line of prose.
+    /// None, but the marks prose keeps: the text is one line of prose.
     ProseLine,
     /// `\t`, `\n`, and `\r` before `\n`: the text is a block with its own layout.
     Layout,
@@ -424,22 +426,20 @@ enum Keep {
 /// them (C0 and DEL as `^X`, the rest as `\u{..}`): visible, harmless, and reversible by eye.
 /// `keep` spares the layout characters of a block.
 fn escape(text: &str, keep: Keep) -> String {
-    let dangerous = |prev: Option<char>, c: char, next: Option<char>| match (c, keep) {
+    let dangerous = |c: char, next: Option<char>| match (c, keep) {
         ('\t' | '\n', Keep::Layout | Keep::LayoutAndCr) | ('\r', Keep::LayoutAndCr) => false,
         ('\r', Keep::Layout) => next != Some('\n'),
-        // A name (one cell, one line) shows every joiner; a block keeps one where it joins.
+        // A name (one cell, one line) shows every mark and joiner; prose and a block keep them.
         (c, Keep::Nothing) => gitea_core::text::unprintable(c),
         (c, Keep::Layout | Keep::LayoutAndCr | Keep::ProseLine) => {
-            gitea_core::text::unprintable_at(prev, c, next)
+            gitea_core::text::unprintable_in_prose(c)
         }
     };
     let mut chars = text.chars().peekable();
     let mut out: Option<String> = None;
     let mut at = 0;
-    let mut prev = None;
     while let Some(c) = chars.next() {
-        let unsafe_here = dangerous(prev, c, chars.peek().copied());
-        prev = Some(c);
+        let unsafe_here = dangerous(c, chars.peek().copied());
         if unsafe_here {
             let out = out.get_or_insert_with(|| {
                 let mut s = String::with_capacity(text.len() + 8);
@@ -453,6 +453,13 @@ fn escape(text: &str, keep: Keep) -> String {
         at += c.len_utf8();
     }
     out.unwrap_or_else(|| text.to_owned())
+}
+
+/// A body as a terminal shows it: without a leading byte-order mark, which a file saved by
+/// some editors starts with and a terminal would draw as nothing or as a box. Only for a
+/// terminal: into a pipe or a file a body is its exact bytes.
+pub fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// Text on its way to a terminal, with every control that could reprogram it shown instead:
@@ -486,11 +493,10 @@ pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         let next = rest[c.len_utf8()..].chars().next();
-        let prev = text[..i].chars().next_back();
         let keep = match c {
             '\t' | '\n' => true,
             '\r' => next == Some('\n'),
-            c => !gitea_core::text::unprintable_at(prev, c, next),
+            c => !gitea_core::text::unprintable_in_prose(c),
         };
         if !keep {
             out.push_str(&text[copied..i]);
@@ -540,12 +546,27 @@ mod tests {
     fn a_name_never_keeps_a_joiner() {
         // **Security.** Bug this prevents: a branch name such as alef, ZWNJ, lam printing as
         // alef-lam, a different name a reader cannot tell apart. A name (one line: a cell, a
-        // confirmation, a printed command) shows every joiner; only body text keeps one where
-        // it joins.
+        // confirmation, a printed command) shows every joiner; only prose and body text keep
+        // them.
         let name = "\u{627}\u{200c}\u{644}";
         assert_eq!(defang_line(name), "\u{627}\\u{200c}\u{644}");
         assert_eq!(gitea_core::text::escape_unprintable(name), "\u{627}\\u{200c}\u{644}");
         assert_eq!(defang_block(name), name);
+    }
+
+    /// Bug this prevents: prose and body text escaping the marks a writer put there: an RLM in
+    /// a Hebrew title, a zero-width space in a long URL, a word joiner, a BOM. Prose, a block
+    /// and the output filter keep them; a name still escapes each one.
+    #[test]
+    fn prose_and_blocks_keep_marks_and_invisibles() {
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} 1 2 a\u{200b}b\u{2060}c\u{feff}d\u{200e}";
+        assert_eq!(defang_prose_line(text), text);
+        assert_eq!(defang_block(text), text);
+        assert_eq!(inert(text), text);
+        assert!(defang_line(text).contains("\\u{200f}"));
+        // A joiner prose keeps anywhere: it reorders nothing.
+        assert_eq!(defang_prose_line("main\u{200d}"), "main\u{200d}");
+        assert_eq!(defang_line("main\u{200d}"), "main\\u{200d}");
     }
 
     #[test]

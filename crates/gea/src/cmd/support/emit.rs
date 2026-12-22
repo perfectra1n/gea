@@ -511,7 +511,8 @@ impl Emit {
     }
 
     /// Text that is not a JSON document (a page's markdown, a report), written **verbatim** into
-    /// a pipe or a file, and [made inert](output::table::inert) on a terminal.
+    /// a pipe or a file, and [made inert](output::table::inert) on a terminal, where a leading
+    /// byte-order mark is [dropped](output::table::without_bom).
     ///
     /// No newline is added: log text already ends with one, and a byte appended to a file
     /// someone redirected would corrupt a byte-for-byte comparison. Refused under machine
@@ -567,7 +568,8 @@ impl Emit {
         if guard && self.term.tty {
             let mut text = Vec::new();
             render(&mut text)?;
-            return self.write_human(&String::from_utf8_lossy(&text));
+            let text = String::from_utf8_lossy(&text);
+            return self.write_human(output::table::without_bom(&text));
         }
         let mut dest = self.dest.borrow_mut();
         let out = open(&mut dest)?;
@@ -1131,6 +1133,24 @@ mod tests {
         }
         assert_eq!(run(&tty, &|e| e.text(hostile)), inert);
         assert_eq!(run(&Term::piped(), &|e| e.text(hostile)), hostile);
+    }
+
+    /// Bug this prevents: a README saved with a byte-order mark printed on a terminal with a
+    /// literal `\u{feff}` in front of its first heading, and a Hebrew body's RLM escaped. A
+    /// leading BOM is dropped on a terminal only, a body's marks print, and into a pipe the
+    /// body is its exact bytes.
+    #[test]
+    fn a_body_keeps_its_marks_and_loses_its_bom_only_on_a_terminal() {
+        let readme = "\u{feff}# proj\n\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} 1 2\n";
+        let g = GlobalOpts::default();
+        let tty = Term { tty: true, width: 80, color: false, hyperlinks: false };
+        let run = |term: &Term| {
+            let (mut e, buf) = ready(&g, FieldTable::Ignored, term);
+            e.text(readme).unwrap();
+            buf.text()
+        };
+        assert_eq!(run(&Term::piped()), readme);
+        assert_eq!(run(&tty), &readme['\u{feff}'.len_utf8()..]);
     }
 
     /// Bug this prevents: printing the human table *and* the machine output, which is what

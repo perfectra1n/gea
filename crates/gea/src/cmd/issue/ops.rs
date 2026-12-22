@@ -1301,7 +1301,7 @@ mod tests {
 
     /// Bug this prevents: an issue titled with a family emoji, or a Persian word, listed with
     /// its joiners escaped, because every cell was treated as a name. A title is prose, and
-    /// keeps a joiner where it joins, on a terminal and in a pipe.
+    /// keeps its joiners, on a terminal and in a pipe.
     #[test]
     fn a_title_keeps_its_joiners_in_the_list() {
         let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";

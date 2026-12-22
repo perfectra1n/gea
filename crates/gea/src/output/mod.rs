@@ -1194,7 +1194,7 @@ mod tests {
     /// Bug this prevents: an issue title, a description, a commit subject or a user's display
     /// name shown through the name filter, which escapes every zero-width joiner, so `👨‍👩‍👧`
     /// in a title came out as `👨\u{200d}👩\u{200d}👧`. Prose is shown with `defang_prose_line`
-    /// (or `Cell::prose`, `fact_prose`), which keeps a joiner where it joins. A repository's
+    /// (or `Cell::prose`, `fact_prose`), which keeps the joiners and marks prose needs. A repository's
     /// `full_name` is `owner/name`, a name, so it is held to the name filter. Mark a line that
     /// means it `// name on purpose: <why>`.
     #[test]
