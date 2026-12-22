@@ -337,3 +337,86 @@ async fn a_redirect_down_to_plain_http_off_the_instance_is_refused() {
         "{e:?}"
     );
 }
+
+/// A server on one port that answers plain http with a redirect to `location` (`{port}` filled
+/// in), and https (the same port) with `200`; and every plain request's head, for what it sent.
+async fn moved_to_https(location: &'static str) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(format!("{FIXTURES}/server.pem"))
+            .expect("server.pem")
+            .collect::<Result<_, _>>()
+            .expect("certs");
+    let key = PrivateKeyDer::from_pem_file(format!("{FIXTURES}/server.key")).expect("server.key");
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heads);
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let (acceptor, seen) = (acceptor.clone(), Arc::clone(&seen));
+            tokio::spawn(async move {
+                let mut first = [0u8; 1];
+                if tcp.peek(&mut first).await.is_err() {
+                    return;
+                }
+                if first[0] == 0x16 {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let body = br#"{"version":"1.0"}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(head.as_bytes()).await;
+                    let _ = tls.write_all(body).await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
+                let mut tcp = tcp;
+                let mut buf = vec![0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                seen.lock().expect("heads").push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let to = location.replace("{port}", &port.to_string());
+                let reply = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (port, heads)
+}
+
+/// Bug this prevents: a login at an `http://` address the instance moves to `https://` sending
+/// its credential over plain http first, and saving the http address for every later request.
+/// The address is asked for first, with no credential and none of the host's configured headers
+/// (an access proxy's secret), and the https one taken when the instance moves there itself.
+#[tokio::test]
+async fn an_instance_that_moved_to_https_is_found_there_first() {
+    let mut settings = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
+    settings.headers.set("X-Proxy-Secret: s3cret".parse().expect("header"));
+    let conn = connection(&settings, HttpTimeout::NONE);
+    let (port, heads) = moved_to_https("https://localhost:{port}/api/v1/version").await;
+    let found =
+        gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn).await;
+    assert_eq!(found.as_deref(), Some(format!("https://localhost:{port}").as_str()));
+    let heads = heads.lock().expect("heads").clone();
+    assert!(heads.iter().all(|h| !h.to_ascii_lowercase().contains("s3cret")), "{heads:?}");
+    // Another port, or another path, is another instance: not taken.
+    for other in ["https://localhost:1/api/v1/version", "https://localhost:{port}/elsewhere"] {
+        let (port, _) = moved_to_https(other).await;
+        let found =
+            gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn).await;
+        assert_eq!(found, None, "{other}");
+    }
+}

@@ -1709,3 +1709,58 @@ fn a_login_with_a_key_another_host_has_names_that_host() {
     assert!(second.contains("warning: this key also signs for"), "{second}");
     assert!(second.contains(&format!(":{port}")), "names the other host: {second}");
 }
+
+/// Bug this prevents: `auth login` at an `http://` address of an instance that moved to https
+/// sending the token over plain http before the redirect, and saving the `http://` address.
+/// fjo's login asks first, with no credential, and logs in at the https address.
+#[test]
+fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("an address");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            let mut path = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+                }
+                head.push_str(&line);
+            }
+            let _ = tx.send(head);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{addr}{path}\r\n\
+                 Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    });
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    let heads: Vec<String> = rx.try_iter().collect();
+    assert!(!heads.is_empty(), "the instance was never asked");
+    for head in &heads {
+        assert!(!head.contains("sekrit-token"), "the token crossed plain http:\n{head}");
+        assert!(!head.to_ascii_lowercase().contains("authorization"), "{head}");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("https://{addr}")), "{stderr}");
+    assert!(
+        !dir.path().join("hosts.toml").exists() || {
+            let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+            !saved.contains("http://")
+        }
+    );
+}

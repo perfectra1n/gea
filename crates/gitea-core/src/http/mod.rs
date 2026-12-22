@@ -2411,6 +2411,41 @@ impl<T: DeserializeOwned> PageWalk<T> {
     }
 }
 
+/// The `https` address of the instance at `base`, an `http://` one, when the instance moves its
+/// API there itself: asked of `{base}/api/v1/version` before anything else, with no credential
+/// and none of the host's configured headers (an access proxy's secret), as it goes over plain
+/// http. Taken only when the answer is a redirect to the same path on the same host, over
+/// `https`, on the default ports or the same port written out: another port or path may be
+/// another instance. `None` otherwise, or when the question cannot be answered.
+pub async fn https_address(base: &str, user_agent: &str, conn: &Connection) -> Option<String> {
+    let base = url::Url::parse(base).ok().filter(|u| u.scheme() == "http")?;
+    let builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    let client = conn.configure(builder, None).ok()?.build().ok()?;
+    let asked = format!("{}/api/v1/version", base.as_str().trim_end_matches('/'));
+    let asked = url::Url::parse(&asked).ok()?;
+    let answer = client.get(asked.clone()).send().await.ok()?;
+    if !answer.status().is_redirection() {
+        return None;
+    }
+    let location = answer.headers().get(http::header::LOCATION)?.to_str().ok()?;
+    let to = asked.join(location).ok()?;
+    let moved = to.scheme() == "https"
+        && to.host_str() == asked.host_str()
+        && to.port() == asked.port()
+        && to.path() == asked.path();
+    if !moved {
+        return None;
+    }
+    let mut https = base;
+    https.set_scheme("https").ok()?;
+    https.set_port(to.port()).ok()?;
+    Some(https.as_str().trim_end_matches('/').to_owned())
+}
+
 /// Whether `body` is an error in Gitea's own JSON: an object with a `message`, an `error` or
 /// `errors`, as its API answers one (`APIError`, services/context/api.go).
 fn is_giteas_json(body: &[u8]) -> bool {
