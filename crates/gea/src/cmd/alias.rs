@@ -481,19 +481,20 @@ fn parse_import(text: &str) -> Result<BTreeMap<String, String>> {
             }
             return Err(support::usage(format!(
                 "line {at}: only an [aliases] table is understood here, not [{}]",
-                header.trim()
+                crate::output::table::defang_line(header.trim())
             )));
         }
         let Some((name, value)) = line.split_once('=') else {
             return Err(support::usage(format!(
-                "line {at}: expected `name = \"command\"`, got {line:?}"
+                "line {at}: expected `name = \"command\"`, got {}",
+                crate::output::table::defang_quoted(line)
             )));
         };
         let name = name.trim();
         let value = unquote(value.trim()).ok_or_else(|| {
             support::usage(format!(
-                "line {at}: an alias expansion has to be a quoted string, and {:?} is not",
-                value.trim()
+                "line {at}: an alias expansion has to be a quoted string, and {} is not",
+                crate::output::table::defang_quoted(value.trim())
             ))
         })?;
         if name.is_empty() {
@@ -589,7 +590,9 @@ pub fn expand_with(argv: &[OsString], shadowed: impl FnOnce(Error)) -> Result<Ve
             Some(s) => tail.push(s.to_owned()),
             None => {
                 return Err(support::usage(format!(
-                    "alias {word:?} received an argument that is not valid UTF-8. Run the underlying command directly."
+                    "alias {} received an argument that is not valid UTF-8. Run the underlying \
+                     command directly.",
+                    crate::output::table::defang_quoted(word)
                 )));
             }
         }
@@ -910,6 +913,20 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: `alias import` echoing an unrecognised table header,
+    /// a malformed line or an unquoted value from the file as it was, so an escape sequence in
+    /// the file drove the terminal from the error, or quoting it with Rust's debug quoting. Each
+    /// is shown defanged, quoted with `defang_quoted`.
+    #[test]
+    fn alias_import_errors_show_the_file_defanged() {
+        let header = parse_import("[x\u{1b}]0;t\u{7}]\n").unwrap_err().to_string();
+        assert!(header.contains("x^[]0;t^G") && !header.contains('\u{1b}'), "{header:?}");
+        let line = parse_import("[aliases]\nnope\u{1b}\n").unwrap_err().to_string();
+        assert!(line.contains("\"nope^[\""), "{line:?}");
+        let value = parse_import("[aliases]\nx = bare\u{1b}\n").unwrap_err().to_string();
+        assert!(value.contains("\"bare^[\""), "{value:?}");
+    }
 
     /// Bug this prevents: an expansion's flag quoted with Rust's debug quoting (`\u{1b}`),
     /// which is not gea's to choose; it is quoted with `defang_quoted`.
