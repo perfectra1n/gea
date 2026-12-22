@@ -277,20 +277,10 @@ async fn send(
     };
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
-    // and again after it closes: a draft started in the browser meanwhile is folded in as well.
+    // and again before sending: a draft started in the browser meanwhile is folded in as well.
     // A pending review is added to the draft, if there is one: Gitea's `GetCurrentReview` again.
     let draft = drafted(api, found, rt.host(), &event).await?;
     let body = body(rt, args, &event, comments.is_empty(), draft.as_ref())?;
-    if args.body.editor {
-        let now = drafted(api, found, rt.host(), &event).await?;
-        if now.as_ref().map(|d| d.id) != draft.as_ref().map(|d| d.id) {
-            return Err(usage(format!(
-                "your pending reviews on #{} changed while the editor was open; nothing was \
-                 sent, so run the review again",
-                found.pr.number
-            )));
-        }
-    }
 
     // Added to a draft, the draft keeps its commit: Gitea moves the whole draft to the commit
     // sent, which would hide from `submit` that it was written on an older head.
@@ -305,6 +295,19 @@ async fn send(
         if !comments.is_empty() && named.is_none() {
             confirm_moved_draft(draft, head.as_deref().unwrap_or_default(), found, args.yes)?;
         }
+    }
+    // Read again once every question is answered (an editor, a prompt, a confirmation): a draft
+    // changed meanwhile, in the browser or by another run, would be overwritten with what was
+    // read before.
+    let now = drafted(api, found, rt.host(), &event).await?;
+    let shape =
+        |d: &Option<PullReview>| d.as_ref().map(|d| (d.id, d.body.clone(), d.comments_count));
+    if shape(&now) != shape(&draft) {
+        return Err(usage(format!(
+            "your pending review on #{} changed while this review was being written; nothing \
+             was sent, so run it again",
+            found.pr.number
+        )));
     }
     let kept = draft.as_ref().map(|d| d.commit_id.clone()).filter(|c| !c.is_empty());
     let commit_id = named.or(kept).or(head);
@@ -781,6 +784,18 @@ mod tests {
 
     /// [`fake_as`], the base repository's `refs/pull/42/head` at `head`.
     fn fake_full(reviews: &str, me: Canned, head: &str) -> Arc<gitea_core::http::FakeTransport> {
+        fake_listing(reviews, reviews, me, head)
+    }
+
+    /// [`fake_full`], whose reviews are `first` when first listed and `then` from then on.
+    fn fake_listing(
+        first: &str,
+        then: &str,
+        me: Canned,
+        head: &str,
+    ) -> Arc<gitea_core::http::FakeTransport> {
+        let lists = std::sync::atomic::AtomicUsize::new(0);
+        let (first, then) = (first.to_owned(), then.to_owned());
         let fake = testing::on(
             testing::transport(),
             "GET",
@@ -790,12 +805,10 @@ mod tests {
         let fake =
             testing::on(fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", pull_ref(head));
         let fake = testing::on(fake, "GET", "/api/v1/user", me);
-        let fake = testing::on(
-            fake,
-            "GET",
-            "/api/v1/repos/o/r/pulls/42/reviews",
-            testing::one_page(reviews),
-        );
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls/42/reviews", move |_| {
+            let at_first = lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            testing::one_page(if at_first { &first } else { &then })
+        });
         let fake =
             testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/42/files", testing::one_page(FILES));
         let fake = testing::on(
@@ -965,6 +978,28 @@ mod tests {
             let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{extra:?}: {e}");
             assert!(e.to_string().contains("nothing to add"), "{e}");
+            assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        }
+    }
+
+    /// Bug this prevents: the draft was looked at again only after `-e`, so one that changed
+    /// while any other question was open (the body prompt, the confirmation of comments on a
+    /// moved head) was overwritten with what this run read before. It is read again right before
+    /// sending, and a draft whose id, body or comments changed is refused.
+    #[test]
+    fn a_draft_that_changed_before_sending_is_refused() {
+        let was =
+            r#"[{"id":7,"state":"PENDING","body":"a","comments_count":1,"user":{"login":"me"}}]"#;
+        for now in [
+            r#"[{"id":7,"state":"PENDING","body":"b","comments_count":1,"user":{"login":"me"}}]"#,
+            r#"[{"id":7,"state":"PENDING","body":"a","comments_count":2,"user":{"login":"me"}}]"#,
+            "[]",
+        ] {
+            let fake = fake_listing(was, now, Canned::json(200, r#"{"login":"me"}"#), "abc");
+            let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "--line", "README.md:1=x"];
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{now}: {e}");
+            assert!(e.to_string().contains("changed"), "{e}");
             assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
         }
     }
