@@ -10,7 +10,7 @@ use crate::cmd::diff_view::sanitize;
 use crate::cmd::support::render::{Blank, date};
 use crate::cmd::support::{self, Emit, resolve};
 use crate::global::GlobalOpts;
-use crate::output::table::Cell;
+use crate::output::table::{Cell, defang_line, defang_prose_line};
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -65,14 +65,18 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
 /// The human view: facts, a blank line, the whole message, and the files it touched.
 fn detail(c: &Commit, term: &Term) -> String {
     let rc = c.commit.as_ref();
-    // The raw line, defanged once, as prose, by the table: a person's display name is prose.
+    // Each part defanged as what it is: the display name as prose, the email and the login as
+    // names (an invisible character in either makes another address that reads the same). The
+    // line is then drawn as it is.
     let person = |u: Option<&gitea_model::CommitUser>, account: Option<&gitea_model::User>| {
-        // raw on purpose: the fact this goes into is a `Cell::prose`, which defangs it
-        let name = u.map(|u| format!("{} <{}>", u.name, u.email)).unwrap_or_default();
-        match account.map(|a| a.login.as_str()).filter(|l| !l.is_empty()) {
-            Some(login) => format!("{name} (@{login})"),
+        let name = u
+            .map(|u| format!("{} <{}>", defang_prose_line(&u.name), defang_line(&u.email)))
+            .unwrap_or_default();
+        let line = match account.map(|a| a.login.as_str()).filter(|l| !l.is_empty()) {
+            Some(login) => format!("{name} (@{})", defang_line(login)),
             None => name,
-        }
+        };
+        Cell::drawn(line)
     };
     let parents: Vec<&str> = c
         .parents
@@ -82,9 +86,9 @@ fn detail(c: &Commit, term: &Term) -> String {
     let mut facts = Table::new(term);
     facts.name_row(["commit", &c.sha]);
     let author = person(rc.and_then(|r| r.author.as_ref()), c.author.as_ref());
-    facts.row([Cell::name("author"), Cell::prose(author)]);
+    facts.row([Cell::name("author"), author]);
     let committer = person(rc.and_then(|r| r.committer.as_ref()), c.committer.as_ref());
-    facts.row([Cell::name("committer"), Cell::prose(committer)]);
+    facts.row([Cell::name("committer"), committer]);
     facts.name_row(["date", &date(c.created.as_ref(), Blank::Dash)]);
     facts.name_row(["parents", &parents.join(" ")]);
     facts.name_row(["signature", &signature(rc.and_then(|r| r.verification.as_ref()))]);
@@ -120,5 +124,30 @@ fn signature(v: Option<&gitea_model::PayloadCommitVerification>) -> String {
         Some(v) if v.signature.is_empty() => "unsigned".to_owned(),
         Some(v) => format!("not verified: {}", v.reason),
         None => "unknown".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug this prevents: a commit's email and login shown as prose with its display name, so a
+    /// zero-width character in either (`alice\u{200b}@example.org`, a login with a joiner) was
+    /// kept and read as another address. The name is prose; the email and the login are names.
+    #[test]
+    fn a_person_is_a_prose_name_with_a_name_email_and_login() {
+        let commit: Commit = serde_json::from_value(serde_json::json!({
+            "sha": "f36d1a7c0ffee0ddba11f00dfeedface0b5e55ed",
+            "author": {"login": "al\u{200d}ice"},
+            "commit": {
+                "message": "m",
+                "author": {"name": "Zo\u{eb} \u{5e9}\u{200f}", "email": "alice\u{200b}@example.org"},
+            },
+        }))
+        .unwrap();
+        let out = detail(&commit, &crate::cmd::support::testing::plain_tty());
+        assert!(out.contains("Zo\u{eb} \u{5e9}\u{200f}"), "{out}");
+        assert!(out.contains("alice\\u{200b}@example.org"), "{out}");
+        assert!(out.contains("@al\\u{200d}ice"), "{out}");
     }
 }
