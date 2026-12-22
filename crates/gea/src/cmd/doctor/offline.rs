@@ -437,31 +437,33 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
         Some(Ok(hosts)) => crate::cmd::auth::setup_git::paths_missing(git, hosts),
         _ => Vec::new(),
     };
-    // Another instance on this one's address whose requests git sends without the
-    // path, which `auth setup-git` for that one fixes.
-    let on_this_address: Vec<&str> = unsent
+    // An instance on this one's address, this one included, whose requests git sends without
+    // the path, which `auth setup-git` for that one fixes: this one's own first.
+    let own = entry.url.trim_end_matches('/');
+    let mut on_this_address: Vec<&str> = unsent
         .iter()
-        .filter(|m| m.url != entry.url.trim_end_matches('/'))
         .filter(|m| entry.name.same_host(&m.url, HostPart::Authority))
         .map(|m| m.url.as_str())
         .collect();
-    let Some(first) = on_this_address.first() else { return check };
+    on_this_address.sort_by_key(|u| *u != own);
+    let Some(first) = on_this_address.first().copied() else { return check };
     // Said beside what the helper check found, which it does not replace.
     let note = format!(
-        "git asks gea about {} without the repository's path, which gea needs to tell \
-         it from {} on the same address",
+        "git asks gea about {} without the repository's path, which gea needs to tell apart the \
+         instances on {}",
         on_this_address
             .iter()
             .map(|u| gitea_core::http::redact::url(u))
             .collect::<Vec<_>>()
             .join(", "),
-        gitea_core::http::redact::url(&entry.url)
+        entry.name.as_read().authority()
     );
+    let fixed_by = if first == own { entry.name.to_string() } else { first.to_owned() };
     let fix = check.fix.clone().or_else(|| {
         Some(Fix::gea(render::command_with(
             "auth setup-git",
             &[],
-            Some(&gitea_core::http::redact::without_sensitive_params(first)),
+            Some(&gitea_core::http::redact::without_sensitive_params(&fixed_by)),
             None,
         )))
     });
