@@ -152,11 +152,22 @@ impl FromStr for DueDay {
             .map(|dt| dt.date())
             .or_else(|_| trimmed.parse::<jiff::civil::Date>());
         let day = written.unwrap_or_else(|_| at.as_jiff().to_zoned(TimeZone::UTC).date());
+        if day > Self::LAST {
+            return Err(Refusal::new(format!(
+                "{day} is too far away for a due date; the last day is {}",
+                Self::LAST
+            )));
+        }
         Ok(Self { day, at })
     }
 }
 
 impl DueDay {
+    /// The last day whose end is an instant in every zone gea can read back: a timestamp ends at
+    /// 22:00 UTC on 9999-12-30, so the 30th's 23:59:59 at UTC, where Gitea would keep it, is
+    /// past it, and the due date would read back as none.
+    const LAST: jiff::civil::Date = jiff::civil::date(9999, 12, 29);
+
     /// The offset [`DueDay::instant`] is written at: UTC+13, so it is on the day from New
     /// Zealand's summer and Tonga to UTC-10; only zones east of UTC+13 (UTC+13:45, UTC+14) see
     /// the next day.
@@ -431,6 +442,22 @@ mod tests {
         assert_eq!(json, r#""2026-12-31""#);
         let back: DueDay = serde_json::from_str(r#""2026-12-31T10:59:59Z""#).unwrap();
         assert_eq!(back.to_string(), "2026-12-31", "a draft an older gea saved");
+    }
+
+    /// Bug this prevents: `--deadline 9999-12-31` sent, stored by Gitea at 23:59:59 of it in its
+    /// zone, and read back as no due date, an instant past the last one there is. The last day
+    /// whose end is an instant everywhere is the last day taken.
+    #[test]
+    fn a_due_day_that_no_timestamp_holds_is_refused() {
+        for text in ["9999-12-30", "9999-12-30T00:00:00Z"] {
+            let e = text.parse::<DueDay>().unwrap_err().to_string();
+            assert!(e.contains("the last day is 9999-12-29"), "{text}: {e}");
+        }
+        // The 31st is no instant at all, and refused as a date gea cannot use.
+        assert!("9999-12-31".parse::<DueDay>().is_err());
+        let last = "9999-12-29".parse::<DueDay>().unwrap();
+        let end = last.day.at(23, 59, 59, 0).to_zoned(TimeZone::fixed(jiff::tz::offset(-12)));
+        assert!(end.is_ok(), "the end of the last day at UTC-12 is an instant");
     }
 
     fn bound(input: &str) -> Result<String, Refusal> {
