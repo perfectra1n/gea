@@ -1175,17 +1175,10 @@ impl Client {
                     if let Some(sent) = &sent {
                         self.note_upgrade(sent, &resp);
                     }
-                    // An answer to a signature Gitea did not take is an answer to nobody.
-                    if let Some(created) = signed_at
-                        && resp.course.bare_hop.is_none()
-                    {
-                        self.check_clock(&resp, created)
-                            .map_err(|e| e.with_ctx(self.ctx(req, Some(resp.status.as_u16()))))?;
-                    }
                     // A write the server confirmed is not sent again, whatever the read of its
                     // result answered.
                     if resp.course.confirmed.is_some() {
-                        return Ok(resp);
+                        return self.clock_checked(req, resp, signed_at).await;
                     }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
@@ -1211,7 +1204,9 @@ impl Client {
                             self.wait(&host, attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Retry { .. } | retry::Decision::Fail => return Ok(resp),
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
+                            return self.clock_checked(req, resp, signed_at).await;
+                        }
                     }
                 }
                 Err(e) => {
@@ -1238,6 +1233,45 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// `resp`, the final answer to `req` (signed at `signed_at`, when it was), once its `Date` is
+    /// read for the signature: only an answer that went through Gitea's own login check, a
+    /// success, a `401`, or an error in Gitea's JSON. A `5xx`, a `429` or a page of something
+    /// before Gitea carries that thing's `Date`, and stands as it is. An error keeps the status.
+    async fn clock_checked(
+        &self,
+        req: &Request,
+        resp: Response,
+        signed_at: Option<jiff::Timestamp>,
+    ) -> Result<Response> {
+        let Some(created) = signed_at.filter(|_| resp.course.bare_hop.is_none()) else {
+            return Ok(resp);
+        };
+        let status = resp.status.as_u16();
+        let with_status = |e: Error| {
+            let hint = format!("the server answered HTTP {status}");
+            e.with_hint(hint).with_ctx(self.ctx(req, Some(status)))
+        };
+        if resp.status.is_success() {
+            self.check_clock(&resp, created).map_err(with_status)?;
+            return Ok(resp);
+        }
+        if resp.status.is_server_error() || status == 429 {
+            return Ok(resp);
+        }
+        // The body tells Gitea's own answer apart: buffered, as an error's is small.
+        let Response { status: code, headers, body, redirected_to, course } = resp;
+        let bytes = collect(body).await.unwrap_or_default();
+        let resp = Response {
+            redirected_to,
+            course,
+            ..Response::from_bytes(code, headers, bytes.clone())
+        };
+        if status == 401 || is_giteas_json(&bytes) {
+            self.check_clock(&resp, created).map_err(with_status)?;
+        }
+        Ok(resp)
     }
 
     /// What the `Date` of `resp`, the answer to a request signed at `created`, says of its
@@ -2352,6 +2386,17 @@ impl<T: DeserializeOwned> PageWalk<T> {
     }
 }
 
+/// Whether `body` is an error in Gitea's own JSON: an object with a `message`, an `error` or
+/// `errors`, as its API answers one (`APIError`, services/context/api.go).
+fn is_giteas_json(body: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Value>(body.trim_ascii()) {
+        Ok(serde_json::Value::Object(map)) => {
+            ["message", "error", "errors"].iter().any(|k| map.contains_key(*k))
+        }
+        _ => false,
+    }
+}
+
 /// The page number in a `Link`: all of it that a signed request takes, since a server that chose
 /// the path and query of one could use the signature on another instance that has the key.
 fn page_of(link: &str) -> Option<u32> {
@@ -2763,7 +2808,8 @@ mod tests {
             (signed(), Method::GET, 401, 15, false, false),
             (Auth::token("t"), Method::GET, 200, 3600, true, false),
         ] {
-            let reply = Canned::json(status, r#"{"login":"x"}"#).with_header("date", date(offset));
+            let body = if status < 400 { r#"{"login":"x"}"# } else { r#"{"message":"no"}"# };
+            let reply = Canned::json(status, body).with_header("date", date(offset));
             let t = Arc::new(FakeTransport::new().on(method.clone(), "/api/v1/user", reply));
             let said = Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink = Arc::clone(&said);
@@ -2788,6 +2834,64 @@ mod tests {
                 assert!(said.iter().any(|w| w.contains("proxy")), "{case}: {said:?}");
             }
         }
+    }
+
+    /// Bug this prevents: the `Date` of something before Gitea (a proxy's 502, a gateway's 429,
+    /// a plain-text 404) read as the server's, so a request that would have been retried, or
+    /// reported as that answer, failed as a clock error. Only an answer that passed through
+    /// Gitea's own login check is read so, and the error keeps its status.
+    #[tokio::test]
+    async fn only_giteas_own_answer_is_read_for_the_clock() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        let off = date(3600);
+        // A 503 is retried, and the retry answered.
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::GET,
+            "/api/v1/user",
+            vec![
+                Canned::json(503, "{}").with_header("date", off.clone()),
+                Canned::json(200, r#"{"login":"x"}"#),
+            ],
+        ));
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(t.clone())
+            .retry(RetryPolicy {
+                max: 2,
+                base: Duration::from_millis(1),
+                jitter: 0.0,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .unwrap();
+        c.value(Request::get("/user")).await.expect("retried");
+        assert_eq!(t.calls().len(), 2);
+        // A proxy's own 404: its status, not the clock.
+        let t = Arc::new(
+            FakeTransport::new().on(
+                Method::GET,
+                "/api/v1/user",
+                Canned::new(404)
+                    .with_header("content-type", "text/plain")
+                    .with_header("date", off.clone()),
+            ),
+        );
+        let c = Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
+        let e = c.value(Request::get("/user")).await.unwrap_err();
+        assert!(!e.to_string().contains("clock"), "{e}");
+        // Gitea's own refusal: the clock, and the status it came with.
+        let t = Arc::new(FakeTransport::new().on(
+            Method::GET,
+            "/api/v1/repos/o/r",
+            Canned::json(404, r#"{"message":"not found"}"#).with_header("date", off),
+        ));
+        let c = Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
+        let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
+        assert!(e.to_string().contains("clock"), "{e}");
+        assert_eq!(e.ctx.status, Some(404));
     }
 
     /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired
