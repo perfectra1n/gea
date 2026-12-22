@@ -133,6 +133,9 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let me = common::whoami(&authed).await?;
 
         let mut creds = setup.credentials(Some(&ctx.key)).insecure_storage(ctx.insecure_storage);
+        // This run's login before the store saves it: a save takes a login it does not know
+        // for one another gea may have logged out meanwhile.
+        setup.hosts.logged_in(&ctx.key, &me.login);
         let source = creds.store(
             &mut setup.hosts,
             &ctx.key,
@@ -143,7 +146,6 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
 
         setup.hosts.set_active(&ctx.key)?;
         setup.hosts.select_login(&ctx.key, &me.login)?;
-        setup.hosts.logged_in(&ctx.key, &me.login);
         setup.hosts.save_if_dirty()?;
 
         for kind in creds.take_warnings() {

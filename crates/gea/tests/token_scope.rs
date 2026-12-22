@@ -1585,3 +1585,38 @@ fn the_https_remedy_names_the_saved_address() {
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("auth login --host https://127.0.0.1:9/gitea"), "{said}");
 }
+
+/// Bug this prevents: `auth login` while another gea logged the host out losing the new login:
+/// it was marked as this run's only after the save that stores it, so that save took it for
+/// one the other gea had removed. The login is this run's before anything is saved.
+#[test]
+fn a_login_made_while_another_gea_logs_the_host_out_is_kept() {
+    let dir = tmp();
+    let file = dir.path().join("hosts.toml");
+    let watched = file.clone();
+    let (base, _) = recording_host_routing(move |line| {
+        if line.contains("/api/v1/user ") {
+            // Another gea logs every login on the host out while this one asks who it is.
+            std::fs::write(&watched, "").unwrap();
+            ("200 OK", String::new(), r#"{"id":1,"login":"ada"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"ada\"\n\n\
+         [[hosts.logins]]\nuser = \"ada\"\ntoken = \"old\"\n\n\
+         [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n"
+    );
+    write_hosts(dir.path(), Some(&name), &[entry]);
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &base, "--with-token"])
+        .write_stdin("new-token\n")
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("new-token"), "the login was lost:\n{saved}");
+    assert!(!saved.contains("bob"), "a login the other gea removed came back:\n{saved}");
+}
