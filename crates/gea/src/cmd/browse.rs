@@ -580,7 +580,11 @@ mod tests {
         ));
         assert!(matches!("a:b/c.rs".parse::<Target>(), Ok(Target::Path { .. })));
         assert!(matches!("docs/a:b@c/d.md".parse::<Target>(), Ok(Target::Path { .. })));
-        for refused in ["ada:s3cret@forge.test:3000/o/r", "ada:s3cret@10.0.0.1/o/r"] {
+        for refused in [
+            "ada:s3cret@forge.test:3000/o/r",
+            "ada:s3cret@10.0.0.1/o/r",
+            "ada:s3cret@forge.test/o/r/@x",
+        ] {
             let e = refused.parse::<Target>().unwrap_err().to_string();
             assert!(!e.contains("s3cret"), "{e}");
         }

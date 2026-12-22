@@ -37,7 +37,7 @@ pub fn written_as_url(raw: &str) -> bool {
 /// Whether `raw` surely is `USER:PASS@HOST…` with no scheme: the one test a refusal may rest
 /// on, where [`masked`] is the broad one display uses.
 ///
-/// True only when, at the last `@`, what comes before is a user name (or none, as a token is
+/// True only when, at some `@`, what comes before is a user name (or none, as a token is
 /// often written) and a non-empty password with no whitespace or `/` in either, and what comes
 /// after is a real host — a dotted name ending in an alphabetic top-level domain or an IP
 /// address followed by a `/` path, or a name or address with a `:PORT`. A bare `@host.tld`
@@ -46,21 +46,25 @@ pub fn written_as_url(raw: &str) -> bool {
 /// for display all the same).
 pub fn carries_credentials(raw: &str) -> bool {
     let raw = raw.trim();
-    let Some((userinfo, rest)) = raw.rsplit_once('@') else { return false };
-    let Some((user, password)) = userinfo.split_once(':') else { return false };
-    // An empty user is a token's usual shape (`:TOKEN@host/…`).
-    let plausible =
-        |u: &str| u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-    if !plausible(user)
-        || password.is_empty()
-        || userinfo.chars().any(|c| c.is_whitespace() || c == '/')
-    {
-        return false;
-    }
-    // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
-    // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
-    let (authority, path) = rest.split_once('/').map_or((rest, false), |(a, _)| (a, true));
-    real_host(authority, path)
+    // Every `@`, not only the last: one further on (`…/o/r/@x`) does not hide those before it.
+    raw.match_indices('@').any(|(at, _)| {
+        let (userinfo, rest) = (&raw[..at], &raw[at + 1..]);
+        let Some((user, password)) = userinfo.split_once(':') else { return false };
+        // An empty user is a token's usual shape (`:TOKEN@host/…`).
+        let plausible = |u: &str| {
+            u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        };
+        if !plausible(user)
+            || password.is_empty()
+            || userinfo.chars().any(|c| c.is_whitespace() || c == '/')
+        {
+            return false;
+        }
+        // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
+        // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
+        let (authority, path) = rest.split_once('/').map_or((rest, false), |(a, _)| (a, true));
+        real_host(authority, path)
+    })
 }
 
 /// Whether `authority` is surely a host, with `path` after it or not: a dotted name ending in an
@@ -185,10 +189,22 @@ fn credentials_start(raw: &str) -> usize {
 /// in it does not split it before it is masked.
 fn masked_chunk(chunk: &str) -> String {
     let start = credentials_start(chunk);
+    // A URL is the URL masking's ([`redact::urls_in_text`]): read here, its scheme would be a
+    // user and its host a password.
+    if written_as_url(&chunk[start..]) {
+        return chunk.to_owned();
+    }
     match credentials_end(&chunk[start..]) {
         Some(at) => format!("{}<redacted>{}", &chunk[..start], &chunk[start + at..]),
         None => chunk.to_owned(),
     }
+}
+
+/// `raw` as a value a user typed is echoed back in a label or a hint: a URL masked as a URL is,
+/// one that surely carries credentials ([`carries_credentials`]) masked, and anything else as
+/// typed, so a branch display masking would hide (`alice:deps@v2/bump`) can be pasted back.
+pub fn echoed(raw: &str) -> String {
+    if written_as_url(raw) || carries_credentials(raw) { masked(raw) } else { raw.to_owned() }
 }
 
 /// `text` with every address it quotes masked: a `scheme://` one wherever it stands
@@ -424,6 +440,8 @@ mod tests {
             "ada:s3cret@[::1]:3000/o",
             ":t0ken@forge.test/o/r",
             "ada:s3cret@forge.test:3000",
+            // An `@` further on does not hide the credentials before it.
+            "ada:s3cret@forge.test/o/r/@x",
         ] {
             assert!(carries_credentials(yes), "{yes:?}");
         }
@@ -458,6 +476,17 @@ mod tests {
             assert!(!shown.contains("pa'ss") && !shown.contains("t0ken"), "{text}: {shown}");
         }
         assert!(!masked(":!t0ken@forge.test/o/r").contains("t0ken"));
+        // A URL is left to the URL masking, which keeps its scheme (and reads an `@` anywhere
+        // in it as possibly ending a userinfo, so it hides what is before one, by design);
+        // this masking no longer reads the scheme as a user and drops it.
+        let shown = masked_text("see https://forge.test:3000/o/r/src/@types/x");
+        assert!(shown.starts_with("see https://"), "{shown}");
+        assert_eq!(
+            masked_text("see https://forge.test:3000/o/r"),
+            "see https://forge.test:3000/o/r"
+        );
+        let shown = masked_text("see https://ada:pw@forge.test/o/r");
+        assert!(shown.contains("https://") && !shown.contains(":pw"), "{shown}");
     }
 
     /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a
