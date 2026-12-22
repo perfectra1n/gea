@@ -95,10 +95,16 @@ fn probe(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
         && std::fs::OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NOCTTY)
+            .custom_flags(PROBE_FLAGS)
             .open(path)
             .is_ok_and(|f| f.is_terminal())
 }
+
+/// The probe's open flags: without waiting (a serial line with no carrier would hold `open`
+/// for ever) and without becoming the process's controlling terminal. The probe only asks;
+/// nothing is written through it.
+#[cfg(unix)]
+const PROBE_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOCTTY;
 
 #[cfg(all(unix, test))]
 static PROBES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
@@ -275,6 +281,16 @@ fn real_width(stream: Stream) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--output /dev/ttyS0`, a serial line with no carrier, hanging the
+    /// probe in `open`, which waits for carrier unless told not to. The probe opens without
+    /// waiting, and without making the terminal the process's controlling one.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_opens_without_waiting() {
+        assert_eq!(PROBE_FLAGS & libc::O_NONBLOCK, libc::O_NONBLOCK);
+        assert_eq!(PROBE_FLAGS & libc::O_NOCTTY, libc::O_NOCTTY);
+    }
 
     /// Bug this prevents: `--output PATH` probed again for every write that asks how to draw
     /// (each probe an `open` of the device), and a probe of a terminal the process has none of
