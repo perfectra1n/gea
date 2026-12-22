@@ -534,10 +534,6 @@ pub enum RemoteHead {
     /// one), so it was kept.
     /// `rule`: a protection rule covers it as well, so freeing it would not let it be deleted.
     InUse { branch: String, slug: RepoSlug, by: Vec<UsedBy>, rule: bool },
-    /// Whether another repository of the fork network has an open pull request from the
-    /// branch could not be told (`why`): a read failed, or the network is larger than gea walks.
-    /// Gitea would close such a pull request, so the branch was kept.
-    Unchecked { branch: String, why: String },
 }
 
 /// An open pull request that uses a branch: in the same repository (`repo` is `None`), or in
@@ -644,10 +640,7 @@ pub async fn inspect_remote_head(
         let commits = new_commits(api, slug, &head.sha, &now).await;
         return Ok(Stays(RemoteHead::Moved { branch, now, commits }));
     }
-    let by = match in_use_by(api, slug, pr, &branch).await? {
-        Ok(by) => by,
-        Err(why) => return Ok(Stays(RemoteHead::Unchecked { branch, why })),
-    };
+    let by = in_use_by(api, slug, pr, &branch).await?;
     if !by.is_empty() {
         return Ok(Stays(RemoteHead::InUse { branch, slug: slug.clone(), by, rule }));
     }
@@ -660,17 +653,16 @@ pub async fn inspect_remote_head(
 }
 
 /// The other open pull requests that use `branch` of `slug`, which Gitea closes when the branch
-/// is deleted: in `slug`, those based on it and those whose head it is; in every other
-/// repository of its fork network ([`super::state::fork_network`]: the parents up to the root,
-/// and every fork down from it, siblings included), those whose head it is
-/// (`AdjustPullsCausedByBranchDeleted`). The inner `Err` says why the network could not all be
-/// read, which keeps the branch, as `pr close -d` keeps it.
+/// is deleted: in `slug`, those based on it and those whose head it is; elsewhere, those whose
+/// head it is, found by [`super::state::pulls_from`] as `pr close -d` finds them (its parents,
+/// and the forks of those and of `slug`). What could not be looked into is a warning, and
+/// keeps nothing: only a pull request found does.
 async fn in_use_by(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
-) -> Result<std::result::Result<Vec<UsedBy>, String>> {
+) -> Result<Vec<UsedBy>> {
     // Found open, the pull request being cleaned up was reopened since ([`Use::Reopened`]).
     let this = Some(pr.number);
     let ours = || async {
@@ -696,42 +688,20 @@ async fn in_use_by(
         Ok::<_, gitea_core::Error>(used)
     };
     let network = || async {
-        let mut used = Vec::new();
-        for full in super::state::fork_network(api, slug).await? {
-            let other: RepoSlug = full
-                .parse()
-                .map_err(|_| format!("{full:?} in its fork network is not owner/name"))?;
-            let open = open_pull_requests(api, &other).await.map_err(|e| {
-                format!(
-                    "the open pull requests of {full}, in its fork network, could not be read ({e})"
-                )
-            })?;
-            used.extend(
-                open.into_iter()
-                    .filter(|o| {
-                        o.head.as_ref().is_some_and(|h| {
-                            h.r#ref == branch
-                                && h.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
-                        })
-                    })
-                    .map(|o| UsedBy {
-                        repo: Some(other.clone()),
-                        number: o.number,
-                        how: Use::Head,
-                    }),
-            );
+        let elsewhere = super::state::pulls_from(api, slug, branch).await;
+        if let Some(note) = &elsewhere.note {
+            support::warn(&crate::output::table::defang_line(note));
         }
-        Ok::<_, String>(used)
+        elsewhere
+            .from
+            .into_iter()
+            .map(|(repo, number)| UsedBy { repo: Some(repo), number, how: Use::Head })
+            .collect::<Vec<_>>()
     };
     let (ours, theirs) = futures::join!(ours(), network());
     let mut used = ours?;
-    match theirs {
-        Ok(theirs) => {
-            used.extend(theirs);
-            Ok(Ok(used))
-        }
-        Err(why) => Ok(Err(why)),
-    }
+    used.extend(theirs);
+    Ok(used)
 }
 
 /// The open pull requests that use `branch` of `slug`: based on it, or with it as their head
@@ -908,11 +878,6 @@ pub fn rule_protected(branch: &str, host: &HostKey, slug: &RepoSlug) -> String {
     ))
 }
 
-/// The sentence for a [`RemoteHead::Unchecked`] branch.
-pub fn unchecked(branch: &str, why: &str) -> String {
-    crate::output::table::defang_line(&format!("kept branch {branch} on the server: {why}"))
-}
-
 /// The sentence for a [`RemoteHead::Moved`] branch.
 pub fn moved(branch: &str, now: &str, commits: &[String]) -> String {
     let short: String = now.chars().take(7).collect();
@@ -942,7 +907,6 @@ pub fn note_remote_head(term: &Term, host: &HostKey, done: &RemoteHead) {
         RemoteHead::RuleProtected { branch, slug } => rule_protected(branch, host, slug),
         RemoteHead::Moved { branch, now, commits } => moved(branch, now, commits),
         RemoteHead::InUse { branch, slug, by, rule } => in_use(branch, host, slug, by, *rule),
-        RemoteHead::Unchecked { branch, why } => unchecked(branch, why),
     };
     support::note(term, &said);
 }
@@ -1071,7 +1035,7 @@ mod tests {
         });
         let api = testing::api(std::sync::Arc::new(f));
         let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
-        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic").await.unwrap().unwrap()
+        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic").await.unwrap()
     }
 
     /// Bug this prevents: a pull request in the parent repository from the fork's branch went

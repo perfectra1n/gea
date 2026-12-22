@@ -279,8 +279,8 @@ enum Since {
 /// An AGit pull request has no branch, and a fork's branch is not ours to delete, so both are
 /// skipped with a note rather than producing a 403 that looks like a failure of the close. A
 /// branch another open pull request uses, as head or as base, is kept: Gitea closes a pull
-/// request whose base branch is deleted, and so is one an open pull request into any other
-/// repository of the fork network comes from ([`fork_network`]), which Gitea closes too. One
+/// request whose base branch is deleted, and so is one an open pull request into another
+/// repository comes from ([`pulls_from`]), which Gitea closes too. One
 /// closed earlier ([`Since::ClosedBefore`]) is kept too
 /// when it has moved past `refs/pull/N/head`, which Gitea leaves where the pull request was
 /// (its `head.sha` follows the branch while it exists).
@@ -309,7 +309,11 @@ async fn delete_head_branch(
         return Ok(());
     }
     let branch = &head.r#ref;
-    let said = match kept(api, slug, pr, branch, since).await {
+    let (kept, unread) = kept(api, slug, pr, branch, since).await;
+    if let Some(unread) = unread {
+        support::note(rt.term(), &crate::output::table::defang_line(&unread));
+    }
+    let said = match kept {
         Some(why) => why,
         None => match api.repo().delete_branch(&slug.owner, &slug.name, branch).await {
             Ok(()) => format!("deleted branch {branch}"),
@@ -321,9 +325,34 @@ async fn delete_head_branch(
     Ok(())
 }
 
-/// Why `branch`, the head of `pr`, is not to be deleted, said as a note; `None` to delete it.
-/// A read that fails keeps the branch: `-d` is a convenience, a lost branch is not.
+/// Why `branch`, the head of `pr`, is not to be deleted, said as a note (`None` to delete it),
+/// and a note about what was not looked into ([`Elsewhere::note`]). A read that fails keeps the
+/// branch: `-d` is a convenience, a lost branch is not.
 async fn kept(
+    api: &Api,
+    slug: &RepoSlug,
+    pr: &PullRequest,
+    branch: &str,
+    since: Since,
+) -> (Option<String>, Option<String>) {
+    if let Some(why) = kept_here(api, slug, pr, branch, since).await {
+        return (Some(why), None);
+    }
+    // A pull request from this branch into another repository: Gitea closes every open one
+    // whose head is this repository's branch, wherever its base is
+    // (`AdjustPullsCausedByBranchDeleted`).
+    let elsewhere = pulls_from(api, slug, branch).await;
+    let from_here: Vec<String> =
+        elsewhere.from.iter().map(|(repo, n)| format!("{repo}#{n}")).collect();
+    let why = (!from_here.is_empty()).then(|| {
+        format!("kept branch {branch}: open pull request {} comes from it", from_here.join(", "))
+    });
+    (why, elsewhere.note)
+}
+
+/// Why `branch` is kept for what is in `slug` itself: its tip unreadable or moved past the pull
+/// request, or another open pull request here using it.
+async fn kept_here(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
@@ -408,29 +437,104 @@ async fn kept(
             users.join(", ")
         ));
     }
-    // A pull request from this branch into any other repository of its fork network: Gitea
-    // closes every open one whose head is this repository's branch, wherever its base is
-    // (`AdjustPullsCausedByBranchDeleted`).
-    let others = match fork_network(api, slug).await {
-        Ok(others) => others,
-        Err(why) => return Some(format!("kept branch {branch}: {why}")),
-    };
-    let mut from_here = Vec::new();
-    for other in &others {
-        let Some((oo, on)) = other.split_once('/') else {
-            return Some(format!("kept branch {branch}: {other:?} is not owner/name"));
-        };
-        let open: Vec<PullRequest> =
-            match api.repo().list_pull_requests(oo, on, &query).try_collect().await {
-                Ok(open) => open,
+    None
+}
+
+/// How far up a fork's parents [`pulls_from`] climbs, and how many repositories' forks it
+/// reads (a listing longer than this is not read through, and is said in a note instead).
+pub(super) const NETWORK_DEPTH: usize = 8;
+pub(super) const NETWORK_REPOS: usize = 30;
+
+/// The open pull requests in other repositories whose head is `branch` of `slug`, and a note
+/// about the repositories that were not looked into.
+#[derive(Debug, Default)]
+pub(super) struct Elsewhere {
+    /// Each by repository (`owner/name`) and number.
+    pub from: Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>,
+    /// What could not be looked into and why, for a note; it does not keep the branch.
+    pub note: Option<String>,
+}
+
+/// The open pull requests outside `slug` that come from its `branch`, which Gitea closes when
+/// the branch is deleted (`AdjustPullsCausedByBranchDeleted`: every open pull request whose head
+/// repository is this one and head branch this one, whatever its base).
+///
+/// No route asks for pull requests by their head repository, so the places such a pull request
+/// can be are read: every parent of `slug` up to the root (a fork's pull request goes to its
+/// parent: the case that matters), and the forks of each of those and of `slug` itself (a sibling
+/// or a fork of this one, which Gitea allows as a base but which is rare). Only a pull request
+/// found keeps the branch. What could not be looked into is said in [`Elsewhere::note`] and
+/// keeps nothing: a list of forks longer than [`NETWORK_REPOS`] (an upstream with hundreds of
+/// forks would otherwise never have a branch deleted), a lineage deeper than
+/// [`NETWORK_DEPTH`], and a read that failed. A `404` (a parent the token cannot see, a fork with
+/// pull requests switched off) is no pull request, and no note.
+pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Elsewhere {
+    use futures::{StreamExt, TryStreamExt};
+
+    // Any 404: of a repository (the parent out of sight), or of a route (pull requests off).
+    let gone = |e: &gitea_core::Error| e.not_found().is_some();
+    let mut unread: Vec<String> = Vec::new();
+    // Up: each parent read in turn, for its own parent.
+    let mut lineage: Vec<(RepoSlug, i64)> = Vec::new();
+    let mut next = Some(slug.clone());
+    while let Some(repo) = next.take() {
+        if lineage.len() > NETWORK_DEPTH {
+            unread.push(format!("the parents of {repo}, more than {NETWORK_DEPTH} forks up"));
+            break;
+        }
+        match api.repo().get(&repo.owner, &repo.name).await {
+            Ok(read) => {
+                next = read.parent.and_then(|p| p.full_name.parse::<RepoSlug>().ok());
+                lineage.push((repo, read.forks_count));
+            }
+            // A parent this token cannot see: nothing of it, or above it, can be read.
+            Err(e) if gone(&e) => {}
+            Err(e) => unread.push(format!("{repo} ({e})")),
+        }
+    }
+    // Where to look: the parents, then the forks of each repository of the lineage.
+    let mut places: Vec<RepoSlug> = lineage.iter().skip(1).map(|(s, _)| s.clone()).collect();
+    for (repo, forks_count) in &lineage {
+        if *forks_count == 0 {
+            continue;
+        }
+        let q = gitea_client::query::ListForksQuery::default();
+        let listed = api.repo().list_forks(&repo.owner, &repo.name, &q);
+        let forks: Vec<gitea_model::Repository> =
+            match listed.take(NETWORK_REPOS + 1).try_collect().await {
+                Ok(forks) => forks,
+                Err(e) if gone(&e) => Vec::new(),
                 Err(e) => {
-                    return Some(format!(
-                        "kept branch {branch}: the open pull requests of {other}, in its fork \
-                         network, could not be read ({e})"
-                    ));
+                    unread.push(format!("the forks of {repo} ({e})"));
+                    continue;
                 }
             };
-        from_here.extend(
+        if forks.len() > NETWORK_REPOS {
+            unread.push(format!("the {forks_count} forks of {repo}"));
+            continue;
+        }
+        for fork in forks {
+            let Ok(fork) = fork.full_name.parse::<RepoSlug>() else { continue };
+            if !fork.same_repo(slug) && places.iter().all(|p| !p.same_repo(&fork)) {
+                places.push(fork);
+            }
+        }
+    }
+    let query = gitea_client::query::RepoListPullRequestsQuery::default()
+        .with_state(crate::args::StateFilter::Open.as_query());
+    let mut from = Vec::new();
+    for place in places {
+        let listed = api.repo().list_pull_requests(&place.owner, &place.name, &query);
+        let open: Vec<PullRequest> = match listed.try_collect().await {
+            Ok(open) => open,
+            // Pull requests switched off there, or the repository out of sight: none.
+            Err(e) if gone(&e) => Vec::new(),
+            Err(e) => {
+                unread.push(format!("the open pull requests of {place} ({e})"));
+                continue;
+            }
+        };
+        from.extend(
             open.iter()
                 .filter(|pr| {
                     pr.head.as_ref().is_some_and(|h| {
@@ -438,86 +542,17 @@ async fn kept(
                             && h.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
                     })
                 })
-                .map(|pr| format!("{other}#{}", pr.number)),
+                .map(|pr| (place.clone(), pr.number)),
         );
     }
-    (!from_here.is_empty()).then(|| {
-        format!("kept branch {branch}: open pull request {} comes from it", from_here.join(", "))
-    })
-}
-
-/// How far up a fork's parents [`fork_network`] climbs, and how many repositories it reads
-/// in all: a network past either is not walked, and the branch is kept.
-pub(super) const NETWORK_DEPTH: usize = 8;
-pub(super) const NETWORK_REPOS: usize = 30;
-
-/// Every other repository of `slug`'s fork network that can be seen, by full name: its parents
-/// up to the root, and every fork of the root and of those forks, down (`GET …/forks`).
-/// Refused, with why, when a read fails or the network is larger than [`NETWORK_DEPTH`] or
-/// [`NETWORK_REPOS`]: what was not read may hold a pull request from the branch.
-pub(super) async fn fork_network(
-    api: &Api,
-    slug: &RepoSlug,
-) -> std::result::Result<Vec<String>, String> {
-    use futures::{StreamExt, TryStreamExt};
-
-    let read = |o: String, r: String| async move {
-        api.repo().get(&o, &r).await.map_err(|e| format!("{o}/{r} could not be read ({e})"))
-    };
-    let split = |full: &str| -> std::result::Result<(String, String), String> {
-        full.split_once('/')
-            .map(|(o, r)| (o.to_owned(), r.to_owned()))
-            .ok_or_else(|| format!("{full:?} in its fork network is not owner/name"))
-    };
-    // Up: each parent read in turn, for its own parent.
-    let mut root = read(slug.owner.clone(), slug.name.clone()).await?;
-    let mut depth = 0;
-    while let Some(parent) = root.parent.take() {
-        depth += 1;
-        if depth > NETWORK_DEPTH {
-            return Err(format!(
-                "its fork network is more than {NETWORK_DEPTH} forks deep, so it was not read"
-            ));
-        }
-        let (o, r) = split(&parent.full_name)?;
-        root = read(o, r).await?;
-    }
-    // Down: every fork of every repository found, breadth first. One that counts no forks is
-    // not asked for them. A repository with no parent is its own root, named as it was asked
-    // for.
-    let root_name = if depth == 0 { slug.to_string() } else { root.full_name.clone() };
-    let mut seen: Vec<String> = vec![root_name.to_lowercase()];
-    let mut network: Vec<(String, i64)> = vec![(root_name, root.forks_count)];
-    let mut next = 0;
-    while let Some((full, forks_count)) = network.get(next).cloned() {
-        next += 1;
-        if forks_count == 0 {
-            continue;
-        }
-        let (o, r) = split(&full)?;
-        let q = gitea_client::query::ListForksQuery::default();
-        let forks: Vec<gitea_model::Repository> = api
-            .repo()
-            .list_forks(&o, &r, &q)
-            .take(NETWORK_REPOS + 1)
-            .try_collect()
-            .await
-            .map_err(|e| format!("the forks of {full} could not be read ({e})"))?;
-        for fork in forks {
-            if seen.contains(&fork.full_name.to_lowercase()) {
-                continue;
-            }
-            seen.push(fork.full_name.to_lowercase());
-            network.push((fork.full_name, fork.forks_count));
-            if network.len() > NETWORK_REPOS {
-                return Err(format!(
-                    "its fork network has more than {NETWORK_REPOS} repositories, so it was not \
-                     all read"
-                ));
-            }
-        }
-    }
-    Ok(network.into_iter().map(|(full, _)| full).filter(|full| !slug.is_full_name(full)).collect())
+    let note = (!unread.is_empty()).then(|| {
+        format!(
+            "not looked into for an open pull request from branch {branch}, which deleting it \
+             would close: {}",
+            unread.join("; ")
+        )
+    });
+    Elsewhere { from, note }
 }
 
 // ------------------------------------------------------------------------------------------ ready
@@ -1228,6 +1263,11 @@ mod tests {
 
     /// Why `kept` keeps `b9`, the head of pull request 9 of `o/r`, just closed, over `fake`.
     fn kept_b9(fake: gitea_core::http::FakeTransport) -> Option<String> {
+        kept_b9_noting(fake).0
+    }
+
+    /// [`kept_b9`], with the note about what was not looked into.
+    fn kept_b9_noting(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<String>) {
         let api = crate::cmd::support::testing::api(std::sync::Arc::new(fake));
         let pr: PullRequest = serde_json::from_str(
             r#"{"number":9,"head":{"ref":"b9","sha":"abc","repo":{"full_name":"o/r"}}}"#,
@@ -1249,24 +1289,41 @@ mod tests {
         use crate::cmd::support::testing;
 
         let gone = || Canned::json(404, r#"{"message":"not found"}"#);
+        let boom = || Canned::json(500, r#"{"message":"x"}"#);
+        // (the fake, why it is kept, what the note says was not looked into)
         let cases = [
-            (network_with(from_b9("up/r"), none_open(), two_forks()), Some("up/r#7 comes from it")),
-            (network_with(none_open(), from_b9("o2/r"), two_forks()), Some("o2/r#7 comes from it")),
             (
-                network_with(none_open(), gone(), two_forks()),
-                Some("the open pull requests of o2/r, in its fork network"),
+                network_with(from_b9("up/r"), none_open(), two_forks()),
+                Some("up/r#7 comes from it"),
+                None,
             ),
             (
-                network_with(none_open(), none_open(), Canned::json(500, r#"{"message":"x"}"#)),
-                Some("the forks of up/r could not be read"),
+                network_with(none_open(), from_b9("o2/r"), two_forks()),
+                Some("o2/r#7 comes from it"),
+                None,
             ),
-            (network_with(none_open(), none_open(), two_forks()), None),
+            // A read that failed is a note, not a reason to keep it: only a pull request found is.
+            (
+                network_with(none_open(), boom(), two_forks()),
+                None,
+                Some("the open pull requests of o2/r"),
+            ),
+            (network_with(none_open(), none_open(), boom()), None, Some("the forks of up/r")),
+            // Pull requests switched off in a fork: none there, and nothing to say.
+            (network_with(none_open(), gone(), two_forks()), None, None),
+            (network_with(none_open(), none_open(), two_forks()), None, None),
         ];
-        for (fake, said) in cases {
-            match (said, kept_b9(fake).as_deref()) {
+        for (fake, kept_for, noted) in cases {
+            let (why, note) = kept_b9_noting(fake);
+            match (kept_for, why.as_deref()) {
                 (None, None) => {}
                 (Some(said), Some(why)) => assert!(why.contains(said), "{said}: {why}"),
                 (said, why) => panic!("{said:?}: {why:?}"),
+            }
+            match (noted, note.as_deref()) {
+                (None, None) => {}
+                (Some(said), Some(note)) => assert!(note.contains(said), "{said}: {note}"),
+                (said, note) => panic!("{said:?}: {note:?}"),
             }
         }
         // And through the command: the branch kept is not deleted, the free one is.
@@ -1320,7 +1377,7 @@ mod tests {
             side("main")
         ))
         .unwrap();
-        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await;
+        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await.0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
     }
 
@@ -1353,21 +1410,47 @@ mod tests {
             r#"{"number":9,"state":"open","head":{"ref":"b9","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#,
         )
         .unwrap();
-        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await;
+        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await.0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
     }
 
     /// A network larger than the walk reads is not guessed at: the branch is kept, saying why.
+    /// Bug this prevents: a branch never deleted, or always refused, in a fork of an upstream
+    /// with more forks than gea reads: every one of them was walked, and past the bound the
+    /// branch was kept. The parents are still read, the forks of a list too long are not, and
+    /// that is a note, not a reason to keep it.
     #[test]
-    fn a_fork_network_too_large_to_read_keeps_the_branch() {
+    fn too_many_forks_to_read_is_a_note_and_the_branch_goes() {
         use crate::cmd::support::testing;
 
         let many: Vec<String> = (0..=NETWORK_REPOS)
             .map(|i| format!(r#"{{"full_name":"f{i}/r","forks_count":0}}"#))
             .collect();
         let forks = testing::one_page(&format!("[{}]", many.join(",")));
-        let why = kept_b9(network_with(none_open(), none_open(), forks)).expect("kept");
-        assert!(why.contains(&format!("more than {NETWORK_REPOS} repositories")), "{why}");
+        let (why, note) = kept_b9_noting(network_with(none_open(), none_open(), forks));
+        assert_eq!(why, None);
+        let note = note.expect("a note");
+        assert!(note.contains("the 2 forks of up/r"), "{note}");
+        // And the parent's own pull request from it still keeps it.
+        let forks = testing::one_page(&format!("[{}]", many.join(",")));
+        let why = kept_b9(network_with(from_b9("up/r"), none_open(), forks)).expect("kept");
+        assert!(why.contains("up/r#7 comes from it"), "{why}");
+    }
+
+    /// Bug this prevents: a branch kept for ever because the token cannot read the parent of the
+    /// fork. A parent out of sight answers `404`: nothing in it can be told, and nothing is.
+    #[test]
+    fn a_parent_out_of_sight_is_no_pull_request() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let fork =
+            r#"{"full_name":"o/r","fork":true,"forks_count":0,"parent":{"full_name":"up/r"}}"#;
+        let fake = closable_fake(Some("abc"), None, fork);
+        let gone = Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = testing::on(fake, "GET", "/api/v1/repos/up/r", gone);
+        assert_eq!(kept_b9_noting(fake), (None, None));
     }
 
     /// A head whose branch Gitea already deleted reads as `refs/pull/N/head`: nothing is asked
