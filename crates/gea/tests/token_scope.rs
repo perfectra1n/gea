@@ -903,3 +903,62 @@ fn a_saved_address_is_printed_masked_everywhere() {
         assert!(!said.contains("s3cr"), "{args:?}: {said}");
     }
 }
+
+/// What `auth status` and `doctor` say of git's `useHttpPath`, with `hosts.toml` saving `entries`
+/// and the global git configuration set by `set` (each a `git config --file` argument list).
+fn said_about_paths(entries: &[String], active: &str, set: &[&[&str]], args: &[&str]) -> String {
+    let dir = tmp();
+    write_hosts(dir.path(), Some(active), entries);
+    let gitconfig = dir.path().join("gitconfig");
+    for args in set {
+        let ok = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args(*args)
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "{args:?}");
+    }
+    let out = cmd(dir.path())
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .expect("runs");
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// Bug this prevents: a missing `useHttpPath` reported for an instance no other saved one shares
+/// an address with, and missed when gea's helper was one of several git runs (the URL match
+/// gives only the last, `store` here); and `doctor` pointing its fix at the selected instance
+/// rather than the one that lacks the path.
+#[test]
+fn a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there() {
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let helper = format!("!{gea} auth git-credential");
+    let base = "http://127.0.0.1:9";
+    let sub = host_entry("127.0.0.1:9/sub", &format!("{base}/sub"), "sub-token");
+    let root = host_entry("127.0.0.1:9", base, "root-token");
+
+    // Alone on its address, nothing to tell it from.
+    let said = said_about_paths(
+        std::slice::from_ref(&sub),
+        "127.0.0.1:9/sub",
+        &[&[&format!("credential.{base}.helper"), &helper]],
+        &["auth", "status"],
+    );
+    assert!(!said.contains("without the repository's path"), "{said}");
+
+    // gea's helper among several: found, and the path reported missing.
+    let both = [root.clone(), sub.clone()];
+    let set: [&[&str]; 2] =
+        [&["--add", "credential.helper", &helper], &["--add", "credential.helper", "store"]];
+    let said = said_about_paths(&both, "127.0.0.1:9", &set, &["auth", "status"]);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+
+    // doctor, for the selected root: the fix is setup-git for the instance under the prefix.
+    let said = said_about_paths(&both, "127.0.0.1:9", &set, &["doctor"]);
+    assert!(said.contains(&format!("gea auth setup-git --host {base}/sub")), "{said}");
+}

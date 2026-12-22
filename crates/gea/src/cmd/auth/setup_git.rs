@@ -420,26 +420,77 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
         git.try_run(args).ok().filter(|out| out.ok).map(|out| out.stdout.trim().to_owned())
     };
     let mut missing: Vec<MissingPath> = Vec::new();
-    for entry in hosts.hosts().iter().filter(|e| e.origin == Origin::File) {
-        // `scope<TAB>value`, for the helper git would run for the instance.
-        let helper =
-            read(&["config", "--show-scope", "--get-urlmatch", "credential.helper", &entry.url]);
-        let Some((scope, value)) = helper.as_deref().and_then(|h| h.split_once('\t')) else {
-            continue;
-        };
-        if gea_helper_path(value.trim()).is_none() {
+    let saved = hosts.hosts();
+    for entry in saved.iter().filter(|e| e.origin == Origin::File) {
+        // Only an instance another saved one shares its address with needs telling apart.
+        let authority = entry.name.as_read().authority().to_owned();
+        let shared =
+            saved.iter().any(|h| h.name != entry.name && h.name.as_read().authority() == authority);
+        if !shared {
             continue;
         }
+        // gea among the helpers git runs for the instance, in the file it is set in.
+        let Some(scope) = helpers_for(git, &entry.url)
+            .into_iter()
+            .find(|(_, value)| gea_helper_path(value).is_some())
+            .map(|(scope, _)| scope)
+        else {
+            continue;
+        };
         for url in needing_the_path(entry) {
             let sent =
                 read(&["config", "--type=bool", "--get-urlmatch", "credential.useHttpPath", &url])
                     .is_some_and(|v| v == "true");
             if !sent && !missing.iter().any(|m| m.url == url) {
-                missing.push(MissingPath { url, scope: scope.to_owned() });
+                missing.push(MissingPath { url, scope: scope.clone() });
             }
         }
     }
     missing
+}
+
+/// Every `credential.helper` git runs for `url`, with the configuration file each is set in
+/// (`global`, `local`, …): the unscoped ones and those whose URL pattern `url` falls under, in
+/// the order git reads them, an empty value clearing those read before it, as git clears them.
+/// `git config --get-urlmatch` gives only one, which may be another tool's when gea's is set too.
+pub(crate) fn helpers_for(git: &dyn GitCtx, url: &str) -> Vec<(String, String)> {
+    let Ok(out) =
+        git.try_run(&["config", "--show-scope", "--get-regexp", r"^credential\..*helper$"])
+    else {
+        return Vec::new();
+    };
+    if !out.ok {
+        return Vec::new();
+    }
+    let url = url.trim_end_matches('/');
+    let applies = |pattern: &str| {
+        let pattern = pattern.trim_end_matches('/');
+        pattern.is_empty()
+            || url.eq_ignore_ascii_case(pattern)
+            || url.get(..pattern.len()).is_some_and(|p| p.eq_ignore_ascii_case(pattern))
+                && url[pattern.len()..].starts_with('/')
+    };
+    let mut helpers = Vec::new();
+    for line in out.stdout.lines() {
+        // `scope<TAB>key value`.
+        let Some((scope, rest)) = line.split_once('\t') else { continue };
+        let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
+        let Some(pattern) = key
+            .strip_prefix("credential.")
+            .and_then(|k| if k == "helper" { Some("") } else { k.strip_suffix(".helper") })
+        else {
+            continue;
+        };
+        if !applies(pattern) {
+            continue;
+        }
+        if value.trim().is_empty() {
+            helpers.clear();
+        } else {
+            helpers.push((scope.to_owned(), value.trim().to_owned()));
+        }
+    }
+    helpers
 }
 
 /// Has git send the path for every address [`paths_missing`] names, in the configuration file

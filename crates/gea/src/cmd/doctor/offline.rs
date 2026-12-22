@@ -405,55 +405,64 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
     };
     let setup =
         || Fix::gea(render::command_with("auth setup-git", &[], Some(entry.name.as_str()), None));
-    let helper = git.try_run(&["config", "--get-urlmatch", "credential.helper", &entry.url]);
-    match helper {
-        Ok(out) if out.ok => {
-            if let Some(path) = crate::cmd::auth::setup_git::gea_helper_path(out.stdout.trim()) {
-                let check = helper_check(&version, &entry.url, &path, setup());
-                let unsent = match &local.hosts {
-                    Some(Ok(hosts)) => crate::cmd::auth::setup_git::paths_missing(git, hosts),
-                    _ => Vec::new(),
-                };
-                // An instance on this one's address whose requests git sends without the path.
-                let on_this_address: Vec<&str> = unsent
-                    .iter()
-                    .filter(|m| entry.name.same_host(&m.url, HostPart::Authority))
-                    .map(|m| m.url.as_str())
-                    .collect();
-                if on_this_address.is_empty() {
-                    return check;
-                }
-                // Said beside what the helper check found, which it does not replace.
-                let note = format!(
-                    "git asks gea about {} without the repository's path, which gea needs to tell \
-                     it from {} on the same address",
-                    on_this_address.join(", "),
-                    gitea_core::http::redact::url(&entry.url)
-                );
-                let fix = check.fix.clone().or_else(|| Some(setup()));
-                Check::warning(CheckName::Git, format!("{}; {note}", check.detail), fix)
-            } else {
-                // Never the value: a helper written inline can carry a password.
-                Check::warning(
-                    CheckName::Git,
-                    format!(
-                        "{version}; another credential helper answers for {}",
-                        gitea_core::http::redact::url(&entry.url)
-                    ),
-                    Some(setup()),
-                )
-            }
-        }
-        Ok(_) => Check::warning(
+    // Every helper git runs for the instance, gea's among them wherever it stands.
+    let helpers = crate::cmd::auth::setup_git::helpers_for(git, &entry.url);
+    if helpers.is_empty() {
+        return Check::warning(
             CheckName::Git,
             format!(
                 "{version}; no credential helper is set for {}",
                 gitea_core::http::redact::url(&entry.url)
             ),
             Some(setup()),
-        ),
-        Err(e) => Check::from_error(CheckName::Git, Some(&version), &e),
+        );
     }
+    let gea = helpers.iter().find_map(|(_, v)| crate::cmd::auth::setup_git::gea_helper_path(v));
+    let Some(path) = gea else {
+        // Never the value: a helper written inline can carry a password.
+        return Check::warning(
+            CheckName::Git,
+            format!(
+                "{version}; another credential helper answers for {}",
+                gitea_core::http::redact::url(&entry.url)
+            ),
+            Some(setup()),
+        );
+    };
+    let check = helper_check(&version, &entry.url, &path, setup());
+    let unsent = match &local.hosts {
+        Some(Ok(hosts)) => crate::cmd::auth::setup_git::paths_missing(git, hosts),
+        _ => Vec::new(),
+    };
+    // Another instance on this one's address whose requests git sends without the
+    // path, which `auth setup-git` for that one fixes.
+    let on_this_address: Vec<&str> = unsent
+        .iter()
+        .filter(|m| m.url != entry.url.trim_end_matches('/'))
+        .filter(|m| entry.name.same_host(&m.url, HostPart::Authority))
+        .map(|m| m.url.as_str())
+        .collect();
+    let Some(first) = on_this_address.first() else { return check };
+    // Said beside what the helper check found, which it does not replace.
+    let note = format!(
+        "git asks gea about {} without the repository's path, which gea needs to tell \
+         it from {} on the same address",
+        on_this_address
+            .iter()
+            .map(|u| gitea_core::http::redact::url(u))
+            .collect::<Vec<_>>()
+            .join(", "),
+        gitea_core::http::redact::url(&entry.url)
+    );
+    let fix = check.fix.clone().or_else(|| {
+        Some(Fix::gea(render::command_with(
+            "auth setup-git",
+            &[],
+            Some(&gitea_core::http::redact::without_sensitive_params(first)),
+            None,
+        )))
+    });
+    Check::warning(CheckName::Git, format!("{}; {note}", check.detail), fix)
 }
 
 /// gea is git's credential helper for `url`, by way of `path`: fine while `path` is an
