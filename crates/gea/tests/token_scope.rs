@@ -1306,3 +1306,39 @@ fn a_slow_ssh_configuration_never_hangs_a_command() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("not a checkout of o/r"), "{said}");
 }
+
+/// Bug this prevents: on a git older than 2.22, which has no `branch --show-current`, every
+/// checkout read as a detached HEAD, so a command that takes the current branch (`pr view` with
+/// no argument) refused for want of one. The branch is read with `symbolic-ref`, which every git
+/// has.
+#[cfg(unix)]
+#[test]
+fn an_old_git_without_show_current_still_reads_the_branch() {
+    let (_stub, path) = older_git(&["--show-current"]);
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let ok = std::process::Command::new("git")
+        .args(["checkout", "-q", "-b", "topic-branch"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("PATH", &path)
+        .args(["pr", "view", "--no-retry"])
+        .output()
+        .expect("runs");
+    // Read as the branch it is: its pull request is looked for, not refused for want of one.
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("no branch is checked out"), "{said}");
+    let got = heads(&seen);
+    assert!(got.iter().any(|h| h.starts_with("GET /api/v1/repos/o/r/pulls")), "{got:?}\n{said}");
+}

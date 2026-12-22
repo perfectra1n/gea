@@ -181,7 +181,7 @@ pub trait GitCtx {
     /// success, so `gea repo set-default --unset` does not fail the second time it is run.
     fn config_unset_local(&self, key: &str) -> Result<()>;
 
-    /// `git branch --show-current`. `None` on a detached HEAD.
+    /// The branch HEAD is on (`git symbolic-ref HEAD`, read as `branch --show-current` reads it). `None` on a detached HEAD.
     fn current_branch(&self) -> Result<Option<String>>;
 
     /// `git symbolic-ref refs/remotes/<remote>/HEAD`, reduced to the branch name.
