@@ -504,20 +504,47 @@ pub mod capture {
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
 ///
-/// Opened without waiting, whatever the path is (a serial line with no carrier, a FIFO nobody
-/// reads), and judged by what was opened rather than by a look at the path beforehand: a FIFO
-/// with no reader fails at once, saying so, and the descriptor then waits again for the writes.
+/// Opened without waiting (a serial line with no carrier cannot hold the open), and judged by
+/// what was opened rather than by a look at the path beforehand; the descriptor then waits
+/// again for the writes. A FIFO with no reader yet is opened again, waiting for one, as a
+/// shell redirect does (`gea issue list --output p & cat p`), and the descriptor that open
+/// gives must still be a FIFO. Only a credential's FIFO fails at once when nobody reads it.
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = opening();
     options.write(true).create(true).truncate(true);
     let file = match without_waiting(&mut options).open(path) {
         Ok(file) => file,
-        Err(e) if nobody_reads(&e, path) => return Err(no_reader(path)),
+        Err(e) if nobody_reads(&e, path) => {
+            let mut waiting = opening();
+            let file = waiting.write(true).open(path)?;
+            if !is_fifo(&file)? {
+                return Err(io::Error::other(format!(
+                    "{} changed from a FIFO to something else while it was opened",
+                    path.display()
+                )));
+            }
+            crate::session::note_opened(path);
+            return Ok(file);
+        }
         Err(e) => return Err(e),
     };
     blocking(&file)?;
     crate::session::note_opened(path);
     Ok(file)
+}
+
+/// Whether `file`'s descriptor is a FIFO.
+fn is_fifo(file: &std::fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        Ok(file.metadata()?.file_type().is_fifo())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(false)
+    }
 }
 
 /// The error for a FIFO at `path` that nobody is reading.
@@ -1438,27 +1465,45 @@ mod tests {
     /// Bug this prevents: `--output /dev/ttyS0` (a serial line with no carrier) hanging the
     /// command in the open that writes to it, and the choice of how to open made from a look at
     /// the path that another process could change before the open. Every output file is opened
-    /// without waiting, judged by its descriptor, and made to wait again for the writes; a FIFO
-    /// nobody reads fails at once, saying so.
+    /// without waiting, judged by its descriptor, and made to wait again for the writes.
     #[cfg(unix)]
     #[test]
     fn an_output_file_is_opened_without_waiting_and_judged_by_its_descriptor() {
         let file = create_file(Path::new("/dev/null")).unwrap();
         let flags = rustix::fs::fcntl_getfl(&file).unwrap();
         assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK));
+    }
+
+    /// Bug this prevents: `mkfifo p; gea issue list --output p & cat p` failing because the
+    /// writer started before its reader. Plain output to a FIFO waits for a reader, as a shell
+    /// redirect does; only a credential's FIFO fails at once when nobody reads it.
+    #[cfg(unix)]
+    #[test]
+    fn plain_output_to_a_fifo_waits_for_its_reader() {
+        use std::io::Read as _;
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         if !made.is_ok_and(|s| s.success()) {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(create_file(&fifo).map(drop));
-        });
-        let opened = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("no hang");
-        let e = opened.expect_err("nobody reads it");
-        assert!(e.to_string().contains("nobody is reading"), "{e}");
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || -> io::Result<()> {
+                let mut file = create_file(&fifo)?;
+                file.write_all(b"listed\n")
+            })
+        };
+        // The writer is first, then its reader comes. A writer that gave up rather than wait
+        // has finished already: fail here, not by hanging in the reader's open.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if writer.is_finished() {
+            panic!("the writer did not wait for its reader: {:?}", writer.join().unwrap());
+        }
+        let mut got = String::new();
+        std::fs::File::open(&fifo).unwrap().read_to_string(&mut got).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(got, "listed\n");
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
