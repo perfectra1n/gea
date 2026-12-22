@@ -279,9 +279,15 @@ pub fn confirm(yes: YesArg, action: Action<'_>) -> Result<()> {
     }
     let answered = prompted(
         CONFIRMATION,
-        inquire::Confirm::new(&shown(&action.question())).with_default(false).prompt(),
+        inquire::Confirm::new(&confirmation(&action)).with_default(false).prompt(),
     )?;
     if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
+}
+
+/// The question a confirmation asks, as it is drawn: defanged line by line, so a confirmation
+/// for several targets keeps one line each.
+fn confirmation(action: &Action<'_>) -> String {
+    action.question().split('\n').map(shown).collect::<Vec<_>>().join("\n")
 }
 
 /// Refuse to ask when prompting is off, naming why — the backstop behind every asking helper
@@ -1004,6 +1010,24 @@ pub fn strip_one_newline(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `gea branch delete a b c` asking one line with `^J`s in it, because
+    /// the assembled question was defanged as a single line. Each target keeps its own line,
+    /// and each line is defanged on its own.
+    #[test]
+    fn a_confirmation_for_several_targets_keeps_its_lines() {
+        let targets = [
+            "delete branch a\x1b]0;x\x07 of o/r".to_owned(),
+            "delete branch b of o/r".to_owned(),
+            "delete branch c of o/r".to_owned(),
+        ];
+        let asked = confirmation(&Action::Several(&targets));
+        assert_eq!(
+            asked,
+            "3 changes:\n  delete branch a^[]0;x^G of o/r\n  delete branch b of o/r\n  \
+             delete branch c of o/r\nGo ahead with all 3?"
+        );
+    }
 
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the
     /// refusal has to name `--yes` rather than wait for a keystroke nobody will type.
