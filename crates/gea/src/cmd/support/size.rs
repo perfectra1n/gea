@@ -115,7 +115,9 @@ pub fn parse(input: &str) -> Result<i64> {
         "p" | "pb" | "pib" => unit_bytes(4),
         _ => return Err(bad(input)),
     };
-    let whole: u128 = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| bad(input))? };
+    // Digits only, so a whole part that does not parse is one too large for `u128`.
+    let whole: u128 =
+        if whole.is_empty() { 0 } else { whole.parse().map_err(|_| too_large(input))? };
     let (numerator, scale) = if fraction.is_empty() {
         (0, 1)
     } else {
@@ -124,15 +126,17 @@ pub fn parse(input: &str) -> Result<i64> {
     // Half a byte rounds up; `numerator < scale <= 10^20` and `unit <= 2^50`, so no overflow.
     let part = (numerator * unit * 2 + scale) / (2 * scale);
     let bytes = whole.checked_mul(unit).and_then(|w| w.checked_add(part));
-    let bytes = bytes.and_then(|b| i64::try_from(b).ok()).ok_or_else(|| {
-        usage(format!("{input:?} is larger than the largest size Gitea can store, 8 EiB"))
-    })?;
+    let bytes = bytes.and_then(|b| i64::try_from(b).ok()).ok_or_else(|| too_large(input))?;
     if bytes == 0 && (whole > 0 || numerator > 0) {
         return Err(usage(format!(
             "{input:?} is less than one byte; write a size of at least 1, or 0 for none"
         )));
     }
     Ok(bytes)
+}
+
+fn too_large(input: &str) -> gitea_core::Error {
+    usage(format!("{input:?} is larger than the largest size Gitea can store, 8 EiB"))
 }
 
 fn bad(input: &str) -> gitea_core::Error {
@@ -240,6 +244,8 @@ mod tests {
             let e = parse(input).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{input:?}");
         }
+        let e = parse("9".repeat(60).as_str()).unwrap_err().to_string();
+        assert!(e.contains("larger than the largest size"), "{e}");
         assert_eq!(parse("0").unwrap(), 0);
         assert_eq!(parse("0.0K").unwrap(), 0);
     }
