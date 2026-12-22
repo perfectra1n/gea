@@ -724,6 +724,48 @@ pub fn from_checkout(source: &RepoSource) -> bool {
     matches!(source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. })
 }
 
+/// The repository the user named outright for this command (`-R`, the environment, a
+/// `gea repo set-default` choice), or `None` when the command has only the checkout's remotes or
+/// nothing to go on.
+pub fn named_repo<'a>(
+    rt: &'a crate::runtime::Runtime,
+    globals: &crate::global::GlobalOpts,
+) -> Result<Option<&'a gitea_core::context::RepoContext>> {
+    match rt.repo(globals) {
+        Ok(ctx) if ctx.source.is_named() => Ok(Some(ctx)),
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.kind(), ErrorKind::RepoNotResolved { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The repository a command works in when it was given `typed`, a pull request or run URL
+/// naming `slug` on the instance the command talks to: the one rule for both.
+///
+/// The URL names its own repository, and wins over the checkout's remotes, whose repository
+/// it is not about. A repository the user named outright ([`named_repo`]) and the URL must
+/// agree, or the command is refused before any request, naming both.
+pub fn repo_for_url(
+    rt: &crate::runtime::Runtime,
+    globals: &crate::global::GlobalOpts,
+    typed: &str,
+    slug: &RepoSlug,
+) -> Result<gitea_core::context::RepoContext> {
+    match named_repo(rt, globals)? {
+        Some(here) if here.slug.same_repo(slug) => Ok(here.clone()),
+        Some(here) => Err(super::usage(format!(
+            "{typed} is about {slug}, but {} names {}; they must agree, so drop one of them",
+            here.source, here.slug
+        ))),
+        None => Ok(gitea_core::context::RepoContext {
+            host: rt.host().clone(),
+            login: rt.login().map(str::to_owned),
+            slug: slug.clone(),
+            source: RepoSource::Url,
+        }),
+    }
+}
+
 /// The commit at the tip of `branch` on the server. A branch that does not exist is
 /// `ResourceNotFound` naming it.
 pub async fn branch_tip(api: &Api, slug: &RepoSlug, branch: &str) -> Result<CommitSha> {

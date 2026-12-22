@@ -35,7 +35,7 @@ pub(super) async fn watch(
     api: &Api,
     args: &WatchArgs,
 ) -> Result<()> {
-    let ctx = rt.repo(globals)?;
+    let ctx = &super::here_for(rt, globals, args.run.as_ref())?;
     let slug = &ctx.slug;
     let expected = match &args.expect_head {
         Some(rev) => {

@@ -410,17 +410,40 @@ fn conflicting_host_or_repository_sources_are_refused() {
     assert!(!out.status.success() && said.contains("must agree"), "{said}");
     assert!(!wrote(&heads(&a_seen)) && !wrote(&heads(&b_seen)));
 
-    // A run URL for x/y, inside a checkout of c/d on the same instance.
+    // A run URL for x/y, inside a checkout of c/d on the same instance: the URL names its own
+    // repository, and nothing is asked of c/d.
     let work = tmp();
     let clone = checkout(work.path(), &format!("{a}/c/d.git"));
-    let out = cmd(dir.path())
-        .current_dir(&clone)
-        .args(["run", "delete", "--yes", &format!("{a}/x/y/actions/runs/5")])
-        .output()
-        .expect("runs");
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains("must agree"), "{said}");
-    assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
+    let run = format!("{a}/x/y/actions/runs/5");
+    let _ = cmd(dir.path()).current_dir(&clone).args(["run", "view", &run]).output().expect("runs");
+    let asked = heads(&a_seen);
+    assert!(asked.iter().all(|h| !h.contains("/repos/c/d/")), "{asked:?}");
+    assert!(asked.iter().any(|h| h.contains("/repos/x/y/actions/runs/5")), "{asked:?}");
+
+    // Named outright as c/d, by -R, the environment or set-default, it is refused.
+    a_seen.lock().unwrap().clear();
+    let set = tmp();
+    let pinned = checkout(set.path(), &format!("{a}/c/d.git"));
+    let ok = std::process::Command::new("git")
+        .args(["config", "remote.origin.gea-resolved", "c/d"])
+        .current_dir(&pinned)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let delete = ["run", "delete", "--yes", run.as_str()];
+    for out in [
+        cmd(dir.path()).args(delete).args(["-R", "c/d"]).output(),
+        cmd(dir.path()).env("GEA_REPO", "c/d").args(delete).output(),
+        cmd(dir.path()).current_dir(&pinned).args(delete).output(),
+    ] {
+        let out = out.expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("must agree"), "{said}");
+        assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
+    }
 
     // A pull request URL of x/y with -R naming c/d.
     let out = cmd(dir.path())

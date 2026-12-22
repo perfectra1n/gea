@@ -19,7 +19,7 @@ pub(super) async fn rerun(
     api: &Api,
     args: &RerunArgs,
 ) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &here_for(rt, globals, args.run.as_ref())?;
     let slug = &here.slug;
     let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
     let (run, what) = rerun_run(api, here, &given, args).await?;

@@ -189,7 +189,7 @@ impl HostSource {
             Self::Repo(RepoSource::GitConfig { remote, .. }) => {
                 format!("from the repository set for remote {remote:?} (gea repo set-default)")
             }
-            Self::Repo(source @ (RepoSource::Flag | RepoSource::Env { .. })) => {
+            Self::Repo(source @ (RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url)) => {
                 format!("with the repository from {source}")
             }
             Self::Active => "the active host in hosts.toml".to_owned(),

@@ -168,6 +168,18 @@ pub enum RepoSource {
     GitConfig { remote: String, value: String },
     /// Remote-name scoring picked this remote.
     Remote { remote: String, score: u8 },
+    /// A pull request or run URL the command was given, which names its own repository and
+    /// spoke for it where nothing named one outright.
+    Url,
+}
+
+impl RepoSource {
+    /// Whether the user named the repository outright: `-R`, the environment, or a
+    /// `gea repo set-default` choice. A URL naming another repository then contradicts them,
+    /// where it gives way to nothing more than the checkout's remotes.
+    pub fn is_named(&self) -> bool {
+        matches!(self, Self::Flag | Self::Env { .. } | Self::GitConfig { .. })
+    }
 }
 
 impl std::fmt::Display for RepoSource {
@@ -179,6 +191,7 @@ impl std::fmt::Display for RepoSource {
                 write!(f, "git config remote.{remote}.{RESOLVED_SUFFIX}={value}")
             }
             Self::Remote { remote, score } => write!(f, "remote {remote:?} (score {score})"),
+            Self::Url => f.write_str("the URL"),
         }
     }
 }

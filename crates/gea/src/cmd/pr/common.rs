@@ -132,7 +132,7 @@ async fn locate(
             // One client speaks to one host: a URL on another instance is refused, as a
             // repository argument naming one is, rather than read on this one.
             let url = url.clone().on(rt.host())?;
-            refuse_another_named_repo(rt, globals, selector, &url.slug)?;
+            resolve::repo_for_url(rt, globals, selector.as_str(), &url.slug)?;
             (url.slug, url.page)
         }
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),
@@ -143,34 +143,6 @@ async fn locate(
     };
     let pr = api.repo().get_pull_request(&slug.owner, &slug.name, index.get()).await?;
     Ok(Found { slug, pr })
-}
-
-/// A usage error when the user named a repository outright (`-R`, `$GEA_REPO`) and the pull
-/// request URL `selector` names `slug`, another one: two sources naming two repositories, of
-/// which acting on either would be a guess. A repository only inferred from the checkout gives
-/// way to the URL, which names its own.
-fn refuse_another_named_repo(
-    rt: &Runtime,
-    globals: &GlobalOpts,
-    selector: &PrSelector,
-    slug: &RepoSlug,
-) -> Result<()> {
-    let named = globals.repo.is_some()
-        || ["GEA_REPO", "GITEA_REPO"]
-            .iter()
-            .any(|v| gitea_core::config::Env::lookup(&crate::env::PROCESS, v).is_some());
-    if !named {
-        return Ok(());
-    }
-    let here = rt.repo(globals)?;
-    if here.slug.same_repo(slug) {
-        return Ok(());
-    }
-    Err(support::usage(format!(
-        "{selector} is a pull request of {slug}, but {} names {}; they must agree, so drop one \
-         of them",
-        here.source, here.slug
-    )))
 }
 
 /// How the branch [`for_branch`] looks up was named.

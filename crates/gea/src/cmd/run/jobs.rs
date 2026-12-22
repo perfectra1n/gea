@@ -19,7 +19,7 @@ pub(super) async fn jobs(
     api: &Api,
     args: &OneArgs,
 ) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &here_for(rt, globals, args.run.as_ref())?;
     let slug = &here.slug;
     let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
     let (_, jobs) = fetch_view(api, here, &given).await?;

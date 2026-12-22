@@ -25,7 +25,7 @@ pub(super) async fn artifacts(
     api: &Api,
     args: &ArtifactsArgs,
 ) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &here_for(rt, globals, args.run.as_ref())?;
     let slug = &here.slug;
     let window = Window::new(None, globals);
     let of = match &args.run {

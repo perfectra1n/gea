@@ -356,7 +356,7 @@ fn working_dir(rt: &Runtime, source: &RepoSource, target: Option<&Target>) -> Re
 fn from_checkout(source: &RepoSource) -> bool {
     match source {
         RepoSource::GitConfig { .. } | RepoSource::Remote { .. } => true,
-        RepoSource::Flag | RepoSource::Env { .. } => false,
+        RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url => false,
     }
 }
 

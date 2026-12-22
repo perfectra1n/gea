@@ -22,7 +22,7 @@ use gitea_model::{ActionArtifact, ActionWorkflowRun};
 use super::artifacts::list_artifacts;
 use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, resolve_run};
-use super::{DownloadArgs, here, int};
+use super::{DownloadArgs, here_for, int};
 use crate::cmd::support::download::{self, Unpack};
 use crate::cmd::support::resolve::{Matching, Noun, pick};
 use crate::cmd::support::transfer::{ProgressBar, SaveArgs, Sink};
@@ -44,7 +44,7 @@ pub(super) async fn download(
     args: &DownloadArgs,
 ) -> Result<()> {
     check_output(args)?;
-    let here = here(rt, globals)?;
+    let here = &here_for(rt, globals, args.run.as_ref())?;
     let slug = &here.slug;
     let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
     let run = resolve_run(api, here, &given, Fallback::ToNumber).await?;
