@@ -1798,6 +1798,38 @@ mod output_contract {
             }
         }
 
+        /// `milestone issue add 1.0 1 2 3` with #2's change left undone goes on to #3, and fails
+        /// at the end naming #2 alone, with what was done printed.
+        #[test]
+        fn a_member_the_server_left_out_does_not_stop_the_rest() {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/milestones",
+                t::one_page(r#"[{"id":7,"title":"1.0","state":"open"}]"#),
+            );
+            let mut fake = fake;
+            for n in 1..=3 {
+                let issue = format!(r#"{{"number":{n},"title":"t{n}","state":"open"}}"#);
+                fake = t::on(fake, "GET", &format!("{ISSUES}/{n}"), Canned::json(200, issue));
+                let milestone = if n == 2 { "" } else { r#","milestone":{"id":7,"title":"1.0"}"# };
+                let answer =
+                    format!(r#"{{"number":{n},"title":"t{n}","state":"open"{milestone}}}"#);
+                fake = t::on(fake, "PATCH", &format!("{ISSUES}/{n}"), Canned::json(200, answer));
+            }
+            let fake = Arc::new(fake);
+            let argv = ["milestone", "issue", "add", "1.0", "1", "2", "3", "-R", "o/r"];
+            let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+            let e = result.unwrap_err();
+            let gitea_core::ErrorKind::TargetsFailed { failed, .. } = e.kind() else {
+                panic!("{:?}", e.kind())
+            };
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].0.contains('2'), "{failed:?}");
+            assert_eq!(t::calls(&fake, "PATCH", &format!("{ISSUES}/3")).len(), 1);
+            assert!(out.contains("Added #1") && out.contains("Added #3"), "{out}");
+        }
+
         /// The detail view: progress as a share of everything in the milestone, the due date,
         /// the rendered description and where it lives.
         #[test]
