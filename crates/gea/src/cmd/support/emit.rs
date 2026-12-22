@@ -595,7 +595,9 @@ impl Emit {
                 self.machine_flag
             )));
         }
-        if guard && self.term.tty {
+        // Decoded and filtered only for a terminal the bytes really reach: a forced terminal
+        // (`GEA_FORCE_TTY`) does not turn a pipe or a file into one.
+        if guard && self.term.tty && self.dest.borrow().reaches_a_terminal(&self.term) {
             let mut text = Vec::new();
             render(&mut text)?;
             let text = String::from_utf8_lossy(&text);
@@ -1138,6 +1140,19 @@ mod tests {
         crate::output::capture::release();
         written.unwrap();
         assert_eq!(printed.text(), "ab\tcd");
+    }
+
+    /// Bug this prevents: `GEA_FORCE_TTY=1 gea web o/r/archive/main.zip > main.zip` writing
+    /// a broken archive, because text for a forced terminal was decoded as UTF-8 and filtered
+    /// even though the bytes went into a file. Where the bytes really go decides.
+    #[test]
+    fn a_forced_terminal_does_not_decode_piped_text() {
+        let printed = crate::output::capture::install();
+        let mut e = Emit::plain(&GlobalOpts::default()).bind(&Term::tty(80));
+        let written = e.render_text(|w| w.write_all(b"PK\x03\x04\xff\x00"));
+        crate::output::capture::release();
+        written.unwrap();
+        assert_eq!(printed.bytes(), b"PK\x03\x04\xff\x00");
     }
 
     /// Bug this prevents: a server answering with an empty token and gea reporting success
