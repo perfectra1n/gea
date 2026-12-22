@@ -162,10 +162,14 @@ pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
     ))))
 }
 
-/// The commits `branch` has that neither `tip` nor any remote-tracking branch holds, newest
-/// first: what moving it to `tip` by force would lose for good.
+/// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, nor
+/// a remote-tracking branch), newest first: what moving it to `tip` by force would lose for good.
+/// Kept on another branch (`git branch NAME`, as a refusal advises), a commit is not lost.
 pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String, String)>> {
-    git.commits_only_in(&format!("refs/heads/{branch}"), &[tip, "--remotes"])
+    let full = format!("refs/heads/{branch}");
+    // `--exclude` before `--branches` matches the name `--branches` lists, without `refs/heads/`.
+    let not_itself = format!("--exclude={branch}");
+    git.commits_only_in(&full, &[tip, &not_itself, "--branches", "--tags", "--remotes"])
 }
 
 /// `commits`, newest first, as a list a message can carry: each one's short id and subject, the

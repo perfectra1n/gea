@@ -581,6 +581,7 @@ const READ_FORMS: &[ReadForm] = &[
             "--date=",
             "-z",
             "--not",
+            "--exclude=",
             "--branches",
             "--tags",
             "--remotes",

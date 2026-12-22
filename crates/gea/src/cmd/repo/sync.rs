@@ -374,6 +374,22 @@ mod tests {
         assert_ne!(tip("topic"), topic);
     }
 
+    /// Bug this prevents: the refusal's own advice (`git branch NAME refs/heads/topic`) not
+    /// letting the sync through, because a commit another local branch or a tag holds still
+    /// counted as one that would be lost. Kept on a branch or a tag, it is not.
+    #[test]
+    fn a_commit_kept_on_another_branch_or_a_tag_lets_a_forced_sync_through() {
+        use gitea_core::context::git::GitCli;
+        let (_scratch, clone) = ahead_of_upstream();
+        let git = GitCli::in_dir(&clone);
+        update_elsewhere(&git, "upstream", "topic", true).expect_err("only here");
+        assert!(sh(&clone, &["branch", "keep", "refs/heads/topic"]));
+        update_elsewhere(&git, "upstream", "topic", true).expect("kept on another branch");
+        move_branch(&git, "upstream", "main", true).expect_err("main's is only on main");
+        assert!(sh(&clone, &["tag", "kept", "refs/heads/main"]));
+        move_branch(&git, "upstream", "main", true).expect("kept on a tag");
+    }
+
     /// Bug this prevents: `-b topic -f` checking the tip it read and then moving the branch with
     /// a second, forced fetch, which writes whatever the remote has by then, checked or not. The
     /// branch is moved to the tip that was checked, and only from where it was read.
