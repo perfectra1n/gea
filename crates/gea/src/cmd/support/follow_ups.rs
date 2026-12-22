@@ -175,6 +175,17 @@ impl FollowUps {
         }
     }
 
+    /// Step `what` was sent and answered as done, but the server did not do it, for `reason`.
+    /// No command is offered to finish it: the same request would be ignored the same way.
+    pub fn ignored(&mut self, what: String, reason: &str) {
+        self.failed.push(Failed {
+            what,
+            why: StepFailure::from(reason),
+            retry: None,
+            blocked: Vec::new(),
+        });
+    }
+
     /// Step `what` did not run because the last recorded step failed; `run` runs it once that
     /// one is fixed. Counted under that failure, not as a failure of its own.
     pub fn skip(&mut self, what: String, run: impl Into<Carried>) {

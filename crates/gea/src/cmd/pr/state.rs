@@ -799,14 +799,16 @@ async fn edit(
 
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
-    if let Some(id) = resolved.0? {
+    let sent_milestone = resolved.0?;
+    if let Some(id) = sent_milestone {
         body.insert("milestone".to_owned(), Value::from(id));
     }
     // Not in the patch: see `shared::write_label_change`.
     let (labels_change, notes) = resolved.1?.unzip();
     let mut notes = notes.unwrap_or_default();
-    if let Some(names) = resolved.2? {
-        body.insert("assignees".to_owned(), Value::from(names));
+    let sent_assignees = resolved.2?;
+    if let Some(names) = &sent_assignees {
+        body.insert("assignees".to_owned(), Value::from(names.clone()));
     }
     // Not in the patch, as an issue edit's is not: see `meta::set_due`.
     let due = args.deadline.change();
@@ -843,6 +845,24 @@ async fn edit(
         (found.pr, format!("pull request #{this} was found"))
     };
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
+    // What the `PATCH` sent of the fields Gitea skips, with a success, for an author who may not
+    // write to the repository.
+    let asked = shared::Asked {
+        assignees: sent_assignees.as_deref().map(|sent| {
+            let flags = crate::cmd::issue::ops::assignee_flags(
+                !args.add_assignee.is_empty(),
+                !args.remove_assignee.is_empty(),
+            );
+            (sent, flags)
+        }),
+        // Not a clear (`0`): Gitea's `EditPullRequest` skips one for everybody, so its milestone
+        // still there says nothing about access.
+        milestone: sent_milestone
+            .filter(|id| *id != 0)
+            .map(|id| (id, crate::cmd::issue::ops::milestone_flag(id))),
+        labels: None,
+    };
+    asked.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
@@ -1545,6 +1565,46 @@ mod tests {
         let argv = ["pr", "edit", "7", "-R", "o/r", "--remove-reviewer", "bob"];
         testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
         assert_eq!(testing::calls(&fake, "DELETE", route).len(), 1);
+    }
+
+    /// Bug this prevents: `pr edit -m 1.0` by the pull request's author without write access
+    /// reported as done: Gitea answers the `PATCH` with a success having skipped the milestone.
+    #[test]
+    fn an_edit_whose_milestone_the_server_ignored_fails_naming_the_flag() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":4,"title":"1.0","state":"open"}]"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(201, pr),
+        ));
+        let argv = ["pr", "edit", "7", "-m", "1.0", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(failed[0].0, "apply -m/--milestone");
+        assert_eq!(
+            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7"),
+            serde_json::json!({"milestone": 4})
+        );
     }
 
     /// Bug this prevents: `pr edit --deadline` sent in the `PATCH` at 23:59:59 UTC+13, overdue

@@ -246,6 +246,18 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // with the commands that finish the job, after the issue itself is shown.
     let mut steps =
         FollowUps::new(format!("issue #{} was created", issue.number), cx.carried.clone());
+    // What the create asked of the fields Gitea skips, with a success, for somebody who may not
+    // write to the repository.
+    let asked = shared::Asked {
+        assignees: body
+            .assignees
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| (a, "-a/--assignee")),
+        milestone: body.milestone.map(|id| (id, "-m/--milestone")),
+        labels: body.labels.as_deref().map(|l| (l, "-l/--label")),
+    };
+    asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
     let mut issue = issue;
     if let Some(due) = draft.deadline {
         let n = issue.number;
@@ -980,6 +992,14 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
         (false, _) | (true, true) => format!("issue #{n} was updated"),
     };
     let mut steps = FollowUps::new(what, cx.carried.clone());
+    let asked = shared::Asked {
+        assignees: patch.assignees.as_deref().map(|sent| {
+            (sent, assignee_flags(!a.add_assignee.is_empty(), !a.remove_assignee.is_empty()))
+        }),
+        milestone: patch.milestone.map(|id| (id, milestone_flag(id))),
+        labels: None,
+    };
+    asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
         let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
@@ -992,6 +1012,20 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
         }
     }
     Ok((issue, notes, steps))
+}
+
+/// The assignee flags an edit was given, to name in [`shared::Asked`].
+pub(crate) fn assignee_flags(add: bool, remove: bool) -> &'static str {
+    match (add, remove) {
+        (true, true) => "--add-assignee/--remove-assignee",
+        (false, true) => "--remove-assignee",
+        (true, false) | (false, false) => "--add-assignee",
+    }
+}
+
+/// The milestone flag that sent milestone `id`, to name in [`shared::Asked`].
+pub(crate) fn milestone_flag(id: i64) -> &'static str {
+    if id == 0 { "--remove-milestone" } else { "-m/--milestone" }
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
@@ -2136,6 +2170,45 @@ mod tests {
         let (result, _) =
             testing::run_captured(&["issue", "edit", "1", "-R", "o/r"], fake, testing::checkout);
         assert!(result.unwrap_err().to_string().contains("--remove-deadline"));
+    }
+
+    /// Bug this prevents: an issue's author without write access told "Updated" when Gitea
+    /// answered the edit with a success having skipped the assignees. The answer is compared
+    /// with what was sent, and a field it does not carry fails the command, naming the flag; a
+    /// milestone cleared and answered as none is no such field.
+    #[test]
+    fn an_edit_whose_assignees_the_server_ignored_fails_naming_the_flag() {
+        let fake = writable();
+        let argv =
+            ["issue", "edit", "1", "--add-assignee", "alice", "--remove-milestone", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "apply --add-assignee");
+        assert!(failed[0].1.reason.contains("needs write access to the repository"), "{failed:?}");
+        assert!(out.contains("#1"), "the issue is still shown: {out}");
+    }
+
+    /// The same for a create: an author without write access gets the issue, without its
+    /// labels, and the command fails naming `-l/--label` once the issue is shown.
+    #[test]
+    fn a_create_whose_labels_the_server_ignored_fails_naming_the_flag() {
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+        ));
+        let argv = ["issue", "create", "--title", "t", "-b", "", "-l", "bug", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was created");
+        assert_eq!(failed[0].0, "apply -l/--label");
+        assert!(out.contains("#1"), "{out}");
     }
 
     /// Bug this prevents: the `--recover` retry printed without the `--login` and `--sudo` the

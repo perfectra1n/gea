@@ -503,6 +503,81 @@ pub async fn issue_target(
     Ok(issue)
 }
 
+/// What an issue's or pull request's create or `PATCH` asked of the fields Gitea sets only for
+/// somebody with write access, and the flags that asked: checked against what came back by
+/// [`Asked::ignored`].
+#[derive(Debug, Default)]
+pub struct Asked<'a> {
+    /// The whole assignee set sent, and its flags.
+    pub assignees: Option<(&'a [String], &'static str)>,
+    /// The milestone id sent (`0` for none), and its flags.
+    pub milestone: Option<(i64, &'static str)>,
+    /// The label ids sent, and their flags.
+    pub labels: Option<(&'a [i64], &'static str)>,
+}
+
+impl Asked<'_> {
+    /// The flags among these whose field the answer does not carry as sent.
+    ///
+    /// Gitea answers a create or an edit by an issue's own author who may not write to the
+    /// repository with a success, having skipped the assignees, the milestone and (on a create)
+    /// the labels without a word (`CreateIssue`, `EditIssue`, `EditPullRequest`). Comparing the
+    /// answer with the request is the only way to tell.
+    pub fn ignored(
+        &self,
+        assignees: &[gitea_model::User],
+        milestone: Option<&Milestone>,
+        labels: &[Label],
+    ) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if let Some((sent, flag)) = self.assignees {
+            let mut want: Vec<String> = sent.iter().map(|l| l.to_lowercase()).collect();
+            let mut got: Vec<String> = assignees.iter().map(|u| u.login.to_lowercase()).collect();
+            want.sort_unstable();
+            want.dedup();
+            got.sort_unstable();
+            got.dedup();
+            if want != got {
+                flags.push(flag);
+            }
+        }
+        if let Some((sent, flag)) = self.milestone
+            && milestone.map_or(0, |m| m.id.get()) != sent
+        {
+            flags.push(flag);
+        }
+        // None of them, not some: of two exclusive labels of one scope Gitea keeps one.
+        if let Some((sent, flag)) = self.labels
+            && !sent.is_empty()
+            && sent.iter().all(|id| labels.iter().all(|l| l.id.get() != *id))
+        {
+            flags.push(flag);
+        }
+        flags
+    }
+
+    /// Record in `steps` the flags the answer shows were ignored, if any.
+    pub fn check(
+        &self,
+        steps: &mut follow_ups::FollowUps,
+        assignees: &[gitea_model::User],
+        milestone: Option<&Milestone>,
+        labels: &[Label],
+    ) {
+        let flags = self.ignored(assignees, milestone, labels);
+        if flags.is_empty() {
+            return;
+        }
+        let flags = flags.join(", ");
+        steps.ignored(
+            format!("apply {flags}"),
+            &format!(
+                "the server ignored {flags}: setting them needs write access to the repository"
+            ),
+        );
+    }
+}
+
 /// Write `change`, an `--add-label`/`--remove-label` edit, to issue or pull request `index`
 /// through the label endpoints: `POST …/labels` for the added labels, then a `DELETE` for each
 /// removed one. Answers whether anything was written.
