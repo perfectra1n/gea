@@ -214,8 +214,8 @@ pub struct MilestonePatch {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<OpenClosed>,
-    /// The day as [`crate::args::DueDay::api_form`] writes it, which Gitea moves to the end of
-    /// that day in its own zone.
+    /// The day as [`crate::args::DueDay::on_the_day_form`] writes it, which Gitea 1.25 and later
+    /// move to the end of that day in their own zone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_on: Option<String>,
 }

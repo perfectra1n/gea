@@ -330,7 +330,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             state: a.state.filter(|s| existing.state != gitea_model::StateType::from(s.as_str())),
             due_on: due
                 .filter(|d| written.as_deref().is_none_or(|w| !d.is_due_on(w)))
-                .map(DueDay::api_form),
+                .map(DueDay::on_the_day_form),
             ..MilestonePatch::default()
         };
         if patch.is_empty() {
@@ -342,6 +342,16 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             return emit_said(cx, &existing, &said);
         }
         let milestone = shared::patch_milestone(cx, &existing, &patch).await?;
+        // A server that stores a due date as sent (before 1.25) answers with the one it had:
+        // that is no change, and saying "Updated" every time would never settle.
+        let only_due = patch.description.is_none() && patch.state.is_none();
+        if only_due && milestone.due_on == existing.due_on {
+            let said = format!(
+                "Milestone {} already exists, unchanged",
+                crate::output::table::defang_quoted_prose(&existing.title)
+            );
+            return emit_said(cx, &milestone, &said);
+        }
         return emit(cx, &milestone, "Updated");
     }
     let body = gitea_model::CreateMilestoneOption {
@@ -360,11 +370,15 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         ),
         cx.carried.clone(),
     );
-    if let Some(due) = due {
+    // Kept as sent by the create; moved to the end of its day in the server's zone only by a
+    // `PATCH` (1.25 and later). One already there needs none.
+    let stored = shared::due_on_as_written(&milestone);
+    if let Some(due) = due.filter(|d| stored.as_deref().is_none_or(|w| !d.is_due_on(w))) {
         let retry = steps
             .gea_with("milestone edit", &[&milestone.title])
             .flag_value("-d", &due.to_string());
-        let patch = MilestonePatch { due_on: Some(due.api_form()), ..MilestonePatch::default() };
+        let patch =
+            MilestonePatch { due_on: Some(due.on_the_day_form()), ..MilestonePatch::default() };
         match shared::patch_milestone(cx, &milestone, &patch).await {
             Ok(patched) => {
                 milestone = patched;
@@ -420,7 +434,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         ..MilestonePatch::default()
     };
     if let Some(due) = a.deadline {
-        patch.due_on = Some(due.api_form());
+        patch.due_on = Some(due.on_the_day_form());
     }
     if patch.is_empty() {
         return Err(support::usage(
@@ -1593,8 +1607,8 @@ mod output_contract {
             result.unwrap();
             assert_eq!(
                 t::body(&fake, "PATCH", "/api/v1/repos/o/r/milestones/9"),
-                serde_json::json!({"due_on": "2026-12-31T00:00:00Z"}),
-                "the day as written, not its UTC date"
+                serde_json::json!({"due_on": "2026-12-31T23:59:59+13:00"}),
+                "the day as written, at a time on it however the server stores it"
             );
             let (result, _) = t::run_captured(
                 &["milestone", "edit", "1.0", "-d", "2027-01-15", "-R", "o/r"],
@@ -1605,8 +1619,57 @@ mod output_contract {
             let edits = t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7");
             assert_eq!(
                 edits.last().map(|c| c.body_str()).as_deref(),
-                Some(r#"{"due_on":"2027-01-15T00:00:00Z"}"#)
+                Some(r#"{"due_on":"2027-01-15T23:59:59+13:00"}"#)
             );
+        }
+
+        /// Bug this prevents: on a server that stores a due date as sent (Gitea before 1.25), a
+        /// due date sent as midnight UTC overdue all its day, and `create --update-existing -d D`
+        /// saying "Updated" every time. What is sent is an instant on the day; a create answered
+        /// with the day's end already sends nothing more; and an update the server answers with
+        /// the due date it had is no change.
+        #[test]
+        fn a_due_date_settles_on_a_server_that_keeps_it_as_sent() {
+            // Answered at the day's end already: no `PATCH` after the create.
+            let created =
+                r#"{"id":9,"title":"2.0","state":"open","due_on":"2026-12-31T23:59:59Z"}"#;
+            let fake = Arc::new(t::on(
+                fake(),
+                "POST",
+                "/api/v1/repos/o/r/milestones",
+                Canned::json(201, created),
+            ));
+            let argv = ["milestone", "create", "2.0", "-d", "2026-12-31", "-R", "o/r"];
+            t::run_captured(&argv, fake.clone(), t::checkout).0.unwrap();
+            assert!(t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/9").is_empty());
+
+            // Stored as sent: the instant gea sends, which is not the day's end where it is.
+            let kept = r#"{"id":7,"title":"1.0","state":"open","due_on":"2026-12-31T10:59:59Z"}"#;
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/milestones",
+                t::one_page(&format!("[{kept}]")),
+            );
+            let fake = Arc::new(t::on(
+                fake,
+                "PATCH",
+                "/api/v1/repos/o/r/milestones/7",
+                Canned::json(200, kept),
+            ));
+            let argv = [
+                "milestone",
+                "create",
+                "1.0",
+                "-d",
+                "2026-12-31",
+                "--update-existing",
+                "-R",
+                "o/r",
+            ];
+            let (result, out) = t::run_captured(&argv, fake, t::checkout);
+            result.unwrap();
+            assert!(out.contains("unchanged"), "{out}");
         }
 
         /// Bug this prevents: `create --update-existing -d D` saying "unchanged" over a due date

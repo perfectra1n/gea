@@ -191,6 +191,14 @@ impl DueDay {
         format!("{}T00:00:00Z", self.day)
     }
 
+    /// [`DueDay::instant`] as a milestone's `PATCH` takes it, written at UTC+13: on this day
+    /// whatever the server does with it. Gitea 1.25 and later take its date as written and move it
+    /// to the end of that day in their zone; older ones store it as sent, an instant on the day
+    /// almost everywhere, where midnight UTC would be overdue the whole day.
+    pub fn on_the_day_form(self) -> String {
+        format!("{}T23:59:59+{:02}:00", self.day, Self::AT)
+    }
+
     /// Whether `written`, a due date as Gitea writes it (RFC 3339, in the server's own zone), is
     /// already this day as Gitea keeps one: 23:59:59 on it, in the offset written. Read in that
     /// one zone, so one instant is one day; any other time (an instant a create stored as sent,
