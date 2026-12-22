@@ -9,7 +9,10 @@
 //! went, since the connection never asks for more. The clock runs from the last piece the
 //! connection took, whatever the body's own source is doing: hyper says nothing of what it has
 //! flushed, so a source slower than the limit (a program writing to gea's standard input that
-//! pauses longer) is a stall too. The answer's body is timed from when each piece of it is asked
+//! pauses longer) is a stall too. The clock starts once the request is written (its body first
+//! taken, or, with none, its end asked for), so a wait for a connection to be free (an HTTP/2
+//! connection's streams all taken) is no stall either; a small body in memory is not watched,
+//! and its clock starts as it is handed to reqwest. The answer's body is timed from when each piece of it is asked
 //! for ([`body`]), so a slow reader of it (a pager) is no stall. Opening the connection is not
 //! counted either: until it is open nothing has been sent, and `connect_timeout` bounds it
 //! ([`watch_connects`]).
@@ -77,6 +80,58 @@ impl Clock {
         }
     }
 
+    /// The clock of a request about to be sent: not running until the request is written
+    /// ([`Clock::start`]) or a connection is opened for it.
+    fn fresh() -> Clock {
+        Clock(Arc::new(Mutex::new(State { since: None, sending: false, connecting: false })))
+    }
+
+    /// The request is being written, on a connection it has: the clock runs from now, unless it
+    /// already does.
+    fn start(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.since.is_none() {
+            (state.since, state.connecting) = (Some(Instant::now()), false);
+        }
+    }
+
+    /// Whether the request sent at `started` is still waiting for a connection, opened for it
+    /// or one to be free: no stall, until the connect limit.
+    fn waiting(state: &State, started: Instant) -> bool {
+        (state.connecting || state.since.is_none()) && started.elapsed() < CONNECT_LIMIT
+    }
+
+    /// When to look at the clock of a request sent at `started` again.
+    fn due(&self, started: Instant, limit: Duration) -> Instant {
+        let state = self.get();
+        match (Self::waiting(&state, started), state.since) {
+            (true, _) => (Instant::now() + limit).min(started + CONNECT_LIMIT),
+            (false, Some(since)) => since + limit,
+            (false, None) => Instant::now(),
+        }
+    }
+
+    /// The phase a request sent at `started` stalled in, once nothing has moved for `limit`;
+    /// one never written within the connect limit stalled getting a connection.
+    fn overdue(&self, started: Instant, limit: Duration) -> Option<Phase> {
+        let now = self.get();
+        if Self::waiting(&now, started) {
+            return None;
+        }
+        match now.since {
+            None => Some(Phase::Connect),
+            Some(since) if since.elapsed() >= limit => {
+                Some(if now.sending { Phase::Send } else { Phase::Headers })
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// The request has a body to send.
+    fn sending(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).sending = true;
+    }
+
     /// Whether `self` and `other` are one request's clock.
     fn same(&self, other: &Clock) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -94,49 +149,35 @@ pub(super) async fn execute(
     mut request: reqwest::Request,
     limit: Duration,
 ) -> Result<reqwest::Result<reqwest::Response>, Phase> {
-    let clock = Clock(Arc::new(Mutex::new(State {
-        since: Some(Instant::now()),
-        sending: false,
-        connecting: false,
-    })));
+    let clock = Clock::fresh();
     let left = request
         .headers()
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-    if let Some(body) = request.body_mut() {
-        // A small body in memory is sent in one step, and stays one reqwest can send again over a
-        // connection that turned out to be closed.
-        if body.as_bytes().is_none_or(|b| b.len() > PIECE) {
-            clock.set(Some(Instant::now()), true);
+    match request.body_mut() {
+        // A small body in memory is sent in one step, and stays one reqwest can send again over an
+        // HTTP/2 stream the server refused: so it is not watched, and its clock runs from now.
+        Some(body) if body.as_bytes().is_some_and(|b| b.len() <= PIECE) => clock.start(),
+        Some(body) => {
+            clock.sending();
             let inner = std::mem::take(body);
-            *body = reqwest::Body::wrap(Watched {
-                inner,
-                rest: Bytes::new(),
-                left,
-                clock: clock.clone(),
-            });
+            *body = reqwest::Body::wrap(Watched::of(Some(inner), left, &clock));
         }
+        // No body: an empty one, watched to learn when the request is written (hyper asks
+        // whether it has ended then), as a bodiless request is sent as before.
+        None => *request.body_mut() = Some(reqwest::Body::wrap(Watched::of(None, None, &clock))),
     }
     let started = Instant::now();
     // Polled in this task, so the connector sees the clock ([`watch_connects`]).
     let answer = WATCHING.scope(clock.clone(), client.execute(request));
     tokio::pin!(answer);
     loop {
-        let state = clock.get();
-        let since = state.since.unwrap_or_else(Instant::now);
-        let connecting = state.connecting && started.elapsed() < CONNECT_LIMIT;
-        let due = match connecting {
-            true => Instant::now() + limit,
-            false => since + limit,
-        };
         tokio::select! {
             biased;
             answer = &mut answer => return Ok(answer),
-            () = tokio::time::sleep_until(due) => {
-                let now = clock.get();
-                let connecting = now.connecting && started.elapsed() < CONNECT_LIMIT;
-                if !connecting && now.since.is_some_and(|since| since.elapsed() >= limit) {
-                    return Err(if now.sending { Phase::Send } else { Phase::Headers });
+            () = tokio::time::sleep_until(clock.due(started, limit)) => {
+                if let Some(phase) = clock.overdue(started, limit) {
+                    return Err(phase);
                 }
             }
         }
@@ -249,6 +290,14 @@ struct Watched {
     clock: Clock,
 }
 
+impl Watched {
+    /// `body` (none: an empty one), `left` bytes long when the request says so, telling `clock`.
+    fn of(body: Option<reqwest::Body>, left: Option<u64>, clock: &Clock) -> Watched {
+        let inner = body.unwrap_or_else(|| reqwest::Body::from(Bytes::new()));
+        Watched { inner, rest: Bytes::new(), left, clock: clock.clone() }
+    }
+}
+
 impl Body for Watched {
     type Data = Bytes;
     type Error = reqwest::Error;
@@ -285,6 +334,8 @@ impl Body for Watched {
     }
 
     fn is_end_stream(&self) -> bool {
+        // Asked once the request has a connection and is being written.
+        self.clock.start();
         self.rest.is_empty()
             && (self.inner.is_end_stream() || self.inner.size_hint().exact() == Some(0))
     }
@@ -378,6 +429,73 @@ mod tests {
             Ok(Err(e)) => assert!(e.is_connect() || e.is_timeout(), "{e:?}"),
             other => panic!("the connect's own failure, not a stall: {other:?}"),
         }
+    }
+
+    /// Bug this prevents: the time a request waits before it is written (an HTTP/2
+    /// connection's streams all taken, so it waits for one) counted as a stall of the server's,
+    /// and a write said to be maybe done when nothing of it had gone. The clock starts once the
+    /// request is written: its body first taken, or, with none, its end asked for.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waiting_to_be_written_is_no_stall() {
+        let limit = Duration::from_secs(3);
+        for body in [None, Some(reqwest::Body::wrap_stream(chunks(1, 10)))] {
+            let clock = Clock::fresh();
+            let started = Instant::now();
+            let watched = Watched::of(body, None, &clock);
+            tokio::time::advance(limit * 2).await;
+            assert_eq!(clock.overdue(started, limit), None, "waiting to be written");
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut watched = watched;
+            let _ = watched.is_end_stream();
+            let _ = Pin::new(&mut watched).poll_frame(&mut cx);
+            assert_eq!(clock.overdue(started, limit), None, "just written");
+            tokio::time::advance(limit).await;
+            assert!(clock.overdue(started, limit).is_some(), "written, then nothing");
+        }
+        // Never written: the wait for it is bounded as a connect is.
+        let clock = Clock::fresh();
+        let started = Instant::now();
+        tokio::time::advance(CONNECT_LIMIT + limit).await;
+        assert_eq!(clock.overdue(started, limit), Some(Phase::Connect));
+    }
+
+    /// A bodiless request is written as hyper asks whether its body has ended, so a server
+    /// silent after it is a stall waiting for the answer, noticed within the limit.
+    #[tokio::test]
+    async fn a_bodiless_request_is_timed_from_when_it_is_written() {
+        let port = silent(None).await;
+        let client = watch_connects(reqwest::Client::builder()).build().expect("client");
+        for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+            let request = client
+                .request(method, format!("http://127.0.0.1:{port}/x"))
+                .build()
+                .expect("request");
+            let limit = Duration::from_millis(300);
+            let got =
+                tokio::time::timeout(Duration::from_secs(3), execute(&client, request, limit))
+                    .await
+                    .expect("noticed within the limit, not the connect limit");
+            assert!(matches!(got, Err(Phase::Headers)), "{got:?}");
+        }
+        // And sent as before: no body, so neither a length nor chunks.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let head = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.expect("accept");
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let Ok(n @ 1..) = tcp.read(&mut buf).await else { break };
+                head.extend_from_slice(&buf[..n]);
+            }
+            let _ = tcp.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        });
+        let request = client.get(format!("http://127.0.0.1:{port}/x")).build().expect("request");
+        let answer = execute(&client, request, Duration::from_secs(5)).await;
+        assert!(matches!(answer, Ok(Ok(_))), "{answer:?}");
+        let head = head.await.expect("head");
+        assert!(!head.contains("content-length") && !head.contains("transfer-encoding"), "{head}");
     }
 
     fn clock_connecting() -> Clock {
