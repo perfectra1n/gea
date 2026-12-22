@@ -975,6 +975,16 @@ fn a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there() {
     let said = said_about_paths(&both, "127.0.0.1:9", &set, &["auth", "status"]);
     assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
 
+    // auth status for an instance on another address says nothing of this one.
+    let other = host_entry("127.0.0.2:9", "http://127.0.0.2:9", "other-token");
+    let three = [root.clone(), sub.clone(), other];
+    let said =
+        said_about_paths(&three, "127.0.0.1:9", &set, &["auth", "status", "--host", "127.0.0.2:9"]);
+    assert!(!said.contains("without the repository's path"), "{said}");
+    let said =
+        said_about_paths(&three, "127.0.0.1:9", &set, &["auth", "status", "--host", "127.0.0.1:9"]);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+
     // doctor, for the selected root: the fix is setup-git for the instance under the prefix.
     let said = said_about_paths(&both, "127.0.0.1:9", &set, &["doctor"]);
     assert!(said.contains(&format!("gea auth setup-git --host {base}/sub")), "{said}");
