@@ -316,7 +316,10 @@ async fn send(
         // Added to a draft, the draft keeps its commit: Gitea moves the whole draft to the
         // commit sent, which would hide from `submit` that it was written on an older head.
         if let Some(draft) = &draft {
-            if comments.is_empty() && body == draft.body {
+            // Untouched, as a saved editor or a file gives it back: trailing space aside.
+            let same_body = body.trim_end() == draft.body.trim_end();
+            let moves = named.as_deref().is_some_and(|named| named != draft.commit_id);
+            if comments.is_empty() && same_body && !moves {
                 return Err(usage(format!(
                     "nothing to add to pending review {} on #{}: no inline comment, and the body \
                      is the draft's own; nothing was sent",
@@ -324,10 +327,16 @@ async fn send(
                 )));
             }
             match &named {
-                Some(named) => confirm_moved_commit(draft, named, found, args.yes)?,
+                Some(named) => {
+                    confirm_moved_commit(draft, named, found, args.yes)?;
+                    if !comments.is_empty() {
+                        let seen = head_or_reported(head.as_deref(), found);
+                        confirm_moved_draft((draft.id, named), &seen, found, args.yes)?;
+                    }
+                }
                 None if !comments.is_empty() => {
                     let seen = head_or_reported(head.as_deref(), found);
-                    confirm_moved_draft(draft, &seen, found, args.yes)?;
+                    confirm_moved_draft((draft.id, &draft.commit_id), &seen, found, args.yes)?;
                 }
                 None => {}
             }
@@ -482,7 +491,21 @@ fn confirm_moved_commit(
 /// `None` when the ref is not there: a fork's `head.sha` is its branch, which can be ahead of
 /// it, so a review is then sent with no commit, and Gitea takes its own ref.
 pub(crate) async fn base_head(api: &Api, found: &common::Found) -> Result<Option<String>> {
-    let pulled = crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await?;
+    let pulled = match crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await
+    {
+        Ok(pulled) => pulled,
+        // A reviewer with access to pull requests but not to code may not read refs: as if
+        // there were none.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(e),
+    };
     Ok(pulled.filter(|sha| !sha.is_empty()))
 }
 
@@ -497,8 +520,7 @@ fn head_or_reported(head: Option<&str>, found: &common::Found) -> String {
 /// [`base_head`] read afresh: with no `refs/pull/N/head`, the pull request is read again rather
 /// than taken from `found`, which was read before whatever has happened since.
 pub(crate) async fn base_head_now(api: &Api, found: &common::Found) -> Result<Option<String>> {
-    let pulled = crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await?;
-    if let Some(sha) = pulled.filter(|sha| !sha.is_empty()) {
+    if let Some(sha) = base_head(api, found).await? {
         return Ok(Some(sha));
     }
     let (o, n) = (&found.slug.owner, &found.slug.name);
@@ -506,29 +528,25 @@ pub(crate) async fn base_head_now(api: &Api, found: &common::Found) -> Result<Op
     Ok(pr.head.map(|h| h.sha).filter(|sha| !sha.is_empty()))
 }
 
-/// Confirm new inline comments on a draft written on another commit than `head`: Gitea places
-/// them on `head`'s lines (28.4's `createCodeComment` diffs against the pull ref), while the
-/// draft, and so `submit`'s check, stays on the commit it was written on.
+/// Confirm new inline comments on pending review `id`, which stays on (or moves to) `pinned`,
+/// when that is another commit than `head`: Gitea places them on `head`'s lines (28.4's
+/// `createCodeComment` diffs against the pull ref), while the draft, and so `submit`'s check, is
+/// on `pinned`.
 fn confirm_moved_draft(
-    draft: &PullReview,
+    (id, pinned): (ReviewId, &str),
     head: &str,
     found: &common::Found,
     yes: YesArg,
 ) -> Result<()> {
-    let was = draft.commit_id.as_str();
-    if was.is_empty() || head.is_empty() || was == head {
+    if pinned.is_empty() || head.is_empty() || pinned == head {
         return Ok(());
     }
     let short = |sha: &str| sha.chars().take(7).collect::<String>();
+    let (pinned, head) = (short(pinned), short(head));
     let question = format!(
-        "Pending review {} was written on {}, but #{}'s head is now {}: the new comments are \
-         placed on {}'s lines, and the draft stays on {}. Add them anyway?",
-        draft.id,
-        short(was),
-        found.pr.number,
-        short(head),
-        short(head),
-        short(was)
+        "Pending review {id} is on {pinned}, but #{}'s head is now {head}: the new comments are \
+         placed on {head}'s lines, and the draft stays on {pinned}. Add them anyway?",
+        found.pr.number
     );
     interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
@@ -695,10 +713,14 @@ fn body(
     let blank = |text: &str| text.trim().is_empty();
     let (body, typed) = match read {
         Some(text) if blank(&text) && keep.guard && flagged => {
-            return Err(usage(
+            return Err(usage(if keep.body.is_empty() {
+                // No draft known to be mine: none whose body leaving -b out would keep.
+                "the review body is empty, and it would replace the body of your pending review, \
+                 if one in view is yours; give one with words"
+            } else {
                 "the review body is empty, and it would replace your pending review's; give one \
-                 with words, or leave -b/-F out to keep the draft's",
-            ));
+                 with words, or leave -b/-F out to keep the draft's"
+            }));
         }
         Some(text) if blank(&text) && flagged && needs_body => {
             return Err(usage(
@@ -809,7 +831,12 @@ async fn comments_on_diff(
     let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
     let edited = editor.edit(&seed, Ext::Diff)?;
     match diff_review::parse(&diff, &seed, &edited) {
-        Ok(comments) => Ok(Edited { comments, text: edited, commit }),
+        // Pinned to the head the diff was checked against: the pull ref, or, with none readable,
+        // the head the pull request reports. A diff-based review is never sent unpinned.
+        Ok(comments) => {
+            let commit = commit.or_else(|| Some(was.to_owned()).filter(|sha| !sha.is_empty()));
+            Ok(Edited { comments, text: edited, commit })
+        }
         Err(refused) => {
             let kept = match keep(&edited) {
                 Some(path) => format!("; your comments are saved in {}", path.display()),
@@ -1417,6 +1444,92 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
+    /// `git/refs/pull/42/head`, and that stopped the review. It is taken as no ref.
+    #[test]
+    fn a_pull_ref_the_token_may_not_read_is_no_ref() {
+        let me = Canned::json(200, r#"{"login":"me"}"#);
+        let denied = Canned::json(
+            403,
+            r#"{"message":"token does not have at least one of required scope(s): [read:repository]"}"#,
+        );
+        let fake = fake_ref("[]", me, denied);
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert!(
+            sent(&fake).get("commit_id").is_none_or(serde_json::Value::is_null),
+            "{}",
+            sent(&fake)
+        );
+    }
+
+    /// Bug this prevents: `--pending --commit SHA --line …` on a draft of SHA put the comments on
+    /// the head's lines while the draft stayed on SHA, without a word, when the head had moved.
+    #[test]
+    fn comments_on_a_named_commit_other_than_the_head_are_confirmed() {
+        let draft = r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"abc1234000000000000000000000000000000000","user":{"login":"me"}}]"#;
+        let fake = fake_with(draft);
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--commit",
+            "abc1234",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("--yes"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: `--pending --commit SHA` alone, to move a draft, refused as adding
+    /// nothing. It moves the draft, once confirmed.
+    #[test]
+    fn a_pending_review_that_only_moves_the_draft_is_sent() {
+        let old =
+            r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"0ld","user":{"login":"me"}}]"#;
+        let fake = fake_with(old);
+        let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "--commit", "abc1234", "--yes"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
+        assert_eq!(sent(&fake)["body"], "b");
+    }
+
+    /// Bug this prevents: the draft's body given back with a trailing newline (an editor saved
+    /// untouched, a file) counted as a change, and an empty write was sent.
+    #[test]
+    fn a_body_differing_only_in_trailing_space_adds_nothing() {
+        let mine = r#"[{"id":7,"state":"PENDING","body":"half-written","comments_count":2,"user":{"login":"me"}}]"#;
+        let fake = fake_with(mine);
+        let argv =
+            ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "half-written\n", "--no-input"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("nothing to add"), "{e}");
+    }
+
+    /// Bug this prevents: without a login, `-b ''` refused with advice to leave `-b` out to keep
+    /// the draft's body, which is not kept then.
+    #[test]
+    fn with_no_login_an_empty_body_refusal_does_not_offer_the_drafts() {
+        let theirs = r#"[{"id":7,"state":"PENDING","body":"theirs","comments_count":1,"user":{"login":"someone"}}]"#;
+        let fake = fake_as(theirs, no_read_user());
+        let argv =
+            ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "", "--line", "README.md:1=x"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(!e.to_string().contains("leave"), "{e}");
+    }
+
     /// Bug this prevents: with `refs/pull/42/head` unreadable, the review was pinned to the
     /// pull request's `head.sha`, which for a fork is its branch and can be ahead of what the
     /// base repository has. No commit is sent then; Gitea takes its own pull ref.
@@ -1962,6 +2075,20 @@ mod tests {
             comments_on_diff(&api, &at, &Interact::for_test("false"), |_| None).await.unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("bbbbbbb"), "{e}");
+    }
+
+    /// Bug this prevents: with no pull ref, an editor review was sent with no commit, so a push
+    /// after the diff was shown moved its comments. It is pinned to the head the diff was
+    /// checked against, the one the pull request reports.
+    #[tokio::test]
+    async fn with_no_pull_ref_an_editor_review_is_pinned_to_the_reported_head() {
+        let sha = "a".repeat(40);
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: sha.clone(), ..Default::default() });
+        let editor = Interact::for_test(NIT_EDITOR);
+        let edited =
+            comments_on_diff(&diff_api_moving("", ""), &at, &editor, |_| None).await.unwrap();
+        assert_eq!(edited.commit.as_deref(), Some(sha.as_str()));
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
