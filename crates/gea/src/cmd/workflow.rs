@@ -506,7 +506,10 @@ async fn follow(
         Waited::Finished(run) => return run::exit_status(true, here, &run, &[]),
         Waited::TimedOut => return Err(pending(&ticker)),
     };
-    let term = *rt.term();
+    // The log is drawn for where it goes (`--output /dev/tty` is a terminal even with stdout
+    // piped), as `run watch` draws it; the progress notes follow the console.
+    let term = *emit.term();
+    let console = *rt.term();
     let tail = Tail {
         api,
         here,
@@ -521,7 +524,7 @@ async fn follow(
         &jobs,
         &mut ticker,
         &mut |text| emit.text(&for_terminal(&term, text)),
-        &|line| support::note(&term, line),
+        &|line| support::note(&console, line),
     )
     .await?;
     if followed == Followed::TimedOut {

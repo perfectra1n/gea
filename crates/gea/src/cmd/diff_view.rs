@@ -566,7 +566,11 @@ pub fn for_output<'a>(
             filtered(&Term { color: false, tty: false, ..*term })
         }
         (DiffKind::Diff, Dest::Pipe) => filtered(&Term { tty: false, ..*term }),
-        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal) => filtered(term),
+        // A terminal, drawn for as one: `term` is the console, which may be a pipe when the
+        // terminal is `--output`'s (`--output /dev/tty | …`).
+        (DiffKind::Patch | DiffKind::Diff, Dest::Terminal) => {
+            filtered(&Term { tty: true, ..*term })
+        }
     }
 }
 
@@ -762,6 +766,21 @@ mod tests {
         let piped = String::from_utf8(piped.into_owned()).expect("shown text is UTF-8");
         assert!(!piped.contains('\x1b') && !piped.contains('\x07'), "{piped:?}");
         assert!(piped.contains("^[") && piped.contains("owned"), "{piped:?}");
+    }
+
+    /// **Security.** Bug this prevents: `gea pr diff 5 --output /dev/tty | …` (stdout piped,
+    /// `--output` a terminal) drawing the diff for the piped console, which keeps a lone `\r`,
+    /// so a contributor's carriage return overwrote a line on the terminal it reached. A
+    /// terminal destination is drawn for as one, whatever the console is.
+    #[test]
+    fn a_terminal_output_is_drawn_for_as_a_terminal() {
+        let how = DiffFilterArgs::default();
+        for kind in [DiffKind::Diff, DiffKind::Patch] {
+            let out =
+                for_output(b"+fake\rreal\n", &how, &Term::piped(), kind, Dest::Terminal, false);
+            let out = String::from_utf8(out.into_owned()).unwrap();
+            assert!(out.contains("^M") && !out.contains('\r'), "{out:?}");
+        }
     }
 
     /// Bug this prevents: colour forced into a pipe (`--color always`, `CLICOLOR_FORCE=1`)
