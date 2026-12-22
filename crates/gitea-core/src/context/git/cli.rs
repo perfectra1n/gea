@@ -352,7 +352,8 @@ impl GitCtx for GitCli {
                 // simply does not exist. Inherited output goes straight to the user, so it
                 // stays in the user's own language; see the other arm.
                 cmd.env("LC_ALL", "C");
-                let out = output_within(cmd, self.time_limit).map_err(spawn_error)?;
+                let out =
+                    output_within(cmd, self.time_limit).map_err(|e| stopped_error(argv, e))?;
                 Ok(self.with_redirect_hint(
                     argv,
                     GitIo::Capture,
@@ -582,6 +583,19 @@ fn output_within(
 /// the pipes is read at once, unless something git started holds them open.
 const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// A git that ran past its time limit and was stopped ([`output_within`]): a git failure naming
+/// the command, rather than git not starting.
+fn stopped_error(argv: &[OsString], e: std::io::Error) -> Error {
+    if e.kind() != std::io::ErrorKind::TimedOut {
+        return spawn_error(e);
+    }
+    Error::new(ErrorKind::GitFailed {
+        command: format!("git {}", super::scrub::argv(argv)),
+        stderr: e.to_string(),
+        status: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +629,24 @@ mod tests {
         let started = std::time::Instant::now();
         let _ = output_within(cmd, Some(std::time::Duration::from_millis(500)));
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    /// Bug this prevents: a git stopped at its time limit reported as git not starting (an I/O
+    /// error), with nothing to say which command or why. It is a git failure that names the
+    /// command and says it was stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_git_is_a_git_failure_naming_the_command() {
+        let git = GitCli::new().with_time_limit(std::time::Duration::from_millis(200));
+        let argv: Vec<OsString> =
+            ["-c", "alias.slow=!sleep 5", "slow"].iter().map(OsString::from).collect();
+        let e = git.exec(&argv, GitIo::Capture).expect_err("stopped");
+        let ErrorKind::GitFailed { command, stderr, status } = e.kind() else {
+            panic!("{e:?}");
+        };
+        assert!(command.contains("slow"), "{command}");
+        assert!(stderr.contains("stopped"), "{stderr}");
+        assert_eq!(*status, None);
     }
 
     /// Bug this prevents: a git that exited 0 with its output in hand reported as timed out,
