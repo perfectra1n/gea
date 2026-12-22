@@ -303,14 +303,24 @@ impl WebClient {
         ];
         let Ok(base) = url::Url::parse(&format!("{}/", self.web_base)) else { return false };
         let Ok(to) = base.join(location) else { return false };
-        if !self.holds(location) {
-            return false;
-        }
-        let below = to.path().strip_prefix(base.path()).unwrap_or_default();
-        let below = below.trim_end_matches('/');
-        DETOURS
-            .iter()
-            .any(|d| below == *d || below.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+        let is_detour = |below: &str| {
+            let below = below.trim_start_matches('/').trim_end_matches('/');
+            DETOURS
+                .iter()
+                .any(|d| below == *d || below.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+        };
+        // Under the web root, or, behind a proxy that strips its path, under the origin's.
+        (self.holds(location) && is_detour(to.path().strip_prefix(base.path()).unwrap_or_default()))
+            || (self.same_origin(location) && is_detour(to.path()))
+    }
+
+    /// Whether `location`, a redirect's target, is on this instance's origin (scheme, host and
+    /// port), wherever its path is: under the web root, or, behind a proxy that strips the web
+    /// root's path, outside it.
+    pub fn same_origin(&self, location: &str) -> bool {
+        let Ok(base) = url::Url::parse(&format!("{}/", self.web_base)) else { return false };
+        let Ok(to) = base.join(location) else { return false };
+        !location.is_empty() && to.origin() == base.origin()
     }
 
     /// Resolve an instance-relative path against the web root.

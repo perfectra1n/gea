@@ -524,14 +524,23 @@ fn classify(
                 body_excerpt: format!("{path}: Gitea refused it: {said}"),
             }));
         }
-        if write
+        let done = write
             && matches!(resp.status.as_u16(), 302 | 303)
-            && client.holds(location)
-            && !client.is_account_detour(location)
-        {
+            && !client.is_account_detour(location);
+        if done && client.holds(location) {
             return Ok(Some(format!(
                 "note: {} {path}: done; the server pointed to {shown}, which gea web does not \
                  follow",
+                resp.status
+            )));
+        }
+        // On the instance's origin, outside its web root: Gitea behind a proxy that strips the
+        // root's path points there after a write it took. Done, and said where it pointed.
+        if done && client.same_origin(location) {
+            return Ok(Some(format!(
+                "note: {} {path}: done, most likely; the server pointed to {shown}, outside the \
+                 instance's web root (a proxy in front that strips its path?), which gea web \
+                 does not follow: check it there",
                 resp.status
             )));
         }
@@ -807,10 +816,17 @@ mod tests {
             let note = ok(status, Some(location), &post).unwrap().expect("said");
             assert!(note.contains(location), "{note}");
         }
+        // A proxy that strips the sub-path in front of Gitea: Gitea's own "done, see there"
+        // points outside the saved web root, on the same origin. Done, and said where.
+        for location in ["/o/r/projects/3", "https://h.example/o/r"] {
+            let note = ok(303, Some(location), &post).unwrap().expect("said");
+            assert!(note.contains("outside") && note.contains(location), "{note}");
+        }
         for (status, location, method) in [
             (303, Some("/gitea/o/r/projects"), &get),
             (307, Some("/gitea/o/r/projects"), &post),
-            (303, Some("/other-app/x"), &post),
+            // Where Gitea sends a write it did not act on, behind a proxy that strips the path.
+            (303, Some("/user/login?redirect_to=%2Fo%2Fr"), &post),
             (303, Some("https://evil.example/x?token=s3cret"), &post),
             (302, None, &post),
             (301, Some("/gitea/new/r/projects"), &get),
