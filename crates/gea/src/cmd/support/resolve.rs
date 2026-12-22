@@ -655,7 +655,11 @@ pub fn in_checkout_of(
     repo: &gitea_core::context::RepoContext,
     instead: &str,
 ) -> Result<()> {
-    if crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &rt.remote_targets(), repo)? {
+    // Git that cannot be run is no checkout, refused below with what to pass instead.
+    let here =
+        crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &rt.remote_targets(), repo)
+            .unwrap_or(false);
+    if here {
         return Ok(());
     }
     Err(usage(format!(

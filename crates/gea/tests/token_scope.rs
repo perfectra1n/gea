@@ -1059,3 +1059,23 @@ fn reading_or_removing_a_setting_never_moves_a_host_to_https() {
         assert!(saved.contains(&format!("url = \"{base}\"")), "{args:?}: {saved}");
     }
 }
+
+/// Bug this prevents: `workflow run FILE -R host/o/r` failing where no git can be run, because
+/// asking whether this is a checkout of o/r spawned git: no git is no checkout, and the
+/// default branch is the ref, as it was.
+#[test]
+fn a_workflow_runs_on_the_default_branch_with_no_git_to_ask() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let no_git = tmp();
+    let out = cmd(dir.path())
+        .env("PATH", no_git.path())
+        .args(["workflow", "run", "ci.yml", "--no-retry", "-R", &format!("{name}/o/r")])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.to_ascii_lowercase().contains("git"), "{said}");
+    assert!(heads(&seen).iter().any(|h| h.starts_with("GET /api/v1/repos/o/r ")), "{said}");
+}
