@@ -1622,12 +1622,16 @@ mod tests {
             "ada:p@ss@forge.test/o/r",
             "ada:s3cret@forge.test:3000/o/r",
             "ada:s3cret@10.0.0.1/o/r",
+            "git+ssh://forge.test/o/r",
+            "//forge.test/o/r/ci.yml",
         ] {
             let e = workflow_arg(raw).unwrap_err().to_string();
             let shown = !e.contains("s3cret") && !e.contains("p@ss");
             assert!(e.contains("not a workflow") && shown, "{e}");
         }
         for ok in [
+            // A workflow's name may mention a URL; only a value that is one is refused.
+            "Mirror to https://github.com/acme/x",
             "deploy@prod.yml",
             ".gitea/workflows/ci.yml",
             "CI: lint",

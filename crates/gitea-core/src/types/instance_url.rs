@@ -16,13 +16,22 @@ use crate::http::redact;
 use crate::types::RepoSlug;
 use crate::types::TypedUrl;
 
-/// Whether `raw` is written as a URL: it has a scheme (`https://…`) or is scheme-relative
-/// (`//host/…`), whitespace around it aside. Such a value is never a branch, a name or an id
+/// Whether `raw` is written as a URL: it starts with a scheme (`https://…`) or is
+/// scheme-relative (`//host/…`), whitespace around it aside. Text that only mentions a URL
+/// further in (`Mirror to https://…`) is not. Such a value is never a branch, a name or an id
 /// (git refuses `:` and `//` in a ref name), so it is read as a URL, and its credentials are
 /// masked wherever it is kept or quoted.
 pub fn written_as_url(raw: &str) -> bool {
     let raw = raw.trim();
-    raw.contains("://") || raw.starts_with("//")
+    if raw.starts_with("//") {
+        return true;
+    }
+    // A scheme (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) and its `://`, from
+    // the start: free text that mentions a URL further in is not one.
+    raw.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
 }
 
 /// Whether `raw` surely is `USER:PASS@HOST…` with no scheme: the one test a refusal may rest
@@ -51,6 +60,13 @@ pub fn carries_credentials(raw: &str) -> bool {
     // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
     // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
     let (authority, path) = rest.split_once('/').map_or((rest, false), |(a, _)| (a, true));
+    real_host(authority, path)
+}
+
+/// Whether `authority` is surely a host, with `path` after it or not: a dotted name ending in an
+/// alphabetic top-level domain or an IPv4 address, with a path after it; or a name, address or
+/// `[…]` IPv6 address with a `:PORT`, a bracketed one with a path too.
+fn real_host(authority: &str, path: bool) -> bool {
     if let Some(v6) = authority.strip_prefix('[') {
         return v6.split_once(']').is_some_and(|(inside, after)| {
             let port = after.strip_prefix(':').is_some_and(digits);
@@ -80,11 +96,16 @@ pub fn carries_credentials(raw: &str) -> bool {
 /// one segment after its `@`, is still a branch.
 pub fn credentials_before_a_repository(raw: &str) -> bool {
     let raw = raw.trim();
-    // Every `@` with a `:` before it, the password's own `/`s and `@`s allowed.
+    // Every `@` with a `:` before it, the password's own `@`s allowed.
     raw.match_indices('@').map(|(i, _)| i).filter(|&i| raw[..i].contains(':')).any(|i| {
         let after = &raw[i + 1..];
         let Some((authority, path)) = after.split_once('/') else { return false };
-        host(authority, true) && path.split('/').filter(|s| !s.is_empty()).count() >= 2
+        // A userinfo with a `/` in it is a path's as often as a password's
+        // (`alice:deps/@types/node/v20`): only a real host after it makes it an address
+        // (`ada:pa/ss@forge.test/o/r`).
+        let slashed = raw[..i].split_once(':').is_some_and(|(_, password)| password.contains('/'));
+        let host_ok = if slashed { real_host(authority, true) } else { host(authority, true) };
+        host_ok && path.split('/').filter(|s| !s.is_empty()).count() >= 2
     })
 }
 
@@ -373,6 +394,24 @@ pub fn refuse_plain_http(typed: &str, named: &str, web_base: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: free text that mentions a URL (a workflow named `Mirror to
+    /// https://github.com/acme/x`) read as one. Only a value that starts with a scheme's `://`, or
+    /// with `//`, is written as a URL.
+    #[test]
+    fn a_value_is_written_as_a_url_only_from_its_start() {
+        for url in ["https://h/o/r", "git+ssh://h/o/r", "//h/o/r", "  HTTP://h", "a1.b-c+d://x"] {
+            assert!(written_as_url(url), "{url:?}");
+        }
+        for text in
+            ["Mirror to https://github.com/acme/x", "1http://x", "://x", "/o/r/pulls/1", "a b://x"]
+        {
+            assert!(!written_as_url(text), "{text:?}");
+        }
+        // A userinfo holds no `/`: an `@` after one is a path's.
+        assert!(!credentials_before_a_repository("alice:deps/@types/node/v20"));
+        assert!(credentials_before_a_repository("ada:s3cret@gitea/o/r"));
+    }
 
     /// The strict test a refusal may rest on: only what is surely `USER:PASS@HOST…`.
     #[test]

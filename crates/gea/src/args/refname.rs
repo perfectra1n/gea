@@ -181,6 +181,7 @@ mod tests {
             "x@y",
             "feature/x",
             "alice:deps@v2/bump",
+            "alice:deps/@types/node/v20",
             "alice:bump@1.2.3.4",
             "alice:update@package.json",
             "notify:team@example.com",
