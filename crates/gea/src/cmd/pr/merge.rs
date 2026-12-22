@@ -1407,6 +1407,47 @@ mod tests {
         );
     }
 
+    /// The same with real git, as `pr merge -d` meets it: on `topic`, pushed and then given a
+    /// commit of its own. The branch and the commit stay, and nothing is switched; once the
+    /// commit is the head's too, the branch goes and the checkout moves to the base.
+    #[test]
+    fn a_checked_out_branch_with_an_unpushed_commit_survives_merge_d_with_real_git() {
+        use gitea_core::context::git::{GitCli, GitCtx};
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path();
+        let sh = |args: &[&str]| -> String {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&["checkout", "-q", "-b", "topic"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "pushed"]);
+        let pushed = sh(&["rev-parse", "HEAD"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "not pushed"]);
+        let mine = sh(&["rev-parse", "HEAD"]);
+        let mut found = merged_pr();
+        found.pr.head.as_mut().unwrap().sha = pushed;
+        let git = GitCli::in_dir(root);
+        prune_local(&git, &testing::term(), &found, Some("origin"));
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("topic"), "not switched");
+        assert_eq!(git.ref_id("refs/heads/topic").unwrap(), Some(mine.clone()), "kept");
+
+        found.pr.head.as_mut().unwrap().sha = mine;
+        prune_local(&git, &testing::term(), &found, Some("origin"));
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("main"));
+        assert_eq!(git.ref_id("refs/heads/topic").unwrap(), None, "everything on it is the head's");
+    }
+
     /// Bug this prevents: a head commit this clone never fetched read as "the branch has unpushed
     /// commits". It is fetched as the pull ref first; when it still cannot be had, the branch is
     /// kept without deleting anything, and the warning says the check could not be made.
