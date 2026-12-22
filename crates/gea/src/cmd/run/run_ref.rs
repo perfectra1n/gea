@@ -172,6 +172,18 @@ fn positive(s: &str) -> Option<i64> {
 /// as an Actions run, and `gea pr checks` never pointed at `gea ci`. Anything after the
 /// recognised segments is ignored rather than refused, so a link copied from a deeper page still
 /// names its run.
+pub(crate) fn parse_run_url(raw: &str) -> Option<InstanceUrl<RunPage>> {
+    InstanceUrl::parse(raw, &["actions/runs"], |rest| {
+        let mut segs = rest.split('/').filter(|s| !s.is_empty());
+        let run = RunId::new(positive(segs.next()?)?);
+        let job = match segs.next() {
+            Some("jobs") => Some(JobId::new(positive(segs.next()?)?)),
+            _ => None,
+        };
+        Some(RunPage { run, job })
+    })
+}
+
 /// What `url` names, provided it is a run of `here`'s repository on `here`'s instance; see
 /// [`RunRef::url_page`].
 pub(crate) fn page_in(url: &InstanceUrl<RunPage>, here: &RepoContext) -> Result<RunPage> {
@@ -184,18 +196,6 @@ pub(crate) fn page_in(url: &InstanceUrl<RunPage>, here: &RepoContext) -> Result<
         )));
     }
     Ok(page)
-}
-
-pub(crate) fn parse_run_url(raw: &str) -> Option<InstanceUrl<RunPage>> {
-    InstanceUrl::parse(raw, &["actions/runs"], |rest| {
-        let mut segs = rest.split('/').filter(|s| !s.is_empty());
-        let run = RunId::new(positive(segs.next()?)?);
-        let job = match segs.next() {
-            Some("jobs") => Some(JobId::new(positive(segs.next()?)?)),
-            _ => None,
-        };
-        Some(RunPage { run, job })
-    })
 }
 
 /// Whether a bare number that is not a run id may be retried as a run number. See the module

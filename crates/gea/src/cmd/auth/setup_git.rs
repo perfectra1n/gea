@@ -388,7 +388,6 @@ fn local_checkout() -> Result<PathBuf> {
     }
 }
 
-/// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings.
 /// The addresses git must send a repository's path for when it asks about `entry`
 /// (`credential.<url>.useHttpPath`), so the helper can tell `entry` from another saved instance
 /// on the same host and port.
@@ -414,6 +413,8 @@ fn needing_the_path(saved: &[HostEntry], entry: &HostEntry) -> Vec<String> {
     urls
 }
 
+/// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings;
+/// `paths` are the addresses git must send the path for ([`needing_the_path`]).
 fn plan(entry: &HostEntry, helper: &str, mode: HelperMode, paths: &[String]) -> Vec<Step> {
     let url = entry.url.trim_end_matches('/');
     let section = format!("credential.{url}.helper");

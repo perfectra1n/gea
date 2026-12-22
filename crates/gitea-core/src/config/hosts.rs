@@ -2453,12 +2453,6 @@ mod tests {
         assert!(h.active().unwrap().is_some());
     }
 
-    /// Bug this prevents: logging out one of two names saved for the one instance, while it was
-    /// active, making whichever host came first in the file active, rather than the other name
-    /// for the instance that was in use.
-    /// Bug this prevents: `credential_store = "env"`, which an earlier version recorded after one
-    /// run whose token came from the environment, hiding the stored credentials for good. Such
-    /// an entry is ignored when the file is read, and the environment is never recorded.
     /// Bug this prevents: a `user:password@` in a saved address printed wherever gea prints
     /// the address. It is dropped when the file is read.
     #[test]
@@ -2477,6 +2471,9 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `credential_store = "env"`, which an earlier version recorded after one
+    /// run whose token came from the environment, hiding the stored credentials for good. Such
+    /// an entry is ignored when the file is read, and the environment is never recorded.
     #[test]
     fn the_environment_is_never_a_hosts_recorded_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -2497,6 +2494,9 @@ mod tests {
         assert_eq!(hosts.cached_store(&key), Some(CredentialStore::File));
     }
 
+    /// Bug this prevents: logging out one of two names saved for the one instance, while it was
+    /// active, making whichever host came first in the file active, rather than the other name
+    /// for the instance that was in use.
     #[test]
     fn removing_the_active_host_keeps_active_on_the_same_instance() {
         let dir = tempfile::tempdir().unwrap();
