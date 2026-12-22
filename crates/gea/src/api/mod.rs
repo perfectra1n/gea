@@ -619,12 +619,16 @@ async fn branch_for(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Resul
                     literal => literal.to_owned(),
                 })
             };
-            let named = RepoContext {
-                host: rt.host().clone(),
-                login: None,
-                slug: RepoSlug::new(fill(owner, |s| &s.owner)?, fill(name, |s| &s.name)?),
-                source: RepoSource::Url,
-            };
+            let slug = RepoSlug::new(fill(owner, |s| &s.owner)?, fill(name, |s| &s.name)?);
+            // The repository this checkout resolves to, spelled out, is that one, with how it
+            // was resolved (a fork's `set-default` pin included); any other is only named.
+            if let Ok(here) = rt.repo(globals)
+                && here.slug.same_repo(&slug)
+            {
+                return support::resolve::current_branch_of(rt, here, instead).await;
+            }
+            let named =
+                RepoContext { host: rt.host().clone(), login: None, slug, source: RepoSource::Url };
             support::resolve::current_branch_of(rt, &named, instead).await
         }
         None if endpoint.contains("{owner}") || endpoint.contains("{repo}") => {
@@ -880,6 +884,40 @@ mod tests {
                 calls.iter().any(|c| c.path.ends_with("/repos/o/r/branches/feature")),
                 "{calls:?}"
             );
+        }
+    }
+
+    /// Bug this prevents: `gea api 'repos/o/r/branches/{branch}'` in a fork pinned to o/r with
+    /// `set-default` refused as "not a checkout of o/r", though `repos/{owner}/{repo}/…` there
+    /// filled the branch: the path spelling out the pinned repository is that pin's.
+    #[test]
+    fn a_path_naming_the_pinned_repository_is_the_pins() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        use std::sync::Arc;
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let me_r = r#"{"name":"r","owner":{"login":"me"},"fork":true,
+            "parent":{"name":"r","owner":{"login":"o"}}}"#;
+        for endpoint in ["repos/o/r/branches/{branch}", "repos/{owner}/{repo}/branches/{branch}"] {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/me/r",
+                Canned::json(200, me_r),
+            );
+            let fake = Arc::new(testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/branches/feature",
+                Canned::json(200, "{}"),
+            ));
+            testing::run_argv(&["api", endpoint], fake.clone(), fork)
+                .unwrap_or_else(|e| panic!("{endpoint}: {e}"));
         }
     }
 
