@@ -934,13 +934,17 @@ pub fn percent_decoded(s: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Whether the userinfo `span` of `value` is an ssh login name, left alone: under an ssh scheme,
+/// Whether the userinfo `span` of `value` is a login name, left alone: under an ssh scheme,
 /// the user part is a login (`git`) and never a credential, and hiding it would make a remote
-/// unrecognisable. Only a plain name is one; anything a password could hold is masked.
+/// unrecognisable. Only a plain name is one; anything a password could hold is masked. Under
+/// http or https, `git` alone is one too, as a forge's clone address often has it; any other
+/// user there may be a token.
 fn is_ssh_login(value: &str, span: &Range<usize>) -> bool {
     let lower = value[..span.start].to_ascii_lowercase();
+    let user = &value[span.clone()];
     let ssh = ["ssh://", "git+ssh://", "ssh+git://"].contains(&lower.as_str());
-    ssh && !value[span.clone()].contains([':', '@', '/', '?', '#'])
+    let web = ["http://", "https://"].contains(&lower.as_str());
+    (ssh && !user.contains([':', '@', '/', '?', '#'])) || (web && user == "git")
 }
 
 /// Last-resort scrub of free text that may embed a known secret.
@@ -1774,6 +1778,12 @@ mod tests {
         // An ssh login name is not a credential, and hiding it would hide the remote.
         assert_eq!(url("ssh://git@git.example.org/o/r.git"), "ssh://git@git.example.org/o/r.git");
         assert_eq!(url("ssh://git:pw@h/o/r.git"), "ssh://<redacted>@h/o/r.git");
+        // Nor is `git`'s login alone in an https URL, as a forge's clone address often has it;
+        // any other user there may be a token.
+        assert_eq!(url("https://git@github.com/acme/x"), "https://git@github.com/acme/x");
+        assert_eq!(url("HTTP://git@h/o/r.git"), "HTTP://git@h/o/r.git");
+        assert_eq!(url("https://gitbot@h/o/r.git"), "https://<redacted>@h/o/r.git");
+        assert_eq!(url("https://git:pw@h/o/r.git"), "https://<redacted>@h/o/r.git");
     }
 
     #[test]
