@@ -944,11 +944,27 @@ async fn edit(
     }
 
     let index = found.index();
-    let writes = Writes { labels: labels_change.as_ref(), due, clear_milestone, body };
-    let (mut updated, what) = write(rt, &api, &found, writes).await?;
+    let patched_nothing = body.is_empty();
+    let (mut updated, what) = if patched_nothing {
+        (found.pr.clone(), format!("pull request #{this} was found"))
+    } else {
+        let patched = patch(rt, &found.slug, index, Value::Object(body)).await?;
+        (patched, format!("pull request #{this} was updated"))
+    };
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
-    let sent = sent_fields(args, sent_assignees.as_deref(), sent_milestone);
-    sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
+    // After the `PATCH`, each a step: a failed one is reported with what was done, and the
+    // rest still run.
+    let side = shared::SideWrites {
+        labels: labels_change.as_ref().map(|c| (c, &args.add_label[..], &args.remove_label[..])),
+        due,
+        clear_milestone,
+    };
+    let (wrote, cleared) =
+        shared::side_writes(&api, &found.slug, this, "pr", &side, &mut steps).await?;
+    // A label or due date written is an update too.
+    if wrote && patched_nothing {
+        steps.retitle(format!("pull request #{this} was updated"));
+    }
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
@@ -970,59 +986,23 @@ async fn edit(
             }
         }
     }
-    if !extras.is_empty() || !reviewers.is_empty() {
-        // Neither the card nor the review-request routes answer with the pull request. A failed
-        // read shows it as the `PATCH` answered, reported with the steps.
+    let mut read_again = false;
+    if wrote || !extras.is_empty() || !reviewers.is_empty() {
+        // None of the label, deadline, issue, card and review-request routes answers with the
+        // pull request. A failed read shows it as the `PATCH` answered, reported with the steps.
         match api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await {
-            Ok(read) => updated = read,
+            Ok(read) => {
+                updated = read;
+                read_again = true;
+            }
             Err(e) => steps.fail(format!("read pull request #{this} again to show it"), e)?,
         }
     }
+    // A clear is judged by the pull request read after it, and only once it went through.
+    let milestone = sent_milestone.filter(|id| *id != 0 || (cleared && read_again));
+    let sent = sent_fields(args, sent_assignees.as_deref(), milestone);
+    sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
     Ok((updated, notes, steps))
-}
-
-/// What `pr edit` writes before its steps: the labels, the due date and the `PATCH`.
-struct Writes<'a> {
-    labels: Option<&'a support::resolve::LabelChange>,
-    due: Option<meta::DueDate>,
-    /// Take the pull request out of its milestone, through the issue route.
-    clear_milestone: bool,
-    body: Map<String, Value>,
-}
-
-/// Write `writes` to the pull request `found`, and answer it as it is now with the main write
-/// said as done.
-async fn write(
-    rt: &Runtime,
-    api: &Api,
-    found: &common::Found,
-    writes: Writes<'_>,
-) -> Result<(PullRequest, String)> {
-    let (this, index, slug) = (found.pr.number, found.index(), &found.slug);
-    let relabelled = match writes.labels {
-        Some(change) => shared::write_label_change(api, slug, this, change).await?,
-        None => false,
-    };
-    if let Some(due) = writes.due {
-        meta::set_due(api, slug, this, due).await?;
-    }
-    if writes.clear_milestone {
-        // `PATCH /issues/{n}` on the pull request's number, which takes a milestone of 0 as
-        // none; the pull request route skips it.
-        let clear = shared::IssuePatch { milestone: Some(0), ..shared::IssuePatch::default() };
-        shared::patch_issue(api, slug, this, &clear).await?;
-    }
-    if !writes.body.is_empty() {
-        let patched = patch(rt, slug, index, Value::Object(writes.body)).await?;
-        return Ok((patched, format!("pull request #{this} was updated")));
-    }
-    if relabelled || writes.due.is_some() || writes.clear_milestone {
-        // None of the label, deadline and issue routes answers with the pull request: it is
-        // read to show it.
-        let read = api.repo().get_pull_request(&slug.owner, &slug.name, index).await?;
-        return Ok((read, format!("pull request #{this} was updated")));
-    }
-    Ok((found.pr.clone(), format!("pull request #{this} was found")))
 }
 
 /// The flag that sent milestone `id` on `pr edit`, whose clear is an empty `-m`.
@@ -1832,6 +1812,52 @@ mod tests {
         let argv = ["pr", "edit", "7", "-R", "o/r", "--remove-reviewer", "bob"];
         testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
         assert_eq!(testing::calls(&fake, "DELETE", route).len(), 1);
+    }
+
+    /// Bug this prevents: `pr edit --title T --add-label L` writing the label before a `PATCH`
+    /// that then failed, so the failure hid it. The `PATCH` goes first; a label refused after it
+    /// is a step reported with the edit that was done.
+    #[test]
+    fn pr_edit_patches_first_and_reports_a_refused_label_as_a_step() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = |patch: Canned| {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls/7",
+                Canned::json(200, pr),
+            );
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+            );
+            let fake = testing::on(fake, "PATCH", "/api/v1/repos/o/r/pulls/7", patch);
+            Arc::new(testing::on(
+                fake,
+                "POST",
+                "/api/v1/repos/o/r/issues/7/labels",
+                Canned::json(500, r#"{"message":"boom"}"#),
+            ))
+        };
+        let argv = ["pr", "edit", "7", "--title", "New", "--add-label", "bug", "-R", "o/r"];
+        let refused = fake(Canned::json(500, r#"{"message":"boom"}"#));
+        testing::run_argv(&argv, refused.clone(), testing::checkout).unwrap_err();
+        assert!(testing::calls(&refused, "POST", "/api/v1/repos/o/r/issues/7/labels").is_empty());
+
+        let patched = fake(Canned::json(201, pr));
+        let e = testing::run_argv(&argv, patched, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "pull request #7 was updated");
+        assert_eq!(failed[0].0, "change the labels");
     }
 
     /// Bug this prevents: `pr edit -m 1.0` by the pull request's author without write access

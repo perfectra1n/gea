@@ -972,26 +972,34 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     }
     patch.r#ref = a.issue_ref.change();
 
-    let (notes, relabelled) = edit_labels(cx, a, &mut current).await?;
+    // Settled now, written after the `PATCH`: every name is resolved before anything is written.
+    let (labels, notes) = plan_labels(cx, a, &mut current).await?;
 
     let n = a.target.number;
-    // Not in the patch: see `meta::set_due`.
-    let due = a.deadline.change();
-    if let Some(due) = due {
-        meta::set_due(&cx.api, cx.repo()?, n, due).await?;
-    }
     let mut issue = if patch.is_empty() {
         shared::get_issue(&cx.api, cx.repo()?, n).await?
     } else {
         shared::patch_issue(&cx.api, cx.repo()?, n, &patch).await?
     };
-    // A label or due date change is a write too, so an edit of only those and boards is
-    // "updated".
-    let what = match (patch.is_empty(), relabelled || due.is_some()) {
-        (true, false) => format!("issue #{n} was found"),
-        (false, _) | (true, true) => format!("issue #{n} was updated"),
+    let what = match patch.is_empty() {
+        true => format!("issue #{n} was found"),
+        false => format!("issue #{n} was updated"),
     };
     let mut steps = FollowUps::new(what, cx.carried.clone());
+    // The labels and the due date, each through its own route (the due date: see
+    // `meta::set_due`), as steps after the `PATCH`: a failed one is reported with what was done,
+    // and the rest still run.
+    let side = shared::SideWrites {
+        labels: labels.as_ref().map(|c| (c, &a.add_label[..], &a.remove_label[..])),
+        due: a.deadline.change(),
+        clear_milestone: false,
+    };
+    let (wrote, _) =
+        shared::side_writes(&cx.api, cx.repo()?, n, "issue", &side, &mut steps).await?;
+    // A label or due date written is an update too.
+    if wrote && patch.is_empty() {
+        steps.retitle(format!("issue #{n} was updated"));
+    }
     let asked = shared::Asked {
         assignees: patch.assignees.as_deref().map(|sent| {
             (sent, assignee_flags(!a.add_assignee.is_empty(), !a.remove_assignee.is_empty()))
@@ -1004,8 +1012,10 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     if !extras.is_empty() {
         let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
         meta::after_edit(&mut steps, at, &issue, extras).await?;
-        // Neither is in the patch's answer; the issue is read again to show them. A failed read
-        // shows the issue as the `PATCH` answered, and is reported with the steps.
+    }
+    if wrote || !extras.is_empty() {
+        // None of these is in the patch's answer; the issue is read again to show them. A failed
+        // read shows the issue as the `PATCH` answered, and is reported with the steps.
         match shared::get_issue(&cx.api, cx.repo()?, n).await {
             Ok(read) => issue = read,
             Err(e) => steps.fail(format!("read issue #{n} again to show it"), e)?,
@@ -1113,21 +1123,24 @@ async fn edited_assignees(
     Ok(resolved.apply(who, Compare::IgnoreCase))
 }
 
-/// Add and remove the named labels through the label endpoints. `PUT /labels` would replace the
-/// set, which is exactly the silent data loss `--add-label` exists to avoid. Every name is
-/// resolved before the first write, so a typo in the second name changes nothing. Answers the
-/// notes about the edit, for the caller to print once its last write has gone through, and
-/// whether a label was written.
-async fn edit_labels(cx: &Cx, a: &EditArgs, current: &mut Current) -> Result<(Vec<String>, bool)> {
+/// The `--add-label`/`--remove-label` edit, worked out against the labels the issue carries,
+/// and the notes about it; `None` when no label flag was given. Written by
+/// [`shared::side_writes`] through the label routes: `PUT /labels` would replace the set, which
+/// is exactly the silent data loss `--add-label` exists to avoid. Every name is resolved here,
+/// before the first write, so a typo in the second name changes nothing.
+async fn plan_labels(
+    cx: &Cx,
+    a: &EditArgs,
+    current: &mut Current,
+) -> Result<(Option<support::resolve::LabelChange>, Vec<String>)> {
     let labels = SetEdit::new(&a.add_label, &a.remove_label);
     if labels.is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok((None, Vec::new()));
     }
     let attached = current.get(cx).await?.labels.clone();
     let (change, notes) =
         support::resolve::plan_label_change(&cx.api, cx.repo()?, &attached, labels).await?;
-    let wrote = shared::write_label_change(&cx.api, cx.repo()?, a.target.number, &change).await?;
-    Ok((notes, wrote))
+    Ok((Some(change), notes))
 }
 
 /// The issue as the server has it now, read at most once and only when a flag needs it.
@@ -2170,6 +2183,73 @@ mod tests {
         let (result, _) =
             testing::run_captured(&["issue", "edit", "1", "-R", "o/r"], fake, testing::checkout);
         assert!(result.unwrap_err().to_string().contains("--remove-deadline"));
+    }
+
+    /// Bug this prevents: an edit whose `PATCH` failed after its labels and due date were
+    /// written, so the failure said nothing of them; and a label refused ending the edit before
+    /// its due date was set. The `PATCH` goes first, then each of the others is a step: a failed
+    /// one is reported with what was done, and the rest still run.
+    #[test]
+    fn the_patch_goes_first_and_a_failed_step_does_not_stop_the_rest() {
+        let labels = |fake: FakeTransport| {
+            testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+            )
+        };
+        // The `PATCH` refused: nothing else is written.
+        let refused = labels(testing::on(
+            testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/issues/1",
+                Canned::json(200, r#"{"number":1,"title":"t1","state":"open"}"#),
+            ),
+            "PATCH",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let refused = Arc::new(refused);
+        let argv = [
+            "issue",
+            "edit",
+            "1",
+            "--title",
+            "New",
+            "--add-label",
+            "bug",
+            "--deadline",
+            "2026-12-31",
+            "-R",
+            "o/r",
+        ];
+        let (result, _) = testing::run_captured(&argv, refused.clone(), testing::checkout);
+        result.unwrap_err();
+        let writes: Vec<_> =
+            testing::requests(&refused).into_iter().filter(|r| r.starts_with("POST")).collect();
+        assert!(writes.is_empty(), "written before a refused PATCH: {writes:?}");
+
+        // A label refused: the due date is still set, and both are reported.
+        let fake = labels(Arc::try_unwrap(writable()).expect("one owner"));
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(403, r#"{"message":"no"}"#),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--add-label", "bug", "--deadline", "2026-12-31", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, retry } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["set the due date"]);
+        assert_eq!(failed[0].0, "change the labels");
+        assert!(retry.iter().any(|r| r.to_string().contains("--add-label bug")), "{retry:?}");
     }
 
     /// Bug this prevents: an issue's author without write access told "Updated" when Gitea

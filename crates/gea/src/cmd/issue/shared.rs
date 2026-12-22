@@ -576,6 +576,73 @@ impl Asked<'_> {
     }
 }
 
+/// What an issue's or pull request's edit writes through routes of their own, after its
+/// `PATCH`: see [`side_writes`].
+#[derive(Debug, Default)]
+pub struct SideWrites<'a> {
+    /// The label change, and the names typed with `--add-label` and `--remove-label`.
+    pub labels: Option<(&'a support::resolve::LabelChange, &'a [String], &'a [String])>,
+    /// The due date to set or clear.
+    pub due: Option<super::meta::DueDate>,
+    /// Take a pull request out of its milestone through the issue route (`pr edit -m ""`).
+    pub clear_milestone: bool,
+}
+
+/// Write `w` to issue or pull request `n` of `slug` once its `PATCH` has gone through (`group`
+/// is `issue` or `pr`, for the commands that finish one): each a step of `steps`, so a failed
+/// one is reported with what the `PATCH` and the others did, and does not stop the rest.
+/// Answers whether any was written, and whether the milestone was cleared.
+pub async fn side_writes(
+    api: &Api,
+    slug: &RepoSlug,
+    n: IssueIndex,
+    group: &str,
+    w: &SideWrites<'_>,
+    steps: &mut follow_ups::FollowUps,
+) -> Result<(bool, bool)> {
+    let mut wrote = false;
+    let mut cleared = false;
+    if let Some((change, add, remove)) = w.labels
+        && (!change.add.is_empty() || !change.remove.is_empty())
+    {
+        let mut retry = steps.gea(format_args!("{group} edit {n}"));
+        for name in add {
+            retry = retry.flag_value("--add-label", name);
+        }
+        for name in remove {
+            retry = retry.flag_value("--remove-label", name);
+        }
+        let result = write_label_change(api, slug, n, change).await.map(|_| ());
+        wrote |= steps.record("change the labels".to_owned(), retry, result)?;
+    }
+    if let Some(due) = w.due {
+        let (what, retry) = match due {
+            super::meta::DueDate::Set(day) => (
+                "set the due date",
+                steps
+                    .gea(format_args!("{group} edit {n}"))
+                    .flag_value("--deadline", &day.to_string()),
+            ),
+            super::meta::DueDate::Clear => (
+                "clear the due date",
+                steps.gea(format_args!("{group} edit {n}")).flag("--remove-deadline"),
+            ),
+        };
+        let result = super::meta::set_due(api, slug, n, due).await.map(|_| ());
+        wrote |= steps.record(what.to_owned(), retry, result)?;
+    }
+    if w.clear_milestone {
+        // `PATCH /issues/{n}` on the pull request's number, which takes a milestone of 0 as
+        // none; the pull request route skips it.
+        let clear = IssuePatch { milestone: Some(0), ..IssuePatch::default() };
+        let retry = steps.gea(format_args!("{group} edit {n}")).flag_value("-m", "");
+        let result = patch_issue(api, slug, n, &clear).await.map(|_| ());
+        cleared = steps.record("take it out of its milestone".to_owned(), retry, result)?;
+        wrote |= cleared;
+    }
+    Ok((wrote, cleared))
+}
+
 /// Write `change`, an `--add-label`/`--remove-label` edit, to issue or pull request `index`
 /// through the label endpoints: `POST …/labels` for the added labels, then a `DELETE` for each
 /// removed one. Answers whether anything was written.
