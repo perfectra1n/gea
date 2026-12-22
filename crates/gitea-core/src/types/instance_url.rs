@@ -154,7 +154,9 @@ pub fn holds_a_url_password(raw: &str) -> bool {
 ///    `https://ada:2024#Winter@forge.test/…`, `https://ada:1234/x@forge.test/…`: a user with no
 ///    `.` in it before digits is a password's, not a port's).
 ///
-/// An `@` in a path (`https://h/o/r/@x`) is no userinfo.
+/// Neither 2 nor 3 reads a bracketed IPv6 authority (`https://[::1]:4873/…`), whose `:`s are
+/// its own, nor a host before an empty port (`https://forge.test:/…`). An `@` in a path
+/// (`https://h/o/r/@x`) is no userinfo.
 pub fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
     raw.match_indices("://").filter_map(|(i, _)| {
         let rest = &raw[i + 3..];
@@ -164,8 +166,13 @@ pub fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
             return Some(userinfo);
         }
+        // A bracketed IPv6 address's `:`s are its own, and an empty port (`forge.test:/`) is no
+        // password: neither is a `user:`.
+        if authority.starts_with('[') {
+            return None;
+        }
         let (user, port) = authority.split_once(':')?;
-        if user.is_empty() {
+        if user.is_empty() || port.is_empty() {
             return None;
         }
         // 2. A `HOST:PORT` then a `/`.
@@ -789,6 +796,11 @@ mod tests {
             ("Publish to https://localhost:4873/@acme.io/widgets", None),
             ("Mirror to https://h.example:3000/o/@x", None),
             ("Mirror to https://forge.test/o/r/@types/node", None),
+            // A bracketed IPv6 address has its `:`s inside, and an empty port is no password.
+            ("Publish to https://[::1]:4873/@acme.io/widgets", None),
+            ("Publish to https://[::1]/@acme.io/widgets", None),
+            ("Mirror to https://forge.test:/o/@acme.io", None),
+            ("Mirror to https://gitea:/o/@acme.io/w", None),
         ] {
             assert_eq!(url_userinfos(url).next(), userinfo, "{url}");
             assert_eq!(written_as_address(url), userinfo.is_some(), "{url}");
