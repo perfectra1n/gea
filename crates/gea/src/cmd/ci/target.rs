@@ -102,7 +102,11 @@ impl FromStr for Target {
         }
         // A number (bare, `#N` or `-N`) or an address is a pull request's, as `gea pr` reads
         // them: a number that is none, or an address naming no pull request, is refused there.
-        if written_as_number(s) || gitea_core::types::written_as_url(s) {
+        // A pull request's path without its host (`/o/r/pulls/42`) too, as `gea pr` takes it.
+        if written_as_number(s)
+            || gitea_core::types::written_as_url(s)
+            || PrSelector::parse_url(s).is_some()
+        {
             return s.parse::<PrSelector>().map(Target::Pr);
         }
         if AbbrevSha::looks_like(s)
@@ -432,6 +436,13 @@ mod tests {
             let e = raw.parse::<Target>().unwrap_err().to_string();
             assert!(!e.contains("s3cret"), "{raw}: {e}");
         }
+    }
+
+    /// Bug this prevents: `gea ci /o/r/pulls/42`, a pull request's path, looked up as a branch,
+    /// where `gea pr view /o/r/pulls/42` reads it as the pull request.
+    #[test]
+    fn a_pull_request_path_is_a_pull_request() {
+        assert!(matches!("/o/r/pulls/42".parse::<Target>(), Ok(Target::Pr(_))), "a path");
     }
 
     /// Bug this prevents: a branch whose name display masking hides kept for the lookup (right)
