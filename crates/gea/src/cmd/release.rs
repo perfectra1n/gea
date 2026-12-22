@@ -1587,7 +1587,8 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
             term: &cx.term,
             force: globals.force,
         };
-        sink.fetch(&cx.api, url, &dest, &asset.name, Some(asset.size as u64)).await?;
+        let named = (gitea_core::error::Resource::Asset, asset.name.as_str());
+        sink.fetch(&cx.api, url, &dest, named, Some(asset.size as u64)).await?;
     }
     Ok(())
 }

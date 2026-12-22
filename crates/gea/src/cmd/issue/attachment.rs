@@ -606,7 +606,8 @@ async fn download(
             continue;
         }
         let size = u64::try_from(attachment.size).ok();
-        sink.fetch(api, &attachment.browser_download_url, &dest, &attachment.name, size).await?;
+        let named = (gitea_core::error::Resource::Attachment, attachment.name.as_str());
+        sink.fetch(api, &attachment.browser_download_url, &dest, named, size).await?;
     }
     Ok(())
 }
@@ -1344,6 +1345,28 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().exit_code(), 2);
         assert!(writes(&fake).is_empty(), "{:?}", t::requests(&fake));
+    }
+
+    /// Bug this prevents: a download of an attachment deleted since it was listed reported as
+    /// an endpoint this Gitea does not have. A 404 at a listed file's address is that file gone.
+    #[test]
+    fn a_listed_file_that_is_gone_is_said_to_be_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().display().to_string();
+        let fake = Arc::try_unwrap(forge()).unwrap();
+        let gone = Canned::html(404, "<html>Not found</html>");
+        let fake = Arc::new(t::on(fake, "GET", "/attachments/a", gone));
+        let argv = ["issue", "attachment", "download", "4", "a.txt", "-D", &out, "-R", "o/r"];
+        let e = t::run_argv(&argv, fake, t::checkout).unwrap_err();
+        assert!(
+            matches!(e.kind(), gitea_core::ErrorKind::ResourceNotFound { .. }),
+            "{:?}",
+            e.kind()
+        );
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("endpoint"), "{shown}");
+        assert!(shown.contains("there is no attachment a.txt"), "{shown}");
+        assert!(shown.contains("it was deleted"), "{shown}");
     }
 
     /// An attachment whose URL points outside the instance is not fetched with your token.

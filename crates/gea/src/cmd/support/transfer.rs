@@ -578,19 +578,27 @@ pub struct Sink<'a> {
 
 impl Sink<'_> {
     /// Fetch `url` (under the web root, see [`web_get`]) and save it to `dest`, reporting it.
-    /// `size` sizes the progress bar.
+    /// `size` sizes the progress bar. `url` is the address of a listed file, a `kind` called
+    /// `name`: a `404` there says that file is gone (or out of your reach), not that the server
+    /// lacks a page, and is reported as such.
     pub async fn fetch(
         &mut self,
         api: &Api,
         url: &str,
         dest: &Dest,
-        name: &str,
+        (kind, name): (gitea_core::error::Resource, &str),
         size: Option<u64>,
     ) -> Result<u64> {
         if self.debug {
             support::warn(&format!("debug: GET {}", gitea_core::http::redact::url(url)));
         }
-        let (mime, mut body) = web_get(api, url).await?;
+        let (mime, mut body) = web_get(api, url).await.map_err(|e| match e.not_found() {
+            Some(_) => e.retarget_not_found(kind, name, None).with_hint(
+                "the file was listed, but its address answers 404: it was deleted since, or you \
+                 may not read it; list them again",
+            ),
+            None => e,
+        })?;
         self.save(&mime, &mut body, dest, name, size).await
     }
 
