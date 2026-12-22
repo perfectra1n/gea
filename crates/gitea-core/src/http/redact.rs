@@ -496,13 +496,15 @@ pub fn typed(value: &str) -> String {
 }
 
 /// A URL with its credentials left out rather than masked, for a command meant to be pasted:
-/// no userinfo, and no sensitive query parameter. A hint that printed [`MASK`] into a command
-/// would hand the reader one that cannot run.
+/// no userinfo, and no query or fragment pair named for a credential
+/// ([`is_credential_query_name`]), the narrow rule an address is refused by. Every other pair is
+/// printed as typed: an address gea accepts prints whole. Masking, for display, stays broad. A
+/// hint that printed [`MASK`] into a command would hand the reader one that cannot run.
 ///
 /// The userinfo is left out only when [`TypedUrl`](crate::types::TypedUrl) reads the value as
 /// having one, so a command never names another host than the value did: the `@` of
 /// `https://h/o/r/src/branch/a@b` is in a path, and the value keeps its host `h`. Each query pair
-/// with a value [`url()`] masks is left out. A value `TypedUrl` refuses is [`url()`]'s, masks
+/// named for a credential is left out. A value `TypedUrl` refuses is [`url()`]'s, masks
 /// and all: no reading of it can say which host it names.
 pub fn without_credentials(u: &str) -> String {
     let u = u.trim();
@@ -516,29 +518,51 @@ pub fn without_credentials(u: &str) -> String {
             after = &after[at + 1..];
         }
     }
-    // Only the query rule: what is left of the value has been read, and an `@` in it is no
-    // userinfo.
-    let after = masked(after, secret_query_spans(after));
+    // What is left of the value has been read, and an `@` in it is no userinfo. Its query and
+    // fragment lose the pairs that name a credential, and keep every other pair as typed.
     let mut out = lead.to_owned();
-    let Some((before, query)) = after.split_once('?') else {
-        out.push_str(&after);
+    let Some(cut) = after.find(['?', '#']) else {
+        out.push_str(after);
         return out;
     };
-    out.push_str(before);
-    let (query, fragment) = match query.split_once('#') {
+    out.push_str(&after[..cut]);
+    let rest = &after[cut..];
+    let (query, fragment) = match rest.split_once('#') {
         Some((q, f)) => (q, Some(f)),
-        None => (query, None),
+        None => (rest, None),
     };
-    let kept: Vec<&str> = query.split('&').filter(|p| !p.contains(MASK)).collect();
-    if !kept.is_empty() {
+    let query = without_credential_pairs(query.strip_prefix('?').unwrap_or(query));
+    if !query.is_empty() {
         out.push('?');
-        out.push_str(&kept.join("&"));
+        out.push_str(&query);
     }
-    if let Some(fragment) = fragment {
+    if let Some(fragment) = fragment.map(without_credential_pairs).filter(|f| !f.is_empty()) {
         out.push('#');
-        out.push_str(fragment);
+        out.push_str(&fragment);
     }
     out
+}
+
+/// A query or a fragment without the pairs that name a credential
+/// ([`is_credential_query_name`]), every other pair kept as typed. Pairs are split on `&` and on
+/// any further `?`, as the masking splits them; a credential's value runs to the next `&`, as a
+/// server reads it, so `token=Ab12?Cd34` goes whole.
+fn without_credential_pairs(pairs: &str) -> String {
+    let mut kept = Vec::new();
+    for piece in pairs.split('&') {
+        let mut subs = Vec::new();
+        for sub in piece.split('?') {
+            let name = sub.split_once('=').map_or(sub, |(name, _)| name);
+            if is_credential_query_name(&percent_decoded(name)) {
+                break;
+            }
+            subs.push(sub);
+        }
+        if !subs.is_empty() && !(subs.len() == 1 && subs[0].is_empty()) {
+            kept.push(subs.join("?"));
+        }
+    }
+    kept.join("&")
 }
 
 /// What the masking reads as `value`'s userinfo, `@` excluded: from the start of its authority to
@@ -788,13 +812,26 @@ mod tests {
             ("https://u:P@ssW0rdQ@h/o/r/pulls/1", "https://h/o/r/pulls/1"),
             ("//TOKEN@h:3000/o/r", "//h:3000/o/r"),
             ("u:p@h/o/r?token=Qz8Vt4", "h/o/r"),
-            ("https://h/o/r?a=1?token=Qz8Vt4#f", "https://h/o/r#f"),
+            ("https://h/o/r?a=1?token=Qz8Vt4#f", "https://h/o/r?a=1#f"),
             ("https://h/o/r?next=a@b&token=Qz8Vt4", "https://h/o/r?next=a@b"),
         ] {
             assert_eq!(without_credentials(value), kept, "{value}");
         }
         // Read as no URL at all, a value keeps its masks rather than lose a host.
         assert_eq!(without_credentials("https://u:S3cr?tZq9@h/o"), "https://<redacted>@h/o");
+    }
+
+    /// Bug this prevents: an accepted address printed short of a parameter that merely sounds like
+    /// a secret (`?tokenizer=`). The pasteable form leaves out exactly the pairs an address is
+    /// refused for carrying ([`is_credential_query_name`]) and prints the rest whole; masking,
+    /// for display, stays broad.
+    #[test]
+    fn leaving_out_credentials_drops_only_credential_parameters() {
+        assert_eq!(
+            without_credentials("https://h/o/r?tokenizer=x&token=Qz8Vt4&page=2"),
+            "https://h/o/r?tokenizer=x&page=2"
+        );
+        assert_eq!(url("https://h/o/r?tokenizer=x"), "https://h/o/r?tokenizer=<redacted>");
     }
 
     /// Every masker, every shape: no fragment of any password survives.
