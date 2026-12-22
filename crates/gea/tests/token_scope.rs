@@ -1495,6 +1495,13 @@ fn the_credential_helper_answers_only_for_the_user_git_names() {
     // as.
     let said = get("username=BOB\n");
     assert!(said.contains("username=bob\n") && said.contains("password=bob-token\n"), "{said}");
+    // A name that stands for nobody, where the token is what counts (`git` from an SSH address,
+    // `oauth2` and `x-access-token` that scripts and Gitea write), is answered with the active
+    // login.
+    for nobody in ["git", "oauth2", "token", "x-access-token", "gea", "OAuth2"] {
+        let said = get(&format!("username={nobody}\n"));
+        assert!(said.contains("password=me-token\n"), "{nobody}: {said}");
+    }
 
     // An environment token, for an instance with no saved login: only without a user named,
     // or for the user it is answered as.

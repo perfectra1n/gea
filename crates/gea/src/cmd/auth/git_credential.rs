@@ -295,13 +295,19 @@ fn lookup(
     // The user git names (`https://bob@host/…`, `credential.username`) is the only one answered
     // for: that login's token when it is saved for this host, nothing otherwise. Never another
     // user's, which would push as someone else.
-    // Gitea's logins are alike in any case: git's name is read as the login saved so.
-    let named = request.get("username").filter(|u| !u.is_empty()).map(|asked| {
-        setup
+    // Gitea's logins are alike in any case: git's name is read as the login saved so. A name
+    // that stands for nobody, where the token is what counts ([`PLACEHOLDERS`]), is no name,
+    // unless a login is saved under it.
+    let named = request.get("username").filter(|u| !u.is_empty()).and_then(|asked| {
+        let saved = setup
             .hosts
             .get(&key)
-            .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)))
-            .map_or_else(|| asked.to_owned(), |l| l.user.clone())
+            .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)));
+        match saved {
+            Some(l) => Some(l.user.clone()),
+            None if PLACEHOLDERS.iter().any(|p| p.eq_ignore_ascii_case(asked)) => None,
+            None => Some(asked.to_owned()),
+        }
     });
     let wanted = match (named.as_deref(), globals.login.as_deref()) {
         (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => return None,
@@ -470,6 +476,11 @@ pub(crate) fn answers_with_env_token(
 /// the token from the password and ignores the name; this is the name such a token is
 /// conventionally sent with.
 const ENV_USERNAME: &str = "x-access-token";
+
+/// The user names a URL carries where the token is what counts: `git` from an SSH address, and
+/// those scripts and Gitea's own migrations (`oauth2`) and the checkout action
+/// (`x-access-token`) write. git asking under one is answered as if it named no user.
+const PLACEHOLDERS: [&str; 5] = ["git", "oauth2", "token", "x-access-token", "gea"];
 
 /// Said when the helper's OAuth refresh fails on the instance's certificate.
 ///
