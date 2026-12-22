@@ -487,7 +487,28 @@ pub fn resolve_repo(
         })?;
         let host = match &r.host {
             Some(h) => agreeing(hosts, h, &format!("git config {key}"), &host_pref)?,
-            None => host_from_pref(hosts, &host_pref, git, env)?,
+            // A pin with no host is this checkout's choice of repository, on the instance its
+            // remotes are on. With `--host`, some remote must be on that instance, as scoring
+            // requires: reading the pin on another one acts on whatever repository has that
+            // name there.
+            None => {
+                if let (Some(named), Some((_, label))) = (&named_host, &host_pref) {
+                    let keys = hosts.remote_targets();
+                    let on_named = ordered.iter().flat_map(|r| r.urls()).any(|url| {
+                        matches!(remote_url::resolve(url, &keys),
+                            Resolution::Matched { host, .. }
+                                if host == named || named.same_host(host.as_str(), HostPart::Site))
+                    });
+                    if !on_named {
+                        return Err(usage(format!(
+                            "git config {key} pins {value}, but no remote of this checkout is on \
+                             {named}, which {label} names; they must agree. Pass -R \
+                             {named}/owner/name for a repository on {named}, or drop {label}"
+                        )));
+                    }
+                }
+                host_from_pref(hosts, &host_pref, git, env)?
+            }
         };
         return finish(
             hosts,
@@ -1208,6 +1229,24 @@ mod tests {
         assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("b.example", "them/proj".into()));
         let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
         assert_eq!(ctx.slug.to_string(), "me/fork", "without --host the pin stands");
+    }
+
+    /// Bug this prevents: `--host A` in a checkout on B with a bare pin `o/r` acting on A's
+    /// `o/r`, a repository the checkout has nothing to do with. A pin with no host is read on
+    /// `--host`'s instance only when some remote is there.
+    #[test]
+    fn a_bare_pin_needs_a_remote_on_the_named_instance() {
+        let hosts = hosts_with(&["a.example", "b.example"]);
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://b.example/me/r.git")
+            .with_config(&resolved_key("origin"), "o/r");
+        let on = |h: &'static str| ResolveOptions { host: Some(h), ..Default::default() };
+        let e = resolve(&git, &hosts, &MapEnv::new(), on("a.example")).unwrap_err().to_string();
+        assert!(e.contains("must agree") && e.contains("a.example"), "{e}");
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), on("b.example")).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("b.example", "o/r".into()));
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+        assert_eq!(ctx.slug.to_string(), "o/r");
     }
 
     /// What names a repository outright, read with no remote resolved: `-R`, the environment, a
