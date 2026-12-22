@@ -27,8 +27,9 @@ use gitea_core::ErrorKind;
 use gitea_core::Result;
 use gitea_core::error::TlsProblem;
 
-use gitea_core::config::Origin;
+use gitea_core::config::hosts::split_segments;
 use gitea_core::config::secrets::{CredStore, EnvStore, Slot, env_instance};
+use gitea_core::config::{HostPart, Origin};
 
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
@@ -236,7 +237,21 @@ fn lookup(
     mode: Mode,
     say: &mut dyn FnMut(String, Remedy),
 ) -> Option<(String, Option<common::Credential>)> {
+    // `host` is a host and a port. Whatever a reader of URLs would take for something else in
+    // it (a path, a query, a userinfo) is a way to have a token answered for one instance and
+    // sent to another.
     let host = request.get("host")?;
+    if host.contains(['/', '?', '#', '@', '\\']) {
+        say(
+            format!(
+                "git asked about the host {:?}, which is more than a host and a port; gea \
+                 answers nothing for it",
+                gitea_core::http::redact::typed(host)
+            ),
+            Remedy::None,
+        );
+        return None;
+    }
     let path = request.get("path").unwrap_or("");
     let env = common::env();
     // The instance the environment names, with a token there for it (a Gitea Actions job's
@@ -252,6 +267,15 @@ fn lookup(
     // Every saved host on git's `host=` is a candidate, a root install among them, so a host
     // that matches nothing here is not saved. One saved under two names is answered with nothing,
     // and the reason goes to stderr, where the user sees why git is asking for a password.
+    // Several instances on one address are told apart by the path, which git sends only when
+    // asked to (`credential.<url>.useHttpPath`). A request with no path is the root's only when
+    // git is known to send the path for every instance under a prefix there: otherwise it may
+    // well be about one of those, and the root's token would go to it. With no root saved, it
+    // could be about any of them. Either way nothing is answered, and why is said.
+    if unnamed_among_several(setup, host, path, say) {
+        return None;
+    }
+
     let key = match setup.hosts.match_prefix(host, path) {
         Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
         Err(e) => {
@@ -448,6 +472,77 @@ const CERTIFICATE_LIMIT: &str = "warning: could not renew the OAuth session: the
 fn warn_refresh_failed(e: &gitea_core::Error) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e)));
+}
+
+/// Whether a request for `host` with `path` is refused because it names none of the several
+/// instances gea knows there (see [`lookup`]), said why through `say`. A request with no path
+/// is the root's only when git is known to send the path for every instance under a prefix
+/// there; a git that cannot say whether it does is said, and refuses too.
+fn unnamed_among_several(
+    setup: &Setup,
+    host: &str,
+    path: &str,
+    say: &mut dyn FnMut(String, Remedy),
+) -> bool {
+    let sharing: Vec<_> = setup
+        .hosts
+        .hosts()
+        .iter()
+        .filter(|h| h.name.same_host(host, HostPart::Authority))
+        .collect();
+    if split_segments(path).is_empty() && sharing.len() > 1 {
+        let git = crate::runtime::work_dir_git();
+        let mut unsent: Vec<String> = Vec::new();
+        for h in sharing.iter().filter(|h| !h.name.as_read().subpath().is_empty()) {
+            let url = h.url.trim_end_matches('/');
+            match super::setup_git::path_sent(git.as_ref(), url) {
+                Ok(true) => {}
+                Ok(false) => unsent.push(url.to_owned()),
+                // Not known to be sent: answered with nothing, saying git's own reason.
+                Err(e) => {
+                    say(one_line(e.kind()), Remedy::None);
+                    return true;
+                }
+            }
+        }
+        let root = sharing.iter().find(|h| h.name.as_read().subpath().is_empty());
+        let (why, fix) = match root {
+            Some(_) if unsent.is_empty() => return false,
+            // setup-git for the root has git send the path for every instance below it.
+            Some(root) => (
+                format!(
+                    "git does not send the path for {}, so this request may be about it",
+                    unsent
+                        .iter()
+                        .map(|u| gitea_core::http::redact::url(u).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                // raw on purpose: a host name saved in hosts.toml, quoted by `command`.
+                format!(
+                    "run `{}`, which has git send it",
+                    gitea_core::error::render::command(
+                        "auth setup-git",
+                        Some(root.name.as_str()),
+                        None
+                    )
+                ),
+            ),
+            None => (
+                "none of them is at its root".to_owned(),
+                "run `gea auth setup-git --host HOST` for each one you use there".to_owned(),
+            ),
+        };
+        say(
+            format!(
+                "more than one instance gea knows is on {host}, and git did not say which it is \
+                 asking about ({why}); {fix}"
+            ),
+            Remedy::None,
+        );
+        return true;
+    }
+    false
 }
 
 /// `kind` as the helper says a warning: its headline, on one line.

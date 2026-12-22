@@ -12,7 +12,7 @@ use gitea_model::ActionWorkflowRun;
 
 use super::pick::{Pickable, run_or_pick};
 use super::run_ref::{Fallback, RunRef, resolve_run};
-use super::{CancelArgs, here, int};
+use super::{CancelArgs, here_for, int};
 use crate::args::ActionsOutcome;
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
@@ -25,7 +25,7 @@ pub(super) async fn cancel(
     api: &Api,
     args: &CancelArgs,
 ) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &here_for(rt, globals, args.run.as_ref())?;
     let slug = &here.slug;
     let run = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Unfinished).await?;
     let cancelled = cancel_run(api, here, &run, args.hard).await?;

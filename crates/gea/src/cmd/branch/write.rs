@@ -153,7 +153,7 @@ fn tracked_remote(git: &dyn GitCtx, source: &RepoSource, branch: &str) -> String
             RepoSource::Remote { remote, .. } | RepoSource::GitConfig { remote, .. } => {
                 Some(remote.clone())
             }
-            RepoSource::Flag | RepoSource::Env { .. } => None,
+            RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url => None,
         })
         .unwrap_or_else(|| "origin".to_owned())
 }

@@ -25,7 +25,7 @@ pub(super) async fn view(
     api: &Api,
     args: &ViewArgs,
 ) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &here_for(rt, globals, args.run.as_ref())?;
     let slug = &here.slug;
     if !(args.log || args.log_failed) && (args.shape.timestamps || args.shape.tail.is_some()) {
         return Err(support::usage(format!(

@@ -19,9 +19,15 @@ pub(super) async fn delete(
     api: &Api,
     args: &DeleteArgs,
 ) -> Result<()> {
-    delete_runs(api, here(rt, globals)?, std::slice::from_ref(&args.run), args.yes, |run| {
-        support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
-    })
+    delete_runs(
+        api,
+        &here_for(rt, globals, Some(&args.run))?,
+        std::slice::from_ref(&args.run),
+        args.yes,
+        |run| {
+            support::note(rt.term(), &format!("deleted run {} (#{})", run.id, run.run_number));
+        },
+    )
     .await
 }
 

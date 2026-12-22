@@ -63,6 +63,9 @@ pub enum WebBody {
     Json(Vec<u8>),
 }
 
+/// Gitea's flash cookie: see [`WebResponse::flash_error`].
+const FLASH_COOKIE: &str = "gitea_flash";
+
 /// A response, fully buffered.
 ///
 /// Web pages are small and are parsed whole; there is no streaming case here, and buffering
@@ -82,6 +85,30 @@ impl WebResponse {
     /// silently return whichever happened to be first.
     pub fn set_cookie(&self, name: &str) -> Option<SecretString> {
         self.set_cookie_attrs(name).map(|(v, _)| v)
+    }
+
+    /// The error a Gitea form left in its flash cookie (`gitea_flash`, `error=…` URL-encoded),
+    /// which it sets on the redirect that answers a form it refused: a write's `303` back to
+    /// the form is no success when it carries one.
+    ///
+    /// The name is Gitea's constant `CookieNameFlash` (`services/context/context_cookie.go`),
+    /// with no configurable prefix: `[session] COOKIE_NAME` names the session cookie only. Its
+    /// value is `url.QueryEscape(flash.Encode())` (`modules/web/middleware/cookie.go`,
+    /// `SetSiteCookie`; `services/context/context.go`), a query escaped once more, with the
+    /// message under `error` (`modules/web/middleware/flash.go`). Under a sub-path, Gitea first
+    /// sets an empty one for the legacy `path/` (`deleteLegacySiteCookie`): the last one wins.
+    pub fn flash_error(&self) -> Option<String> {
+        let raw = self.set_cookie(FLASH_COOKIE)?;
+        let mut value = raw.expose_secret().to_owned();
+        // A cookie value may be escaped once more over the query it holds.
+        if !value.contains('=') {
+            value = crate::http::redact::percent_decoded(&value).into_owned();
+        }
+        value.split('&').find_map(|pair| {
+            let (name, said) = pair.split_once('=')?;
+            (name == "error" && !said.is_empty())
+                .then(|| crate::http::redact::percent_decoded(&said.replace('+', " ")).into_owned())
+        })
     }
 
     /// The cookie's value and its raw attribute string (`Path=/; Max-Age=2592000; …`).
@@ -170,6 +197,8 @@ pub struct WebClient {
     /// `https://host[/subpath]`, no trailing slash. Never ends in `/api/v1`.
     web_base: String,
     headers: HeaderMap,
+    /// The web roots of the instances known below this one, whose paths are not its own.
+    below: Vec<String>,
 }
 
 impl std::fmt::Debug for WebClient {
@@ -221,11 +250,65 @@ impl WebClient {
             transport: Arc::new(transport),
             web_base: web_base.trim_end_matches('/').trim_end_matches("/api/v1").to_owned(),
             headers,
+            below: Vec::new(),
         }
+    }
+
+    /// Told the web roots of the other instances known on this one's address: a path under one
+    /// of them is not this instance's, and its session is not sent there
+    /// ([`Instance::with_below`](crate::http::Instance::with_below)).
+    #[must_use]
+    pub fn with_below<'a>(mut self, roots: impl IntoIterator<Item = &'a str>) -> Self {
+        self.below = roots.into_iter().map(str::to_owned).collect();
+        self
     }
 
     pub fn web_base(&self) -> &str {
         &self.web_base
+    }
+
+    /// Whether `location`, a redirect's target as the server wrote it (absolute, or relative to
+    /// the web root), is on this instance as its session goes: under the web root and not under
+    /// an instance known below it ([`Instance`](crate::http::Instance)).
+    pub fn holds(&self, location: &str) -> bool {
+        let Ok(base) = url::Url::parse(&format!("{}/", self.web_base)) else { return false };
+        let Ok(to) = base.join(location) else { return false };
+        !location.is_empty()
+            && crate::http::Instance::new(base)
+                .with_below(self.below.iter().map(String::as_str))
+                .contains(&to)
+    }
+
+    /// Whether `location`, a redirect's target, is one of Gitea's sign-in or account-state
+    /// pages on this instance: where it sends a request it did not act on because the session
+    /// lapsed, the account must change its password, activate, or pass a second factor, or is
+    /// to be linked. Never a write's "done, see there".
+    ///
+    /// From Gitea's web routes (`routers/web/web.go`'s auth middleware and `routers/web/auth`).
+    pub fn is_account_detour(&self, location: &str) -> bool {
+        const DETOURS: &[&str] = &[
+            "user/login",
+            "user/sign_up",
+            "user/activate",
+            "user/two_factor",
+            "user/webauthn",
+            "user/link_account",
+            "user/openid",
+            "user/forgot_password",
+            "user/reset_password",
+            "user/recover_account",
+            "user/settings/change_password",
+        ];
+        let Ok(base) = url::Url::parse(&format!("{}/", self.web_base)) else { return false };
+        let Ok(to) = base.join(location) else { return false };
+        if !self.holds(location) {
+            return false;
+        }
+        let below = to.path().strip_prefix(base.path()).unwrap_or_default();
+        let below = below.trim_end_matches('/');
+        DETOURS
+            .iter()
+            .any(|d| below == *d || below.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
     }
 
     /// Resolve an instance-relative path against the web root.
@@ -243,7 +326,9 @@ impl WebClient {
         let base = url::Url::parse(&self.web_base)
             .map_err(|e| usage(format!("{} is not a usable host: {e}", self.web_base)))?;
         let joined = format!("{}/{}", self.web_base, path.trim_start_matches('/'));
-        Ok(crate::http::confine(&joined, &base)?.into())
+        let instance =
+            crate::http::Instance::new(base).with_below(self.below.iter().map(String::as_str));
+        Ok(instance.confine(&joined)?.into())
     }
 
     /// Send one request. No redirect is followed and no retry is made here; both are decisions
@@ -319,6 +404,28 @@ mod tests {
 
     fn client(base: &str, t: &Arc<FakeTransport>) -> WebClient {
         WebClient::with_transport(base, Arc::clone(t))
+    }
+
+    /// The flash cookie exactly as Gitea writes it under a sub-path install: an empty one for
+    /// the legacy `path/` first, then `url.QueryEscape(values.Encode())`, which escapes the
+    /// message's own `&` and `+` twice.
+    #[test]
+    fn the_flash_error_is_read_as_gitea_writes_it() {
+        let mut headers = HeaderMap::new();
+        for cookie in [
+            "gitea_flash=; Path=/gitea/; Max-Age=0; HttpOnly; SameSite=Lax",
+            "gitea_flash=error%3DName%2Bhas%2Ba%2B%2526%2Band%2Ba%2B%252B; Path=/gitea; \
+             HttpOnly; SameSite=Lax",
+        ] {
+            headers.append("set-cookie", cookie.parse().unwrap());
+        }
+        let resp = WebResponse { status: StatusCode::SEE_OTHER, headers, body: Default::default() };
+        assert_eq!(resp.flash_error().as_deref(), Some("Name has a & and a +"));
+        // Gitea clearing it: no error.
+        let mut headers = HeaderMap::new();
+        headers.append("set-cookie", "gitea_flash=; Path=/; Max-Age=0".parse().unwrap());
+        let resp = WebResponse { status: StatusCode::SEE_OTHER, headers, body: Default::default() };
+        assert_eq!(resp.flash_error(), None);
     }
 
     #[test]

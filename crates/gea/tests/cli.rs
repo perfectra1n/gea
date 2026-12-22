@@ -23,6 +23,8 @@ use predicates::str::contains;
 /// that finds a broken value — neither of which is what these tests are about.
 fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir)
         .env("GEA_CREDENTIAL_STORE", "env")
         .env_remove("GEA_HOST")
@@ -85,6 +87,7 @@ fn a_closed_pipe_is_silent_and_never_panics() {
     let exe = assert_cmd::cargo::cargo_bin("gea");
     // `raw repo get --json` lists ~70 field names and needs no network, no token, and no host.
     let mut gea = StdCommand::new(&exe)
+        .current_dir(dir.path())
         .args(["raw", "repo", "get", "--json"])
         .env("GEA_CONFIG_DIR", dir.path())
         .stdout(Stdio::piped())
@@ -899,7 +902,6 @@ fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
     };
 
     for (request, user) in [
-        ("host=bücher.example\n", "root"),
         ("host=bücher.example\npath=o/r.git\n", "root"),
         ("host=BÜCHER.example\npath=gitea/o/r.git\n", "sub"),
         ("host=0x7f.1:3000\npath=gitea/o/r.git\n", "ip"),
@@ -910,7 +912,11 @@ fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
             "{request}: {said}"
         );
     }
-    for request in ["host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"] {
+    // Without a path, `bücher.example` is either of its two instances while git does not send
+    // the path for the one under the prefix; 127.0.0.1:3000 has none at its root.
+    for request in
+        ["host=bücher.example\n", "host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"]
+    {
         assert_eq!(get(&format!("protocol=https\n{request}\n")), "", "{request}");
     }
 }

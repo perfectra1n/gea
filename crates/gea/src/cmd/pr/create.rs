@@ -207,6 +207,10 @@ pub fn validate(args: &Args) -> Result<()> {
 pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emit) -> Result<()> {
     let api = support::api(rt);
     let slug = rt.repo(globals)?.slug.clone();
+    // Before any request: the head is the branch checked out here only in a checkout of the
+    // repository, and a command told otherwise sends nothing. AGit names no head: it pushes
+    // what is checked out.
+    let head = if args.agit && !args.web { None } else { Some(head_for(rt, globals, args).await?) };
     // The base branch falls back to the repository's own default, which is one request and
     // the difference between `gea pr create --fill` working and needing `-B main` every
     // time. Asked for only when it is actually the answer: this used to be unconditional,
@@ -245,8 +249,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // refused before anyone types a description, and no pull request is opened.
     // `-w` needs only the branches: the title and body are typed on the page, so nothing is
     // assembled for it (and `validate` refused every flag it could not carry).
-    if args.web {
-        return open_compare(rt, &slug, &base, &head_for(rt, args)?);
+    if args.web
+        && let Some(head) = &head
+    {
+        return open_compare(rt, &slug, &base, head);
     }
     let boards = meta::find_boards(&api, &slug, &args.projects.projects).await?;
     // A team that cannot review here is refused before the editor opens and before anything is
@@ -263,10 +269,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         None => draft.save(rt, &slug),
     };
 
-    let created = if args.agit {
-        agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await
-    } else {
-        classic(rt, &api, args, &slug, &base, &draft).await.map(|pr| (pr, None))
+    let created = match head {
+        None => agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await,
+        Some(head) => classic(&api, args, &slug, &base, head, &draft).await.map(|pr| (pr, None)),
     };
 
     let (pr, pushed_as) = match created {
@@ -574,14 +579,13 @@ fn fill_range(
 // ------------------------------------------------------------------------------- the classic path
 
 async fn classic(
-    rt: &Runtime,
     api: &Api,
     args: &Args,
     slug: &RepoSlug,
     base: &str,
+    head: String,
     draft: &Draft,
 ) -> Result<PullRequest> {
-    let head = head_for(rt, args)?;
     let mut body = CreatePullRequestOption {
         title: Some(draft.title.clone()),
         body: Some(draft.body.clone()),
@@ -625,11 +629,13 @@ async fn classic(
 /// Plain `branch` for a pull request inside one repository. `owner:branch` when the branch lives in
 /// a *fork* — which is the normal contributor shape, and the one Gitea cannot infer, because the
 /// request is made against the base repository and there may be many forks with that branch name.
-fn head_for(rt: &Runtime, args: &Args) -> Result<String> {
+///
+/// The branch checked out here is one of the repository's only in a checkout of it.
+async fn head_for(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<String> {
     if let Some(head) = &args.head {
         return Ok(head.clone());
     }
-    support::resolve::current_branch(rt.git(), "-H/--head")
+    support::resolve::current_branch_of(rt, rt.repo(globals)?, "-H/--head").await
 }
 
 /// What a create puts in place once the pull request exists, all found before it was opened.

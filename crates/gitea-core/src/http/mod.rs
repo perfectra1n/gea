@@ -74,7 +74,7 @@ pub use http::Method;
 
 pub use auth::{Auth, Credentials, SudoStyle};
 pub use bound::{Bounded, bound_requests};
-pub use confine::{confine, confine_reference};
+pub use confine::{Instance, confine, confine_reference};
 pub use connection::{Connection, ConnectionSpec, ConnectionWarning, InsecureSource, TlsPolicy};
 pub use multipart::{Part, Progress};
 pub use paginate::{PageInfo, Paginator, StopReason};
@@ -414,6 +414,9 @@ struct Inner {
     web_base: String,
     /// Authority only, for messages.
     host: String,
+    /// The web roots of the other instances known below this one on its address, which its
+    /// credentials never reach ([`Instance`]).
+    below: Vec<String>,
     login: Option<String>,
     creds: Credentials,
     transport: Arc<dyn Transport>,
@@ -493,6 +496,7 @@ pub struct ClientBuilder {
     on_warning: Option<WarningSink>,
     connection: Connection,
     dry_run: Option<Arc<crate::dry_run::DryRunLog>>,
+    below: Vec<String>,
 }
 
 impl Client {
@@ -519,6 +523,7 @@ impl Client {
             on_warning: None,
             connection: Connection::default(),
             dry_run: None,
+            below: Vec::new(),
         }
     }
 
@@ -815,6 +820,7 @@ impl Client {
                 api_base: self.inner.api_base.clone(),
                 web_base: self.inner.web_base.clone(),
                 host: self.inner.host.clone(),
+                below: self.inner.below.clone(),
                 login: self.inner.login.clone(),
                 creds: self.inner.creds.clone(),
                 transport: Arc::clone(&self.inner.transport),
@@ -852,6 +858,7 @@ impl Client {
                 api_base: self.inner.api_base.clone(),
                 web_base: self.inner.web_base.clone(),
                 host: self.inner.host.clone(),
+                below: self.inner.below.clone(),
                 login: self.inner.login.clone(),
                 creds: Credentials::default(),
                 transport: Arc::clone(&self.inner.transport),
@@ -882,7 +889,7 @@ impl Client {
     /// `/api/v1` prefix.
     fn web_request(&self, method: Method, url: &str) -> Result<(Request, url::Url)> {
         let base = base_url(&self.inner.web_base)?;
-        let url = confine(url, &base)?;
+        let url = self.instance(base.clone()).confine(url)?;
         let below = &url[url::Position::BeforePath..];
         let rest = below.strip_prefix(base.path().trim_end_matches('/')).unwrap_or(below);
         let mut req = Request::new(method, if rest.is_empty() { "/" } else { rest });
@@ -1096,7 +1103,13 @@ impl Client {
 
     /// The instance as the transport judges what is on it: see [`InstanceScope`].
     fn scope(&self) -> Option<InstanceScope> {
-        base_url(&self.inner.web_base).ok().map(InstanceScope::new)
+        let base = base_url(&self.inner.web_base).ok()?;
+        Some(InstanceScope::new(base).with_below(self.inner.below.iter().map(String::as_str)))
+    }
+
+    /// The instance at `base`, this client's web root, with the instances known below it.
+    fn instance(&self, base: url::Url) -> Instance {
+        Instance::new(base).with_below(self.inner.below.iter().map(String::as_str))
     }
 
     /// Whether `url` is on the instance ([`InstanceScope`]), where its credential may go.
@@ -1253,7 +1266,8 @@ impl Client {
         let Ok(base) = base_url(&self.inner.web_base) else {
             return;
         };
-        let dropped = !InstanceScope::new(base.clone()).holds(&to);
+        let below = self.inner.below.iter().map(String::as_str);
+        let dropped = !InstanceScope::new(base.clone()).with_below(below).holds(&to);
         let subpath = base.path().trim_end_matches('/').to_owned();
         let (from, to) = (from.origin().ascii_serialization(), to.origin().ascii_serialization());
         let problem = format!(
@@ -1762,6 +1776,14 @@ impl ClientBuilder {
         self
     }
 
+    /// The web roots of the other instances the caller knows on this one's address. Those
+    /// below this one's root are not on it: no credential of this client is sent there, by a
+    /// URL the server names or by a redirect ([`Instance::with_below`]).
+    pub fn below<'a>(mut self, roots: impl IntoIterator<Item = &'a str>) -> Self {
+        self.below = roots.into_iter().map(str::to_owned).collect();
+        self
+    }
+
     /// Called before a retry wait longer than [`retry::NOTIFY_THRESHOLD`]. The binary hooks a
     /// spinner here; the SDK's other users can ignore it.
     pub fn on_wait<F: Fn(&WaitNotice) + Send + Sync + 'static>(mut self, f: F) -> Self {
@@ -1796,6 +1818,7 @@ impl ClientBuilder {
             Some(t) => t,
             None => {
                 let mut scope = InstanceScope::new(base_url(&web_base)?)
+                    .with_below(self.below.iter().map(String::as_str))
                     .with_credential_query(self.creds.query_keys().iter().copied());
                 if self.creds.auth.is_signed() {
                     let signer =
@@ -1815,6 +1838,7 @@ impl ClientBuilder {
                 api_base,
                 web_base,
                 host,
+                below: self.below,
                 login: self.login,
                 creds: self.creds,
                 transport,

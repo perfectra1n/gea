@@ -708,9 +708,25 @@ fn pending_and_no_runs_advice_follow_the_same_r_rule() {
 // ------------------------------------------------------------------------------------ logs
 
 fn two_workflows() -> FakeTransport {
+    // The workflow files the repository has: `nope.yml` is one with no run on the commit.
+    let files = r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"},
+        {"name":"release.yml","path":".gitea/workflows/release.yml","type":"file"},
+        {"name":"nope.yml","path":".gitea/workflows/nope.yml","type":"file"}]"#;
+    let fake = on(
+        testing::transport(),
+        "GET",
+        "/api/v1/repos/o/r/contents/.gitea/workflows",
+        Canned::json(200, files),
+    );
+    let fake = on(
+        fake,
+        "GET",
+        "/api/v1/repos/o/r/contents/.github/workflows",
+        Canned::json(404, r#"{"message":"not found"}"#),
+    );
     on(
         on(
-            testing::transport(),
+            fake,
             "GET",
             &jobs_path(6442),
             Canned::json(
@@ -1479,4 +1495,68 @@ fn status_defangs_what_the_server_sent() {
         vec![serde_json::from_value(json!({"id": 7, "name": format!("build{h}")})).expect("a job")];
     let out = view::render(&resolved(None), &[view], &testing::plain_tty(), None);
     testing::assert_inert(&out);
+}
+
+/// Bug this prevents: `gea ci <sha> --workflow` naming a mistyped file saying "no run" of it and
+/// exiting 0 for a commit whose CI failed. A file that is not there, at the commit or on the
+/// default branch, is refused (exit 5); one that is there and did not run is still no run.
+#[test]
+fn a_workflow_that_is_not_there_is_never_a_pass() {
+    let contents = "/api/v1/repos/o/r/contents/.gitea/workflows";
+    let files = r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"},
+        {"name":"docs.yml","path":".gitea/workflows/docs.yml","type":"file"}]"#;
+    for (verb, given, code) in [
+        ("status", "ci.yml", 1),
+        ("status", "./.gitea/workflows/ci.yml", 1),
+        ("status", "nope.yml", 5),
+        ("status", ".gitea/workflows/nope.yml", 5),
+        ("logs", "nope.yml", 5),
+        ("rerun", "nope.yml", 5),
+        // It is there, and did not run on this commit.
+        ("status", "docs.yml", 0),
+        ("rerun", "docs.yml", 0),
+    ] {
+        let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+        let fake = on(
+            fake,
+            "GET",
+            RUNS,
+            Canned::json(200, runs_body(&[run(1, "ci.yml", "completed", "failure")])),
+        );
+        let fake = on(fake, "GET", &jobs_path(1), Canned::json(200, jobs_body(&[])));
+        let fake = on(fake, "GET", contents, Canned::json(200, files));
+        let argv = ["ci", verb, SHA, "--workflow", given, "-R", "o/r"];
+        let result = testing::run_argv(&argv, Arc::new(fake), testing::checkout);
+        let got = result.as_ref().map_or_else(gitea_core::Error::exit_code, |()| 0);
+        assert_eq!(got, code, "{verb} {given}: {result:?}");
+    }
+}
+
+/// Bug this prevents: a workflow refused as missing when gea could not tell, and a refusal
+/// printed after the empty status view. Only directories that were listed without it refuse
+/// the file; a listing refused (403) or failed leaves it unknown, and the refusal comes before
+/// anything is printed.
+#[test]
+fn a_workflow_is_refused_only_when_it_is_known_not_to_be_there() {
+    let contents = "/api/v1/repos/o/r/contents/.gitea/workflows";
+    let runs = || Canned::json(200, runs_body(&[run(1, "ci.yml", "completed", "success")]));
+    // Not listable: unknown, so the commit's status stands.
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = on(fake, "GET", RUNS, runs());
+    let fake = on(fake, "GET", contents, Canned::json(403, r#"{"message":"forbidden"}"#));
+    let argv = ["ci", "status", SHA, "--workflow", "nope.yml", "-R", "o/r"];
+    testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect("unknown is no refusal");
+    // No workflow directory on either ref: unknown too.
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = on(fake, "GET", RUNS, runs());
+    testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect("unknown is no refusal");
+    // Listed without it: refused, with nothing printed first.
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = on(fake, "GET", RUNS, runs());
+    let files = r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"}]"#;
+    let fake = on(fake, "GET", contents, Canned::json(200, files));
+    let argv = ["ci", "status", SHA, "--workflow", "nope.yml", "--json", "id", "-R", "o/r"];
+    let (result, out) = testing::run_captured(&argv, Arc::new(fake), testing::checkout);
+    assert_eq!(result.unwrap_err().exit_code(), 5);
+    assert_eq!(out, "", "nothing printed before the refusal");
 }

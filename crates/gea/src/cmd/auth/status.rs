@@ -150,7 +150,7 @@ impl Row {
     fn to_json(&self) -> Value {
         json!({
             "host": self.host.to_string(),
-            "url": self.url,
+            "url": gitea_core::http::redact::url(&self.url),
             "login": self.login,
             "active": self.active,
             "active_host": self.active_host,
@@ -196,6 +196,26 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         }
     };
     let mut emit = emit.bind(&Term::detect());
+    // Said here, where a user who cannot push looks: an instance gea answers git for, whose path
+    // git does not send, though another one shares its address.
+    let git = crate::runtime::work_dir_git();
+    // Only about the instances reported, and those sharing an address with one.
+    let about_selected = |url: &str| {
+        selected.iter().any(|k| k.same_host(url, gitea_core::config::HostPart::Authority))
+    };
+    for super::setup_git::MissingPath { url, .. } in
+        super::setup_git::paths_missing(git.as_ref(), &setup.hosts)
+    {
+        if !about_selected(&url) {
+            continue;
+        }
+        let url = gitea_core::http::redact::url(&url);
+        crate::cmd::support::warn(&format!(
+            "warning: git asks gea about {url} without the repository's path, so gea cannot tell \
+             it from another instance on that address and answers nothing; run `gea auth \
+             setup-git --host {url}`"
+        ));
+    }
 
     if selected.is_empty() {
         // `[]` and exit 0 under a machine flag, for the same reason an empty list is not an error
@@ -528,7 +548,7 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             if current.is_some() {
                 writeln!(out)?;
             }
-            writeln!(out, "{} ({})", row.host, row.url)?;
+            writeln!(out, "{} ({})", row.host, gitea_core::http::redact::url(&row.url))?;
             current = Some(&row.host);
         }
         match &row.outcome {

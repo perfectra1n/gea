@@ -395,6 +395,19 @@ fn here<'a>(rt: &'a Runtime, globals: &GlobalOpts) -> Result<&'a RepoContext> {
     rt.repo(globals)
 }
 
+/// [`here`], for a command given `run`: a run URL on this instance names its own repository,
+/// by the rule a pull request URL follows (`resolve::repo_for_url`). It wins over the
+/// checkout's remotes, and must agree with a repository named outright.
+fn here_for(rt: &Runtime, globals: &GlobalOpts, run: Option<&RunRef>) -> Result<RepoContext> {
+    match run {
+        Some(RunRef::Url(url)) => {
+            let on = url.clone().on(rt.host())?;
+            crate::cmd::support::resolve::repo_for_url(rt, globals, url.as_str(), &on.slug)
+        }
+        Some(RunRef::Bare(_) | RunRef::Number(_)) | None => here(rt, globals).cloned(),
+    }
+}
+
 /// The generated client takes run and job ids as `i32` — the spec declares them `integer` with no
 /// format — while the ids themselves are `int64`. An id past `i32::MAX` is refused here with a
 /// message rather than wrapped into someone else's run.

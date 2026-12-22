@@ -788,6 +788,11 @@ fn config_reads_only(args: &[String]) -> bool {
         "--includes",
         "--show-origin",
         "--show-scope",
+        // The types before `--type=` (git 2.18), which every git reads.
+        "--bool",
+        "--int",
+        "--bool-or-int",
+        "--path",
     ];
     let mut flags = args.iter().filter(|a| a.starts_with('-'));
     let has_get = args.iter().any(|a| GETS.contains(&a.as_str()));
@@ -1162,6 +1167,7 @@ mod tests {
             &["tag", "--list", "v*"],
             &["version"],
             &["config", "--get-urlmatch", "credential.helper", "https://h/"],
+            &["config", "--bool", "--get-urlmatch", "credential.useHttpPath", "https://h/"],
             // How `GitCli` carries `--insecure-skip-tls-verify`'s trusted roots, should they ever
             // reach an argv: git's own options, skipped before the subcommand is classified.
             &["-c", "http.https://h/.sslVerify=false", "fetch", "origin", "main"],

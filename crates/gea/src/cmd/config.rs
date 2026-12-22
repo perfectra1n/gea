@@ -219,6 +219,11 @@ struct Loaded {
     /// `None` without `--host`: `hosts.toml` is then not read at all, so one that does not load
     /// does not stand in the way of a preference.
     host: Option<(Hosts, HostKey)>,
+    /// `--host` as typed: named with `https://`, an instance setting written for a host saved
+    /// over http moves it to https, as `auth login --host https://…` does.
+    typed: Option<String>,
+    /// The saved address [`Loaded::instance`] moved to https, before and after, said once saved.
+    moved: Option<(String, String)>,
 }
 
 impl Loaded {
@@ -230,11 +235,16 @@ impl Loaded {
     /// nothing.
     fn of(globals: &GlobalOpts) -> Result<Self> {
         let Some(typed) = globals.host.as_deref() else {
-            return Ok(Self { config: Setup::load_config()?, host: None });
+            return Ok(Self {
+                config: Setup::load_config()?,
+                host: None,
+                typed: None,
+                moved: None,
+            });
         };
         let Setup { config, hosts } = Setup::load()?;
         let host = hosts.config_key(typed)?;
-        Ok(Self { config, host: Some((hosts, host)) })
+        Ok(Self { config, host: Some((hosts, host)), typed: Some(typed.to_owned()), moved: None })
     }
 
     /// The per-host section `--host` selects, or `None`.
@@ -244,12 +254,21 @@ impl Loaded {
 
     /// The configured host an instance setting `key` belongs to, with the saved hosts:
     /// `--host` is required, and must name a host `hosts.toml` has.
-    fn instance(&mut self, key: InstanceKey) -> Result<(&mut Hosts, HostKey)> {
+    ///
+    /// Only a write (`upgrade`) moves a host saved over http to https when `--host` names it
+    /// over https: reading or removing a setting changes nothing else.
+    fn instance(&mut self, key: InstanceKey, upgrade: bool) -> Result<(&mut Hosts, HostKey)> {
         match &mut self.host {
             Some((hosts, section)) => {
                 // A saved host's section is under its saved name; anything else is refused,
                 // listing the saved hosts.
                 let host = hosts.lookup(section.as_str())?;
+                if let Some(typed) = self.typed.as_deref().filter(|t| {
+                    upgrade && t.trim().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                }) {
+                    // Only the entry `section` names, and only its address: never `active`.
+                    self.moved = hosts.move_to_https(typed)?;
+                }
                 Ok((hosts, host))
             }
             None => Err(no_instance_named(key, &Setup::load()?.hosts)),
@@ -275,7 +294,7 @@ fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
     let found = match args.key {
         Key::Pref(k) => pref_value(&loaded.config, loaded.section().map(HostKey::as_str), k),
         Key::Instance(k) => {
-            let (hosts, host) = loaded.instance(k)?;
+            let (hosts, host) = loaded.instance(k, false)?;
             instance_value(hosts, &host, k)
         }
     };
@@ -380,11 +399,18 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
             }
         }
         Key::Instance(k) => {
-            let (hosts, host) = loaded.instance(k)?;
+            let (hosts, host) = loaded.instance(k, true)?;
             // Files the user names resolve against the shell's directory, not `--cwd`.
             let cwd = std::env::current_dir()?;
             let cleared = hosts.instance_set(&host, k, &args.value, &cwd)?;
             hosts.save()?;
+            if let Some((was, now)) = loaded.moved.take() {
+                support::warn(&format!(
+                    "note: the saved address of {host} changed from {} to {}",
+                    gitea_core::http::redact::url(&was),
+                    gitea_core::http::redact::url(&now)
+                ));
+            }
             support::note(&term, &format!("{k} set for {host}"));
             if k == InstanceKey::CaFile {
                 support::warn(&gitea_core::context::git::GitTls::ca_file_note(host.as_str()));
@@ -420,7 +446,7 @@ fn unset(globals: &GlobalOpts, args: &UnsetArgs) -> Result<()> {
             if removed { vec![k.as_str()] } else { Vec::new() }
         }
         Key::Instance(k) => {
-            let (hosts, host) = loaded.instance(k)?;
+            let (hosts, host) = loaded.instance(k, false)?;
             let removed = hosts.instance_unset(&host, k)?;
             hosts.save_if_dirty()?;
             removed.iter().map(|k| k.as_str()).collect()

@@ -178,11 +178,15 @@ async fn execute(
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
+    let client = rt.web_client()?;
     let mut reached = Reached::No;
-    let sent = request(rt, m, &path, body, &mut reached).await;
+    let sent = request(rt, m.clone(), &path, body, &mut reached).await;
     let resp = after_request(rt.term(), globals, sent, reached)?;
     outcome(rt.term(), globals, args, &triad, &resp)?;
-    classify(&resp, &path)
+    if let Some(note) = classify(&resp, &path, &m, &client)? {
+        crate::cmd::support::warn(&note);
+    }
+    Ok(())
 }
 
 /// [`write_outcome`], with `--output`'s file emptied when writing it fails (a `--jq` or
@@ -404,7 +408,7 @@ fn write_outcome(
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
 ) -> Result<Option<gitea_core::Error>> {
-    if args.include || resp.status.is_success() || resp.status.is_redirection() {
+    if args.include || resp.status.is_success() {
         write_response(term, globals, args, triad, resp)
     } else {
         crate::cmd::support::Emit::plain(globals).bind(term).nothing().map(|()| None)
@@ -430,7 +434,14 @@ fn write_response(
     if args.include {
         writeln!(out, "HTTP/1.1 {}", resp.status)?;
         for (name, value) in &resp.headers {
-            writeln!(out, "{name}: {}", value.to_str().unwrap_or("<binary>"))?;
+            // A sign-in answer sets a session cookie, a bearer credential like a token: masked,
+            // as `gea api -i` masks it.
+            let value = value.to_str().unwrap_or("<binary>");
+            writeln!(
+                out,
+                "{name}: {}",
+                gitea_core::http::redact::header_value(name.as_str(), value)
+            )?;
         }
         writeln!(out)?;
     }
@@ -484,9 +495,52 @@ fn write_response(
 /// Without this `gea web` exits 0 on a 404 or a 403, so a script cannot tell a refused write
 /// from a successful one — and neither could this command's own integration tests, which is how
 /// it was found.
-fn classify(resp: &WebResponse, path: &str) -> Result<()> {
-    if resp.status.is_success() || resp.status.is_redirection() {
-        return Ok(());
+fn classify(
+    resp: &WebResponse,
+    path: &str,
+    method: &Method,
+    client: &WebClient,
+) -> Result<Option<String>> {
+    // Not Modified is no redirect: the page is as the client already has it.
+    if resp.status.is_success() || resp.status.as_u16() == 304 {
+        return Ok(None);
+    }
+    // gea follows no redirect on a web route. After a write, a `302` or `303` back onto the
+    // instance is how Gitea answers a form it took ("done, see there"): success, with where it
+    // pointed said and not followed, since following it would send the session there. Any other
+    // redirect is no success: Gitea redirects a renamed repository to its new name, and an
+    // account that must change its password to that page.
+    if matches!(resp.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        let location = resp.location().unwrap_or_default();
+        let shown = gitea_core::http::redact::url(location);
+        let write = !gitea_core::dry_run::is_read(method);
+        // Gitea's sign-in and account pages are where it sends a request it did not act on.
+        // A form Gitea refused redirects back with its error in the flash cookie.
+        if let Some(said) = resp.flash_error() {
+            return Err(Error::new(ErrorKind::UnexpectedStatus {
+                status: resp.status.as_u16(),
+                body_excerpt: format!("{path}: Gitea refused it: {said}"),
+            }));
+        }
+        if write
+            && matches!(resp.status.as_u16(), 302 | 303)
+            && client.holds(location)
+            && !client.is_account_detour(location)
+        {
+            return Ok(Some(format!(
+                "note: {} {path}: done; the server pointed to {shown}, which gea web does not \
+                 follow",
+                resp.status
+            )));
+        }
+        return Err(Error::new(ErrorKind::UnexpectedStatus {
+            status: resp.status.as_u16(),
+            body_excerpt: format!(
+                "{path} redirected to {}, which gea web does not follow; check it there, or \
+                 with -i",
+                if shown.is_empty() { "nowhere it named".into() } else { shown },
+            ),
+        }));
     }
     // Gitea answers a refused web write with a JSON `{"message": …}`; prefer its words.
     let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
@@ -697,6 +751,77 @@ mod tests {
             header: Vec::new(),
             include: false,
         }
+    }
+
+    /// Bug this prevents: a redirect from a web route reported as success, exit 0, though Gitea
+    /// answers a renamed repository and an account that must change its password with one. A
+    /// write's `302`/`303` back onto the instance is Gitea's "done", and is success, said; any
+    /// other redirect fails, and not as a usage error.
+    #[test]
+    fn only_a_writes_redirect_onto_the_instance_is_success() {
+        let answer = |status: u16, location: Option<&str>| {
+            let mut resp = WebResponse {
+                status: status.to_string().parse().unwrap(),
+                headers: Default::default(),
+                body: Default::default(),
+            };
+            if let Some(l) = location {
+                resp.headers.insert("location", l.parse().unwrap());
+            }
+            resp
+        };
+        let client = WebClient::new("https://h.example/gitea", "gea/test").unwrap();
+        let (get, post) = (Method::GET, Method::POST);
+        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, &client);
+        assert_eq!(ok(200, None, &get).unwrap(), None);
+        // Not Modified is no redirect: the page is as the client has it.
+        assert_eq!(ok(304, None, &get).unwrap(), None);
+        assert_eq!(ok(304, None, &post).unwrap(), None);
+        for (status, location) in
+            [(303, "/gitea/o/r/projects/3"), (302, "https://h.example/gitea/o/r")]
+        {
+            let note = ok(status, Some(location), &post).unwrap().expect("said");
+            assert!(note.contains(location), "{note}");
+        }
+        for (status, location, method) in [
+            (303, Some("/gitea/o/r/projects"), &get),
+            (307, Some("/gitea/o/r/projects"), &post),
+            (303, Some("/other-app/x"), &post),
+            (303, Some("https://evil.example/x?token=s3cret"), &post),
+            (302, None, &post),
+            (301, Some("/gitea/new/r/projects"), &get),
+            // Where Gitea sends a write it did not act on.
+            (303, Some("/gitea/user/login?redirect_to=%2Fgitea%2Fo%2Fr"), &post),
+            (302, Some("/gitea/user/settings/change_password"), &post),
+            (302, Some("/gitea/user/activate"), &post),
+            (303, Some("https://h.example/gitea/user/two_factor"), &post),
+            (302, Some("/gitea/user/webauthn"), &post),
+            (302, Some("/gitea/user/link_account"), &post),
+            (302, Some("/gitea/user/login/openid"), &post),
+        ] {
+            let e = ok(status, location, method).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{status} {location:?}: {e}");
+            assert!(!e.to_string().contains("s3cret"), "{e}");
+        }
+        // A form Gitea refused comes back to itself with the error in its flash cookie: no
+        // success, and Gitea's words said.
+        for cookie in [
+            "gitea_flash=error%3DThe%2Bname%2Bis%2Balready%2Btaken; Path=/",
+            "gitea_flash=error=The+name+is+already+taken; Path=/",
+        ] {
+            let mut refused = answer(303, Some("/gitea/o/r/projects/new"));
+            refused.headers.insert("set-cookie", cookie.parse().unwrap());
+            let e = classify(&refused, "o/r/projects/new", &post, &client).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{cookie}");
+            let shown = gitea_core::error::render::render(
+                &e,
+                gitea_core::error::render::Color::from_tty(false),
+            );
+            assert!(shown.contains("The name is already taken"), "{cookie}: {shown}");
+        }
+        let mut done = answer(303, Some("/gitea/o/r/projects/3"));
+        done.headers.insert("set-cookie", "gitea_flash=success%3DCreated; Path=/".parse().unwrap());
+        assert!(classify(&done, "o/r/projects/new", &post, &client).unwrap().is_some());
     }
 
     #[test]

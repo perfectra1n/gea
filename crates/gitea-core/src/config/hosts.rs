@@ -705,6 +705,36 @@ impl Hosts {
                 });
             }
         }
+        // Written by an earlier version whenever a token came from the environment, which hid
+        // the stored one from then on. The environment is no store a host's credentials are
+        // kept in; asking for it for good is `config.toml`'s `credential_store` to do.
+        for h in &mut data.hosts {
+            h.credential_store = h.credential_store.filter(|s| *s != CredentialStore::Env);
+            // A password in an address would be printed wherever the address is (`auth status`,
+            // `browse`, `doctor`), and gea sends the credential it keeps for the host instead.
+            match without_userinfo(&h.url) {
+                Some(Ok(clean)) => h.url = clean,
+                // An `@` the address cannot be read around (a `/` in the password): left as it
+                // is, never rewritten to a masked value that names no instance, and said.
+                Some(Err(())) => {
+                    let masked = crate::http::redact::url(&h.url).into_owned();
+                    warnings.push(ErrorKind::Warning {
+                        problem: format!(
+                            "hosts.toml saves the address '{masked}' for '{}' with what looks \
+                             like credentials in it, which gea cannot read around; remove them \
+                             from its url",
+                            h.name
+                        ),
+                        fix: WarningFix::RemoveCredentials {
+                            masked,
+                            host: h.name.to_string(),
+                            path: path.to_owned(),
+                        },
+                    });
+                }
+                None => {}
+            }
+        }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
 
@@ -818,12 +848,22 @@ impl Hosts {
     ///
     /// A host already saved under any spelling of `input` ([`Hosts::resolve`]) is that host,
     /// under the name it is saved as; a new one is saved as [`HostKey::parse`] spells it.
+    ///
+    /// A saved host named with `https://` that is saved over plain http is moved to https: this
+    /// is how `auth login --host https://NAME`, the remedy [`Hosts::resolve`] gives for such a
+    /// host, takes effect. (Named with `http://`, an https entry stays https.)
     pub fn add_host(&mut self, input: &str) -> Result<&mut HostEntry> {
-        let saved = self.resolve(input)?.map(|h| h.name.clone());
+        let saved = self.naming(input)?.map(|h| h.name.clone());
         let at = saved.and_then(|name| self.data.hosts.iter().position(|h| h.name == name));
         self.dirty = true;
         let pos = match at {
-            Some(pos) => pos,
+            Some(pos) => {
+                if has_scheme(input, "https") {
+                    let entry = &mut self.data.hosts[pos];
+                    entry.url = to_https(&entry.url);
+                }
+                pos
+            }
             None => {
                 let entry = HostEntry::from_input(input)?;
                 // Sorted so the file's diff is stable across `auth login` runs.
@@ -838,6 +878,31 @@ impl Hosts {
         }
         self.settle_active();
         Ok(&mut self.data.hosts[pos])
+    }
+
+    /// Moves the saved entry `input` names to https when `input` is written with `https://` and
+    /// the entry is saved over http, as `auth login` does for a new login, and nothing else:
+    /// `active` and every other entry are left as they are. The address before and after, when
+    /// it moved; `None` when there was nothing to move. A name no entry has is refused, as
+    /// [`Hosts::lookup`] refuses it.
+    pub fn move_to_https(&mut self, input: &str) -> Result<Option<(String, String)>> {
+        if !has_scheme(input, "https") {
+            return Ok(None);
+        }
+        // Named as `add_host` names it, so an http entry is found under its https spelling.
+        let Some(name) = self.naming(input)?.map(|h| h.name.clone()) else {
+            return Err(self.unknown_host(input));
+        };
+        let Some(entry) = self.data.hosts.iter_mut().find(|h| h.name == name) else {
+            return Ok(None);
+        };
+        if !has_scheme(&entry.url, "http") {
+            return Ok(None);
+        }
+        let https = to_https(&entry.url);
+        let was = std::mem::replace(&mut entry.url, https);
+        self.dirty = true;
+        Ok(Some((was, entry.url.clone())))
     }
 
     /// Removes a host, the one entry saved under `key`, and everything under it. Moves `active` on if it named this host, however
@@ -897,8 +962,12 @@ impl Hosts {
 
     /// Records which credential store actually worked for this host, so the next invocation
     /// does not repeat a probe that failed.
+    ///
+    /// The environment is never recorded: a variable set for one command says nothing about the
+    /// next, and a recorded `env` would keep the stored credentials from being read at all.
     pub fn set_cached_store(&mut self, key: &HostKey, store: CredentialStore) {
-        if let Some(h) = self.data.hosts.iter_mut().find(|h| &h.name == key)
+        if store != CredentialStore::Env
+            && let Some(h) = self.data.hosts.iter_mut().find(|h| &h.name == key)
             && h.credential_store != Some(store)
         {
             h.credential_store = Some(store);
@@ -1374,14 +1443,84 @@ impl Hosts {
     /// as a host, and either of two names saved for the one instance, which is how one of them
     /// is logged out. Every per-host thing is then kept under the entry's
     /// [`name`](HostEntry::name), as saved.
+    ///
+    /// A host typed with `https://` that is saved over plain `http` is refused rather than
+    /// found: reaching it as saved would send its token in the clear to a user who asked for
+    /// TLS. (Typed with `http://`, an `https` entry is found: that only adds TLS.)
     pub fn resolve(&self, input: &str) -> Result<Option<&HostEntry>> {
+        Self::over_its_scheme(input.trim(), self.naming(input)?)
+    }
+
+    /// The saved host `input` names, read as [`Hosts::resolve`] reads it but without its refusal
+    /// of a host named over https and saved over http: for what sends the host nothing, such as
+    /// removing a login or writing a setting, and for [`Hosts::add_host`], which moves such an
+    /// entry to https. Never for picking where a credential goes.
+    pub fn naming(&self, input: &str) -> Result<Option<&HostEntry>> {
         let exact = input.trim();
-        if let Some(h) = self.data.hosts.iter().find(|h| h.name.as_str() == exact) {
-            return Ok(Some(h));
-        }
-        match self.shown_as(exact) {
-            Some(h) => Ok(Some(h)),
-            None => self.find(input),
+        // A saved name carries no scheme unless it was saved with one; one written in front of
+        // it (`-R https://name/o/r`) still names that entry as saved.
+        let bare = ["https://", "http://"]
+            .iter()
+            .find_map(|scheme| {
+                exact.get(..scheme.len()).filter(|s| s.eq_ignore_ascii_case(scheme))?;
+                exact.get(scheme.len()..)
+            })
+            .unwrap_or(exact);
+        let saved = |name: &str| self.data.hosts.iter().find(|h| h.name.as_str() == name);
+        Ok(match saved(exact).or_else(|| saved(bare)) {
+            Some(h) => Some(h),
+            None => match self.shown_as(exact) {
+                Some(h) => Some(h),
+                None => self.find(input)?,
+            },
+        })
+    }
+
+    /// The saved host a URL from the environment or a server names (`$GITEA_INSTANCE_URL`), by
+    /// [`Hosts::find`]: never an exact saved name, since the URL names an instance, not an entry.
+    /// Refused, as [`Hosts::resolve`] refuses it, when written with `https://` and saved over
+    /// plain http.
+    pub fn find_url(&self, url: &str) -> Result<Option<&HostEntry>> {
+        Self::over_its_scheme(url.trim(), self.find(url)?)
+    }
+
+    /// Whether `e` is the refusal of a host named over https that is saved over plain http
+    /// ([`Hosts::resolve`]): one a command must pass on, never take for "no repository here".
+    pub fn is_plain_http_refusal(e: &Error) -> bool {
+        matches!(e.kind(), ErrorKind::Usage(m) if m.contains(PLAIN_HTTP_REFUSAL))
+    }
+
+    /// A usage error when `named`, a URL that selected the saved host `key` (a remote's, a
+    /// repository argument's), is written with `https://` and `key` is saved over plain http:
+    /// as [`Hosts::resolve`] refuses such a host typed on its own.
+    pub fn over_https_only(&self, named: &str, key: &HostKey) -> Result<()> {
+        Self::over_its_scheme(named.trim(), self.get(key)).map(|_| ())
+    }
+
+    /// `found`, the entry `named` selected, unless `named` asks for https and `found` is saved
+    /// over plain http, where its token would travel in the clear.
+    fn over_its_scheme<'a>(
+        named: &str,
+        found: Option<&'a HostEntry>,
+    ) -> Result<Option<&'a HostEntry>> {
+        match found {
+            Some(h) if has_scheme(named, "https") && has_scheme(&h.url, "http") => {
+                Err(usage(format!(
+                    "{} names {} over https, but hosts.toml saves it as {}, {PLAIN_HTTP_REFUSAL}. \
+                     To use it over https, log in to it so: {}; to use it over http as saved, \
+                     name it {}",
+                    crate::http::redact::typed(named),
+                    h.name,
+                    crate::http::redact::url(&h.url),
+                    crate::error::render::command(
+                        "auth login",
+                        Some(&format!("https://{}", h.name)),
+                        None
+                    ),
+                    crate::http::redact::url(&h.url),
+                )))
+            }
+            found => Ok(found),
         }
     }
 
@@ -1448,7 +1587,7 @@ impl Hosts {
     /// as saved ([`Hosts::resolve`]), so a setting written for it is the one read for it under
     /// any spelling; for a host that is not saved, the name as [`HostKey::parse`] spells it.
     pub fn config_key(&self, input: &str) -> Result<HostKey> {
-        match self.resolve(input)? {
+        match self.naming(input)? {
             Some(h) => Ok(h.name.clone()),
             None => HostKey::parse(input),
         }
@@ -1463,6 +1602,58 @@ impl Hosts {
         let login_as = login_spelling(given).unwrap_or_else(|| shown.clone());
         Error::new(ErrorKind::UnknownHost { given: shown, login_as, known: self.known() })
     }
+}
+
+/// `url` without the userinfo in its authority, cut at the authority's last `@`: `None` when
+/// it has none (an `@` in its path included), an `Err` when what stands before an `@` past the
+/// authority reads as a userinfo cut short (`me:s3cr/et@h`, a `/` in the password), which
+/// nothing should rewrite.
+fn without_userinfo(url: &str) -> Option<std::result::Result<String, ()>> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    match authority.rfind('@') {
+        Some(at) => Some(Ok(format!("{scheme}://{}{tail}", &authority[at + 1..]))),
+        // An `@` past the authority is a path's own unless what stands before the first one
+        // reads as a userinfo cut short at a `/` in its password (`me:s3cr/et@h`).
+        None => {
+            let (before, after_at) = rest.split_once('@')?;
+            let first = before.split('/').next().unwrap_or(before);
+            // A bracketed IPv6 literal's colons are its own: only one after the `]` is a port's.
+            let colon_part = match first.strip_prefix('[') {
+                Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest),
+                None => first,
+            };
+            let (_, after) = colon_part.split_once(':')?;
+            let digits = !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit());
+            // `user:pa` of `user:pa/ss@host`: a `:` before the first `/` followed by no port. A
+            // password of digits reads as a port, and is told from one by what follows the `@`:
+            // a host (`me:1234/abc@h.example`), where a path's `@` is followed by more path.
+            let host_after = after_at.split(['/', '?', '#']).next().unwrap_or_default();
+            let names_a_host = host_after.contains('.')
+                || host_after.starts_with('[')
+                || host_after.eq_ignore_ascii_case("localhost");
+            (!digits || names_a_host).then_some(Err(()))
+        }
+    }
+}
+
+/// What every refusal of a host named over https and saved over http says, by which
+/// [`Hosts::is_plain_http_refusal`] knows one.
+const PLAIN_HTTP_REFUSAL: &str = "over plain http, where its token would travel in the clear";
+
+/// `url` over https: an `http://` in front of it replaced, its port and path kept. A port is
+/// kept as written, so `http://h:3000` becomes `https://h:3000`.
+fn to_https(url: &str) -> String {
+    match url.trim().split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => format!("https://{rest}"),
+        _ => url.to_owned(),
+    }
+}
+
+/// Whether `value` is written with `scheme://`, in any case.
+fn has_scheme(value: &str, scheme: &str) -> bool {
+    value.trim().split_once("://").is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
 }
 
 /// How `gea auth login --host` must name the host `given` reads as, for a remedy to paste: without
@@ -2348,6 +2539,79 @@ mod tests {
         // Never leave `active` pointing at a host that is gone.
         assert_ne!(h.active().unwrap(), Some(&a));
         assert!(h.active().unwrap().is_some());
+    }
+
+    /// Bug this prevents: a `user:password@` in a saved address printed wherever gea prints
+    /// the address. It is dropped when the file is read.
+    #[test]
+    fn a_password_in_a_saved_address_is_dropped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        for (url, want) in [
+            ("https://me:s3cret@h.example", "https://h.example"),
+            ("https://me:s3cret@h.example:3000/gitea", "https://h.example:3000/gitea"),
+            ("https://s3cret@h.example/", "https://h.example/"),
+            ("https://me:p@ss@h.example/gitea", "https://h.example/gitea"),
+        ] {
+            std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
+                .unwrap();
+            let hosts = Hosts::load_at(&path).unwrap();
+            assert_eq!(hosts.hosts()[0].url, want, "{url}");
+            assert!(!format!("{:?}", hosts.warnings()).contains("cannot read around"), "{url}");
+        }
+        // An `@` in a path is no userinfo, behind a port too: the address is left alone, and
+        // nothing said.
+        for url in
+            ["https://h.example/gitea@2", "https://h.example:3000/gitea@2", "http://[::1]:3000/x@y"]
+        {
+            let toml = format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n");
+            std::fs::write(&path, toml).unwrap();
+            let hosts = Hosts::load_at(&path).unwrap();
+            assert_eq!(hosts.hosts()[0].url, url);
+            let said = format!("{:?}", hosts.warnings());
+            assert!(!said.contains("cannot read around"), "{url}: {said}");
+        }
+        // One whose `@` cannot be read around is left as it is, never masked, and said: a
+        // password of digits, which reads as a port, among them.
+        for url in ["https://me:1234/abc@h.example", "https://me:99/x@[::1]/gitea"] {
+            let toml = format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n");
+            std::fs::write(&path, toml).unwrap();
+            let hosts = Hosts::load_at(&path).unwrap();
+            let said = format!("{:?}", hosts.warnings());
+            assert!(said.contains("cannot read around"), "{url}: {said}");
+            assert!(!said.contains("1234/abc") && !said.contains("99/x"), "{url}: {said}");
+        }
+        let url = "https://me:s3cr/et@h.example";
+        std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
+            .unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        assert_eq!(hosts.hosts()[0].url, url);
+        assert!(!hosts.hosts()[0].url.contains("<redacted>"));
+        let said = format!("{:?}", hosts.warnings());
+        assert!(said.contains("cannot read around") && !said.contains("s3cr"), "{said}");
+    }
+
+    /// Bug this prevents: `credential_store = "env"`, which an earlier version recorded after one
+    /// run whose token came from the environment, hiding the stored credentials for good. Such
+    /// an entry is ignored when the file is read, and the environment is never recorded.
+    #[test]
+    fn the_environment_is_never_a_hosts_recorded_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+             credential_store = \"env\"\n",
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        assert_eq!(hosts.cached_store(&key), None);
+        hosts.set_cached_store(&key, CredentialStore::Env);
+        assert_eq!(hosts.cached_store(&key), None);
+        assert!(!hosts.is_dirty());
+        hosts.set_cached_store(&key, CredentialStore::File);
+        assert_eq!(hosts.cached_store(&key), Some(CredentialStore::File));
     }
 
     /// Bug this prevents: logging out one of two names saved for the one instance, while it was

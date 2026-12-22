@@ -350,8 +350,10 @@ impl GitCtx for GitCli {
     }
 
     fn current_branch(&self) -> Result<Option<String>> {
-        let out = self.try_run(&["branch", "--show-current"])?;
-        let name = out.stdout.trim();
+        // `symbolic-ref`, which every git has (`branch --show-current` is git 2.22's): it fails,
+        // quietly, on a detached HEAD, and names the branch of an unborn one too.
+        let out = self.try_run(&["symbolic-ref", "--quiet", "HEAD"])?;
+        let name = out.stdout.trim().strip_prefix("refs/heads/").unwrap_or_default();
         Ok(if out.ok && !name.is_empty() { Some(name.to_owned()) } else { None })
     }
 

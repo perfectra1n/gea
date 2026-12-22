@@ -7,7 +7,7 @@ use gitea_client::Api;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
 use gitea_core::http::redact;
-use gitea_core::types::{RepoRef, RepoSlug, refuse_other_host};
+use gitea_core::types::{RepoRef, RepoSlug, refuse_other_host, refuse_plain_http};
 
 use super::Refusal;
 
@@ -62,6 +62,7 @@ impl RepoArg {
     ) -> Result<RepoSlug> {
         if let Some(named) = &self.host {
             refuse_other_host(&self.typed, named, host)?;
+            refuse_plain_http(&self.typed, named, api.client().web_base())?;
         }
         let owner = match (&self.owner, default) {
             (Some(owner), _) => owner.clone(),
@@ -136,7 +137,7 @@ mod tests {
         assert_eq!(parts("h.example/me/gea"), (some("h.example"), some("me"), "gea".to_owned()));
         assert_eq!(
             parts("https://h.example/me/gea.git"),
-            (some("h.example"), some("me"), "gea".to_owned())
+            (some("https://h.example"), some("me"), "gea".to_owned())
         );
     }
 
@@ -166,6 +167,28 @@ mod tests {
         let e = complete("other.example/them/anvil", DefaultOwner::Me).await.unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("add --host other.example"), "{e}");
+    }
+
+    /// Bug this prevents: a repository argument written with `https://` acted on through a
+    /// client that reaches its instance over plain http, sending the token in the clear.
+    #[tokio::test]
+    async fn an_https_repository_on_a_plain_http_client_is_refused() {
+        let arg: RepoArg = "https://git.example.org/them/anvil".parse().unwrap();
+        let host = HostKey::parse("git.example.org").expect("a host");
+        let fake = std::sync::Arc::new(gitea_core::http::FakeTransport::new());
+        let plain = gitea_client::Api::new(
+            gitea_core::http::Client::builder(
+                "http://git.example.org",
+                gitea_core::http::Auth::None,
+            )
+            .transport(fake)
+            .build()
+            .unwrap(),
+        );
+        let e = arg.complete(&host, &plain, DefaultOwner::Me).await.unwrap_err();
+        assert!(e.to_string().contains("over plain http"), "{e}");
+        let ok: RepoArg = "http://git.example.org/them/anvil".parse().unwrap();
+        assert!(ok.complete(&host, &plain, DefaultOwner::Me).await.is_ok());
     }
 
     /// Bug this prevents: the host of a subpath install, or one written with its default port,

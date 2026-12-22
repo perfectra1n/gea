@@ -635,6 +635,81 @@ pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
     })
 }
 
+/// The branch checked out in `rt`'s checkout, for a command about `repo`: refused when this is
+/// not a checkout of `repo` ([`checkout_is_of`]), whose branch of the same name is another one.
+/// `instead` is as for [`current_branch`].
+pub async fn current_branch_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+    instead: &str,
+) -> Result<String> {
+    let branch = current_branch(rt.git(), instead)?;
+    in_checkout_of(rt, repo, instead).await?;
+    Ok(branch)
+}
+
+/// Refuses to go by what is checked out in `rt`'s checkout when it is not one of `repo`
+/// ([`checkout_is_of`]): `-R x/y` inside a checkout of `o/r` on `feat` means x/y, whose `feat`
+/// is another branch.
+pub async fn in_checkout_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+    instead: &str,
+) -> Result<()> {
+    if checkout_is_of(rt, repo).await {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "this is not a checkout of {}, so what is checked out here does not say what to act on \
+         there; pass {instead}",
+        repo.slug
+    )))
+}
+
+/// Whether `rt`'s checkout is one of `repo`: a remote here ties it
+/// ([`crate::cmd::repo::is_checkout_of`]), or `repo` was pinned with `gea repo set-default` on
+/// a remote whose own repository is a fork of it, as the server says (the fork whose `origin`
+/// is `me/r`, pinned to the upstream `o/r`). A pin with neither is no tie: `set-default p/q` in
+/// a checkout of `o/r` does not make what is checked out here p/q's. Git that cannot be run is
+/// no checkout.
+pub async fn checkout_is_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+) -> bool {
+    let targets = rt.remote_targets();
+    let tied = crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
+        .unwrap_or(false);
+    tied || pinned_on_a_fork_of(rt, repo).await
+}
+
+/// Whether `repo` is pinned on a remote whose repository, on `rt`'s instance, the server says
+/// is a fork of `repo`. A remote gea cannot place, or a server that cannot say, ties nothing.
+async fn pinned_on_a_fork_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+) -> bool {
+    use gitea_core::context::{RepoSource, remote_url};
+    let RepoSource::GitConfig { remote, .. } = &repo.source else { return false };
+    let Ok(remotes) = rt.git().remotes() else { return false };
+    let keys = [rt.remote_target()];
+    let own = remotes.iter().filter(|r| &r.name == remote).flat_map(|r| r.urls()).find_map(|url| {
+        match remote_url::resolve(url, &keys) {
+            remote_url::Resolution::Matched { slug, .. } => Some(slug),
+            _ => None,
+        }
+    });
+    let Some(own) = own else { return false };
+    if own.same_repo(&repo.slug) {
+        return true;
+    }
+    let api = super::api(rt);
+    let Ok(there) = api.repo().get(&own.owner, &own.name).await else { return false };
+    there.parent.as_deref().is_some_and(|parent| {
+        let owner = parent.owner.as_ref().map(|o| o.login.as_str()).unwrap_or_default();
+        RepoSlug::new(owner, parent.name.as_str()).same_repo(&repo.slug)
+    })
+}
+
 /// Whether `slug` has `branch`: asked of the server, which alone knows whether a local branch
 /// was pushed there (and not deleted since).
 ///
@@ -722,6 +797,62 @@ pub fn local_head(git: &dyn GitCtx) -> Option<CommitSha> {
 /// its current branch says nothing about where to look.
 pub fn from_checkout(source: &RepoSource) -> bool {
     matches!(source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. })
+}
+
+/// The repository the user named outright for this command (`-R`, the environment, a
+/// `gea repo set-default owner/name` choice), or `None` when the command has only the
+/// checkout's remotes or nothing to go on: see [`gitea_core::context::named_repo`], which
+/// resolves no remote, so a checkout that would not resolve is no name and no failure.
+pub fn named_repo(
+    rt: &crate::runtime::Runtime,
+    globals: &crate::global::GlobalOpts,
+) -> Result<Option<(RepoSlug, RepoSource)>> {
+    gitea_core::context::named_repo(globals.repo.as_ref(), rt.git(), &crate::env::PROCESS)
+}
+
+/// The repository a command works in when it was given `typed`, a pull request or run URL
+/// naming `slug` on the instance the command talks to: the one rule for both.
+///
+/// The URL names its own repository, and wins over the checkout's remotes and over a
+/// `set-default` pin, both only defaults. A repository named for this command, by `-R` or the
+/// environment, and the URL must agree, or the command is refused before any request, naming
+/// both and the way out. A URL written with
+/// `https://` is refused when the command reaches the instance over plain http.
+pub fn repo_for_url(
+    rt: &crate::runtime::Runtime,
+    globals: &crate::global::GlobalOpts,
+    typed: &str,
+    slug: &RepoSlug,
+) -> Result<gitea_core::context::RepoContext> {
+    gitea_core::types::refuse_plain_http(typed, typed, rt.client().web_base())?;
+    // A `set-default` pin is a default, which the URL overrides; `-R` and the environment
+    // name a repository for this command, and must agree with it.
+    let source = match named_repo(rt, globals)? {
+        Some((named, source)) if source.is_named() && !named.same_repo(slug) => {
+            let remedy = match &source {
+                RepoSource::Env { var } => format!("unset {var}, or set it to {slug}"),
+                _ => format!("pass -R {slug}, or drop -R"),
+            };
+            return Err(super::usage(format!(
+                "{typed} is about {slug}, but {source} names {named}; they must agree: {remedy}"
+            )));
+        }
+        Some((_, source)) if source.is_named() => source,
+        // The URL's repository is the checkout's own: what the checkout says of it (its
+        // branch, its `HEAD`) still speaks for it, so its source is kept.
+        Some(_) | None => match rt.repo(globals) {
+            Ok(here) if here.host == *rt.host() && here.slug.same_repo(slug) => {
+                return Ok(here.clone());
+            }
+            _ => RepoSource::Url,
+        },
+    };
+    Ok(gitea_core::context::RepoContext {
+        host: rt.host().clone(),
+        login: rt.login().map(str::to_owned),
+        slug: slug.clone(),
+        source,
+    })
 }
 
 /// The commit at the tip of `branch` on the server. A branch that does not exist is

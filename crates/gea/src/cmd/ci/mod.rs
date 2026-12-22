@@ -347,7 +347,25 @@ pub(crate) fn no_runs_error(
 }
 
 /// The stderr note for a commit with nothing selected, and a check for the usual reason.
+///
+/// A `--workflow` that names no file, at the commit or on the default branch, is refused
+/// instead: no run of a mistyped workflow says nothing about the commit, and must not pass.
 pub(crate) async fn no_runs(
+    rt: &Runtime,
+    api: &Api,
+    resolved: &Resolved,
+    runs: &[ActionWorkflowRun],
+    workflow: Option<&str>,
+) -> Result<()> {
+    if let Some(w) = workflow {
+        crate::cmd::workflow::must_exist(api, &resolved.slug, w, &resolved.sha).await?;
+    }
+    note_no_runs(rt, api, resolved, runs, workflow).await;
+    Ok(())
+}
+
+/// [`no_runs`]'s note alone, for a caller that checked the workflow before printing anything.
+async fn note_no_runs(
     rt: &Runtime,
     api: &Api,
     resolved: &Resolved,
@@ -430,6 +448,12 @@ pub(crate) async fn report(
     shown: &Shown<'_>,
 ) -> Result<()> {
     let Shown { resolved, runs, selected, workflow } = *shown;
+    // Before anything is printed: a workflow that is not there is refused, not shown as empty.
+    if selected.is_empty()
+        && let Some(w) = workflow
+    {
+        crate::cmd::workflow::must_exist(api, &resolved.slug, w, &resolved.sha).await?;
+    }
     let machine = emit.machine();
     // The waiting diagnosis costs requests and only the human view prints it.
     let mut views = view::gather(api, &resolved.slug, selected, !machine).await?;
@@ -442,7 +466,7 @@ pub(crate) async fn report(
         emit.text(&view::render(resolved, &views, &drawn, next.as_deref()))?;
     }
     if selected.is_empty() {
-        no_runs(rt, api, resolved, runs, workflow).await;
+        note_no_runs(rt, api, resolved, runs, workflow).await;
     }
     view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci))
 }
@@ -460,7 +484,7 @@ async fn rerun(
     let runs = target::runs_for_sha(api, &resolved.slug, &resolved.sha).await?;
     let selected = select(&runs, false, args.workflow.as_deref());
     if selected.is_empty() {
-        no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await;
+        no_runs(rt, api, &resolved, &runs, args.workflow.as_deref()).await?;
         return emit.nothing();
     }
     let reruns = rerun_failed(api, &resolved.slug, &selected, support::warn).await;

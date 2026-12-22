@@ -29,7 +29,7 @@ pub(super) async fn logs(
     api: &Api,
     args: &LogsArgs,
 ) -> Result<()> {
-    let here = here(rt, globals)?;
+    let here = &here_for(rt, globals, args.run.as_ref())?;
     let slug = &here.slug;
     let given = run_or_pick(rt, api, slug, args.run.as_ref(), Pickable::Any).await?;
     let (run, jobs) = fetch_view(api, here, &given).await?;
@@ -264,7 +264,7 @@ pub(crate) async fn fetch_view(
     let guess = match r {
         RunRef::Bare(id) => *id,
         // Checked before either request: a URL on another instance names no run here.
-        RunRef::Url(url) => url.clone().on(&here.host)?.page.run,
+        RunRef::Url(url) => super::run_ref::page_in(url, here)?.run,
         RunRef::Number(_) => {
             let run = resolve_run(api, here, r, Fallback::ToNumber).await?;
             let jobs = fetch_jobs(api, slug, run.id).await?;

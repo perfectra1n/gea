@@ -326,7 +326,7 @@ fn upgrade_replaces_the_running_binary_with_the_released_one() {
     assert!(text(&out.stderr).contains("release URLs are overridden"), "{}", text(&out.stderr));
 
     // And it is now the new version, for real: run what is at the path.
-    let version = output_of(Command::new(&sandbox.exe).arg("--version"));
+    let version = output_of(Command::new(&sandbox.exe).current_dir(&sandbox.root).arg("--version"));
     assert_eq!(text(&version.stdout).trim(), format!("gea {NEW} (Gitea API 0.0.0)"));
 }
 

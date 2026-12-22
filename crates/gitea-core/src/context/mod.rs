@@ -41,7 +41,7 @@
 pub mod git;
 pub mod remote_url;
 
-use crate::config::{Env, HostKey, Hosts};
+use crate::config::{Env, HostKey, HostPart, Hosts};
 use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result, usage};
 use crate::types::{RepoRef, RepoSlug};
 
@@ -124,6 +124,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             RESOLVED_BASE => {
                 for url in remote.urls() {
                     if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
+                        hosts.over_https_only(url, host)?;
                         return hosts.lookup_seen(host.as_str()).map(Some);
                     }
                 }
@@ -145,6 +146,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     for remote in &remotes {
         for url in remote.urls() {
             if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
+                hosts.over_https_only(url, host)?;
                 return hosts.lookup_seen(host.as_str()).map(Some);
             }
         }
@@ -166,6 +168,19 @@ pub enum RepoSource {
     GitConfig { remote: String, value: String },
     /// Remote-name scoring picked this remote.
     Remote { remote: String, score: u8 },
+    /// A pull request or run URL the command was given, which names its own repository and
+    /// spoke for it where nothing named one outright.
+    Url,
+}
+
+impl RepoSource {
+    /// Whether the user named the repository for this command: `-R` or the environment. The one
+    /// rule for a pasted pull request or run URL naming another repository: it contradicts these,
+    /// and is refused; a `gea repo set-default` pin and the checkout's remotes are defaults,
+    /// which the URL overrides.
+    pub fn is_named(&self) -> bool {
+        matches!(self, Self::Flag | Self::Env { .. })
+    }
 }
 
 impl std::fmt::Display for RepoSource {
@@ -177,6 +192,7 @@ impl std::fmt::Display for RepoSource {
                 write!(f, "git config remote.{remote}.{RESOLVED_SUFFIX}={value}")
             }
             Self::Remote { remote, score } => write!(f, "remote {remote:?} (score {score})"),
+            Self::Url => f.write_str("the URL"),
         }
     }
 }
@@ -241,6 +257,57 @@ pub fn require_git_repo(git: &dyn GitCtx) -> Result<std::path::PathBuf> {
     git.git_dir()?.ok_or_else(|| Error::new(ErrorKind::NotAGitRepo))
 }
 
+/// The repository named outright for a command, and where: `-R`, `$GEA_REPO`/`$GITEA_REPO`, or
+/// a `gea repo set-default owner/name` value. `None` when nothing names one, `set-default`'s
+/// `base` (a choice of remote) and `NONE` included.
+///
+/// Reads no remote's URL, looks up no host and scores nothing, so a checkout that would not
+/// resolve (an unknown host, two remotes alike, a remote on another instance than `--host`)
+/// is simply not a name: for a command given a URL, which names its own repository and must
+/// only agree with one named outright. A failure to read git is the same as nothing set.
+pub fn named_repo(
+    repo: Option<&RepoRef>,
+    git: &dyn GitCtx,
+    env: &dyn Env,
+) -> Result<Option<(RepoSlug, RepoSource)>> {
+    if let Some(r) = repo {
+        return Ok(Some((r.slug.clone(), RepoSource::Flag)));
+    }
+    for var in ["GEA_REPO", "GITEA_REPO"] {
+        if let Some(found) = env.lookup(var) {
+            let r: RepoRef = found
+                .value
+                .parse()
+                .map_err(|e| usage(format!("${} is not a repository: {e}", found.name)))?;
+            return Ok(Some((r.slug, RepoSource::Env { var: found.name })));
+        }
+    }
+    if !git.git_dir().is_ok_and(|d| d.is_some()) {
+        return Ok(None);
+    }
+    let (Ok(remotes), Ok(configured)) =
+        (git.remotes(), git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$")))
+    else {
+        return Ok(None);
+    };
+    let mut ordered: Vec<&Remote> = remotes.iter().collect();
+    ordered.sort_by(|a, b| by_preference(a, b));
+    for remote in ordered {
+        let key = resolved_key(&remote.name);
+        let Some((_, value)) = configured.iter().find(|(k, _)| *k == key) else { continue };
+        let value = value.trim();
+        if value == RESOLVED_NONE || value == RESOLVED_BASE {
+            return Ok(None);
+        }
+        return Ok(value.parse::<RepoRef>().ok().map(|r| {
+            let source =
+                RepoSource::GitConfig { remote: remote.name.clone(), value: value.to_owned() };
+            (r.slug, source)
+        }));
+    }
+    Ok(None)
+}
+
 /// Resolves the repository a command is about. See the module docs for the order.
 pub fn resolve_repo(
     opts: &ResolveOptions<'_>,
@@ -283,7 +350,10 @@ pub fn resolve_repo(
                     )));
                 }
                 // One instance: the entry is the one `--host` spells, as the runtime that builds
-                // the client reads it, so the repository and the client share credentials.
+                // the client reads it, so the repository and the client share credentials. `-R`
+                // is looked up too, for what it says of the scheme: one written with https is
+                // never reached over a plain-http entry.
+                hosts.lookup(from_flag)?;
                 hosts.lookup(from_host)?
             }
             (Some(from_flag), None) => hosts.lookup(from_flag)?,
@@ -306,7 +376,7 @@ pub fn resolve_repo(
             .parse()
             .map_err(|e| usage(format!("${} is not a repository: {e}", found.name)))?;
         let host = match &r.host {
-            Some(h) => hosts.lookup(h)?,
+            Some(h) => agreeing(hosts, h, &format!("${}", found.name), &host_pref)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
         return finish(
@@ -335,7 +405,11 @@ pub fn resolve_repo(
 
     // ------------------------------------------- 4. remote.<name>.gea-resolved
     let configured = git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))?;
-    for remote in &ordered {
+    let named_host = match &host_pref {
+        Some((h, _)) => Some(hosts.lookup(h)?),
+        None => None,
+    };
+    'pinned: for remote in &ordered {
         let key = resolved_key(&remote.name);
         let Some((_, value)) = configured.iter().find(|(k, _)| *k == key) else {
             continue;
@@ -362,11 +436,19 @@ pub fn resolve_repo(
             for url in remote.urls() {
                 match remote_url::resolve(url, &keys) {
                     Resolution::Matched { host, slug } => {
+                        // A remote pinned with `set-default` on another instance than `--host`
+                        // names is no answer for it: the remotes on that one are scored below.
+                        if let Some(named) = &named_host
+                            && !(named == host || named.same_host(host.as_str(), HostPart::Site))
+                        {
+                            continue 'pinned;
+                        }
+                        hosts.over_https_only(url, host)?;
                         return finish(
                             hosts,
                             // `--host` still wins: one `Client` speaks to one host, and that
                             // host is whatever the user named explicitly.
-                            explicit_or(hosts, &host_pref, host)?,
+                            explicit_or(hosts, &host_pref, host, &remote.name)?,
                             login_pref.as_deref(),
                             slug,
                             RepoSource::GitConfig {
@@ -404,8 +486,29 @@ pub fn resolve_repo(
             ))
         })?;
         let host = match &r.host {
-            Some(h) => hosts.lookup(h)?,
-            None => host_from_pref(hosts, &host_pref, git, env)?,
+            Some(h) => agreeing(hosts, h, &format!("git config {key}"), &host_pref)?,
+            // A pin with no host is this checkout's choice of repository, on the instance its
+            // remotes are on. With `--host`, some remote must be on that instance, as scoring
+            // requires: reading the pin on another one acts on whatever repository has that
+            // name there.
+            None => {
+                if let (Some(named), Some((_, label))) = (&named_host, &host_pref) {
+                    let keys = hosts.remote_targets();
+                    let on_named = ordered.iter().flat_map(|r| r.urls()).any(|url| {
+                        matches!(remote_url::resolve(url, &keys),
+                            Resolution::Matched { host, .. }
+                                if host == named || named.same_host(host.as_str(), HostPart::Site))
+                    });
+                    if !on_named {
+                        return Err(usage(format!(
+                            "git config {key} pins {value}, but no remote of this checkout is on \
+                             {named}, which {label} names; they must agree. Pass -R \
+                             {named}/owner/name for a repository on {named}, or drop {label}"
+                        )));
+                    }
+                }
+                host_from_pref(hosts, &host_pref, git, env)?
+            }
         };
         return finish(
             hosts,
@@ -419,14 +522,14 @@ pub fn resolve_repo(
 
     // ------------------------------------------------------ 5. and 6. remote-name scoring
     let keys = hosts.remote_targets();
-    let mut matched: Vec<(u8, &Remote, &HostKey, RepoSlug)> = Vec::new();
+    let mut matched: Vec<(u8, &Remote, &HostKey, RepoSlug, &str)> = Vec::new();
     let mut unknown: Option<(&str, RemoteUrl)> = None;
 
     for remote in &ordered {
         for url in remote.urls() {
             match remote_url::resolve(url, &keys) {
                 Resolution::Matched { host, slug } => {
-                    matched.push((remote_score(&remote.name), remote, host, slug));
+                    matched.push((remote_score(&remote.name), remote, host, slug, url));
                     break;
                 }
                 Resolution::UnknownHost { url } => {
@@ -461,8 +564,26 @@ pub fn resolve_repo(
         return Err(Error::new(ErrorKind::RepoNotResolved { tried }));
     }
 
+    // `--host` names the instance: only the remotes on it are candidates, scored among
+    // themselves, so a fork whose `upstream` is on another instance than its `origin` resolves
+    // to whichever remote `--host` names. None on it is a contradiction, refused naming both.
+    if let Some((h, label)) = &host_pref {
+        let named = hosts.lookup(h)?;
+        let on = |host: &HostKey| *host == named || named.same_host(host.as_str(), HostPart::Site);
+        if !matched.iter().any(|(_, _, host, ..)| on(host)) {
+            let (_, remote, host, ..) = &matched[0];
+            return Err(usage(format!(
+                "this checkout's remote {} is a repository on {host}, but {label} says {named}, \
+                 and no remote is on {named}; they must agree. Pass -R owner/name for a \
+                 repository on {named}, or drop {label}",
+                remote.name
+            )));
+        }
+        matched.retain(|(_, _, host, ..)| on(host));
+    }
+
     let top = matched.iter().map(|(s, ..)| *s).max().unwrap_or(0);
-    let at_top: Vec<&(u8, &Remote, &HostKey, RepoSlug)> =
+    let at_top: Vec<&(u8, &Remote, &HostKey, RepoSlug, &str)> =
         matched.iter().filter(|(s, ..)| *s == top).collect();
 
     if at_top.len() > 1 {
@@ -471,7 +592,7 @@ pub fn resolve_repo(
         return Err(Error::new(ErrorKind::AmbiguousRemote {
             candidates: at_top
                 .iter()
-                .map(|(_, remote, host, slug)| RemoteCandidate {
+                .map(|(_, remote, host, slug, _)| RemoteCandidate {
                     remote: remote.name.clone(),
                     host: host.to_string(),
                     slug: slug.to_string(),
@@ -480,10 +601,12 @@ pub fn resolve_repo(
         }));
     }
 
-    let (score, remote, host, slug) = at_top[0];
+    let (score, remote, host, slug, url) = at_top[0];
+    // A remote written with https names the instance over TLS, which a plain-http entry is not.
+    hosts.over_https_only(url, host)?;
     finish(
         hosts,
-        explicit_or(hosts, &host_pref, host)?,
+        explicit_or(hosts, &host_pref, host, &remote.name)?,
         login_pref.as_deref(),
         slug.clone(),
         RepoSource::Remote { remote: remote.name.clone(), score: *score },
@@ -505,21 +628,59 @@ fn remote_host_unknown(hosts: &Hosts, remote: &str, url: &RemoteUrl) -> Error {
     })
 }
 
-/// An explicit `--host`/env preference if there is one, otherwise the host a remote's URL named.
+/// The host a remote's URL named, which an explicit `--host`/env preference must agree with.
 ///
-/// Without this, `gea pr list --host other.example` inside a clone of `code.example/them/proj`
-/// would leave [`RepoContext::host`] saying `code.example` while the client talked to
-/// `other.example` — the two disagreeing about the same command is the whole defect this module
-/// exists to prevent, and a field that is right only sometimes is worse than no field at all.
+/// The repository is the remote's, on the instance the remote is on. Reading its `owner/name` on
+/// another instance `--host` named would act on whatever repository has that name there, and
+/// leaving [`RepoContext::host`] at the remote's while the client talked to `--host`'s is the
+/// disagreement this module exists to prevent: so the two must name one instance, or the
+/// command is refused, naming both.
 fn explicit_or(
     hosts: &Hosts,
     pref: &Option<(String, String)>,
     matched: &HostKey,
+    remote: &str,
 ) -> Result<HostKey> {
     match pref {
-        Some((h, _)) => hosts.lookup(h),
+        Some((h, label)) => {
+            let named = hosts.lookup(h)?;
+            if named == *matched || named.same_host(matched.as_str(), HostPart::Site) {
+                return Ok(named);
+            }
+            Err(usage(format!(
+                "this checkout's remote {remote} is a repository on {matched}, but {label} says \
+                 {named}; they must agree. Pass -R owner/name for a repository on {named}, or \
+                 drop {label}"
+            )))
+        }
         // Matched from a remote, which names the instance: refused when it is saved twice.
         None => hosts.lookup_seen(matched.as_str()),
+    }
+}
+
+/// The saved host `named`, a host a repository value names (`$GEA_REPO`, a git config default),
+/// which an explicit `--host`/env preference must agree with: one names the instance and the
+/// other the repository, and reading the repository's `owner/name` on the other instance would
+/// act on whatever repository has that name there. `what` names the value, for the refusal.
+fn agreeing(
+    hosts: &Hosts,
+    named: &str,
+    what: &str,
+    pref: &Option<(String, String)>,
+) -> Result<HostKey> {
+    let theirs = hosts.lookup(named)?;
+    match pref {
+        Some((h, label)) => {
+            let ours = hosts.lookup(h)?;
+            if ours == theirs || ours.same_host(theirs.as_str(), HostPart::Site) {
+                return Ok(ours);
+            }
+            Err(usage(format!(
+                "{what} names a repository on {theirs}, but {label} says {ours}; they must \
+                 agree, so drop one of them"
+            )))
+        }
+        None => Ok(theirs),
     }
 }
 
@@ -993,40 +1154,147 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: `--host` moving the client while [`RepoContext::host`] kept saying what
-    /// the remote said, so the two disagreed about one command. The field is what callers trust to
-    /// answer "which server is this about?", and a field that is right only sometimes is worse
-    /// than no field at all.
+    /// Bug this prevents: `--host A` inside a checkout of a repository on B, or with
+    /// `$GEA_REPO` or a `gea repo set-default` naming one on B, acting on B's `owner/name` on A,
+    /// where it is whatever repository has that name. The host and the repository must name one
+    /// instance, or the command is refused, naming both; naming it agreeing still works.
     #[test]
-    fn an_explicit_host_also_moves_the_host_the_remote_would_have_chosen() {
+    fn an_explicit_host_and_a_repository_on_another_instance_are_refused() {
         let hosts = hosts_with(&["code.example", "other.example"]);
-        // No -R at all: the repository comes from the remote, so only `explicit_or` can be
-        // keeping the host and the client in agreement here.
+        let other = || ResolveOptions { host: Some("other.example"), ..Default::default() };
+        let refused = |r: Result<RepoContext>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(e.contains("code.example") && e.contains("other.example"), "{what}: {e}");
+            assert!(e.contains("must agree"), "{what}: {e}");
+        };
+        // The remote, by scoring and through `set-default`'s `base`.
         let git = FakeGit::repo().with_remote("origin", "https://code.example/them/proj.git");
-
-        let ctx = resolve(
-            &git,
-            &hosts,
-            &MapEnv::new(),
-            ResolveOptions { host: Some("other.example"), ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(ctx.host.as_str(), "other.example", "--host must move RepoContext::host too");
-        assert_eq!(ctx.slug.to_string(), "them/proj");
-
-        // The same through `gea repo set-default`'s `base` override, which reads the URL itself.
-        let git = FakeGit::repo()
+        refused(resolve(&git, &hosts, &MapEnv::new(), other()), "remote");
+        let based = FakeGit::repo()
             .with_remote("origin", "https://code.example/them/proj.git")
             .with_config(&resolved_key("origin"), RESOLVED_BASE);
-        let ctx = resolve(
-            &git,
-            &hosts,
-            &MapEnv::new(),
-            ResolveOptions { host: Some("other.example"), ..Default::default() },
-        )
-        .unwrap();
+        refused(resolve(&based, &hosts, &MapEnv::new(), other()), "base");
+        // A repository named with its host, in the environment or in git config.
+        let none = FakeGit::not_a_repo();
+        let env = MapEnv::new().with("GEA_REPO", "code.example/them/proj");
+        refused(resolve(&none, &hosts, &env, other()), "$GEA_REPO");
+        let env = MapEnv::new()
+            .with("GEA_HOST", "other.example")
+            .with("GITEA_REPO", "https://code.example/them/proj");
+        refused(resolve(&none, &hosts, &env, ResolveOptions::default()), "$GEA_HOST");
+        let set = FakeGit::repo()
+            .with_remote("origin", "https://code.example/me/proj.git")
+            .with_config(&resolved_key("origin"), "code.example/them/proj");
+        refused(resolve(&set, &hosts, &MapEnv::new(), other()), "set-default");
+
+        // Agreeing, or with the repository named without a host, they are one instance.
+        let here = || ResolveOptions { host: Some("code.example"), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), here()).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("code.example", "them/proj".into()));
+        let env = MapEnv::new().with("GEA_REPO", "them/proj");
+        let ctx = resolve(&none, &hosts, &env, other()).unwrap();
         assert_eq!(ctx.host.as_str(), "other.example");
-        assert_eq!(ctx.slug.to_string(), "them/proj");
+    }
+
+    /// Bug this prevents: `--host B` in a fork whose `origin` is on A and whose `upstream` is
+    /// on B refused (or worse, read on B with the higher-scoring remote's `owner/name` from A).
+    /// `--host` picks among the remotes on its instance, and refuses only when none is there.
+    #[test]
+    fn an_explicit_host_picks_among_the_remotes_on_it() {
+        let hosts = hosts_with(&["a.example", "b.example", "c.example"]);
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://a.example/me/fork.git")
+            .with_remote("upstream", "https://b.example/them/proj.git");
+        let on = |h: &'static str| ResolveOptions { host: Some(h), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), on("b.example")).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("b.example", "them/proj".into()));
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), on("a.example")).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("a.example", "me/fork".into()));
+        let e = resolve(&git, &hosts, &MapEnv::new(), on("c.example")).unwrap_err().to_string();
+        assert!(e.contains("c.example") && e.contains("must agree"), "{e}");
+    }
+
+    /// Bug this prevents: `--host B` in a fork whose `origin`, on A, was pinned with
+    /// `gea repo set-default` refused, though `upstream` is on B. A pinned remote on another
+    /// instance than `--host`'s is no answer for it, and the remotes on that one are scored.
+    #[test]
+    fn a_pinned_remote_on_another_instance_gives_way_to_the_remotes_on_the_named_one() {
+        let hosts = hosts_with(&["a.example", "b.example"]);
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://a.example/me/fork.git")
+            .with_remote("upstream", "https://b.example/them/proj.git")
+            .with_config(&resolved_key("origin"), RESOLVED_BASE);
+        let on = ResolveOptions { host: Some("b.example"), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), on).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("b.example", "them/proj".into()));
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+        assert_eq!(ctx.slug.to_string(), "me/fork", "without --host the pin stands");
+    }
+
+    /// Bug this prevents: `--host A` in a checkout on B with a bare pin `o/r` acting on A's
+    /// `o/r`, a repository the checkout has nothing to do with. A pin with no host is read on
+    /// `--host`'s instance only when some remote is there.
+    #[test]
+    fn a_bare_pin_needs_a_remote_on_the_named_instance() {
+        let hosts = hosts_with(&["a.example", "b.example"]);
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://b.example/me/r.git")
+            .with_config(&resolved_key("origin"), "o/r");
+        let on = |h: &'static str| ResolveOptions { host: Some(h), ..Default::default() };
+        let e = resolve(&git, &hosts, &MapEnv::new(), on("a.example")).unwrap_err().to_string();
+        assert!(e.contains("must agree") && e.contains("a.example"), "{e}");
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), on("b.example")).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("b.example", "o/r".into()));
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+        assert_eq!(ctx.slug.to_string(), "o/r");
+    }
+
+    /// What names a repository outright, read with no remote resolved: `-R`, the environment, a
+    /// `set-default` value. `set-default`'s `base` picks a remote and names nothing, and a
+    /// checkout that would not resolve is no failure.
+    #[test]
+    fn a_named_repository_is_read_without_resolving_the_checkout() {
+        let unknown = FakeGit::repo().with_remote("origin", "https://github.com/me/proj.git");
+        let none = named_repo(None, &unknown, &MapEnv::new()).unwrap();
+        assert_eq!(none, None);
+        let based = FakeGit::repo()
+            .with_remote("origin", "https://github.com/me/proj.git")
+            .with_config(&resolved_key("origin"), RESOLVED_BASE);
+        assert_eq!(named_repo(None, &based, &MapEnv::new()).unwrap(), None);
+        let pinned = FakeGit::repo()
+            .with_remote("origin", "https://github.com/me/proj.git")
+            .with_config(&resolved_key("origin"), "them/proj");
+        let (slug, source) = named_repo(None, &pinned, &MapEnv::new()).unwrap().unwrap();
+        assert_eq!(slug.to_string(), "them/proj");
+        // A pin is a default, which a URL overrides.
+        assert!(!source.is_named());
+        let env = MapEnv::new().with("GEA_REPO", "x/y");
+        let (slug, source) = named_repo(None, &pinned, &env).unwrap().unwrap();
+        assert_eq!((slug.to_string(), source.is_named()), ("x/y".into(), true));
+        let flag: RepoRef = "f/g".parse().unwrap();
+        let (slug, _) = named_repo(Some(&flag), &pinned, &env).unwrap().unwrap();
+        assert_eq!(slug.to_string(), "f/g");
+        let base = RepoSource::GitConfig { remote: "origin".into(), value: RESOLVED_BASE.into() };
+        assert!(!base.is_named());
+    }
+
+    /// Bug this prevents: a checkout whose remote is written with https matched to a host
+    /// saved over plain http, and the command then sending its token there in the clear.
+    #[test]
+    fn an_https_remote_never_selects_a_plain_http_host() {
+        let hosts = hosts_with(&["http://plain.example"]);
+        let git = FakeGit::repo().with_remote("origin", "https://plain.example/o/r.git");
+        let e = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("over plain http"), "{e}");
+        let based = FakeGit::repo()
+            .with_remote("origin", "https://plain.example/o/r.git")
+            .with_config(&resolved_key("origin"), RESOLVED_BASE);
+        let e = resolve(&based, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("over plain http"), "{e}");
+        let plain = FakeGit::repo().with_remote("origin", "http://plain.example/o/r.git");
+        assert!(resolve(&plain, &hosts, &MapEnv::new(), ResolveOptions::default()).is_ok());
+        let ssh = FakeGit::repo().with_remote("origin", "git@plain.example:o/r.git");
+        assert!(resolve(&ssh, &hosts, &MapEnv::new(), ResolveOptions::default()).is_ok());
     }
 
     /// A remote this configuration knows nothing about must not become an error on a path that

@@ -244,11 +244,10 @@ pub(crate) fn remote_in(
     // A one-host key set: we only care whether the *path* names this repository, and which host
     // the command is about was already settled by resolution.
     let keys = [host];
-    let wanted = slug.to_string();
     let names_it = |url: &str| {
         matches!(
             remote_url::resolve(url, &keys),
-            remote_url::Resolution::Matched { slug: found, .. } if found.to_string() == wanted
+            remote_url::Resolution::Matched { slug: found, .. } if found.same_repo(slug)
         )
     };
     let matching: Vec<String> = git
@@ -267,6 +266,117 @@ pub(crate) fn remote_in(
     Ok(matching.into_iter().next())
 }
 
+/// Whether the checkout `git` is in is one of `repo`, so that its branches and commits are that
+/// repository's: it was resolved from a remote's URL (a `set-default` pin of `base` included),
+/// or some remote points at it. A pin naming `owner/name` is no tie by itself: it counts only
+/// when a remote here points at that repository, as a fork's `upstream` does (`gea repo fork`
+/// and `gh repo fork` add one), since nothing offline says this checkout's repository is a fork
+/// of the one pinned. Without a tie, what is checked out here is not inferred for `repo`.
+///
+/// An SSH remote whose host is none of the `saved` ones points at `repo` only when that host is
+/// an alias ssh resolves to `repo`'s instance (`HostName` in `~/.ssh/config`, read with
+/// `ssh -G`) and its `owner/name` is `repo`'s. A matching name on any other host
+/// (`git@github.com:o/r`, a mirror) says nothing of the Gitea repository: its branch would pick
+/// another repository's pull request.
+pub(crate) fn is_checkout_of(
+    git: &dyn GitCtx,
+    host: gitea_core::context::remote_url::RemoteTarget<'_>,
+    saved: &[gitea_core::context::remote_url::RemoteTarget<'_>],
+    repo: &gitea_core::context::RepoContext,
+) -> Result<bool> {
+    use gitea_core::context::{RepoSource, remote_url};
+    // Resolved from this checkout's remotes: by their URLs, or a pin of a remote's own URL.
+    let resolved_here = match &repo.source {
+        RepoSource::Remote { .. } => true,
+        RepoSource::GitConfig { value, .. } => value == gitea_core::context::RESOLVED_BASE,
+        _ => false,
+    };
+    if resolved_here || remote_in(git, host, &repo.slug)?.is_some() {
+        return Ok(true);
+    }
+    let remotes = git.remotes()?;
+    let urls = remotes.iter().flat_map(|r| r.urls());
+    Ok(urls.map(|url| remote_url::resolve(url, saved)).any(|found| match found {
+        remote_url::Resolution::UnknownHost { url } => {
+            url.is_ssh_like()
+                && url.path.parse::<RepoSlug>().is_ok_and(|there| there.same_repo(&repo.slug))
+                && ssh_hostname(&url.host).is_some_and(|real| {
+                    host.key.same_host(&real, gitea_core::config::HostPart::Hostname)
+                })
+        }
+        _ => false,
+    }))
+}
+
+/// The host ssh connects to for `alias`: its `HostName` in the user's ssh configuration, as
+/// `ssh -G` prints it. `None` when ssh cannot say.
+///
+/// Asked only as a last resort, for a remote on a host gea does not know whose `owner/name` is
+/// the repository's, and once per alias for a run: the answer is kept, so several remotes, or
+/// several checks, naming one alias ask once. `ssh -G` connects to nothing, but evaluates the
+/// configuration, a `Match exec` included, which runs a command: so it runs with no stdin, in
+/// batch mode (it asks nothing), and is given [`SSH_CONFIG_TIMEOUT`] before it is killed and
+/// taken for no answer.
+#[cfg(not(test))]
+fn ssh_hostname(alias: &str) -> Option<String> {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    static ASKED: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
+    if let Some(known) = ASKED.lock().ok().and_then(|asked| asked.get(alias).cloned()) {
+        return known;
+    }
+    let found = ask_ssh(alias);
+    if let Ok(mut asked) = ASKED.lock() {
+        asked.insert(alias.to_owned(), found.clone());
+    }
+    found
+}
+
+/// `ssh -G alias`, through `tokio::process` with a timeout, on a thread of its own: this is
+/// asked from synchronous code that may be running on the command's runtime, which must not be
+/// blocked from inside, and nothing polls. ssh still running at the deadline is killed (the
+/// child is dropped with `kill_on_drop`).
+#[cfg(not(test))]
+fn ask_ssh(alias: &str) -> Option<String> {
+    use std::process::Stdio;
+    let alias = alias.to_owned();
+    let asking = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        rt.block_on(async {
+            let child = tokio::process::Command::new("ssh")
+                .args(["-o", "BatchMode=yes", "-G", "--", &alias])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()?;
+            let out = tokio::time::timeout(SSH_CONFIG_TIMEOUT, child.wait_with_output())
+                .await
+                .ok()?
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_owned()))
+        })
+    });
+    asking.join().ok().flatten()
+}
+
+/// How long `ssh -G` may take to print its configuration (see [`ssh_hostname`]).
+#[cfg(not(test))]
+const SSH_CONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A unit test reads no ssh configuration: `work-forge` is an alias for `git.example.com`, and
+/// every other host is itself.
+#[cfg(test)]
+fn ssh_hostname(alias: &str) -> Option<String> {
+    Some(if alias == "work-forge" { "git.example.com".to_owned() } else { alias.to_owned() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +389,161 @@ mod tests {
         key: &gitea_core::config::HostKey,
     ) -> gitea_core::context::remote_url::RemoteTarget<'_> {
         gitea_core::context::remote_url::RemoteTarget { key, ssh_host: None }
+    }
+
+    /// Bug this prevents: `gea repo set-default p/q` in a checkout of o/r making the branch and
+    /// the commits here p/q's, and `-R x/y` making them x/y's.
+    #[test]
+    fn a_checkout_is_of_what_its_remotes_name_not_of_what_was_saved_for_them() {
+        let elsewhere = gitea_core::config::HostKey::parse("b.example").unwrap();
+        use gitea_core::context::{FakeGit, RepoContext, RepoSource};
+        let pinned = |value: &str| RepoSource::GitConfig {
+            remote: "origin".to_owned(),
+            value: value.to_owned(),
+        };
+        let remote = || RepoSource::Remote { remote: "origin".to_owned(), score: 1 };
+        for (url, source, expected) in [
+            ("https://git.example.com/o/r.git", pinned("base"), true),
+            ("https://git.example.com/o/r.git", remote(), true),
+            ("https://git.example.com/O/R.git", RepoSource::Flag, true),
+            ("https://git.example.com/me/r.git", RepoSource::Flag, false),
+            // A pin is this checkout's only when a remote here points at what it names: one of
+            // me/r pinned to o/r, with no remote for o/r, is no checkout of o/r (a fork's
+            // `upstream` remote ties it; see below).
+            ("https://git.example.com/me/r.git", pinned("o/r"), false),
+            ("https://git.example.com/o/r.git", pinned("o/r"), true),
+            // An SSH alias ssh resolves to the instance ties a pin as a URL does.
+            ("git@work-forge:o/r.git", pinned("o/r"), true),
+            ("git@work-forge:me/r.git", pinned("o/r"), false),
+            ("https://github.com/o/r.git", pinned("o/r"), false),
+            // An SSH alias ssh resolves to the instance names its repository for `-R` and the
+            // environment as a pin does; a matching name on another host (GitHub) does not.
+            ("git@work-forge:o/r.git", RepoSource::Flag, true),
+            ("git@work-forge:me/r.git", RepoSource::Flag, false),
+            ("git@github.com:o/r.git", RepoSource::Env { var: "GEA_REPO".into() }, false),
+            ("git@github.com:o/r.git", RepoSource::Flag, false),
+            // An SSH remote on another saved host is that host's repository, whatever its name:
+            // `-R o/r --host git.example.com` in a checkout of `b.example`'s `o/r`.
+            ("git@b.example:o/r.git", RepoSource::Flag, false),
+            ("ssh://git@b.example/o/r.git", RepoSource::Env { var: "GEA_REPO".into() }, false),
+        ] {
+            let git = FakeGit::repo().with_branch("feat").with_remote("origin", url);
+            let repo = RepoContext {
+                host: host(),
+                login: None,
+                slug: RepoSlug::new("o", "r"),
+                source: source.clone(),
+            };
+            let here = host();
+            let saved = [target(&here), target(&elsewhere)];
+            let got = is_checkout_of(&git, target(&here), &saved, &repo).unwrap();
+            assert_eq!(got, expected, "{url} {source:?}");
+        }
+        // A fork, `origin` me/r, pinned to its upstream o/r, which its `upstream` remote names.
+        let git = FakeGit::repo()
+            .with_branch("feat")
+            .with_remote("origin", "https://git.example.com/me/r.git")
+            .with_remote("upstream", "https://git.example.com/o/r.git");
+        let repo = RepoContext {
+            host: host(),
+            login: None,
+            slug: RepoSlug::new("o", "r"),
+            source: pinned("o/r"),
+        };
+        let here = host();
+        assert!(is_checkout_of(&git, target(&here), &[target(&here)], &repo).unwrap());
+    }
+
+    /// Bug this prevents: a run URL of the checkout's own repository taking the URL for its only
+    /// source, so `run watch <url> --expect-head HEAD` refused `HEAD` as revision syntax only a
+    /// checkout resolves, in that very checkout. The checkout's source is kept; another
+    /// repository's URL is still the URL's.
+    #[test]
+    fn a_url_for_the_checkouts_own_repository_keeps_the_checkout() {
+        use crate::cmd::support::testing;
+        use gitea_core::context::RepoSource;
+        crate::runtime::testing::install(crate::runtime::testing::Seam {
+            transport: std::sync::Arc::new(testing::transport()),
+            git: testing::checkout,
+        });
+        let globals = crate::global::GlobalOpts::default();
+        let rt = crate::runtime::Runtime::new(&globals).unwrap();
+        let url = "https://forge.test/o/r/actions/runs/5";
+        let here = crate::cmd::support::resolve::repo_for_url(
+            &rt,
+            &globals,
+            url,
+            &RepoSlug::new("o", "r"),
+        )
+        .unwrap();
+        assert!(matches!(here.source, RepoSource::Remote { .. }), "{:?}", here.source);
+        let there = crate::cmd::support::resolve::repo_for_url(
+            &rt,
+            &globals,
+            url,
+            &RepoSlug::new("x", "y"),
+        )
+        .unwrap();
+        assert_eq!(there.source, RepoSource::Url);
+        crate::runtime::testing::clear();
+    }
+
+    /// Bug this prevents: the usual fork, whose `origin` is the user's `me/r` and which
+    /// `gea repo set-default o/r` pinned to the upstream, refused `pr view` and `ci` on the
+    /// checked-out branch as "not a checkout of o/r"; and a pin of a repository this checkout's
+    /// is no fork of (`set-default p/q` in a checkout of `me/r`) taking the branch here for
+    /// p/q's. The pin counts when the server says the remote's repository is a fork of it.
+    #[test]
+    fn a_fork_pinned_to_its_upstream_is_a_checkout_of_it() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let me_r = |parent: &str| {
+            testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/me/r",
+                Canned::json(200, format!(r#"{{"name":"r","owner":{{"login":"me"}}{parent}}}"#)),
+            )
+        };
+        for (parent, tied) in [
+            (r#","fork":true,"parent":{"name":"r","owner":{"login":"o"}}"#, true),
+            (r#","fork":true,"parent":{"name":"q","owner":{"login":"p"}}"#, false),
+            ("", false),
+        ] {
+            for argv in [&["pr", "view"][..], &["ci"]] {
+                let fake = std::sync::Arc::new(me_r(parent));
+                let e = testing::run_argv(argv, fake.clone(), fork).unwrap_err();
+                let refused = e.to_string().contains("not a checkout of");
+                assert_eq!(refused, !tied, "{argv:?} {parent}: {e}");
+            }
+        }
+    }
+
+    /// Bug this prevents: `gea pr merge -R x/y` in a checkout of o/r on `feature` merging x/y's
+    /// pull request for its own `feature`; `pr view`, `pr create` and `ci` took the branch the
+    /// same way.
+    #[test]
+    fn a_branch_checked_out_elsewhere_selects_nothing_in_the_repository_named() {
+        use crate::cmd::support::testing;
+        for argv in [
+            &["pr", "merge", "-R", "x/y"][..],
+            &["pr", "view", "-R", "x/y"],
+            &["pr", "create", "-R", "x/y", "--title", "t", "--body", "b"],
+            &["ci", "-R", "x/y"],
+            &["api", "repos/{owner}/{repo}/branches/{branch}", "-R", "x/y"],
+        ] {
+            let fake = std::sync::Arc::new(testing::transport());
+            let e = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("not a checkout of x/y"), "{argv:?}: {e}");
+            assert!(testing::requests(&fake).is_empty(), "{argv:?}");
+        }
     }
 
     /// Bug this prevents (gea#2, fjo#30): two remotes on the same URL, and the alphabetically

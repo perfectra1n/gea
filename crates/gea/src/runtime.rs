@@ -81,6 +81,10 @@ pub struct Runtime {
     /// `host`, when the user typed it with `--host`: the host their own environment token and
     /// web session follow (see `EnvStore::typed_host`).
     typed_host: Option<HostKey>,
+    /// The web session, once read, when it came from the environment (`GEA_WEB_SESSION`), and
+    /// whatever it was renewed to: such a session is never written to a store, so one command
+    /// uses it and the machine that ran it keeps nothing.
+    env_session: Option<WebCredential>,
     /// What the credential the client sends is, and where it came from; never its value.
     credential: CredentialState,
     client: Client,
@@ -185,7 +189,7 @@ impl HostSource {
             Self::Repo(RepoSource::GitConfig { remote, .. }) => {
                 format!("from the repository set for remote {remote:?} (gea repo set-default)")
             }
-            Self::Repo(source @ (RepoSource::Flag | RepoSource::Env { .. })) => {
+            Self::Repo(source @ (RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url)) => {
                 format!("with the repository from {source}")
             }
             Self::Active => "the active host in hosts.toml".to_owned(),
@@ -325,7 +329,7 @@ impl Runtime {
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let located = locate(globals, &mut hosts, &resolver, env);
+        let located = locate(globals, &mut hosts, &plain(resolver.clone()), env);
         // Taken after resolution, which adds its own (an environment token held back from a
         // `--host` it is not for), and said even when resolution fails: they are often why.
         let warnings: Vec<Error> = hosts.take_warnings().into_iter().map(Error::new).collect();
@@ -488,6 +492,7 @@ impl Runtime {
             source,
             login,
             typed_host: typed,
+            env_session: None,
             credential,
             client,
             term,
@@ -584,6 +589,12 @@ impl Runtime {
 
     pub fn host(&self) -> &HostKey {
         &self.host
+    }
+
+    /// [`Runtime::remote_target`] of every saved host, for telling a remote on one of them from
+    /// one on a host gea does not know.
+    pub fn remote_targets(&self) -> Vec<RemoteTarget<'_>> {
+        self.hosts.remote_targets()
     }
 
     /// What a remote URL must match to be on this runtime's host: its key, and its `ssh_host`
@@ -702,6 +713,9 @@ impl Runtime {
     /// [`ErrorKind::WebSessionMissing`], which is one place to get that message right rather than
     /// two.
     pub fn load_web_credential(&mut self) -> Result<Option<WebCredential>> {
+        if let Some(cred) = &self.env_session {
+            return Ok(Some(cred.clone()));
+        }
         let Some(login) = self.login.clone() else {
             return Ok(None);
         };
@@ -716,7 +730,12 @@ impl Runtime {
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found, and never in a dry run.
         save_bookkeeping(&mut self.hosts)?;
-        Ok(token.and_then(|t| WebCredential::parse(t.expose())))
+        let Some(token) = token else { return Ok(None) };
+        let cred = WebCredential::parse(token.expose());
+        if matches!(token.source(), TokenSource::Env { .. }) {
+            self.env_session.clone_from(&cred);
+        }
+        Ok(cred)
     }
 
     /// Persist a web credential — freshly minted or just renewed — for the active host and
@@ -726,7 +745,14 @@ impl Runtime {
     /// rule for the same reason: a session sent but never written down is a session a crash
     /// between the two would throw away, forcing a second `/user/login` round trip the first one
     /// already paid for.
+    ///
+    /// One renewed from the environment's session is kept for this command alone: it was given
+    /// to this run, and the disk or keyring of the machine that ran it is not where it belongs.
     pub fn store_web_credential(&mut self, cred: &WebCredential) -> Result<()> {
+        if let Some(kept) = &mut self.env_session {
+            *kept = cred.clone();
+            return Ok(());
+        }
         let login = self.login.clone().ok_or_else(|| {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;
@@ -801,8 +827,11 @@ fn authenticate(
         let refreshable = stored.can_refresh();
         let url = ctx.hosts.get(ctx.host).map(|e| e.url.clone());
         let fresh = match (mode, ctx.login, &url) {
+            // Renewing writes the new session to a store, and nothing from the environment is
+            // written anywhere: an OAuth session in `GEA_TOKEN` is used as it is.
             (Mode::Command, Some(l), Some(url))
                 if refreshable
+                    && !matches!(source, TokenSource::Env { .. })
                     && stored.is_expiring(oauth_refresh::SKEW, jiff::Timestamp::now()) =>
             {
                 match oauth_refresh::refresh_blocking(
@@ -880,7 +909,7 @@ impl Located {
         let flagged = globals.repo.as_ref().map(|r| r.slug.clone());
         let hosts = Config::load(env).ok().and_then(|c| Hosts::load_at(&c.hosts_path()).ok());
         let Some(mut hosts) = hosts else { return Self { api_base: None, repo: flagged } };
-        let git = checkout_git(crate::session::checkout_path(None).as_ref());
+        let git = plain(checkout_git(crate::session::checkout_path(None).as_ref()));
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
         let Ok(Selection { host, repo: resolved, .. }) = locate(globals, &mut hosts, &git, env)
@@ -933,10 +962,6 @@ pub fn anonymous_client(globals: &GlobalOpts, timeout: Duration) -> Result<(Stri
 /// setup-git --local`, `gea doctor`): for reading, and behind [`DryRunGit`] like every other
 /// context while writes are withheld. Under a test seam, the seam's fake.
 pub fn work_dir_git() -> Box<dyn GitCtx> {
-    #[cfg(test)]
-    if let Some(seam) = testing::installed() {
-        return Box::new((seam.git)());
-    }
     let dir = crate::session::checkout_path(None);
     guarded(checkout_git(dir.as_ref()), dir)
 }
@@ -992,10 +1017,24 @@ fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<
         Some(log) => {
             let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
             let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
-            Box::new(DryRunGit::new(cli, log, shown))
+            Box::new(DryRunGit::new(plain(cli), log, shown))
         }
-        None => Box::new(cli),
+        None => Box::new(plain(cli)),
     }
+}
+
+/// `cli`, to run: every git gea runs for a command comes through here. In this crate's unit
+/// tests it is the installed seam's fake whatever `cli` is, and one that fails the test where
+/// none is installed, since the real git would act on the checkout the tests are run from (and
+/// could push it).
+#[cfg(not(test))]
+fn plain(cli: GitCli) -> GitCli {
+    cli
+}
+
+#[cfg(test)]
+fn plain(_: GitCli) -> testing::TestGit {
+    testing::TestGit::new()
 }
 
 /// `gea/0.1.0 (gitea-api 1.27.3)`, so an instance's logs can attribute the traffic.
@@ -1062,6 +1101,11 @@ pub fn locate(
         // repository asks [`Runtime::repo`], which re-runs resolution and renders the full
         // "here is what I tried" list. Raising it here would replace that report with a
         // host complaint on commands that never asked.
+        //
+        // A checkout that names its instance over https while `hosts.toml` saves it over plain
+        // http is the exception: falling back to the saved host would reach that very instance
+        // in the clear, so the refusal stands.
+        Err(e) if Hosts::is_plain_http_refusal(&e) => Err(e),
         Err(_) => {
             let (host, source) = saved_host(hosts, env)?;
             Ok(Selection { host, source, repo: None })
@@ -1115,7 +1159,7 @@ fn saved_host(hosts: &mut Hosts, env: &dyn Env) -> Result<(HostKey, HostSource)>
 /// passed on, not taken for "no host".
 fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<(HostKey, &'static str)>> {
     let Some((var, url)) = crate::env::fallback_host_from(env) else { return Ok(None) };
-    if let Some(saved) = hosts.resolve(&url)? {
+    if let Some(saved) = hosts.find_url(&url)? {
         return Ok(Some((saved.name.clone(), var)));
     }
     Ok(hosts.adopt_env_host(Some(&url), env)?.map(|host| (host, var)))
@@ -1368,12 +1412,35 @@ pub fn upkeep_client_builder(
     creds: impl Into<HttpCredentials>,
     conn: &Connection,
 ) -> ClientBuilder {
-    Client::builder(url, creds).user_agent(user_agent()).connection(conn.clone())
+    let roots = known_roots();
+    Client::builder(url, creds)
+        .user_agent(user_agent())
+        .connection(conn.clone())
+        .below(roots.iter().map(String::as_str))
+}
+
+/// The web roots of every instance saved in `hosts.toml`: those on a client's address below its
+/// root are not its own, and its credentials never reach them
+/// ([`Instance`](gitea_core::http::Instance)). Read here, where every client starts, so no
+/// client can be built without them; one that does not load (said wherever it is loaded for its
+/// hosts) leaves none.
+///
+/// A unit test reads none: the `hosts.toml` there is the configuration of whoever runs the
+/// tests, seam or no seam.
+fn known_roots() -> Vec<String> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    Hosts::load(SYS_ENV)
+        .map(|hosts| hosts.hosts().iter().map(|h| h.url.clone()).collect())
+        .unwrap_or_default()
 }
 
 /// A web-route client with gea's user agent and `conn`. The one place a [`WebClient`] starts.
 pub fn web_client(url: &str, conn: &Connection) -> Result<WebClient> {
-    WebClient::with_connection(url, &user_agent(), conn)
+    let roots = known_roots();
+    Ok(WebClient::with_connection(url, &user_agent(), conn)?
+        .with_below(roots.iter().map(String::as_str)))
 }
 
 /// A test seam: whole porcelain commands, run in-process against a fake transport.
@@ -1541,6 +1608,55 @@ pub mod testing {
         installed().is_some()
     }
 
+    /// The only git a unit test can run: the installed seam's fake, or none, when any use of it
+    /// fails the test. See [`plain`](super::plain).
+    pub struct TestGit(Option<FakeGit>);
+
+    impl TestGit {
+        pub(crate) fn new() -> Self {
+            Self(installed().map(|seam| (seam.git)()))
+        }
+
+        #[track_caller]
+        fn fake(&self) -> &FakeGit {
+            self.0.as_ref().expect("a unit test ran git with no fake installed")
+        }
+    }
+
+    impl GitCtx for TestGit {
+        fn exec(
+            &self,
+            argv: &[std::ffi::OsString],
+            io: gitea_core::context::git::GitIo,
+        ) -> Result<gitea_core::context::git::GitOutput> {
+            self.fake().exec(argv, io)
+        }
+        fn git_dir(&self) -> Result<Option<std::path::PathBuf>> {
+            self.fake().git_dir()
+        }
+        fn remotes(&self) -> Result<Vec<gitea_core::context::git::Remote>> {
+            self.fake().remotes()
+        }
+        fn config_get(&self, key: &str) -> Result<Option<String>> {
+            self.fake().config_get(key)
+        }
+        fn config_get_regexp(&self, pattern: &str) -> Result<Vec<(String, String)>> {
+            self.fake().config_get_regexp(pattern)
+        }
+        fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
+            self.fake().config_set_local(key, value)
+        }
+        fn config_unset_local(&self, key: &str) -> Result<()> {
+            self.fake().config_unset_local(key)
+        }
+        fn current_branch(&self) -> Result<Option<String>> {
+            self.fake().current_branch()
+        }
+        fn remote_head(&self, remote: &str) -> Result<Option<String>> {
+            self.fake().remote_head(remote)
+        }
+    }
+
     /// What a seam runtime is built from, for a [`Runtime::inspect_if`] gate: [`config`], and
     /// the active host selected without a repository.
     pub(super) fn staged() -> Result<Staged> {
@@ -1567,10 +1683,7 @@ pub mod testing {
                 .retry(RetryPolicy::none())
                 .probe_404(false)
                 .build()?;
-        let git: Box<dyn GitCtx> = match crate::session::withholding_log() {
-            Some(log) => Box::new(DryRunGit::new((seam.git)(), log, None)),
-            None => Box::new((seam.git)()),
-        };
+        let git = guarded(GitCli::default(), None);
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let credential =
@@ -1584,6 +1697,7 @@ pub mod testing {
             source: HostSource::Active,
             login: Some("tester".to_owned()),
             typed_host: None,
+            env_session: None,
             credential,
             warnings: kept,
             client,
@@ -1635,6 +1749,51 @@ fn elsewhere_note(clone_host: &str, instance_host: &str, host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: a unit test with no seam installed reading the `hosts.toml` of whoever
+    /// runs the tests, to tell the clients it builds which instances are saved below theirs.
+    #[test]
+    fn no_unit_test_reads_the_saved_hosts_of_whoever_runs_it() {
+        assert!(!testing::active());
+        assert!(known_roots().is_empty());
+    }
+
+    /// Bug this prevents: a unit test of `repo create --source . --push` pushing the checkout
+    /// the tests are run from to its real remote, because only [`Runtime::git`] was the seam's:
+    /// `git_in` and `git_here` ran the real git. Every git a command reaches is the seam's.
+    #[test]
+    fn a_seams_git_is_the_only_git_a_command_can_reach() {
+        use gitea_core::context::git::FakeGit;
+        testing::install(testing::Seam {
+            transport: std::sync::Arc::new(gitea_core::http::FakeTransport::new()),
+            git: || FakeGit::repo().with_branch("only-in-the-fake"),
+        });
+        let rt = Runtime::new(&GlobalOpts::default()).unwrap();
+        for git in [rt.git_in("."), rt.git_here(), work_dir_git()] {
+            assert_eq!(git.current_branch().unwrap().as_deref(), Some("only-in-the-fake"));
+        }
+        testing::clear();
+    }
+
+    /// With no fake installed, any git a unit test reaches fails the test rather than running:
+    /// a write, a read, and what a dry run passes on.
+    #[test]
+    fn git_with_no_fake_fails_the_test() {
+        use gitea_core::context::GitCli;
+        let runs = |act: fn(&dyn GitCtx)| {
+            std::panic::catch_unwind(|| act(guarded(GitCli::in_dir("/nonexistent"), None).as_ref()))
+        };
+        for act in [
+            (|git| drop(git.run(&["push"]))) as fn(&dyn GitCtx),
+            |git| drop(git.remotes()),
+            |git| drop(git.git_dir()),
+        ] {
+            assert!(runs(act).is_err());
+        }
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        assert!(runs(|git| drop(git.remotes())).is_err());
+        crate::session::begin(&GlobalOpts::default());
+    }
+
     /// Bug this prevents: an instance whose settings could not reach git, silently.
     #[test]
     fn the_unpassable_note_names_the_host_the_reason_and_the_way_out() {

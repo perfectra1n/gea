@@ -335,8 +335,9 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
 /// module documentation.
 #[derive(Debug, Clone)]
 pub struct InstanceScope {
-    /// The instance's web root, `https://host[/subpath]`.
-    base: reqwest::Url,
+    /// The instance's web root, `https://host[/subpath]`, with the instances known below it,
+    /// which are not on it.
+    instance: super::confine::Instance,
     /// The query parameters the credential adds to a request, by name.
     credential_query: Vec<&'static str>,
     /// What signs a hop on the instance afresh, for a client whose requests are signed.
@@ -367,7 +368,16 @@ impl InstanceScope {
     /// a URL is on it when [`confine`](crate::http::confine()) would accept it under `base`, so
     /// on a subpath install another path of the same host is not.
     pub fn new(base: reqwest::Url) -> Self {
-        Self { base, credential_query: Vec::new(), signer: None }
+        let instance = super::confine::Instance::new(base);
+        Self { instance, credential_query: Vec::new(), signer: None }
+    }
+
+    /// The instance, with the roots of the others known below it on the same address: a hop to
+    /// one of them is off this instance ([`Instance::with_below`](super::Instance::with_below)).
+    #[must_use]
+    pub fn with_below<'a>(mut self, roots: impl IntoIterator<Item = &'a str>) -> Self {
+        self.instance = self.instance.with_below(roots);
+        self
     }
 
     /// What signs a hop that stays on the instance, when the request it follows was signed (it
@@ -390,19 +400,25 @@ impl InstanceScope {
         self
     }
 
+    /// The instance's web root.
+    fn base(&self) -> &reqwest::Url {
+        self.instance.base()
+    }
+
     /// The scope of a transport not given one: the origin `start` is on, every path of it.
     fn of_origin(start: &reqwest::Url) -> Self {
         let mut base = start.clone();
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
-        Self { base, credential_query: Vec::new(), signer: None }
+        let instance = super::confine::Instance::new(base);
+        Self { instance, credential_query: Vec::new(), signer: None }
     }
 
     /// Whether `url` is the instance's API: on the instance ([`InstanceScope::holds`]), under
     /// its `/api/v1`, by whole segments. Where a write's redirect may take it.
     pub(crate) fn on_api(&self, url: &reqwest::Url) -> bool {
-        let api = format!("{}/api/v1", self.base.path().trim_end_matches('/'));
+        let api = format!("{}/api/v1", self.base().path().trim_end_matches('/'));
         self.holds(url)
             && url
                 .path()
@@ -414,23 +430,24 @@ impl InstanceScope {
     /// an `https` upgrade of a URL that is: an `http` instance's own host and port (each scheme's
     /// default filled in) under `https`.
     pub(crate) fn holds(&self, url: &reqwest::Url) -> bool {
-        super::confine::is_within(url, &self.base) || self.upgraded(url)
+        (super::confine::is_within(url, self.base()) || self.upgraded(url))
+            && !self.instance.is_below(url)
     }
 
     /// Whether `url` is an `https` URL that, read as `http` on the same port, is on an `http`
     /// instance.
     fn upgraded(&self, url: &reqwest::Url) -> bool {
-        if self.base.scheme() != "http" || url.scheme() != "https" {
+        if self.base().scheme() != "http" || url.scheme() != "https" {
             return false;
         }
         let port = url.port_or_known_default();
-        if port != self.base.port_or_known_default() {
+        if port != self.base().port_or_known_default() {
             return false;
         }
         let mut plain = url.clone();
         plain.set_scheme("http").is_ok()
             && plain.set_port(port).is_ok()
-            && super::confine::is_within(&plain, &self.base)
+            && super::confine::is_within(&plain, self.base())
     }
 }
 
@@ -1110,11 +1127,14 @@ fn classify_elsewhere(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
         shown.set_query(None);
         shown.set_fragment(None);
         let full = url.as_str();
+        // The cause was masked already ([`masked_chain`]), which keeps a query it does not
+        // read as a credential, such as a signature: both forms are replaced.
+        let masked = super::redact::url(full);
         if let ErrorKind::Connect { cause, .. }
         | ErrorKind::Tls { cause, .. }
         | ErrorKind::Proxy { cause, .. } = &mut *err.kind
         {
-            *cause = cause.replace(full, shown.as_str());
+            *cause = cause.replace(full, shown.as_str()).replace(masked.as_ref(), shown.as_str());
         }
     }
     match *err.kind {
@@ -1135,7 +1155,7 @@ fn classify_elsewhere(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
 /// a user behind a corporate CA "connection failed", which sends them to debug their network
 /// instead of their trust store.
 fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str, has_identity: bool) -> Error {
-    let chain = error_chain(e);
+    let chain = masked_chain(e);
     // What the failure was is read from its causes alone. reqwest's own message names the
     // request URL, and a repository called `certificate-manager` or `proxy` must not decide it.
     let lower =
@@ -1208,7 +1228,7 @@ fn classify_reqwest_body(e: &reqwest::Error, host: &str) -> Error {
             phase: Phase::Body,
         });
     }
-    Error::new(ErrorKind::Io(std::io::Error::other(error_chain(e))))
+    Error::new(ErrorKind::Io(std::io::Error::other(masked_chain(e))))
 }
 
 fn is_dns(lower: &str) -> bool {
@@ -1285,6 +1305,16 @@ fn is_trust_failure(lower: &str) -> bool {
         || lower.contains("self signed")
         || lower.contains("unable to get local issuer")
         || lower.contains("notvalidforname")
+}
+
+/// [`error_chain`] of a request's failure, with the URL reqwest quotes in it masked: it is one
+/// the user or the server gave, and may carry credentials, a URL named in its path included.
+fn masked_chain(e: &reqwest::Error) -> String {
+    let chain = error_chain(e);
+    match e.url() {
+        Some(url) => chain.replace(url.as_str(), &super::redact::url(url.as_str())),
+        None => chain,
+    }
 }
 
 /// Flatten a `source()` chain into one line, deduplicating the repetition that
@@ -2027,6 +2057,21 @@ mod tests {
         let resp = t.execute(req).await.expect("followed");
         let last = seen.lock().expect("log").last().cloned().expect("a request reached it");
         (resp, last)
+    }
+
+    /// Bug this prevents: a presigned URL's signature printed in a failed hop's cause: the cause
+    /// was masked first, so the URL it held was no longer the one the query was cut from.
+    #[tokio::test]
+    async fn a_failed_hop_elsewhere_never_prints_its_query() {
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = "http://127.0.0.1:1/bucket/a.tgz?X-Amz-Credential=AKIAEXAMPLE%2F2026&\
+                   X-Amz-Date=1&X-Amz-Signature=deadbeefcafe";
+        let e = client.get(url).send().await.expect_err("nothing listens on port 1");
+        let err = classify_elsewhere(&e, "127.0.0.1:1", "http");
+        let shown =
+            crate::error::render::render(&err, crate::error::render::Color::from_tty(false));
+        assert!(!shown.contains("deadbeefcafe") && !shown.contains("X-Amz"), "{shown}");
+        assert!(shown.contains("127.0.0.1"), "{shown}");
     }
 
     /// Bug this prevents: a redirect to another host (an S3 or CDN release download) carrying

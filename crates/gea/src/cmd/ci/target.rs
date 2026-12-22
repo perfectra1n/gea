@@ -178,8 +178,10 @@ pub(crate) async fn resolve_target(
             // Before the repository: outside a checkout, "you did not say what" is the problem,
             // and a repository-resolution error would bury it.
             let here = resolve::here(rt.git(), HERE_INSTEAD)?;
-            let slug = rt.repo(globals)?.slug.clone();
-            resolve_here(rt.git(), api, &slug, here).await
+            let repo = rt.repo(globals)?;
+            // What is checked out here says what to act on only in a checkout of the repository.
+            resolve::in_checkout_of(rt, repo, HERE_INSTEAD).await?;
+            resolve_here(rt.git(), api, &repo.slug, here).await
         }
         Some(Target::Branch(b)) => {
             let slug = rt.repo(globals)?.slug.clone();

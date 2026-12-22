@@ -120,11 +120,16 @@ async fn locate(
     selector: Option<&PrSelector>,
 ) -> Result<Found> {
     let Some(selector) = selector else {
-        let slug = rt.repo(globals)?.slug.clone();
-        let branch = support::resolve::current_branch(
-            rt.git(),
+        let repo = rt.repo(globals)?;
+        // The branch checked out here names a pull request only in a checkout of the
+        // repository: under `-R x/y` it is a branch of another one.
+        let branch = support::resolve::current_branch_of(
+            rt,
+            repo,
             "a pull request's number, URL or branch name",
-        )?;
+        )
+        .await?;
+        let slug = repo.slug.clone();
         return for_branch(rt, api, slug, &branch, Named::Current).await;
     };
     let (slug, index) = match selector.named() {
@@ -132,6 +137,7 @@ async fn locate(
             // One client speaks to one host: a URL on another instance is refused, as a
             // repository argument naming one is, rather than read on this one.
             let url = url.clone().on(rt.host())?;
+            resolve::repo_for_url(rt, globals, selector.as_str(), &url.slug)?;
             (url.slug, url.page)
         }
         PrRef::Number(index) => (rt.repo(globals)?.slug.clone(), *index),

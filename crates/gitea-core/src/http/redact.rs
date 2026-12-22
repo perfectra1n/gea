@@ -201,12 +201,34 @@ fn url_or_urls_in(s: &str) -> Cow<'_, str> {
     if is_single_url(s) { url(s) } else { urls_in_text(s) }
 }
 
-/// Redact every `scheme://` URL embedded in free text, leaving the rest byte-for-byte alone.
+/// Redact every address embedded in free text that can carry a credential, leaving the rest
+/// byte-for-byte alone:
 ///
-/// scp-like remotes (`git@host:owner/repo.git`) are deliberately not touched: that syntax has
-/// no place to put a password, so there is nothing to hide and rewriting it would only corrupt
-/// a message.
+/// - a `scheme://` URL, by [`url()`];
+/// - a scheme-relative `//user:pass@host/…` one, by [`url()`] too;
+/// - a `user:pass@host` with no scheme at all, including scp-style `user:pass@host:owner/repo`:
+///   what stands before the `@` is masked. It must go on like an address, with a path after
+///   the host (`…@host/x`, `…@host:o/r`) or a dotted host that ends it, and its user must be
+///   no scheme written without `//` (`mailto:`, `npm:`), since `cc:bob@example.com` and
+///   `npm:react@18.2.0` are written alike. A commit trailer's or mail header's word
+///   (`Signed-off-by:alice@example.com`, `To:bob@example.com`) needs the path.
+///
+/// A plain login with no password (`git@host:owner/repo.git`, scp's usual form) is left alone:
+/// it hides nothing, and rewriting it would only make a remote unrecognisable. So are `a:b` and
+/// `x@y`.
 pub fn urls_in_text(s: &str) -> Cow<'_, str> {
+    let schemed = schemed_urls_in_text(s);
+    if !schemed.contains("//") && !schemed.contains('@') {
+        return schemed;
+    }
+    match bare_addresses_in_text(&schemed) {
+        Cow::Borrowed(_) => schemed,
+        Cow::Owned(masked) => Cow::Owned(masked),
+    }
+}
+
+/// [`urls_in_text`]'s first pass: every `scheme://` URL.
+fn schemed_urls_in_text(s: &str) -> Cow<'_, str> {
     if !s.contains("://") {
         return Cow::Borrowed(s);
     }
@@ -235,6 +257,166 @@ pub fn urls_in_text(s: &str) -> Cow<'_, str> {
     out.push_str(&s[cursor..]);
 
     if rewrote { Cow::Owned(out) } else { Cow::Borrowed(s) }
+}
+
+/// [`urls_in_text`]'s second pass, over what the first left: every `@` that ends a credential
+/// written with no scheme.
+///
+/// The userinfo in front of an `@` is read back to whitespace only, never to `=`, `(` or a
+/// quote, since a password may hold any of them (base64's `=` padding above all): read back to
+/// one of them, the rest of the password was left in the clear. Within a word it starts after
+/// the last `/` (the path of an address before it), and the punctuation in front of its user (a
+/// bracket, a quote, a `key=`, JSON's `{"key":"`, a list's `,`) is not part of it. Each `@` reads back no further than the one before it, so the text
+/// is walked a bounded number of times: linear however many it holds.
+fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
+    if !s.contains('@') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::new();
+    let mut emitted = 0;
+    let mut floor = 0;
+    // A credential found in front of an `@` that no host followed: the password may hold an
+    // `@`, so the next `@` of the word is tried against the same start, as `url()` reads a
+    // userinfo to its last `@`.
+    let mut pending: Option<usize> = None;
+    for (at, c) in s.char_indices() {
+        if c.is_whitespace() {
+            floor = at + c.len_utf8();
+            pending = None;
+            continue;
+        }
+        if c != '@' {
+            continue;
+        }
+        let from = floor.max(emitted);
+        floor = at + 1;
+        let start = pending.or_else(|| credential_start(&s[from..at]).map(|i| from + i));
+        let Some(start) = start else { continue };
+        let scheme_relative = s[..start].ends_with("//");
+        // A trailer or header in front of an address (`Signed-off-by:alice@example.com`) is
+        // no credential unless an address's path follows the host.
+        let user = s[start..at].split(':').next().unwrap_or_default();
+        let may_end = scheme_relative || !is_header_word(user);
+        if host_with_path(&s[at + 1..], scheme_relative, may_end) {
+            out.push_str(&s[emitted..start]);
+            out.push_str(MASK);
+            emitted = at;
+            pending = None;
+        } else {
+            pending = Some(start);
+        }
+    }
+    if emitted == 0 {
+        return Cow::Borrowed(s);
+    }
+    out.push_str(&s[emitted..]);
+    Cow::Owned(out)
+}
+
+/// Schemes written `name:` with no `//` (`mailto:bob@…`, `npm:react@18`), and a mail header's
+/// `cc:`: in front of an `@` they are no user name with a password.
+const SCHEME_LIKE: &[&str] =
+    &["mailto", "npm", "pkg", "cc", "bcc", "tel", "sip", "sips", "xmpp", "urn", "news", "jar"];
+
+/// Where in `before`, the text from the last whitespace up to an `@`, a credential starts:
+/// after a scheme-relative `//`, or at a `user:password` whose user is not [`SCHEME_LIKE`].
+/// `None` when what stands there is no credential: a plain login (`git`), or nothing.
+fn credential_start(before: &str) -> Option<usize> {
+    // A leading bracket or quote, and a `key=` in front of the address, are not part of it.
+    let lead = before.len() - before.trim_start_matches(['(', '[', '<', '"', '\'', '`']).len();
+    let mut start = lead;
+    let rest = &before[start..];
+    if let Some(after) = rest.strip_prefix("//") {
+        return (!after.is_empty() && !after.contains('/')).then_some(start + 2);
+    }
+    rest.find(':')?;
+    // Within a word, the address before this one ends at its path's last `/`.
+    if let Some(slash) = before[start..].rfind('/') {
+        start += slash + 1;
+    }
+    // The user is a word: it starts after the punctuation in front of it (a `key=`, JSON's
+    // `{"key":"`, a list's `,`), which no user name holds. Its `:` is the first one with a user
+    // in front of it: a password may hold a quote or a `:`, and is masked whole.
+    let word = &before[start..];
+    let (colon, from) = word.match_indices(':').find_map(|(colon, _)| {
+        let from = word[..colon].rfind(USER_ENDS).map_or(0, |d| d + 1);
+        (from < colon).then_some((colon, from))
+    })?;
+    let (user, password) = (&word[from..colon], &word[colon + 1..]);
+    let scheme_like = SCHEME_LIKE.iter().any(|s| s.eq_ignore_ascii_case(user));
+    (!password.is_empty() && !scheme_like).then_some(start + from)
+}
+
+/// What a user name in front of a password never holds, so the user starts after it.
+const USER_ENDS: &[char] = &['"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>', ',', ';', '='];
+
+/// The commit trailers and mail headers that name an address, written without their space
+/// (`Signed-off-by:alice@example.com`, `To:bob@example.com`).
+const HEADERS: &[&str] = &[
+    "signed-off-by",
+    "co-authored-by",
+    "reviewed-by",
+    "acked-by",
+    "tested-by",
+    "reported-by",
+    "suggested-by",
+    "helped-by",
+    "cc",
+    "reply-to",
+    "to",
+    "from",
+    "bcc",
+    "sender",
+    "author",
+    "committer",
+];
+
+/// Whether `user`, what stands before the `:` of a `user:password@`, is one of [`HEADERS`], in
+/// any case. Only those: a hyphenated user (`deploy-bot`) is a user like any other.
+fn is_header_word(user: &str) -> bool {
+    HEADERS.iter().any(|h| h.eq_ignore_ascii_case(user))
+}
+
+/// Digest algorithms, which an image reference writes after an `@` (`nginx:1.25@sha256:…`):
+/// never a host.
+const DIGESTS: &[&str] =
+    &["sha1", "sha224", "sha256", "sha384", "sha512", "md5", "blake2b", "blake3"];
+
+/// Whether `after`, what follows an `@`, is a host followed by a path: what an address is.
+///
+/// After `//` any host will do. With no scheme at all the host must be a real one, a dotted
+/// name with a path (`host.example/x`, `host.example:o/r`) or a name and a port with one
+/// (`gitea:3000/x`), and no digest algorithm: `x@y`, `react@18.2.0` and an image's
+/// `name:tag@sha256:…` are none. A dotted host may also end the address (`…@git.example.org`
+/// at the end of a line) when `may_end`: not after a trailer's or header's word.
+fn host_with_path(after: &str, scheme_relative: bool, may_end: bool) -> bool {
+    // The host ends at the first character a host name cannot hold: a path, a port, another
+    // `@` (what follows it is that one's), a space, or closing punctuation.
+    let host_len = after
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']')))
+        .unwrap_or(after.len());
+    let host = &after[..host_len];
+    if host.is_empty() || DIGESTS.iter().any(|d| d.eq_ignore_ascii_case(host)) {
+        return false;
+    }
+    let path = &after[host_len..];
+    let goes_on = |rest: &str| rest.chars().next().is_some_and(|c| !c.is_whitespace());
+    // A dotted host that ends the address (the text, a space, a query, a fragment, closing
+    // punctuation): `(user:pw@git.example.org)` is a credential in front of a host as much as
+    // one with a path is.
+    let ends = path.is_empty()
+        || path.starts_with(['?', '#', ')', ',', ';', '\'', '"', '>', '!'])
+        || path.starts_with(char::is_whitespace);
+    if host.contains('.') && ends && may_end {
+        return true;
+    }
+    if scheme_relative || host.contains('.') {
+        return path.starts_with(['/', ':']) && goes_on(&path[1..]);
+    }
+    // `name:port/path`.
+    let Some(port_and_path) = path.strip_prefix(':') else { return false };
+    let digits = port_and_path.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && port_and_path[digits..].starts_with('/') && goes_on(&port_and_path[digits + 1..])
 }
 
 /// Where the token containing a `://` at `at` starts: the character after the nearest left
@@ -409,9 +591,30 @@ pub fn header_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
     if name.eq_ignore_ascii_case("signature") {
         return Cow::Borrowed(MASK);
     }
+    // A cookie has no scheme word either: its value runs from the `=` after its name. Each
+    // cookie's name is kept, and a `Set-Cookie`'s attributes after the first `;`, which say
+    // where and how long it applies and are no secret.
+    if name.eq_ignore_ascii_case("set-cookie") {
+        let (cookie, attrs) = value.split_once(';').map_or((value, None), |(c, a)| (c, Some(a)));
+        let masked = cookie_masked(cookie);
+        return Cow::Owned(attrs.map_or_else(|| masked.clone(), |a| format!("{masked};{a}")));
+    }
+    if name.eq_ignore_ascii_case("cookie") {
+        return Cow::Owned(value.split(';').map(cookie_masked).collect::<Vec<_>>().join(";"));
+    }
     match value.split_once(' ') {
         Some((scheme, _)) if !scheme.is_empty() => Cow::Owned(format!("{scheme} {MASK}")),
         _ => Cow::Borrowed(MASK),
+    }
+}
+
+/// One `name=value` cookie with its value masked, the space in front of it kept; a cookie with
+/// no `=` is masked whole.
+fn cookie_masked(cookie: &str) -> String {
+    let lead = &cookie[..cookie.len() - cookie.trim_start().len()];
+    match cookie.trim_start().split_once('=') {
+        Some((name, _)) => format!("{lead}{name}={MASK}"),
+        None => format!("{lead}{MASK}"),
     }
 }
 
@@ -457,7 +660,74 @@ pub fn url(u: &str) -> Cow<'_, str> {
     {
         spans.push(span);
     }
+    spans.extend(encoded_userinfo_spans(u));
     masked(u, spans)
+}
+
+/// The userinfo of every URL written percent-encoded in `value`, as it is when a name that is a
+/// URL is one segment of a request's path (`/repos/o/https%3A%2F%2Fme%3Apw%40h%2Fr`) or the
+/// value of a query parameter.
+///
+/// Each is read decoded, by rule 2 like any other, within the stretch up to the next `/`, `?` or
+/// `#` that is not encoded (and in a query the next `&`). A URL whose own `/` were left as they
+/// are is split at them, so the stretch after an encoded `%3A//` is that URL's authority.
+fn encoded_userinfo_spans(value: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    if !value.contains('%') {
+        return spans;
+    }
+    let query = value.find('?').unwrap_or(value.len());
+    let mut start = 0;
+    let mut at = 0;
+    // An `&` ends a stretch only in the query: in a path it is the path's own character.
+    let ends = |c: char| {
+        let here = at;
+        at += c.len_utf8();
+        matches!(c, '/' | '?' | '#') || (c == '&' && here > query)
+    };
+    for part in value.split_inclusive(ends) {
+        let end = start + part.len();
+        let opened = value[..start].strip_suffix("//").is_some_and(|before| {
+            before.as_bytes().last_chunk::<3>().is_some_and(|b| b.eq_ignore_ascii_case(b"%3A"))
+        });
+        let stretch = part.trim_end_matches(['/', '?', '&', '#']);
+        let (text, from) = decoded(stretch);
+        let authority = if opened { Some(0) } else { text.find("://").map(|i| i + 3) };
+        // The authority ends at its first decoded `/`, `?` or `#`: an `@` past it is the path's
+        // (`https%3A%2F%2Fexample.com%2F%40scope`).
+        if let Some(a) = authority
+            && let Some(end) = Some(text[a..].find(['/', '?', '#']).map_or(text.len(), |i| a + i))
+            && let Some(at) = text[a..end].rfind('@').map(|i| a + i)
+            && at > a
+            && let (Some(first), Some(last)) = (from.get(a), from.get(at))
+        {
+            spans.push(start + first..start + last);
+        }
+        start = end;
+    }
+    spans
+}
+
+/// `s` percent-decoded, and where in `s` each byte of that came from. Only ASCII is decoded;
+/// anything else stays one byte, so the text stays UTF-8 whatever is encoded in it.
+fn decoded(s: &str) -> (String, Vec<usize>) {
+    let bytes = s.as_bytes();
+    let (mut out, mut from) = (Vec::with_capacity(s.len()), Vec::with_capacity(s.len()));
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+        let (byte, len) = match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                let byte = u8::try_from(hi * 16 + lo).unwrap_or(b'x');
+                (if byte.is_ascii() { byte } else { b'x' }, 3)
+            }
+            (byte, ..) => (byte, 1),
+        };
+        out.push(byte);
+        from.push(i);
+        i += len;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), from)
 }
 
 /// `u` with each of `spans` replaced by [`MASK`], spans that overlap or abut written as one.
@@ -614,6 +884,10 @@ fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
     let Some(q) = value.find(['?', '#']) else { return Vec::new() };
     let mut spans = Vec::new();
     let mut piece = q + 1;
+    // Where the last sensitive value found ends, at the next `&` or `#`. Looked for again only
+    // once passed: in a long list of URLs with neither, that is the end of the text, and
+    // looking for it once per value made masking the list quadratic.
+    let mut value_end = 0;
     let ends = value[piece..]
         .char_indices()
         .filter(|(_, c)| matches!(c, '&' | '#' | '?'))
@@ -625,7 +899,9 @@ fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
             && is_sensitive_query(&percent_decoded(name))
         {
             let start = piece + name.len() + 1;
-            let value_end = value[start..].find(['&', '#']).map_or(value.len(), |i| start + i);
+            if value_end < start {
+                value_end = value[start..].find(['&', '#']).map_or(value.len(), |i| start + i);
+            }
             spans.push(start..value_end);
         }
         piece = end + 1;
@@ -1015,6 +1291,201 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a URL given as a name and so percent-encoded in a request's path or
+    /// query printed with its password: `--debug`, the request line and a connection failure's
+    /// cause all quote the path.
+    #[test]
+    fn a_url_percent_encoded_in_a_path_or_query_loses_its_userinfo() {
+        for (value, want) in [
+            (
+                "/api/v1/repos/o/https%3A%2F%2Fme%3As3cret%40h.test%2Fr",
+                "/api/v1/repos/o/https%3A%2F%2F<redacted>%40h.test%2Fr",
+            ),
+            (
+                "/repos/o/https%3A//me%3As3cret%40h.test/r",
+                "/repos/o/https%3A//<redacted>%40h.test/r",
+            ),
+            (
+                "/x?next=https%3A%2F%2Fme%3As3cret%40h&y=1",
+                "/x?next=https%3A%2F%2F<redacted>%40h&y=1",
+            ),
+            ("/repos/o/a%2Fb%40c", "/repos/o/a%2Fb%40c"),
+            // An `@` in the encoded URL's path is no userinfo.
+            ("/x/https%3A%2F%2Fexample.com%2F%40scope", "/x/https%3A%2F%2Fexample.com%2F%40scope"),
+            ("/repos/o/%E6%97%A5%2F%2Fx", "/repos/o/%E6%97%A5%2F%2Fx"),
+        ] {
+            assert_eq!(url(value), want, "{value}");
+        }
+    }
+
+    /// Bug this prevents: an address with a credential and no scheme passed over by the text
+    /// masking, so a scheme-relative `//user:pass@host/…`, or a `user:pass@host:o/r` remote,
+    /// printed its password wherever text is masked. A plain login and look-alikes are left be.
+    #[test]
+    fn addresses_without_a_scheme_lose_their_credentials_in_text() {
+        for (text, want) in [
+            ("clone //ada:s3cret@forge.test/o/r now", "clone //<redacted>@forge.test/o/r now"),
+            ("(//tok@forge.test/x)", "(//<redacted>@forge.test/x)"),
+            ("push ada:s3cret@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
+            ("push ada:s3cret@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            ("url=ada:s3cret@h.test/x", "url=<redacted>@h.test/x"),
+            ("'//a:b@h/x' and 'c:d@h.test/y'", "'//<redacted>@h/x' and '<redacted>@h.test/y'"),
+            // A password holds what a word is otherwise split at: base64's `=` padding, a
+            // parenthesis, a quote.
+            ("push alice:cGFzcw==@h.test/o/r", "push <redacted>@h.test/o/r"),
+            ("auth=alice:cGFzcw==@h.test/o/r", "auth=<redacted>@h.test/o/r"),
+            ("(alice:pa(ss)@h.test/o/r)", "(<redacted>@h.test/o/r)"),
+            ("alice:pa\"ss@h.test/o/r", "<redacted>@h.test/o/r"),
+            ("u:p@h.test/x,v:q@h.test/y", "<redacted>@h.test/x,<redacted>@h.test/y"),
+            ("push u:p@gitea:3000/o/r.git", "push <redacted>@gitea:3000/o/r.git"),
+            // A dotted host with nothing after it is an address too.
+            ("ada:s3cret@forge.test", "<redacted>@forge.test"),
+            ("log in as ada:s3cret@forge.test now", "log in as <redacted>@forge.test now"),
+            ("ada:s3cret@forge.test?x=1", "<redacted>@forge.test?x=1"),
+            // Closing punctuation after a dotted host ends the address, as the text's end does.
+            ("(ada:s3cret@forge.test)", "(<redacted>@forge.test)"),
+            ("'ada:s3cret@forge.test'", "'<redacted>@forge.test'"),
+            ("\"ada:s3cret@forge.test\"", "\"<redacted>@forge.test\""),
+            ("ada:s3cret@forge.test, then", "<redacted>@forge.test, then"),
+            ("ada:s3cret@forge.test; then", "<redacted>@forge.test; then"),
+            ("<ada:s3cret@forge.test>", "<<redacted>@forge.test>"),
+            ("ada:s3cret@forge.test!", "<redacted>@forge.test!"),
+            // A hyphenated user is a user, not a trailer, unless it is a trailer's name.
+            ("deploy-bot:ghp_abc@git.example.org", "<redacted>@git.example.org"),
+            ("as my-user:pw@host.tld now", "as <redacted>@host.tld now"),
+            // In JSON the credential starts after the quote that opens its string.
+            ("{\"url\":\"ada:s3cret@forge.test/x\"}", "{\"url\":\"<redacted>@forge.test/x\"}"),
+            ("[\"a\",\"ada:s3cret@forge.test\"]", "[\"a\",\"<redacted>@forge.test\"]"),
+            // A password holding a quote and a `:` is masked whole.
+            ("ada:p\"a:ss@forge.test/x", "<redacted>@forge.test/x"),
+            // A password with an `@` in it: the userinfo runs to the last `@` before the host.
+            ("push ada:p@ss@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
+            ("//user:p@ss@forge.test/x", "//<redacted>@forge.test/x"),
+            (
+                "ada:p@s@s@forge.test/x and u:q@h.test/y",
+                "<redacted>@forge.test/x and <redacted>@h.test/y",
+            ),
+        ] {
+            assert_eq!(urls_in_text(text), want, "{text}");
+        }
+        for text in [
+            "a:b",
+            "x@y",
+            "git@forge.test:o/r.git",
+            "cc:bob@example.com said so",
+            "npm:react@18.2.0 is pinned",
+            "npm:left-pad@registry.example/x.tgz",
+            "mailto:bob@example.org/x",
+            "meet at 10:30@home tomorrow",
+            "see // a comment",
+            "// TODO: x@y",
+            "o/r:main@abc",
+            // An image digest is no host, and a bare name with a path is no address.
+            "docker pull nginx:1.25@sha256:4c0f1e5b0c3d9e8f7a6b5c4d3e2f1a0b/x",
+            "image registry.test/app:1.0@sha256:4c0f1e5b0c3d",
+            "pin app:1.0@sha512:ab12/cd",
+            "u:p@h/x",
+            // A commit trailer or mail header written without its space names an address, and
+            // no host follows it: no credential.
+            "Signed-off-by:alice@example.com",
+            "Co-authored-by:bob@example.org and more",
+            "Reviewed-by:carol@example.org",
+            "reply-to:dave@example.org",
+            // JSON punctuation is no part of a user name.
+            "{\"website\":\"bob@example.com/page\"}",
+            "{\"a\":1,\"mail\":\"bob@example.com\"}",
+            "To:bob@example.com",
+            "From:alice@example.com?",
+        ] {
+            assert_eq!(urls_in_text(text), text, "{text}");
+        }
+        // A scheme's URL is still masked as before, beside one without.
+        assert_eq!(
+            urls_in_text("https://a:x@h/1 and b:y@h.test/2"),
+            "https://<redacted>@h/1 and <redacted>@h.test/2"
+        );
+        let body = |n| "see //u:pw@h/x and u:pw@h.test:o/r ".repeat(n);
+        assert_linear("bare addresses", 5_000, body, |s| assert!(!urls_in_text(s).contains("pw")));
+        let word = |n| "u:pw@h.test/x,".repeat(n);
+        assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
+        let ats = |n| format!("u:p{}@h.test/x", "@".repeat(n));
+        assert_linear("many @", 20_000, ats, |s| drop(urls_in_text(s)));
+        let word = |n| "u:pw@h.test/x,".repeat(n);
+        assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
+    }
+
+    /// Bug this prevents: a crash on a path with a character of several bytes next to what the
+    /// masking looks for, as in `gea api 'repos/o/r/contents/日本a//b%20c'`. Everything here
+    /// cuts strings at places it found, so every mix of what it looks for with what is several
+    /// bytes wide is tried.
+    #[test]
+    fn no_masking_function_panics_on_any_text() {
+        const PARTS: [&str; 16] = [
+            "日", "é", "🦀", "a", "%", "%3A", "%2F", "%e6", "//", "/", "@", ":", "https://", "?",
+            "token=", " ",
+        ];
+        let try_all = |s: &str| {
+            let cx = BodyContext::for_request("https://h.example/");
+            let _ = (url(s), typed(s), userinfo(s), urls_in_text(s), text(s, &["é"]));
+            let _ = (without_sensitive_params(s), without_credential_params(s), authority(s));
+            let _ = (body_value(cx, "clone_url", s), body_value(cx, s, s));
+            let _ = (foreign_url_path_masked(Some("h.example"), s), percent_decoded(s));
+            let _ = (header_value("set-cookie", s), header_value("authorization", s));
+            let _ = (is_actions_secret_route(s), is_single_url(s), is_sensitive_query(s));
+        };
+        try_all("repos/o/r/contents/日本a//b%20c");
+        let n = PARTS.len();
+        for i in 0..n.pow(4) {
+            let part = |power: u32| PARTS[i / n.pow(power) % n];
+            try_all(&[part(0), part(1), part(2), part(3)].concat());
+        }
+        let mut state = 1u32;
+        for _ in 0..20_000 {
+            let mut next = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                PARTS[(state >> 24) as usize % n]
+            };
+            try_all(&(0..12).map(|_| next()).collect::<String>());
+        }
+    }
+
+    /// Checks that four times the input takes about four times as long; quadratic code takes
+    /// sixteen. The clock alone says more about the machine than the code, so the best of a few
+    /// runs of `n` is compared with the best of `4n`.
+    fn assert_linear(what: &str, n: usize, input: impl Fn(usize) -> String, work: impl Fn(&str)) {
+        let inputs = [input(n), input(4 * n)];
+        let mut best = [std::time::Duration::MAX; 2];
+        for _ in 0..3 {
+            for (input, best) in inputs.iter().zip(&mut best) {
+                let started = std::time::Instant::now();
+                work(input);
+                *best = started.elapsed().min(*best);
+            }
+        }
+        let [small, large] = best;
+        assert!(large < small * 9, "{what}: {small:?} for {n}, {large:?} for four times as many");
+    }
+
+    /// Bug this prevents: a long list of URLs with a credential in each query and no `&`
+    /// anywhere taking quadratic time to mask, because the end of each sensitive value was
+    /// looked for to the end of the text, once per value.
+    #[test]
+    fn masking_a_long_list_of_urls_without_an_ampersand_is_linear() {
+        let list = |n| "https://b:tok@h/x?token=s3cret,".repeat(n);
+        let cx = BodyContext::for_request("https://h/");
+        assert_linear("url", 5_000, list, |s| assert!(!url(s).contains("s3cret")));
+        assert_linear("typed", 5_000, list, |s| assert!(!typed(s).contains("s3cret")));
+        for key in ["clone_addr", "urls"] {
+            assert_linear(key, 5_000, list, |s| {
+                assert!(!body_value(cx, key, s).contains("s3cret"));
+            });
+        }
+        let spaced = |n| "see https://h/x?token=s3cret and ".repeat(n);
+        assert_linear("text", 5_000, spaced, |s| assert!(!text(s, &[]).contains("s3cret")));
+        let fragments = |n| "#access_token=s3cret?".repeat(n);
+        assert_linear("fragments", 5_000, fragments, |s| assert!(!url(s).contains("s3cret")));
+    }
+
     /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
     /// because each URL's start was found by scanning from the beginning of the text. A body of
     /// twenty thousand links is scrubbed well inside a generous bound, and correctly.
@@ -1146,6 +1617,23 @@ mod tests {
         assert_eq!(header_value("AUTHORIZATION", "Basic Zm9vOmJhcg=="), "Basic <redacted>");
         assert_eq!(header_value("X-Gitea-OTP", "123456"), MASK);
         assert_eq!(header_value("SUDO", "root"), MASK);
+    }
+
+    /// Bug this prevents: a cookie masked as though its first word were an auth scheme, so a
+    /// `Set-Cookie` printed by `-i` kept its session (`i_like_gitea=SECRET; <redacted>`).
+    #[test]
+    fn a_cookie_keeps_its_name_and_attributes_and_loses_its_value() {
+        assert_eq!(
+            header_value("Set-Cookie", "i_like_gitea=s3cret; Path=/; HttpOnly"),
+            "i_like_gitea=<redacted>; Path=/; HttpOnly"
+        );
+        assert_eq!(
+            header_value("set-cookie", "gitea_incredible=s3cret"),
+            "gitea_incredible=<redacted>"
+        );
+        assert_eq!(header_value("Set-Cookie", "s3cret"), MASK);
+        assert_eq!(header_value("Cookie", "a=s3cret; b=s3cret2"), "a=<redacted>; b=<redacted>");
+        assert_eq!(header_value("cookie", "s3cret two"), MASK);
     }
 
     #[test]

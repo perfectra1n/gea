@@ -1,0 +1,1440 @@
+//! Which instance a credential goes to, end to end through the real binary: a host or a
+//! repository named on the command line, in the environment, by a pasted URL or by git, and the
+//! credential helper.
+//!
+//! Every server here is a loopback listener that records each request's head, so a test sees
+//! which token reached which path. Nothing reaches a real host.
+
+use assert_cmd::Command;
+
+/// An empty configuration in `dir`, with every variable that could select a host, a repository
+/// or a token removed.
+fn cmd(dir: &std::path::Path) -> Command {
+    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    // Outside any git checkout, so no test reads the repository this one runs in.
+    c.current_dir(dir).env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
+    // Never the git configuration of whoever runs the tests.
+    c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
+    for var in [
+        "GEA_CREDENTIAL_STORE",
+        "GEA_HOST",
+        "GITEA_HOST",
+        "GITEA_CLI_HOST",
+        "GITEA_INSTANCE_URL",
+        "GITEA_SERVER_URL",
+        "GITEA_ACTIONS",
+        "GEA_TOKEN",
+        "GITEA_TOKEN",
+        "GEA_REPO",
+        "GITEA_REPO",
+        "GEA_USER",
+        "GITEA_USER",
+        "GEA_WEB_SESSION",
+        "GEA_ERROR_FORMAT",
+        "XDG_CONFIG_HOME",
+        "NO_COLOR",
+        "CLICOLOR_FORCE",
+    ] {
+        c.env_remove(var);
+    }
+    c.timeout(std::time::Duration::from_secs(60));
+    c
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temporary directory")
+}
+
+type Heads = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A loopback server answering every request with `{}`, keeping each request's head.
+fn recording_host() -> (String, Heads) {
+    recording_host_answering("200 OK", "")
+}
+
+/// A loopback server answering every request with `status` (`302 Found`), the header lines
+/// `extra` (each ending in `\r\n`) and `{}`, and keeping each request's head (its request line
+/// and headers), so a test sees which credential reached which path. Returns
+/// `http://127.0.0.1:PORT` and the heads.
+fn recording_host_answering(status: &'static str, extra: &'static str) -> (String, Heads) {
+    recording_host_routing(move |_| (status, extra.to_owned(), "{}"))
+}
+
+/// [`recording_host_answering`], answering each request with what `route` makes of its request
+/// line (`GET /api/v1/user HTTP/1.1`): a status, header lines and a body.
+fn recording_host_routing(
+    route: impl Fn(&str) -> (&'static str, String, &'static str) + Send + 'static,
+) -> (String, Heads) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let seen: Heads = std::sync::Arc::default();
+    let heads = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let (status, extra, body) = route(head.lines().next().unwrap_or_default());
+            heads.lock().unwrap().push(head);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 {extra}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+/// One `[[hosts]]` entry for `url`, saved as `name`, with login `me` holding `token`.
+fn host_entry(name: &str, url: &str, token: &str) -> String {
+    format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"{token}\"\n\n"
+    )
+}
+
+/// `hosts.toml` (mode 0600) in `dir`, holding `entries`, with `active` as the active host.
+fn write_hosts(dir: &std::path::Path, active: Option<&str>, entries: &[String]) {
+    let path = dir.join("hosts.toml");
+    let head = active.map(|a| format!("active = \"{a}\"\n\n")).unwrap_or_default();
+    std::fs::write(&path, head + &entries.concat()).unwrap();
+    std::fs::write(dir.join("config.toml"), "credential_store = \"file\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn heads(seen: &Heads) -> Vec<String> {
+    seen.lock().unwrap().clone()
+}
+
+/// Bug this prevents: a host named with `https://` used over plain http because `hosts.toml`
+/// saved it as http, so the token went in the clear to whatever answered there. A host named
+/// over https is reached over https or refused.
+#[test]
+fn a_host_named_over_https_is_never_reached_over_http() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "the-token")]);
+    let https = format!("https://{name}");
+    let repo = format!("{https}/o/r");
+    let api = ["api", "repos/{owner}/{repo}", "--no-retry"];
+    let mut runs = vec![
+        cmd(dir.path()).args(api).args(["--host", &https, "-R", "o/r"]).output(),
+        cmd(dir.path()).args(api).args(["-R", &repo]).output(),
+        cmd(dir.path()).env("GEA_REPO", &repo).args(api).output(),
+    ];
+    for var in ["GEA_HOST", "GITEA_HOST"] {
+        runs.push(cmd(dir.path()).env(var, &https).args(api).args(["-R", "o/r"]).output());
+    }
+    for out in runs {
+        let out = out.expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains("over plain http"), "{said}");
+        let got = heads(&seen);
+        assert!(got.is_empty(), "sent in the clear: {got:?}\n{said}");
+    }
+    // Named as saved, or with nothing to say which scheme, it is used as saved.
+    for host in [base.as_str(), name.as_str()] {
+        let out = cmd(dir.path()).args(api).args(["--host", host, "-R", "o/r"]).output();
+        assert!(out.expect("runs").status.success(), "{host}");
+    }
+}
+
+/// Bug this prevents: `gea web -i` printing a `Set-Cookie` it was answered with as it came, a
+/// fresh session cookie among them, and `gea api -i` masking only what followed its first word.
+#[test]
+fn include_masks_a_session_cookie() {
+    let (base, _) = recording_host_answering(
+        "200 OK",
+        "Set-Cookie: i_like_gitea=the-session-secret; Path=/; HttpOnly\r\n\
+         Set-Cookie: gitea_incredible=the-remember-secret; Path=/\r\n",
+    );
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"r","remember_expires_at":"2099-01-01T00:00:00Z","session":"s"}"#;
+    for args in [&["web", "-i", "o/r/projects"][..], &["api", "-i", "user", "--no-retry"]] {
+        let out =
+            cmd(dir.path()).env("GEA_WEB_SESSION", session).args(args).output().expect("runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let said = format!("{args:?}: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("set-cookie: i_like_gitea=<redacted>; Path=/; HttpOnly"), "{said}");
+        assert!(!stdout.contains("the-session-secret"), "{said}");
+        assert!(!stdout.contains("the-remember-secret"), "{said}");
+    }
+}
+
+/// Bug this prevents: a secret from the environment written down. A web session in
+/// `GEA_WEB_SESSION` renewed by a command was stored in `hosts.toml` (or the keyring) of the
+/// machine that ran it, and a token read from the environment recorded
+/// `credential_store = "env"`, which hid the stored credentials from every later run.
+#[test]
+fn a_secret_from_the_environment_is_written_nowhere() {
+    // Every answer is a sign-in that took: a redirect away from the login page with a session.
+    let (base, _) = recording_host_answering(
+        "302 Found",
+        "Location: /\r\nSet-Cookie: i_like_gitea=the-renewed-session; Path=/; HttpOnly\r\n\
+         Set-Cookie: gitea_incredible=the-renewed-remember; Path=/; Max-Age=86400\r\n",
+    );
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\n"
+    );
+    write_hosts(dir.path(), Some(&name), &[entry]);
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"the-remember-token","remember_expires_at":"2099-01-01T00:00:00Z"}"#;
+    let out = cmd(dir.path())
+        .env("GEA_WEB_SESSION", session)
+        .args(["web", "o/r/projects"])
+        .output()
+        .expect("runs");
+    let _ = cmd(dir.path())
+        .env("GEA_TOKEN", "the-env-token")
+        .args(["api", "user", "--no-retry"])
+        .output()
+        .expect("runs");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    for secret in [
+        "the-renewed-session",
+        "the-renewed-remember",
+        "the-remember-token",
+        "the-env-token",
+        "\"env\"",
+    ] {
+        assert!(
+            !saved.contains(secret),
+            "{secret} written down: {saved}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Bug this prevents: a `user:password@` in an address saved in `hosts.toml` printed by every
+/// command that names the address: `auth status`, `browse`, `doctor`.
+#[test]
+fn a_password_in_a_saved_address_is_never_printed() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("h.invalid"),
+        &[host_entry("h.invalid", "https://me:s3cret@127.0.0.1:9", "t")],
+    );
+    for args in [
+        &["auth", "status"][..],
+        &["browse", "-R", "o/r", "--no-browser"],
+        &["doctor"],
+        &["api", "user", "--no-retry"],
+        &["api", "user", "--no-retry", "--debug"],
+    ] {
+        let out = cmd(dir.path()).args(args).output().expect("runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains("s3cret"), "{args:?}: {said}");
+    }
+}
+
+/// Bug this prevents: the credential helper answering git, which named no path, with the token
+/// of the instance at the root of an address another saved instance shares under a prefix. git
+/// leaves the path out unless asked for it, which `setup-git` does for every instance under a
+/// prefix: a request without one is the root's, or, with none at the root, could be any.
+#[test]
+fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        None,
+        &[
+            host_entry("h.test", "https://h.test", "root-token"),
+            host_entry("h.test/sub", "https://h.test/sub", "sub-token"),
+            host_entry("one.test", "https://one.test", "one-token"),
+            host_entry("two.test/a", "https://two.test/a", "a-token"),
+            host_entry("two.test/b", "https://two.test/b", "b-token"),
+        ],
+    );
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("{request}\n\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    // No path on an address with an instance at its root and one under a prefix: about either,
+    // while git does not send the path for the one under the prefix, and nothing is answered.
+    let (said, why) = get("protocol=https\nhost=h.test");
+    assert_eq!(said, "", "answered a request that may be about h.test/sub");
+    assert!(why.contains("does not send the path for https://h.test/sub"), "{why}");
+    // The one command that repairs it, for the instance at the root.
+    assert!(why.contains("run `gea auth setup-git --host h.test`"), "{why}");
+    // Once git sends it, a request without one is the root's.
+    let ok = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args(["credential.https://h.test/sub.useHttpPath", "true"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let (said, _) = get("protocol=https\nhost=h.test");
+    assert!(said.contains("password=root-token\n"), "{said}");
+    // With none at the root, no path could mean any of them, and nothing is answered.
+    let (said, why) = get("protocol=https\nhost=two.test");
+    assert_eq!(said, "", "answered without a path");
+    assert!(why.contains("setup-git"), "{why}");
+    for (request, token) in [
+        ("protocol=https\nhost=h.test\npath=o/r.git", Some("root-token")),
+        ("protocol=https\nhost=h.test\npath=sub/o/r.git", Some("sub-token")),
+        ("protocol=https\nhost=one.test", Some("one-token")),
+        // `host` is a host and a port; anything else in it names something git did not.
+        ("protocol=https\nhost=h.test/sub", None),
+        ("protocol=https\nhost=one.test?.evil.test", None),
+        ("protocol=https\nhost=one.test#.evil.test", None),
+        ("protocol=https\nhost=evil.test@one.test", None),
+    ] {
+        let (said, why) = get(request);
+        match token {
+            Some(t) => assert!(said.contains(&format!("password={t}\n")), "{request}: {said}"),
+            None => {
+                assert_eq!(said, "", "{request}");
+                // Said why, where git shows a helper's stderr.
+                assert!(why.contains("more than a host and a port"), "{request}: {why}");
+            }
+        }
+    }
+}
+
+/// Bug this prevents: the token of the instance at the root of an address sent to another saved
+/// instance under a path prefix there, because "on the instance" was read as "on its origin".
+/// A redirect into the other instance, or an asset URL the server names there, went with the
+/// root's credential. The root instance owns every path of its address but those of the
+/// instances saved below it.
+#[test]
+fn the_root_instances_token_never_reaches_one_saved_below_it() {
+    let (base, seen) = recording_host_routing(|line| {
+        if line.starts_with("GET /api/v1/user ") {
+            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned(), "{}")
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some(&name),
+        &[
+            host_entry(&name, &base, "root-token"),
+            host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let out = cmd(dir.path()).args(["api", "user", "--no-retry"]).output().expect("runs");
+    let got = heads(&seen);
+    assert!(got.iter().any(|h| h.starts_with("GET /sub/")), "{got:?}");
+    for head in got.iter().filter(|h| h.starts_with("GET /sub/")) {
+        assert!(!head.contains("root-token"), "{head}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // A web route under the other instance's prefix is not one of the root's.
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"r","remember_expires_at":"2099-01-01T00:00:00Z","session":"the-root-session"}"#;
+    seen.lock().unwrap().clear();
+    let out = cmd(dir.path())
+        .env("GEA_WEB_SESSION", session)
+        .args(["web", "sub/o/r/projects"])
+        .output()
+        .expect("runs");
+    assert!(!out.status.success());
+    assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
+}
+
+/// Two saved instances, each a recorder; `a` is active. Returns the config dir and both.
+fn two_instances() -> (tempfile::TempDir, (String, Heads), (String, Heads)) {
+    let a = recording_host();
+    let b = recording_host();
+    let dir = tmp();
+    let name = |base: &str| base.trim_start_matches("http://").to_owned();
+    write_hosts(
+        dir.path(),
+        Some(&name(&a.0)),
+        &[host_entry(&name(&a.0), &a.0, "a-token"), host_entry(&name(&b.0), &b.0, "b-token")],
+    );
+    (dir, a, b)
+}
+
+/// Whether any request in `heads` changed something.
+fn wrote(heads: &[String]) -> bool {
+    heads.iter().any(|h| !h.starts_with("GET "))
+}
+
+/// `dir/clone`, a git repository whose `origin` is `remote`.
+fn checkout(dir: &std::path::Path, remote: &str) -> std::path::PathBuf {
+    let clone = dir.join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", remote]] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+    clone
+}
+
+/// Bug this prevents: two sources that name different instances or repositories, one of them
+/// silently winning. `--host A` with `$GEA_REPO` or a checkout naming B acted on B's
+/// `owner/name` on A; a run URL for `x/y` acted on the checkout's repository. Such a conflict is
+/// refused, naming both.
+#[test]
+fn conflicting_host_or_repository_sources_are_refused() {
+    let (dir, (a, a_seen), (b, b_seen)) = two_instances();
+    let a_name = a.trim_start_matches("http://");
+    let b_name = b.trim_start_matches("http://");
+
+    // --host A with $GEA_REPO on B.
+    for repo in [format!("{b}/o/r"), format!("{b_name}/o/r")] {
+        let out = cmd(dir.path())
+            .env("GEA_REPO", &repo)
+            .args(["api", "repos/{owner}/{repo}", "--no-retry", "--host", a_name])
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("must agree"), "{repo}: {said}");
+        assert!(heads(&a_seen).is_empty() && heads(&b_seen).is_empty(), "{repo}");
+    }
+
+    // --host A inside a checkout of B.
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{b}/c/d.git"));
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["run", "delete", "--yes", "5", "--host", a_name])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("must agree"), "{said}");
+    assert!(!wrote(&heads(&a_seen)) && !wrote(&heads(&b_seen)));
+
+    // A run URL for x/y, inside a checkout of c/d on the same instance: the URL names its own
+    // repository, and nothing is asked of c/d.
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{a}/c/d.git"));
+    let run = format!("{a}/x/y/actions/runs/5");
+    let _ = cmd(dir.path()).current_dir(&clone).args(["run", "view", &run]).output().expect("runs");
+    let asked = heads(&a_seen);
+    assert!(asked.iter().all(|h| !h.contains("/repos/c/d/")), "{asked:?}");
+    assert!(asked.iter().any(|h| h.contains("/repos/x/y/actions/runs/5")), "{asked:?}");
+
+    // Named for this command as c/d, by -R or the environment, it is refused with the way out;
+    // a set-default pin is only a default, which the URL overrides.
+    a_seen.lock().unwrap().clear();
+    let set = tmp();
+    let pinned = checkout(set.path(), &format!("{a}/c/d.git"));
+    let ok = std::process::Command::new("git")
+        .args(["config", "remote.origin.gea-resolved", "c/d"])
+        .current_dir(&pinned)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let delete = ["run", "delete", "--yes", run.as_str()];
+    for (out, remedy) in [
+        (cmd(dir.path()).args(delete).args(["-R", "c/d"]).output(), "pass -R x/y, or drop -R"),
+        (cmd(dir.path()).env("GEA_REPO", "c/d").args(delete).output(), "unset GEA_REPO"),
+    ] {
+        let out = out.expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("must agree"), "{said}");
+        assert!(said.contains(remedy), "{said}");
+        assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
+    }
+    let _ = cmd(dir.path()).current_dir(&pinned).args(["run", "view", &run]).output();
+    let asked = heads(&a_seen);
+    assert!(asked.iter().any(|h| h.contains("/repos/x/y/actions/runs/5")), "{asked:?}");
+
+    // A pull request URL of x/y with -R naming c/d.
+    let out = cmd(dir.path())
+        .args(["pr", "close", &format!("{a}/x/y/pulls/5"), "-R", "c/d", "--host", a_name])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("must agree"), "{said}");
+    assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
+}
+
+/// Bug this prevents: `--host NAME -R https://NAME/o/r` against a host saved over http reaching
+/// it over http, because only `--host` was looked up when both named the instance; and the
+/// refusal's own remedy, `auth login --host https://NAME`, refused the same way, as did
+/// `auth logout` and `config set`, which send the host nothing.
+#[test]
+fn a_host_named_over_https_by_any_source_is_refused_and_the_remedy_works() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "the-token")]);
+    let https = format!("https://{name}");
+    let out = cmd(dir.path())
+        .args(["api", "repos/{owner}/{repo}", "--no-retry", "--host", &name])
+        .args(["-R", &format!("{https}/o/r")])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("over plain http"), "{said}");
+    assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
+
+    // The remedy is reached: nothing here answers https, so the login fails on the connection,
+    // not on the scheme.
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &https, "--with-token"])
+        .write_stdin("the-new-token\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("over plain http"), "{said}");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(saved.contains(&format!("url = \"{base}\"")), "nothing saved on a failure: {saved}");
+
+    // A setting written for it over https moves it to https.
+    let out = cmd(dir.path())
+        .args(["config", "set", "ssh_host", "work-forge", "--host", &https])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(saved.contains(&format!("url = \"{https}\"")), "{saved}");
+
+    // Logging out of it over https removes it.
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "the-token")]);
+    let out =
+        cmd(dir.path()).args(["auth", "logout", "--host", &https, "--yes"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!saved.contains("the-token"), "{saved}");
+}
+
+/// Bug this prevents: a client built outside the runtime (`auth status`'s token check, a login,
+/// a token refresh) not told of the instances saved below its own, so a redirect took the root
+/// instance's token to one of them. Every client is told where it is built.
+#[test]
+fn every_client_keeps_the_root_token_from_an_instance_below_it() {
+    let (base, seen) = recording_host_routing(|line| {
+        if line.starts_with("GET /api/v1/user ") {
+            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned(), "{}")
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some(&name),
+        &[
+            host_entry(&name, &base, "root-token"),
+            host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let _ = cmd(dir.path()).args(["auth", "status", "--host", &name]).output().expect("runs");
+    let got = heads(&seen);
+    assert!(got.iter().any(|h| h.starts_with("GET /sub/")), "{got:?}");
+    for head in got.iter().filter(|h| h.starts_with("GET /sub/")) {
+        assert!(!head.contains("root-token"), "{head}");
+    }
+}
+
+/// Bug this prevents: an instance at the root of an address, set up for git before another was
+/// saved under a prefix of it, left without `useHttpPath`, so git kept asking about it without
+/// the path and the helper, unable to tell the two apart, answered nothing: every push to the
+/// root instance failed. Logging in to the second has git send the path for the first, and
+/// `auth status` says when it does not.
+#[test]
+fn saving_an_instance_beside_one_set_up_for_git_keeps_git_answered() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "root-token")]);
+    let gitconfig = dir.path().join("gitconfig");
+    let gea = || {
+        let mut c = cmd(dir.path());
+        c.env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        c
+    };
+    let use_path = || {
+        let out = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args(["--get", &format!("credential.{base}/sub.useHttpPath")])
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let out = gea().args(["auth", "setup-git", "--host", &name]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(use_path(), "", "one instance on the address needs no path");
+
+    // Saved beside it by hand: auth status says so.
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    let sub = host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token");
+    std::fs::write(dir.path().join("hosts.toml"), format!("{saved}{sub}")).unwrap();
+    let out = gea().args(["auth", "status"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+    std::fs::write(dir.path().join("hosts.toml"), saved).unwrap();
+
+    // A dry run of the login is refused before anything, git's configuration included.
+    let out = gea()
+        .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token", "--dry-run"])
+        .write_stdin("sub-token\n")
+        .output()
+        .expect("runs");
+    assert!(!out.status.success());
+    assert_eq!(use_path(), "", "a dry run writes no git configuration");
+
+    // Saved by logging in: git is told to send the path.
+    let out = gea()
+        .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token"])
+        .write_stdin("sub-token\n")
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(use_path(), "true");
+    let out = gea().args(["auth", "status"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("without the repository's path"), "{said}");
+}
+
+/// Bug this prevents: a URL given as a name (`raw repo get o https://me:pw@h/r`) printed with
+/// its password by `--debug`, the request line and the connection failure's cause, all of which
+/// quote the request's path, where the URL is percent-encoded.
+#[test]
+fn a_url_given_as_a_name_is_masked_wherever_the_request_is_quoted() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:1"),
+        &[host_entry("127.0.0.1:1", "http://127.0.0.1:1", "t")],
+    );
+    for args in [
+        &["raw", "repo", "get", "o", "https://me:s3cret@h.test/r", "--debug", "--no-retry"][..],
+        &["api", "repos/o/https:%2F%2Fme:s3cret@h.test%2Fr", "--debug", "--no-retry"],
+    ] {
+        let out = cmd(dir.path()).args(args).output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("cause:"), "{args:?}: {said}");
+        assert!(!said.contains("s3cret"), "{args:?}: {said}");
+    }
+}
+
+/// Bug this prevents: a pasted run URL refused because the checkout it was run in would not
+/// resolve (a remote on a host gea does not know, or on another instance than `--host`), and
+/// a run URL of `x/y` refused in a checkout whose remote was only pinned with `set-default`'s
+/// `base`. The URL names its own repository; only one named outright can contradict it.
+#[test]
+fn a_run_url_needs_no_checkout_that_resolves() {
+    let (dir, (a, a_seen), (b, _)) = two_instances();
+    let a_name = a.trim_start_matches("http://");
+    let run = format!("{a}/x/y/actions/runs/5");
+    let elsewhere = tmp();
+    let github = checkout(elsewhere.path(), "https://github.com/me/proj.git");
+    let other = tmp();
+    let on_b = checkout(other.path(), &format!("{b}/c/d.git"));
+    let based = tmp();
+    let pinned = checkout(based.path(), &format!("{a}/c/d.git"));
+    let ok = std::process::Command::new("git")
+        .args(["config", "remote.origin.gea-resolved", "base"])
+        .current_dir(&pinned)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    for (clone, host) in [(&github, None), (&on_b, Some(a_name)), (&pinned, None)] {
+        a_seen.lock().unwrap().clear();
+        let mut c = cmd(dir.path());
+        c.current_dir(clone).args(["run", "view", &run]);
+        if let Some(h) = host {
+            c.args(["--host", h]);
+        }
+        let out = c.output().expect("runs");
+        let asked = heads(&a_seen);
+        assert!(
+            asked.iter().any(|h| h.contains("/repos/x/y/actions/runs/5")),
+            "{clone:?}: {asked:?}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Bug this prevents: a pull request or run URL written with `https://` acted on through a
+/// host saved over plain http, its token in the clear.
+#[test]
+fn an_https_url_is_never_acted_on_over_plain_http() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "the-token")]);
+    for url in [format!("https://{name}/o/r/pulls/1"), format!("https://{name}/o/r/actions/runs/5")]
+    {
+        let verb = if url.contains("pulls") { "pr" } else { "run" };
+        let out = cmd(dir.path()).args([verb, "view", &url]).output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("over plain http"), "{url}: {said}");
+        assert!(heads(&seen).is_empty(), "{url}: {:?}", heads(&seen));
+    }
+}
+
+/// Bug this prevents: `auth login` writing `useHttpPath` into the user's global git
+/// configuration whatever had set gea up as the helper. It is written only where gea's helper
+/// for the instance is set (this checkout's configuration after `setup-git --local`), and
+/// nowhere when another helper (`store`) answers git.
+#[test]
+fn the_path_is_sent_only_where_gea_answers_git() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let key = format!("credential.{base}/sub.useHttpPath");
+    let git_in = |dir: &std::path::Path, home: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    for case in ["local", "store"] {
+        let dir = tmp();
+        write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "root-token")]);
+        let home = dir.path();
+        let work = tmp();
+        let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+        let gea = || {
+            let mut c = cmd(dir.path());
+            c.current_dir(&clone)
+                .env("HOME", home)
+                .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            c
+        };
+        if case == "local" {
+            let out = gea().args(["auth", "setup-git", "--host", &name, "--local"]).output();
+            let out = out.expect("runs");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            git_in(
+                &clone,
+                home,
+                &["config", "--global", &format!("credential.{base}.helper"), "store"],
+            );
+        }
+        let out = gea()
+            .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token"])
+            .write_stdin("sub-token\n")
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: {said}");
+        let global = git_in(&clone, home, &["config", "--global", "--get", &key]);
+        let local = git_in(&clone, home, &["config", "--local", "--get", &key]);
+        assert_eq!(global, "", "{case}: the global configuration is not changed");
+        let want = if case == "local" { "true" } else { "" };
+        assert_eq!(local, want, "{case}: {said}");
+        if case == "local" {
+            assert!(said.contains("in the local git configuration"), "{said}");
+        }
+    }
+}
+
+/// Bug this prevents: `doctor` reporting a missing `useHttpPath` in place of what its helper
+/// check found (a helper path that is gone), and `auth status` and `doctor` taking a
+/// `useHttpPath` written `yes` or `1`, which git reads as true, for one not set.
+#[test]
+fn a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let entries = [
+        host_entry(&name, &base, "root-token"),
+        host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+    ];
+    write_hosts(dir.path(), Some(&name), &entries);
+    let home = dir.path();
+    let gitconfig = home.join("gitconfig");
+    let set = |key: &str, value: &str| {
+        let ok = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args([key, value])
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok);
+    };
+    let gea = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .expect("runs");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    set(&format!("credential.{base}.helper"), "!/nonexistent/bin/gea auth git-credential");
+    let said = gea(&["doctor"]);
+    assert!(said.contains("not an executable file"), "{said}");
+    assert!(said.contains("without the repository's path"), "{said}");
+
+    set(&format!("credential.{base}/sub.useHttpPath"), "yes");
+    for args in [&["doctor"][..], &["auth", "status"]] {
+        let said = gea(args);
+        assert!(!said.contains("without the repository's path"), "{args:?}: {said}");
+    }
+}
+
+/// Bug this prevents: a checkout whose remote names its instance over https, when `hosts.toml`
+/// saves it over plain http, refused only for commands that need the repository: `api user`
+/// fell back to the saved host and reached that same instance in the clear.
+#[test]
+fn an_https_checkout_never_falls_back_to_its_instance_over_http() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "the-token")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("https://{name}/o/r.git"));
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["api", "user", "--no-retry"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("over plain http"), "{said}");
+    assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
+}
+
+/// Bug this prevents: `setup-git --local` for an instance under a prefix writing the root
+/// instance's `useHttpPath` into this checkout's configuration, though the root's helper is set
+/// in the global one. Only the prefixed instance's own path is written, in setup-git's scope.
+#[test]
+fn setting_up_an_instance_below_the_root_writes_nothing_of_the_roots() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let entries = [
+        host_entry(&name, &base, "root-token"),
+        host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+    ];
+    write_hosts(dir.path(), Some(&name), &entries);
+    let home = dir.path();
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/sub/o/r.git"));
+    let git_get = |scope: &str, key: &str| {
+        let out = std::process::Command::new("git")
+            .args(["config", scope, "--get", key])
+            .current_dir(&clone)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("HOME", home)
+        .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git", "--host", &format!("{name}/sub"), "--local"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(git_get("--local", &format!("credential.{base}/sub.useHttpPath")), "true");
+    assert_eq!(git_get("--local", &format!("credential.{base}.useHttpPath")), "");
+    assert_eq!(git_get("--global", &format!("credential.{base}.useHttpPath")), "");
+}
+
+/// Bug this prevents: `setup-git` for the instance at the root of an address reporting success
+/// while another saved instance under a prefix there had no `useHttpPath`: git asks about the
+/// root without a path, which the helper then refuses as possibly the other's, so every push to
+/// the root asked for a password. setup-git has git send the path for the instances under a
+/// prefix, in its own scope, and claims nothing when git still would not.
+#[test]
+fn setting_up_the_root_has_git_send_the_path_for_the_instances_below_it() {
+    let dir = tmp();
+    let base = "http://127.0.0.1:9";
+    let name = "127.0.0.1:9";
+    write_hosts(
+        dir.path(),
+        Some(name),
+        &[
+            host_entry(name, base, "root-token"),
+            host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let gitconfig = dir.path().join("gitconfig");
+    let git_get = |key: &str| {
+        let out = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args(["--get", key])
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let gea = |at: &std::path::Path| {
+        let mut c = cmd(dir.path());
+        c.current_dir(at).env("HOME", dir.path());
+        c
+    };
+    // Where git, in a checkout, is told never to send the path for the one below: nothing
+    // setup-git writes globally changes that, and it does not say git will now authenticate.
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let ok = std::process::Command::new("git")
+        .args(["config", "--local", &format!("credential.{base}/sub.useHttpPath"), "false"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = gea(&clone).args(["auth", "setup-git", "--host", name]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}{why}");
+    assert!(!said.contains("git will now authenticate"), "{said}");
+    assert!(why.contains(&format!("{base}/sub")), "{why}");
+
+    // Elsewhere, the path is sent for the one below, in the global file the root's helper is
+    // written to, and git's request for the root, which has no path, is answered.
+    let out = gea(dir.path()).args(["auth", "setup-git", "--host", name]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("git will now authenticate"));
+    assert_eq!(git_get(&format!("credential.{base}/sub.useHttpPath")), "true");
+    assert_eq!(git_get(&format!("credential.{base}.useHttpPath")), "");
+    let out = gea(dir.path())
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\n\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("password=root-token\n"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Bug this prevents: a saved address whose userinfo gea cannot read around (kept as written)
+/// printed with its password by `auth status`, `doctor` and the refusal of a host named over
+/// https that is saved over http.
+#[test]
+fn a_saved_address_is_printed_masked_everywhere() {
+    let dir = tmp();
+    let url = "http://me:s3cr/et@127.0.0.1:9";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[host_entry("127.0.0.1:9", url, "t")]);
+    for args in [
+        &["auth", "status"][..],
+        &["doctor"],
+        &["api", "user", "--no-retry", "--host", "https://127.0.0.1:9"],
+    ] {
+        let out = cmd(dir.path())
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .expect("runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains("s3cr"), "{args:?}: {said}");
+    }
+}
+
+/// What `auth status` and `doctor` say of git's `useHttpPath`, with `hosts.toml` saving `entries`
+/// and the global git configuration set by `set` (each a `git config --file` argument list).
+fn said_about_paths(entries: &[String], active: &str, set: &[&[&str]], args: &[&str]) -> String {
+    let dir = tmp();
+    write_hosts(dir.path(), Some(active), entries);
+    let gitconfig = dir.path().join("gitconfig");
+    for args in set {
+        let ok = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args(*args)
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "{args:?}");
+    }
+    let out = cmd(dir.path())
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .expect("runs");
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// Bug this prevents: gea's helper set under a URL pattern git matches but gea's own reading
+/// did not (an explicit default port here; a `*` in the host and a user name are others), read as
+/// no helper at all: `doctor` said none was set, and a missing `useHttpPath` went unreported.
+/// git's own match decides when gea's finds nothing.
+#[test]
+fn a_helper_set_under_a_pattern_git_matches_is_found() {
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let helper = format!("!{gea} auth git-credential");
+    let entries = [
+        host_entry("127.0.0.1", "http://127.0.0.1", "root-token"),
+        host_entry("127.0.0.1/sub", "http://127.0.0.1/sub", "sub-token"),
+    ];
+    let set: [&[&str]; 1] = [&["credential.http://127.0.0.1:80.helper", &helper]];
+    let said = said_about_paths(&entries, "127.0.0.1", &set, &["auth", "status"]);
+    assert!(said.contains("git asks gea about http://127.0.0.1/sub without"), "{said}");
+    let said = said_about_paths(&entries, "127.0.0.1", &set, &["doctor"]);
+    assert!(!said.contains("no credential helper is set"), "{said}");
+}
+
+/// Bug this prevents: a missing `useHttpPath` reported for an instance no other saved one shares
+/// an address with, and missed when gea's helper was one of several git runs (the URL match
+/// gives only the last, `store` here); and `doctor` pointing its fix at the selected instance
+/// rather than the one that lacks the path.
+#[test]
+fn a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there() {
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let helper = format!("!{gea} auth git-credential");
+    let base = "http://127.0.0.1:9";
+    let sub = host_entry("127.0.0.1:9/sub", &format!("{base}/sub"), "sub-token");
+    let root = host_entry("127.0.0.1:9", base, "root-token");
+
+    // Alone on its address, nothing to tell it from.
+    let said = said_about_paths(
+        std::slice::from_ref(&sub),
+        "127.0.0.1:9/sub",
+        &[&[&format!("credential.{base}.helper"), &helper]],
+        &["auth", "status"],
+    );
+    assert!(!said.contains("without the repository's path"), "{said}");
+
+    // gea's helper among several: found, and the path reported missing.
+    let both = [root.clone(), sub.clone()];
+    let set: [&[&str]; 2] =
+        [&["--add", "credential.helper", &helper], &["--add", "credential.helper", "store"]];
+    let said = said_about_paths(&both, "127.0.0.1:9", &set, &["auth", "status"]);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+
+    // auth status for an instance on another address says nothing of this one.
+    let other = host_entry("127.0.0.2:9", "http://127.0.0.2:9", "other-token");
+    let three = [root.clone(), sub.clone(), other];
+    let said =
+        said_about_paths(&three, "127.0.0.1:9", &set, &["auth", "status", "--host", "127.0.0.2:9"]);
+    assert!(!said.contains("without the repository's path"), "{said}");
+    let said =
+        said_about_paths(&three, "127.0.0.1:9", &set, &["auth", "status", "--host", "127.0.0.1:9"]);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+
+    // doctor, for the selected root: the fix is setup-git for the instance under the prefix.
+    let said = said_about_paths(&both, "127.0.0.1:9", &set, &["doctor"]);
+    assert!(said.contains(&format!("gea auth setup-git --host {base}/sub")), "{said}");
+    // And for that instance itself: its own missing path, fixed for it.
+    let said = said_about_paths(&both, "127.0.0.1:9/sub", &set, &["doctor"]);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+    assert!(said.contains("gea auth setup-git --host 127.0.0.1:9/sub"), "{said}");
+}
+
+/// Bug this prevents: on a git older than 2.26, which has no `config --show-scope`, gea's
+/// helper read as absent: `doctor` said no helper was set, and a missing `useHttpPath` went
+/// unreported. The helpers are read without the option then.
+#[cfg(unix)]
+#[test]
+fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
+    use std::os::unix::fs::PermissionsExt;
+    let real = String::from_utf8(
+        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    let stub = tmp();
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = --show-scope ]; then \
+         echo \"error: unknown option \\`show-scope'\" >&2; exit 129; fi; done\nexec {} \"$@\"\n",
+        real.trim()
+    );
+    let git = stub.path().join("git");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let helper = format!("!{gea} auth git-credential");
+    let base = "http://127.0.0.1:9";
+    let entries = [
+        host_entry("127.0.0.1:9", base, "root-token"),
+        host_entry("127.0.0.1:9/sub", &format!("{base}/sub"), "sub-token"),
+    ];
+    let dir = tmp();
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &entries);
+    let gitconfig = dir.path().join("gitconfig");
+    let ok = std::process::Command::new(real.trim())
+        .args(["config", "--file"])
+        .arg(&gitconfig)
+        .args(["credential.helper", &helper])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let run = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .env("PATH", &path)
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .expect("runs");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let said = run(&["auth", "status"]);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+    let said = run(&["doctor"]);
+    assert!(!said.contains("no credential helper is set"), "{said}");
+}
+
+/// A directory holding a `git` that refuses every option in `unknown`, as a git too old to know
+/// it does (exit 129), and runs the real git otherwise; and `PATH` with it first.
+#[cfg(unix)]
+fn older_git(unknown: &[&str]) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = String::from_utf8(
+        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    let checks: String = unknown
+        .iter()
+        .map(|opt| {
+            format!(
+                "if [ \"$a\" = {opt} ]; then echo \"error: unknown option \\`{}'\" >&2; \
+                 exit 129; fi; ",
+                opt.trim_start_matches('-')
+            )
+        })
+        .collect();
+    let script =
+        format!("#!/bin/sh\nfor a in \"$@\"; do {checks}done\nexec {} \"$@\"\n", real.trim());
+    let stub = tmp();
+    let git = stub.path().join("git");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    (stub, path)
+}
+
+/// Bug this prevents: on a git older than 2.18, which has no `config --type`, every check of
+/// `useHttpPath` read as "not sent": the helper refused the instance at the root of an address
+/// another shares, and setup-git for it always failed. Read with `--bool`, which every git has;
+/// a git that fails is not taken for "not sent".
+#[cfg(unix)]
+#[test]
+fn an_old_git_without_config_type_still_sends_the_root_its_token() {
+    let (_stub, path) = older_git(&["--type=bool", "--type"]);
+    let base = "http://127.0.0.1:9";
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[
+            host_entry("127.0.0.1:9", base, "root-token"),
+            host_entry("127.0.0.1:9/sub", &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let gea = || {
+        let mut c = cmd(dir.path());
+        c.env("PATH", &path).env("HOME", dir.path());
+        c
+    };
+    let out = gea().args(["auth", "setup-git", "--host", "127.0.0.1:9"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = gea()
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\n\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("password=root-token\n"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A value git cannot read is git's error, said as such, not "not sent".
+    let ok = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args([&format!("credential.{base}/sub.useHttpPath"), "maybe"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = gea()
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\n\n")
+        .output()
+        .expect("runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("could not read credential.useHttpPath"), "{why}");
+}
+
+/// Bug this prevents: `config get` and `config unset` naming a host over https moving its
+/// entry, saved over http, to https: only `config set` writes a setting and may move it.
+#[test]
+fn reading_or_removing_a_setting_never_moves_a_host_to_https() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "t")]);
+    let https = format!("https://{name}");
+    for args in [
+        &["config", "get", "ssh_host", "--host", https.as_str()][..],
+        &["config", "unset", "ssh_host", "--host", https.as_str()],
+    ] {
+        let _ = cmd(dir.path()).args(args).output().expect("runs");
+        let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+        assert!(saved.contains(&format!("url = \"{base}\"")), "{args:?}: {saved}");
+    }
+}
+
+/// Bug this prevents: `config set --host https://NAME` moving NAME's saved http address to
+/// https silently, and making it the active host on the way. Only the entry's address changes,
+/// and that is said.
+#[test]
+fn setting_a_value_over_https_moves_only_the_address_and_says_so() {
+    let dir = tmp();
+    let base = "http://127.0.0.1:9";
+    write_hosts(dir.path(), None, &[host_entry("127.0.0.1:9", base, "t")]);
+    let out = cmd(dir.path())
+        .args(["config", "set", "ssh_host", "ssh.example", "--host", "https://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(saved.contains("url = \"https://127.0.0.1:9\""), "{saved}");
+    assert!(!saved.lines().any(|l| l.starts_with("active =")), "made active: {saved}");
+    assert!(said.contains("from http://127.0.0.1:9 to https://127.0.0.1:9"), "{said}");
+    // Already https: nothing more said.
+    let out = cmd(dir.path())
+        .args(["config", "set", "ssh_host", "ssh2.example", "--host", "https://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("from http://"));
+}
+
+/// Bug this prevents: `workflow run FILE -R host/o/r` failing where no git can be run, because
+/// asking whether this is a checkout of o/r spawned git: no git is no checkout, and the
+/// default branch is the ref, as it was.
+#[test]
+fn a_workflow_runs_on_the_default_branch_with_no_git_to_ask() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let no_git = tmp();
+    let out = cmd(dir.path())
+        .env("PATH", no_git.path())
+        .args(["workflow", "run", "ci.yml", "--no-retry", "-R", &format!("{name}/o/r")])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.to_ascii_lowercase().contains("git"), "{said}");
+    assert!(heads(&seen).iter().any(|h| h.starts_with("GET /api/v1/repos/o/r ")), "{said}");
+}
+
+/// Bug this prevents: gea's helper set on git's command line or in its environment (`command`
+/// scope) answered with advice to run `git config --command …`, which no git has.
+#[test]
+fn a_helper_set_outside_any_file_gets_advice_git_can_take() {
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "root-token")]);
+    let out = cmd(dir.path())
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("credential.{base}.helper"))
+        .env("GIT_CONFIG_VALUE_0", format!("!{gea} auth git-credential"))
+        .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token"])
+        .write_stdin("sub-token\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in the command git configuration"), "{said}");
+    assert!(!said.contains("git config --command"), "{said}");
+}
+
+/// Bug this prevents: `ssh -G`, asked whether an SSH remote on an unknown host is an alias for
+/// the instance, hanging the command (a `Match exec` that waits, a prompt). It has a few
+/// seconds, no stdin and batch mode, and is then taken for no answer.
+#[cfg(unix)]
+#[test]
+fn a_slow_ssh_configuration_never_hangs_a_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let stub = tmp();
+    let ssh = stub.path().join("ssh");
+    std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    let work = tmp();
+    let clone = checkout(work.path(), "git@alias-only.invalid:o/r.git");
+    let started = std::time::Instant::now();
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("PATH", &path)
+        .args(["pr", "view", "-R", "o/r", "--no-retry"])
+        .output()
+        .expect("runs");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("not a checkout of o/r"), "{said}");
+}
+
+/// Bug this prevents: `ssh -G` run again for every remote naming the same alias, each run up to
+/// a few seconds. ssh is asked once per alias for a run.
+#[cfg(unix)]
+#[test]
+fn ssh_is_asked_once_per_alias() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let stub = tmp();
+    let log = stub.path().join("asked");
+    let ssh = stub.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh
+echo \"$@\" >> '{}'
+echo 'hostname not-it.invalid'
+",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    let work = tmp();
+    let clone = checkout(work.path(), "git@alias-only.invalid:o/r.git");
+    let ok = std::process::Command::new("git")
+        .args(["remote", "add", "upstream", "git@alias-only.invalid:o/r.git"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("PATH", &path)
+        .args(["pr", "view", "-R", "o/r", "--no-retry"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("not a checkout of o/r"), "{said}");
+    let asked = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(asked.lines().count(), 1, "{asked}");
+}
+
+/// Bug this prevents: on a git older than 2.22, which has no `branch --show-current`, every
+/// checkout read as a detached HEAD, so a command that takes the current branch (`pr view` with
+/// no argument) refused for want of one. The branch is read with `symbolic-ref`, which every git
+/// has.
+#[cfg(unix)]
+#[test]
+fn an_old_git_without_show_current_still_reads_the_branch() {
+    let (_stub, path) = older_git(&["--show-current"]);
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let ok = std::process::Command::new("git")
+        .args(["checkout", "-q", "-b", "topic-branch"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("PATH", &path)
+        .args(["pr", "view", "--no-retry"])
+        .output()
+        .expect("runs");
+    // Read as the branch it is: its pull request is looked for, not refused for want of one.
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("no branch is checked out"), "{said}");
+    let got = heads(&seen);
+    assert!(got.iter().any(|h| h.starts_with("GET /api/v1/repos/o/r/pulls")), "{got:?}\n{said}");
+}

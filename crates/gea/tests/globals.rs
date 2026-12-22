@@ -14,6 +14,8 @@ use predicates::str::contains;
 /// Actions runner's) setup into the test.
 fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir).env("GEA_CREDENTIAL_STORE", "env");
     for var in [
         "GEA_HOST",

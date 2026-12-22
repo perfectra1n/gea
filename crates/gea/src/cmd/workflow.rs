@@ -403,7 +403,13 @@ async fn dispatch(
     // on the ref it will run on, not as the default branch has it.
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
-        None => support::resolve::current_or_default_branch(rt.git(), api, &slug).await?,
+        // The checkout's branch says something only about the checkout's repository.
+        // Git that cannot be run, or that finds no checkout, makes this no checkout: the
+        // default branch is the answer, as it was before a checkout was asked about.
+        None if support::resolve::checkout_is_of(rt, here).await => {
+            support::resolve::current_or_default_branch(rt.git(), api, &slug).await?
+        }
+        None => support::resolve::default_branch(api, &slug).await?,
     };
 
     // The file name, not a path and not an id: that is what the endpoint takes.
@@ -1009,6 +1015,54 @@ pub(crate) async fn resolve_file(
                 .join(", ")
         ))),
     }
+}
+
+/// Refuse a `--workflow` that names no file: not at `sha`, the commit the runs were looked up
+/// for, and not on the default branch, whose files run for `pull_request_target`. A commit with
+/// no run of a workflow that is not there says nothing about the commit, and must not pass.
+///
+/// Lenient, because it only stands between a typo and a pass: refused only when the workflow
+/// directories were listed and the file is in none of them. A listing refused (a 403, a token
+/// without `read:repository`), one that failed on the way, or no workflow directory on either
+/// ref leaves the answer unknown, and nothing is refused. A display name (`name:` in the
+/// file) is never refused: matching one means reading every file.
+pub(crate) async fn must_exist(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &str,
+    sha: &gitea_core::types::CommitSha,
+) -> Result<()> {
+    if !looks_like_file(given) {
+        return Ok(());
+    }
+    let given = given.trim_start_matches("./");
+    let wanted = file_name(given);
+    let mut listed = false;
+    for git_ref in [Some(sha.as_str()), None] {
+        for dir in WORKFLOW_DIRS {
+            match list_dir(api, slug, dir, git_ref).await {
+                Ok(entries) => {
+                    listed = true;
+                    if entries.iter().any(|e| e.path == given || e.name == wanted) {
+                        return Ok(());
+                    }
+                }
+                // The directory is not on this ref.
+                Err(e) if e.answered_not_found() => {}
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+    if !listed {
+        return Ok(());
+    }
+    Err(Error::new(ErrorKind::ResourceNotFound {
+        kind: Resource::Workflow,
+        id: given.to_owned(),
+        slug: Some(slug.clone()),
+        org: None,
+        server_message: None,
+    }))
 }
 
 /// A workflow file for a command that can act on the name as typed when it cannot be read (no

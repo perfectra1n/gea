@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{HostEntry, HostKey, Insecure};
+use gitea_core::config::{HostEntry, HostKey, Hosts, Insecure, Origin};
+use gitea_core::context::GitCtx;
 use gitea_core::context::git::{GitTls, InstanceRoot};
 use gitea_core::dry_run::{Withheld, WithheldCommand, shell_word};
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -148,6 +149,10 @@ pub(crate) fn gea_helper_path(value: &str) -> Option<std::path::PathBuf> {
     (path.len() > name.len() && matches!(name, "gea" | "gea.exe")).then(|| path.into())
 }
 
+/// A host `setup-git` configures: its key, the steps, the notes said first, and the addresses
+/// [`below_the_root`] it, read back once written.
+type Planned = (HostKey, Vec<Step>, Vec<String>, Vec<String>);
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
         return Err(support::usage("--all configures every host; drop --host"));
@@ -254,48 +259,69 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let entry = hosts
                 .get(key)
                 .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
-            let (steps, left) = stale_only(plan(entry, &helper, mode), |k| read_all(k, &scope));
+            let below = below_the_root(hosts, entry);
+            let paths: Vec<String> =
+                needing_the_path(entry).into_iter().chain(below.iter().cloned()).collect();
+            let (steps, left) =
+                stale_only(plan(entry, &helper, mode, &paths), |k| read_all(k, &scope));
             let notes: Vec<String> = insecure_note(entry)
                 .into_iter()
                 .chain(env_note(entry))
                 .chain(ca_note(entry))
                 .chain(left.iter().map(|key| left_note(key, entry, &scope)))
                 .collect();
-            Ok((key.clone(), steps, notes))
+            Ok((key.clone(), steps, notes, below))
         },
-        |(key, _, _): &(HostKey, Vec<Step>, Vec<String>)| key.clone(),
+        |(key, _, _, _): &Planned| key.clone(),
     ))?;
 
     let mut out = Emit::plain(globals);
     let dry_run = crate::session::dry_run();
-    crate::runtime::block_on_value(plan.run(
-        async |(key, steps, notes): (HostKey, Vec<Step>, Vec<String>)| {
-            for note in &notes {
-                support::warn(note);
-            }
-            match &dry_run {
-                // `git config` is run directly rather than through a checkout's `GitCtx`, so the
-                // dry run records the steps itself; the report prints them as pasteable lines.
-                Some(dry_run) => {
-                    let log = dry_run.log();
-                    for step in &steps {
-                        log.withhold(Withheld::Command(WithheldCommand {
-                            program: "git".to_owned(),
-                            dir: scope_dir(&scope).map(Path::to_path_buf),
-                            args: argv(step, &scope),
-                        }));
-                    }
-                    Ok(())
+    crate::runtime::block_on_value(plan.run(async |(key, steps, notes, below): Planned| {
+        for note in &notes {
+            support::warn(note);
+        }
+        match &dry_run {
+            // `git config` is run directly rather than through a checkout's `GitCtx`, so the
+            // dry run records the steps itself; the report prints them as pasteable lines.
+            Some(dry_run) => {
+                let log = dry_run.log();
+                for step in &steps {
+                    log.withhold(Withheld::Command(WithheldCommand {
+                        program: "git".to_owned(),
+                        dir: scope_dir(&scope).map(Path::to_path_buf),
+                        args: argv(step, &scope),
+                    }));
                 }
-                None => {
-                    for step in &steps {
-                        run_git(step, &scope)?;
-                    }
-                    out.line(&format!("git will now authenticate to {key} with your gea token"))
-                }
+                Ok(())
             }
-        },
-    ))?;
+            None => {
+                for step in &steps {
+                    run_git(step, &scope)?;
+                }
+                // Read back as git reads it, here: a setting elsewhere (this checkout's, or
+                // one that outranks the file just written) may still keep the path back.
+                let git = crate::runtime::work_dir_git();
+                let mut unsent: Vec<String> = Vec::new();
+                for url in &below {
+                    if !path_sent(git.as_ref(), url)? {
+                        unsent.push(gitea_core::http::redact::url(url).into_owned());
+                    }
+                }
+                if !unsent.is_empty() {
+                    return Err(support::usage(format!(
+                        "git still does not send the repository's path to gea for {}, \
+                             which shares {key}'s address, so the helper cannot tell git's \
+                             requests for {key} from that one's and answers them with nothing. \
+                             Find what sets it (git config --show-origin --get-urlmatch \
+                             credential.useHttpPath URL) and make it true",
+                        unsent.join(", ")
+                    )));
+                }
+                out.line(&format!("git will now authenticate to {key} with your gea token"))
+            }
+        }
+    }))?;
     if dry_run.is_some() {
         return Ok(());
     }
@@ -313,12 +339,17 @@ fn refuse_unless_answered(globals: &GlobalOpts, setup: &mut Setup, key: &HostKey
     let host = entry.host_flag().unwrap_or_else(|| key.to_string());
     // Asked as git asks for this instance: its scheme, its host as read, and its subpath.
     let read = key.as_read();
+    // With a repository's path, as git sends it once `useHttpPath` is set: whether there is a
+    // token to answer with. git asks about the root without one, which the helper answers only
+    // once git sends the path for the instances below it; that is written by this command and
+    // read back after it (see `run`).
+    let path = format!("{}/owner/repository.git", read.subpath().trim_matches('/'));
     let (answers, said) = super::git_credential::would_answer(
         globals,
         setup,
         &scheme,
         read.authority(),
-        read.subpath(),
+        path.trim_start_matches('/'),
     );
     if answers {
         return Ok(());
@@ -383,8 +414,270 @@ fn local_checkout() -> Result<PathBuf> {
     }
 }
 
-/// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings.
-fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
+/// The addresses git must send a repository's path for when it asks about `entry`
+/// (`credential.<url>.useHttpPath`): a subpath install's own, always, since anything else may
+/// sit behind the same proxy, and git sends the path to a helper only when asked to.
+///
+/// The instance at the root of an address needs none of its own: the helper takes a request with
+/// no path for the instance at the root once git sends the path for every one under a prefix
+/// there ([`below_the_root`]), which `setup-git` for the root sets in its own scope.
+fn needing_the_path(entry: &HostEntry) -> Vec<String> {
+    let under_a_prefix = !entry.name.as_read().subpath().is_empty();
+    under_a_prefix.then(|| entry.url.trim_end_matches('/').to_owned()).into_iter().collect()
+}
+
+/// Whether git sends the repository's path to a credential helper for `url`: its
+/// `credential.useHttpPath`, read as git reads it, every file and URL pattern included. Read with
+/// `--bool`, which every git has (`--type=bool` is git 2.18's). Unset is `false`; a git that fails
+/// (cannot run, or reads a value that is no boolean) is the `Err`, never taken for "not sent".
+pub(crate) fn path_sent(git: &dyn GitCtx, url: &str) -> gitea_core::Result<bool> {
+    let args = ["config", "--bool", "--get-urlmatch", "credential.useHttpPath", url];
+    let out = git.try_run(&args)?;
+    match (out.ok, out.code) {
+        (true, _) => Ok(out.stdout.trim() == "true"),
+        // `--get-urlmatch` exits 1, saying nothing, when nothing is set for `url`.
+        (false, Some(1)) if out.stderr.trim().is_empty() => Ok(false),
+        _ => Err(support::usage(format!(
+            "git could not read credential.useHttpPath for {}: {}",
+            gitea_core::http::redact::url(url),
+            gitea_core::http::redact::urls_in_text(out.stderr.trim())
+        ))),
+    }
+}
+
+/// The addresses of the instances saved under a prefix of `entry`'s address, when `entry` is at
+/// its root: git asks about the root without a path, which the helper takes for the root's only
+/// once git sends the path for each of these (see `git_credential`). `setup-git` for the root
+/// has git send it, in its own scope.
+fn below_the_root(hosts: &Hosts, entry: &HostEntry) -> Vec<String> {
+    let read = entry.name.as_read();
+    if !read.subpath().is_empty() {
+        return Vec::new();
+    }
+    hosts
+        .hosts()
+        .iter()
+        .filter(|h| h.name != entry.name)
+        .filter(|h| h.name.as_read().authority() == read.authority())
+        .filter(|h| !h.name.as_read().subpath().is_empty())
+        .map(|h| h.url.trim_end_matches('/').to_owned())
+        .collect()
+}
+
+/// An address of a saved instance git calls gea for whose path git does not send, although
+/// another saved instance shares the address ([`needing_the_path`]): set up before that other
+/// one was saved, so the helper now answers git's requests for it with nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingPath {
+    /// The address git must send the path for.
+    pub url: String,
+    /// The git configuration file gea's helper is set in for the instance that needs it
+    /// (`global`, `local`, `system`, …), as `git config --show-scope` names it: the one place
+    /// `useHttpPath` belongs.
+    pub scope: String,
+}
+
+/// Every [`MissingPath`], read through `git`, as git itself reads its configuration.
+pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath> {
+    let mut missing: Vec<MissingPath> = Vec::new();
+    let saved = hosts.hosts();
+    for entry in saved.iter().filter(|e| e.origin == Origin::File) {
+        // Only an instance another saved one shares its address with needs telling apart.
+        let authority = entry.name.as_read().authority().to_owned();
+        let shared =
+            saved.iter().any(|h| h.name != entry.name && h.name.as_read().authority() == authority);
+        if !shared {
+            continue;
+        }
+        // gea among the helpers git runs for the instance, in the file it is set in.
+        let Some(scope) = helpers_for(git, &entry.url)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(_, value)| gea_helper_path(value).is_some())
+            .map(|(scope, _)| scope)
+        else {
+            continue;
+        };
+        for url in needing_the_path(entry) {
+            // Only a `useHttpPath` git read as not true is missing; a git that could not read it
+            // says nothing either way.
+            if path_sent(git, &url).is_ok_and(|sent| !sent) && !missing.iter().any(|m| m.url == url)
+            {
+                missing.push(MissingPath { url, scope: scope.clone() });
+            }
+        }
+    }
+    missing
+}
+
+/// Every `credential.helper` git runs for `url`, with the configuration file each is set in
+/// (`global`, `local`, …): the unscoped ones and those whose URL pattern `url` falls under, in
+/// the order git reads them, an empty value clearing those read before it, as git clears them.
+/// `git config --get-urlmatch` gives only one, which may be another tool's when gea's is set too.
+///
+/// A git older than 2.26 has no `--show-scope`: the helpers are then read without it, and each
+/// one's scope is `unknown`, which nothing writes to. A failure of git itself is the `Err`, so
+/// it is not taken for "no helper".
+///
+/// A pattern applies when it is `url` or a path prefix of it at a `/`, its scheme and host alike
+/// in any case. git also matches a pattern with a `*` in its host, one naming a user and one
+/// with an explicit default port: when none read here applies, git's own match is asked
+/// ([`git_s_own_match`]), which is authoritative.
+pub(crate) fn helpers_for(
+    git: &dyn GitCtx,
+    url: &str,
+) -> gitea_core::Result<Vec<(String, String)>> {
+    const KEYS: &str = r"^credential\..*helper$";
+    let scoped = git.try_run(&["config", "--show-scope", "--get-regexp", KEYS])?;
+    // `--get-regexp` exits 1 when nothing matches; anything else that is not success is git
+    // refusing the option (exit 129), read again without it.
+    let (out, scoped) = if scoped.ok || (scoped.code == Some(1) && scoped.stderr.trim().is_empty())
+    {
+        (scoped, true)
+    } else {
+        (git.try_run(&["config", "--get-regexp", KEYS])?, false)
+    };
+    if !out.ok {
+        if out.code == Some(1) && out.stderr.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(support::usage(format!(
+            "git could not list its credential helpers: {}",
+            out.stderr.trim()
+        )));
+    }
+    let url = url.trim_end_matches('/');
+    let applies = |pattern: &str| {
+        let pattern = pattern.trim_end_matches('/');
+        pattern.is_empty()
+            || url.eq_ignore_ascii_case(pattern)
+            || url.get(..pattern.len()).is_some_and(|p| p.eq_ignore_ascii_case(pattern))
+                && url[pattern.len()..].starts_with('/')
+    };
+    let mut helpers = Vec::new();
+    for line in out.stdout.lines() {
+        // `[scope<TAB>]key value`.
+        let (scope, rest) = match line.split_once('\t') {
+            Some((scope, rest)) if scoped => (scope, rest),
+            _ => ("unknown", line),
+        };
+        let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
+        let Some(pattern) = key
+            .strip_prefix("credential.")
+            .and_then(|k| if k == "helper" { Some("") } else { k.strip_suffix(".helper") })
+        else {
+            continue;
+        };
+        if !applies(pattern) {
+            continue;
+        }
+        if value.trim().is_empty() {
+            helpers.clear();
+        } else {
+            helpers.push((scope.to_owned(), value.trim().to_owned()));
+        }
+    }
+    if helpers.is_empty() {
+        return git_s_own_match(git, url, scoped);
+    }
+    Ok(helpers)
+}
+
+/// The `credential.helper` git's own URL matching gives for `url` (`--get-urlmatch`), with the
+/// file it is set in when `scoped`: for the patterns [`helpers_for`] does not read by hand (a
+/// `*` in the host, a user name, an explicit default port). git gives only the last helper that
+/// way; a helper git matches is not taken for none.
+fn git_s_own_match(
+    git: &dyn GitCtx,
+    url: &str,
+    scoped: bool,
+) -> gitea_core::Result<Vec<(String, String)>> {
+    let mut args = vec!["config"];
+    if scoped {
+        args.push("--show-scope");
+    }
+    args.extend(["--get-urlmatch", "credential.helper", url]);
+    let out = git.try_run(&args)?;
+    if !out.ok {
+        if out.code == Some(1) && out.stderr.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(support::usage(format!(
+            "git could not match a credential helper for {}: {}",
+            gitea_core::http::redact::url(url),
+            gitea_core::http::redact::urls_in_text(out.stderr.trim())
+        )));
+    }
+    let line = out.stdout.trim();
+    let (scope, value) = match line.split_once('\t') {
+        Some((scope, value)) if scoped => (scope, value),
+        _ => ("unknown", line),
+    };
+    Ok(if value.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![(scope.to_owned(), value.trim().to_owned())]
+    })
+}
+
+/// Has git send the path for every address [`paths_missing`] names, in the configuration file
+/// gea's helper for it is set in, and only there: the user's configuration is changed only
+/// where `auth setup-git` changed it, the global file or this checkout's. A helper set anywhere
+/// else (the system's file, a worktree's) is left alone, with the command to run said. What
+/// changed, where and why is said on stderr. For `auth login`, which can save the instance that
+/// makes another's path needed.
+pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
+    let dry_run = crate::session::withholding_log().is_some();
+    for MissingPath { url, scope } in paths_missing(git, hosts) {
+        let real_key = format!("credential.{url}.useHttpPath");
+        // As it is printed: a saved address keeps a userinfo gea could not read around.
+        let url = gitea_core::http::redact::url(&url).into_owned();
+        let key = format!("credential.{url}.useHttpPath");
+        let why = "another instance gea knows shares its address, and only the path tells them \
+                   apart";
+        let flag = match scope.as_str() {
+            "global" => "--global",
+            "local" => "--local",
+            _ => {
+                // The files `git config` has a flag for are named by it; a helper set on git's
+                // command line or in its environment (`command`), or read where git could not
+                // say (`unknown`), is set wherever the user sets it.
+                let advice = match scope.as_str() {
+                    "system" | "worktree" => format!("run `git config --{scope} {key} true`"),
+                    _ => format!("set {key} to true where gea's helper for it is set"),
+                };
+                support::warn(&format!(
+                    "warning: git does not send the repository's path to gea for {url}: {why}. \
+                     gea's helper for it is set in the {scope} git configuration, which gea \
+                     does not change; {advice}"
+                ));
+                continue;
+            }
+        };
+        // Withheld, and said so, rather than reported as done.
+        if dry_run {
+            support::warn(&format!(
+                "note: --dry-run: not setting {key} in the {scope} git configuration ({why}); \
+                 without --dry-run this runs `git config {flag} {key} true`"
+            ));
+            continue;
+        }
+        match git.try_run(&["config", flag, &real_key, "true"]) {
+            Ok(out) if out.ok => support::warn(&format!(
+                "note: set {key}=true in the {scope} git configuration, where gea's helper for \
+                 it is set, so git sends the repository's path to gea for {url}: {why}"
+            )),
+            _ => support::warn(&format!(
+                "warning: git does not send the repository's path to gea for {url}: {why}; run \
+                 `git config {flag} {key} true`"
+            )),
+        }
+    }
+}
+
+/// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings;
+/// `paths` are the addresses git must send the path for ([`needing_the_path`]).
+fn plan(entry: &HostEntry, helper: &str, mode: HelperMode, paths: &[String]) -> Vec<Step> {
     let url = entry.url.trim_end_matches('/');
     let section = format!("credential.{url}.helper");
     let mut steps = match mode {
@@ -407,11 +700,8 @@ fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
         ],
     };
 
-    // A subpath install shares its authority with anything else behind the same proxy, and git
-    // only sends the path to a helper when asked to. Without this, two Gitea instances at
-    // example.org/a and example.org/b are indistinguishable to the helper. Of the saved name as
-    // it reads as a host, as the helper matches it: `https://h.example/` has none.
-    if !entry.name.as_read().subpath().is_empty() {
+    // git sends the path to a helper only when asked to; see `needing_the_path`.
+    for url in paths {
         steps.push(Step::Set {
             key: format!("credential.{url}.useHttpPath"),
             value: "true".to_owned(),
@@ -589,6 +879,7 @@ fn helper_for(path: &str) -> String {
 /// narrow: it is a write to the user's own git configuration, not remote-URL parsing, which
 /// `docs/porcelain-conventions.md` reserves to `gitea_core::context`. `--local` runs it with
 /// `-C <checkout>`, so `--cwd` is honoured.
+#[cfg(not(test))]
 fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
     let args = argv(step, scope);
     let mut cmd = Command::new("git");
@@ -611,9 +902,25 @@ fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
     Ok(())
 }
 
+/// A unit test would write the git configuration of whoever runs the tests.
+#[cfg(test)]
+fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
+    panic!("a unit test ran `git {}` for real", argv(step, scope).join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No unit test writes the git configuration of whoever runs it.
+    #[test]
+    fn writing_git_configuration_fails_the_test() {
+        let step = Step::Set { key: "gea.test-only".to_owned(), value: "x".to_owned() };
+        for scope in [ConfigScope::Global, ConfigScope::Local(std::env::temp_dir())] {
+            let wrote = std::panic::catch_unwind(|| run_git(&step, &scope));
+            assert!(wrote.is_err(), "{scope:?}");
+        }
+    }
 
     /// Bug this prevents: `setup-git` writing the helper for a host whose active login signs
     /// (the helper answers with that one, and has no token for git), because another, inactive
@@ -668,6 +975,26 @@ mod tests {
         HostEntry::from_input(url).unwrap()
     }
 
+    /// The plan for `e` as the only saved host.
+    fn plan_alone(e: &HostEntry, mode: HelperMode) -> Vec<Step> {
+        plan(e, H, mode, &needing_the_path(e))
+    }
+
+    /// Bug this prevents: setting up an instance under a prefix writing the root instance's
+    /// `useHttpPath` in setup-git's own scope, whatever scope the root's helper is set in. Only
+    /// an instance under a prefix needs the path: the helper takes a request without one for
+    /// the instance at the root.
+    #[test]
+    fn instances_sharing_an_address_have_git_send_the_path() {
+        let saved =
+            ["https://h.example", "https://h.example/gitea", "https://o.example"].map(entry);
+        let [root, sub, other] = &saved;
+        // The root's is never written, in no scope: a request with no path is the root's.
+        assert!(needing_the_path(root).is_empty());
+        assert_eq!(needing_the_path(sub), ["https://h.example/gitea"]);
+        assert!(needing_the_path(other).is_empty());
+    }
+
     fn argvs(steps: &[Step], scope: &ConfigScope) -> Vec<String> {
         steps.iter().map(|s| argv(s, scope).join(" ")).collect()
     }
@@ -676,7 +1003,7 @@ mod tests {
 
     #[test]
     fn sole_mode_resets_then_adds() {
-        let steps = plan(&entry("https://git.example.org"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://git.example.org"), HelperMode::Sole);
         assert_eq!(
             argvs(&steps, &ConfigScope::Global)[..2],
             [
@@ -691,7 +1018,7 @@ mod tests {
     /// previous gea helper behind so git asks it twice.
     #[test]
     fn keep_helpers_removes_only_gea_then_adds() {
-        let steps = plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers);
+        let steps = plan_alone(&entry("https://git.example.org"), HelperMode::AfterOthers);
         assert_eq!(
             steps[..4],
             [
@@ -820,9 +1147,16 @@ mod tests {
         for value in ["", "!/usr/bin/gh auth git-credential", "store", H] {
             assert!(git(&["config", "--local", "--add", key, value]).status.success());
         }
+        // The steps as `run_git` would run them, in this test's own repository: `run_git` itself
+        // refuses to run in a unit test.
         let scope = ConfigScope::Local(dir.path().to_owned());
-        for step in plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers) {
-            run_git(&step, &scope).unwrap();
+        for step in plan_alone(&entry("https://git.example.org"), HelperMode::AfterOthers) {
+            let args = argv(&step, &scope);
+            let out = git(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            let nothing_to_unset =
+                matches!(step, Step::UnsetMatching { .. } | Step::UnsetAll { .. })
+                    && out.status.code() == Some(5);
+            assert!(out.status.success() || nothing_to_unset, "{step:?}: {out:?}");
         }
         let out = git(&["config", "--local", "--get-all", key]);
         let values: Vec<String> =
@@ -832,7 +1166,7 @@ mod tests {
 
     #[test]
     fn subpath_hosts_set_use_http_path() {
-        let steps = plan(&entry("https://example.org/gitea"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://example.org/gitea"), HelperMode::Sole);
         assert!(steps.contains(&Step::Set {
             key: "credential.https://example.org/gitea.useHttpPath".into(),
             value: "true".into(),
@@ -842,7 +1176,7 @@ mod tests {
     #[test]
     fn local_scope_runs_in_the_checkout_with_dash_c() {
         let scope = ConfigScope::Local(PathBuf::from("/work/proj"));
-        let steps = plan(&entry("https://git.example.org"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://git.example.org"), HelperMode::Sole);
         assert!(argvs(&steps, &scope).iter().all(|a| a.starts_with("config --local ")));
         assert_eq!(scope_dir(&scope), Some(Path::new("/work/proj")));
         assert_eq!(scope_dir(&ConfigScope::Global), None);
@@ -859,7 +1193,7 @@ mod tests {
             Some(gitea_core::config::PemPath::resolve(Path::new("ca.pem"), dir.path()).unwrap());
         e.settings.client_cert =
             Some(gitea_core::config::PemPath::resolve(Path::new("c.pem"), dir.path()).unwrap());
-        let steps = plan(&e, H, HelperMode::Sole);
+        let steps = plan_alone(&e, HelperMode::Sole);
         let ca = dir.path().join("ca.pem").display().to_string();
         let cert = dir.path().join("c.pem").display().to_string();
         for (key, value) in [
@@ -879,7 +1213,7 @@ mod tests {
     /// configuration, so git keeps using a file that may be gone.
     #[test]
     fn tls_settings_the_host_no_longer_has_are_cleared() {
-        let steps = plan(&entry("https://example.org/gitea"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://example.org/gitea"), HelperMode::Sole);
         let cleared: Vec<String> = ["sslCAInfo", "sslCert", "sslKey"]
             .map(|k| format!("http.https://example.org/gitea/.{k}"))
             .into();
@@ -917,7 +1251,7 @@ mod tests {
     fn insecure_host_writes_no_ssl_verify() {
         let mut e = entry("https://git.example.org");
         e.settings.insecure = Insecure::SkipVerification;
-        let steps = plan(&e, H, HelperMode::Sole);
+        let steps = plan_alone(&e, HelperMode::Sole);
         assert!(!argvs(&steps, &ConfigScope::Global).iter().any(|a| a.contains("sslVerify")));
         assert!(insecure_note(&e).is_some_and(|n| n.contains("config set ca_file")));
         assert!(insecure_note(&entry("https://git.example.org")).is_none());
