@@ -436,6 +436,9 @@ mod tests {
     #[test]
     fn a_unit_test_never_sees_a_terminal_even_run_on_one() {
         const CHILD: &str = "GEA_TEST_ON_A_TERMINAL";
+        // The variables that force a terminal or colours whatever the streams are.
+        const FORCING: &[&str] =
+            &["GEA_FORCE_TTY", "GH_FORCE_TTY", "CLICOLOR_FORCE", "FORCE_COLOR"];
         const NAME: &str = "output::tty::tests::a_unit_test_never_sees_a_terminal_even_run_on_one";
         if std::env::var_os(CHILD).is_some() {
             assert!(!crate::cmd::support::interact::streams_are_terminals());
@@ -476,14 +479,23 @@ mod tests {
         let drain = std::thread::spawn(move || {
             let _ = std::io::copy(&mut master, &mut std::io::sink());
         });
-        let mut child = std::process::Command::new(std::env::current_exe().expect("this binary"))
-            .args(["--exact", NAME, "--test-threads=1", "--quiet"])
-            .env(CHILD, "1")
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .expect("the child test ran");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+        command.args(["--exact", NAME, "--test-threads=1", "--quiet"]).env(CHILD, "1");
+        // What the runner's environment would force is no part of what this tests.
+        for forcing in FORCING {
+            command.env_remove(forcing);
+        }
+        for forcing in FORCING {
+            assert!(
+                command.get_envs().any(|(k, v)| k == *forcing && v.is_none()),
+                "the child inherits {forcing}"
+            );
+        }
+        let mut child =
+            command.stdin(stdin).stdout(stdout).stderr(stderr).spawn().expect("the child test ran");
+        // The command holds this side's copies of the terminal; the master reads end of file only
+        // once they are closed.
+        drop(command);
         // A child waiting on the terminal is the bug, so it is given a deadline, not for ever.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let status = loop {
