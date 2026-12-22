@@ -1032,6 +1032,20 @@ mod tests {
         assert!(buf.text().starts_with("Showing 2 entries\n"), "{}", buf.text());
     }
 
+    /// Bug this prevents: a tab in a detail view's value becoming `^I` in the TSV a script
+    /// reads, because the value was defanged as one terminal line before the table saw it. A
+    /// value goes in raw and the table decides: a space in a pipe, `^I` on a terminal.
+    #[test]
+    fn a_fact_with_a_tab_is_a_space_in_a_pipe() {
+        let g = GlobalOpts::default();
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
+        e.detail(json!({}), vec![super::super::render::fact("note", "a\tb\x07")]).unwrap();
+        assert_eq!(buf.text(), "note\ta b^G\n");
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::tty(80));
+        e.detail(json!({}), vec![super::super::render::fact("note", "a\tb")]).unwrap();
+        assert!(buf.text().contains("a^Ib"), "{:?}", buf.text());
+    }
+
     /// **Security.** Bug this prevents: a renderer that forgot to defang server text letting
     /// it reprogram the terminal. Every human view is made inert on its way out, a pipe
     /// included (it may lead to `less -R`); text written verbatim stays verbatim in a pipe; and

@@ -415,8 +415,8 @@ async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) ->
         support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
-            ("title".to_owned(), defang_line(&created.title)),
-            ("fingerprint".to_owned(), defang_line(&created.fingerprint)),
+            ("title".to_owned(), created.title.to_string()),
+            ("fingerprint".to_owned(), created.fingerprint.to_string()),
         ],
     )
 }
@@ -547,7 +547,7 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
         support::to_value(&created)?,
         vec![
             ("id".to_owned(), created.id.to_string()),
-            ("key id".to_owned(), defang_line(&created.key_id)),
+            ("key id".to_owned(), created.key_id.to_string()),
             (
                 "verified".to_owned(),
                 support::render::yes_no(created.verified, YesNo::YesBlank).to_owned(),

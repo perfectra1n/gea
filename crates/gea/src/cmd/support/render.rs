@@ -54,11 +54,11 @@ pub const fn yes_no(b: bool, style: YesNo) -> &'static str {
     }
 }
 
-/// One row of a detail view whose value the server sent (a name, a message), defanged as
-/// [`crate::output::Table::text_row`] defangs a table row: the detail-view constructor for
-/// untrusted text.
+/// One row of a detail view, its value as the server sent it (a name, a message). Raw on
+/// purpose: the detail view's table defangs every text cell as it is added, a tab in it a space
+/// in a pipe and `^I` on a terminal, which a value defanged here first could not be.
 pub fn fact(key: &str, value: impl AsRef<str>) -> (String, String) {
-    (key.to_owned(), crate::output::table::defang_line(value.as_ref()))
+    (key.to_owned(), value.as_ref().to_owned())
 }
 
 /// `-` for an absent value, so a column never collapses.

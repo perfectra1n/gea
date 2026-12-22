@@ -309,10 +309,10 @@ async fn view(emit: &mut Emit, api: &Api, args: &TeamArgs) -> Result<()> {
 
 fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
     let mut rows = vec![
-        ("name".to_owned(), defang_line(&team.name)),
+        ("name".to_owned(), team.name.to_string()),
         ("id".to_owned(), team.id.to_string()),
-        ("description".to_owned(), defang_line(&team.description)),
-        ("permission".to_owned(), defang_line(team.permission.as_str())),
+        ("description".to_owned(), team.description.to_string()),
+        ("permission".to_owned(), team.permission.as_str().to_owned()),
         ("units".to_owned(), unit_names(team)),
         (
             "all repositories".to_owned(),

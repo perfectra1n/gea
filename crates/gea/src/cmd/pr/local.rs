@@ -235,11 +235,11 @@ pub fn table(rows: &[LocalRow], term: &Term) -> String {
         let dash = || "-".to_owned();
         t.row([
             if r.current { "*".to_owned() } else { String::new() },
-            defang_line(&r.branch),
+            r.branch.clone(),
             r.number.map_or_else(dash, |n| format!("#{n}")),
             r.state.map_or_else(dash, str::to_owned),
             r.checks.map_or_else(dash, str::to_owned),
-            r.title.as_deref().map_or_else(dash, defang_line),
+            r.title.clone().unwrap_or_else(dash),
         ]);
     }
     t.render_to_string()

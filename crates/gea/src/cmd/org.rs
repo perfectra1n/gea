@@ -290,13 +290,13 @@ fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
     emit.detail(
         support::to_value(&org)?,
         vec![
-            ("name".to_owned(), defang_line(&org.username)),
-            ("full name".to_owned(), defang_line(&org.full_name)),
-            ("description".to_owned(), defang_line(&org.description)),
+            ("name".to_owned(), org.username.to_string()),
+            ("full name".to_owned(), org.full_name.to_string()),
+            ("description".to_owned(), org.description.to_string()),
             ("visibility".to_owned(), org.visibility.to_string()),
-            ("website".to_owned(), defang_line(&org.website)),
-            ("location".to_owned(), defang_line(&org.location)),
-            ("email".to_owned(), defang_line(&org.email)),
+            ("website".to_owned(), org.website.to_string()),
+            ("location".to_owned(), org.location.to_string()),
+            ("email".to_owned(), org.email.to_string()),
             ("id".to_owned(), org.id.to_string()),
         ],
     )

@@ -919,7 +919,7 @@ mod tests {
     /// The output filter catches every control but the SGR and OSC 8 sequences gea draws itself,
     /// so such a value can still hide text or fake a link; `notification view` and `wiki view`
     /// did. Every `format!`, `write!`, `writeln!` or `push_str` here that puts one of the fields
-    /// below into its text must defang it (`defang_line`, `defang_block`, `render::fact`,
+    /// below into its text must defang it (`defang_line`, `defang_block`,
     /// `render::markdown`, `sanitize`), format it with `{:?}` (which escapes controls), or say on
     /// its line, or the one above, `// raw on purpose: <why>` (a request body, a value that
     /// is defanged where it is printed).
@@ -950,7 +950,6 @@ mod tests {
         const SAFE: &[&str] = &[
             "defang",
             "sanitize",
-            "fact(",
             "markdown(",
             "escape_unprintable",
             "prose_name",

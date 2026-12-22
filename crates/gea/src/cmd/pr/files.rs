@@ -88,7 +88,7 @@ pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> 
         // for the row to defang again.
         let path = sanitize_line(&display_path(file), allow_escapes);
         t.row([
-            if allow_escapes { Cell::drawn(path) } else { path.into() },
+            if allow_escapes { Cell::drawn(path) } else { display_path(file).into() },
             support::render::state_cell(term, &file.status),
             format!("+{}", file.additions).into(),
             format!("-{}", file.deletions).into(),
@@ -133,7 +133,11 @@ mod tests {
     fn a_file_name_is_one_line() {
         let out = table(&[file("a.txt\nevil.rs\tadded", "added", 1, 0)], &Term::piped(), false);
         assert_eq!(out.lines().count(), 1, "one row: {out:?}");
-        assert!(out.contains("a.txt^Jevil.rs^I"), "{out:?}");
+        // Piped, a newline or a tab is a space; on a terminal, caret notation.
+        assert!(out.contains("a.txt evil.rs added"), "{out:?}");
+        let shown = table(&[file("a.txt\nevil.rs\tadded", "added", 1, 0)], &Term::tty(80), false);
+        assert_eq!(shown.lines().count(), 2, "a header and one row: {shown:?}");
+        assert!(shown.contains("a.txt^Jevil.rs^I"), "{shown:?}");
     }
 
     fn file(name: &str, status: &str, add: i64, del: i64) -> ChangedFile {

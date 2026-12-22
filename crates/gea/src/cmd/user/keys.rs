@@ -222,15 +222,15 @@ pub async fn ssh_view(
         support::to_value(key)?,
         vec![
             ("id".to_owned(), key.id.to_string()),
-            ("title".to_owned(), defang_line(&key.title)),
-            ("type".to_owned(), defang_line(key.key.split_whitespace().next().unwrap_or_default())),
-            ("fingerprint".to_owned(), defang_line(&key.fingerprint)),
+            ("title".to_owned(), key.title.to_string()),
+            ("type".to_owned(), key.key.split_whitespace().next().unwrap_or_default().to_owned()),
+            ("fingerprint".to_owned(), key.fingerprint.to_string()),
             (
                 "read only".to_owned(),
                 support::render::yes_no(key.read_only, YesNo::YesNo).to_owned(),
             ),
             ("added".to_owned(), support::render::ago(key.created_at.as_ref(), Blank::Empty)),
-            ("key".to_owned(), defang_line(&key.key)),
+            ("key".to_owned(), key.key.to_string()),
         ],
     )
 }
@@ -275,8 +275,8 @@ pub async fn gpg_view(
         support::to_value(key)?,
         vec![
             ("id".to_owned(), key.id.to_string()),
-            ("key id".to_owned(), defang_line(&key.key_id)),
-            ("emails".to_owned(), defang_line(&emails.join(", "))),
+            ("key id".to_owned(), key.key_id.to_string()),
+            ("emails".to_owned(), (emails.join(", ")).to_string()),
             ("verified".to_owned(), support::render::yes_no(key.verified, YesNo::YesNo).to_owned()),
             ("can sign".to_owned(), support::render::yes_no(key.can_sign, YesNo::YesNo).to_owned()),
             ("added".to_owned(), support::render::ago(key.created_at.as_ref(), Blank::Empty)),
@@ -317,7 +317,7 @@ pub async fn gpg_verify(
         support::to_value(&key)?,
         vec![
             ("id".to_owned(), key.id.to_string()),
-            ("key id".to_owned(), defang_line(&key.key_id)),
+            ("key id".to_owned(), key.key_id.to_string()),
             ("verified".to_owned(), support::render::yes_no(key.verified, YesNo::YesNo).to_owned()),
         ],
     )
