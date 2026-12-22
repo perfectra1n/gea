@@ -113,6 +113,8 @@ Cherry-pick a merged pull request onto other branches, and open a pull request f
 The commits the merge left on the base branch are cherry-picked (with -x) onto a new
 branch started from each --to branch, pushed to the base repository's remote, and
 opened as \"<title> (backport of #N to <branch>)\" with the original's labels.
+A merge commit among the pull request's commits that changed something of its own
+(a resolved conflict) is refused: picking the commits around it would leave that out.
 
 Each backport is made in a worktree of its own, so this checkout's files and branch
 are never touched. A conflict undoes that backport and moves on to the next --to;
@@ -1342,6 +1344,7 @@ pub fn landed_commits(
                  but merges)"
             )));
         }
+        refuse_merges_of_their_own(git, &range)?;
         return Ok(commits);
     }
     // The fallback is the commit that landed, picked whole: never a merge commit.
@@ -1392,6 +1395,7 @@ pub fn landed_commits(
     // A fast-forward lands the head itself: the pull request's own commits, merges left out, are
     // what landed, whatever the head is (a `git merge main` on top included).
     if merge == head && !pulled.is_empty() && pulled.iter().all(|(commit, _)| commit != merge) {
+        refuse_merges_of_their_own(git, &format!("{merge_base}..{head}"))?;
         return Ok(pulled.into_iter().map(|(commit, _)| commit).collect());
     }
     if pulled.len() < 2 {
@@ -1439,6 +1443,51 @@ pub fn landed_commits(
     }
     commits.reverse();
     Ok(commits)
+}
+
+/// Refuse a backport whose `range` holds a merge commit with a change of its own.
+///
+/// Only the commits around a merge are picked (it cannot be cherry-picked whole without `-m`,
+/// which would bring the other side's commits too), so what the merge itself changed — a conflict
+/// it resolved, an edit made in it — would be left out of the backport without a word. A merge
+/// that changed nothing of its own (its tree is what git merges its parents to) loses nothing and
+/// is passed over, so merging the base into the branch to update it is fine. One whose own
+/// changes cannot be told (an octopus, a git before 2.38 without `merge-tree --write-tree`) is
+/// refused too.
+fn refuse_merges_of_their_own(git: &dyn GitCtx, range: &str) -> Result<()> {
+    let merges = git.stdout_of(&["rev-list", "--merges", "--parents", range, "--"])?;
+    let mut own: Vec<(String, String)> = Vec::new();
+    for line in merges.lines() {
+        let ids: Vec<&str> = line.split_whitespace().collect();
+        let Some((merge, parents)) = ids.split_first() else { continue };
+        if let [first, second] = parents
+            && clean_merge(git, merge, first, second)?
+        {
+            continue;
+        }
+        let subject = git.stdout_of(&["log", "--max-count=1", "--format=%s", merge, "--"])?;
+        own.push(((*merge).to_owned(), subject));
+    }
+    if own.is_empty() {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "the pull request's commits include {} merge commit(s) with changes of their own (a \
+         resolved conflict, or an edit made in the merge): {}; picking the commits around them \
+         would leave those changes out of the backport. Backport it by hand instead: \
+         `git cherry-pick -x -m 1 <merge>` takes a merge's changes along with its side's",
+        own.len(),
+        support::name_commits(&own)
+    )))
+}
+
+/// Whether `merge`'s tree is exactly what git merges `first` and `second` to: a merge with no
+/// change of its own. `false` when git cannot say (a conflicted merge, an older git).
+fn clean_merge(git: &dyn GitCtx, merge: &str, first: &str, second: &str) -> Result<bool> {
+    let merged = git.try_run(&["merge-tree", "--write-tree", first, second])?;
+    let Some(merged) = merged.stdout.lines().next().filter(|_| merged.ok) else { return Ok(false) };
+    let tree = git.try_run(&["rev-parse", "--verify", "--quiet", &format!("{merge}^{{tree}}")])?;
+    Ok(tree.ok && !merged.trim().is_empty() && tree.stdout.trim() == merged.trim())
 }
 
 /// Commits oldest first, each with its author, author date and subject, which a rebase keeps and
@@ -1591,6 +1640,70 @@ mod tests {
         assert!(!lines.contains("M^1..M^2"), "{lines}");
     }
 
+    /// Bug this prevents, with real git: a pull request that merged the base into itself and
+    /// resolved a conflict there, merged with a merge commit, backported as the commits around
+    /// that merge, so the resolution (the merge's own change) was silently missing from the
+    /// backport. Refused, naming the merge; a merge that changed nothing of its own (the base
+    /// merged in cleanly) loses nothing, and the backport goes ahead.
+    #[test]
+    fn a_merge_with_changes_of_its_own_in_the_pull_request_is_refused() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path();
+        let sh = |args: &[&str]| -> String {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+        let commit = |file: &str, text: &str, message: &str| {
+            write(file, text);
+            sh(&["add", file]);
+            sh(&["commit", "-q", "-m", message]);
+        };
+        // The base and the branch both change `a`; the branch merges the base in, resolving it.
+        sh(&["init", "-q", "-b", "main"]);
+        commit("a", "base\n", "base");
+        let base = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "feature"]);
+        commit("a", "feature\n", "c1");
+        sh(&["checkout", "-q", "main"]);
+        commit("a", "main\n", "m1");
+        commit("other", "x\n", "m2");
+        sh(&["checkout", "-q", "feature"]);
+        sh(&["merge", "-q", "main"]);
+        commit("a", "resolved\n", "merge main, resolving a");
+        let resolved = sh(&["rev-parse", "HEAD"]);
+        commit("b", "b\n", "c2");
+        let head = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "main"]);
+        sh(&["merge", "-q", "--no-ff", "-m", "Merge feature", "feature"]);
+        let merge = sh(&["rev-parse", "HEAD"]);
+        let git = gitea_core::context::git::GitCli::in_dir(root);
+        let e = landed_commits(&git, &merge, &base, &head).expect_err("a merge of its own");
+        let said = e.to_string();
+        assert!(said.contains("1 merge commit(s) with changes of their own"), "{said}");
+        assert!(said.contains(&resolved[..12]) && said.contains("resolving a"), "{said}");
+
+        // The same, with the base merged in cleanly: nothing of the merge's own to lose.
+        sh(&["checkout", "-q", "-b", "clean", &base]);
+        commit("c", "c\n", "d1");
+        let d1 = sh(&["rev-parse", "HEAD"]);
+        sh(&["merge", "-q", "-m", "update from main", &merge]);
+        commit("d", "d\n", "d2");
+        let d2 = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "main"]);
+        sh(&["merge", "-q", "--no-ff", "-m", "Merge clean", "clean"]);
+        let landed = sh(&["rev-parse", "HEAD"]);
+        assert_eq!(landed_commits(&git, &landed, &base, &d2).unwrap(), [d1, d2]);
+    }
+
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
     /// where the only answer left would be the merge commit itself, the backport is refused.
     #[test]
@@ -1616,7 +1729,7 @@ mod tests {
         let git = FakeGit::repo()
             .with_response(out("M c2 main")) // M = git merge main, the head itself
             .with_response(out(pulled))
-            .with_response(out(pulled));
+            .with_response(out("")); // rev-list --merges: M is the base's, merged cleanly
         assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1", "c2"]);
         let lines = git.command_lines().join("\n");
         assert!(!lines.contains("M^1..M"), "{lines}");

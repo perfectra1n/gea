@@ -629,6 +629,7 @@ const READ_FORMS: &[ReadForm] = &[
             "--count",
             "--reverse",
             "--no-merges",
+            "--merges",
             "--first-parent",
             "--max-count=",
             "--left-right",
@@ -653,6 +654,9 @@ const READ_FORMS: &[ReadForm] = &[
         positionals: Positionals::Any,
     },
     ReadForm { sub: "cat-file", flags: &["-t", "-s", "-e", "-p"], positionals: Positionals::Any },
+    // Merges two commits' trees into the object store, and moves no ref: how `pr backport` tells
+    // whether a merge commit changed anything of its own.
+    ReadForm { sub: "merge-tree", flags: &["--write-tree"], positionals: Positionals::AtMost(2) },
     ReadForm {
         sub: "ls-files",
         flags: &["--cached", "-c", "--others", "-o", "--exclude-standard", "--error-unmatch", "-z"],
@@ -1170,6 +1174,8 @@ mod tests {
             &["merge-base", "--is-ancestor", "--end-of-options", "-f", "b"],
             // What `pr backport` reads to find the commits a pull request landed.
             &["rev-list", "--parents", "--max-count=1", "m"],
+            &["rev-list", "--merges", "--parents", "b..h", "--"],
+            &["merge-tree", "--write-tree", "a", "b"],
             &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],
             &["rev-parse", "--verify", "--quiet", "abc^{commit}"],
             &["config", "--get-regexp", "remote\\..*\\.url"],
