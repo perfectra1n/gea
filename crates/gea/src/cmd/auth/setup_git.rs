@@ -617,6 +617,7 @@ fn helper_for(path: &str) -> String {
 /// narrow: it is a write to the user's own git configuration, not remote-URL parsing, which
 /// `docs/porcelain-conventions.md` reserves to `gitea_core::context`. `--local` runs it with
 /// `-C <checkout>`, so `--cwd` is honoured.
+#[cfg(not(test))]
 fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
     let args = argv(step, scope);
     let mut cmd = Command::new("git");
@@ -639,9 +640,25 @@ fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
     Ok(())
 }
 
+/// A unit test would write the git configuration of whoever runs the tests.
+#[cfg(test)]
+fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
+    panic!("a unit test ran `git {}` for real", argv(step, scope).join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No unit test writes the git configuration of whoever runs it.
+    #[test]
+    fn writing_git_configuration_fails_the_test() {
+        let step = Step::Set { key: "gea.test-only".to_owned(), value: "x".to_owned() };
+        for scope in [ConfigScope::Global, ConfigScope::Local(std::env::temp_dir())] {
+            let wrote = std::panic::catch_unwind(|| run_git(&step, &scope));
+            assert!(wrote.is_err(), "{scope:?}");
+        }
+    }
 
     /// Bug this prevents: `setup-git` writing the helper for a host whose active login signs
     /// (the helper answers with that one, and has no token for git), because another, inactive
@@ -867,9 +884,16 @@ mod tests {
         for value in ["", "!/usr/bin/gh auth git-credential", "store", H] {
             assert!(git(&["config", "--local", "--add", key, value]).status.success());
         }
+        // The steps as `run_git` would run them, in this test's own repository: `run_git` itself
+        // refuses to run in a unit test.
         let scope = ConfigScope::Local(dir.path().to_owned());
         for step in plan_alone(&entry("https://git.example.org"), HelperMode::AfterOthers) {
-            run_git(&step, &scope).unwrap();
+            let args = argv(&step, &scope);
+            let out = git(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            let nothing_to_unset =
+                matches!(step, Step::UnsetMatching { .. } | Step::UnsetAll { .. })
+                    && out.status.code() == Some(5);
+            assert!(out.status.success() || nothing_to_unset, "{step:?}: {out:?}");
         }
         let out = git(&["config", "--local", "--get-all", key]);
         let values: Vec<String> =

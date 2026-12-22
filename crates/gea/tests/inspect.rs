@@ -17,6 +17,8 @@ const PLANTED: &str = "f1cc0nly-planted-token-77c1e0a2";
 
 fn cmd(dir: &Path) -> Command {
     let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir)
         .env("GEA_CREDENTIAL_STORE", "file")
         .env("NO_COLOR", "1")

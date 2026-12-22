@@ -329,7 +329,7 @@ impl Runtime {
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let located = locate(globals, &mut hosts, &resolver, env);
+        let located = locate(globals, &mut hosts, &plain(resolver.clone()), env);
         // Taken after resolution, which adds its own (an environment token held back from a
         // `--host` it is not for), and said even when resolution fails: they are often why.
         let warnings: Vec<Error> = hosts.take_warnings().into_iter().map(Error::new).collect();
@@ -903,7 +903,7 @@ impl Located {
         let flagged = globals.repo.as_ref().map(|r| r.slug.clone());
         let hosts = Config::load(env).ok().and_then(|c| Hosts::load_at(&c.hosts_path()).ok());
         let Some(mut hosts) = hosts else { return Self { api_base: None, repo: flagged } };
-        let git = checkout_git(crate::session::checkout_path(None).as_ref());
+        let git = plain(checkout_git(crate::session::checkout_path(None).as_ref()));
         // The same resolution `Runtime::new` runs, so this names the instance the real command
         // would contact.
         let Ok(Selection { host, repo: resolved, .. }) = locate(globals, &mut hosts, &git, env)
@@ -956,10 +956,6 @@ pub fn anonymous_client(globals: &GlobalOpts, timeout: Duration) -> Result<(Stri
 /// setup-git --local`, `gea doctor`): for reading, and behind [`DryRunGit`] like every other
 /// context while writes are withheld. Under a test seam, the seam's fake.
 pub fn work_dir_git() -> Box<dyn GitCtx> {
-    #[cfg(test)]
-    if let Some(seam) = testing::installed() {
-        return Box::new((seam.git)());
-    }
     let dir = crate::session::checkout_path(None);
     guarded(checkout_git(dir.as_ref()), dir)
 }
@@ -1015,10 +1011,24 @@ fn guarded(cli: GitCli, shown_dir: Option<crate::session::ResolvedPath>) -> Box<
         Some(log) => {
             let shown = shown_dir.or_else(|| crate::session::checkout_path(None));
             let shown = shown.map(crate::session::ResolvedPath::into_path_buf);
-            Box::new(DryRunGit::new(cli, log, shown))
+            Box::new(DryRunGit::new(plain(cli), log, shown))
         }
-        None => Box::new(cli),
+        None => Box::new(plain(cli)),
     }
+}
+
+/// `cli`, to run: every git gea runs for a command comes through here. In this crate's unit
+/// tests it is the installed seam's fake whatever `cli` is, and one that fails the test where
+/// none is installed, since the real git would act on the checkout the tests are run from (and
+/// could push it).
+#[cfg(not(test))]
+fn plain(cli: GitCli) -> GitCli {
+    cli
+}
+
+#[cfg(test)]
+fn plain(_: GitCli) -> testing::TestGit {
+    testing::TestGit::new()
 }
 
 /// `gea/0.1.0 (gitea-api 1.27.3)`, so an instance's logs can attribute the traffic.
@@ -1585,6 +1595,55 @@ pub mod testing {
         installed().is_some()
     }
 
+    /// The only git a unit test can run: the installed seam's fake, or none, when any use of it
+    /// fails the test. See [`plain`](super::plain).
+    pub struct TestGit(Option<FakeGit>);
+
+    impl TestGit {
+        pub(crate) fn new() -> Self {
+            Self(installed().map(|seam| (seam.git)()))
+        }
+
+        #[track_caller]
+        fn fake(&self) -> &FakeGit {
+            self.0.as_ref().expect("a unit test ran git with no fake installed")
+        }
+    }
+
+    impl GitCtx for TestGit {
+        fn exec(
+            &self,
+            argv: &[std::ffi::OsString],
+            io: gitea_core::context::git::GitIo,
+        ) -> Result<gitea_core::context::git::GitOutput> {
+            self.fake().exec(argv, io)
+        }
+        fn git_dir(&self) -> Result<Option<std::path::PathBuf>> {
+            self.fake().git_dir()
+        }
+        fn remotes(&self) -> Result<Vec<gitea_core::context::git::Remote>> {
+            self.fake().remotes()
+        }
+        fn config_get(&self, key: &str) -> Result<Option<String>> {
+            self.fake().config_get(key)
+        }
+        fn config_get_regexp(&self, pattern: &str) -> Result<Vec<(String, String)>> {
+            self.fake().config_get_regexp(pattern)
+        }
+        fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
+            self.fake().config_set_local(key, value)
+        }
+        fn config_unset_local(&self, key: &str) -> Result<()> {
+            self.fake().config_unset_local(key)
+        }
+        fn current_branch(&self) -> Result<Option<String>> {
+            self.fake().current_branch()
+        }
+        fn remote_head(&self, remote: &str) -> Result<Option<String>> {
+            self.fake().remote_head(remote)
+        }
+    }
+
     /// What a seam runtime is built from, for a [`Runtime::inspect_if`] gate: [`config`], and
     /// the active host selected without a repository.
     pub(super) fn staged() -> Result<Staged> {
@@ -1611,10 +1670,7 @@ pub mod testing {
                 .retry(RetryPolicy::none())
                 .probe_404(false)
                 .build()?;
-        let git: Box<dyn GitCtx> = match crate::session::withholding_log() {
-            Some(log) => Box::new(DryRunGit::new((seam.git)(), log, None)),
-            None => Box::new((seam.git)()),
-        };
+        let git = guarded(GitCli::default(), None);
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let credential =
@@ -1680,6 +1736,43 @@ fn elsewhere_note(clone_host: &str, instance_host: &str, host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: a unit test of `repo create --source . --push` pushing the checkout
+    /// the tests are run from to its real remote, because only [`Runtime::git`] was the seam's:
+    /// `git_in` and `git_here` ran the real git. Every git a command reaches is the seam's.
+    #[test]
+    fn a_seams_git_is_the_only_git_a_command_can_reach() {
+        use gitea_core::context::git::FakeGit;
+        testing::install(testing::Seam {
+            transport: std::sync::Arc::new(gitea_core::http::FakeTransport::new()),
+            git: || FakeGit::repo().with_branch("only-in-the-fake"),
+        });
+        let rt = Runtime::new(&GlobalOpts::default()).unwrap();
+        for git in [rt.git_in("."), rt.git_here(), work_dir_git()] {
+            assert_eq!(git.current_branch().unwrap().as_deref(), Some("only-in-the-fake"));
+        }
+        testing::clear();
+    }
+
+    /// With no fake installed, any git a unit test reaches fails the test rather than running:
+    /// a write, a read, and what a dry run passes on.
+    #[test]
+    fn git_with_no_fake_fails_the_test() {
+        use gitea_core::context::GitCli;
+        let runs = |act: fn(&dyn GitCtx)| {
+            std::panic::catch_unwind(|| act(guarded(GitCli::in_dir("/nonexistent"), None).as_ref()))
+        };
+        for act in [
+            (|git| drop(git.run(&["push"]))) as fn(&dyn GitCtx),
+            |git| drop(git.remotes()),
+            |git| drop(git.git_dir()),
+        ] {
+            assert!(runs(act).is_err());
+        }
+        crate::session::begin(&GlobalOpts { dry_run: true, ..GlobalOpts::default() });
+        assert!(runs(|git| drop(git.remotes())).is_err());
+        crate::session::begin(&GlobalOpts::default());
+    }
+
     /// Bug this prevents: an instance whose settings could not reach git, silently.
     #[test]
     fn the_unpassable_note_names_the_host_the_reason_and_the_way_out() {

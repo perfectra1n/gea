@@ -23,6 +23,8 @@ use predicates::str::contains;
 /// that finds a broken value — neither of which is what these tests are about.
 fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    // Never the checkout the tests are run from: a command could act on it and its remotes.
+    c.current_dir(dir);
     c.env("GEA_CONFIG_DIR", dir)
         .env("GEA_CREDENTIAL_STORE", "env")
         .env_remove("GEA_HOST")
@@ -85,6 +87,7 @@ fn a_closed_pipe_is_silent_and_never_panics() {
     let exe = assert_cmd::cargo::cargo_bin("gea");
     // `raw repo get --json` lists ~70 field names and needs no network, no token, and no host.
     let mut gea = StdCommand::new(&exe)
+        .current_dir(dir.path())
         .args(["raw", "repo", "get", "--json"])
         .env("GEA_CONFIG_DIR", dir.path())
         .stdout(Stdio::piped())

@@ -926,7 +926,7 @@ mod tests {
         let (r, _) = t::run_captured(
             &["repo", "create", "x", "--private", "--source", &path],
             std::sync::Arc::clone(&fake),
-            t::checkout,
+            gitea_core::context::git::FakeGit::not_a_repo,
         );
         let e = r.unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
