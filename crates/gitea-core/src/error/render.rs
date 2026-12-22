@@ -1772,7 +1772,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                         "the server did not accept the request's SSH signature: the key is not on \
                          this account, or this machine's clock is more than a few seconds off.",
                     ))
-                    .todo(Line::step(1, "gea user key add ~/.ssh/id_ed25519.pub").and_text("  (with a working login)"))
+                    .todo(Line::step(1, command("user key add ~/.ssh/id_ed25519.pub", Some(host), None)).and_text("  (with a working login)"))
                     .todo(Line::step(2, command("auth status", Some(host), None))),
                 Some(CredentialKind::Pat) | None => a
                     .todo(Line::text(
@@ -4915,6 +4915,24 @@ mod tests {
         assert_eq!(pat.credential_kind, Some(CredentialKind::Pat));
         let text = render(&Error { kind: Box::new(kind), ctx: Box::new(pat) }, Color::Never);
         assert!(text.contains("create a new token"), "{text}");
+    }
+
+    /// Bug this prevents: a refused SSH signature on one host advising `gea user key add`
+    /// without `--host`, which adds the key to whichever host is active where it is pasted:
+    /// after `gea doctor --host b`, not the host whose check failed.
+    #[test]
+    fn a_refused_signature_adds_the_key_on_the_host_that_refused_it() {
+        let kind = ErrorKind::TokenRejected {
+            host: "b.example".into(),
+            login: Some("perf3ct".into()),
+            settings_url: "https://b.example/user/settings/applications".into(),
+        };
+        let mut signed = ctx();
+        signed.credential_kind = Some(CredentialKind::SshSignature);
+        let err = Error { kind: Box::new(kind), ctx: Box::new(signed) };
+        let first = first_remedy(&err).expect("a command");
+        assert!(first.starts_with("gea user key add"), "{first}");
+        assert!(first.contains("--host b.example"), "{first}");
     }
 
     /// A headline is the one line a user reads first, and it has a house style: lowercase start,
