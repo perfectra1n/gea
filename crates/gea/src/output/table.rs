@@ -365,6 +365,14 @@ pub fn defang_block(text: &str) -> String {
     escape(text, Keep::Layout)
 }
 
+/// [`defang_block`] for text on its way to a program rather than a terminal (a diff in a pipe
+/// or a file): a carriage return is kept wherever it is, because it is part of the bytes the
+/// reader wants (`git apply` reads a lone one as content), and only a terminal would act on it.
+/// Every other control is escaped as [`defang_block`] escapes it.
+pub fn defang_block_for_pipe(text: &str) -> String {
+    escape(text, Keep::LayoutAndCr)
+}
+
 /// [`defang_block`] for output a program wrote to its own terminal (a job's log): each line's
 /// run of `\r`-separated segments is reduced to its last non-empty segment, which is what that
 /// terminal showed (a progress bar's final state), and the rest is defanged as a block.
@@ -397,6 +405,8 @@ enum Keep {
     Nothing,
     /// `\t`, `\n`, and `\r` before `\n`: the text is a block with its own layout.
     Layout,
+    /// `\t`, `\n` and every `\r`: a block on its way to a program, not a terminal.
+    LayoutAndCr,
 }
 
 /// [Unprintable](gitea_core::text::unprintable) characters escaped as a printed command escapes
@@ -404,9 +414,9 @@ enum Keep {
 /// `keep` spares the layout characters of a block.
 fn escape(text: &str, keep: Keep) -> String {
     let dangerous = |c: char, next: Option<char>| match (c, keep) {
-        ('\t' | '\n', Keep::Layout) => false,
+        ('\t' | '\n', Keep::Layout | Keep::LayoutAndCr) | ('\r', Keep::LayoutAndCr) => false,
         ('\r', Keep::Layout) => next != Some('\n'),
-        (c, Keep::Layout | Keep::Nothing) => gitea_core::text::unprintable(c),
+        (c, Keep::Layout | Keep::LayoutAndCr | Keep::Nothing) => gitea_core::text::unprintable(c),
     };
     let mut chars = text.chars().peekable();
     let mut out: Option<String> = None;

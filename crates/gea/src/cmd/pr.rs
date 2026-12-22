@@ -471,6 +471,24 @@ mod output_contract {
         insta::assert_snapshot!(t::output_report(runs, &fake(), t::checkout));
     }
 
+    /// Bug this prevents: a lone carriage return in a diff or a patch turned into `^M` on its
+    /// way into a pipe, so `gea pr diff 5 --patch | git am` applied a different change. Only a
+    /// terminal shows it as `^M`; a pipe or a file keeps it, as before.
+    #[test]
+    fn a_lone_carriage_return_reaches_a_pipe_as_it_is() {
+        let body =
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\rline\x1b]0;t\x07\n";
+        let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/pulls/5", Canned::json(200, PR));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5.diff", Canned::text(200, body));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5.patch", Canned::text(200, body));
+        let fake = Arc::new(fake);
+        for argv in [&["pr", "diff", "5"][..], &["pr", "diff", "5", "--patch"]] {
+            let (result, out) = t::run_captured(argv, Arc::clone(&fake), t::checkout);
+            result.unwrap();
+            assert!(out.contains("+new\rline^[]0;t^G\n"), "{argv:?}: {out:?}");
+        }
+    }
+
     /// Bug this prevents: `pr diff --name-only --allow-escape-sequences` defanging the names
     /// anyway, because the line went through the human-view filter the flag is there to opt
     /// out of. Without the flag a name is still shown in caret notation.
