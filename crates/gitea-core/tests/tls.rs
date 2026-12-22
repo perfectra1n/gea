@@ -407,8 +407,9 @@ async fn an_instance_that_moved_to_https_is_found_there_first() {
     settings.headers.set("X-Proxy-Secret: s3cret".parse().expect("header"));
     let conn = connection(&settings, HttpTimeout::NONE);
     let (port, heads) = moved_to_https("https://localhost:{port}/api/v1/version").await;
-    let found =
-        gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn).await;
+    let found = gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn)
+        .await
+        .expect("no proxy");
     assert_eq!(found.as_deref(), Some(format!("https://localhost:{port}").as_str()));
     let heads = heads.lock().expect("heads").clone();
     assert!(heads.iter().all(|h| !h.to_ascii_lowercase().contains("s3cret")), "{heads:?}");
@@ -416,7 +417,9 @@ async fn an_instance_that_moved_to_https_is_found_there_first() {
     for other in ["https://localhost:1/api/v1/version", "https://localhost:{port}/elsewhere"] {
         let (port, _) = moved_to_https(other).await;
         let found =
-            gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn).await;
+            gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn)
+                .await
+                .expect("no proxy");
         assert_eq!(found, None, "{other}");
     }
 }

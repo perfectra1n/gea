@@ -212,7 +212,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             &url,
             &crate::runtime::user_agent(),
             &connection,
-        ));
+        ))?;
         if let Some(https) = moved {
             // name on purpose: both are addresses the user or the instance's own redirect gave
             support::warn(&format!("note: {url} moves to {https}; logging in there"));

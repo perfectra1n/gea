@@ -2417,14 +2417,33 @@ impl<T: DeserializeOwned> PageWalk<T> {
 /// http. Taken only when the answer is a redirect to the same path on the same host, over
 /// `https`, on the default ports or the same port written out: another port or path may be
 /// another instance. `None` otherwise, or when the question cannot be answered.
-pub async fn https_address(base: &str, user_agent: &str, conn: &Connection) -> Option<String> {
-    let base = url::Url::parse(base).ok().filter(|u| u.scheme() == "http")?;
+///
+/// # Errors
+///
+/// When the connection may not be used for the instance or its https address (an `https://`
+/// proxy for a host with its own TLS settings): the login must stop then, not go on over http.
+pub async fn https_address(
+    base: &str,
+    user_agent: &str,
+    conn: &Connection,
+) -> Result<Option<String>> {
+    let Some(base) = url::Url::parse(base).ok().filter(|u| u.scheme() == "http") else {
+        return Ok(None);
+    };
     let builder = reqwest::Client::builder()
         .user_agent(user_agent)
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
-    let client = conn.configure(builder, None).ok()?.build().ok()?;
+    // Checked for the instance itself, and its https address, as every client of it is: a
+    // proxy refused for it refuses the login, which must not then go on over plain http.
+    let client = conn.configure(builder, Some(&base))?;
+    Ok(moved(client, &base).await)
+}
+
+/// The https address `base` moves to, as [`https_address`] takes it.
+async fn moved(client: reqwest::ClientBuilder, base: &url::Url) -> Option<String> {
+    let client = client.build().ok()?;
     let asked = format!("{}/api/v1/version", base.as_str().trim_end_matches('/'));
     let asked = url::Url::parse(&asked).ok()?;
     let answer = client.get(asked.clone()).send().await.ok()?;
@@ -2440,7 +2459,7 @@ pub async fn https_address(base: &str, user_agent: &str, conn: &Connection) -> O
     if !moved {
         return None;
     }
-    let mut https = base;
+    let mut https = base.clone();
     https.set_scheme("https").ok()?;
     https.set_port(to.port()).ok()?;
     Some(https.as_str().trim_end_matches('/').to_owned())
