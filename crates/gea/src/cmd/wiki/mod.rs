@@ -531,14 +531,17 @@ async fn revisions(
     // `[git] COMMITS_RANGE_SIZE`), so a page shorter than any size asked for says nothing about
     // whether it was the last. The walk ends on an empty page, once the history's `count`
     // commits were read, or when the window is full; never on a short page. A history that
-    // never ends (a server that ignores `page`) stops at the paginator's page ceiling, with its
-    // error: what was read is not printed as if it were all.
+    // repeats its previous page (a server that ignores `page`) ends there, and one that never
+    // ends at all stops at the paginator's page ceiling, with its error: what was read is not
+    // printed as if it were all.
     let max_pages = gitea_core::http::paginate::MAX_PAGES;
     let window = support::Window::new(None, globals);
     let reach = window.reach();
     let start = args.page_number.max(1);
     let mut count = None;
     let mut commits: Vec<gitea_model::WikiCommit> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut last_first: Option<String> = None;
     let walked = support::envelope(
         Some(i32::try_from(max_pages).unwrap_or(i32::MAX)),
         async |page| {
@@ -560,7 +563,18 @@ async fn revisions(
             Ok((list.commits, total))
         },
         |got| {
-            commits.extend(got);
+            // A page that starts where the last one did is the same page again (a server that
+            // ignores `page`): the history ends there. A commit seen already is not listed twice.
+            let first = got.first().map(|c| c.sha.clone());
+            if first.is_some() && first == last_first {
+                return ControlFlow::Break(());
+            }
+            last_first = first;
+            for c in got {
+                if seen.insert(c.sha.clone()) {
+                    commits.push(c);
+                }
+            }
             if commits.len() >= reach { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         },
     )
@@ -899,8 +913,8 @@ mod tests {
         assert_eq!(revisions_listed(&with(&["--page-number", "3", "--paginate"]), &fake), 20);
     }
 
-    /// Bug this prevents: a wiki history that never ends (a server that ignores `page` and
-    /// reports a count it never reaches) walked for ever. The walk stops at the paginator's
+    /// Bug this prevents: a wiki history that never ends (new commits on every page, and a count
+    /// it never reaches) walked for ever. The walk stops at the paginator's
     /// page ceiling and says so with the paginator's error, rather than printing what it read
     /// as if it were all.
     #[test]
@@ -909,7 +923,14 @@ mod tests {
             crate::cmd::support::testing::transport(),
             "GET",
             "/api/v1/repos/o/r/wiki/revisions/Home",
-            |_| Canned::json(200, r#"{"commits":[{"sha":"01"}],"count":999999999}"#),
+            // A new commit on every page, so nothing repeats and only the ceiling can end it.
+            |c| {
+                let page = c.query_param("page").unwrap_or("1").to_owned();
+                Canned::json(
+                    200,
+                    format!(r#"{{"commits":[{{"sha":"{page:0>40}"}}],"count":999999999}}"#),
+                )
+            },
         );
         let fake = Arc::new(fake);
         let (result, _) = crate::cmd::support::testing::run_captured(
@@ -921,6 +942,29 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
         let pages = gitea_core::http::paginate::MAX_PAGES;
         assert_eq!(fake.call_count(), usize::try_from(pages).unwrap());
+    }
+
+    /// Bug this prevents: a server that ignores `page` and serves the first page again (with a
+    /// count it never reaches) walked to the page ceiling and failed, and listed every commit
+    /// once per page. A page that starts where the previous one did ends the walk, and a commit
+    /// is listed once.
+    #[test]
+    fn a_repeated_page_ends_the_walk_and_commits_are_listed_once() {
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            |_| Canned::json(200, r#"{"commits":[{"sha":"01"},{"sha":"02"}],"count":100}"#),
+        );
+        let fake = Arc::new(fake);
+        let (result, out) = crate::cmd::support::testing::run_captured(
+            &["wiki", "revisions", "Home", "--paginate", "--json", "sha"],
+            Arc::clone(&fake),
+            crate::cmd::support::testing::checkout,
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"[{"sha":"01"},{"sha":"02"}]"#);
+        assert_eq!(fake.call_count(), 2);
     }
 
     /// **Security.** Bug this prevents: `wiki view --meta` printing the last commit's author,
