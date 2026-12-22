@@ -15,6 +15,8 @@
 //! author's pending review, if there is one, and publishes it with that verdict and the new body
 //! (`SubmitReview`, 28.4). A draft started in the browser or with `--pending` would go out
 //! unfinished, so a verdict is refused while one exists, naming it and `gea pr review submit`.
+//! A `--pending` review is added to the draft, keeping its body unless a new one is given: Gitea
+//! replaces the body with the one sent.
 //!
 //! # Inline comments
 //!
@@ -45,9 +47,10 @@ use clap::Args as ClapArgs;
 use futures::StreamExt;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
+use gitea_core::types::ids::ReviewId;
 use gitea_core::types::{AbbrevSha, RepoSlug};
 use gitea_core::{Error, ErrorKind, Result};
-use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, ReviewStateType};
+use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, PullReview, ReviewStateType};
 
 use super::super::{common, threads};
 use super::{Verdict, comments_file, diff_review, needs_body};
@@ -267,13 +270,18 @@ async fn send(
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
     // and again after it closes: a draft started in the browser meanwhile is folded in as well.
-    let publishes = event != ReviewStateType::Pending;
-    if publishes {
-        refuse_over_drafts(api, found, rt.host(), &event).await?;
-    }
-    let body = body(rt, args, &event, comments.is_empty())?;
-    if publishes && args.body.editor {
-        refuse_over_drafts(api, found, rt.host(), &event).await?;
+    // A pending review is added to the draft, if there is one: Gitea's `GetCurrentReview` again.
+    let draft = drafted(api, found, rt.host(), &event).await?;
+    let body = body(rt, args, &event, comments.is_empty(), draft.as_ref())?;
+    if args.body.editor {
+        let now = drafted(api, found, rt.host(), &event).await?;
+        if now.as_ref().map(|d| d.id) != draft.as_ref().map(|d| d.id) {
+            return Err(usage(format!(
+                "your pending reviews on #{} changed while the editor was open; nothing was \
+                 sent, so run the review again",
+                found.pr.number
+            )));
+        }
     }
 
     let options = CreatePullReviewOptions {
@@ -292,12 +300,7 @@ async fn send(
     }
     let note = match event {
         // raw on purpose: numbers and a printed command, which `command` defangs
-        ReviewStateType::Pending => format!(
-            "Started pending review {} on #{}; finish it with `{}`",
-            review.id,
-            found.pr.number,
-            found.command(rt.host(), &format!("pr review submit {}", found.pr.number))
-        ),
+        ReviewStateType::Pending => pending_note(found, rt.host(), review.id, draft.is_some()),
         _ => format!("{} review submitted on #{}", event.as_str(), found.pr.number),
     };
     support::note(rt.term(), &note);
@@ -309,18 +312,55 @@ fn head_of(found: &common::Found) -> Option<String> {
     found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty())
 }
 
-/// Refuse a review that is not pending while I have a pending one on the pull request.
+/// What a pending review sent as `id` says: started, or added to the draft that was there.
+fn pending_note(found: &common::Found, host: &HostKey, id: ReviewId, added: bool) -> String {
+    // raw on purpose: numbers and a printed command, which `command` defangs
+    let n = found.pr.number;
+    let submit = found.command(host, &format!("pr review submit {n}"));
+    if added {
+        format!("Added to pending review {id} on #{n}; finish it with `{submit}`")
+    } else {
+        format!("Started pending review {id} on #{n}; finish it with `{submit}`")
+    }
+}
+
+/// My pending review on the pull request, which Gitea's `SubmitReview` (28.4) folds this review
+/// into: `None` when there is none.
 ///
-/// Gitea's `SubmitReview` (28.4) looks for the author's pending review first and, finding one,
-/// publishes it with the new verdict, its body replaced by the new one: a draft started in the
-/// browser, or with `--pending`, would go out unfinished under an approval that never saw it.
-async fn refuse_over_drafts(
+/// A review that is not pending is refused while there is one: Gitea would publish the draft
+/// with the new verdict, its body replaced by the new one, so a draft started in the browser or
+/// with `--pending` would go out unfinished under an approval that never saw it. A pending one
+/// is added to it; with several, which one is Gitea's guess, and they are listed instead.
+async fn drafted(
     api: &Api,
     found: &common::Found,
     host: &HostKey,
     event: &ReviewStateType,
+) -> Result<Option<PullReview>> {
+    let (_, mut drafts) = super::lifecycle::my_drafts(api, found).await?;
+    if *event != ReviewStateType::Pending {
+        return refuse_over(found, host, event, &drafts).map(|()| None);
+    }
+    if drafts.len() > 1 {
+        let ids: Vec<String> = drafts.iter().map(|r| r.id.to_string()).collect();
+        return Err(usage(format!(
+            "you have {} pending reviews on #{} ({}), and Gitea would add to one of them; submit \
+             or delete all but one first",
+            drafts.len(),
+            found.pr.number,
+            ids.join(", ")
+        )));
+    }
+    Ok(drafts.pop())
+}
+
+/// Refuse a review that is not pending while `drafts`, my pending reviews, are not empty.
+fn refuse_over(
+    found: &common::Found,
+    host: &HostKey,
+    event: &ReviewStateType,
+    drafts: &[PullReview],
 ) -> Result<()> {
-    let (_, drafts) = super::lifecycle::my_drafts(api, found).await?;
     let Some(first) = drafts.first() else { return Ok(()) };
     let n = found.pr.number;
     let named: Vec<String> = drafts
@@ -347,10 +387,22 @@ async fn refuse_over_drafts(
 }
 
 /// The review's body: given, asked for, or empty where Gitea allows that.
-fn body(rt: &Runtime, args: &Args, event: &ReviewStateType, no_comments: bool) -> Result<String> {
-    let needs_body = needs_body(event) && no_comments;
+///
+/// Added to a `draft`, it is the draft's body unless a new one is given (`-e` opens on it):
+/// Gitea replaces the draft's body with the one sent, so an empty one would wipe it. A draft
+/// with a body or an inline comment already has the words Gitea asks for.
+fn body(
+    rt: &Runtime,
+    args: &Args,
+    event: &ReviewStateType,
+    no_comments: bool,
+    draft: Option<&PullReview>,
+) -> Result<String> {
+    let kept = draft.map_or("", |d| d.body.as_str());
+    let has_words = draft.is_some_and(|d| d.comments_count > 0 || !d.body.trim().is_empty());
+    let needs_body = needs_body(event) && no_comments && !has_words;
     // The whole buffer: a review has no title for an editor's first line to become.
-    let read = args.body.read(rt, "", Ext::Markdown)?;
+    let read = args.body.read(rt, kept, Ext::Markdown)?;
     let read = if needs_body {
         super::needed_words(read, super::flagged(&args.body), "review body")?
     } else {
@@ -358,7 +410,7 @@ fn body(rt: &Runtime, args: &Args, event: &ReviewStateType, no_comments: bool) -
     };
     let body = match read {
         Some(b) => b,
-        None if !needs_body => String::new(),
+        None if !needs_body => kept.to_owned(),
         None if support::can_prompt(rt) => {
             interact::ask(Needed::Flag("--body"), "Review body", None)?
         }
@@ -765,6 +817,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sent(&fake)["event"], "APPROVED");
+    }
+
+    /// Bug this prevents — read from Gitea 28.4's `SubmitReview`, which replaces a pending
+    /// review's body and commit with the ones sent: a second `--pending --line …` with no `-b`
+    /// sent `""` and wiped the body the first one wrote. Added to a draft, a pending review
+    /// sends the draft's body unless a new one is given, and a draft with words needs no more.
+    #[test]
+    fn a_second_pending_review_adds_to_the_draft_and_keeps_its_body() {
+        let mine = r#"[{"id":7,"state":"PENDING","body":"half-written","comments_count":2,"user":{"login":"me"}}]"#;
+        let fake = fake_with(mine);
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--pending", "--line", "README.md:1=more"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["body"], "half-written");
+
+        let fake = fake_with(mine);
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--pending", "--no-input"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["body"], "half-written", "the draft has words already");
+
+        let fake = fake_with(mine);
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--pending", "-b", "rewritten"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["body"], "rewritten");
+    }
+
+    /// The note says the review was added to the draft, not started, when there was one.
+    #[test]
+    fn a_pending_review_added_to_a_draft_says_so() {
+        let id = ReviewId::new(7);
+        let added = pending_note(&found(), &host(), id, true);
+        assert!(added.starts_with("Added to pending review 7 on #42"), "{added}");
+        let started = pending_note(&found(), &host(), id, false);
+        assert!(started.starts_with("Started pending review 7 on #42"), "{started}");
+    }
+
+    /// Two drafts of mine: which one Gitea would add to is its guess, so they are listed.
+    #[test]
+    fn a_pending_review_over_two_drafts_lists_them() {
+        let two = r#"[{"id":7,"state":"PENDING","user":{"login":"me"}},{"id":9,"state":"PENDING","user":{"login":"me"}}]"#;
+        let fake = fake_with(two);
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--pending", "-b", "x"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("7, 9"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
     }
 
     /// Bug this prevents: `pr review --in-editor -b "looks good"` with no comment written and no

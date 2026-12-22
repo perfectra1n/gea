@@ -40,7 +40,11 @@ fn merged_feature_checked_out() -> gitea_core::context::git::FakeGit {
 pub const CASES: &[Case] = &[
     Case {
         argv: &["pr", "review", "5", "-R", "o/r", "--pending", "-b", "draft"],
-        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/user", ME),
+            ("/api/v1/repos/o/r/pulls/5/reviews", PENDING),
+        ],
         git: checkout,
     },
     Case {
