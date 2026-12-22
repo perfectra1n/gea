@@ -67,8 +67,11 @@ const KEY_MILESTONE: &str = "gea-backport-milestone";
 /// The commits to pick, space-separated: what `--continue` checks are all on the branch before it
 /// pushes. Absent on a branch kept before they were recorded.
 const KEY_PICKS: &str = "gea-backport-picks";
+/// The picks gea passed over as empty (`cherry-pick --skip`: the target already has their
+/// change), space-separated: present, though not picked.
+const KEY_SKIPPED: &str = "gea-backport-skipped";
 /// Every key above, which a finished backport forgets.
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 10] = [
     KEY_NUMBER,
     KEY_TARGET,
     KEY_ONTO,
@@ -78,6 +81,7 @@ const KEYS: [&str; 9] = [
     KEY_STATE,
     KEY_MILESTONE,
     KEY_PICKS,
+    KEY_SKIPPED,
 ];
 
 /// Where a backport is in its life, recorded as `branch.<name>.gea-backport-state` until its pull
@@ -834,6 +838,7 @@ impl Job<'_> {
         }
         let mut out = tree.try_run(&pick_argv(self.picks))?;
         let mut skipped = 0;
+        let mut passed_over: Vec<String> = Vec::new();
         while !out.ok {
             if !picking(tree) {
                 // Undone by [`Job::pick_in`], as every failure here is.
@@ -853,6 +858,7 @@ impl Job<'_> {
                 };
                 let at = stopped_at();
                 skipped += 1;
+                passed_over.push(at.clone());
                 let next = tree.try_run(&["cherry-pick", "--skip"])?;
                 if (!next.ok && stopped_at() == at) || skipped > self.picks.len() {
                     return Err(usage(format!(
@@ -880,6 +886,8 @@ impl Job<'_> {
             }
             if !keep {
                 self.undo(tree, worktree);
+            } else {
+                self.record_skipped(&passed_over)?;
             }
             return Ok(Outcome::Conflict {
                 branch: branch.to_owned(),
@@ -901,9 +909,20 @@ impl Job<'_> {
         // The branch has the commits; its worktree has done its job. The backport stays recorded,
         // `picked`, until its pull request is open, so a failed push is finished with
         // `--continue`, which pushes it from the branch.
+        self.record_skipped(&passed_over)?;
         BackportState::Picked.record(self.git, branch)?;
         remove_worktree(self.git, Some(tree), worktree);
         Ok(Outcome::Picked)
+    }
+
+    /// Record the picks passed over as empty, for `--continue` to count present
+    /// ([`missing_picks`]).
+    fn record_skipped(&self, passed_over: &[String]) -> Result<()> {
+        if passed_over.is_empty() {
+            return Ok(());
+        }
+        let key = format!("branch.{}.{KEY_SKIPPED}", self.branch);
+        self.git.config_set_local(&key, &passed_over.join(" "))
     }
 
     /// Abort the cherry-pick, remove the worktree, and delete the backport branch.
@@ -1174,7 +1193,10 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     // --skip`, a sequence aborted part-way) would leave the pull request half the change.
     if let Some(picks) = get(KEY_PICKS) {
         let picks: Vec<String> = picks.split_whitespace().map(str::to_owned).collect();
-        let missing = missing_picks(git, &branch, &onto, &picks)?;
+        let skipped: Vec<String> = get(KEY_SKIPPED)
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let missing = missing_picks(git, &branch, &onto, &picks, &skipped)?;
         if !missing.is_empty() {
             return Err(usage(defang_line(&format!(
                 "{branch} lacks {} of the pull request's commits, whose pick was given up: {}; \
@@ -1258,16 +1280,28 @@ fn missing_picks(
     branch: &str,
     onto: &str,
     picks: &[String],
+    skipped: &[String],
 ) -> Result<Vec<String>> {
     let full = format!("refs/heads/{branch}");
     let messages = git.stdout_of(&["log", "--format=%B", &format!("{onto}..{full}"), "--"])?;
     let mut missing = Vec::new();
     for pick in picks {
         gitea_core::context::git::refname::refuse_option("a commit", pick)?;
-        if messages.contains(&format!("(cherry picked from commit {pick})")) {
+        // Passed over as empty by gea (its change on the target already), on the target itself,
+        // or picked with its `-x` line: present.
+        if skipped.contains(pick)
+            || git.is_ancestor(pick, onto).unwrap_or(false)
+            || messages.contains(&format!("(cherry picked from commit {pick})"))
+        {
             continue;
         }
-        let out = git.try_run(&["cherry", &full, pick, &format!("{pick}^")])?;
+        // Bounded by its parent, so only it is compared; a root commit has none to bound it by.
+        let parent = format!("{pick}^");
+        let mut args = vec!["cherry", full.as_str(), pick.as_str()];
+        if git.rev_exists(&format!("{parent}^{{commit}}"))? {
+            args.push(&parent);
+        }
+        let out = git.try_run(&args)?;
         let equivalent = out.ok && out.stdout.lines().any(|l| l.starts_with('-'));
         if !equivalent {
             missing.push(pick.clone());
@@ -2160,8 +2194,28 @@ mod tests {
         std::fs::write(root.join("three"), "three\n").unwrap();
         sh(&["add", "three"]);
         sh(&["commit", "-q", "-m", "the same change, made here"]);
-        let missing = missing_picks(&git, "back", &onto, &picks).unwrap();
+        let missing = missing_picks(&git, "back", &onto, &picks, &[]).unwrap();
         assert_eq!(missing, [picks[1].clone()]);
+        // Bug this prevents: a pick gea passed over as empty (`--skip`, its change already on the
+        // target) counted as given up, so `--continue` refused a complete backport. Recorded as
+        // skipped, it is present; so is a pick the target already holds.
+        let skipped = std::slice::from_ref(&picks[1]);
+        assert!(missing_picks(&git, "back", &onto, &picks, skipped).unwrap().is_empty());
+        assert!(
+            missing_picks(&git, "back", &onto, std::slice::from_ref(&onto), &[])
+                .unwrap()
+                .is_empty()
+        );
+        // A root commit (no parent to bound it by) whose change the branch has is present too.
+        sh(&["checkout", "-q", "--orphan", "root"]);
+        sh(&["rm", "-rfq", "."]);
+        std::fs::write(root.join("only"), "x\n").unwrap();
+        sh(&["add", "only"]);
+        sh(&["commit", "-q", "-m", "root"]);
+        let root_pick = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "back"]);
+        sh(&["cherry-pick", &root_pick]); // no `-x` line: found by its change alone
+        assert!(missing_picks(&git, "back", &onto, &[root_pick], &[]).unwrap().is_empty());
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
