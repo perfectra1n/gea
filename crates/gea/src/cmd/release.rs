@@ -29,7 +29,7 @@ use crate::cmd::support::resolve::{self, Matching};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, AttachmentName, Holder, SaveArgs};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -386,7 +386,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         for r in &releases {
             table.row([
                 Cell::name(r.tag_name.clone()),
-                Cell::name(r.name.clone()),
+                Cell::prose(r.name.clone()),
                 Cell::name(kind(r).to_owned()),
                 Cell::name(r.assets.len().to_string()),
                 Cell::name(support::render::ago(r.published_at.as_ref(), Blank::EmDash)),
@@ -598,7 +598,7 @@ fn view_text(term: &Term, release: &Release) -> String {
     text.push_str(&format!(
         "{} — {}\n",
         defang_line(&release.tag_name),
-        defang_line(&release.name)
+        defang_prose_line(&release.name)
     ));
     let mut facts = Vec::from([kind(release).to_owned()]);
     if let Some(author) = &release.author {
@@ -1547,6 +1547,20 @@ mod tests {
             crate::cmd::support::testing::assert_inert(&out);
             assert!(out.contains("first line\n"), "{out}");
         }
+    }
+
+    /// Bug this prevents: a release's title shown through the name filter, which escapes every
+    /// zero-width joiner, so `Family 👨‍👩‍👧` came out with `\u{200d}` between the faces. A
+    /// title is prose: a joiner that joins stays, in the view and in the list.
+    #[test]
+    fn a_release_title_keeps_its_emoji() {
+        let family = "Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let release: Release = serde_json::from_value(serde_json::json!({
+            "id": 1, "tag_name": "v1", "name": family,
+        }))
+        .expect("a release");
+        let out = view_text(&crate::cmd::support::testing::plain_tty(), &release);
+        assert!(out.contains(family), "{out:?}");
     }
 
     fn cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts, term: Term) -> Cx {

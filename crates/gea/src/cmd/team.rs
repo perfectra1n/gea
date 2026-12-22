@@ -291,13 +291,16 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&teams)?, teams.len(), Shown::truncated("teams"), |t| {
         t.headers(["ID", "NAME", "PERMISSION", "UNITS", "ALL REPOS", "DESCRIPTION"]);
         for team in &teams {
-            t.name_row([
-                team.id.to_string(),
-                team.name.clone(),
-                team.permission.as_str().to_owned(),
-                unit_names(team),
-                support::render::yes_no(team.includes_all_repositories, YesNo::YesBlank).to_owned(),
-                team.description.clone(),
+            t.row([
+                Cell::name(team.id.to_string()),
+                Cell::name(team.name.clone()),
+                Cell::name(team.permission.as_str()),
+                Cell::name(unit_names(team)),
+                Cell::name(support::render::yes_no(
+                    team.includes_all_repositories,
+                    YesNo::YesBlank,
+                )),
+                Cell::prose(team.description.clone()),
             ]);
         }
     })

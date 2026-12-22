@@ -292,7 +292,7 @@ fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
         support::to_value(&org)?,
         vec![
             ("name".to_owned(), Cell::name(org.username.to_string())),
-            ("full name".to_owned(), Cell::name(org.full_name.to_string())),
+            ("full name".to_owned(), Cell::prose(org.full_name.to_string())),
             ("description".to_owned(), Cell::prose(org.description.to_string())),
             ("visibility".to_owned(), Cell::name(org.visibility.to_string())),
             ("website".to_owned(), Cell::name(org.website.to_string())),

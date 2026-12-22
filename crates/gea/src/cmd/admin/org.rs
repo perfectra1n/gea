@@ -95,7 +95,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
                 for o in &orgs {
                     table.row([
                         Cell::name(name_of(o)),
-                        Cell::name(o.full_name.clone()),
+                        Cell::prose(o.full_name.clone()),
                         Cell::name(o.visibility.to_string()),
                         Cell::prose(o.description.clone()),
                     ]);
@@ -135,7 +135,7 @@ fn name_of(o: &Organization) -> String {
 fn detail(table: &mut Table, o: &Organization) {
     table.row([Cell::name("name".to_owned()), Cell::name(name_of(o))]);
     table.row([Cell::name("id".to_owned()), Cell::name(o.id.to_string())]);
-    table.row([Cell::name("full_name".to_owned()), Cell::name(o.full_name.clone())]);
+    table.row([Cell::name("full_name".to_owned()), Cell::prose(o.full_name.clone())]);
     table.row([Cell::name("visibility".to_owned()), Cell::name(o.visibility.to_string())]);
     if !o.description.is_empty() {
         table.row([Cell::name("description"), Cell::prose(o.description.clone())]);

@@ -34,7 +34,7 @@ use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 const OP_LIST: &str = "repoListKeys";
@@ -146,7 +146,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     "added {} deploy key {} ({})",
                     defang_line(access(&key)),
                     key.id,
-                    defang_line(&key.title)
+                    defang_prose_line(&key.title)
                 ));
                 emit.one(&key, |t| detail(t, &key))
             }

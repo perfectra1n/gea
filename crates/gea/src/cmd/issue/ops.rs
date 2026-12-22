@@ -30,7 +30,7 @@ use crate::cmd::conversation;
 use crate::cmd::support::render::Blank;
 use crate::global::GlobalOpts;
 use crate::output::table::Cell;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -693,7 +693,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
 /// `issue view`'s human form, with the comments when `-c` asked for them.
 fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comment]>) -> String {
     let mut text = String::new();
-    text.push_str(&format!("{} #{}\n", defang_line(&issue.title), issue.number));
+    text.push_str(&format!("{} #{}\n", defang_prose_line(&issue.title), issue.number));
     // Assembled as facts and joined, so a server that omits `created_at` yields
     // "open • opened by alice • 1 comment" rather than "opened —".
     let mut facts = Vec::from([issue.state.to_string()]);
@@ -715,7 +715,7 @@ fn view_text(term: &crate::output::Term, issue: &Issue, comments: Option<&[Comme
         text.push_str(&format!("Labels: {}\n", labels.join(", ")));
     }
     if let Some(m) = &issue.milestone {
-        text.push_str(&format!("Milestone: {}\n", defang_line(&m.title)));
+        text.push_str(&format!("Milestone: {}\n", defang_prose_line(&m.title)));
     }
     if !issue.assignees.is_empty() {
         let who: Vec<String> = issue.assignees.iter().map(|u| defang_line(&u.login)).collect();
@@ -842,13 +842,13 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     )
     .await?;
     plan.confirm(a.yes, |issue| {
-        format!("Delete issue #{} ({}) from {slug}", issue.number, defang_line(&issue.title))
+        format!("Delete issue #{} ({}) from {slug}", issue.number, defang_prose_line(&issue.title))
     })?;
     let emit = &mut cx.emit;
     plan.run(async |issue| {
         api.issue().delete(&slug.owner, &slug.name, issue.number.get()).await?;
         emit.one_text(&issue, |_| {
-            format!("Deleted issue #{} ({})\n", issue.number, defang_line(&issue.title))
+            format!("Deleted issue #{} ({})\n", issue.number, defang_prose_line(&issue.title))
         })
     })
     .await
@@ -1222,7 +1222,7 @@ fn issue_line(issue: &Issue, verb: &str) -> String {
     format!(
         "{verb} issue #{} ({})\n{}\n",
         issue.number,
-        defang_line(&issue.title),
+        defang_prose_line(&issue.title),
         defang_line(&issue.html_url)
     )
 }

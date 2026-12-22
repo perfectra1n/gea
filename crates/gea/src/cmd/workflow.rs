@@ -59,7 +59,7 @@ use crate::cmd::support::{Interval, Tick, Ticker, Timeout};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 /// Where Gitea looks for workflow files, in the order it prefers them.
@@ -639,7 +639,7 @@ const INPUT_FLAG: support::interact::Needed<'static> =
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
         // `prompt_inputs` asks only for inputs with no default, so there is none to pre-fill.
-        let help = Some(defang_line(&input.description)).filter(|d| !d.is_empty());
+        let help = Some(defang_prose_line(&input.description)).filter(|d| !d.is_empty());
         let name = defang_line(&input.name);
         support::interact::ask_with_help(INPUT_FLAG, &name, None, help.as_deref())
     }

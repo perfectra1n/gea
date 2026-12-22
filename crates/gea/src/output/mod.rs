@@ -1019,8 +1019,9 @@ mod tests {
                                 && !SAFE.iter().any(|s| arg.contains(s))
                         });
                         // A whole call defanged where it is used: `defang_line(&format!(..))`.
-                        let wrapped = code[..at].trim_end().ends_with("defang_line(&")
-                            || code[..at].trim_end().ends_with("defang_block(&");
+                        let wrapped = ["defang_line(&", "defang_prose_line(&", "defang_block(&"]
+                            .iter()
+                            .any(|f| code[..at].trim_end().ends_with(f));
                         if !names_field || wrapped {
                             continue;
                         }
@@ -1044,6 +1045,127 @@ mod tests {
              `// raw on purpose: <why>`:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// Bug this prevents: an issue title, a description, a commit subject or a user's display
+    /// name shown through the name filter, which escapes every zero-width joiner, so `👨‍👩‍👧`
+    /// in a title came out as `👨\u{200d}👩\u{200d}👧`. Prose is shown with `defang_prose_line`
+    /// (or `Cell::prose`, `fact_prose`), which keeps a joiner where it joins. A repository's
+    /// `full_name` is `owner/name`, a name, so it is held to the name filter. Mark a line that
+    /// means it `// name on purpose: <why>`.
+    #[test]
+    fn prose_is_not_shown_through_the_name_filter() {
+        const PROSE: &[&str] = &["title", "body", "description", "message", "subject", "full_name"];
+        const SINKS: &[&str] = &["defang_line(", "Cell::name(", "fact_name(", "name_row("];
+        // The receivers whose `full_name` is a repository's `owner/name`.
+        const REPOS: &[&str] = &["repo", "r", "fork", "parent", "source", "updated"];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                let mut code_lines = Vec::new();
+                for (n, line) in lines.iter().enumerate() {
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    code_lines.push(strip_comment(line));
+                }
+                let code = code_lines.join("\n");
+                for sink in SINKS {
+                    for (at, _) in code.match_indices(sink) {
+                        if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                            continue;
+                        }
+                        let call = call_text(&code[at..], sink.len());
+                        if !reads_prose(call, PROSE, REPOS) {
+                            continue;
+                        }
+                        let line = code[..at].matches('\n').count();
+                        let marked = |n: usize| {
+                            lines.get(n).is_some_and(|l| l.contains("// name on purpose:"))
+                        };
+                        if marked(line) || (line > 0 && marked(line - 1)) {
+                            continue;
+                        }
+                        offenders.push(format!("{rel}:{}: {}", line + 1, lines[line].trim()));
+                    }
+                }
+            }
+        }
+        offenders.sort();
+        offenders.dedup();
+        assert!(
+            offenders.is_empty(),
+            "show prose with defang_prose_line, Cell::prose or fact_prose, or mark the line \
+             `// name on purpose: <why>`:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Whether `call` reads one of the `prose` fields (`x.title`), a local named after one
+    /// (`title`, or `{title}` in a format string), or a `full_name` of a receiver not in `repos`.
+    fn reads_prose(call: &str, prose: &[&str], repos: &[&str]) -> bool {
+        // String literals blanked, so a label such as `"title"` is not a read, but their inline
+        // captures (`{subject}`) kept.
+        let mut bare = String::new();
+        let mut captures = String::new();
+        let (mut in_str, mut escaped) = (false, false);
+        for c in call.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if in_str => escaped = true,
+                '"' => in_str = !in_str,
+                _ if in_str => captures.push(c),
+                _ => bare.push(c),
+            }
+        }
+        prose.iter().any(|f| {
+            let field = if *f == "full_name" {
+                bare.match_indices(".full_name").any(|(at, _)| {
+                    let head = &bare[..at];
+                    let from = head
+                        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .map_or(0, |i| i + 1);
+                    names(&bare[from..], "full_name") && !repos.contains(&&head[from..])
+                })
+            } else {
+                names(&bare, f)
+            };
+            field
+                || mentions(&bare, f)
+                || captures.contains(&format!("{{{f}}}"))
+                || captures.contains(&format!("{{{f}:"))
+        })
+    }
+
+    #[test]
+    fn the_prose_scan_reads_fields_locals_and_captures() {
+        let prose = &["title", "subject", "full_name"];
+        let repos = &["repo"];
+        assert!(reads_prose("defang_line(&issue.title)", prose, repos));
+        assert!(reads_prose("defang_line(title)", prose, repos));
+        assert!(reads_prose(r#"defang_line(&format!("{short} {subject}"))"#, prose, repos));
+        assert!(reads_prose("Cell::name(u.full_name.clone())", prose, repos));
+        assert!(!reads_prose("Cell::name(repo.full_name.clone())", prose, repos));
+        assert!(!reads_prose(r#"Cell::name("title")"#, prose, repos));
+        assert!(!reads_prose("defang_line(&pr.title_len)", prose, repos));
     }
 
     /// `line` without its `//` comment, ignoring a `//` inside a string literal.

@@ -27,7 +27,7 @@ use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -259,7 +259,7 @@ impl Selectable for Row<'_> {
         if about.is_empty() {
             defang_line(&self.repo.full_name)
         } else {
-            format!("{}  {}", defang_line(&self.repo.full_name), defang_line(about))
+            format!("{}  {}", defang_line(&self.repo.full_name), defang_prose_line(about))
         }
     }
 
@@ -420,6 +420,20 @@ mod tests {
             let label = Row { repo: &repo, mine: false }.label();
             crate::cmd::support::testing::assert_inert(&label);
         }
+    }
+
+    /// Bug this prevents: a description in a `--select` label shown through the name filter,
+    /// so an emoji joined with a zero-width joiner came out escaped. A description is prose.
+    #[test]
+    fn a_select_label_keeps_a_joined_emoji() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let repo = Repository {
+            full_name: "o/r".to_owned(),
+            description: format!("for the {family}"),
+            ..Repository::default()
+        };
+        let label = Row { repo: &repo, mine: false }.label();
+        assert!(label.contains(family), "{label:?}");
     }
 
     fn args(words: &[&str]) -> Args {

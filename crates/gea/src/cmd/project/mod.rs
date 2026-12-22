@@ -30,7 +30,7 @@ use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, usage};
 use crate::global::GlobalOpts;
 use crate::output::project::{FieldKind, FieldSpec};
-use crate::output::table::defang_line;
+use crate::output::table::defang_prose_line;
 use crate::runtime::Runtime;
 use ops::{By, Scope};
 
@@ -523,10 +523,14 @@ fn write_board(emit: &mut Emit, board: &Board) -> Result<()> {
         let n = board.columns.len();
         table.banner(match board.card_type {
             Some(card_type) => {
-                format!("{} — {n} columns, {} cards", defang_line(&board.title), card_type.words())
+                format!(
+                    "{} — {n} columns, {} cards",
+                    defang_prose_line(&board.title),
+                    card_type.words()
+                )
             }
             // An older server says nothing of the card type: nothing is better than "unknown".
-            None => format!("{} — {n} columns", defang_line(&board.title)),
+            None => format!("{} — {n} columns", defang_prose_line(&board.title)),
         });
     })
 }

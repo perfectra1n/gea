@@ -792,7 +792,7 @@ async fn new_commits(api: &Api, slug: &RepoSlug, from: &str, to: &str) -> Vec<St
             let subject =
                 c.commit.as_ref().and_then(|r| r.message.lines().next()).unwrap_or_default();
             let short: String = c.sha.chars().take(7).collect();
-            crate::output::table::defang_line(&format!("{short} {subject}"))
+            crate::output::table::defang_prose_line(&format!("{short} {subject}"))
         })
         .collect()
 }

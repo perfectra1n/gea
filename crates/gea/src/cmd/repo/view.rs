@@ -17,7 +17,7 @@ use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
-use crate::output::table::{Table, defang_block, defang_line};
+use crate::output::table::{Table, defang_block, defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -160,7 +160,7 @@ pub(crate) fn render(repo: &Repository, readme: Option<&str>, term: &Term) -> St
     }
     out.push('\n');
     if !repo.description.is_empty() {
-        out.push_str(&defang_line(&repo.description));
+        out.push_str(&defang_prose_line(&repo.description));
         out.push('\n');
     }
 

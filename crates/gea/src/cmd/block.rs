@@ -145,7 +145,7 @@ async fn list(api: &Api, org: Option<&str>, globals: &GlobalOpts, emit: &mut Emi
     emit.list(&blocked, shown, |table| {
         table.headers(["USER", "NAME"]);
         for u in &blocked {
-            table.row([Cell::name(u.login.clone()), Cell::name(u.full_name.clone())]);
+            table.row([Cell::name(u.login.clone()), Cell::prose(u.full_name.clone())]);
         }
     })
 }

@@ -43,7 +43,7 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::color::{paint, style_by_name};
 use crate::output::table::Cell;
-use crate::output::table::{defang_block, defang_line};
+use crate::output::table::{defang_block, defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 /// Gitea's default work-in-progress title prefixes.
@@ -484,7 +484,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     let dim = style_by_name("gray").unwrap_or_default();
     let mut out = String::new();
 
-    out.push_str(&paint(term, bold, &defang_line(&pr.title)));
+    out.push_str(&paint(term, bold, &defang_prose_line(&pr.title)));
     out.push_str(&paint(term, dim, &format!(" #{}", pr.number)));
     out.push('\n');
 

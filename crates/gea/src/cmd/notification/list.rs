@@ -36,6 +36,7 @@ pub(super) fn row(n: &NotificationThread) -> [Cell; 6] {
         Cell::name(n.id.to_string()),
         Cell::name(ThreadState::from(n).to_string()),
         Cell::name(n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default()),
+        // name on purpose: the subject's type, an identifier
         Cell::name(n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default()),
         Cell::prose(n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default()),
         Cell::name(support::render::ago(n.updated_at.as_ref(), Blank::Empty)),

@@ -44,7 +44,7 @@ use crate::cmd::support;
 use crate::cmd::support::render::{Blank, YesNo};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -316,7 +316,7 @@ async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
         support::to_value(&user)?,
         vec![
             ("login".to_owned(), Cell::name(user.login.clone())),
-            ("name".to_owned(), Cell::name(user.full_name.clone())),
+            ("name".to_owned(), Cell::prose(user.full_name.clone())),
             ("id".to_owned(), Cell::name(user.id.to_string())),
             ("email".to_owned(), Cell::name(user.email.clone())),
             ("bio".to_owned(), Cell::prose(user.description.clone())),
@@ -360,7 +360,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
         for u in &users {
             t.row([
                 Cell::name(u.login.clone()),
-                Cell::name(u.full_name.clone()),
+                Cell::prose(u.full_name.clone()),
                 Cell::name(u.email.clone()),
                 Cell::name(support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned()),
                 Cell::name(support::render::ago(u.created.as_ref(), Blank::Empty)),
@@ -416,7 +416,7 @@ async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) ->
     let created = api.user().current_post_key(&key).await?;
     support::note(
         rt.term(),
-        &format!("added SSH key {} ({})", created.id, defang_line(&created.title)),
+        &format!("added SSH key {} ({})", created.id, defang_prose_line(&created.title)),
     );
     emit.detail(
         support::to_value(&created)?,

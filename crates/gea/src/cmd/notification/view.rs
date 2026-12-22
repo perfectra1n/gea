@@ -14,8 +14,9 @@ use crate::cmd::support;
 use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{Emit, Interact, WebUrl};
 use crate::output::Term;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
+use gitea_model::NotificationSubject;
 
 /// How a missing thread is named in the error.
 const THREAD: Resource = Resource::Other("notification thread");
@@ -119,11 +120,12 @@ async fn latest_comment(
 /// lays out what it was given.
 fn view_text(thread: &NotificationThread, comment: Option<&Comment>, term: &Term) -> String {
     let subject = thread.subject.as_ref();
-    // Every value the server sent, defanged as it is read.
-    let field =
-        |f: fn(&gitea_model::NotificationSubject) -> &str| defang_line(subject.map_or("", f));
-    // raw on purpose: `field` defangs every value it reads
-    let mut text = format!("{}\n", field(|s| &s.title));
+    // Every identifier the server sent (the type, the state, the URL), defanged as it is read.
+    // name on purpose: `field` reads the subject's type, state and URL, never its title
+    let field = |f: fn(&NotificationSubject) -> &str| defang_line(subject.map_or("", f));
+    // The title is prose, so a joiner that joins (an emoji sequence) stays.
+    let title = defang_prose_line(subject.map_or("", |s| s.title.as_str()));
+    let mut text = format!("{title}\n");
     let repository = thread.repository.as_ref().map_or("", |r| r.full_name.as_str());
     let rows = [
         ("Repository", defang_line(repository)),

@@ -13,7 +13,7 @@ use crate::args::PrSelector;
 use crate::cmd::conversation::{self, Pinning};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -90,7 +90,7 @@ fn said(verb: &str, pr: &PullRequest) -> String {
     format!(
         "{verb} pull request #{} ({})\n{}\n",
         pr.number,
-        defang_line(&pr.title),
+        defang_prose_line(&pr.title),
         defang_line(&pr.html_url)
     )
 }
@@ -100,7 +100,7 @@ fn moved(pr: &PullRequest, position: i64) -> String {
     format!(
         "Moved pull request #{} ({}) to position {position}\n{}\n",
         pr.number,
-        defang_line(&pr.title),
+        defang_prose_line(&pr.title),
         defang_line(&pr.html_url)
     )
 }
@@ -110,7 +110,7 @@ fn state(pr: &PullRequest, is: &str) -> String {
     format!(
         "Pull request #{} ({}) {is}\n{}\n",
         pr.number,
-        defang_line(&pr.title),
+        defang_prose_line(&pr.title),
         defang_line(&pr.html_url)
     )
 }

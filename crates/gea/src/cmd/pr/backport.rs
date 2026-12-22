@@ -45,7 +45,7 @@ use crate::cmd::support::interact::Action;
 use crate::cmd::support::resolve::IdFallback;
 use crate::cmd::support::{self, Emit, usage};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::{defang_line, defang_prose_line};
 use crate::runtime::Runtime;
 
 /// `branch.<name>.<key>`: the pull request a backport branch is for, and where it goes.
@@ -342,7 +342,7 @@ fn kept_conflict(
     Error::new(ErrorKind::StateConflict {
         resource: Some(format!("backport of #{n}")),
         state: Some("stopped at a conflict".to_owned()),
-        server_message: defang_line(&message),
+        server_message: defang_prose_line(&message),
     })
 }
 
