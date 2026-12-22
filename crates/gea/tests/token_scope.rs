@@ -338,3 +338,96 @@ fn the_root_instances_token_never_reaches_one_saved_below_it() {
     assert!(!out.status.success());
     assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
 }
+
+/// Two saved instances, each a recorder; `a` is active. Returns the config dir and both.
+fn two_instances() -> (tempfile::TempDir, (String, Heads), (String, Heads)) {
+    let a = recording_host();
+    let b = recording_host();
+    let dir = tmp();
+    let name = |base: &str| base.trim_start_matches("http://").to_owned();
+    write_hosts(
+        dir.path(),
+        Some(&name(&a.0)),
+        &[host_entry(&name(&a.0), &a.0, "a-token"), host_entry(&name(&b.0), &b.0, "b-token")],
+    );
+    (dir, a, b)
+}
+
+/// Whether any request in `heads` changed something.
+fn wrote(heads: &[String]) -> bool {
+    heads.iter().any(|h| !h.starts_with("GET "))
+}
+
+/// `dir/clone`, a git repository whose `origin` is `remote`.
+fn checkout(dir: &std::path::Path, remote: &str) -> std::path::PathBuf {
+    let clone = dir.join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", remote]] {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+    clone
+}
+
+/// Bug this prevents: two sources that name different instances or repositories, one of them
+/// silently winning. `--host A` with `$GEA_REPO` or a checkout naming B acted on B's
+/// `owner/name` on A; a run URL for `x/y` acted on the checkout's repository. Such a conflict is
+/// refused, naming both.
+#[test]
+fn conflicting_host_or_repository_sources_are_refused() {
+    let (dir, (a, a_seen), (b, b_seen)) = two_instances();
+    let a_name = a.trim_start_matches("http://");
+    let b_name = b.trim_start_matches("http://");
+
+    // --host A with $GEA_REPO on B.
+    for repo in [format!("{b}/o/r"), format!("{b_name}/o/r")] {
+        let out = cmd(dir.path())
+            .env("GEA_REPO", &repo)
+            .args(["api", "repos/{owner}/{repo}", "--no-retry", "--host", a_name])
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("must agree"), "{repo}: {said}");
+        assert!(heads(&a_seen).is_empty() && heads(&b_seen).is_empty(), "{repo}");
+    }
+
+    // --host A inside a checkout of B.
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{b}/c/d.git"));
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["run", "delete", "--yes", "5", "--host", a_name])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("must agree"), "{said}");
+    assert!(!wrote(&heads(&a_seen)) && !wrote(&heads(&b_seen)));
+
+    // A run URL for x/y, inside a checkout of c/d on the same instance.
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{a}/c/d.git"));
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["run", "delete", "--yes", &format!("{a}/x/y/actions/runs/5")])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("must agree"), "{said}");
+    assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
+
+    // A pull request URL of x/y with -R naming c/d.
+    let out = cmd(dir.path())
+        .args(["pr", "close", &format!("{a}/x/y/pulls/5"), "-R", "c/d", "--host", a_name])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("must agree"), "{said}");
+    assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
+}

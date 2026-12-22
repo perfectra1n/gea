@@ -42,7 +42,7 @@ pub(super) async fn rerun_run(
     let slug = &here.slug;
     let run = resolve_run(api, here, given, Fallback::Never).await?;
     // `--failed` is explicit, so it outranks a job URL; `--job` cannot be combined with it.
-    let job = if !args.failed && (args.job.is_some() || given.url_job(&here.host)?.is_some()) {
+    let job = if !args.failed && (args.job.is_some() || given.url_job(here)?.is_some()) {
         let jobs = fetch_jobs(api, slug, run.id).await?;
         chosen_job(here, &jobs, given, args.job.as_ref())?
     } else {
@@ -70,7 +70,7 @@ pub(super) fn chosen_job(
     if let Some(j) = job {
         return resolve_job(jobs, j).map(|j| Some(j.id));
     }
-    run.url_job(&here.host)?.map(|id| resolve_job(jobs, &JobRef::Id(id)).map(|j| j.id)).transpose()
+    run.url_job(here)?.map(|id| resolve_job(jobs, &JobRef::Id(id)).map(|j| j.id)).transpose()
 }
 
 /// Which part of a finished run to run again — the three routes Gitea has for it.

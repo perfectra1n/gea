@@ -41,7 +41,7 @@
 pub mod git;
 pub mod remote_url;
 
-use crate::config::{Env, HostKey, Hosts};
+use crate::config::{Env, HostKey, HostPart, Hosts};
 use crate::error::{Attempt, Error, ErrorKind, RemoteCandidate, Result, usage};
 use crate::types::{RepoRef, RepoSlug};
 
@@ -306,7 +306,7 @@ pub fn resolve_repo(
             .parse()
             .map_err(|e| usage(format!("${} is not a repository: {e}", found.name)))?;
         let host = match &r.host {
-            Some(h) => hosts.lookup(h)?,
+            Some(h) => agreeing(hosts, h, &format!("${}", found.name), &host_pref)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
         return finish(
@@ -366,7 +366,7 @@ pub fn resolve_repo(
                             hosts,
                             // `--host` still wins: one `Client` speaks to one host, and that
                             // host is whatever the user named explicitly.
-                            explicit_or(hosts, &host_pref, host)?,
+                            explicit_or(hosts, &host_pref, host, &remote.name)?,
                             login_pref.as_deref(),
                             slug,
                             RepoSource::GitConfig {
@@ -404,7 +404,7 @@ pub fn resolve_repo(
             ))
         })?;
         let host = match &r.host {
-            Some(h) => hosts.lookup(h)?,
+            Some(h) => agreeing(hosts, h, &format!("git config {key}"), &host_pref)?,
             None => host_from_pref(hosts, &host_pref, git, env)?,
         };
         return finish(
@@ -483,7 +483,7 @@ pub fn resolve_repo(
     let (score, remote, host, slug) = at_top[0];
     finish(
         hosts,
-        explicit_or(hosts, &host_pref, host)?,
+        explicit_or(hosts, &host_pref, host, &remote.name)?,
         login_pref.as_deref(),
         slug.clone(),
         RepoSource::Remote { remote: remote.name.clone(), score: *score },
@@ -505,21 +505,60 @@ fn remote_host_unknown(hosts: &Hosts, remote: &str, url: &RemoteUrl) -> Error {
     })
 }
 
-/// An explicit `--host`/env preference if there is one, otherwise the host a remote's URL named.
+/// The host a remote's URL named, which an explicit `--host`/env preference must agree with.
 ///
-/// Without this, `gea pr list --host other.example` inside a clone of `code.example/them/proj`
-/// would leave [`RepoContext::host`] saying `code.example` while the client talked to
-/// `other.example` — the two disagreeing about the same command is the whole defect this module
-/// exists to prevent, and a field that is right only sometimes is worse than no field at all.
+/// The repository is the remote's, on the instance the remote is on. Reading its `owner/name` on
+/// another instance `--host` named would act on whatever repository has that name there, and
+/// leaving [`RepoContext::host`] at the remote's while the client talked to `--host`'s is the
+/// disagreement this module exists to prevent: so the two must name one instance, or the
+/// command is refused, naming both.
 fn explicit_or(
     hosts: &Hosts,
     pref: &Option<(String, String)>,
     matched: &HostKey,
+    remote: &str,
 ) -> Result<HostKey> {
+    // Matched from a remote, which names the instance: refused when it is saved twice.
+    let seen = hosts.lookup_seen(matched.as_str())?;
     match pref {
-        Some((h, _)) => hosts.lookup(h),
-        // Matched from a remote, which names the instance: refused when it is saved twice.
-        None => hosts.lookup_seen(matched.as_str()),
+        Some((h, label)) => {
+            let named = hosts.lookup(h)?;
+            if named == seen || named.same_host(seen.as_str(), HostPart::Site) {
+                return Ok(named);
+            }
+            Err(usage(format!(
+                "this checkout's remote {remote} is a repository on {seen}, but {label} says \
+                 {named}; they must agree. Pass -R owner/name for a repository on {named}, or \
+                 drop {label}"
+            )))
+        }
+        None => Ok(seen),
+    }
+}
+
+/// The saved host `named`, a host a repository value names (`$GEA_REPO`, a git config default),
+/// which an explicit `--host`/env preference must agree with: one names the instance and the
+/// other the repository, and reading the repository's `owner/name` on the other instance would
+/// act on whatever repository has that name there. `what` names the value, for the refusal.
+fn agreeing(
+    hosts: &Hosts,
+    named: &str,
+    what: &str,
+    pref: &Option<(String, String)>,
+) -> Result<HostKey> {
+    let theirs = hosts.lookup(named)?;
+    match pref {
+        Some((h, label)) => {
+            let ours = hosts.lookup(h)?;
+            if ours == theirs || ours.same_host(theirs.as_str(), HostPart::Site) {
+                return Ok(ours);
+            }
+            Err(usage(format!(
+                "{what} names a repository on {theirs}, but {label} says {ours}; they must \
+                 agree, so drop one of them"
+            )))
+        }
+        None => Ok(theirs),
     }
 }
 
@@ -993,40 +1032,46 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: `--host` moving the client while [`RepoContext::host`] kept saying what
-    /// the remote said, so the two disagreed about one command. The field is what callers trust to
-    /// answer "which server is this about?", and a field that is right only sometimes is worse
-    /// than no field at all.
+    /// Bug this prevents: `--host A` inside a checkout of a repository on B, or with
+    /// `$GEA_REPO` or a `gea repo set-default` naming one on B, acting on B's `owner/name` on A,
+    /// where it is whatever repository has that name. The host and the repository must name one
+    /// instance, or the command is refused, naming both; naming it agreeing still works.
     #[test]
-    fn an_explicit_host_also_moves_the_host_the_remote_would_have_chosen() {
+    fn an_explicit_host_and_a_repository_on_another_instance_are_refused() {
         let hosts = hosts_with(&["code.example", "other.example"]);
-        // No -R at all: the repository comes from the remote, so only `explicit_or` can be
-        // keeping the host and the client in agreement here.
+        let other = || ResolveOptions { host: Some("other.example"), ..Default::default() };
+        let refused = |r: Result<RepoContext>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(e.contains("code.example") && e.contains("other.example"), "{what}: {e}");
+            assert!(e.contains("must agree"), "{what}: {e}");
+        };
+        // The remote, by scoring and through `set-default`'s `base`.
         let git = FakeGit::repo().with_remote("origin", "https://code.example/them/proj.git");
-
-        let ctx = resolve(
-            &git,
-            &hosts,
-            &MapEnv::new(),
-            ResolveOptions { host: Some("other.example"), ..Default::default() },
-        )
-        .unwrap();
-        assert_eq!(ctx.host.as_str(), "other.example", "--host must move RepoContext::host too");
-        assert_eq!(ctx.slug.to_string(), "them/proj");
-
-        // The same through `gea repo set-default`'s `base` override, which reads the URL itself.
-        let git = FakeGit::repo()
+        refused(resolve(&git, &hosts, &MapEnv::new(), other()), "remote");
+        let based = FakeGit::repo()
             .with_remote("origin", "https://code.example/them/proj.git")
             .with_config(&resolved_key("origin"), RESOLVED_BASE);
-        let ctx = resolve(
-            &git,
-            &hosts,
-            &MapEnv::new(),
-            ResolveOptions { host: Some("other.example"), ..Default::default() },
-        )
-        .unwrap();
+        refused(resolve(&based, &hosts, &MapEnv::new(), other()), "base");
+        // A repository named with its host, in the environment or in git config.
+        let none = FakeGit::not_a_repo();
+        let env = MapEnv::new().with("GEA_REPO", "code.example/them/proj");
+        refused(resolve(&none, &hosts, &env, other()), "$GEA_REPO");
+        let env = MapEnv::new()
+            .with("GEA_HOST", "other.example")
+            .with("GITEA_REPO", "https://code.example/them/proj");
+        refused(resolve(&none, &hosts, &env, ResolveOptions::default()), "$GEA_HOST");
+        let set = FakeGit::repo()
+            .with_remote("origin", "https://code.example/me/proj.git")
+            .with_config(&resolved_key("origin"), "code.example/them/proj");
+        refused(resolve(&set, &hosts, &MapEnv::new(), other()), "set-default");
+
+        // Agreeing, or with the repository named without a host, they are one instance.
+        let here = || ResolveOptions { host: Some("code.example"), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), here()).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("code.example", "them/proj".into()));
+        let env = MapEnv::new().with("GEA_REPO", "them/proj");
+        let ctx = resolve(&none, &hosts, &env, other()).unwrap();
         assert_eq!(ctx.host.as_str(), "other.example");
-        assert_eq!(ctx.slug.to_string(), "them/proj");
     }
 
     /// A remote this configuration knows nothing about must not become an error on a path that
