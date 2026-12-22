@@ -200,7 +200,7 @@ pub(crate) async fn resolve_target(
 /// credentials (kept only masked, so a command naming it would not run) and a query; neither has
 /// any place in a command meant to be pasted.
 fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> String {
-    let base = redact::without_credentials(web_base);
+    let base = redact::without_sensitive_params(web_base);
     format!("{}/{}/{}/pulls/{index}", base.trim_end_matches('/'), slug.owner, slug.name)
 }
 

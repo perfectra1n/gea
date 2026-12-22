@@ -235,11 +235,12 @@ fn carries_credential_query(address: &str) -> bool {
     })
 }
 
-/// Printed with [`redact::without_credentials`], which reads the address as the parser does: an
-/// accepted address has none to leave out, so it prints whole, its host included.
+/// Printed with [`redact::without_credential_params`], the one pasteable printer with the narrow
+/// rule: an accepted address has no credential to leave out, so it prints whole, its host and
+/// every parameter included.
 impl fmt::Display for CloneUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&redact::without_credentials(&self.0))
+        f.write_str(&redact::without_credential_params(&self.0))
     }
 }
 

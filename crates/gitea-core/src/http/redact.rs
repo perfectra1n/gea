@@ -495,18 +495,28 @@ pub fn typed(value: &str) -> String {
     format!("{lead}{}{trail}", url(core))
 }
 
-/// A URL with its credentials left out rather than masked, for a command meant to be pasted:
-/// no userinfo, and no query or fragment pair named for a credential
-/// ([`is_credential_query_name`]), the narrow rule an address is refused by. Every other pair is
-/// printed as typed: an address gea accepts prints whole. Masking, for display, stays broad. A
-/// hint that printed [`MASK`] into a command would hand the reader one that cannot run.
+/// A URL with every secret left out rather than masked, for a command meant to be pasted: no
+/// userinfo, and no query or fragment pair the masking would mask ([`is_sensitive_query`]). The
+/// rule for every pasteable output but one: a hint, a follow-up command, a completion. A hint
+/// that printed [`MASK`] into a command would hand the reader one that cannot run.
 ///
 /// The userinfo is left out only when [`TypedUrl`](crate::types::TypedUrl) reads the value as
 /// having one, so a command never names another host than the value did: the `@` of
-/// `https://h/o/r/src/branch/a@b` is in a path, and the value keeps its host `h`. Each query pair
-/// named for a credential is left out. A value `TypedUrl` refuses is [`url()`]'s, masks
-/// and all: no reading of it can say which host it names.
-pub fn without_credentials(u: &str) -> String {
+/// `https://h/o/r/src/branch/a@b` is in a path, and the value keeps its host `h`. A value
+/// `TypedUrl` refuses is [`url()`]'s, masks and all: no reading of it can say which host it names.
+pub fn without_sensitive_params(u: &str) -> String {
+    without_params(u, is_sensitive_query)
+}
+
+/// [`without_sensitive_params`], leaving out only the pairs named for a credential
+/// ([`is_credential_query_name`]), the narrow rule an import address is refused by: for printing
+/// an address gea accepted (`CloneUrl`), which then prints whole. Nothing else pasteable uses it.
+pub fn without_credential_params(u: &str) -> String {
+    without_params(u, is_credential_query_name)
+}
+
+/// The two printers above: no userinfo, and no query or fragment pair whose name `drops`.
+fn without_params(u: &str, drops: fn(&str) -> bool) -> String {
     let u = u.trim();
     let Ok(typed) = crate::types::TypedUrl::parse(u) else {
         return url(u).into_owned();
@@ -531,29 +541,29 @@ pub fn without_credentials(u: &str) -> String {
         Some((q, f)) => (q, Some(f)),
         None => (rest, None),
     };
-    let query = without_credential_pairs(query.strip_prefix('?').unwrap_or(query));
+    let query = without_pairs(query.strip_prefix('?').unwrap_or(query), drops);
     if !query.is_empty() {
         out.push('?');
         out.push_str(&query);
     }
-    if let Some(fragment) = fragment.map(without_credential_pairs).filter(|f| !f.is_empty()) {
+    if let Some(fragment) = fragment.map(|f| without_pairs(f, drops)).filter(|f| !f.is_empty()) {
         out.push('#');
         out.push_str(&fragment);
     }
     out
 }
 
-/// A query or a fragment without the pairs that name a credential
-/// ([`is_credential_query_name`]), every other pair kept as typed. Pairs are split on `&` and on
-/// any further `?`, as the masking splits them; a credential's value runs to the next `&`, as a
-/// server reads it, so `token=Ab12?Cd34` goes whole.
-fn without_credential_pairs(pairs: &str) -> String {
+/// A query or a fragment without the pairs whose name `drops` reads as a secret, every other pair
+/// kept as typed. Pairs are split on `&` and on any further `?`, as the masking splits them; a
+/// dropped pair's value runs to the next `&`, as a server reads it, so `token=Ab12?Cd34` goes
+/// whole.
+fn without_pairs(pairs: &str, drops: fn(&str) -> bool) -> String {
     let mut kept = Vec::new();
     for piece in pairs.split('&') {
         let mut subs = Vec::new();
         for sub in piece.split('?') {
             let name = sub.split_once('=').map_or(sub, |(name, _)| name);
-            if is_credential_query_name(&percent_decoded(name)) {
+            if drops(&percent_decoded(name)) {
                 break;
             }
             subs.push(sub);
@@ -758,7 +768,7 @@ mod tests {
         ] {
             assert_eq!(url(value), kept, "{value}");
             assert_eq!(typed(value), kept, "{value}");
-            assert!(!without_credentials(value).contains("Qz8Vt4"), "{value}");
+            assert!(!without_sensitive_params(value).contains("Qz8Vt4"), "{value}");
         }
     }
 
@@ -815,10 +825,10 @@ mod tests {
             ("https://h/o/r?a=1?token=Qz8Vt4#f", "https://h/o/r?a=1#f"),
             ("https://h/o/r?next=a@b&token=Qz8Vt4", "https://h/o/r?next=a@b"),
         ] {
-            assert_eq!(without_credentials(value), kept, "{value}");
+            assert_eq!(without_sensitive_params(value), kept, "{value}");
         }
         // Read as no URL at all, a value keeps its masks rather than lose a host.
-        assert_eq!(without_credentials("https://u:S3cr?tZq9@h/o"), "https://<redacted>@h/o");
+        assert_eq!(without_sensitive_params("https://u:S3cr?tZq9@h/o"), "https://<redacted>@h/o");
     }
 
     /// Bug this prevents: an accepted address printed short of a parameter that merely sounds like
@@ -828,10 +838,33 @@ mod tests {
     #[test]
     fn leaving_out_credentials_drops_only_credential_parameters() {
         assert_eq!(
-            without_credentials("https://h/o/r?tokenizer=x&token=Qz8Vt4&page=2"),
+            without_credential_params("https://h/o/r?tokenizer=x&token=Qz8Vt4&page=2"),
             "https://h/o/r?tokenizer=x&page=2"
         );
         assert_eq!(url("https://h/o/r?tokenizer=x"), "https://h/o/r?tokenizer=<redacted>");
+    }
+
+    /// Bug this prevents: a pasteable command printing a secret under a name that is not an exact
+    /// credential name (`?new_password=`), because every pasteable output shared the narrow rule
+    /// meant for an accepted import address. Two printers, by the rule each applies: an accepted
+    /// address prints whole but for credential names; everything else pasteable leaves out
+    /// every pair the masking would mask.
+    #[test]
+    fn each_pasteable_printer_applies_its_own_rule() {
+        let u = "https://u:p@h/o/r?new_password=Qz8np&tokenizer=t&token=Qz8tk&page=2";
+        assert_eq!(without_sensitive_params(u), "https://h/o/r?page=2");
+        assert_eq!(
+            without_credential_params(u),
+            "https://h/o/r?new_password=Qz8np&tokenizer=t&page=2"
+        );
+        let ci = crate::error::render::ci_command(
+            "status",
+            Some("https://h/o/r/pulls/1?new_password=Qz8np"),
+            None,
+            None,
+        )
+        .to_string();
+        assert!(!ci.contains("Qz8np"), "{ci}");
     }
 
     /// Every masker, every shape: no fragment of any password survives.
@@ -845,7 +878,7 @@ mod tests {
             // `leaving_out_credentials_never_changes_the_host`). Every other one loses them.
             //
             // The exemption is deliberate, and it is why `https://Ab3q/Cd4w/Ef5z@h` comes back
-            // whole from `without_credentials` alone: the standard reads it as host `ab3q` with
+            // whole from `without_sensitive_params` alone: the standard reads it as host `ab3q` with
             // path `/Cd4w/Ef5z@h`, so stripping a "userinfo" there would aim the command at a
             // different host than the one the command used. It cannot leak in practice: every
             // argument that takes a host refuses an `@` after the authority before any parse, so
@@ -854,7 +887,7 @@ mod tests {
             // `json_body`) still hides it, as this loop checks.
             let bare = crate::types::TypedUrl::parse(value).is_ok_and(|t| !t.has_credentials());
             if !bare {
-                said.push(without_credentials(value));
+                said.push(without_sensitive_params(value));
             }
             if value.contains("://") {
                 said.push(text(value, &[]).into_owned());

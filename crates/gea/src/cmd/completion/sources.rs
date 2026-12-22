@@ -606,7 +606,7 @@ fn local(source: Source, ctx: &Context) -> Vec<Item> {
                 let url = r
                     .fetch
                     .as_deref()
-                    .map(gitea_core::http::redact::without_credentials)
+                    .map(gitea_core::http::redact::without_sensitive_params)
                     .unwrap_or_default();
                 Item::new(r.name, url)
             })

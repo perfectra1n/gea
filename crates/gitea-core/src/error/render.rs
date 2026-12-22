@@ -1178,7 +1178,7 @@ pub fn ci_command(
 ) -> Command {
     let target = target.map(str::trim).filter(|t| !t.is_empty()).map(|t| {
         if crate::types::written_as_url(t) {
-            crate::http::redact::without_credentials(t)
+            crate::http::redact::without_sensitive_params(t)
         } else {
             t.to_owned()
         }
