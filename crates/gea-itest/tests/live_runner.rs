@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use gea_itest::runner::{echo_unseen, unique_marker, workflow_yaml};
+use gea_itest::runner::{echo_unseen, fail_after, unique_marker, workflow_yaml};
 use gea_itest::{TestRepo, commit_and_push, cover, git, instance_or_skip, runner_or_skip};
 
 /// Measured at ~3 s from push to `completed` on a warm runner; the rest is headroom for a loaded
@@ -51,10 +51,7 @@ fn a_run_with_a_passing_and_a_failing_job_reports_each_outcome_and_only_the_fail
     let marker_bad = unique_marker("bad");
     let yaml = workflow_yaml(
         "[push]",
-        &[
-            ("ok", &echo_unseen(&marker_ok)),
-            ("bad", &format!("{}\nexit 1", echo_unseen(&marker_bad))),
-        ],
+        &[("ok", &echo_unseen(&marker_ok)), ("bad", &fail_after(&marker_bad))],
     );
 
     let dir = tempfile::tempdir().expect("a scratch directory");
