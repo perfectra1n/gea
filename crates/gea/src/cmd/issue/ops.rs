@@ -2376,6 +2376,27 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a missing ref sent as typed, with a warning that code is switched off,
+    /// on a server whose repository record leaves `has_code` out, which the typed model read as
+    /// off. A missing field is code on: the ref is refused.
+    #[test]
+    fn a_repository_without_has_code_has_code() {
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/v9", missing());
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/tags/v9", missing());
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r",
+            Canned::json(200, r#"{"full_name":"o/r"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--ref", "v9", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("no branch or tag"));
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/issues/1").is_empty());
+    }
+
     /// `--remove-deadline` clears the date through the deadline route, and patches nothing.
     #[test]
     fn edit_remove_deadline_sends_unset_due_date_only() {

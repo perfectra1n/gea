@@ -214,7 +214,7 @@ async fn unchecked_if_no_code(
     missing: &str,
     what: &str,
 ) -> Result<String> {
-    let has_code = api.repo().get(&slug.owner, &slug.name).await.map_or(true, |r| r.has_code);
+    let has_code = code_on(api, slug).await;
     if has_code {
         return Err(support::usage(format!(
             "{slug} {missing} {}; --ref names {what}",
@@ -226,6 +226,21 @@ async fn unchecked_if_no_code(
         crate::output::table::defang_quoted(name)
     ));
     Ok(name.to_owned())
+}
+
+/// Whether `slug` has its code on, as its own record says: read raw, since a server that leaves
+/// `has_code` out (one before the field) has code, which the typed model would read as off.
+/// A repository that cannot be read is taken to have it.
+async fn code_on(api: &Api, slug: &RepoSlug) -> bool {
+    let path = match (
+        gitea_core::http::encode::seg(&slug.owner),
+        gitea_core::http::encode::seg(&slug.name),
+    ) {
+        (Ok(o), Ok(n)) => format!("/repos/{o}/{n}"),
+        _ => return true,
+    };
+    let read = api.client().json::<serde_json::Value>(gitea_core::http::Request::get(path)).await;
+    read.ok().and_then(|r| r.get("has_code").and_then(serde_json::Value::as_bool)).unwrap_or(true)
 }
 
 /// [`resolve_ref`]'s lookups: the full ref `name` is, `None` for no branch or tag, or a refusal
