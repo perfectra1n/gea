@@ -2342,6 +2342,24 @@ mod tests {
         }
     }
 
+    /// A write without a body is a write all the same: a redirect to another origin is not
+    /// followed, whatever the status, so another host's `200` never stands in for a `DELETE`
+    /// that was not done (fjo found `repo delete` saying done that way).
+    #[tokio::test]
+    async fn a_bodiless_write_is_never_followed_to_another_origin() {
+        for method in [Method::DELETE, Method::POST, Method::PUT] {
+            for status in [301, 302, 307, 308] {
+                let (port, seen) = recording_server(status, "http://localhost:{port}/api/v1/x");
+                let mut req = credentialed(method.clone(), port, OutBody::Empty);
+                req.url = format!("http://127.0.0.1:{port}/api/v1/start");
+                let (resp, seen) = send_in(scope(port, ""), req, &seen).await;
+                let stopped = resp.course.stopped_write.expect("stopped");
+                assert_eq!(stopped.why, WriteStop::LeftTheInstance, "{method} {status}");
+                assert_eq!(seen.len(), 1, "{method} {status}: followed to {:?}", seen.last());
+            }
+        }
+    }
+
     /// Bug this prevents: a signed request's redirect followed with its first signature, which
     /// Gitea refuses for the new path (a renamed repository's old name), or sent with it to
     /// another host. A hop on the instance is signed afresh for itself; a hop off it carries
