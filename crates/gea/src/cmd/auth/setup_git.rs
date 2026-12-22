@@ -520,8 +520,9 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
 /// it is not taken for "no helper".
 ///
 /// A pattern applies when it is `url` or a path prefix of it at a `/`, its scheme and host alike
-/// in any case. git also matches a pattern with a `*` in its host and one naming a user; those
-/// are not read here, and an instance set up only through one is not seen as gea's.
+/// in any case. git also matches a pattern with a `*` in its host, one naming a user and one
+/// with an explicit default port: when none read here applies, git's own match is asked
+/// ([`git_s_own_match`]), which is authoritative.
 pub(crate) fn helpers_for(
     git: &dyn GitCtx,
     url: &str,
@@ -576,7 +577,47 @@ pub(crate) fn helpers_for(
             helpers.push((scope.to_owned(), value.trim().to_owned()));
         }
     }
+    if helpers.is_empty() {
+        return git_s_own_match(git, url, scoped);
+    }
     Ok(helpers)
+}
+
+/// The `credential.helper` git's own URL matching gives for `url` (`--get-urlmatch`), with the
+/// file it is set in when `scoped`: for the patterns [`helpers_for`] does not read by hand (a
+/// `*` in the host, a user name, an explicit default port). git gives only the last helper that
+/// way; a helper git matches is not taken for none.
+fn git_s_own_match(
+    git: &dyn GitCtx,
+    url: &str,
+    scoped: bool,
+) -> gitea_core::Result<Vec<(String, String)>> {
+    let mut args = vec!["config"];
+    if scoped {
+        args.push("--show-scope");
+    }
+    args.extend(["--get-urlmatch", "credential.helper", url]);
+    let out = git.try_run(&args)?;
+    if !out.ok {
+        if out.code == Some(1) && out.stderr.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(support::usage(format!(
+            "git could not match a credential helper for {}: {}",
+            gitea_core::http::redact::url(url),
+            gitea_core::http::redact::urls_in_text(out.stderr.trim())
+        )));
+    }
+    let line = out.stdout.trim();
+    let (scope, value) = match line.split_once('\t') {
+        Some((scope, value)) if scoped => (scope, value),
+        _ => ("unknown", line),
+    };
+    Ok(if value.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![(scope.to_owned(), value.trim().to_owned())]
+    })
 }
 
 /// Has git send the path for every address [`paths_missing`] names, in the configuration file

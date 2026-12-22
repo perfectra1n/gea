@@ -1020,6 +1020,25 @@ fn said_about_paths(entries: &[String], active: &str, set: &[&[&str]], args: &[&
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
 
+/// Bug this prevents: gea's helper set under a URL pattern git matches but gea's own reading
+/// did not (an explicit default port here; a `*` in the host and a user name are others), read as
+/// no helper at all: `doctor` said none was set, and a missing `useHttpPath` went unreported.
+/// git's own match decides when gea's finds nothing.
+#[test]
+fn a_helper_set_under_a_pattern_git_matches_is_found() {
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let helper = format!("!{gea} auth git-credential");
+    let entries = [
+        host_entry("127.0.0.1", "http://127.0.0.1", "root-token"),
+        host_entry("127.0.0.1/sub", "http://127.0.0.1/sub", "sub-token"),
+    ];
+    let set: [&[&str]; 1] = [&["credential.http://127.0.0.1:80.helper", &helper]];
+    let said = said_about_paths(&entries, "127.0.0.1", &set, &["auth", "status"]);
+    assert!(said.contains("git asks gea about http://127.0.0.1/sub without"), "{said}");
+    let said = said_about_paths(&entries, "127.0.0.1", &set, &["doctor"]);
+    assert!(!said.contains("no credential helper is set"), "{said}");
+}
+
 /// Bug this prevents: a missing `useHttpPath` reported for an instance no other saved one shares
 /// an address with, and missed when gea's helper was one of several git runs (the URL match
 /// gives only the last, `store` here); and `doctor` pointing its fix at the selected instance
