@@ -548,30 +548,43 @@ fn create_file_settled(
     path: &Path,
     block: impl FnOnce(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<std::fs::File> {
-    let mut options = opening();
+    // Whether this run made the file is what the open says: an exclusive create first, then
+    // the file already there, then, for a dangling symlink, its target created through it.
     // Not truncated on open: an existing file is emptied only once its descriptor is settled,
     // so a failure before then leaves what it held.
-    options.write(true).create(true).truncate(false);
-    // Only to know what to remove if the open's last step fails: the open itself decides the
-    // rest from its descriptor.
-    let existed = std::fs::symlink_metadata(path).is_ok();
-    let file = match without_waiting(&mut options).open(path) {
-        Ok(file) => file,
-        Err(e) if nobody_reads(&e, path) => {
-            let mut waiting = opening();
-            let file = waiting.write(true).open(path)?;
-            if !is_fifo(&file)? {
-                return Err(io::Error::other(format!(
-                    "{} changed from a FIFO to something else while it was opened",
-                    path.display()
-                )));
+    let fresh = || {
+        let mut options = opening();
+        without_waiting(options.write(true).create_new(true));
+        options
+    };
+    let (file, made) = match fresh().open(path) {
+        Ok(file) => (file, Some(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = opening();
+            match without_waiting(existing.write(true)).open(path) {
+                Ok(file) => (file, None),
+                // A dangling symlink: its target is what this run makes.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let target = link_target(path)?;
+                    (fresh().open(&target)?, Some(target))
+                }
+                Err(e) if nobody_reads(&e, path) => {
+                    let mut waiting = opening();
+                    let file = waiting.write(true).open(path)?;
+                    if !is_fifo(&file)? {
+                        return Err(io::Error::other(format!(
+                            "{} changed from a FIFO to something else while it was opened",
+                            path.display()
+                        )));
+                    }
+                    crate::session::note_opened(path);
+                    return Ok(file);
+                }
+                Err(e) => return Err(e),
             }
-            crate::session::note_opened(path);
-            return Ok(file);
         }
         Err(e) => return Err(e),
     };
-    let made = (!existed).then(|| path.to_path_buf());
     let (file, _) = settled((file, made), block)?;
     if file.metadata()?.is_file() {
         file.set_len(0)?;
@@ -826,6 +839,14 @@ fn settled(
 /// resolved path, and that path. A target that appeared since the link was found dangling is
 /// not this run's, so it is an error rather than a file gea would remove as its own.
 fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+    let (target, mut options) = (link_target(link)?, opening());
+    without_waiting(private(options.write(true).create_new(true)));
+    Ok((options.open(&target)?, target))
+}
+
+/// The name a symlink at `link` (followed through a chain of links) names, under its real
+/// directory: the path a file created through the link really has.
+fn link_target(link: &Path) -> io::Result<PathBuf> {
     let mut target = link.to_path_buf();
     // Follow a chain of links (a dotfiles link to another), as the kernel would, to the name
     // that does not exist yet.
@@ -847,9 +868,7 @@ fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
     if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
         target = real_dir(dir)?.join(name);
     }
-    let mut options = opening();
-    without_waiting(private(options.write(true).create_new(true)));
-    Ok((options.open(&target)?, target))
+    Ok(target)
 }
 
 /// Where `dir` really is: canonicalized, the empty parent of a bare name (`token`) being the
@@ -1551,6 +1570,22 @@ mod tests {
         std::fs::File::open(&fifo).unwrap().read_to_string(&mut got).unwrap();
         writer.join().unwrap().unwrap();
         assert_eq!(got, "listed\n");
+    }
+
+    /// Bug this prevents: `--output` naming a dangling symlink, whose target this run created,
+    /// leaving that target behind when the open's last step failed, because whether the run made
+    /// the file was judged by the link, which was there. What the open made is what an exclusive
+    /// create says, and for a link it is the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_plain_open_through_a_link_removes_the_target_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("out");
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let failing = |_: &std::fs::File| -> io::Result<()> { Err(io::Error::other("fcntl")) };
+        assert!(create_file_settled(&link, failing).is_err());
+        assert!(!dir.path().join("target").exists(), "the target this run made is removed");
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link stays");
     }
 
     /// Bug this prevents: plain output's `--output` file left behind, empty, when making its
