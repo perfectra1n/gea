@@ -643,7 +643,8 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
                 }
             };
         if forks.len() > NETWORK_REPOS {
-            let said = format!("the {forks_count} forks of {repo}");
+            // Its count can lag behind the list: what was listed is what is said.
+            let said = format!("the more than {NETWORK_REPOS} forks of {repo}");
             if is_fork {
                 unread.push(said);
             } else {
@@ -1597,7 +1598,8 @@ mod tests {
         let (why, note) = kept_b9_noting(network_with(none_open(), none_open(), forks));
         assert_eq!(why, None);
         let note = note.expect("a note");
-        assert!(note.contains("the 2 forks of up/r"), "{note}");
+        // `up/r` counts 2 forks, and lists more: what was listed is said.
+        assert!(note.contains(&format!("the more than {NETWORK_REPOS} forks of up/r")), "{note}");
         // And the parent's own pull request from it still keeps it.
         let forks = testing::one_page(&format!("[{}]", many.join(",")));
         let why = kept_b9(network_with(from_b9("up/r"), none_open(), forks)).expect("kept");
@@ -1626,7 +1628,7 @@ mod tests {
         let elsewhere = elsewhere.expect("read");
         assert_eq!((why, elsewhere.note.clone()), (None, None));
         let debug = elsewhere.debug_note.expect("for --debug");
-        assert!(debug.contains("the 500 forks of o/r"), "{debug}");
+        assert!(debug.contains(&format!("the more than {NETWORK_REPOS} forks of o/r")), "{debug}");
     }
 
     /// Two pull requests from one branch, closed with `-d` in one run, walk its network once:
@@ -1679,7 +1681,8 @@ mod tests {
         let (why, elsewhere) = kept_b9_all(fake);
         let elsewhere = elsewhere.expect("read");
         assert_eq!(why, None);
-        assert!(elsewhere.note.is_some_and(|n| n.contains("the 40 forks of o/r")));
+        let said = format!("the more than {NETWORK_REPOS} forks of o/r");
+        assert!(elsewhere.note.is_some_and(|n| n.contains(&said)));
         assert_eq!(elsewhere.debug_note, None);
     }
 
