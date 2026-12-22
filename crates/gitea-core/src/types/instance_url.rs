@@ -138,11 +138,7 @@ const WRAPPING: &[char] =
 /// credentials hidden), and anything else as typed. Broad on purpose: it only ever hides text.
 pub fn masked(raw: &str) -> String {
     let wrapping = |c: char| c.is_whitespace() || WRAPPING.contains(&c);
-    let mut start = raw.len() - raw.trim_start_matches(wrapping).len();
-    // `:TOKEN@host`: a leading `:` before an `@` is an empty user's, not wrapping.
-    if raw[..start].ends_with(':') && raw[start..].contains('@') {
-        start -= 1;
-    }
+    let start = credentials_start(raw);
     let end = raw.trim_end_matches(wrapping).len().max(start);
     let (lead, core, trail) = (&raw[..start], &raw[start..end], &raw[end..]);
     if written_as_url(core) {
@@ -154,11 +150,44 @@ pub fn masked(raw: &str) -> String {
     raw.to_owned()
 }
 
+/// Where a word's own text starts, past the punctuation wrapping it: but never past a `:` with
+/// an `@` after it, which is an empty user's (`:TOKEN@host`, `:!TOKEN@host`), not wrapping.
+fn credentials_start(raw: &str) -> usize {
+    let wrapping = |c: char| c.is_whitespace() || WRAPPING.contains(&c);
+    raw.char_indices()
+        .find(|&(i, c)| !wrapping(c) || (c == ':' && raw[i..].contains('@')))
+        .map_or(raw.len(), |(i, _)| i)
+}
+
+/// `chunk` (text between whitespace) with any credentials in it masked as one token, from the
+/// start of its userinfo to the last `@` a host follows, whatever the password holds: a quote
+/// in it does not split it before it is masked.
+fn masked_chunk(chunk: &str) -> String {
+    let start = credentials_start(chunk);
+    match credentials_end(&chunk[start..]) {
+        Some(at) => format!("{}<redacted>{}", &chunk[..start], &chunk[start + at..]),
+        None => chunk.to_owned(),
+    }
+}
+
 /// `text` with every address it quotes masked: a `scheme://` one wherever it stands
 /// ([`redact::urls_in_text`]), and each word (split at whitespace and quotes) [`masked`] would
 /// mask. Everything else is left byte for byte.
 pub fn masked_text(text: &str) -> String {
     let text = redact::urls_in_text(text);
+    // Credentials first, each whitespace-separated token whole, then each word.
+    let mut whole = String::with_capacity(text.len());
+    let mut chunk = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            whole.push_str(&masked_chunk(&std::mem::take(&mut chunk)));
+            whole.push(c);
+        } else {
+            chunk.push(c);
+        }
+    }
+    whole.push_str(&masked_chunk(&chunk));
+    let text = whole;
     let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
@@ -379,6 +408,17 @@ mod tests {
         // An empty user is still a credential, and masked.
         let shown = masked_text("push to :t0ken@forge.test/o/r now");
         assert!(!shown.contains("t0ken"), "{shown}");
+        // Masked across the whole token: a quote in the password, punctuation after an empty
+        // user.
+        for text in [
+            "\"ada:pa'ss@forge.test/o/r\"",
+            "push :!t0ken@forge.test/o/r",
+            "(:'t0ken@forge.test/o/r)",
+        ] {
+            let shown = masked_text(text);
+            assert!(!shown.contains("pa'ss") && !shown.contains("t0ken"), "{text}: {shown}");
+        }
+        assert!(!masked(":!t0ken@forge.test/o/r").contains("t0ken"));
     }
 
     /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a
