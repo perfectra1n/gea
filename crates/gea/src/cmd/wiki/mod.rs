@@ -592,11 +592,24 @@ async fn revisions(
 
     // The wiki's own `count`, so this is one of the few tables that can honestly say "N of M"
     // rather than only counting what it printed.
-    let shown =
-        Shown::counted("revisions").total(count.and_then(|c| u64::try_from(c).ok())).when_empty(
-            format!("No revisions on page {} of {}'s history", args.page_number, args.page),
-        );
+    let total = count.and_then(|c| u64::try_from(c).ok());
+    let shown = Shown::counted("revisions")
+        .total(total)
+        .when_empty(empty_revisions(window, total, start, &args.page));
     emit.list(&commits, shown, |t| fill_revisions(t, &commits))
+}
+
+/// What an empty `revisions` list says: a `--page` past the end of the history says so, as
+/// every list does ([`support::Window::empty_note`]); otherwise the page the walk started on
+/// (`start`, which `--page-number 0` makes 1) had nothing.
+fn empty_revisions(window: support::Window, total: Option<u64>, start: i32, page: &str) -> String {
+    let page = defang_prose_line(page);
+    let otherwise = if start > 1 {
+        format!("No revisions on page {start} of {page}'s history")
+    } else {
+        format!("{page} has no revisions")
+    };
+    window.empty_note(total, otherwise)
 }
 
 /// The `revisions` table.
@@ -1013,6 +1026,25 @@ mod tests {
         // A target gea did not encode is not gea's, so it is shown rather than drawn.
         let raw = "\x1b]8;;https://h/über\x1b\\x\x1b]8;;\x1b\\";
         assert!(crate::output::table::inert(raw).starts_with("^[]8;;"));
+    }
+
+    /// Bug this prevents: `wiki revisions Home --page-number 0` saying "no revisions on page
+    /// 0" (the walk starts at 1), and a `--page` past the end of a history called empty. The
+    /// message names the page the walk started on, and a window past the end says so, as
+    /// every other list does.
+    #[test]
+    fn an_empty_revisions_list_says_what_was_read() {
+        let plain = support::Window::new(None, &GlobalOpts::default());
+        assert_eq!(empty_revisions(plain, None, 1, "Home"), "Home has no revisions");
+        assert_eq!(
+            empty_revisions(plain, None, 4, "Home"),
+            "No revisions on page 4 of Home's history"
+        );
+        let past = support::Window::new(
+            None,
+            &GlobalOpts { page: "3".parse().ok(), limit: Some(30), ..GlobalOpts::default() },
+        );
+        assert_eq!(empty_revisions(past, Some(41), 1, "Home"), "page 3 is empty (41 total)");
     }
 
     /// **Security.** Bug this prevents: a wiki page reaching the terminal (through the pager,
