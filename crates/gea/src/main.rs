@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     let argv: Vec<OsString> = std::env::args_os().collect();
     // A TAB in a shell running `gea completion`'s script: one `var_os` when it is not, and
     // before alias expansion, so nothing else is on that path. See `cmd::completion::engine`.
-    if let Some(shell) = gea::cmd::completion::engine::requested() {
+    if let Some(shell) = gea::cmd::completion::engine::requested(&argv) {
         forget_completion_request();
         return exit::report(
             gea::cmd::completion::engine::answer(&shell, &argv).map_err(Fail::from),

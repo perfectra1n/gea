@@ -493,6 +493,36 @@ fn with_no_words_the_registration_script_is_printed() {
     assert!(text.contains(VAR) && super::super::is_current(&text), "{text}");
 }
 
+/// Bug this prevents: an empty word to complete lost on PowerShell 5.1, which drops an empty
+/// argument to a native command. gea's PowerShell script names the word under the cursor
+/// instead, and the engine adds the empty word.
+#[test]
+fn powershell_reads_the_cursor_from_the_protocol() {
+    seam::install(seam::Seam { transport: silent(), git: t::checkout });
+    let mut out = Vec::new();
+    let protocol = Protocol { index: Some(2), ifs: None, bash: None };
+    respond(Shell::PowerShell, &words(&["gea", "--", "gea", "issue"]), &protocol, None, &mut out)
+        .unwrap();
+    seam::clear();
+    crate::session::begin(&crate::global::GlobalOpts::default());
+    let text = String::from_utf8(out).unwrap();
+    let found: Vec<&str> = text.lines().map(|l| l.split('\t').next().unwrap()).collect();
+    assert!(found.contains(&"view") && found.contains(&"list"), "{found:?}");
+}
+
+/// **Security.** Bug this prevents: `GEA_COMPLETE` left set in a shell (a completion that threw
+/// before putting it back) making every later `gea issue list` print the completion script and
+/// exit 0, doing nothing. Only the scripts' own call, `gea -- WORDS`, is a completion request;
+/// any other command line runs as itself.
+#[test]
+fn only_the_scripts_call_is_a_completion_request() {
+    let set = Some(OsString::from("bash"));
+    assert_eq!(request_from(set.clone(), &words(&["gea", "--", "gea", "is"])), set);
+    assert_eq!(request_from(set.clone(), &words(&["gea", "issue", "list"])), None);
+    assert_eq!(request_from(set, &words(&["gea"])), None);
+    assert_eq!(request_from(None, &words(&["gea", "--", "gea"])), None);
+}
+
 #[test]
 fn bash_reads_the_cursor_from_the_protocol() {
     seam::install(seam::Seam { transport: silent(), git: t::checkout });
@@ -518,7 +548,7 @@ fn an_unknown_shell_is_a_usage_error() {
 #[test]
 fn no_request_without_the_variable() {
     if std::env::var_os(VAR).is_none() {
-        assert!(requested().is_none());
+        assert!(requested(&words(&["gea", "--", "gea"])).is_none());
     }
 }
 

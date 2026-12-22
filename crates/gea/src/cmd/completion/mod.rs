@@ -163,7 +163,10 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
         // gea as four words: the line itself, the cursor and the break characters go along too,
         // and the engine reads the words from them (`engine::BashLine`).
         Shell::Bash => out.write_all(script.replace(BASH_ANCHOR, BASH_LINE).as_bytes())?,
-        Shell::Zsh | Shell::Fish | Shell::PowerShell | Shell::Elvish => {
+        // clap's PowerShell script runs `Invoke-Expression` over the line, which runs what is
+        // on it; gea's takes the words as text instead (see [`POWERSHELL`]).
+        Shell::PowerShell => out.write_all(POWERSHELL.as_bytes())?,
+        Shell::Zsh | Shell::Fish | Shell::Elvish => {
             out.write_all(script.as_bytes())?;
         }
     }
@@ -176,6 +179,66 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
     }
     writeln!(out, "{}", marker(Kind::Dynamic))
 }
+
+/// gea's PowerShell registration, in place of clap's, which ran `Invoke-Expression` over the
+/// line typed so far: a TAB then ran what was on the line (a redirection truncated its file, a
+/// `$(…)` was evaluated), and a TAB inside an open quote threw before `GEA_COMPLETE` was put back,
+/// so every later `gea` in the session answered as the completion engine.
+///
+/// This one evaluates nothing. The words are the parsed command's elements up to the cursor,
+/// each as its text (a quoted string's value, never expanded); a redirection is not an element.
+/// The word under the cursor is its index (`_CLAP_COMPLETE_INDEX`), so an empty word to complete
+/// needs no empty argument, which PowerShell 5.1 drops. The variables are put back in `finally`,
+/// whatever happens.
+const POWERSHELL: &str = r#"
+Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $prevComplete = $env:GEA_COMPLETE
+    $prevIndex = $env:_CLAP_COMPLETE_INDEX
+    $results = @()
+    try {
+        $words = [System.Collections.Generic.List[string]]::new()
+        foreach ($element in $commandAst.CommandElements) {
+            $extent = $element.Extent
+            if ($extent.StartOffset -gt $cursorPosition) { break }
+            if ($extent.EndOffset -gt $cursorPosition) {
+                # The word under the cursor, cut at it, as typed.
+                $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
+                $text = $text.TrimStart([char[]]@([char]39, [char]34))
+            } elseif ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                      $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+                $text = $element.Value
+            } else {
+                $text = $extent.Text
+            }
+            $words.Add($text)
+        }
+        $index = $words.Count - 1
+        if ($wordToComplete -eq '') { $index = $words.Count }
+        $env:GEA_COMPLETE = 'powershell'
+        $env:_CLAP_COMPLETE_INDEX = [string]$index
+        $results = & gea -- @words
+    } finally {
+        if ($null -eq $prevComplete) {
+            Remove-Item Env:\GEA_COMPLETE -ErrorAction SilentlyContinue
+        } else {
+            $env:GEA_COMPLETE = $prevComplete
+        }
+        if ($null -eq $prevIndex) {
+            Remove-Item Env:\_CLAP_COMPLETE_INDEX -ErrorAction SilentlyContinue
+        } else {
+            $env:_CLAP_COMPLETE_INDEX = $prevIndex
+        }
+    }
+    $results | ForEach-Object {
+        $split = $_.Split("`t")
+        $value = $split[0]
+        $help = if ($split.Length -eq 2) { $split[1] } else { $split[0] }
+        [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $help)
+    }
+}
+"#;
 
 /// The line of clap's bash script after which [`BASH_LINE`] goes.
 const BASH_ANCHOR: &str = "        _CLAP_COMPLETE_SPACE=\"$_CLAP_COMPLETE_SPACE\" \\\n";
@@ -437,6 +500,30 @@ mod tests {
         assert!(bash.contains(r#"_GEA_COMP_LINE="$COMP_LINE""#), "{bash}");
         assert!(bash.contains(r#"_GEA_COMP_WORDBREAKS="$COMP_WORDBREAKS""#), "{bash}");
         assert!(script(Shell::Zsh, true).contains("_CLAP_COMPLETE_INDEX"));
+    }
+
+    /// **Security.** Bug this prevents: clap's PowerShell script running `Invoke-Expression`
+    /// over the line typed so far, so a TAB ran what was on it (`… > keep.txt --we<TAB>`
+    /// truncated keep.txt, a `$(…)` was evaluated), and a TAB inside an open quote threw before
+    /// `GEA_COMPLETE` was put back, leaving every later `gea` in that session printing the
+    /// script. gea's own script takes the words from the parsed command's elements as text,
+    /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
+    /// evaluates the line.
+    #[test]
+    fn no_completion_script_evaluates_the_line() {
+        let ps = script(Shell::PowerShell, true);
+        assert!(!ps.contains("Invoke-Expression") && !ps.contains("iex "), "{ps}");
+        assert!(ps.contains("CommandElements"), "{ps}");
+        let finally = ps.find("finally").expect("a finally");
+        let restore = ps.find("Remove-Item Env:\\GEA_COMPLETE").expect("the restore");
+        assert!(restore > finally, "{ps}");
+        assert!(!ps.contains("Extent.Text\n"), "the whole line is never taken: {ps}");
+        for shell in <Shell as ValueEnum>::value_variants() {
+            let text = script(*shell, true);
+            for evaluating in ["Invoke-Expression", "eval ", "eval\t", "--tokens-expanded"] {
+                assert!(!text.contains(evaluating), "{shell:?} evaluates the line: {text}");
+            }
+        }
     }
 
     /// `--static` keeps the ahead-of-time script, which mentions the groups, ends with its own

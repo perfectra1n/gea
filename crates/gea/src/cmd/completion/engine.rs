@@ -36,11 +36,19 @@ use clap_complete::engine::{CompletionCandidate, SubcommandCandidates};
 use super::context::{self, Context};
 use super::{Shell, VAR, sources};
 
-/// The shell a completion request names, when [`VAR`] makes one: `None` (one `var_os`, at
-/// once) when it is unset, empty or `0`, which is every run that is not a TAB.
-pub fn requested() -> Option<std::ffi::OsString> {
-    let name = std::env::var_os(VAR)?;
-    (!name.is_empty() && name != "0").then_some(name)
+/// The shell a completion request names, when [`VAR`] makes one and `argv` is the scripts' own
+/// call, `gea -- WORDS`: `None` (one `var_os`, at once) when the variable is unset, empty or
+/// `0`, which is every run that is not a TAB, and for any other command line, so a variable a
+/// failed completion left set does not turn `gea issue list` into a completion request.
+pub fn requested(argv: &[OsString]) -> Option<std::ffi::OsString> {
+    request_from(std::env::var_os(VAR), argv)
+}
+
+/// [`requested`] with the variable's value passed in.
+pub fn request_from(var: Option<OsString>, argv: &[OsString]) -> Option<OsString> {
+    let name = var?;
+    let scripts_call = argv.get(1).is_some_and(|a| a == "--") && argv.len() > 2;
+    (!name.is_empty() && name != "0" && scripts_call).then_some(name)
 }
 
 /// Answer the completion request for the shell named `name` (what [`requested`] returned), on
@@ -210,7 +218,10 @@ pub fn respond(
     }
     let index = match shell {
         Shell::Bash | Shell::Zsh | Shell::Elvish => protocol.index.unwrap_or_default(),
-        Shell::Fish | Shell::PowerShell => words.len() - 1,
+        // gea's PowerShell script names the word under the cursor, so an empty one needs no
+        // empty argument (PowerShell 5.1 drops it).
+        Shell::PowerShell => protocol.index.unwrap_or(words.len() - 1),
+        Shell::Fish => words.len() - 1,
     };
     // zsh leaves the empty word under the cursor out of the line.
     while words.len() <= index {
