@@ -545,9 +545,11 @@ async fn revisions(
     let mut commits: Vec<gitea_model::WikiCommit> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut last_first: Option<String> = None;
+    let mut read: u32 = 0; // pages read, which the cap's one page more can make MAX_PAGES + 1
     let walked = support::envelope(
         Some(i32::try_from(max_pages).unwrap_or(i32::MAX)),
         async |page| {
+            read += 1;
             let query = gitea_client::query::RepoGetWikiPageRevisionsQuery::default()
                 .with_page(start.saturating_add(page - 1));
             let list = api
@@ -584,7 +586,7 @@ async fn revisions(
     .await?;
     if walked == support::Walked::Capped {
         return Err(Error::new(gitea_core::ErrorKind::PaginationDidNotTerminate {
-            pages: max_pages,
+            pages: read,
             items: commits.len(),
         }));
     }
@@ -958,6 +960,40 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
         let pages = gitea_core::http::paginate::MAX_PAGES;
         assert_eq!(fake.call_count(), usize::try_from(pages).unwrap());
+    }
+
+    /// Bug this prevents: a capped walk that read the page past the cap (after a short last
+    /// page) reporting `MAX_PAGES` pages read. The error names the pages actually read.
+    #[test]
+    fn a_capped_walk_reports_the_pages_it_read() {
+        let max = gitea_core::http::paginate::MAX_PAGES;
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            // Two new commits a page, then one from the cap's page on: short, and never empty.
+            move |c| {
+                let page: u32 = c.query_param("page").unwrap_or("1").parse().unwrap();
+                let commits = if page >= max {
+                    format!(r#"{{"sha":"{page:0>40}"}}"#)
+                } else {
+                    format!(r#"{{"sha":"{page:0>39}a"}},{{"sha":"{page:0>39}b"}}"#)
+                };
+                Canned::json(200, format!(r#"{{"commits":[{commits}],"count":999999999}}"#))
+            },
+        );
+        let fake = Arc::new(fake);
+        let (result, _) = crate::cmd::support::testing::run_captured(
+            &["wiki", "revisions", "Home", "--paginate", "--json", "sha"],
+            Arc::clone(&fake),
+            crate::cmd::support::testing::checkout,
+        );
+        let err = result.expect_err("a walk that never ends is an error");
+        let ErrorKind::PaginationDidNotTerminate { pages, .. } = err.kind() else {
+            panic!("{err:?}")
+        };
+        assert_eq!(fake.call_count(), usize::try_from(max).unwrap() + 1);
+        assert_eq!(usize::try_from(*pages).unwrap(), fake.call_count());
     }
 
     /// Bug this prevents: a server that ignores `page` and serves the first page again (with a
