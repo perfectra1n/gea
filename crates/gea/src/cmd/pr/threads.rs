@@ -35,7 +35,7 @@ use gitea_client::Api;
 use gitea_core::config::HostKey;
 use gitea_core::error::Resource;
 use gitea_core::http::redact;
-use gitea_core::types::ids::{CommentId, IssueIndex, ReviewId};
+use gitea_core::types::ids::{CommentId, IssueIndex, ParseIdError, ReviewId};
 use gitea_core::types::{OnInstance, RepoSlug, written_as_url};
 use gitea_core::{Error, ErrorKind, Result};
 use gitea_model::{CreatePullReviewCommentReplyOptions, PullReviewComment, ReviewStateType, User};
@@ -412,8 +412,8 @@ pub(crate) struct CommentRef {
 }
 
 impl CommentRef {
-    /// `123`, `#123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative,
-    /// `//host/…`).
+    /// `123`, or `https://host/o/r/pulls/42#issuecomment-123` (or scheme-relative, `//host/…`).
+    /// Not `#123`: `#` marks a pull request number, and a comment is named by its id.
     pub fn parse(raw: &str) -> Result<Self> {
         if written_as_url(raw) {
             let (pr_url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
@@ -428,8 +428,8 @@ impl CommentRef {
                 ))),
             };
         }
-        raw.parse().map(|id| Self { id, pr_url: None }).map_err(|_| {
-            support::usage(format!("{:?} is not a comment id or a comment URL", redact::typed(raw)))
+        raw.parse().map(|id| Self { id, pr_url: None }).map_err(|e: ParseIdError| {
+            support::usage(format!("{e}; expected a comment id or a comment URL"))
         })
     }
 }
@@ -746,9 +746,11 @@ mod tests {
     #[test]
     fn a_comment_is_named_by_id_or_by_the_url_the_web_ui_gives_it() {
         assert_eq!(
-            CommentRef::parse("#123").unwrap(),
+            CommentRef::parse("123").unwrap(),
             CommentRef { id: CommentId::new(123), pr_url: None }
         );
+        let e = CommentRef::parse("#123").unwrap_err();
+        assert!(e.to_string().contains("pull request number"), "{e}");
         let url = CommentRef::parse("https://git.example.org/o/r/pulls/42#issuecomment-7").unwrap();
         assert_eq!(url.id, CommentId::new(7));
         assert_eq!(

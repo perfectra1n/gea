@@ -27,14 +27,60 @@ pub struct ParseIdError {
 
 impl fmt::Display for ParseIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let digits = self.input.trim().strip_prefix('#');
+        if digits.is_some_and(|d| d.parse::<i64>().is_ok()) {
+            // Only a database id gets here with `#N`: a number would have parsed.
+            return write!(
+                f,
+                "{:?} is not an id: `#` marks an issue or pull request number, so write the id \
+                 without it",
+                self.input
+            );
+        }
         write!(f, "{:?} is not a number", self.input)
     }
 }
 
 impl std::error::Error for ParseIdError {}
 
+/// `s` as an id, with one leading `#` taken off only when `hash` allows it.
+fn parse_id(s: &str, hash: bool) -> Result<i64, ParseIdError> {
+    let t = s.trim();
+    let t = if hash { t.strip_prefix('#').unwrap_or(t) } else { t };
+    t.parse::<i64>().map_err(|_| ParseIdError { input: crate::http::redact::typed(s) })
+}
+
+/// A per-repository number, the `#42` users see: parses with or without one leading `#`.
+macro_rules! number_id {
+    ($(#[$m:meta])* $name:ident) => {
+        int_id!(@base $(#[$m])* $name);
+
+        impl FromStr for $name {
+            type Err = ParseIdError;
+
+            /// Accepts one leading `#`, so `gea issue view '#42'` works as users expect.
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                parse_id(s, true).map(Self)
+            }
+        }
+    };
+}
+
+/// A global database id. Never written with `#`, which is how a *number* is written: reading
+/// `#3` as id 3 would act on whatever row has that id.
 macro_rules! int_id {
     ($(#[$m:meta])* $name:ident) => {
+        int_id!(@base $(#[$m])* $name);
+
+        impl FromStr for $name {
+            type Err = ParseIdError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                parse_id(s, false).map(Self)
+            }
+        }
+    };
+    (@base $(#[$m:meta])* $name:ident) => {
         $(#[$m])*
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
@@ -65,17 +111,6 @@ macro_rules! int_id {
             }
         }
 
-        impl FromStr for $name {
-            type Err = ParseIdError;
-
-            /// Accepts a leading `#`, so `gea issue view '#42'` works as users expect.
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                let t = s.trim().trim_start_matches('#');
-                t.parse::<i64>()
-                    .map(Self)
-                    .map_err(|_| ParseIdError { input: crate::http::redact::typed(s) })
-            }
-        }
     };
 }
 
@@ -83,7 +118,7 @@ int_id!(
     /// Global database id of an issue. **Not** the number users see — that is [`IssueIndex`].
     IssueId
 );
-int_id!(
+number_id!(
     /// Per-repository issue or pull-request number. This is what `#42` means, and what
     /// `/issues/{index}` and `/pulls/{index}` want.
     IssueIndex
@@ -150,7 +185,7 @@ impl TryFrom<TagProtectionId> for i32 {
     }
 }
 
-int_id!(
+number_id!(
     /// Per-repository Actions run number, the `#3623` the web UI shows. **Not** the id the
     /// run routes take; that is [`RunId`].
     RunNumber
@@ -183,6 +218,22 @@ mod tests {
         assert_eq!("12".parse::<ProjectId>().unwrap().get(), 12);
         assert_eq!(serde_json::to_string(&ColumnId::new(4)).unwrap(), "4");
         assert_eq!(serde_json::from_str::<NotificationId>("9").unwrap(), NotificationId::new(9));
+    }
+
+    /// Bug this prevents: `#3` read as database id 3. `#` is how an issue or pull request
+    /// *number* is written, so `gea notification read '#3'` reading thread 3 acts on a thread
+    /// the user never named. Only the numbers take `#`, and only once.
+    #[test]
+    fn only_a_number_takes_a_hash_and_only_one() {
+        assert_eq!("#42".parse::<IssueIndex>().unwrap(), IssueIndex::new(42));
+        assert!("##42".parse::<IssueIndex>().is_err());
+        assert!("##3623".parse::<RunNumber>().is_err());
+        let e = "#3".parse::<NotificationId>().unwrap_err();
+        assert!(e.to_string().contains("write the id without it"), "{e}");
+        assert!("#3".parse::<CommentId>().is_err());
+        assert!("#3".parse::<ProjectId>().is_err());
+        assert!("#3".parse::<RunId>().is_err());
+        assert_eq!("3".parse::<NotificationId>().unwrap(), NotificationId::new(3));
     }
 
     #[test]
