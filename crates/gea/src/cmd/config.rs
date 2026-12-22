@@ -222,6 +222,8 @@ struct Loaded {
     /// `--host` as typed: named with `https://`, an instance setting written for a host saved
     /// over http moves it to https, as `auth login --host https://…` does.
     typed: Option<String>,
+    /// The saved address [`Loaded::instance`] moved to https, before and after, said once saved.
+    moved: Option<(String, String)>,
 }
 
 impl Loaded {
@@ -233,11 +235,16 @@ impl Loaded {
     /// nothing.
     fn of(globals: &GlobalOpts) -> Result<Self> {
         let Some(typed) = globals.host.as_deref() else {
-            return Ok(Self { config: Setup::load_config()?, host: None, typed: None });
+            return Ok(Self {
+                config: Setup::load_config()?,
+                host: None,
+                typed: None,
+                moved: None,
+            });
         };
         let Setup { config, hosts } = Setup::load()?;
         let host = hosts.config_key(typed)?;
-        Ok(Self { config, host: Some((hosts, host)), typed: Some(typed.to_owned()) })
+        Ok(Self { config, host: Some((hosts, host)), typed: Some(typed.to_owned()), moved: None })
     }
 
     /// The per-host section `--host` selects, or `None`.
@@ -259,8 +266,8 @@ impl Loaded {
                 if let Some(typed) = self.typed.as_deref().filter(|t| {
                     upgrade && t.trim().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
                 }) {
-                    // The entry `section` names, which this moves to https if it was http.
-                    hosts.add_host(typed)?;
+                    // Only the entry `section` names, and only its address: never `active`.
+                    self.moved = hosts.move_to_https(typed)?;
                 }
                 Ok((hosts, host))
             }
@@ -397,6 +404,13 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
             let cwd = std::env::current_dir()?;
             let cleared = hosts.instance_set(&host, k, &args.value, &cwd)?;
             hosts.save()?;
+            if let Some((was, now)) = loaded.moved.take() {
+                support::warn(&format!(
+                    "note: the saved address of {host} changed from {} to {}",
+                    gitea_core::http::redact::url(&was),
+                    gitea_core::http::redact::url(&now)
+                ));
+            }
             support::note(&term, &format!("{k} set for {host}"));
             if k == InstanceKey::CaFile {
                 support::warn(&gitea_core::context::git::GitTls::ca_file_note(host.as_str()));

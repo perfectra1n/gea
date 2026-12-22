@@ -880,6 +880,31 @@ impl Hosts {
         Ok(&mut self.data.hosts[pos])
     }
 
+    /// Moves the saved entry `input` names to https when `input` is written with `https://` and
+    /// the entry is saved over http, as `auth login` does for a new login, and nothing else:
+    /// `active` and every other entry are left as they are. The address before and after, when
+    /// it moved; `None` when there was nothing to move. A name no entry has is refused, as
+    /// [`Hosts::lookup`] refuses it.
+    pub fn move_to_https(&mut self, input: &str) -> Result<Option<(String, String)>> {
+        if !has_scheme(input, "https") {
+            return Ok(None);
+        }
+        // Named as `add_host` names it, so an http entry is found under its https spelling.
+        let Some(name) = self.naming(input)?.map(|h| h.name.clone()) else {
+            return Err(self.unknown_host(input));
+        };
+        let Some(entry) = self.data.hosts.iter_mut().find(|h| h.name == name) else {
+            return Ok(None);
+        };
+        if !has_scheme(&entry.url, "http") {
+            return Ok(None);
+        }
+        let https = to_https(&entry.url);
+        let was = std::mem::replace(&mut entry.url, https);
+        self.dirty = true;
+        Ok(Some((was, entry.url.clone())))
+    }
+
     /// Removes a host, the one entry saved under `key`, and everything under it. Moves `active` on if it named this host, however
     /// it spells it, so the file can never reference a host that is gone: to another name saved
     /// for the same instance when there is one ([`HostKey::same_host`]), the instance that was

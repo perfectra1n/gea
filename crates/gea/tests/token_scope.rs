@@ -1228,6 +1228,32 @@ fn reading_or_removing_a_setting_never_moves_a_host_to_https() {
     }
 }
 
+/// Bug this prevents: `config set --host https://NAME` moving NAME's saved http address to
+/// https silently, and making it the active host on the way. Only the entry's address changes,
+/// and that is said.
+#[test]
+fn setting_a_value_over_https_moves_only_the_address_and_says_so() {
+    let dir = tmp();
+    let base = "http://127.0.0.1:9";
+    write_hosts(dir.path(), None, &[host_entry("127.0.0.1:9", base, "t")]);
+    let out = cmd(dir.path())
+        .args(["config", "set", "ssh_host", "ssh.example", "--host", "https://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(saved.contains("url = \"https://127.0.0.1:9\""), "{saved}");
+    assert!(!saved.lines().any(|l| l.starts_with("active =")), "made active: {saved}");
+    assert!(said.contains("from http://127.0.0.1:9 to https://127.0.0.1:9"), "{said}");
+    // Already https: nothing more said.
+    let out = cmd(dir.path())
+        .args(["config", "set", "ssh_host", "ssh2.example", "--host", "https://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("from http://"));
+}
+
 /// Bug this prevents: `workflow run FILE -R host/o/r` failing where no git can be run, because
 /// asking whether this is a checkout of o/r spawned git: no git is no checkout, and the
 /// default branch is the ref, as it was.
