@@ -955,7 +955,11 @@ mod tests {
         let pr = move |_: &gitea_core::http::transport::RecordedCall| {
             let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             let sha = if first { "abc" } else { "m0ved" };
-            Canned::json(200, PR.replace(r#""sha":"abc""#, &format!(r#""sha":"{sha}""#)))
+            // A pull request from the repository itself, whose head.sha follows the ref.
+            let head = format!(
+                r#""sha":"{sha}","repo":{{"full_name":"o/r","name":"r","owner":{{"login":"o"}}}}"#
+            );
+            Canned::json(200, PR.replace(r#""sha":"abc""#, &head))
         };
         let draft = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"commit_id":"abc"}]"#;
         let f = fake_parts(
