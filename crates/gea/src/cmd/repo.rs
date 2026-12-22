@@ -271,9 +271,11 @@ pub(crate) fn remote_in(
 /// very checkout (the fork whose `origin` is `me/r`, pinned to the upstream `o/r`, is the usual
 /// case), or some remote points at it, as `upstream` does in a fork's checkout.
 ///
-/// An SSH remote whose host is none of the `saved` ones (an alias, `git@work-forge:o/r.git`)
-/// points at `repo` when its `owner/name` is `repo`'s: no URL parser can say more of it. One on
-/// a saved host is that host's, and is `repo` only when that host is `repo`'s (`host`).
+/// An SSH remote whose host is none of the `saved` ones points at `repo` only when that host is
+/// an alias ssh resolves to `repo`'s instance (`HostName` in `~/.ssh/config`, read with
+/// `ssh -G`) and its `owner/name` is `repo`'s. A matching name on any other host
+/// (`git@github.com:o/r`, a mirror) says nothing of the Gitea repository: its branch would pick
+/// another repository's pull request.
 pub(crate) fn is_checkout_of(
     git: &dyn GitCtx,
     host: gitea_core::context::remote_url::RemoteTarget<'_>,
@@ -293,9 +295,32 @@ pub(crate) fn is_checkout_of(
         remote_url::Resolution::UnknownHost { url } => {
             url.is_ssh_like()
                 && url.path.parse::<RepoSlug>().is_ok_and(|there| there.same_repo(&repo.slug))
+                && ssh_hostname(&url.host).is_some_and(|real| {
+                    host.key.same_host(&real, gitea_core::config::HostPart::Hostname)
+                })
         }
         _ => false,
     }))
+}
+
+/// The host ssh connects to for `alias`: its `HostName` in the user's ssh configuration, as
+/// `ssh -G` prints it (which connects to nothing). `None` when ssh cannot say.
+#[cfg(not(test))]
+fn ssh_hostname(alias: &str) -> Option<String> {
+    let out = std::process::Command::new("ssh").args(["-G", "--", alias]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_owned()))
+}
+
+/// A unit test reads no ssh configuration: `work-forge` is an alias for `git.example.com`, and
+/// every other host is itself.
+#[cfg(test)]
+fn ssh_hostname(alias: &str) -> Option<String> {
+    Some(if alias == "work-forge" { "git.example.com".to_owned() } else { alias.to_owned() })
 }
 
 #[cfg(test)]
@@ -335,11 +360,12 @@ mod tests {
             ("git@work-forge:o/r.git", pinned("o/r"), true),
             ("git@work-forge:me/r.git", pinned("o/r"), true),
             ("https://github.com/o/r.git", pinned("o/r"), true),
-            // An SSH remote names its repository whatever host it is on: `-R` and the
-            // environment are matched to it as a pin is.
+            // An SSH alias ssh resolves to the instance names its repository for `-R` and the
+            // environment as a pin does; a matching name on another host (GitHub) does not.
             ("git@work-forge:o/r.git", RepoSource::Flag, true),
             ("git@work-forge:me/r.git", RepoSource::Flag, false),
-            ("git@github.com:o/r.git", RepoSource::Env { var: "GEA_REPO".into() }, true),
+            ("git@github.com:o/r.git", RepoSource::Env { var: "GEA_REPO".into() }, false),
+            ("git@github.com:o/r.git", RepoSource::Flag, false),
             // An SSH remote on another saved host is that host's repository, whatever its name:
             // `-R o/r --host git.example.com` in a checkout of `b.example`'s `o/r`.
             ("git@b.example:o/r.git", RepoSource::Flag, false),
