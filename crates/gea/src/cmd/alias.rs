@@ -255,9 +255,12 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
         || BUILTIN.iter().any(|(n, _)| *n == head)
         || head == name;
     if !known_command && !known_alias {
+        // The search is built by the shared builder, which quotes the word and defangs it.
+        let search = gitea_core::error::render::command_with("raw search", &[head], None, None);
         return Err(support::usage(format!(
-            "{head:?} is not a real gea command or an existing alias, so {} could never run; \
-             `gea --help` lists the commands and `gea raw search {head}` searches the API",
+            "{} is not a real gea command or an existing alias, so {} could never run; \
+             `gea --help` lists the commands and `{search}` searches the API",
+            crate::output::table::defang_quoted(head),
             crate::output::table::defang_quoted(name)
         )));
     }
@@ -893,6 +896,17 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: `gea alias set x 'boo;rm\x1b]0;t\x07'` answered with
+    /// `gea raw search boo;rm…` pasted as it was, a command that runs something else and an
+    /// escape sequence that drives the terminal. The hint is built by the shared builder.
+    #[test]
+    fn the_raw_search_hint_quotes_the_word() {
+        let head = "boo;rm\u{1b}]0;t\u{7}";
+        let e = check_expansion("x", head, &BTreeMap::new()).unwrap_err().to_string();
+        let hint = gitea_core::error::render::command_with("raw search", &[head], None, None);
+        assert!(e.contains(&format!("`{hint}`")), "{e}");
+    }
 
     /// Bug this prevents: an alias loop's fix naming the alias the user ran, which is not in
     /// the loop when it only leads into one (`a -> b -> c -> b`): deleting `a` fixes nothing.
