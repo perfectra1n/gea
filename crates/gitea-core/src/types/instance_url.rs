@@ -164,6 +164,33 @@ const WRAPPING: &[char] =
 /// ([`redact::typed`]) or as `USER:PASS@HOST/…` with none (everything up to the end of its
 /// credentials hidden), and anything else as typed. Broad on purpose: it only ever hides text.
 pub fn masked(raw: &str) -> String {
+    by_word(raw, masked_word)
+}
+
+/// `raw` with `each` applied to every whitespace-separated word, the whitespace kept: a value of
+/// several words (`Deploy ada:s3cret@forge.test/o/r`) is masked word by word, as a userinfo holds
+/// no whitespace.
+fn by_word(raw: &str, each: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut word = String::new();
+    for c in raw.chars() {
+        if c.is_whitespace() {
+            if !word.is_empty() {
+                out.push_str(&each(&std::mem::take(&mut word)));
+            }
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        out.push_str(&each(&word));
+    }
+    out
+}
+
+/// One word of [`masked`].
+fn masked_word(raw: &str) -> String {
     let wrapping = |c: char| c.is_whitespace() || WRAPPING.contains(&c);
     let start = credentials_start(raw);
     let end = raw.trim_end_matches(wrapping).len().max(start);
@@ -206,7 +233,13 @@ fn masked_chunk(chunk: &str) -> String {
 /// one that surely carries credentials ([`carries_credentials`]) masked, and anything else as
 /// typed, so a branch display masking would hide (`alice:deps@v2/bump`) can be pasted back.
 pub fn echoed(raw: &str) -> String {
-    if written_as_url(raw) || carries_credentials(raw) { masked(raw) } else { raw.to_owned() }
+    by_word(raw, |word| {
+        if written_as_url(word) || carries_credentials(word) {
+            masked_word(word)
+        } else {
+            word.to_owned()
+        }
+    })
 }
 
 /// `text` with every address it quotes masked: a `scheme://` one wherever it stands
@@ -480,6 +513,13 @@ mod tests {
         assert!(!masked(":!t0ken@forge.test/o/r").contains("t0ken"));
         // A userinfo holds no whitespace: a name with a space before its `@` is a name.
         assert_eq!(masked("Publish: @acme/widgets"), "Publish: @acme/widgets");
+        // A value of several words is masked word by word, echoed alike.
+        for shown in
+            [masked("Deploy ada:s3cret@forge.test/o/r"), echoed("Deploy ada:s3cret@forge.test/o/r")]
+        {
+            assert!(!shown.contains("s3cret") && shown.starts_with("Deploy "), "{shown}");
+        }
+        assert_eq!(echoed("Publish: @acme/widgets"), "Publish: @acme/widgets");
         assert_eq!(masked("CI: deploy@eu/prod"), "CI: deploy@eu/prod");
         // A URL is left to the URL masking, which keeps its scheme (and reads an `@` anywhere
         // in it as possibly ending a userinfo, so it hides what is before one, by design);
