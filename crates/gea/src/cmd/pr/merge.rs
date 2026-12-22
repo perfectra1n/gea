@@ -462,8 +462,8 @@ pub async fn run(
                 support::note(
                     rt.term(),
                     &format!(
-                        "#{number} is a draft ({:?}). Mark it ready with `{}` before merging.",
-                        found.pr.title,
+                        "#{number} is a draft ({}). Mark it ready with `{}` before merging.",
+                        crate::output::table::defang_quoted_prose(&found.pr.title),
                         found.command(rt.host(), &format!("pr ready {number}"))
                     ),
                 );

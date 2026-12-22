@@ -932,7 +932,11 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     )
     .await?;
     plan.confirm(a.yes, |asset| {
-        format!("Delete asset {:?} from {}", asset.name, defang_line(&release.tag_name))
+        format!(
+            "Delete asset {} from {}",
+            crate::output::table::defang_quoted(&asset.name),
+            defang_line(&release.tag_name)
+        )
     })?;
     let api = &cx.api;
     plan.run_emitting(
@@ -948,7 +952,13 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
                 .await?;
             Ok(asset)
         },
-        |asset| format!("Deleted asset {:?} from {}\n", asset.name, defang_line(&release.tag_name)),
+        |asset| {
+            format!(
+                "Deleted asset {} from {}\n",
+                crate::output::table::defang_quoted(&asset.name),
+                defang_line(&release.tag_name)
+            )
+        },
     )
     .await
 }
@@ -961,7 +971,10 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     // Against the asset's own name, not the one typed: a lookup ignores case, so `A.TGZ` finds
     // `a.tgz`, and renaming it to `A.TGZ` is a change.
     if a.new_name.as_str() == asset.name {
-        return Err(support::usage(format!("the asset is already called {:?}", asset.name)));
+        return Err(support::usage(format!(
+            "the asset is already called {}",
+            crate::output::table::defang_quoted(&asset.name)
+        )));
     }
     // Gitea would accept the duplicate, and a release with two files of one name serves one of
     // them at random. Compared as `release download` compares them, ignoring case: two names
@@ -974,9 +987,9 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     if let Some(clash) = clash {
         // raw on purpose: the names go into a printed command, which `Command` defangs
         return Err(support::usage(format!(
-            "{} already has an asset called {:?}; delete it first with `{}`",
+            "{} already has an asset called {}; delete it first with `{}`",
             defang_line(&release.tag_name),
-            clash.name,
+            crate::output::table::defang_quoted(&clash.name),
             hint_command(cx, "release delete-asset", &[&release.tag_name, &clash.name])?
         )));
     }
@@ -988,17 +1001,23 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .await?;
     cx.emit.one_text(&renamed, |_| {
         format!(
-            "Renamed asset {:?} to {:?} on {}\n",
-            asset.name,
-            renamed.name,
+            "Renamed asset {} to {} on {}\n",
+            crate::output::table::defang_quoted(&asset.name),
+            crate::output::table::defang_quoted(&renamed.name),
             defang_line(&release.tag_name)
         )
     })
 }
 
 /// A release's asset, called by its name.
-const ASSET: resolve::Noun =
-    resolve::Noun { one: "asset", many: "assets", called: "called", keys: "names", field: "name" };
+const ASSET: resolve::Noun = resolve::Noun {
+    one: "asset",
+    many: "assets",
+    called: "called",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 /// The one asset of `release` (of `repo`) that `name` names, by the rule every lookup by name
 /// follows: ignoring case, as the upload and download checks compare names, an exact match
@@ -1077,10 +1096,11 @@ fn upload_names(
     for (i, name) in names.iter().enumerate() {
         if let Some(j) = names[..i].iter().position(|earlier| same_asset_name(earlier, name)) {
             return Err(support::usage(format!(
-                "{} and {} would both be uploaded as {name:?}; {}upload one of them on its own \
+                "{} and {} would both be uploaded as {}; {}upload one of them on its own \
                  under another name with `{}`",
                 paths[j].display(),
                 paths[i].display(),
+                crate::output::table::defang_quoted(name),
                 if creating { "create the release without one of them, then " } else { "" },
                 hint_command(cx, "release upload", &[tag, &paths[i].display().to_string()])?
                     .flag("--name <NEW>"),
@@ -1102,8 +1122,9 @@ fn same_asset_name(a: &str, b: &str) -> bool {
 /// refused a conflict would point at the wrong place.
 fn asset_taken(name: &str, path: &Path) -> Error {
     support::usage(format!(
-        "an asset called {name:?} is already attached to this release (uploading {}); pass \
+        "an asset called {} is already attached to this release (uploading {}); pass \
          --clobber to replace it",
+        crate::output::table::defang_quoted(name),
         path.display()
     ))
 }

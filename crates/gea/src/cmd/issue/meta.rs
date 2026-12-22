@@ -251,8 +251,8 @@ impl ProjectsEdit {
         // out, as the same value on both does.
         if let Some(both) = add.iter().find(|a| remove.iter().any(|r| r.board.id == a.board.id)) {
             return Err(support::usage(format!(
-                "board {:?} (id:{}) is in both --add-project and --remove-project; drop one",
-                both.title(),
+                "board {} (id:{}) is in both --add-project and --remove-project; drop one",
+                crate::output::table::defang_quoted_prose(both.title()),
                 both.board.id
             )));
         }
@@ -272,7 +272,14 @@ pub async fn place(api: &Api, term: &Term, issue: &Issue, board: &Board) -> Resu
     let Board { scope, board } = board;
     let view = project::view(api, scope, board).await?;
     if project::column_holding(&view, issue.id).is_some() {
-        support::note(term, &format!("#{} is already on {:?}", issue.number, board.title));
+        support::note(
+            term,
+            &format!(
+                "#{} is already on {}",
+                issue.number,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ),
+        );
         return Ok(());
     }
     let column = project::default_column(&view, scope)?;
@@ -284,7 +291,14 @@ pub async fn unplace(api: &Api, term: &Term, issue: &Issue, board: &Board) -> Re
     let Board { scope, board } = board;
     let view = project::view(api, scope, board).await?;
     let Some(column) = project::column_holding(&view, issue.id) else {
-        support::note(term, &format!("#{} is not on {:?}", issue.number, board.title));
+        support::note(
+            term,
+            &format!(
+                "#{} is not on {}",
+                issue.number,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ),
+        );
         return Ok(());
     };
     project::remove_card(api, scope, board.id, column, issue.id).await
@@ -333,8 +347,10 @@ impl BoardFlag {
     /// The step, as a partial report names it: `put it on "Roadmap"`.
     fn step(self, title: &str) -> String {
         match self {
-            Self::Add => format!("put it on {title:?}"),
-            Self::Remove => format!("take it off {title:?}"),
+            Self::Add => format!("put it on {}", crate::output::table::defang_quoted_prose(title)),
+            Self::Remove => {
+                format!("take it off {}", crate::output::table::defang_quoted_prose(title))
+            }
         }
     }
 }

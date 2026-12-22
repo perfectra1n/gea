@@ -247,7 +247,8 @@ pub fn rename_target(args: &RenameArgs) -> Result<(Option<RepoArg>, String)> {
     };
     if name.contains('/') {
         return Err(usage(format!(
-            "repository name {name:?} cannot contain '/'. To change owners, use `gea transfer`."
+            "repository name {} cannot contain '/'. To change owners, use `gea transfer`.",
+            crate::output::table::defang_quoted(&name)
         )));
     }
     // Parsed here rather than by clap: which positional names the repository depends on how many

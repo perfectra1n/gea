@@ -20,7 +20,7 @@ use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::output::table::{defang_line, defang_prose_line};
+use crate::output::table::{defang_line, defang_prose_line, defang_quoted_prose};
 
 /// The flags a timeline takes, shared by `issue timeline` and `pr timeline`.
 #[derive(Debug, ClapArgs)]
@@ -197,7 +197,11 @@ pub fn describe(event: &TimelineComment, here: &RepoSlug) -> String {
             }
         }
         EventKind::ChangeTitle => {
-            format!("changed the title from {:?} to {:?}", event.old_title, event.new_title)
+            format!(
+                "changed the title from {} to {}",
+                defang_quoted_prose(&event.old_title),
+                defang_quoted_prose(&event.new_title)
+            )
         }
         EventKind::IssueRef | EventKind::CommentRef | EventKind::PullRef => {
             format!("referenced this from {}", issue_ref(event.ref_issue.as_ref(), here))
@@ -322,6 +326,19 @@ mod tests {
 
     fn event(json: serde_json::Value) -> TimelineComment {
         serde_json::from_value(json).expect("a timeline event")
+    }
+
+    /// Bug this prevents: a title change shown with Rust's debug quoting, which escapes a
+    /// joined emoji or a direction mark (`\u{200d}`, `\u{200f}`) a title holds. The titles are
+    /// prose in a prose sentence, defanged by the table as prose.
+    #[test]
+    fn a_title_change_shows_the_titles_as_prose() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let changed = event(serde_json::json!({
+            "type": "change_title", "old_title": "old", "new_title": format!("for the {family}"),
+        }));
+        let said = describe(&changed);
+        assert_eq!(said, format!("changed the title from \"old\" to \"for the {family}\""));
     }
 
     /// Bug this prevents: a label, a login or a branch named in an event's sentence keeping a

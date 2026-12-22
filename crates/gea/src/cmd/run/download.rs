@@ -33,8 +33,14 @@ use crate::output::{Dest, Term};
 use crate::runtime::Runtime;
 
 /// An artifact, called by its name.
-const ARTIFACT: Noun =
-    Noun { one: "artifact", many: "artifacts", called: "named", keys: "names", field: "name" };
+const ARTIFACT: Noun = Noun {
+    one: "artifact",
+    many: "artifacts",
+    called: "named",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 pub(super) async fn download(
     rt: &Runtime,
@@ -274,10 +280,14 @@ pub(super) fn choose<'a>(
 /// The directory an artifact unpacks into: its name, which the server chose, as one path
 /// component and nothing more.
 fn base_name(name: &str) -> Result<&std::ffi::OsStr> {
-    Path::new(name)
-        .file_name()
-        .filter(|base| *base == std::ffi::OsStr::new(name))
-        .ok_or_else(|| usage(format!("the artifact name {name:?} is not a usable directory name")))
+    Path::new(name).file_name().filter(|base| *base == std::ffi::OsStr::new(name)).ok_or_else(
+        || {
+            usage(format!(
+                "the artifact name {} is not a usable directory name",
+                crate::output::table::defang_quoted(name)
+            ))
+        },
+    )
 }
 
 #[cfg(test)]

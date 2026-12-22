@@ -453,13 +453,15 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
         Ok(label) => Some(label),
         Err(Miss::None { .. }) => None,
         Err(Miss::Ambiguous { hits }) => {
-            let names: Vec<String> =
-                hits.iter().map(|l| format!("{:?} (id {})", l.name, l.id)).collect();
+            let names: Vec<String> = hits
+                .iter()
+                .map(|l| format!("{} (id {})", crate::output::table::defang_quoted(&l.name), l.id))
+                .collect();
             let first = hits.first().map(|l| l.id.to_string()).unwrap_or_default();
             return Err(support::usage(format!(
-                "{scope} already has {} labels matching {:?} ignoring case: {}. {}",
+                "{scope} already has {} labels matching {} ignoring case: {}. {}",
                 hits.len(),
-                a.name,
+                crate::output::table::defang_quoted(&a.name),
                 names.join(", "),
                 resolve::by_id(resolve::LABEL, &scope.collection(), &first)
             )));
@@ -469,9 +471,9 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
         if !a.update_existing {
             // raw on purpose: the name goes into a printed command, which `Command` defangs
             return Err(support::usage(format!(
-                "{scope} already has a label called {:?}; pass --update-existing to update it, \
+                "{scope} already has a label called {}; pass --update-existing to update it, \
                  or `{}` to change it",
-                taken.name,
+                crate::output::table::defang_quoted(&taken.name),
                 scope_command(cx, scope, "label edit", &[&taken.name])
             )));
         }
@@ -485,9 +487,9 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
         };
         if patch.is_empty() {
             return Err(support::usage(format!(
-                "nothing to change on {:?}; with --update-existing, pass -c, -d/--description or \
+                "nothing to change on {}; with --update-existing, pass -c, -d/--description or \
                  --exclusive",
-                taken.name
+                crate::output::table::defang_quoted(&taken.name)
             )));
         }
         let label = shared::patch_label(cx, scope, taken.id, &patch).await?;
@@ -542,9 +544,9 @@ async fn edit(cx: &mut Cx, scope: &LabelScope, a: &EditArgs) -> Result<()> {
             all.iter().find(|l| l.id != existing.id && resolve::same_name_ci(&l.name, new))
     {
         return Err(support::usage(format!(
-            "{scope} already has a label called {:?}; pick another name, or delete that one \
+            "{scope} already has a label called {}; pick another name, or delete that one \
              first",
-            other.name
+            crate::output::table::defang_quoted(&other.name)
         )));
     }
     let label = shared::patch_label(cx, scope, existing.id, &patch).await?;
@@ -564,8 +566,8 @@ async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
     .await?;
     plan.confirm(a.yes, |existing| {
         format!(
-            "Delete label {:?} from {scope} (it is removed from every issue using it)",
-            existing.name
+            "Delete label {} from {scope} (it is removed from every issue using it)",
+            crate::output::table::defang_quoted(&existing.name)
         )
     })?;
     let api = &cx.api;
@@ -580,7 +582,12 @@ async fn delete(cx: &mut Cx, scope: &LabelScope, a: &DeleteArgs) -> Result<()> {
             }
             Ok(existing)
         },
-        |existing| format!("Deleted label {:?} from {scope}\n", existing.name),
+        |existing| {
+            format!(
+                "Deleted label {} from {scope}\n",
+                crate::output::table::defang_quoted(&existing.name)
+            )
+        },
     )
     .await
 }
@@ -762,7 +769,11 @@ fn shown(color: &str) -> String {
 
 fn emit(cx: &mut Cx, label: &Label, verb: &str, scope: &LabelScope) -> Result<()> {
     cx.emit.one_text(label, |_| {
-        format!("{verb} label {:?} ({}) in {scope}\n", label.name, shown(&label.color))
+        format!(
+            "{verb} label {} ({}) in {scope}\n",
+            crate::output::table::defang_quoted(&label.name),
+            shown(&label.color)
+        )
     })
 }
 

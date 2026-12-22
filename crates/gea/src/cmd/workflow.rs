@@ -820,8 +820,8 @@ fn check_inputs(
         [] => {}
         [only] => {
             return Err(support::usage(format!(
-                "{filename} requires the input {:?}; pass it with {}",
-                only.name,
+                "{filename} requires the input {}; pass it with {}",
+                crate::output::table::defang_quoted(&only.name),
                 flag_for(only)
             )));
         }

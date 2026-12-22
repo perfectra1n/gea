@@ -147,10 +147,39 @@ fn reaches(
     stream_is_terminal: impl Fn(Stream) -> bool,
     path_is_terminal: impl Fn(&Path) -> bool,
 ) -> bool {
+    match landing(dest, report_owns) {
+        Landing::Stream(stream) => stream_is_terminal(stream),
+        Landing::Path(path) => path_is_terminal(path),
+    }
+}
+
+/// Whether what is written to `dest` lands in a regular file (`> out.txt`, or `--output`
+/// naming one), by where [`open_dest_as`] routes it: an `--output` the dry-run report owns is
+/// judged by stderr, where its text goes, not by the path.
+pub fn lands_in_a_file(dest: &Dest) -> bool {
+    match landing(dest, crate::session::report_owns_output) {
+        Landing::Stream(stream) => tty::stream_is_a_file(stream),
+        Landing::Path(path) => std::fs::metadata(path).is_ok_and(|m| m.is_file()),
+    }
+}
+
+/// Where what is written to `dest` really lands.
+#[derive(Debug, PartialEq, Eq)]
+enum Landing<'a> {
+    /// One of the process's own streams.
+    Stream(Stream),
+    /// `--output`'s file.
+    Path(&'a Path),
+}
+
+/// Where [`open_dest_as`] routes `dest`: stdout's stream in this run ([`Stream::current`]),
+/// stderr for an `--output` the dry-run report owns (`report_owns`), or the file itself. The
+/// one routing every "is it a terminal" and "is it a file" question asks.
+fn landing(dest: &Dest, report_owns: impl Fn(&Path) -> bool) -> Landing<'_> {
     match dest {
-        Dest::Stdout => stream_is_terminal(Stream::current()),
-        Dest::File(path) if report_owns(path) => stream_is_terminal(Stream::Stderr),
-        Dest::File(path) => path_is_terminal(path),
+        Dest::Stdout => Landing::Stream(Stream::current()),
+        Dest::File(path) if report_owns(path) => Landing::Stream(Stream::Stderr),
+        Dest::File(path) => Landing::Path(path),
     }
 }
 
@@ -503,10 +532,74 @@ pub mod capture {
 /// A destination file, created or truncated — every time, whatever was opened before. The
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
+///
+/// Opened without waiting (a serial line with no carrier cannot hold the open), and judged by
+/// what was opened rather than by a look at the path beforehand; the descriptor then waits
+/// again for the writes. A FIFO with no reader yet is opened again, waiting for one, as a
+/// shell redirect does (`gea issue list --output p & cat p`), and the descriptor that open
+/// gives must still be a FIFO. Only a credential's FIFO fails at once when nobody reads it.
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
-    let file = opening().write(true).create(true).truncate(true).open(path)?;
+    create_file_settled(path, blocking)
+}
+
+/// [`create_file`], with the step that makes the descriptor wait again a parameter: the seam a
+/// test fails it through. A failure there removes a file the open made.
+fn create_file_settled(
+    path: &Path,
+    block: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<std::fs::File> {
+    let mut options = opening();
+    // Not truncated on open: an existing file is emptied only once its descriptor is settled,
+    // so a failure before then leaves what it held.
+    options.write(true).create(true).truncate(false);
+    // Only to know what to remove if the open's last step fails: the open itself decides the
+    // rest from its descriptor.
+    let existed = std::fs::symlink_metadata(path).is_ok();
+    let file = match without_waiting(&mut options).open(path) {
+        Ok(file) => file,
+        Err(e) if nobody_reads(&e, path) => {
+            let mut waiting = opening();
+            let file = waiting.write(true).open(path)?;
+            if !is_fifo(&file)? {
+                return Err(io::Error::other(format!(
+                    "{} changed from a FIFO to something else while it was opened",
+                    path.display()
+                )));
+            }
+            crate::session::note_opened(path);
+            return Ok(file);
+        }
+        Err(e) => return Err(e),
+    };
+    let made = (!existed).then(|| path.to_path_buf());
+    let (file, _) = settled((file, made), block)?;
+    if file.metadata()?.is_file() {
+        file.set_len(0)?;
+    }
     crate::session::note_opened(path);
     Ok(file)
+}
+
+/// Whether `file`'s descriptor is a FIFO.
+fn is_fifo(file: &std::fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        Ok(file.metadata()?.file_type().is_fifo())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
+/// The error for a FIFO at `path` that nobody is reading.
+fn no_reader(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        format!("{} is a FIFO nobody is reading; start its reader first", path.display()),
+    )
 }
 
 /// Where a [`Secrecy::Secret`] goes. Opened before anything is asked of the server, and
@@ -705,15 +798,7 @@ fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)>
                     let (file, target) = create_through(path)?;
                     (file, Some(target))
                 }
-                Err(e) if nobody_reads(&e) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        format!(
-                            "{} is a FIFO nobody is reading; start its reader first",
-                            path.display()
-                        ),
-                    ));
-                }
+                Err(e) if nobody_reads(&e, path) => return Err(no_reader(path)),
                 Err(e) => return Err(e),
             }
         }
@@ -816,15 +901,18 @@ fn blocking(_file: &std::fs::File) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `e` is a non-waiting open of a FIFO that has no reader.
-fn nobody_reads(e: &io::Error) -> bool {
+/// Whether `e` is a non-waiting open of a FIFO that has no reader: `ENXIO`, and `path` is a
+/// FIFO. A socket or a device gives `ENXIO` too, and is not blamed on a reader.
+fn nobody_reads(e: &io::Error, path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::FileTypeExt;
         e.raw_os_error() == Some(libc::ENXIO)
+            && std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
     }
     #[cfg(not(unix))]
     {
-        let _ = e;
+        let _ = (e, path);
         false
     }
 }
@@ -1408,6 +1496,83 @@ mod tests {
         assert!(dir.path().join("target").exists());
     }
 
+    /// Bug this prevents: `--output` naming a socket (which `open` refuses with the same
+    /// "no such device" a FIFO without a reader gives) blamed on a FIFO nobody reads. Only a
+    /// FIFO is called one; anything else gets the system's own error.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_not_called_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let e = open_dest_as(&Dest::File(socket), Secrecy::Secret).map(drop).unwrap_err();
+        assert!(!e.to_string().contains("FIFO"), "{e}");
+    }
+
+    /// Bug this prevents: `--output /dev/ttyS0` (a serial line with no carrier) hanging the
+    /// command in the open that writes to it, and the choice of how to open made from a look at
+    /// the path that another process could change before the open. Every output file is opened
+    /// without waiting, judged by its descriptor, and made to wait again for the writes.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_file_is_opened_without_waiting_and_judged_by_its_descriptor() {
+        let file = create_file(Path::new("/dev/null")).unwrap();
+        let flags = rustix::fs::fcntl_getfl(&file).unwrap();
+        assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK));
+    }
+
+    /// Bug this prevents: `mkfifo p; gea issue list --output p & cat p` failing because the
+    /// writer started before its reader. Plain output to a FIFO waits for a reader, as a shell
+    /// redirect does; only a credential's FIFO fails at once when nobody reads it.
+    #[cfg(unix)]
+    #[test]
+    fn plain_output_to_a_fifo_waits_for_its_reader() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || -> io::Result<()> {
+                let mut file = create_file(&fifo)?;
+                file.write_all(b"listed\n")
+            })
+        };
+        // The writer is first, then its reader comes. A writer that gave up rather than wait
+        // has finished already: fail here, not by hanging in the reader's open.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if writer.is_finished() {
+            panic!("the writer did not wait for its reader: {:?}", writer.join().unwrap());
+        }
+        let mut got = String::new();
+        std::fs::File::open(&fifo).unwrap().read_to_string(&mut got).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(got, "listed\n");
+    }
+
+    /// Bug this prevents: plain output's `--output` file left behind, empty, when making its
+    /// descriptor wait again failed after the open created it. A file the open made is removed;
+    /// one that was there is left.
+    #[test]
+    fn a_failed_plain_open_removes_the_file_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = |_: &std::fs::File| -> io::Result<()> { Err(io::Error::other("fcntl")) };
+        let fresh = dir.path().join("fresh");
+        assert!(create_file_settled(&fresh, failing).is_err());
+        assert!(!fresh.exists());
+        // One that was there keeps what it held: it is emptied only once the open succeeded.
+        let had = dir.path().join("had");
+        std::fs::write(&had, "an earlier run's output").unwrap();
+        assert!(create_file_settled(&had, failing).is_err());
+        assert_eq!(std::fs::read_to_string(&had).unwrap(), "an earlier run's output");
+        let file = create_file_settled(&had, |_| Ok(())).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&had).unwrap(), "", "emptied once opened");
+    }
+
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
     /// block again failed after the open.
     #[test]
@@ -1441,6 +1606,20 @@ mod tests {
         assert!(reaches(&file, |_| false, |_| false, |_| true));
         // Stdout: the stream it is in this run.
         assert!(!reaches(&Dest::Stdout, |_| false, tty_stderr, not_a_tty));
+    }
+
+    /// **Security.** Bug this prevents: a dry run whose JSON report owns `--output report.json`
+    /// (so the command's text goes to stderr) judging by the path, so a leftover regular
+    /// `report.json` made server text go to a terminal stderr unfiltered, as if into a file.
+    /// Where the text lands is decided once, as `open_dest_as` routes it, and both "is it a
+    /// terminal" and "is it a file" ask that.
+    #[test]
+    fn a_report_owned_output_is_judged_by_the_stream_it_goes_to() {
+        let path = PathBuf::from("/tmp/report.json");
+        let file = Dest::File(path.clone());
+        assert_eq!(landing(&file, |p| p == path.as_path()), Landing::Stream(Stream::Stderr));
+        assert_eq!(landing(&file, |_| false), Landing::Path(path.as_path()));
+        assert_eq!(landing(&Dest::Stdout, |_| false), Landing::Stream(Stream::current()));
     }
 
     /// Bug this prevents: whether this run made the file decided by a look before the open, so
@@ -1517,8 +1696,9 @@ mod tests {
     /// The output filter catches every control but the SGR and OSC 8 sequences gea draws itself,
     /// so such a value can still hide text or fake a link; `notification view` and `wiki view`
     /// did. Every `format!`, `write!`, `writeln!` or `push_str` here that puts one of the fields
-    /// below into its text must defang it (`defang_line`, `defang_block`,
-    /// `render::markdown`, `sanitize`), format it with `{:?}` (which escapes controls), or say on
+    /// below into its text must defang it (`defang_line`, `defang_block`, `defang_quoted`,
+    /// `render::markdown`, `sanitize`; `{:?}` is not one: its quoting escapes the joiners and
+    /// marks prose keeps, and is not gea's to choose for display), or say on
     /// its line, or the one above, `// raw on purpose: <why>` (a request body, a value that
     /// is defanged where it is printed).
     #[test]
@@ -1602,7 +1782,7 @@ mod tests {
                             (FIELDS.iter().any(|f| names(arg, f))
                                 || tainted.iter().any(|local| mentions(arg, local)))
                                 && !SAFE.iter().any(|s| arg.contains(s))
-                        });
+                        }) || debug_quotes_a_named_local(call, FIELDS);
                         // A whole call defanged where it is used: `defang_line(&format!(..))`.
                         let wrapped = ["defang_line(&", "defang_prose_line(&", "defang_block(&"]
                             .iter()
@@ -1640,9 +1820,18 @@ mod tests {
     /// means it `// name on purpose: <why>`.
     #[test]
     fn prose_is_not_shown_through_the_name_filter() {
-        const PROSE: &[&str] =
-            &["title", "display_title", "body", "description", "message", "subject", "full_name"];
-        const SINKS: &[&str] = &["defang_line(", "Cell::name(", "fact_name(", "name_row("];
+        // A person's location is prose too, as `user view` and `org view` show it.
+        const PROSE: &[&str] = &[
+            "title",
+            "display_title",
+            "body",
+            "description",
+            "message",
+            "subject",
+            "full_name",
+            "location",
+        ];
+        const SINKS: &[&str] = PROSE_SINKS;
         // The receivers whose `full_name` is a repository's `owner/name`.
         const REPOS: &[&str] = &["repo", "r", "fork", "parent", "source", "updated"];
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1703,6 +1892,21 @@ mod tests {
              `// name on purpose: <why>`:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// What the prose scan treats as the name filter: a prose field passed to one is flagged.
+    /// `defang_quoted(` is the name form; `defang_quoted_prose(` does not match it.
+    const PROSE_SINKS: &[&str] =
+        &["defang_line(", "defang_quoted(", "Cell::name(", "fact_name(", "name_row("];
+
+    /// Bug this prevents: a title quoted in a message with `defang_quoted`, the name form, which
+    /// escapes the joiners and marks a title keeps, passing the prose scan. The quoted name form
+    /// is a sink; the quoted prose form is not one.
+    #[test]
+    fn the_prose_scan_counts_the_quoted_name_form() {
+        let sinks_in = |code: &str| PROSE_SINKS.iter().filter(|s| code.contains(*s)).count();
+        assert_eq!(sinks_in("defang_quoted(&m.title)"), 1);
+        assert_eq!(sinks_in("defang_quoted_prose(&m.title)"), 0);
     }
 
     /// Whether `call` reads one of the `prose` fields (`x.title`), a local named after one
@@ -1782,6 +1986,51 @@ mod tests {
         assert!(reads_prose("defang_line(issue_title)", prose, repos));
     }
 
+    /// Whether `call` debug-quotes a local named after a server field: `{title:?}`, or `{:?}`
+    /// given a bare `title` or `name`. A parameter or a pattern binding has no field access to
+    /// follow, but its name says what it holds, and debug quoting is not a defang for display.
+    fn debug_quotes_a_named_local(call: &str, fields: &[&str]) -> bool {
+        let Some(open) = call.find('(') else { return false };
+        let args = split_args(&call[open + 1..call.len().saturating_sub(1)]);
+        let Some(literal_at) = args.iter().position(|a| a.trim_start().starts_with('"')) else {
+            return false;
+        };
+        let literal = args[literal_at];
+        let positional = &args[literal_at + 1..];
+        let named = |word: &str| fields.contains(&word.trim().trim_start_matches('&'));
+        let mut next = 0;
+        let mut rest = literal;
+        while let Some(at) = rest.find('{') {
+            if rest[at + 1..].starts_with('{') {
+                rest = &rest[at + 2..];
+                continue;
+            }
+            let close = rest[at..].find('}').map_or(rest.len(), |c| at + c);
+            let (name, spec) =
+                rest[at + 1..close].split_once(':').unwrap_or((&rest[at + 1..close], ""));
+            let arg = if name.is_empty() {
+                next += 1;
+                positional.get(next - 1).copied()
+            } else {
+                Some(name)
+            };
+            if spec.ends_with('?') && arg.is_some_and(named) {
+                return true;
+            }
+            rest = &rest[(close + 1).min(rest.len())..];
+        }
+        false
+    }
+
+    #[test]
+    fn debug_quoting_a_named_local_is_flagged() {
+        let fields = &["title", "name"];
+        assert!(debug_quotes_a_named_local(r#"format!("put it on {title:?}")"#, fields));
+        assert!(debug_quotes_a_named_local(r#"format!("remote {:?} is", name)"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("put it on {title}")"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("{:?}", e.kind())"#, fields));
+    }
+
     /// `line` without its `//` comment, ignoring a `//` inside a string literal.
     fn strip_comment(line: &str) -> String {
         let mut in_str = false;
@@ -1856,7 +2105,10 @@ mod tests {
                 // An inline capture (`{name}`) shows the local of that name.
                 Some(name)
             };
-            if let Some(arg) = arg.filter(|_| !spec.ends_with('?')) {
+            // `{:?}` shows the value too: Rust's debug quoting escapes controls, but also every
+            // joiner and mark prose keeps, and is not gea's to choose for display.
+            let _ = spec;
+            if let Some(arg) = arg {
                 shown.push(arg);
             }
             rest = &rest[(close + 1).min(rest.len())..];
@@ -2030,15 +2282,18 @@ mod tests {
         })
     }
 
-    /// Whether `call` reads the field `.name` (not a method `.name(`, and not a longer name).
+    /// Whether `call` reads the field `.name`, or its getter `.name()` (not a longer name, and
+    /// not a method that takes arguments).
     fn names(call: &str, name: &str) -> bool {
         let needle = format!(".{name}");
         call.match_indices(&needle).any(|(at, _)| {
             // A field of a value (`x.name`, `f().name`, `v[0].name`), not a range (`..name`).
             let before = call[..at].chars().next_back();
-            let after = call[at + needle.len()..].chars().next();
+            let rest = &call[at + needle.len()..];
+            let after = rest.chars().next();
+            let getter = rest.starts_with("()");
             before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '?'))
-                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
+                && (getter || !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '('))
         })
     }
 
@@ -2046,14 +2301,20 @@ mod tests {
     fn the_server_text_scan_reads_placeholders_and_fields() {
         let shown = |call: &'static str| shown_raw(call, call.find('(').unwrap() + 1);
         assert_eq!(shown(r#"format!("{} {x}", a.title)"#), [" a.title", "x"]);
-        assert!(shown(r#"format!("Deleted {:?}", a.title)"#).is_empty());
-        assert_eq!(shown(r#"format!("{{lit}} {} {:?}", n, a.title)"#), [" n"]);
-        assert_eq!(shown(r#"writeln!(out, "{1} {0:?}", a.title, b.login)"#), [" b.login"]);
+        // `{:?}` shows the value too: debug quoting is not a defang for display.
+        assert_eq!(shown(r#"format!("Deleted {:?}", a.title)"#), [" a.title"]);
+        assert_eq!(shown(r#"format!("{{lit}} {} {:?}", n, a.title)"#), [" n", " a.title"]);
+        assert_eq!(
+            shown(r#"writeln!(out, "{1} {0:?}", a.title, b.login)"#),
+            [" b.login", " a.title"]
+        );
         assert_eq!(shown(r#"push_str(&x.body)"#), ["&x.body"]);
         assert!(shown(r#"push_str(&format!("{}", x.body))"#).is_empty());
         assert!(names("format!(\"{}\", pr.title)", "title"));
         assert!(!names("format!(\"{}\", pr.title_len)", "title"));
-        assert!(!names("format!(\"{}\", pr.title())", "title"));
+        // A getter reads the field as much as the field does.
+        assert!(names("format!(\"{}\", board.title())", "title"));
+        assert!(!names("format!(\"{}\", pr.title_of(x))", "title"));
         assert_eq!(call_text("format!(\"a ) b\", x) tail", 8), "format!(\"a ) b\", x)");
         assert_eq!(strip_comment(r#"let x = "a // b"; // note"#), r#"let x = "a // b"; "#);
         let code = "let who = c.user.map(|u| u.login.clone()); let ok = defang_line(&u.login);";
@@ -2063,7 +2324,10 @@ mod tests {
         let code = "let Issue { title, .. } = &i; let (title, n) = (defang_line(title), 1);";
         assert!(tainted_locals(code, &["title"], &["defang"]).is_empty(), "a defanged rebinding");
         assert!(!names("&body[..body.len()]", "body"), "a range is not a field");
-        assert_eq!(shown(r##"format!("#{number} ({name}) {title:?}")"##), ["number", "name"]);
+        assert_eq!(
+            shown(r##"format!("#{number} ({name}) {title:?}")"##),
+            ["number", "name", "title"]
+        );
         assert!(mentions("&who", "who") && mentions("who.as_str()", "who"));
         assert!(!mentions("who.len", "who") && !mentions("x.who", "who"));
         assert!(!mentions("whom", "who"));

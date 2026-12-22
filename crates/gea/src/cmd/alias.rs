@@ -200,7 +200,8 @@ fn set_in(config: &mut Config, name: &str, expansion: &str, clobber: bool) -> Re
         Some(old) if clobber => Set::Replaced { old },
         Some(old) => {
             return Err(support::usage(format!(
-                "{name:?} already expands to {old:?}; pass --clobber to replace it"
+                "{} already expands to {old:?}; pass --clobber to replace it",
+                crate::output::table::defang_quoted(name)
             )));
         }
     };
@@ -217,14 +218,16 @@ fn set_in(config: &mut Config, name: &str, expansion: &str, clobber: bool) -> Re
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name.starts_with('-') || name.split_whitespace().count() != 1 {
         return Err(support::usage(format!(
-            "{name:?} is not a usable alias name: it must be a single word that does not start \
-             with '-'"
+            "{} is not a usable alias name: it must be a single word that does not start \
+             with '-'",
+            crate::output::table::defang_quoted(name)
         )));
     }
     if super::completion::command_names().iter().any(|c| c == name) {
         return Err(support::usage(format!(
-            "{name:?} is already a real gea command, so an alias by that name could never run; \
-             `gea {name} --help` shows what it does. Pick another name."
+            "{} is already a real gea command, so an alias by that name could never run; \
+             `gea {name} --help` shows what it does. Pick another name.",
+            crate::output::table::defang_quoted(name)
         )));
     }
     Ok(())
@@ -235,12 +238,16 @@ fn check_name(name: &str) -> Result<()> {
 fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, String>) -> Result<()> {
     let words = split(expansion)?;
     let Some(head) = words.first() else {
-        return Err(support::usage(format!("the expansion for {name:?} is empty")));
+        return Err(support::usage(format!(
+            "the expansion for {} is empty",
+            crate::output::table::defang_quoted(name)
+        )));
     };
     if head.starts_with('-') {
         return Err(support::usage(format!(
-            "the expansion for {name:?} starts with the flag {head:?}; it has to start with a \
-             command, because that is the word gea will look up"
+            "the expansion for {} starts with the flag {head:?}; it has to start with a \
+             command, because that is the word gea will look up",
+            crate::output::table::defang_quoted(name)
         )));
     }
     let known_command = super::completion::command_names().iter().any(|c| c == head);
@@ -249,8 +256,9 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
         || head == name;
     if !known_command && !known_alias {
         return Err(support::usage(format!(
-            "{head:?} is not a real gea command or an existing alias, so {name:?} could never run; \
-             `gea --help` lists the commands and `gea raw search {head}` searches the API"
+            "{head:?} is not a real gea command or an existing alias, so {} could never run; \
+             `gea --help` lists the commands and `gea raw search {head}` searches the API",
+            crate::output::table::defang_quoted(name)
         )));
     }
 
@@ -358,7 +366,7 @@ fn delete_in(config: &mut Config, names: &[String]) -> Result<Vec<(String, Strin
     for name in names.iter().filter(|n| seen.insert(n.as_str())) {
         match config.alias(name) {
             Some(expansion) => found.push((name.clone(), expansion)),
-            None => missing.push(format!("{name:?}")),
+            None => missing.push(crate::output::table::defang_quoted(name).to_string()),
         }
     }
     if !missing.is_empty() {
@@ -727,10 +735,15 @@ fn expand_words(
             seen.push(head);
             // Reachable only from a hand-edited config.toml, since `set` refuses cycles. Still
             // checked, because the alternative is an infinite loop before any output.
+            // The fix is built by the shared builder, which quotes the name and defangs it.
+            let fix = gitea_core::error::render::command_with("alias delete", &[name], None, None);
+            let chain: Vec<String> =
+                seen.iter().map(|s| crate::output::table::defang_line(s)).collect();
             return Err(support::usage(format!(
-                "the alias {name:?} expands in a loop: {}. Fix it with `gea alias delete \
-                 {name}` or by editing config.toml.",
-                seen.join(" -> ")
+                "the alias {} expands in a loop: {}. Fix it with `{fix}` or by editing \
+                 config.toml.",
+                crate::output::table::defang_quoted(name),
+                chain.join(" -> ")
             )));
         }
         // A user alias a command now has the name of is the command, past the first word too.
@@ -758,8 +771,9 @@ fn expand_words(
     }
 
     Err(support::usage(format!(
-        "the alias {name:?} expands through more than {MAX_DEPTH} other aliases; that is almost \
-         certainly a mistake"
+        "the alias {} expands through more than {MAX_DEPTH} other aliases; that is almost \
+         certainly a mistake",
+        crate::output::table::defang_quoted(name)
     )))
 }
 
@@ -786,7 +800,8 @@ fn substitute(name: &str, words: &[String], args: &[String]) -> Result<(Vec<Stri
                     let idx = n as usize - 1;
                     let Some(value) = args.get(idx) else {
                         return Err(support::usage(format!(
-                            "alias {name:?} requires at least {n} arguments (uses ${n}); received {}",
+                            "alias {} requires at least {n} arguments (uses ${n}); received {}",
+                            crate::output::table::defang_quoted(name),
                             args.len()
                         )));
                     };
@@ -872,6 +887,20 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: the fix for an alias loop printed with the alias's name
+    /// pasted into the command as it was, so a hand-edited name with a space, a `;` or an
+    /// escape sequence made a command that runs something else or drives the terminal. The
+    /// command is built by the shared builder, which quotes its operands and defangs it.
+    #[test]
+    fn the_command_for_an_alias_loop_quotes_the_name() {
+        let name = "x;rm\u{1b}]0;t\u{7}";
+        let aliases: BTreeMap<String, String> =
+            [(name.to_owned(), name.to_owned())].into_iter().collect();
+        let e = expand_words(name, &[], &aliases, &BTreeMap::new()).unwrap_err();
+        let fix = gitea_core::error::render::command_with("alias delete", &[name], None, None);
+        assert!(e.to_string().contains(&format!("`{fix}`")), "{e}");
+    }
 
     /// Bug this prevents: `gea alias set <name>` in the note, which a shell reads as a redirect.
     #[test]

@@ -95,10 +95,16 @@ fn probe(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
         && std::fs::OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NOCTTY)
+            .custom_flags(PROBE_FLAGS)
             .open(path)
             .is_ok_and(|f| f.is_terminal())
 }
+
+/// The probe's open flags: without waiting (a serial line with no carrier would hold `open`
+/// for ever) and without becoming the process's controlling terminal. The probe only asks;
+/// nothing is written through it.
+#[cfg(unix)]
+const PROBE_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOCTTY;
 
 #[cfg(all(unix, test))]
 static PROBES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
@@ -119,7 +125,54 @@ pub fn path_is_terminal(_path: &std::path::Path) -> bool {
 
 /// Whether `stream` really is a terminal, ignoring `GEA_FORCE_TTY`.
 pub fn stream_is_terminal(stream: Stream) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = testing::STREAMS.with(std::cell::Cell::get) {
+        return answer;
+    }
     is_terminal(stream)
+}
+
+/// Whether `stream` is a regular file (`> out.txt`), by its descriptor: where output is
+/// written as its exact bytes, whatever terminal it is drawn for.
+pub fn stream_is_a_file(stream: Stream) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = testing::FILE.with(std::cell::Cell::get) {
+        return answer;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let stat = match stream {
+            Stream::Stdout => rustix::fs::fstat(std::io::stdout().as_fd()),
+            Stream::Stderr => rustix::fs::fstat(std::io::stderr().as_fd()),
+        };
+        stat.is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_file())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        false
+    }
+}
+
+/// Test seams for the process's own streams.
+#[cfg(test)]
+pub mod testing {
+    thread_local! {
+        pub(super) static STREAMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        pub(super) static FILE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Have [`super::stream_is_a_file`] answer `answer` on this thread.
+    pub fn stdout_is_a_file(answer: bool) {
+        FILE.with(|f| f.set(Some(answer)));
+    }
+
+    /// Have [`super::stream_is_terminal`] answer `answer` on this thread, whatever the real
+    /// stdout and stderr are, so a test does not depend on how `cargo test` was run.
+    pub fn streams_are_terminals(answer: bool) {
+        STREAMS.with(|s| s.set(Some(answer)));
+    }
 }
 
 fn is_terminal(stream: Stream) -> bool {
@@ -275,6 +328,16 @@ fn real_width(stream: Stream) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--output /dev/ttyS0`, a serial line with no carrier, hanging the
+    /// probe in `open`, which waits for carrier unless told not to. The probe opens without
+    /// waiting, and without making the terminal the process's controlling one.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_opens_without_waiting() {
+        assert_eq!(PROBE_FLAGS & libc::O_NONBLOCK, libc::O_NONBLOCK);
+        assert_eq!(PROBE_FLAGS & libc::O_NOCTTY, libc::O_NOCTTY);
+    }
 
     /// Bug this prevents: `--output PATH` probed again for every write that asks how to draw
     /// (each probe an `open` of the device), and a probe of a terminal the process has none of

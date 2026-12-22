@@ -233,8 +233,14 @@ pub enum Host {
 }
 
 /// How an attachment is spoken of in a lookup's refusal.
-const ATTACHMENT: Noun =
-    Noun { one: "attachment", many: "attachments", called: "called", keys: "names", field: "name" };
+const ATTACHMENT: Noun = Noun {
+    one: "attachment",
+    many: "attachments",
+    called: "called",
+    keys: "names",
+    field: "name",
+    prose: false,
+};
 
 impl Host {
     /// The API route the attachments here live at, for the commands that pick one by id.
@@ -452,7 +458,7 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
         if a.clobber {
             retry = retry.flag("--clobber");
         }
-        let attach = format!("attach {shown} as {name:?}");
+        let attach = format!("attach {shown} as {}", crate::output::table::defang_quoted(name));
         let new = match upload_one(rt, api, slug, host, path, name).await {
             Ok(new) => {
                 steps.record(attach, retry, Ok(()))?;
@@ -469,7 +475,15 @@ async fn upload(rt: &Runtime, here: &Here<'_>, a: &UploadArgs, emit: &mut Emit) 
                 .retry(&steps, group, "delete", &[name])
                 .flag(&format!("--id {} --yes", old.id));
             let deleted = host.delete(api, slug, old.id).await;
-            steps.record(format!("delete the old {name:?} (id {})", old.id), retry, deleted)?;
+            steps.record(
+                format!(
+                    "delete the old {} (id {})",
+                    crate::output::table::defang_quoted(name),
+                    old.id
+                ),
+                retry,
+                deleted,
+            )?;
         }
         uploaded.push(new);
     }
@@ -511,7 +525,8 @@ fn upload_names(files: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> 
     for (i, name) in names.iter().enumerate() {
         if names[..i].contains(name) {
             return Err(support::usage(format!(
-                "two of the files would both be attached as {name:?}; rename one first"
+                "two of the files would both be attached as {}; rename one first",
+                crate::output::table::defang_quoted(name)
             )));
         }
     }
@@ -524,8 +539,9 @@ fn upload_names(files: &[PathBuf], rename: Option<&str>) -> Result<Vec<String>> 
 fn refuse_taken(host: Host, existing: &[Attachment], names: &[String], remedy: &str) -> Result<()> {
     match names.iter().find(|name| existing.iter().any(|a| a.name == **name)) {
         Some(name) => Err(support::usage(format!(
-            "{} already has an attachment called {name:?}; {remedy}",
-            host.label()
+            "{} already has an attachment called {}; {remedy}",
+            host.label(),
+            crate::output::table::defang_quoted(name)
         ))),
         None => Ok(()),
     }
@@ -600,7 +616,12 @@ async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
     refuse_taken(here.host, &others, std::slice::from_ref(&a.name), "pick another name")?;
     let renamed = here.host.rename(here.api, here.slug, old.id, &a.name).await?;
     emit.one_text(&renamed, |_| {
-        format!("Renamed {:?} to {:?} on {}\n", old.name, renamed.name, defang_line(holder.name))
+        format!(
+            "Renamed {} to {} on {}\n",
+            crate::output::table::defang_quoted(&old.name),
+            crate::output::table::defang_quoted(&renamed.name),
+            defang_line(holder.name)
+        )
     })
 }
 
@@ -614,12 +635,20 @@ async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> 
     )
     .await?;
     plan.confirm(a.yes, |attachment| {
-        format!("delete attachment {:?} from {}", attachment.name, defang_line(holder.name))
+        format!(
+            "delete attachment {} from {}",
+            crate::output::table::defang_quoted(&attachment.name),
+            defang_line(holder.name)
+        )
     })?;
     plan.run(async |attachment| {
         host.delete(api, slug, attachment.id).await?;
         emit.one_text(&attachment, |_| {
-            format!("Deleted {:?} from {}\n", attachment.name, defang_line(holder.name))
+            format!(
+                "Deleted {} from {}\n",
+                crate::output::table::defang_quoted(&attachment.name),
+                defang_line(holder.name)
+            )
         })
     })
     .await
@@ -637,8 +666,9 @@ fn named<'a>(
     if let Some(id) = id {
         return items.iter().find(|a| a.id == id && a.name == name).ok_or_else(|| {
             support::usage(format!(
-                "{} has no attachment {name:?} with id {id}; `{}` lists them",
+                "{} has no attachment {} with id {id}; `{}` lists them",
                 defang_line(holder.name),
+                crate::output::table::defang_quoted(name),
                 here.gea("list")
             ))
         });
@@ -646,9 +676,10 @@ fn named<'a>(
     pick(items, name, |a| a.name.as_str(), Matching::Exact).map_err(|miss| match miss {
         Miss::None { known } => known_miss(known, name, holder),
         Miss::Ambiguous { hits } => support::usage(format!(
-            "{} has {} attachments called {name:?} (ids {}); pick one with --id",
+            "{} has {} attachments called {} (ids {}); pick one with --id",
             defang_line(holder.name),
             hits.len(),
+            crate::output::table::defang_quoted(name),
             hits.iter().map(|a| a.id.to_string()).collect::<Vec<_>>().join(", ")
         )),
     })

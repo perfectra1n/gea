@@ -281,7 +281,10 @@ impl SaveArgs {
             }
         }
         let base = Path::new(name).file_name().ok_or_else(|| {
-            support::usage(format!("the attachment name {name:?} is not a usable file name"))
+            support::usage(format!(
+                "the attachment name {} is not a usable file name",
+                crate::output::table::defang_quoted(name)
+            ))
         })?;
         Ok(Dest::File(dir.join(base)))
     }
@@ -371,12 +374,12 @@ pub fn select<'a>(
         });
         let Some(twin) = twin else { continue };
         return Err(support::usage(format!(
-            "{} has {}s called {:?} and {:?}, which would be saved to one file; rename one of \
+            "{} has {}s called {} and {}, which would be saved to one file; rename one of \
              them first",
             defang_line(holder.name),
             holder.noun.one,
-            twin.name,
-            a.name
+            crate::output::table::defang_quoted(&twin.name),
+            crate::output::table::defang_quoted(&a.name)
         )));
     }
     Ok(picked)
@@ -466,13 +469,15 @@ fn ambiguous(holder: &Holder<'_>, name: &str, hits: Vec<&Attachment>) -> gitea_c
     if exact.len() > 1 {
         return by_id(holder, name, exact);
     }
-    let called: Vec<String> = hits.iter().map(|a| format!("{:?}", a.name)).collect();
+    let called: Vec<String> =
+        hits.iter().map(|a| crate::output::table::defang_quoted(&a.name)).collect();
     support::usage(format!(
-        "{} has {}s called {}, which all match {name:?} ignoring case; name one exactly as it is \
+        "{} has {}s called {}, which all match {} ignoring case; name one exactly as it is \
          called",
         defang_line(holder.name),
         holder.noun.one,
-        defang_line(&called.join(" and "))
+        defang_line(&called.join(" and ")),
+        crate::output::table::defang_quoted(name)
     ))
 }
 
@@ -697,6 +702,7 @@ mod tests {
             called: "called",
             keys: "names",
             field: "name",
+            prose: false,
         },
         name: "v1.0.0",
         collection: "repos/o/r/releases/3/assets",

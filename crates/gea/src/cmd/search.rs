@@ -499,7 +499,7 @@ async fn users(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &QueryArg
             t.row([
                 Cell::name(u.login.clone()),
                 Cell::prose(u.full_name.clone()),
-                Cell::name(u.location.clone()),
+                Cell::prose(u.location.clone()),
                 Cell::name(u.followers_count.to_string()),
             ]);
         }

@@ -375,10 +375,10 @@ impl Draft {
             support::note(
                 rt.term(),
                 &format!(
-                    "--fill: {n} commit{} in {}..HEAD, title {:?}",
+                    "--fill: {n} commit{} in {}..HEAD, title {}",
                     if n == 1 { "" } else { "s" },
                     range.label,
-                    filled.draft.title
+                    crate::output::table::defang_quoted_prose(&filled.draft.title)
                 ),
             );
             let filled = filled.draft;
