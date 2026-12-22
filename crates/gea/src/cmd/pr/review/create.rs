@@ -212,6 +212,14 @@ pub async fn run(
         return send(rt, globals, args, &api, &found, checked, emit).await;
     }
     let event = checked.event;
+    // A verdict given with the flags is refused over a pending draft before the editor opens,
+    // so nobody writes comments only to have them refused. (Asked for later, the verdict may be
+    // "pending", which adds to the draft; the choice is checked once made.)
+    if let Some(event) = &event
+        && *event != ReviewStateType::Pending
+    {
+        drafted(&api, &found, rt.host(), event, (args, 0)).await?;
+    }
     let edited = edit_on_diff(rt, &api, &found).await?;
     if nothing_to_send(edited.comments.is_empty(), event.is_none(), args.body.given()) {
         support::note(rt.term(), "no comments were written and no verdict given; nothing to send");
@@ -1138,6 +1146,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
+    }
+
+    /// Bug this prevents: `--in-editor -a` over a pending draft opened the diff in the editor,
+    /// let the comments be written, and only then refused. The drafts are looked for first.
+    #[test]
+    fn an_editor_review_with_a_verdict_over_a_draft_is_refused_before_the_editor() {
+        let fake = fake_with(MY_DRAFT);
+        crate::runtime::testing::configure("editor", "false");
+        let argv = ["pr", "review", "42", "-R", "o/r", "--in-editor", "-a"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("pending review 7"), "{e}");
+        assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls/42.diff").is_empty());
     }
 
     /// Bug this prevents: the refusal of a verdict over a draft said how to finish the draft but
