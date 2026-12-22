@@ -521,6 +521,7 @@ fn write_human(board: &Dashboard, term: &Term, out: &mut dyn Write) -> std::io::
 fn issue_row(issue: &Issue) -> Vec<Cell> {
     let repo = issue.repository.as_ref().map_or("", |r| r.full_name.as_str());
     vec![
+        // raw on purpose: a table cell, which `Table::row` defangs
         format!("{repo}#{}", issue.number).into(),
         issue.title.as_str().into(),
         render::ago(issue.updated_at.as_ref(), Blank::Empty).into(),
@@ -537,6 +538,7 @@ fn activity_row(thread: &NotificationThread) -> Vec<Cell> {
         match (repo.is_empty(), kind.is_empty()) {
             (true, _) => kind.to_owned(),
             (false, true) => repo.to_owned(),
+            // raw on purpose: a table cell, which `Table::row` defangs
             (false, false) => format!("{repo} ({kind})"),
         },
         title.to_owned(),

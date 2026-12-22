@@ -97,7 +97,7 @@ async fn latest_comment(
             let page = [&subject.latest_comment_html_url, &subject.html_url]
                 .into_iter()
                 .find(|url| !url.is_empty());
-            let see = page.map_or_else(String::new, |page| format!("; see {page}"));
+            let see = page.map_or_else(String::new, |page| format!("; see {}", defang_line(page)));
             support::note(
                 term,
                 &format!("the latest activity is not a comment gea can show here{see}"),

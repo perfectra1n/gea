@@ -484,6 +484,7 @@ async fn edit(
 
     let body = CreateWikiPageOptions {
         content_base64: Some(base64::encode(&content)),
+        // raw on purpose: the commit message sent to the server
         message: Some(args.message.clone().unwrap_or_else(|| format!("Update {title}"))),
         // Never omitted, though the spec marks it optional: an absent title renamed the page to
         // `unnamed` on Gitea 1.27, and Gitea 28 rejects it with `422 [Title]: Required`. Not

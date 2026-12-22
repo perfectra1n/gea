@@ -167,7 +167,9 @@ fn set(args: &SetArgs) -> Result<()> {
         config.save()?;
     }
     let note = match outcome {
+        // raw on purpose: the alias name the user typed
         Set::Replaced { old } => format!("{name} was {old:?}, now {expansion:?}"),
+        // raw on purpose: the alias name the user typed
         Set::Added | Set::Unchanged => format!("{name} expands to {expansion:?}"),
     };
     support::note(&Term::detect(), &note);

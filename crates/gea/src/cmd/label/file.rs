@@ -100,6 +100,7 @@ impl LabelSpec {
         let mut row = format!("{color} {}", self.name);
         let flags = self.flags();
         if !description.is_empty() || !flags.is_empty() {
+            // raw on purpose: a line of the label file, which keeps the description as it is
             let _ = write!(row, " ;{description}");
         }
         if !flags.is_empty() {

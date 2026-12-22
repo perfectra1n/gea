@@ -45,6 +45,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         (Some(_) | None, _) => {}
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+    // raw on purpose: a login saved in hosts.toml
     support::confirm(args.yes, support::Action::Question(&format!("Log {login} out of {key}?")))?;
 
     let mut creds = setup.credentials(Some(&key));
@@ -71,10 +72,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     let mut out = Emit::plain(globals);
     if removed {
+        // raw on purpose: a login saved in hosts.toml
         out.line(&format!("Logged {login} out of {key}"))?;
     } else {
         // Idempotent on purpose: `auth logout` in a teardown script must not fail because an
         // earlier run already did the job.
+        // raw on purpose: a login the user typed
         out.line(&format!("No login {login} was recorded for {key}; nothing to remove"))?;
     }
     if host_gone {

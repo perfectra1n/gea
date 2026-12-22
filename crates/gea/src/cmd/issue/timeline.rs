@@ -179,8 +179,10 @@ pub fn describe(event: &TimelineComment, here: &RepoSlug) -> String {
         EventKind::Label => {
             let name = event.label.as_ref().map_or("a label", |l| l.name.as_str());
             if body == "1" {
+                // raw on purpose: a table cell, which `Table::row` defangs
                 format!("added label {name}")
             } else {
+                // raw on purpose: a table cell, which `Table::row` defangs
                 format!("removed label {name}")
             }
         }
@@ -205,16 +207,20 @@ pub fn describe(event: &TimelineComment, here: &RepoSlug) -> String {
         }
         EventKind::ChangeIssueRef => change("the branch", &event.old_ref, &event.new_ref),
         EventKind::Lock if body.is_empty() => "locked this".to_owned(),
+        // raw on purpose: a table cell, which `Table::row` defangs
         EventKind::Lock => format!("locked this as {body}"),
         EventKind::Unlock => "unlocked this".to_owned(),
         EventKind::Pin => "pinned this".to_owned(),
         EventKind::Unpin => "unpinned this".to_owned(),
+        // raw on purpose: a table cell, which `Table::row` defangs
         EventKind::AddedDeadline => format!("set the due date to {body}"),
         // The body is "new|old".
         EventKind::ModifiedDeadline => match body.split_once('|') {
             Some((new, old)) => change("the due date", old, new),
+            // raw on purpose: a table cell, which `Table::row` defangs
             None => format!("changed the due date to {body}"),
         },
+        // raw on purpose: a table cell, which `Table::row` defangs
         EventKind::RemovedDeadline => format!("removed the due date {body}"),
         EventKind::AddDependency => {
             format!("added a dependency on {}", issue_ref(event.dependent_issue.as_ref(), here))

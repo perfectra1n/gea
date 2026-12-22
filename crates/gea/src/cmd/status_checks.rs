@@ -678,6 +678,7 @@ fn footer(status: &CombinedStatus, at: &Checked<'_>) -> String {
         Some(&at.host.to_string()),
         Some(at.slug),
     );
+    // raw on purpose: a printed command, which `ci_command` defangs
     out.push_str(&format!("next: {next}\n"));
     out
 }

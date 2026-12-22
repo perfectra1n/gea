@@ -1189,9 +1189,10 @@ fn stopped(
     advised: bool,
     e: Error,
 ) -> Result<Error> {
-    let tag = &release.tag_name;
+    let tag = defang_line(&release.tag_name);
     let n = uploaded.len();
-    let names = uploaded.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    let names =
+        defang_line(&uploaded.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
     let assets = format!("{n} asset{} ({names})", if n == 1 { "" } else { "s" });
     let so_far = match (run.created, n) {
         (true, 0) => Some(format!("release {tag} was created")),

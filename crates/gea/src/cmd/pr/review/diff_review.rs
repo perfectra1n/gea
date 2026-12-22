@@ -196,6 +196,7 @@ pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewC
             let line = if c.position != 0 { c.position } else { c.original_position };
             for (n, text) in c.body.lines().enumerate() {
                 if n == 0 {
+                    // raw on purpose: the review draft opened in the editor, kept as written
                     out.push_str(&format!("### {who} (outdated, {}:{line}): {text}\n", c.path));
                 } else {
                     out.push_str(&format!("### {text}\n"));
@@ -210,6 +211,7 @@ pub fn annotate(index: i64, slug: &RepoSlug, diff: &str, existing: &[PullReviewC
             let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
             for (n, text) in c.body.lines().enumerate() {
                 if n == 0 {
+                    // raw on purpose: the review draft opened in the editor, kept as written
                     out.push_str(&format!("### {who}: {text}\n"));
                 } else {
                     out.push_str(&format!("### {text}\n"));

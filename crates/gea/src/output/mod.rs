@@ -1092,12 +1092,15 @@ mod tests {
             let (name, spec) = inner.split_once(':').unwrap_or((inner, ""));
             let arg = if name.is_empty() {
                 next += 1;
-                positional.get(next - 1)
+                positional.get(next - 1).copied()
+            } else if let Ok(i) = name.parse::<usize>() {
+                positional.get(i).copied()
             } else {
-                name.parse::<usize>().ok().and_then(|i| positional.get(i))
+                // An inline capture (`{name}`) shows the local of that name.
+                Some(name)
             };
             if let Some(arg) = arg.filter(|_| !spec.ends_with('?')) {
-                shown.push(*arg);
+                shown.push(arg);
             }
             rest = &rest[(close + 1).min(rest.len())..];
         }
@@ -1138,6 +1141,28 @@ mod tests {
                 continue;
             }
             let rest = code[at + 4..].trim_start_matches("mut ");
+            // A tuple rebound from defanged values (`let (a, b) = (defang_line(a), ..);`)
+            // shadows whatever those names held.
+            if let Some(names_bound) = rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                let rhs = &names_bound.1[..statement_end(names_bound.1)];
+                if safe.iter().any(|s| rhs.contains(s)) {
+                    for bound in names_bound.0.split(',') {
+                        let bound = bound.trim().trim_start_matches("mut ");
+                        out.retain(|t: &String| t != bound);
+                    }
+                }
+                continue;
+            }
+            // A destructured struct (`let Issue { number, title: name, .. } = &x;`): each
+            // server field it binds is a local holding that field.
+            if let Some(fields_bound) = destructured(rest) {
+                for (field, local) in fields_bound {
+                    if fields.contains(&field) {
+                        out.push(local.to_owned());
+                    }
+                }
+                continue;
+            }
             let name: String =
                 rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
             let after = rest[name.len()..].trim_start();
@@ -1159,9 +1184,43 @@ mod tests {
                 && !safe.iter().any(|s| rhs.contains(s))
             {
                 out.push(name);
+            } else {
+                // Rebound from something else: it no longer holds the field.
+                out.retain(|t| *t != name);
             }
         }
         out
+    }
+
+    /// The `(field, local)` pairs a struct pattern binds, when `pattern` (what follows `let `)
+    /// starts with one: `Issue { number, title: name, .. }` gives `number`/`number` and
+    /// `title`/`name`.
+    fn destructured(pattern: &str) -> Option<Vec<(&str, &str)>> {
+        let open = pattern.find('{')?;
+        let path = pattern[..open].trim();
+        let is_path = path.starts_with(|c: char| c.is_ascii_uppercase())
+            || path
+                .rsplit("::")
+                .next()
+                .is_some_and(|l| l.starts_with(|c: char| c.is_ascii_uppercase()));
+        if path.is_empty()
+            || !is_path
+            || !path.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        {
+            return None;
+        }
+        let close = pattern[open..].find('}')? + open;
+        let mut out = Vec::new();
+        for entry in pattern[open + 1..close].split(',') {
+            let entry = entry.trim().trim_start_matches("ref ").trim_start_matches("mut ");
+            if entry.is_empty() || entry == ".." {
+                continue;
+            }
+            let (field, local) =
+                entry.split_once(':').map_or((entry, entry), |(f, l)| (f.trim(), l.trim()));
+            out.push((field, local.trim_start_matches("ref ").trim_start_matches("mut ")));
+        }
+        Some(out)
     }
 
     /// Where the statement `text` starts ends: its first `;` outside brackets and strings.
@@ -1218,15 +1277,18 @@ mod tests {
     fn names(call: &str, name: &str) -> bool {
         let needle = format!(".{name}");
         call.match_indices(&needle).any(|(at, _)| {
+            // A field of a value (`x.name`, `f().name`, `v[0].name`), not a range (`..name`).
+            let before = call[..at].chars().next_back();
             let after = call[at + needle.len()..].chars().next();
-            !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
+            before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '?'))
+                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
         })
     }
 
     #[test]
     fn the_server_text_scan_reads_placeholders_and_fields() {
         let shown = |call: &'static str| shown_raw(call, call.find('(').unwrap() + 1);
-        assert_eq!(shown(r#"format!("{} {x}", a.title)"#), [" a.title"]);
+        assert_eq!(shown(r#"format!("{} {x}", a.title)"#), [" a.title", "x"]);
         assert!(shown(r#"format!("Deleted {:?}", a.title)"#).is_empty());
         assert_eq!(shown(r#"format!("{{lit}} {} {:?}", n, a.title)"#), [" n"]);
         assert_eq!(shown(r#"writeln!(out, "{1} {0:?}", a.title, b.login)"#), [" b.login"]);
@@ -1239,6 +1301,12 @@ mod tests {
         assert_eq!(strip_comment(r#"let x = "a // b"; // note"#), r#"let x = "a // b"; "#);
         let code = "let who = c.user.map(|u| u.login.clone()); let ok = defang_line(&u.login);";
         assert_eq!(tainted_locals(code, &["login"], &["defang"]), ["who"]);
+        let code = "let Issue { number, title: name, .. } = &outcome.issue;";
+        assert_eq!(tainted_locals(code, &["title"], &["defang"]), ["name"]);
+        let code = "let Issue { title, .. } = &i; let (title, n) = (defang_line(title), 1);";
+        assert!(tainted_locals(code, &["title"], &["defang"]).is_empty(), "a defanged rebinding");
+        assert!(!names("&body[..body.len()]", "body"), "a range is not a field");
+        assert_eq!(shown(r##"format!("#{number} ({name}) {title:?}")"##), ["number", "name"]);
         assert!(mentions("&who", "who") && mentions("who.as_str()", "who"));
         assert!(!mentions("who.len", "who") && !mentions("x.who", "who"));
         assert!(!mentions("whom", "who"));
