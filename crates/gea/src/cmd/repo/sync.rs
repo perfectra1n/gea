@@ -176,22 +176,33 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
 }
 
 /// Bring `branch`, which is not checked out here, to `remote`'s, without checking anything out.
+///
+/// Not forced, `<branch>:<branch>` updates the local ref, and git refuses one that would not
+/// fast-forward, or one checked out in another worktree. Forced, over a branch that exists, the
+/// remote's tip is fetched and checked first: nothing on the branch only this clone has
+/// ([`refuse_to_lose`]), and no worktree has it. Then the branch is moved to exactly that tip,
+/// and only from where it was read (`update-ref`'s compare-and-swap): a second, forced fetch would
+/// write whatever the remote had by then, checked or not.
 fn update_elsewhere(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<()> {
-    // `<branch>:<branch>` updates the local ref without checking anything out. Non-fast-forward is
-    // refused by git unless forced, which is the behaviour we want and is why `--force` is threaded
-    // through rather than always passed. Forced, it is first checked to lose nothing that only
-    // this clone has.
-    if force && git.ref_id(&format!("refs/heads/{branch}"))?.is_some() {
+    let full = format!("refs/heads/{branch}");
+    if force && let Some(old) = git.ref_id(&full)? {
+        if let Some(path) = git.branch_in_use(branch)? {
+            return Err(usage(format!(
+                "{branch} is in use (checked out, or held by a rebase or bisect) in the worktree \
+                 at {}; sync it there",
+                path.display()
+            )));
+        }
         let tip = support::fetch_remote_tip(git, remote, branch, false)?
             .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
         refuse_to_lose(git, remote, branch, &tip)?;
+        return git.update_ref(&full, &tip, Some(&old));
     }
     git.fetch(
         &FetchSpec::new(remote)
             .with_refspec(format!("refs/heads/{branch}:refs/heads/{branch}"))
             .forced(force),
-    )?;
-    Ok(())
+    )
 }
 
 /// Fast-forward the checked-out branch, or explain what to do about a divergence.
@@ -361,6 +372,37 @@ mod tests {
         assert!(sh(&clone, &["update-ref", "refs/remotes/fork/topic", "topic"]));
         update_elsewhere(&git, "upstream", "topic", true).expect("nothing only here");
         assert_ne!(tip("topic"), topic);
+    }
+
+    /// Bug this prevents: `-b topic -f` checking the tip it read and then moving the branch with
+    /// a second, forced fetch, which writes whatever the remote has by then, checked or not. The
+    /// branch is moved to the tip that was checked, and only from where it was read.
+    #[test]
+    fn a_forced_sync_moves_the_branch_to_the_tip_it_checked() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("topic", "old", None)
+            .with_advertised("refs/heads/topic", "tip")
+            .with_rev("tip^{commit}");
+        update_elsewhere(&git, "upstream", "topic", true).expect("nothing only here");
+        let lines = git.command_lines();
+        assert!(lines.iter().any(|l| l == "update-ref refs/heads/topic tip old"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("fetch --force")), "{lines:?}");
+    }
+
+    /// Bug this prevents: `-b topic -f` moving a branch checked out in another worktree from under
+    /// it, which `update-ref` would not refuse as a fetch does.
+    #[test]
+    fn a_forced_sync_of_a_branch_checked_out_elsewhere_is_refused() {
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_branch("main")
+            .with_local_branch("topic", "old", None)
+            .with_worktree_branch("topic")
+            .with_advertised("refs/heads/topic", "tip")
+            .with_rev("tip^{commit}");
+        let e = update_elsewhere(&git, "upstream", "topic", true).expect_err("in use");
+        assert!(e.to_string().contains("/fake/topic"), "{e}");
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("update-ref")));
     }
 
     /// Bug this prevents: with `merge.autoStash`, a sync whose fast-forward clashed with the
