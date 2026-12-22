@@ -553,8 +553,8 @@ fn without_params(u: &str, drops: fn(&str) -> bool) -> String {
     out
 }
 
-/// A query or a fragment without the pairs whose name `drops` reads as a secret, every other pair
-/// kept as typed. Pairs are split on `&` and on any further `?`, as the masking splits them; a
+/// A query or a fragment without the `name=value` pairs whose name `drops` reads as a secret,
+/// every other piece, a bare word with no `=` included, kept as typed. Pairs are split on `&` and on any further `?`, as the masking splits them; a
 /// dropped pair's value runs to the next `&`, as a server reads it, so `token=Ab12?Cd34` goes
 /// whole.
 fn without_pairs(pairs: &str, drops: fn(&str) -> bool) -> String {
@@ -562,8 +562,9 @@ fn without_pairs(pairs: &str, drops: fn(&str) -> bool) -> String {
     for piece in pairs.split('&') {
         let mut subs = Vec::new();
         for sub in piece.split('?') {
-            let name = sub.split_once('=').map_or(sub, |(name, _)| name);
-            if drops(&percent_decoded(name)) {
+            // Only a `name=value` pair carries a value to leave out; a bare word (`#token`,
+            // `?key`) is kept as typed.
+            if sub.split_once('=').is_some_and(|(name, _)| drops(&percent_decoded(name))) {
                 break;
             }
             subs.push(sub);
@@ -865,6 +866,23 @@ mod tests {
         )
         .to_string();
         assert!(!ci.contains("Qz8np"), "{ci}");
+    }
+
+    /// Bug this prevents: a query piece or a fragment with no `=` left out because its bare word
+    /// reads as a secret's name (`#token`, `?key`): there is no value to leave out. Only
+    /// `name=value` pairs are dropped.
+    #[test]
+    fn a_piece_with_no_value_is_kept() {
+        assert_eq!(without_sensitive_params("https://h/o/r#token"), "https://h/o/r#token");
+        assert_eq!(
+            without_sensitive_params("https://h/o/r?key&page=2"),
+            "https://h/o/r?key&page=2"
+        );
+        assert_eq!(
+            without_credential_params("https://h/o/r?token#secret"),
+            "https://h/o/r?token#secret"
+        );
+        assert_eq!(without_sensitive_params("https://h/o/r?token=x#key=y"), "https://h/o/r");
     }
 
     /// Every masker, every shape: no fragment of any password survives.
