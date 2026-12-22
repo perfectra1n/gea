@@ -134,7 +134,7 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     /// The workflow: its file (`ci.yml`), its path, or its `name:`
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", value_parser = workflow_arg)]
     pub file: String,
     /// Print the file itself instead of a summary
     #[arg(long)]
@@ -150,7 +150,7 @@ pub struct ViewArgs {
 #[derive(Debug, ClapArgs)]
 pub struct RunArgs {
     /// The workflow: its file (`ci.yml`), its path, or its `name:`
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", value_parser = workflow_arg)]
     pub file: String,
     /// The ref to run on; defaults to the checked-out branch, else the default branch
     #[arg(short = 'r', long = "ref", value_name = "REF")]
@@ -179,7 +179,7 @@ pub struct RunArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ToggleArgs {
     /// The workflow: its file (`ci.yml`), its path, or its `name:`
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", value_parser = workflow_arg)]
     pub file: String,
 }
 
@@ -1081,6 +1081,18 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
     }
 }
 
+/// A workflow as typed: its file, its path or its `name:`, never an address. An address would
+/// be matched by its last segment, or named in a not-found with its password in it.
+pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
+    if gitea_core::types::written_as_url(raw) {
+        return Err(crate::args::Refusal::new(format!(
+            "{} is an address, not a workflow; name its file (ci.yml), its path or its name:",
+            gitea_core::http::redact::typed(raw)
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
 /// Whether a workflow argument is a file (`ci.yml`, `.gitea/workflows/ci.yml`) rather than a
 /// workflow's display name. A file is what the Actions routes take, and the server knows the
 /// runs of a file that has since been removed, so a file is passed on even when no such file
@@ -1587,6 +1599,30 @@ mod tests {
         assert_eq!(best_effort("Deploy", Err(err)).unwrap_err().exit_code(), 5);
         let gone = resolve_file(&api, &slug, "gone.yml", None).await;
         assert!(best_effort("gone.yml", gone).unwrap().is_none(), "a file is sent as typed");
+    }
+
+    /// Bug this prevents: an address given as a workflow matched by its last segment (so
+    /// `…/o/r/ci.yml` on any repository was this one's `ci.yml`), or named, password and all,
+    /// in the not-found that answered it. Every workflow argument refuses an address, masked.
+    #[test]
+    fn an_address_is_no_workflow_and_its_password_is_not_shown() {
+        let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
+        for argv in [
+            &["workflow", "view", url][..],
+            &["workflow", "enable", url],
+            &["workflow", "run", url],
+            &["run", "list", "-W", url],
+            &["ci", "-W", url],
+        ] {
+            let words: Vec<std::ffi::OsString> =
+                std::iter::once("gea").chain(argv.iter().copied()).map(Into::into).collect();
+            let Err(crate::exit::Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{argv:?} was not refused as gea's usage error");
+            };
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("not a workflow"), "{argv:?}: {e}");
+            assert!(!e.to_string().contains("s3cret"), "{argv:?}: {e}");
+        }
     }
 
     #[tokio::test]

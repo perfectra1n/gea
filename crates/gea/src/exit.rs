@@ -150,7 +150,13 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
 fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -> u8 {
     match (failure, format) {
         (Printed::Clap(e), ErrorFormat::Text) => {
-            let _ = e.print();
+            let text = clap_text(e);
+            // clap's own styling, unless an address had to be masked in what it quoted.
+            if text == e.render().to_string() {
+                let _ = e.print();
+            } else {
+                let _ = write!(io::stderr(), "{text}");
+            }
             2
         }
         (Printed::Clap(e), ErrorFormat::Json) => {
@@ -266,9 +272,16 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     serde_json::json!({ "error": body })
 }
 
+/// clap's own refusal as plain text, any address it quotes from the command line masked: an
+/// unexpected argument or subcommand is quoted back as typed, password and all.
+fn clap_text(e: &clap::Error) -> String {
+    let text = e.render().to_string();
+    gitea_core::http::redact::urls_in_text(&text).into_owned()
+}
+
 /// The same shape for clap's own refusals, which are always usage errors.
 fn clap_json(e: &clap::Error) -> serde_json::Value {
-    let text = e.render().to_string();
+    let text = clap_text(e);
     let message = text.lines().next().unwrap_or_default().trim_start_matches("error: ").to_owned();
     serde_json::json!({ "error": {
         "code": 2,
@@ -431,6 +444,26 @@ mod tests {
     use gitea_core::error::usage;
 
     use super::*;
+
+    /// Bug this prevents: clap's own refusal quoting what was typed, so `gea ci view
+    /// https://user:PASSWORD@host/…` printed the password back. clap's text, in either error
+    /// format, names an address masked.
+    #[test]
+    fn clap_names_an_address_without_its_password() {
+        let words: Vec<std::ffi::OsString> =
+            ["gea", "ci", "view", "https://ada:s3cret@forge.test/o/r/actions/runs/7"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else {
+            panic!("not clap's own refusal");
+        };
+        let text = clap_text(&e);
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(text.contains("forge.test"), "{text}");
+        let json = clap_json(&e).to_string();
+        assert!(!json.contains("s3cret"), "{json}");
+    }
 
     /// Bug this prevents: a warning whose kind is told by its headline alone losing the
     /// command's hint, when the hint held the one useful detail.

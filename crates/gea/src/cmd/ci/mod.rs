@@ -159,7 +159,7 @@ pub struct StatusArgs {
     #[arg(long)]
     pub all: bool,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_arg)]
     pub workflow: Option<String>,
 }
 
@@ -175,7 +175,7 @@ pub struct LogsArgs {
     #[arg(short = 'j', long, value_name = "ID|NAME")]
     pub job: Option<JobRef>,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_arg)]
     pub workflow: Option<String>,
     #[command(flatten)]
     pub shape: crate::cmd::run::LogShape,
@@ -194,7 +194,7 @@ pub struct WatchArgs {
           value_parser = clap::value_parser!(u64).range(0..=86400))]
     pub appear_timeout: u64,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_arg)]
     pub workflow: Option<String>,
 }
 
@@ -204,7 +204,7 @@ pub struct RerunArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<Target>,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_arg)]
     pub workflow: Option<String>,
 }
 

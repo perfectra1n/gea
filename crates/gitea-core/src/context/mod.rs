@@ -188,7 +188,10 @@ impl std::fmt::Display for RepoSource {
         match self {
             Self::Flag => f.write_str("-R/--repo"),
             Self::Env { var } => write!(f, "${var}"),
+            // The value as typed, masked: a URL there may hold a password, and this is printed
+            // by `--debug` and `gea doctor`.
             Self::GitConfig { remote, value } => {
+                let value = crate::http::redact::typed(value);
                 write!(f, "git config remote.{remote}.{RESOLVED_SUFFIX}={value}")
             }
             Self::Remote { remote, score } => write!(f, "remote {remote:?} (score {score})"),
@@ -728,6 +731,19 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `--debug` and `gea doctor` printing the password of a URL saved as the
+    /// resolved repository, as they name where the repository came from.
+    #[test]
+    fn a_resolved_url_is_named_without_its_password() {
+        let source = RepoSource::GitConfig {
+            remote: "origin".into(),
+            value: "https://ada:s3cret@forge.test/o/r".into(),
+        };
+        let shown = source.to_string();
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("forge.test/o/r"), "{shown}");
+    }
     use crate::config::{InstanceKey, MapEnv};
 
     fn hosts_with(inputs: &[&str]) -> Hosts {
