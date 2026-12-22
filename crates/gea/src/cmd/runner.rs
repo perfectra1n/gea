@@ -235,7 +235,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 // The token is minted by asking for it: its destination first.
                 emit.open_now()?;
                 let token = runners.registration_token().await?;
-                emit.line(&token)
+                // A credential, written exactly: never through the human-view filter.
+                emit.screened(&format!("{token}\n"))
             }
         }
     })

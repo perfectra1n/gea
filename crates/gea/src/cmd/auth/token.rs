@@ -106,7 +106,8 @@ fn scrollback_warning(out: &Emit) -> Option<&'static str> {
 /// Whether it is a human is [`Emit::term`]'s answer: the terminal, or a pipe for `--output`'s
 /// file.
 fn print(mut out: Emit, token: &str) -> Result<()> {
-    if out.term().tty { out.line(token) } else { out.text(token) }
+    // A credential, written exactly: never through the human-view filter.
+    if out.term().tty { out.screened(&format!("{token}\n")) } else { out.screened(token) }
 }
 
 #[cfg(test)]

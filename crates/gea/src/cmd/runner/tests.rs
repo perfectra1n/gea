@@ -413,3 +413,19 @@ fn an_unopenable_output_stops_before_the_token_is_minted() {
         t::requests(&fake)
     );
 }
+
+/// Bug this prevents: a registration token passed through the human-view filter, which would
+/// change any byte of it the filter escapes. A credential is written exactly as the server
+/// sent it.
+#[test]
+fn a_registration_token_is_written_exactly() {
+    let fake = on(
+        t::transport(),
+        "POST",
+        "/api/v1/repos/o/r/actions/runners/registration-token",
+        Canned::json(200, r#"{"token":"ab\u001b]c\u0007d"}"#),
+    );
+    let (result, printed) = t::run_captured(&["runner", "token"], Arc::new(fake), t::checkout);
+    result.unwrap();
+    assert_eq!(printed, "ab\x1b]c\x07d\n");
+}

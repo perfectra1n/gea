@@ -81,7 +81,8 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
-    Emit::plain(globals).secret().line(&cred.to_export_json()?)
+    // A credential, written exactly: never through the human-view filter.
+    Emit::plain(globals).secret().screened(&format!("{}\n", cred.to_export_json()?))
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
