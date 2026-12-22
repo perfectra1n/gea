@@ -655,10 +655,10 @@ fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)>
             match without_waiting(opening().write(true)).open(path) {
                 Ok(file) => (file, None),
                 // A symlink to a file not there yet (a dotfiles link): the exclusive create does
-                // not follow it, so the target is created through it, 0600 like any new file.
+                // not follow it, so its target is created, exclusively, by its own path.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let file = new().create(true).open(path)?;
-                    (file, std::fs::canonicalize(path).ok())
+                    let (file, target) = create_through(path)?;
+                    (file, Some(target))
                 }
                 Err(e) if nobody_reads(&e) => {
                     return Err(io::Error::new(
@@ -676,6 +676,29 @@ fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)>
     };
     blocking(&opened.0)?;
     Ok(opened)
+}
+
+/// The file a symlink at `link` names, created exclusively (0600, without waiting) by its
+/// resolved path, and that path. A target that appeared since the link was found dangling is
+/// not this run's, so it is an error rather than a file gea would remove as its own.
+fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+    let mut target = link.to_path_buf();
+    // Follow a chain of links (a dotfiles link to another), as the kernel would, to the name
+    // that does not exist yet.
+    for _ in 0..40 {
+        match std::fs::read_link(&target) {
+            Ok(next) => {
+                target = match target.parent() {
+                    Some(dir) if next.is_relative() => dir.join(next),
+                    _ => next,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut options = opening();
+    without_waiting(private(options.write(true).create_new(true)));
+    Ok((options.open(&target)?, target))
 }
 
 /// Options for opening an output file: with `O_NOCTTY`, so a terminal named by `--output`
@@ -1205,6 +1228,24 @@ mod tests {
             })
             .collect();
         assert!(bare.is_empty(), "open through `opening()`:\n{}", bare.join("\n"));
+    }
+
+    /// Bug this prevents: a symlink's target that another process made between gea's two opens
+    /// recorded as gea's own, so a failure then deleted a file gea never created. The target is
+    /// created exclusively, by its resolved path, and one already there is not gea's.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_is_created_exclusively() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("token");
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let (_, made) = create_through(&link).unwrap();
+        assert_eq!(made, dir.path().join("target"));
+        // Appeared in between: not created, and not touched.
+        std::fs::write(dir.path().join("target"), "theirs").unwrap();
+        let e = create_through(&link).map(drop).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(dir.path().join("target")).unwrap(), "theirs");
     }
 
     /// Bug this prevents: whether this run made the file decided by a look before the open, so
