@@ -240,6 +240,22 @@ fn delete_refuses_a_branch_open_pull_requests_use_unless_forced() {
     assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branches/feature"]);
 }
 
+/// Bug this prevents: `branch delete` failing outright in a repository whose pull requests are
+/// turned off, where listing them is a 404. With no pull requests, none uses the branch.
+#[test]
+fn delete_works_where_pull_requests_are_turned_off() {
+    let fake = Arc::new(server_from(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/pulls",
+        Canned::json(404, r#"{"message":"not found","url":"https://forge.test/api/swagger"}"#),
+    )));
+    let (result, _) =
+        t::run_captured(&["branch", "delete", "feature", "--yes"], fake.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branches/feature"]);
+}
+
 #[test]
 fn delete_needs_yes_without_a_terminal() {
     let (result, _, fake) = run(&["branch", "delete", "feature"]);

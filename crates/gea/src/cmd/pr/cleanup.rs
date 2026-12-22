@@ -680,7 +680,13 @@ pub async fn branch_used_by(
 ) -> Result<Vec<UsedBy>> {
     let ours = || async {
         let mut used = Vec::new();
-        for other in open_pull_requests(api, slug).await? {
+        // Pull requests turned off in the repository: listing them is a 404, and none uses it.
+        let open = match open_pull_requests(api, slug).await {
+            Ok(open) => open,
+            Err(e) if e.answered_not_found() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for other in open {
             let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
             let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
                 && common::head_in_repo(slug, &other);
