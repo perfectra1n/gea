@@ -793,7 +793,14 @@ pub fn repo_for_url(
             )));
         }
         Some((_, source)) if source.is_named() => source,
-        Some(_) | None => RepoSource::Url,
+        // The URL's repository is the checkout's own: what the checkout says of it (its
+        // branch, its `HEAD`) still speaks for it, so its source is kept.
+        Some(_) | None => match rt.repo(globals) {
+            Ok(here) if here.host == *rt.host() && here.slug.same_repo(slug) => {
+                return Ok(here.clone());
+            }
+            _ => RepoSource::Url,
+        },
     };
     Ok(gitea_core::context::RepoContext {
         host: rt.host().clone(),

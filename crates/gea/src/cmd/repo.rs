@@ -359,6 +359,40 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a run URL of the checkout's own repository taking the URL for its only
+    /// source, so `run watch <url> --expect-head HEAD` refused `HEAD` as revision syntax only a
+    /// checkout resolves, in that very checkout. The checkout's source is kept; another
+    /// repository's URL is still the URL's.
+    #[test]
+    fn a_url_for_the_checkouts_own_repository_keeps_the_checkout() {
+        use crate::cmd::support::testing;
+        use gitea_core::context::RepoSource;
+        crate::runtime::testing::install(crate::runtime::testing::Seam {
+            transport: std::sync::Arc::new(testing::transport()),
+            git: testing::checkout,
+        });
+        let globals = crate::global::GlobalOpts::default();
+        let rt = crate::runtime::Runtime::new(&globals).unwrap();
+        let url = "https://forge.test/o/r/actions/runs/5";
+        let here = crate::cmd::support::resolve::repo_for_url(
+            &rt,
+            &globals,
+            url,
+            &RepoSlug::new("o", "r"),
+        )
+        .unwrap();
+        assert!(matches!(here.source, RepoSource::Remote { .. }), "{:?}", here.source);
+        let there = crate::cmd::support::resolve::repo_for_url(
+            &rt,
+            &globals,
+            url,
+            &RepoSlug::new("x", "y"),
+        )
+        .unwrap();
+        assert_eq!(there.source, RepoSource::Url);
+        crate::runtime::testing::clear();
+    }
+
     /// Bug this prevents: the usual fork, whose `origin` is the user's `me/r` and which
     /// `gea repo set-default o/r` pinned to the upstream, refused `pr view` and `ci` on the
     /// checked-out branch as "not a checkout of o/r". A pin set in this checkout is its own.
