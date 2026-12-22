@@ -110,6 +110,15 @@ impl FromStr for Target {
         {
             return Ok(Target::Commit(sha));
         }
+        // Surely an address with a password in it: refused, as browse and workflow arguments
+        // refuse it, and named masked.
+        if gitea_core::types::carries_credentials(s) {
+            return Err(Refusal::new(format!(
+                "{} is an address with a password in it, not a pull request, a branch or a \
+                 commit",
+                gitea_core::types::masked(s)
+            )));
+        }
         // What is left is a branch name, unless it is written as a URL that names no pull
         // request: that is kept, and later quoted, with its credentials masked.
         let branch = if written_as_url(s) { redact::typed(s) } else { s.to_owned() };
@@ -406,6 +415,17 @@ pub(crate) fn sort_for_display(runs: &mut [&ActionWorkflowRun]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `gea ci USER:PASS@HOST/o/r` read as a branch and quoted back with
+    /// its password, where browse and workflow arguments refuse it.
+    #[test]
+    fn a_target_that_holds_a_password_is_refused() {
+        for raw in ["ada:s3cret@forge.test/o/r", "ada:s3cret@10.0.0.1/o/r"] {
+            let e = raw.parse::<Target>().unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        assert!(matches!("alice:deps@v2/bump".parse::<Target>(), Ok(Target::Branch(_))));
+    }
     use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
     use gitea_core::Error;
