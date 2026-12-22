@@ -2524,7 +2524,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Resource::Team => "teams",
                 _ => "users",
             };
-            a.fact("endpoint", format!("{method} {path}"))
+            // Only when it is not already the `request:` line above, as for a missing route.
+            let endpoint = format!("{method} {path}");
+            let endpoint = match request_line(ctx) {
+                Some(r) if r == endpoint => String::new(),
+                _ => endpoint,
+            };
+            a.fact("endpoint", endpoint)
                 .fact(
                     "instance",
                     instance.clone().unwrap_or_else(|| "unknown (/version did not answer)".to_owned()),
@@ -5296,6 +5302,29 @@ mod tests {
         );
         assert!(!built.contains("git status") && !built.contains("found:"), "{built}");
         assert!(built.contains("server says"), "{built}");
+    }
+
+    /// Bug this prevents: a 404 that could be a missing holder or a missing route printing its
+    /// endpoint twice, as the `request:` line and again as `endpoint:`, which sends the reader
+    /// looking for a difference that is not there. As for a missing route, it is said once.
+    #[test]
+    fn a_holder_or_route_404_names_its_request_once() {
+        let mut c = ctx();
+        c.method = Some("GET".into());
+        c.path = Some("/api/v1/users/alice/heatmap".into());
+        c.status = Some(404);
+        let out = snap(
+            ErrorKind::HolderOrRouteNotFound {
+                kind: Resource::User,
+                id: "alice".into(),
+                method: "GET".into(),
+                path: "/api/v1/users/alice/heatmap".into(),
+                instance: Some("gitea 7.0.0".into()),
+            },
+            c,
+        );
+        assert_eq!(out.matches("GET /api/v1/users/alice/heatmap").count(), 1, "{out}");
+        assert!(!out.contains("endpoint:"), "{out}");
     }
 
     #[test]
