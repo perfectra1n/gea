@@ -273,14 +273,14 @@ pub(crate) fn remote_in(
     let matching: Vec<String> = git
         .remotes()?
         .into_iter()
-        .filter(|remote| {
-            let url = match by {
-                RemoteUse::Fetch => remote.fetch.as_deref(),
-                // `git remote -v` shows the push URL as git pushes to it: the pushurl, else
-                // the URL.
-                RemoteUse::Push => remote.push.as_deref().or(remote.fetch.as_deref()),
-            };
-            url.is_some_and(names_it)
+        .filter(|remote| match by {
+            RemoteUse::Fetch => remote.fetch.as_deref().is_some_and(names_it),
+            // `git remote -v` shows each push URL as git pushes to it (every pushurl, else the
+            // URL): one of them naming the repository is enough.
+            RemoteUse::Push if remote.push_urls.is_empty() => {
+                remote.fetch.as_deref().is_some_and(names_it)
+            }
+            RemoteUse::Push => remote.push_urls.iter().any(|url| names_it(url)),
         })
         .map(|remote| remote.name)
         .collect();
@@ -636,6 +636,21 @@ mod tests {
         let at = |by| remote_in(&git, target(&host()), &slug, by).unwrap();
         assert_eq!(at(RemoteUse::Fetch).as_deref(), Some("fetches-here"));
         assert_eq!(at(RemoteUse::Push).as_deref(), Some("pushes-here"));
+    }
+
+    /// A remote that pushes to several URLs (`pushurl` set more than once) pushes to the
+    /// repository when any of them names it.
+    #[test]
+    fn a_push_matches_any_of_a_remotes_push_urls() {
+        let slug: RepoSlug = "me/proj".parse().unwrap();
+        let git = gitea_core::context::git::FakeGit::repo().with_push_urls(
+            "both",
+            "https://git.example.com/someone/else.git",
+            &["https://git.example.com/me/fork.git", "https://git.example.com/me/proj.git"],
+        );
+        let at = |by| remote_in(&git, target(&host()), &slug, by).unwrap();
+        assert_eq!(at(RemoteUse::Push).as_deref(), Some("both"));
+        assert_eq!(at(RemoteUse::Fetch), None);
     }
 
     /// An upstream that is some *other* repository — the fork a topic branch is pushed to —

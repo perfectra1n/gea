@@ -461,15 +461,23 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
             name: name.to_owned(),
             fetch: None,
             push: None,
+            push_urls: Vec::new(),
         });
         match kind {
             "(fetch)" => entry.fetch = Some(url.to_owned()),
-            "(push)" => entry.push = Some(url.to_owned()),
+            // One line per push URL: the first is `push`, and every one is kept.
+            "(push)" => {
+                entry.push.get_or_insert_with(|| url.to_owned());
+                entry.push_urls.push(url.to_owned());
+            }
             // No marker at all: treat it as both, so a future git format change degrades
             // into something usable rather than into "no remotes".
             _ => {
                 let whole = rest.to_owned();
                 entry.fetch.get_or_insert_with(|| whole.clone());
+                if entry.push.is_none() {
+                    entry.push_urls.push(whole.clone());
+                }
                 entry.push.get_or_insert(whole);
             }
         }
@@ -1064,6 +1072,19 @@ mod tests {
             remotes[0].urls().collect::<Vec<_>>(),
             ["https://git.example.org/me/fork.git", "ssh://git@git.example.org/me/fork.git"]
         );
+    }
+
+    /// Bug this prevents: a remote with several push URLs (`remote.<name>.pushurl` set twice,
+    /// git pushes to each) read as having only the last, so a push matched by an earlier one
+    /// found no remote. Every one is kept, in git's order.
+    #[test]
+    fn every_push_url_of_a_remote_is_kept() {
+        let out = "origin\thttps://h/me/proj.git (fetch)\n\
+                   origin\thttps://h/me/proj.git (push)\n\
+                   origin\thttps://mirror/me/proj.git (push)\n";
+        let remotes = parse_remote_v(out);
+        assert_eq!(remotes[0].push_urls, ["https://h/me/proj.git", "https://mirror/me/proj.git"]);
+        assert_eq!(remotes[0].push.as_deref(), Some("https://h/me/proj.git"), "the first");
     }
 
     #[test]

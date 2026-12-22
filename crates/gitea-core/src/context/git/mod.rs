@@ -84,7 +84,11 @@ pub use trust::{GitTls, InstanceRoot, Learned, RootRefusal, TrustedRoots};
 pub struct Remote {
     pub name: String,
     pub fetch: Option<String>,
+    /// The first push URL.
     pub push: Option<String>,
+    /// Every push URL, in git's order: a remote with `pushurl` set more than once pushes to
+    /// each. `push` is the first of them.
+    pub push_urls: Vec<String>,
 }
 
 /// A local branch: `refs/heads/<name>`, the commit at its tip, and the remote it tracks.

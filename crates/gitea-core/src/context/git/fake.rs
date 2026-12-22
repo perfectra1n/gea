@@ -114,6 +114,7 @@ impl FakeGit {
             name: name.to_owned(),
             fetch: Some(url.to_owned()),
             push: Some(url.to_owned()),
+            push_urls: vec![url.to_owned()],
         });
         self
     }
@@ -126,6 +127,19 @@ impl FakeGit {
             name: name.to_owned(),
             fetch: Some(fetch.to_owned()),
             push: Some(push.to_owned()),
+            push_urls: vec![push.to_owned()],
+        });
+        self
+    }
+
+    /// Adds a remote that pushes to every one of `pushes` (`pushurl` set more than once).
+    #[must_use]
+    pub fn with_push_urls(self, name: &str, fetch: &str, pushes: &[&str]) -> Self {
+        self.remotes.borrow_mut().push(Remote {
+            name: name.to_owned(),
+            fetch: Some(fetch.to_owned()),
+            push: pushes.first().map(|p| (*p).to_owned()),
+            push_urls: pushes.iter().map(|p| (*p).to_owned()).collect(),
         });
         self
     }
@@ -475,6 +489,7 @@ impl GitCtx for FakeGit {
                     name: (*name).to_owned(),
                     fetch: Some((*url).to_owned()),
                     push: Some((*url).to_owned()),
+                    push_urls: vec![(*url).to_owned()],
                 });
                 return Ok(GitOutput::success());
             }
