@@ -824,9 +824,18 @@ pub fn choose(
             let cells: Vec<Cell> = options.iter().map(|o| Cell::name(o.as_str())).collect();
             let picker = inquire::Select::new(&question, shown_choices(&cells));
             let index = prompted(Needed::Flag(flag), picker.raw_prompt())?.index;
-            Ok(options.into_iter().nth(index).unwrap_or_default())
+            picked(options, index)
         }
     }
+}
+
+/// The option at `index`, which a picker answered with; an error, not an empty choice, when it
+/// is past the options.
+fn picked(options: Vec<String>, index: usize) -> Result<String> {
+    options
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| usage("the picker answered with an option it did not offer"))
 }
 
 /// A yes/no question defaulting to no. Unlike [`confirm`], "no" is an answer, not a
@@ -1087,6 +1096,17 @@ mod tests {
         assert!(help.contains("a^Ib^[") && help.contains("the title"), "{help}");
         assert!(!help.contains('\u{1b}'), "{help:?}");
         assert_eq!(help_line(None, None), None);
+    }
+
+    /// Bug this prevents: a picker answering with an index past its options and `choose`
+    /// returning an empty choice as if one had been made. It is an error, as the run picker's
+    /// is.
+    #[test]
+    fn an_index_past_the_options_is_an_error() {
+        let options = || vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(picked(options(), 1).unwrap(), "b");
+        let e = picked(options(), 2).unwrap_err();
+        assert!(e.to_string().contains("did not offer"), "{e}");
     }
 
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the
