@@ -128,8 +128,39 @@ pub fn written_as_address(raw: &str) -> bool {
     if written_as_url(unwrapped(raw)) {
         return true;
     }
-    raw.match_indices("://").any(|(i, _)| {
-        raw[i + 3..].split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@'))
+    url_userinfos(raw).next().is_some()
+}
+
+/// Whether a URL anywhere in `raw` has a password in its userinfo (`https://ada:s3cret@…`, the
+/// password holding a `/`, `?` or `#` included). A user name alone (`https://git@…`) is a
+/// login, which hides nothing.
+pub fn holds_a_url_password(raw: &str) -> bool {
+    url_userinfos(raw).any(|userinfo| userinfo.contains(':'))
+}
+
+/// The userinfo of every URL in `raw`: after each `://`, up to the next whitespace, the text
+/// before an `@`. Ended at the authority's end (`/`, `?` or `#`) when an `@` comes before it,
+/// as a URL parser reads one; else, as [`credentials_before_a_repository`] reads a password
+/// with a `/` in it, at an `@` after a `user:` that a real host follows
+/// (`https://ada:pa/ss@forge.test/…`), so a password's `/`, `?` or `#` does not end it. An `@`
+/// in a path (`https://h/o/r/@x`) is no userinfo.
+fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
+    raw.match_indices("://").filter_map(|(i, _)| {
+        let rest = &raw[i + 3..];
+        let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+        let authority = word.split(['/', '?', '#']).next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            return Some(userinfo);
+        }
+        // A user then a `:` before any `/`, `?` or `#`: what a password may hold follows.
+        let (user, _) = word.split_once(':')?;
+        if user.is_empty() || user.contains(['/', '?', '#']) {
+            return None;
+        }
+        word.match_indices('@').map(|(at, _)| at).find_map(|at| {
+            let host = word[at + 1..].split(['/', '?', '#']).next().unwrap_or_default();
+            real_host(host, true).then_some(&word[..at])
+        })
     })
 }
 
@@ -689,6 +720,12 @@ mod tests {
         }
         assert!(!written_as_address("Mirror to https://github.com/acme/x"));
         assert!(written_as_address("https://forge.test/o/r"));
+        // A password holding a `/`, `?` or `#` still ends at the `@` a real host follows.
+        for slashed in ["x=https://a:p/ss@h.example/o", "x=https://a:p?ss@h.example/o"] {
+            assert!(written_as_address(slashed), "{slashed}");
+        }
+        // An `@` in a path is no userinfo.
+        assert!(!written_as_address("Mirror to https://h.example:3000/o/@x"));
     }
 
     /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a
