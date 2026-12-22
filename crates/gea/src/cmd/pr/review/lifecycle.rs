@@ -297,7 +297,7 @@ fn submitted_body(
         Some(text) if text.trim().is_empty() && (guard || wants_words) => {
             return Err(Error::new(ErrorKind::Cancelled));
         }
-        Some(text) => (text, args.body.editor),
+        Some(text) => (text, super::typed(&args.body)),
         None if !wants_words => (kept.to_owned(), false),
         None if support::can_prompt(rt) => {
             (interact::ask(Needed::Flag("--body"), "Review body", None)?, true)

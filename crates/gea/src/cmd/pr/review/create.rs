@@ -287,6 +287,7 @@ async fn send(
         Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
         None => None,
     };
+    let from_editor = pinned.clone();
     let head = match pinned {
         Some(pinned) => Some(pinned),
         None => base_head(api, found).await?,
@@ -345,8 +346,12 @@ async fn send(
         // draft changed meanwhile, in the browser or by another run, would be overwritten with
         // what was read before.
         let now = drafted(api, found, rt.host(), &event, login, (args, comments.len())).await?;
+        // Without a login, only the draft this review would be folded into is compared, when
+        // one is in view: the others are someone else's, as an admin sees them.
         let shape = |d: &[PullReview]| -> Vec<(ReviewId, String, i64, String)> {
-            d.iter()
+            let compared = if me.is_some() || d.len() == 1 { d } else { &[] };
+            compared
+                .iter()
                 .map(|d| (d.id, d.body.clone(), d.comments_count, d.commit_id.clone()))
                 .collect()
         };
@@ -358,6 +363,9 @@ async fn send(
             )));
         }
         let kept = draft.as_ref().map(|d| d.commit_id.clone()).filter(|c| !c.is_empty());
+        // Without a login, sending the head could move the caller's own draft off the commit it
+        // was written on, unseen: only a commit asked for (or an editor review's) is sent.
+        let head = if unknown && event == ReviewStateType::Pending { from_editor } else { head };
         let options = CreatePullReviewOptions {
             body: Some(body),
             event: Some(event.clone()),
@@ -731,7 +739,7 @@ fn body(
         Some(text) if blank(&text) && (keep.guard || needs_body) => {
             return Err(Error::new(ErrorKind::Cancelled));
         }
-        Some(text) => (text, args.body.editor),
+        Some(text) => (text, super::typed(&args.body)),
         None if !needs_body => (keep.body.to_owned(), false),
         None if support::can_prompt(rt) => {
             (interact::ask(Needed::Flag("--body"), "Review body", None)?, true)
@@ -1505,6 +1513,38 @@ mod tests {
         assert_eq!(sent(&fake)["body"], "b");
     }
 
+    /// Bug this prevents: without a login, a change to any draft in view (someone else's, as
+    /// an admin sees) refused the review. Only the one draft it would be folded into, when one
+    /// is in view, is compared.
+    #[test]
+    fn with_no_login_changes_to_other_drafts_are_ignored() {
+        let two = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}},{"id":8,"state":"PENDING","body":"b","user":{"login":"other"}}]"#;
+        let changed = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}},{"id":8,"state":"PENDING","body":"b, edited","user":{"login":"other"}}]"#;
+        let fake = fake_listing(two, changed, no_read_user(), "abc");
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "-b",
+            "mine",
+            "--line",
+            "README.md:1=x",
+        ];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["body"], "mine");
+
+        // The one draft in view changing is still refused.
+        let one = r#"[{"id":7,"state":"PENDING","body":"a","user":{"login":"someone"}}]"#;
+        let one_changed =
+            r#"[{"id":7,"state":"PENDING","body":"a, edited","user":{"login":"someone"}}]"#;
+        let fake = fake_listing(one, one_changed, no_read_user(), "abc");
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+    }
+
     /// Bug this prevents: the draft's body given back with a trailing newline (an editor saved
     /// untouched, a file) counted as a change, and an empty write was sent.
     #[test]
@@ -1664,7 +1704,13 @@ mod tests {
         ];
         testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
         assert_eq!(sent(&fake)["body"], "mine");
-        assert_eq!(sent(&fake)["commit_id"], "abc");
+        // No commit either: if the draft is the caller's, sending the head would move it, and
+        // `submit` could no longer see what it was written on.
+        assert!(
+            sent(&fake).get("commit_id").is_none_or(serde_json::Value::is_null),
+            "{}",
+            sent(&fake)
+        );
 
         let fake = fake_as(theirs, no_read_user());
         let argv = [
