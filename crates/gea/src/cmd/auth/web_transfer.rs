@@ -68,7 +68,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set GEA_WEB_SESSION`), \
              write it to a file with --output, or pass --force if you really want it on screen.",
-            cred.user,
+            crate::output::table::defang_line(&cred.user),
             cred.remember_expires_at.strftime("%Y-%m-%d")
         )));
     }
@@ -77,7 +77,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     support::warn(&format!(
         "warning: this is a full-account credential for {} on {}, valid until {}. It cannot be \
          scoped like a token; prefer a dedicated account for CI.",
-        cred.user,
+        crate::output::table::defang_line(&cred.user),
         key,
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ));
@@ -126,7 +126,7 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     web_password::store(&mut setup, &key, &cred)?;
     Emit::plain(globals).line(&format!(
         "✓ web session for {} on {key} imported; it lapses on {}",
-        cred.user,
+        crate::output::table::defang_line(&cred.user),
         cred.remember_expires_at.strftime("%Y-%m-%d")
     ))
 }

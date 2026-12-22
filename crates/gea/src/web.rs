@@ -275,7 +275,7 @@ fn warn_if_expiring(cred: &WebCredential) {
         crate::cmd::support::warn(&format!(
             "warning: the web session for {} lapses on {}; renew it with `gea auth login \
              --with-password`",
-            cred.user,
+            crate::output::table::defang_line(&cred.user),
             cred.remember_expires_at.strftime("%Y-%m-%d")
         ));
     }

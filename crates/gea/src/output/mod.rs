@@ -921,6 +921,7 @@ mod tests {
         const FIELDS: &[&str] = &[
             "title",
             "login",
+            "user",
             "name",
             "full_name",
             "body",

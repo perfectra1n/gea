@@ -162,6 +162,7 @@ pub fn password(ask: &PasswordAsk<'_>, then: Then) -> Result<SecretString> {
         &SecretAsk {
             may_prompt: ask.may_prompt,
             needed: Needed::Value("the password"),
+            // raw on purpose: a prompt, which defangs everything it draws
             prompt: &format!("Password for {}", ask.user),
             missing: ask.missing,
             piped: support::Shape::FirstLine,

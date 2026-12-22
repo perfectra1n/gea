@@ -59,7 +59,8 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
     let mut out = crate::cmd::support::Emit::plain(ctx.globals);
     out.line(&format!(
         "✓ web session for {} on {} stored; it lapses on {when}",
-        cred.user, ctx.key
+        crate::output::table::defang_line(&cred.user),
+        ctx.key
     ))?;
     out.line(&format!("  renew it with `gea auth login --host {} --with-password`", ctx.key))
 }
