@@ -313,6 +313,38 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
     ids_among(&repo, &org, slug, names)
 }
 
+/// The labels a create puts on a new issue or pull request: the ids `given` (`-l`) names, and
+/// those of `template` (an issue template's) that are left once `given` is settled.
+///
+/// Two of `given` that exclude each other (exclusive, one scope) are refused: Gitea keeps one
+/// of them without a word. A template's label of the scope of one of `given` is dropped, as
+/// `-l` replaces it, and so is one `given` already names. Only for a write: a list filter of
+/// two such labels is a fine question.
+pub async fn labels_to_write(
+    api: &Api,
+    slug: &RepoSlug,
+    given: &[String],
+    template: &[String],
+) -> Result<(Vec<LabelId>, Vec<LabelId>)> {
+    if given.is_empty() && template.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let names: Vec<String> = given.iter().chain(template).cloned().collect();
+    let (repo, org) = usable_labels(api, slug, &names).await?;
+    let given_ids = ids_among(&repo, &org, slug, given)?;
+    let chosen = labels_of(&repo, &org, &given_ids);
+    refuse_exclusive_pairs(&chosen)?;
+    let template_ids = ids_among(&repo, &org, slug, template)?
+        .into_iter()
+        .filter(|id| !given_ids.contains(id))
+        .filter(|id| {
+            let scope = labels_of(&repo, &org, &[*id]).first().and_then(|l| exclusive_scope(l));
+            scope.is_none_or(|scope| chosen.iter().all(|c| exclusive_scope(c) != Some(scope)))
+        })
+        .collect();
+    Ok((given_ids, template_ids))
+}
+
 /// The ids of the labels `names` name among `repo` and `org`, the labels [`usable_labels`] read:
 /// the repository's first, then the organization's.
 fn ids_among(
@@ -341,13 +373,12 @@ fn ids_among(
                 miss.into_error(LABEL, name, slug, &scope.collection(), |l| l.id.to_string())
             })
         })
-        .collect::<Result<Vec<LabelId>>>()
-        .and_then(|ids| {
-            let chosen: Vec<&Label> =
-                ids.iter().filter_map(|id| repo.iter().chain(org).find(|l| l.id == *id)).collect();
-            refuse_exclusive_pairs(&chosen)?;
-            Ok(ids)
-        })
+        .collect()
+}
+
+/// The labels of `ids` among `repo` and `org`.
+fn labels_of<'a>(repo: &'a [Label], org: &'a [Label], ids: &[LabelId]) -> Vec<&'a Label> {
+    ids.iter().filter_map(|id| repo.iter().chain(org).find(|l| l.id == *id)).collect()
 }
 
 /// The scope of an exclusive label, as Gitea reads it (`Label.ExclusiveScope`): its name up to
@@ -484,6 +515,8 @@ pub async fn plan_label_change(
             add.push(id);
         }
     }
+    // Two added that exclude each other: Gitea would keep one of them in silence.
+    refuse_exclusive_pairs(&labels_of(&repo, &org, &add))?;
     let notes = unattached
         .iter()
         .map(|name| {
@@ -1415,12 +1448,17 @@ mod tests {
             label(4, "area/ui", false),
             label(5, "area/api", false),
         ];
-        let slug = RepoSlug::new("o", "r");
-        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let e = ids_among(&repo, &[], &slug, &names(&["prio/high", "prio/low"])).unwrap_err();
+        let of = |ids: &[i64]| -> Vec<&Label> {
+            ids.iter().filter_map(|id| repo.iter().find(|l| l.id.get() == *id)).collect()
+        };
+        let e = refuse_exclusive_pairs(&of(&[1, 2])).unwrap_err();
         assert!(e.to_string().contains("exclude each other"), "{e}");
-        ids_among(&repo, &[], &slug, &names(&["prio/high", "kind/bug"])).unwrap();
-        ids_among(&repo, &[], &slug, &names(&["area/ui", "area/api"])).unwrap();
+        refuse_exclusive_pairs(&of(&[1, 3])).unwrap();
+        refuse_exclusive_pairs(&of(&[4, 5])).unwrap();
+        // A list filter of two of one scope is a fine question: the lookup does not refuse it.
+        let slug = RepoSlug::new("o", "r");
+        let names = ["prio/high".to_owned(), "prio/low".to_owned()];
+        assert_eq!(ids_among(&repo, &[], &slug, &names).unwrap().len(), 2);
     }
 
     #[test]

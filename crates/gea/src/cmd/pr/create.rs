@@ -629,7 +629,9 @@ async fn classic(
     // network delivered first. Unwrapped in the order the requests used to be made in, the
     // command reports exactly what it always reported.
     let resolve_assignees = resolve_users(api, &args.assignee);
-    let resolve_labels = support::resolve::label_ids(api, slug, &args.label);
+    let resolve_labels = async {
+        support::resolve::labels_to_write(api, slug, &args.label, &[]).await.map(|(ids, _)| ids)
+    };
     let resolve_milestone = async {
         match &args.milestone {
             Some(title) => {

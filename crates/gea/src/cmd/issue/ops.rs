@@ -142,8 +142,13 @@ fn recover(cx: &Cx, draft: &str) -> gitea_core::error::render::Command {
 struct Draft {
     title: String,
     body: String,
+    /// The labels given with `-l`.
     #[serde(default)]
     labels: Vec<String>,
+    /// An issue template's labels: a `-l` of the same exclusive scope replaces one, and one the
+    /// server drops is not a failure of the create.
+    #[serde(default)]
+    template_labels: Vec<String>,
     #[serde(default)]
     assignees: Vec<UserArg>,
     #[serde(default)]
@@ -220,15 +225,30 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     };
     attach.check()?;
     attach.check_instance(&cx.api).await?;
+    // The ref too, before the editor opens: a typo is refused before any prose is typed.
+    let issue_ref = match a.issue_ref.as_ref().or(saved.as_ref().and_then(|d| d.issue_ref.as_ref()))
+    {
+        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
+        None => None,
+    };
     let mut draft = compose(cx, a, saved).await?;
     // Kept in the draft, so a create that fails saves them for `--recover` too.
     draft.boards = boards.iter().map(meta::Board::id).collect();
     (draft.blocked_by, draft.blocks) = meta::link_numbers(&links);
     draft.attachments =
         attach.files.iter().map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone())).collect();
-    let body = create_option(cx, &draft).await?;
-    let issue = match cx.api.issue().create_issue(cx.owner()?, cx.name()?, &body).await {
-        Ok(i) => i,
+    // A lookup that fails after the editor closed (a label, a milestone) saves the draft too.
+    let created = match create_option(cx, &draft, issue_ref).await {
+        Ok((body, given)) => cx
+            .api
+            .issue()
+            .create_issue(cx.owner()?, cx.name()?, &body)
+            .await
+            .map(|issue| (issue, body, given)),
+        Err(e) => Err(e),
+    };
+    let (issue, body, given) = match created {
+        Ok(made) => made,
         // A dry run's withheld request is not a failure: there is no draft to rescue.
         Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
         Err(e) => {
@@ -258,9 +278,20 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         milestone: body.milestone.map(|id| (id, "-m/--milestone")),
         // A new issue was in none.
         milestone_before: Some(0),
-        labels: body.labels.as_deref().map(|l| (l, "-l/--label")),
+        // `-l`'s alone: a template's label the server drops is a warning below, not a failure.
+        labels: Some((&given[..], "-l/--label")),
     };
     asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
+    let from_template: Vec<i64> =
+        body.labels.iter().flatten().copied().filter(|id| !given.contains(id)).collect();
+    if !from_template.is_empty()
+        && from_template.iter().all(|id| issue.labels.iter().all(|l| l.id.get() != *id))
+    {
+        support::warn(
+            "the server did not put the template's labels on the issue: that needs write access \
+             to the repository",
+        );
+    }
     let mut issue = issue;
     if let Some(due) = draft.deadline {
         let n = issue.number;
@@ -385,8 +416,9 @@ fn apply_template(draft: &mut Draft, template: gitea_model::IssueTemplate) {
         draft.body = template.content;
     }
     for label in template.labels {
-        if !draft.labels.iter().any(|l| crate::cmd::support::resolve::same_name_ci(l, &label)) {
-            draft.labels.push(label);
+        let named = |l: &String| crate::cmd::support::resolve::same_name_ci(l, &label);
+        if !draft.labels.iter().any(named) && !draft.template_labels.iter().any(named) {
+            draft.template_labels.push(label);
         }
     }
 }
@@ -413,14 +445,24 @@ fn ensure_title(draft: &mut Draft) -> Result<()> {
 ///
 /// Named labels and a named milestone are resolved before anything is written, so a typo is a
 /// validation error naming the labels that do exist rather than a half-created issue.
-async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssueOption> {
+/// The create's body, and the label ids `-l` gave (the template's are not judged by the answer).
+async fn create_option(
+    cx: &Cx,
+    draft: &Draft,
+    issue_ref: Option<String>,
+) -> Result<(gitea_model::CreateIssueOption, Vec<i64>)> {
     // All three are read-only lookups that depend on nothing but the command line, so they run
     // at the same time. `join!` with a fixed unwrap order rather than `try_join!`, and that is a
     // correctness choice: today a bad label name always beats a bad milestone title because the
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
-    let resolve_labels = support::resolve::label_ids(&cx.api, cx.repo()?, &draft.labels);
+    let resolve_labels = support::resolve::labels_to_write(
+        &cx.api,
+        cx.repo()?,
+        &draft.labels,
+        &draft.template_labels,
+    );
     let resolve_milestone = async {
         match &draft.milestone {
             Some(title) => {
@@ -433,26 +475,25 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssu
     };
     let resolve_assignees = resolve_users(&cx.api, &draft.assignees);
     let resolved = futures::join!(resolve_labels, resolve_milestone, resolve_assignees);
-    let label_ids = resolved.0?;
+    let (given, template) = resolved.0?;
     let milestone = resolved.1?;
     let assignees = resolved.2?;
-    let issue_ref = match &draft.issue_ref {
-        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
-        None => None,
-    };
+    let given: Vec<i64> = given.into_iter().map(LabelId::get).collect();
+    let labels = given.iter().copied().chain(template.into_iter().map(LabelId::get)).collect();
 
-    Ok(gitea_model::CreateIssueOption {
+    let option = gitea_model::CreateIssueOption {
         title: draft.title.clone(),
         body: Some(draft.body.clone()),
         assignees: Some(assignees),
-        labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
+        labels: Some(labels),
         milestone: milestone.map(|m| m.get()),
         // Set once the issue exists, through the route that keeps it on its day: see
         // `meta::set_due`.
         due_date: None,
         r#ref: issue_ref,
         ..gitea_model::CreateIssueOption::default()
-    })
+    };
+    Ok((option, given))
 }
 
 /// Save a draft as a new private file in the temporary directory, returning where.
@@ -2385,6 +2426,68 @@ mod tests {
         assert_eq!(what, "issue #1 was found");
         assert!(!out.contains("Updated"), "{out}");
         assert!(out.contains("Found issue #1"), "{out}");
+    }
+
+    /// Bug this prevents: `issue create -T bug -l prio/high` refused, or sending both, when the
+    /// template carries `prio/low` of the same exclusive scope: `-l` replaces the template's
+    /// label. And a template's label the server drops for an author without write access failed
+    /// the create: it is a warning, judged apart from `-l`.
+    #[test]
+    fn a_templates_label_gives_way_to_l_and_is_not_judged_by_the_answer() {
+        let labels = r#"[{"id":1,"name":"prio/high","exclusive":true},
+            {"id":2,"name":"prio/low","exclusive":true},{"id":3,"name":"bug"}]"#;
+        let templates = r#"[{"name":"Bug","file_name":"bug.md","title":"","content":"x",
+            "labels":["prio/low","bug"]}]"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(labels),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/issue_templates",
+            Canned::json(200, templates),
+        );
+        // The answer carries the `-l` label alone: the template's were dropped.
+        let answer = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":1,"name":"prio/high"}]}"#;
+        let fake = Arc::new(testing::on(fake, "POST", ISSUES, Canned::json(201, answer)));
+        let argv = [
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "-b",
+            "",
+            "-T",
+            "Bug",
+            "-l",
+            "prio/high",
+            "-R",
+            "o/r",
+        ];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        result.unwrap();
+        let sent = testing::body(&fake, "POST", ISSUES);
+        assert_eq!(sent["labels"], serde_json::json!([1, 3]), "prio/low gave way to prio/high");
+    }
+
+    /// Bug this prevents: `issue create -e --ref nope` opening the editor, and the prose typed
+    /// there lost to the refusal of the ref afterwards. The ref is looked up first.
+    #[test]
+    fn a_bad_ref_is_refused_before_the_editor_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened");
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let fake =
+            testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/branches/nope", missing());
+        let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/nope", missing()));
+        crate::runtime::testing::configure("editor", &format!("touch {} &&", marker.display()));
+        let argv = ["issue", "create", "-e", "--ref", "nope", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("no branch or tag"));
+        assert!(!marker.exists(), "the editor opened before the ref was checked");
     }
 
     /// Bug this prevents: an issue's author without write access told "Updated" when Gitea
