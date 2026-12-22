@@ -229,7 +229,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     for (what, id) in [("merge commit", &pr.merge_commit_sha), ("merge base", &pr.merge_base)] {
         if !id.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(usage(defang_line(&format!(
-                "the server reported {id:?} as #{n}'s {what}, which is not a commit id; backport                  it by hand with `git cherry-pick -x`"
+                "the server reported {id:?} as #{n}'s {what}, which is not a commit id; backport \
+                 it by hand with `git cherry-pick -x`"
             ))));
         }
     }
@@ -584,7 +585,8 @@ fn base_branch(pr: &PullRequest) -> Result<&str> {
             None => Ok(base),
             // Fetched as `refs/heads/<base>`: a name git refuses is not one to hand it.
             Some(why) => Err(usage(defang_line(&format!(
-                "the server says #{} was merged into {base:?}, which is not a branch name git                  accepts ({why}); backport it by hand with `git cherry-pick -x`",
+                "the server says #{} was merged into {base:?}, which is not a branch name git \
+                 accepts ({why}); backport it by hand with `git cherry-pick -x`",
                 pr.number
             )))),
         },
@@ -1587,6 +1589,20 @@ mod tests {
             .with_response(out("M c1 main")) // M = git merge main, the head itself
             .with_response(out("commit c1\nal 1 one")); // what the pull request brought
         assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1"]);
+    }
+
+    /// Bug this prevents: a refusal of a base branch git would not take carrying a run of
+    /// spaces in the middle of its sentence, where a line continuation had been lost.
+    #[test]
+    fn a_refused_base_branch_reads_as_one_sentence() {
+        let pr = PullRequest {
+            number: 7.into(),
+            base: Some(gitea_model::PrBranchInfo { r#ref: "-f".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let e = base_branch(&pr).unwrap_err();
+        assert!(!e.to_string().contains("  "), "one sentence: {e}");
+        assert!(e.to_string().contains("branch name git accepts"), "{e}");
     }
 
     /// Bug this prevents: a merged pull request with no base branch fetched as `refs/heads/`,
