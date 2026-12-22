@@ -139,6 +139,20 @@ mod tests {
         assert!(out.contains('\x1b'), "{out:?}");
     }
 
+    /// **Security.** Bug this prevents: a `--template` table piped to `less -R` passing a
+    /// title's escape sequences through: in a pipe the data is raw, and every
+    /// `tablerow` cell was drawn as it was. A cell is prose wherever it goes, and only what
+    /// `color`, `autocolor` or `hyperlink` made is drawn.
+    #[test]
+    fn tablerow_cells_are_prose_in_a_pipe_too() {
+        let data = serde_json::json!([{"title": "x\u{1b}[8mhidden\tcol", "state": "open"}]);
+        let piped = Template::parse("{{range .}}{{tablerow .title .state}}{{end}}")
+            .unwrap()
+            .render(&data, &Term::piped())
+            .unwrap();
+        assert_eq!(piped, "x^[[8mhidden col\topen\n");
+    }
+
     /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
     /// template truncated, formatted or joined it. Styling survives `truncate`, `printf` and
     /// `join`, and the server text mixed into it was defanged before the template saw it.

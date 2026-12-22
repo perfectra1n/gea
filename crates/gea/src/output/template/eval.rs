@@ -32,11 +32,14 @@ pub struct Ctx<'a> {
     /// The `tablerow` buffer. Shared with [`Table`] so `tablerender` and the default human
     /// renderer lay out identically.
     pub table: Table,
+    /// For the call being made, whether each argument holds text gea drew (see [`drawn`]):
+    /// `tablerow` draws those cells as they are and shows the rest as prose.
+    pub drawn_args: Vec<bool>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
-        Self { term, root, vars: Vec::new(), table: Table::new(term) }
+        Self { term, root, vars: Vec::new(), table: Table::new(term), drawn_args: Vec::new() }
     }
 
     /// Render the buffered rows and clear the buffer.
@@ -160,6 +163,7 @@ fn eval(ctx: &mut Ctx, expr: &Expr, dot: &Value) -> Result<Value, Error> {
             for a in args {
                 values.push(eval(ctx, a, dot)?);
             }
+            ctx.drawn_args = args.iter().map(drawn).collect();
             funcs::call(ctx, name, &values, *line)
         }
         Expr::Pipe(lhs, rhs) => {
@@ -173,6 +177,7 @@ fn eval(ctx: &mut Ctx, expr: &Expr, dot: &Value) -> Result<Value, Error> {
                     // Go's rule: the piped value becomes the *last* argument, which is what
                     // makes `.title | truncate 30` read as `truncate 30 .title`.
                     values.push(piped);
+                    ctx.drawn_args = args.iter().map(drawn).chain([drawn(lhs)]).collect();
                     funcs::call(ctx, name, &values, *line)
                 }
                 other => Err(template_err(

@@ -31,12 +31,21 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         // template without printing anything, exactly like `gh`.
         "tablerow" => {
             arity(name, args, 1.., line)?;
-            // On a terminal every value is clean already (see `Template::render`) and the
-            // styling is gea's, so each cell is shown as it is; a tab or a line break is a
-            // space, so a value cannot forge a column or a row.
+            // Only what gea drew (`color`, `autocolor`, `hyperlink`, around text defanged first)
+            // is drawn as it is; every other cell is prose, defanged by the table wherever the
+            // output goes, a pipe included (it may end on `less -R`). A tab or a line break is
+            // a space in a drawn cell, so a value cannot forge a column or a row.
             let cells: Vec<Cell> = args
                 .iter()
-                .map(|v| Cell::drawn(to_text(v).replace(['\t', '\n', '\r'], " ")))
+                .enumerate()
+                .map(|(i, v)| {
+                    let text = to_text(v);
+                    if ctx.drawn_args.get(i).copied().unwrap_or(false) {
+                        Cell::drawn(text.replace(['\t', '\n', '\r'], " "))
+                    } else {
+                        Cell::prose(text)
+                    }
+                })
                 .collect();
             ctx.table.row(cells);
             Ok(Value::String(String::new()))
