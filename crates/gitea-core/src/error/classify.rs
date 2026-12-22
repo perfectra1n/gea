@@ -468,6 +468,18 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             }
         }
 
+        // Something before Gitea (a proxy, a load balancer) answering with a 404 of its own says
+        // nothing about the object: read as Gitea's, a deletion would call it already gone.
+        // Gitea's router answers a route it has not got itself, in Go's plain text
+        // (`http.NotFound`, routers/init.go): a missing endpoint, as an HTML page is.
+        404 if body.trim_ascii() == b"404 page not found" => ErrorKind::RouteNotFound {
+            method: ctx.method.clone(),
+            path: path.clone(),
+            instance: ctx.instance.clone(),
+        },
+        404 if !sb.is_html && !is_giteas_own_404(&ctx.method, body, &path) => {
+            ErrorKind::UnexpectedStatus { status, body_excerpt: sb.raw.clone() }
+        }
         404 => classify_404(&sb, &path, ctx),
 
         // 405 reads like "this path exists but not with this method", and sometimes that is what
@@ -600,6 +612,31 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
         return None;
     }
     Some(msg.to_owned())
+}
+
+/// Whether a non-HTML 404 is Gitea's own answer. Gitea's API answers one with a JSON object
+/// holding a `message` (`APIErrorNotFound`, services/context/api.go), or an `error` in a handler
+/// or two; older releases added `errors`, and the list of reasons alone is taken too. The only
+/// bodiless one is a block check's "not blocked" (`GET /user/blocks/{name}`,
+/// `GET /orgs/{org}/blocks/{name}`), and any answer to `HEAD`, which has no body.
+fn is_giteas_own_404(method: &str, body: &[u8], path: &str) -> bool {
+    let body = body.trim_ascii();
+    if body.is_empty() {
+        if method.eq_ignore_ascii_case("HEAD") {
+            return true;
+        }
+        let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+        return matches!(segs.as_slice(), ["user", "blocks", _] | ["orgs", _, "blocks", _]);
+    }
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(map)) => {
+            ["message", "error", "errors"].iter().any(|k| map.contains_key(*k))
+        }
+        Ok(serde_json::Value::Array(items)) => {
+            !items.is_empty() && items.iter().all(serde_json::Value::is_string)
+        }
+        _ => false,
+    }
 }
 
 fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
@@ -1800,7 +1837,6 @@ mod tests {
             br#"{"message":"Not Found"}"#.as_slice(),
             br#"{"message":"The target couldn't be found."}"#,
             br#"{"errors":["404 Not Found"]}"#,
-            b"{}",
         ] {
             let ErrorKind::ResourceNotFound { server_message, .. } =
                 classify(404, &json(), body, &create_pull_ctx())
@@ -1912,6 +1948,53 @@ mod tests {
         assert_eq!(instance.as_deref(), Some("gitea 7.0.0"));
     }
 
+    /// Bug this prevents: a proxy's own 404 (an empty body, a line of text, JSON of its own)
+    /// read as Gitea saying the object is not there, so a deletion reported it "already gone"
+    /// and exited 0. Gitea's own 404 is always a JSON object with a `message` (an `error` in one
+    /// handler).
+    #[test]
+    fn only_giteas_own_404_says_the_object_is_missing() {
+        let c = ctx();
+        let text = headers(&[("content-type", "text/plain")]);
+        for (h, body) in [
+            (&HeaderMap::new(), &b""[..]),
+            (&text, &b"Not Found"[..]),
+            (&json(), &b"{}"[..]),
+            (&json(), &br#"{"status":404}"#[..]),
+            (&json(), &b"[]"[..]),
+        ] {
+            let kind = classify(404, h, body, &c);
+            assert!(
+                matches!(kind, ErrorKind::UnexpectedStatus { status: 404, .. }),
+                "{body:?}: {kind:?}"
+            );
+        }
+        for body in [&br#"{"message":"not found","url":"u"}"#[..], br#"{"error":"no owner"}"#] {
+            let kind = classify(404, &json(), body, &c);
+            assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "{body:?}: {kind:?}");
+        }
+        // An answer to HEAD has no body, Gitea's own included.
+        let head = ClassifyCtx { method: "HEAD".into(), ..ctx() };
+        let kind = classify(404, &HeaderMap::new(), b"", &head);
+        assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "HEAD: {kind:?}");
+        // The one bodiless 404 Gitea sends otherwise: a block check's "not blocked".
+        for path in ["/api/v1/user/blocks/bob", "/api/v1/orgs/acme/blocks/bob"] {
+            let c = ClassifyCtx { path: path.into(), ..ctx() };
+            let kind = classify(404, &HeaderMap::new(), b"", &c);
+            assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "{path}: {kind:?}");
+        }
+    }
+
+    /// Bug this prevents: a route this Gitea has not got (an older release, an optional feature
+    /// that is off) read as an object that is not there. Gitea's router answers it itself, with
+    /// Go's `http.NotFound` (`routers/init.go`), in plain text.
+    #[test]
+    fn a_404_from_the_router_is_a_missing_endpoint() {
+        let plain = headers(&[("content-type", "text/plain; charset=utf-8")]);
+        let kind = classify(404, &plain, b"404 page not found\n", &ctx());
+        assert!(matches!(kind, ErrorKind::RouteNotFound { .. }), "{kind:?}");
+    }
+
     #[test]
     fn a_404_on_an_unknown_root_is_a_missing_endpoint() {
         let mut c = ctx();
@@ -1926,7 +2009,8 @@ mod tests {
     fn a_404_on_the_repository_itself_needs_no_probe() {
         let mut c = ctx();
         c.path = "/api/v1/repos/perf3ct/nope".into();
-        let ErrorKind::RepoNotFound { slug, .. } = classify(404, &json(), b"{}", &c) else {
+        let body = br#"{"message":"not found"}"#;
+        let ErrorKind::RepoNotFound { slug, .. } = classify(404, &json(), body, &c) else {
             panic!("expected RepoNotFound");
         };
         assert_eq!(slug, "perf3ct/nope");
@@ -2183,7 +2267,8 @@ mod tests {
         let mut c = ctx();
         c.path = "/api/v1/repos/o/r/hooks/git/pre-receive".into();
         c.repo_probe = RepoProbe::Exists;
-        let name = |c: &ClassifyCtx| match classify(404, &json(), b"{}", c) {
+        let name = |c: &ClassifyCtx| match classify(404, &json(), br#"{"message":"Not Found"}"#, c)
+        {
             ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
             other => panic!("{other:?}"),
         };

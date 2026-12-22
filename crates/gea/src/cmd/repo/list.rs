@@ -676,7 +676,12 @@ mod tests {
         use crate::cmd::support::testing as t;
         use gitea_core::http::transport::Canned;
         let probe = Arc::new(t::on(
-            t::on(t::transport(), "GET", "/api/v1/orgs/ann", Canned::json(404, "{}")),
+            t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/orgs/ann",
+                Canned::json(404, r#"{"message":"not found"}"#),
+            ),
             "GET",
             "/api/v1/orgs/acme",
             Canned::json(200, r#"{"id":3,"name":"acme"}"#),
