@@ -1264,8 +1264,9 @@ async fn recorded(
 ) -> Result<common::Found> {
     let slug: RepoSlug = repo.parse().map_err(|_| {
         usage(format!(
-            "the backport branch records the repository {repo:?}, which is not owner/name; \
-             finish the cherry-pick and open the pull request by hand"
+            "the backport branch records the repository {:?}, which is not owner/name; \
+             finish the cherry-pick and open the pull request by hand",
+            gitea_core::types::masked(repo)
         ))
     })?;
     let here = rt.host().to_string();

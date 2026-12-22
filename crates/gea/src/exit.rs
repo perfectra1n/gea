@@ -282,27 +282,7 @@ fn clap_text(e: &clap::Error) -> String {
 /// and a `user:password@host` with no scheme, each token as gea masks what was typed
 /// ([`gitea_core::http::redact::typed`]). Anything else, `a:b` and `x@y` included, is left as it is.
 fn mask_addresses(text: &str) -> String {
-    use gitea_core::http::redact;
-    let text = redact::urls_in_text(text);
-    let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
-    let mut out = String::with_capacity(text.len());
-    let mut token = String::new();
-    for c in text.chars() {
-        if separator(c) {
-            out.push_str(&mask_token(&std::mem::take(&mut token)));
-            out.push(c);
-        } else {
-            token.push(c);
-        }
-    }
-    out.push_str(&mask_token(&token));
-    out
-}
-
-/// One token of [`mask_addresses`], as gea quotes any value back
-/// ([`gitea_core::types::masked`]).
-fn mask_token(token: &str) -> String {
-    gitea_core::types::masked(token)
+    gitea_core::types::masked_text(text)
 }
 
 /// The same shape for clap's own refusals, which are always usage errors.

@@ -7,7 +7,6 @@
 //! clap's own parsers refuses (a number, a path, a boolean, one of a closed set) is reworded as a
 //! refusal too, by [`Refusal::of_clap`], naming the argument and what it takes.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::num::{IntErrorKind, ParseFloatError, ParseIntError};
 use std::str::FromStr;
@@ -26,11 +25,7 @@ impl Refusal {
     /// A refusal with this message, with the credentials of any URL it quotes masked: the one
     /// way a refusal is made, so none can echo a password back.
     pub fn new(message: impl Into<String>) -> Self {
-        let message = message.into();
-        match redact::urls_in_text(&message) {
-            Cow::Borrowed(_) => Self(message),
-            Cow::Owned(masked) => Self(masked),
-        }
+        Self(gitea_core::types::masked_text(&message.into()))
     }
 
     /// The refusal behind a clap error, when a value parser of ours is what clap is reporting.
@@ -177,6 +172,17 @@ impl From<Error> for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a refusal that quotes `USER:PASS@HOST/…`, written with no scheme,
+    /// printing the password, where one with a scheme was masked.
+    #[test]
+    fn a_refusal_masks_an_address_written_without_a_scheme() {
+        let said =
+            Refusal::new("\"ada:p@ss@forge.test/o/r\" is not an owner/name pair").to_string();
+        assert!(!said.contains("p@ss") && said.contains("forge.test/o/r"), "{said}");
+        let plain = "\"fix@v2\" and a:b";
+        assert_eq!(Refusal::new(plain).to_string(), plain);
+    }
 
     fn refuse(_: &str) -> Result<String, Refusal> {
         Err(Refusal::new("write it as YYYY-MM-DD"))

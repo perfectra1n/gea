@@ -81,6 +81,26 @@ pub fn masked(raw: &str) -> String {
     if written_as_url(raw) { redact::typed(raw) } else { raw.to_owned() }
 }
 
+/// `text` with every address it quotes masked: a `scheme://` one wherever it stands
+/// ([`redact::urls_in_text`]), and each word (split at whitespace and quotes) that is an address
+/// of any shape [`masked`] knows. Everything else is left byte for byte.
+pub fn masked_text(text: &str) -> String {
+    let text = redact::urls_in_text(text);
+    let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    for c in text.chars() {
+        if separator(c) {
+            out.push_str(&masked(&std::mem::take(&mut word)));
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    out.push_str(&masked(&word));
+    out
+}
+
 /// A page on some Gitea instance: `https://host[/subpath]/owner/name/<marker>/<rest>`.
 ///
 /// Parsed by [`InstanceUrl::parse`]. The repository and the page are reachable only through

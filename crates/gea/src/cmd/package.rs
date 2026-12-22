@@ -719,19 +719,26 @@ async fn unlink(rt: &Runtime, api: &Api, globals: &GlobalOpts, args: &PackageArg
 fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
     let name = match given.split_once('/') {
         Some((repo_owner, name)) if repo_owner.is_empty() || name.is_empty() => {
-            return Err(usage(format!("{given:?} is not a repository; pass NAME or OWNER/NAME")));
+            return Err(usage(format!(
+                "{:?} is not a repository; pass NAME or OWNER/NAME",
+                gitea_core::types::masked(given)
+            )));
         }
         None => given,
         Some((repo_owner, name)) if repo_owner.eq_ignore_ascii_case(owner) => name,
         Some((repo_owner, _)) => {
             return Err(usage(format!(
                 "a package can only be linked to a repository of its own owner ({owner}), not \
-                 {repo_owner}'s; pass the repository as NAME or {owner}/NAME"
+                 {}'s; pass the repository as NAME or {owner}/NAME",
+                gitea_core::types::masked_text(repo_owner)
             )));
         }
     };
     if name.is_empty() || name.contains('/') {
-        return Err(usage(format!("{given:?} is not a repository; pass NAME or OWNER/NAME")));
+        return Err(usage(format!(
+            "{:?} is not a repository; pass NAME or OWNER/NAME",
+            gitea_core::types::masked(given)
+        )));
     }
     Ok(name)
 }
@@ -1820,6 +1827,18 @@ fn warn_unknown_type(rt: &Runtime, given: &PackageType) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: an address given as the repository to link named back in the refusal,
+    /// password and all.
+    #[test]
+    fn a_link_target_that_is_an_address_is_named_masked() {
+        for given in
+            ["ada:s3cret@forge.test/o/r", "https://ada:s3cret@forge.test/o/r", "a:s3cret@x.io/"]
+        {
+            let e = link_target("acme", given).unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+    }
     use crate::cmd::support::testing::example as testing;
     use clap::{CommandFactory, Parser};
     use gitea_core::http::transport::{Canned, FakeTransport};
