@@ -141,9 +141,52 @@ impl fmt::Display for IssueRef {
 /// what its page links to (a bare name links nowhere). A bare name is looked up as a branch and
 /// as a tag; one that is both is refused with the two forms to choose from, and one that is
 /// neither is refused: Gitea stores whatever it is given, and the issue would point at nothing.
+///
+/// A commit id (40 or 64 hex digits) goes as it is: Gitea links one too. When the lookups
+/// cannot tell (the token may not read the code, a `403`; or the repository has its code switched
+/// off, so neither exists), the ref goes as typed, with a warning.
 pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<String> {
-    let (o, n) = (&slug.owner, &slug.name);
     let name = r.as_str();
+    if matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(name.to_owned());
+    }
+    match looked_up(api, slug, name).await {
+        Ok(Some(full)) => Ok(full),
+        Ok(None) => {
+            // Neither exists: told apart from a repository whose code is switched off.
+            let has_code =
+                api.repo().get(&slug.owner, &slug.name).await.map_or(true, |r| r.has_code);
+            if has_code {
+                return Err(support::usage(format!(
+                    "{slug} has no branch or tag {name:?}; --ref names a branch or a tag"
+                )));
+            }
+            support::warn(&format!(
+                "{slug} has its code switched off, so --ref {name:?} could not be checked; it is \
+                 sent as typed"
+            ));
+            Ok(name.to_owned())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                gitea_core::ErrorKind::Forbidden { .. }
+                    | gitea_core::ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            support::warn(&format!(
+                "--ref {name:?} could not be checked ({e}); it is sent as typed"
+            ));
+            Ok(name.to_owned())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// [`resolve_ref`]'s lookups: the full ref `name` is, `None` for no branch or tag, or a refusal
+/// for one that is both, or a full ref that is not there.
+async fn looked_up(api: &Api, slug: &RepoSlug, name: &str) -> Result<Option<String>> {
+    let (o, n) = (&slug.owner, &slug.name);
     let is_branch = |b: String| async move {
         match api.repo().get_branch(o, n, &b).await {
             Ok(_) => Ok(true),
@@ -158,31 +201,20 @@ pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<Str
             Err(e) => Err(e),
         }
     };
-    let missing = |what: &str| {
-        support::usage(format!("{slug} has no {what} {name:?}; --ref names a branch or a tag"))
-    };
     if let Some(branch) = name.strip_prefix("refs/heads/") {
-        return if is_branch(branch.to_owned()).await? {
-            Ok(name.to_owned())
-        } else {
-            Err(missing("branch"))
-        };
+        return Ok(is_branch(branch.to_owned()).await?.then(|| name.to_owned()));
     }
     if let Some(tag) = name.strip_prefix("refs/tags/") {
-        return if is_tag(tag.to_owned()).await? {
-            Ok(name.to_owned())
-        } else {
-            Err(missing("tag"))
-        };
+        return Ok(is_tag(tag.to_owned()).await?.then(|| name.to_owned()));
     }
     match (is_branch(name.to_owned()).await?, is_tag(name.to_owned()).await?) {
-        (true, false) => Ok(format!("refs/heads/{name}")),
-        (false, true) => Ok(format!("refs/tags/{name}")),
+        (true, false) => Ok(Some(format!("refs/heads/{name}"))),
+        (false, true) => Ok(Some(format!("refs/tags/{name}"))),
         (true, true) => Err(support::usage(format!(
             "{name:?} is a branch and a tag of {slug}; pass --ref refs/heads/{name} or --ref \
              refs/tags/{name}"
         ))),
-        (false, false) => Err(missing("branch or tag")),
+        (false, false) => Ok(None),
     }
 }
 

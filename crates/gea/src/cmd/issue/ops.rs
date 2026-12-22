@@ -2208,6 +2208,36 @@ mod tests {
         assert_eq!(sent, serde_json::json!({"ref": "refs/tags/v1"}));
     }
 
+    /// A ref that cannot be checked is sent as typed, with a warning, rather than refused: the
+    /// token may not read the code (a 403), or the repository has its code switched off (no
+    /// branch or tag at all). A commit id goes as it is, unchecked.
+    #[test]
+    fn a_ref_that_cannot_be_checked_or_a_commit_goes_as_typed() {
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let denied = || Canned::json(403, r#"{"message":"no"}"#);
+        let off = Canned::json(200, r#"{"full_name":"o/r","has_code":false}"#);
+        for (name, branch, tag, repo) in [
+            ("v1", denied(), denied(), None),
+            ("v1", missing(), missing(), Some(off)),
+            (sha, denied(), denied(), None),
+        ] {
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/branches/{name}"), branch);
+            let fake = testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{name}"), tag);
+            let fake = match repo {
+                Some(repo) => testing::on(fake, "GET", "/api/v1/repos/o/r", repo),
+                None => fake,
+            };
+            let fake = Arc::new(fake);
+            let argv = ["issue", "edit", "1", "--ref", name, "-R", "o/r"];
+            testing::run_captured(&argv, fake.clone(), testing::checkout).0.unwrap();
+            let sent = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+            assert_eq!(sent, serde_json::json!({"ref": name}), "{name}");
+        }
+    }
+
     /// `--remove-deadline` clears the date through the deadline route, and patches nothing.
     #[test]
     fn edit_remove_deadline_sends_unset_due_date_only() {
