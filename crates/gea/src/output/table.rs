@@ -125,15 +125,16 @@ impl Table {
         self
     }
 
-    /// A row: every [`Cell::Name`] and [`Cell::Prose`] defanged on the way in (see
-    /// [`defang_cell`]), every
-    /// [`Cell::Drawn`] kept.
+    /// A row, each cell saying what it holds: a [`Cell::Name`] or a [`Cell::Prose`] is defanged
+    /// on the way in, as its kind is (see [`defang_cell`]), and a [`Cell::Drawn`] is kept.
     ///
-    /// A `String` or `&str` is text, so a row of plain values needs nothing more, and whatever
-    /// the server sent cannot reach the terminal raw: no escape sequence in a commit author's
-    /// name retitles the window, no SGR in a title hides it, and a newline or tab cannot forge a
-    /// row or a column of the TSV a script splits. A cell gea coloured itself (a state, a label
-    /// chip) is passed as [`Cell::drawn`], from text that was defanged before it was painted.
+    /// There is no default: a `String` or `&str` is not a cell, so every row decides, cell by
+    /// cell, whether it holds a name or prose ([`Table::name_row`] for a row of names alone).
+    /// Whatever the server sent cannot reach the terminal raw: no escape sequence in a commit
+    /// author's name retitles the window, no SGR in a title hides it, and a newline or tab
+    /// cannot forge a row or a column of the TSV a script splits. A cell gea coloured itself (a
+    /// state, a label chip) is passed as [`Cell::drawn`], from text defanged before it was
+    /// painted.
     ///
     /// Widths are measured on the defanged text, so an escaped cell lines up like any other.
     pub fn row<I, S>(&mut self, cells: I) -> &mut Self
@@ -467,8 +468,8 @@ fn escape(text: &str, keep: Keep) -> String {
 ///
 /// **It does not catch an SGR or an OSC 8 hyperlink in server text**: those are the sequences gea
 /// draws, and by the time text reaches here the two cannot be told apart. What stops them is
-/// defanging at the source: [`Table::row`] defangs every text cell as it is added (a cell gea
-/// styled is a [`Cell::Drawn`]), `render::fact` every detail value, and each free-form view
+/// defanging at the source: [`Table::row`] defangs every name and prose cell as it is added (a
+/// cell gea styled is a [`Cell::Drawn`]), and so every detail value, and each free-form view
 /// ([`defang_line`], [`defang_block`]) the server text it prints.
 pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
     let mut out = String::new();

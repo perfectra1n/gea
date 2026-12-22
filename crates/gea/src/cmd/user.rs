@@ -607,11 +607,9 @@ async fn token_list(
                 Cell::name(tok.id.to_string()),
                 Cell::name(tok.name.clone()),
                 Cell::name(tok.scopes.join(", ")),
-                Cell::name(
-                    // The last eight characters are all Gitea keeps of the value), Cell::name(and they are what
-                    // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
-                    tok.token_last_eight.clone(),
-                ),
+                // The last eight characters are all Gitea keeps of the value, and they are what
+                // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
+                Cell::name(tok.token_last_eight.clone()),
                 Cell::name(support::render::ago(tok.created_at.as_ref(), Blank::Empty)),
             ]);
         }
