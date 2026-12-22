@@ -10,7 +10,7 @@ use crate::cmd::diff_view::sanitize;
 use crate::cmd::support::render::{Blank, date};
 use crate::cmd::support::{self, Emit, resolve};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::Cell;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -65,10 +65,10 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
 /// The human view: facts, a blank line, the whole message, and the files it touched.
 fn detail(c: &Commit, term: &Term) -> String {
     let rc = c.commit.as_ref();
+    // The raw line, defanged once, as prose, by the table: a person's display name is prose.
     let person = |u: Option<&gitea_model::CommitUser>, account: Option<&gitea_model::User>| {
-        let name = u
-            .map(|u| format!("{} <{}>", defang_line(&u.name), defang_line(&u.email)))
-            .unwrap_or_default();
+        // raw on purpose: the fact this goes into is a `Cell::prose`, which defangs it
+        let name = u.map(|u| format!("{} <{}>", u.name, u.email)).unwrap_or_default();
         match account.map(|a| a.login.as_str()).filter(|l| !l.is_empty()) {
             Some(login) => format!("{name} (@{login})"),
             None => name,
@@ -81,11 +81,10 @@ fn detail(c: &Commit, term: &Term) -> String {
         .collect();
     let mut facts = Table::new(term);
     facts.name_row(["commit", &c.sha]);
-    facts.name_row(["author", &person(rc.and_then(|r| r.author.as_ref()), c.author.as_ref())]);
-    facts.name_row([
-        "committer",
-        &person(rc.and_then(|r| r.committer.as_ref()), c.committer.as_ref()),
-    ]);
+    let author = person(rc.and_then(|r| r.author.as_ref()), c.author.as_ref());
+    facts.row([Cell::name("author"), Cell::prose(author)]);
+    let committer = person(rc.and_then(|r| r.committer.as_ref()), c.committer.as_ref());
+    facts.row([Cell::name("committer"), Cell::prose(committer)]);
     facts.name_row(["date", &date(c.created.as_ref(), Blank::Dash)]);
     facts.name_row(["parents", &parents.join(" ")]);
     facts.name_row(["signature", &signature(rc.and_then(|r| r.verification.as_ref()))]);

@@ -1401,7 +1401,8 @@ mod tests {
     }
 
     /// Whether `call` reads one of the `prose` fields (`x.title`), a local named after one
-    /// (`title`, or `{title}` in a format string), or a `full_name` of a receiver not in `repos`.
+    /// (`title`, or `{title}` in a format string), a `full_name` of a receiver not in `repos`, a
+    /// person's display name (an author's, a committer's), or a local named for a title.
     fn reads_prose(call: &str, prose: &[&str], repos: &[&str]) -> bool {
         // String literals blanked, so a label such as `"title"` is not a read, but their inline
         // captures (`{subject}`) kept.
@@ -1416,6 +1417,25 @@ mod tests {
                 _ if in_str => captures.push(c),
                 _ => bare.push(c),
             }
+        }
+        // A person's display name: `.name` of an author, committer or tagger (or a `person`), or a
+        // local holding one; and a local named for a title (`issue_title`).
+        const PEOPLE: &[&str] = &["author", "committer", "tagger", "person"];
+        let words: Vec<&str> = bare.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+        // A people word used as a value itself (`&author`, `person(..)`), not to reach a field.
+        let whole = |p: &str| {
+            bare.match_indices(p).any(|(at, _)| {
+                let before = bare[..at].chars().next_back();
+                let after = bare[at + p.len()..].chars().next();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            })
+        };
+        let person = PEOPLE.iter().any(|p| words.contains(p))
+            && (names(&bare, "name") || PEOPLE.iter().any(|p| whole(p)));
+        let titled = words.iter().any(|word| word.ends_with("_title"));
+        if person || titled {
+            return true;
         }
         prose.iter().any(|f| {
             let field = if *f == "full_name" {
@@ -1447,6 +1467,14 @@ mod tests {
         assert!(!reads_prose("Cell::name(repo.full_name.clone())", prose, repos));
         assert!(!reads_prose(r#"Cell::name("title")"#, prose, repos));
         assert!(!reads_prose("defang_line(&pr.title_len)", prose, repos));
+        // A person's display name: a commit's author or committer, a wiki page's author.
+        assert!(reads_prose("defang_line(&author.name)", prose, repos));
+        assert!(reads_prose("defang_line(&person.name)", prose, repos));
+        assert!(reads_prose("Cell::name(author.map(|a| a.name.clone()))", prose, repos));
+        assert!(reads_prose("Cell::name(dash(&author))", prose, repos));
+        assert!(!reads_prose("Cell::name(branch.name.clone())", prose, repos));
+        // A local holding a title under another name.
+        assert!(reads_prose("defang_line(issue_title)", prose, repos));
     }
 
     /// `line` without its `//` comment, ignoring a `//` inside a string literal.

@@ -27,7 +27,7 @@ use crate::cmd::support::render::Blank;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::value_file::{self, FileArg, Shape};
 use crate::global::GlobalOpts;
-use crate::output::table::defang_line;
+use crate::output::table::defang_prose_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -572,7 +572,7 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()>
         };
         emit.one_text(&outcome, |_| {
             let Issue { number, title: issue_title, .. } = &outcome.issue;
-            let name = defang_line(issue_title);
+            let name = defang_prose_line(issue_title);
             match (change, outcome.changed) {
                 (Membership::Add, true) => {
                     format!("Added #{number} ({name}) to milestone {title:?}\n")

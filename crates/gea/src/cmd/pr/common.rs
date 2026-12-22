@@ -497,6 +497,7 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
         &format!(
             "{} • {} wants to merge into {} from {} • +{} -{}\n",
             PrState::from(pr),
+            // name on purpose: `author` is the author's login here
             defang_line(&author),
             defang_line(&base),
             defang_line(&head),

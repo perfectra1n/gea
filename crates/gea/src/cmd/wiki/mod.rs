@@ -279,7 +279,7 @@ pub(crate) fn fill_list(t: &mut Table, pages: &[WikiPageMetaData]) {
         t.row([
             Cell::prose(p.title.clone()),
             Cell::name(support::render::dash(&short_date(&when))),
-            Cell::name(support::render::dash(&author)),
+            Cell::prose(support::render::dash(&author)),
             Cell::prose(support::render::dash(&message)),
         ]);
     }
@@ -389,7 +389,7 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
     let author = commit.and_then(|c| c.author.as_ref());
     // Defanged as they are read, so both branches print them safely.
     let date = defang_line(&author.map(|a| a.date.clone()).unwrap_or_default());
-    let name = defang_line(&author.map(|a| a.name.clone()).unwrap_or_default());
+    let name = defang_prose_line(&author.map(|a| a.name.clone()).unwrap_or_default());
     let sha = defang_line(&commit.map(|c| c.sha.clone()).unwrap_or_default());
     if term.tty {
         let _ = writeln!(o, "title      {}", defang_prose_line(&page.title));
@@ -606,7 +606,7 @@ pub(crate) fn fill_revisions(t: &mut Table, commits: &[gitea_model::WikiCommit])
             Cell::name(support::render::dash(&short_date(
                 &author.map(|a| a.date.clone()).unwrap_or_default(),
             ))),
-            Cell::name(support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default())),
+            Cell::prose(support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default())),
             Cell::prose(support::render::dash(&first_line(&c.message))),
         ]);
     }
