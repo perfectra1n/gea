@@ -142,14 +142,8 @@ fn checkout(
 /// Refuse to move this work tree's HEAD while git has an operation stopped half-way in it: a
 /// switch under a rebase, a merge, a cherry-pick, a revert or a bisect breaks it without a word.
 fn refuse_mid_operation(git: &dyn GitCtx, index: i64) -> Result<()> {
-    let Some(op) = git.operation_in_progress()? else { return Ok(()) };
-    Err(usage(format!(
-        "this work tree is in the middle of {}, which checking out #{index} here would break; \
-         finish it or give it up first ({}), or check out #{index} into a new worktree with \
-         `--worktree PATH`",
-        op.noun(),
-        op.way_out()
-    )))
+    let elsewhere = format!("check out #{index} into a new worktree with `--worktree PATH`");
+    support::refuse_mid_operation(git, &format!("checking out #{index} here"), Some(&elsewhere))
 }
 
 /// On a detached HEAD, the commits it has that no branch, tag or remote-tracking branch holds,

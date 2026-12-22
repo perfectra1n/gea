@@ -164,6 +164,21 @@ pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
     ))))
 }
 
+/// Refuse `doing` (a checkout, a sync) in a work tree git has an operation stopped half-way in:
+/// a rebase, `git am`, a merge, a cherry-pick, a revert or a bisect, which moving the branch or
+/// `HEAD` breaks, and which a stash (the usual advice over changes) throws away. Names it, how to
+/// finish or abort it, and `instead`, another way that leaves the work tree alone.
+pub fn refuse_mid_operation(git: &dyn GitCtx, doing: &str, instead: Option<&str>) -> Result<()> {
+    let Some(op) = git.operation_in_progress()? else { return Ok(()) };
+    let instead = instead.map(|i| format!(", or {i}")).unwrap_or_default();
+    Err(super::usage(format!(
+        "this work tree is in the middle of {}, which {doing} would break; finish it or give it \
+         up first ({}){instead}",
+        op.noun(),
+        op.way_out()
+    )))
+}
+
 /// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, nor
 /// a remote-tracking branch), newest first: what moving it to `tip` by force would lose for good.
 /// Kept on another branch (`git branch NAME`, as a refusal advises), a commit is not lost.

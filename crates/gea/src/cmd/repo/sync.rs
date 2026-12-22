@@ -225,6 +225,9 @@ fn fast_forward(
 /// moves the branch with `checkout -B`, the same move on the clean tree it requires.
 fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Result<String> {
     let target = format!("{remote}/{branch}");
+    // Before the fetch: moving the branch under a stopped merge or rebase breaks it, and the
+    // advice over uncommitted changes (stash them) would throw it away.
+    support::refuse_mid_operation(git, &format!("syncing {branch} here"), None)?;
     let tip = support::fetch_remote_tip(git, remote, branch, false)?
         .ok_or_else(|| usage(format!("{remote} has no branch {branch} to sync from")))?;
     match support::fast_forward_to(git, branch, &tip)? {
@@ -388,6 +391,26 @@ mod tests {
         move_branch(&git, "upstream", "main", true).expect_err("main's is only on main");
         assert!(sh(&clone, &["tag", "kept", "refs/heads/main"]));
         move_branch(&git, "upstream", "main", true).expect("kept on a tag");
+    }
+
+    /// Bug this prevents: `repo sync` in a work tree stopped half-way through a merge advising
+    /// to stash the changes, which throws the merge away (`MERGE_HEAD` goes with them). It is
+    /// refused, naming the merge and how to finish or abort it.
+    #[test]
+    fn a_sync_in_the_middle_of_a_merge_is_refused() {
+        use gitea_core::context::git::GitCli;
+        let (_scratch, clone) = ahead_of_upstream();
+        assert!(sh(&clone, &["checkout", "-q", "-b", "side", "HEAD~1"]));
+        std::fs::write(clone.join("f"), "side\n").unwrap();
+        assert!(sh(&clone, &["add", "f"]) && sh(&clone, &["commit", "-q", "-m", "side"]));
+        assert!(sh(&clone, &["checkout", "-q", "main"]));
+        std::fs::write(clone.join("f"), "main\n").unwrap();
+        assert!(sh(&clone, &["add", "f"]) && sh(&clone, &["commit", "-q", "-m", "main f"]));
+        assert!(!sh(&clone, &["merge", "side"]), "stopped on the conflict");
+        let e = move_branch(&GitCli::in_dir(&clone), "upstream", "main", false).expect_err("mid");
+        let said = e.to_string();
+        assert!(said.contains("in the middle of a merge"), "{said}");
+        assert!(said.contains("git merge --abort") && !said.contains("stash"), "{said}");
     }
 
     /// Bug this prevents: `-b topic -f` checking the tip it read and then moving the branch with
