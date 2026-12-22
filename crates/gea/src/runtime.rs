@@ -439,7 +439,8 @@ impl Runtime {
 
         let entry = hosts.get(&host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
         let kept = Kept::default();
-        let mut builder = client_builder(&entry.url, http_creds, &conn);
+        let mut builder =
+            client_builder(&entry.url, http_creds, &conn).below(others(&hosts, &host));
         builder = match mode {
             Mode::Command => {
                 let color = exit::color();
@@ -689,7 +690,7 @@ impl Runtime {
     pub fn web_client(&self) -> Result<WebClient> {
         let entry =
             self.hosts.get(&self.host).ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
-        web_client(&entry.url, &self.connection)
+        Ok(web_client(&entry.url, &self.connection)?.with_below(others(&self.hosts, &self.host)))
     }
 
     /// The login `gea web` stores and looks up its session under. Web credentials are
@@ -1392,6 +1393,13 @@ pub fn upkeep_client_builder(
     conn: &Connection,
 ) -> ClientBuilder {
     Client::builder(url, creds).user_agent(user_agent()).connection(conn.clone())
+}
+
+/// The web roots of every saved instance but `host`: those on `host`'s address below its root
+/// are not `host`'s, and its credentials never reach them
+/// ([`Instance`](gitea_core::http::Instance)).
+fn others<'a>(hosts: &'a Hosts, host: &'a HostKey) -> impl Iterator<Item = &'a str> {
+    hosts.hosts().iter().filter(move |h| h.name != *host).map(|h| h.url.as_str())
 }
 
 /// A web-route client with gea's user agent and `conn`. The one place a [`WebClient`] starts.

@@ -335,8 +335,9 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
 /// module documentation.
 #[derive(Debug, Clone)]
 pub struct InstanceScope {
-    /// The instance's web root, `https://host[/subpath]`.
-    base: reqwest::Url,
+    /// The instance's web root, `https://host[/subpath]`, with the instances known below it,
+    /// which are not on it.
+    instance: super::confine::Instance,
     /// The query parameters the credential adds to a request, by name.
     credential_query: Vec<&'static str>,
     /// What signs a hop on the instance afresh, for a client whose requests are signed.
@@ -367,7 +368,16 @@ impl InstanceScope {
     /// a URL is on it when [`confine`](crate::http::confine()) would accept it under `base`, so
     /// on a subpath install another path of the same host is not.
     pub fn new(base: reqwest::Url) -> Self {
-        Self { base, credential_query: Vec::new(), signer: None }
+        let instance = super::confine::Instance::new(base);
+        Self { instance, credential_query: Vec::new(), signer: None }
+    }
+
+    /// The instance, with the roots of the others known below it on the same address: a hop to
+    /// one of them is off this instance ([`Instance::with_below`](super::Instance::with_below)).
+    #[must_use]
+    pub fn with_below<'a>(mut self, roots: impl IntoIterator<Item = &'a str>) -> Self {
+        self.instance = self.instance.with_below(roots);
+        self
     }
 
     /// What signs a hop that stays on the instance, when the request it follows was signed (it
@@ -390,19 +400,25 @@ impl InstanceScope {
         self
     }
 
+    /// The instance's web root.
+    fn base(&self) -> &reqwest::Url {
+        self.instance.base()
+    }
+
     /// The scope of a transport not given one: the origin `start` is on, every path of it.
     fn of_origin(start: &reqwest::Url) -> Self {
         let mut base = start.clone();
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
-        Self { base, credential_query: Vec::new(), signer: None }
+        let instance = super::confine::Instance::new(base);
+        Self { instance, credential_query: Vec::new(), signer: None }
     }
 
     /// Whether `url` is the instance's API: on the instance ([`InstanceScope::holds`]), under
     /// its `/api/v1`, by whole segments. Where a write's redirect may take it.
     pub(crate) fn on_api(&self, url: &reqwest::Url) -> bool {
-        let api = format!("{}/api/v1", self.base.path().trim_end_matches('/'));
+        let api = format!("{}/api/v1", self.base().path().trim_end_matches('/'));
         self.holds(url)
             && url
                 .path()
@@ -414,23 +430,24 @@ impl InstanceScope {
     /// an `https` upgrade of a URL that is: an `http` instance's own host and port (each scheme's
     /// default filled in) under `https`.
     pub(crate) fn holds(&self, url: &reqwest::Url) -> bool {
-        super::confine::is_within(url, &self.base) || self.upgraded(url)
+        (super::confine::is_within(url, self.base()) || self.upgraded(url))
+            && !self.instance.is_below(url)
     }
 
     /// Whether `url` is an `https` URL that, read as `http` on the same port, is on an `http`
     /// instance.
     fn upgraded(&self, url: &reqwest::Url) -> bool {
-        if self.base.scheme() != "http" || url.scheme() != "https" {
+        if self.base().scheme() != "http" || url.scheme() != "https" {
             return false;
         }
         let port = url.port_or_known_default();
-        if port != self.base.port_or_known_default() {
+        if port != self.base().port_or_known_default() {
             return false;
         }
         let mut plain = url.clone();
         plain.set_scheme("http").is_ok()
             && plain.set_port(port).is_ok()
-            && super::confine::is_within(&plain, &self.base)
+            && super::confine::is_within(&plain, self.base())
     }
 }
 

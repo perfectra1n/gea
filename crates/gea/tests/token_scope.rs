@@ -55,6 +55,14 @@ fn recording_host() -> (String, Heads) {
 /// and headers), so a test sees which credential reached which path. Returns
 /// `http://127.0.0.1:PORT` and the heads.
 fn recording_host_answering(status: &'static str, extra: &'static str) -> (String, Heads) {
+    recording_host_routing(move |_| (status, extra.to_owned()))
+}
+
+/// [`recording_host_answering`], answering each request with what `route` makes of its request
+/// line (`GET /api/v1/user HTTP/1.1`): a status and header lines.
+fn recording_host_routing(
+    route: impl Fn(&str) -> (&'static str, String) + Send + 'static,
+) -> (String, Heads) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let base = format!("http://{}", listener.local_addr().expect("an address"));
@@ -72,6 +80,7 @@ fn recording_host_answering(status: &'static str, extra: &'static str) -> (Strin
                 }
                 head.push_str(&line);
             }
+            let (status, extra) = route(head.lines().next().unwrap_or_default());
             heads.lock().unwrap().push(head);
             let body = "{}";
             let _ = write!(
@@ -285,4 +294,47 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
             None => assert_eq!(said, "", "{request}"),
         }
     }
+}
+
+/// Bug this prevents: the token of the instance at the root of an address sent to another saved
+/// instance under a path prefix there, because "on the instance" was read as "on its origin".
+/// A redirect into the other instance, or an asset URL the server names there, went with the
+/// root's credential. The root instance owns every path of its address but those of the
+/// instances saved below it.
+#[test]
+fn the_root_instances_token_never_reaches_one_saved_below_it() {
+    let (base, seen) = recording_host_routing(|line| {
+        if line.starts_with("GET /api/v1/user ") {
+            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned())
+        } else {
+            ("200 OK", String::new())
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some(&name),
+        &[
+            host_entry(&name, &base, "root-token"),
+            host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let out = cmd(dir.path()).args(["api", "user", "--no-retry"]).output().expect("runs");
+    let got = heads(&seen);
+    assert!(got.iter().any(|h| h.starts_with("GET /sub/")), "{got:?}");
+    for head in got.iter().filter(|h| h.starts_with("GET /sub/")) {
+        assert!(!head.contains("root-token"), "{head}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // A web route under the other instance's prefix is not one of the root's.
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"r","remember_expires_at":"2099-01-01T00:00:00Z","session":"the-root-session"}"#;
+    seen.lock().unwrap().clear();
+    let out = cmd(dir.path())
+        .env("GEA_WEB_SESSION", session)
+        .args(["web", "sub/o/r/projects"])
+        .output()
+        .expect("runs");
+    assert!(!out.status.success());
+    assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
 }

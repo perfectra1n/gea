@@ -170,6 +170,8 @@ pub struct WebClient {
     /// `https://host[/subpath]`, no trailing slash. Never ends in `/api/v1`.
     web_base: String,
     headers: HeaderMap,
+    /// The web roots of the instances known below this one, whose paths are not its own.
+    below: Vec<String>,
 }
 
 impl std::fmt::Debug for WebClient {
@@ -221,7 +223,17 @@ impl WebClient {
             transport: Arc::new(transport),
             web_base: web_base.trim_end_matches('/').trim_end_matches("/api/v1").to_owned(),
             headers,
+            below: Vec::new(),
         }
+    }
+
+    /// Told the web roots of the other instances known on this one's address: a path under one
+    /// of them is not this instance's, and its session is not sent there
+    /// ([`Instance::with_below`](crate::http::Instance::with_below)).
+    #[must_use]
+    pub fn with_below<'a>(mut self, roots: impl IntoIterator<Item = &'a str>) -> Self {
+        self.below = roots.into_iter().map(str::to_owned).collect();
+        self
     }
 
     pub fn web_base(&self) -> &str {
@@ -243,7 +255,9 @@ impl WebClient {
         let base = url::Url::parse(&self.web_base)
             .map_err(|e| usage(format!("{} is not a usable host: {e}", self.web_base)))?;
         let joined = format!("{}/{}", self.web_base, path.trim_start_matches('/'));
-        Ok(crate::http::confine(&joined, &base)?.into())
+        let instance =
+            crate::http::Instance::new(base).with_below(self.below.iter().map(String::as_str));
+        Ok(instance.confine(&joined)?.into())
     }
 
     /// Send one request. No redirect is followed and no retry is made here; both are decisions
