@@ -962,6 +962,32 @@ mod tests {
         assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Bisect));
     }
 
+    /// Bug this prevents: a revert of several commits stopped on a conflict (git keeps
+    /// `REVERT_HEAD` and the `sequencer` beside it) named as a cherry-pick, with the cherry-pick's
+    /// way out; and one stopped before a commit began, with only the `sequencer`, too.
+    #[test]
+    fn a_stopped_revert_sequence_is_a_revert() {
+        use crate::context::git::InProgress;
+        let repo = two_to_pick();
+        let root = repo.path();
+        for text in ["b\n", "c\n"] {
+            std::fs::write(root.join("a"), text).unwrap();
+            git_ok(root, &["commit", "-q", "-am", text.trim()]);
+        }
+        let out = find_repository_from_dir(std::process::Command::new("git").current_dir(root))
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(["revert", "--no-edit", "HEAD~1", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the revert stopped");
+        assert!(root.join(".git/sequencer").is_dir(), "a sequence");
+        let git = GitCli::in_dir(root);
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Revert));
+        // Only the sequence left, as a revert stopped before its commit began leaves it.
+        std::fs::remove_file(root.join(".git/REVERT_HEAD")).unwrap();
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Revert));
+    }
+
     /// The commits only `rev` holds: what moving off a detached HEAD leaves behind, and nothing
     /// a branch, a tag or a remote-tracking branch still has.
     #[test]

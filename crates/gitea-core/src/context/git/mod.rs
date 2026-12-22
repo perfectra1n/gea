@@ -576,7 +576,19 @@ pub trait GitCtx {
             return Ok(None);
         }
         let dir = Path::new(dir.stdout.trim_end());
-        Ok(InProgress::ALL.into_iter().find(|op| op.marks().iter().any(|m| dir.join(m).exists())))
+        if let Some(op) =
+            InProgress::ALL.into_iter().find(|op| op.marks().iter().any(|m| dir.join(m).exists()))
+        {
+            return Ok(Some(op));
+        }
+        // A cherry-pick or revert sequence stopped before a commit began leaves only the
+        // `sequencer`, whose next step names which it is.
+        if !dir.join("sequencer").is_dir() {
+            return Ok(None);
+        }
+        let todo = std::fs::read_to_string(dir.join("sequencer/todo")).unwrap_or_default();
+        let next = todo.split_whitespace().next().unwrap_or_default();
+        Ok(Some(if next == "revert" { InProgress::Revert } else { InProgress::CherryPick }))
     }
 
     /// The commits reachable from `rev` and from none of `exclude` (`--branches`, `--remotes`,
@@ -657,8 +669,9 @@ impl InProgress {
             Self::Rebase => &["rebase-merge"],
             Self::Apply => &["rebase-apply"],
             Self::Merge => &["MERGE_HEAD"],
-            // A sequence stopped before a commit began leaves only `sequencer`.
-            Self::CherryPick => &["CHERRY_PICK_HEAD", "sequencer"],
+            // A sequence stopped before a commit began leaves only `sequencer`: told apart by
+            // [`GitCtx::operation_in_progress`], after these.
+            Self::CherryPick => &["CHERRY_PICK_HEAD"],
             Self::Revert => &["REVERT_HEAD"],
             Self::Bisect => &["BISECT_LOG"],
         }
