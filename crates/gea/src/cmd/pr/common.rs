@@ -907,6 +907,25 @@ mod tests {
         assert_eq!(out.trim(), r#"{"number":3}"#);
     }
 
+    /// Bug this prevents: a branch whose name display masking hides (`deps@v2/bump`, under
+    /// the owner `alice`) looked up by its masked text, so its pull request was never found.
+    #[test]
+    fn a_branch_masked_for_display_is_looked_up_as_typed() {
+        use std::sync::Arc;
+
+        use crate::cmd::support::testing;
+
+        let listed = format!("[{}]", forks_pr("deps@v2/bump", "9999"));
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", move |c| {
+                testing::paged(c, &listed)
+            });
+        let argv = ["pr", "view", "alice:deps@v2/bump", "--json", "number"];
+        let (result, out) = testing::run_captured(&argv, Arc::new(fake), testing::checkout);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":3}"#);
+    }
+
     /// Bug this prevents: `git remote add upstream <url>` in the hint for a checkout with no
     /// remote for the repository, which a shell reads as a redirect. The repository's clone URL
     /// is filled in; with none known, a bare word stands for it.

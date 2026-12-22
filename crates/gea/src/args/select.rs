@@ -69,7 +69,8 @@ impl FromStr for PrSelector {
             let e = s.parse::<IssueIndex>().err().map(|e| e.to_string()).unwrap_or_default();
             return Err(super::Refusal::new(e));
         } else {
-            PrRef::Branch(typed.clone())
+            // The name as typed, for the lookup; only its echo is masked.
+            PrRef::Branch(s.to_owned())
         };
         Ok(Self { typed, named })
     }
