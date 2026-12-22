@@ -45,7 +45,7 @@ impl fmt::Display for ParseIdError {
         let trimmed = input.trim();
         match hash {
             // An id written as a number: `#` marks something else where this id is used.
-            Some(hash) if trimmed.strip_prefix('#').and_then(positive).is_some() => {
+            Some(hash) if trimmed.starts_with('#') => {
                 return write!(
                     f,
                     "{input:?} is not {noun}: `#` marks {hash}, so write the id without it"
@@ -296,6 +296,10 @@ mod tests {
         assert!(run.contains("is not a run number") && run.contains("numbered from 1"), "{run}");
         let id = "#3".parse::<RunId>().unwrap_err().to_string();
         assert!(id.contains("`#` marks a run number"), "{id}");
+        for hashed in ["#abc", "#0", "#-3", "##3"] {
+            let id = hashed.parse::<CommentId>().unwrap_err().to_string();
+            assert!(id.contains("`#` marks"), "{hashed}: {id}");
+        }
         let id = "#3".parse::<CommentId>().unwrap_err().to_string();
         assert!(
             id.contains("is not a comment id") && id.contains("an issue or pull request number"),
