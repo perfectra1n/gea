@@ -538,10 +538,17 @@ pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
             "global" => "--global",
             "local" => "--local",
             _ => {
+                // The files `git config` has a flag for are named by it; a helper set on git's
+                // command line or in its environment (`command`), or read where git could not
+                // say (`unknown`), is set wherever the user sets it.
+                let advice = match scope.as_str() {
+                    "system" | "worktree" => format!("run `git config --{scope} {key} true`"),
+                    _ => format!("set {key} to true where gea's helper for it is set"),
+                };
                 support::warn(&format!(
                     "warning: git does not send the repository's path to gea for {url}: {why}. \
                      gea's helper for it is set in the {scope} git configuration, which gea \
-                     does not change; run `git config --{scope} {key} true`"
+                     does not change; {advice}"
                 ));
                 continue;
             }

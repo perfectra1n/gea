@@ -1079,3 +1079,31 @@ fn a_workflow_runs_on_the_default_branch_with_no_git_to_ask() {
     assert!(!said.to_ascii_lowercase().contains("git"), "{said}");
     assert!(heads(&seen).iter().any(|h| h.starts_with("GET /api/v1/repos/o/r ")), "{said}");
 }
+
+/// Bug this prevents: gea's helper set on git's command line or in its environment (`command`
+/// scope) answered with advice to run `git config --command …`, which no git has.
+#[test]
+fn a_helper_set_outside_any_file_gets_advice_git_can_take() {
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "root-token")]);
+    let out = cmd(dir.path())
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("credential.{base}.helper"))
+        .env("GIT_CONFIG_VALUE_0", format!("!{gea} auth git-credential"))
+        .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token"])
+        .write_stdin("sub-token\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in the command git configuration"), "{said}");
+    assert!(!said.contains("git config --command"), "{said}");
+}
