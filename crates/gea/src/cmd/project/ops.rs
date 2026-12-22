@@ -694,8 +694,8 @@ pub fn default_column(board: &Board, scope: &Scope) -> Result<ColumnId> {
         .ok_or_else(|| {
             // raw on purpose: the title goes into a printed command, which `Command` defangs
             usage(format!(
-                "{:?} has no columns to put the issue in; add one with `{}`",
-                board.title,
+                "{} has no columns to put the issue in; add one with `{}`",
+                crate::output::table::defang_quoted_prose(&board.title),
                 add_column_command(scope, &board.title)
             ))
         })

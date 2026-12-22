@@ -2074,15 +2074,18 @@ mod tests {
         })
     }
 
-    /// Whether `call` reads the field `.name` (not a method `.name(`, and not a longer name).
+    /// Whether `call` reads the field `.name`, or its getter `.name()` (not a longer name, and
+    /// not a method that takes arguments).
     fn names(call: &str, name: &str) -> bool {
         let needle = format!(".{name}");
         call.match_indices(&needle).any(|(at, _)| {
             // A field of a value (`x.name`, `f().name`, `v[0].name`), not a range (`..name`).
             let before = call[..at].chars().next_back();
-            let after = call[at + needle.len()..].chars().next();
+            let rest = &call[at + needle.len()..];
+            let after = rest.chars().next();
+            let getter = rest.starts_with("()");
             before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '?'))
-                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
+                && (getter || !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '('))
         })
     }
 
@@ -2101,7 +2104,9 @@ mod tests {
         assert!(shown(r#"push_str(&format!("{}", x.body))"#).is_empty());
         assert!(names("format!(\"{}\", pr.title)", "title"));
         assert!(!names("format!(\"{}\", pr.title_len)", "title"));
-        assert!(!names("format!(\"{}\", pr.title())", "title"));
+        // A getter reads the field as much as the field does.
+        assert!(names("format!(\"{}\", board.title())", "title"));
+        assert!(!names("format!(\"{}\", pr.title_of(x))", "title"));
         assert_eq!(call_text("format!(\"a ) b\", x) tail", 8), "format!(\"a ) b\", x)");
         assert_eq!(strip_comment(r#"let x = "a // b"; // note"#), r#"let x = "a // b"; "#);
         let code = "let who = c.user.map(|u| u.login.clone()); let ok = defang_line(&u.login);";

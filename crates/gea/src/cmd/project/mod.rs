@@ -618,9 +618,9 @@ async fn cmd_create(
         if !a.update_existing {
             // raw on purpose: the title goes into a printed command, which `Command` defangs
             return Err(usage(format!(
-                "there is already a board called {:?} (id {}); pass --update-existing to update \
+                "there is already a board called {} (id {}); pass --update-existing to update \
                  it, or `{}` to change it",
-                taken.title,
+                crate::output::table::defang_quoted_prose(&taken.title),
                 taken.id,
                 scope.command("project edit", &[&taken.title])
             )));
@@ -629,9 +629,9 @@ async fn cmd_create(
         if a.template != Template::None {
             // raw on purpose: the title goes into a printed command, which `Command` defangs
             return Err(usage(format!(
-                "board {:?} already exists, and --from-template only sets up a new board's \
+                "board {} already exists, and --from-template only sets up a new board's \
                  columns; add columns with `{}`",
-                taken.title,
+                crate::output::table::defang_quoted_prose(&taken.title),
                 ops::add_column_command(&scope, &taken.title)
             )));
         }
@@ -858,9 +858,9 @@ async fn cmd_card(
             let column = ops::column_holding(&board, issue).ok_or_else(|| {
                 // raw on purpose: the title goes into a printed command, which `Command` defangs
                 usage(format!(
-                    "#{} is not on {:?}; `{}` shows what is",
+                    "#{} is not on {}; `{}` shows what is",
                     a.issue,
-                    board.title,
+                    crate::output::table::defang_quoted_prose(&board.title),
                     scope.command("project view", &[&board.title])
                 ))
             })?;
@@ -906,7 +906,7 @@ async fn locate(
                 .flag("--project <BOARD>")
         ))),
         1 => Ok(hits.remove(0)),
-        // raw on purpose: each title is `{:?}`-formatted, which escapes it
+        // raw on purpose: each title is quoted with `defang_quoted_prose`, which defangs it
         _ => Err(usage(format!(
             "that issue is on {} open boards ({}); name the one you mean with --project",
             hits.len(),

@@ -987,9 +987,9 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     if let Some(clash) = clash {
         // raw on purpose: the names go into a printed command, which `Command` defangs
         return Err(support::usage(format!(
-            "{} already has an asset called {:?}; delete it first with `{}`",
+            "{} already has an asset called {}; delete it first with `{}`",
             defang_line(&release.tag_name),
-            clash.name,
+            crate::output::table::defang_quoted(&clash.name),
             hint_command(cx, "release delete-asset", &[&release.tag_name, &clash.name])?
         )));
     }

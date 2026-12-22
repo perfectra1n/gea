@@ -251,8 +251,8 @@ impl ProjectsEdit {
         // out, as the same value on both does.
         if let Some(both) = add.iter().find(|a| remove.iter().any(|r| r.board.id == a.board.id)) {
             return Err(support::usage(format!(
-                "board {:?} (id:{}) is in both --add-project and --remove-project; drop one",
-                both.title(),
+                "board {} (id:{}) is in both --add-project and --remove-project; drop one",
+                crate::output::table::defang_quoted_prose(both.title()),
                 both.board.id
             )));
         }

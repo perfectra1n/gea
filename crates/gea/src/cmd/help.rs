@@ -85,6 +85,7 @@ fn overview() -> String {
     let mut text = crate::cli::command().render_long_help().to_string();
     text.push_str("\nHelp topics:\n");
     for topic in Topic::ALL {
+        // raw on purpose: a help topic's name and summary are gea's own text
         text.push_str(&format!("  {:<12} {}\n", topic.name(), topic.summary()));
     }
     text.push_str("\nRun `gea help TOPIC` to read one, or `gea help COMMAND` for a command.\n");

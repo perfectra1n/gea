@@ -200,6 +200,7 @@ pub(crate) fn render_overview(
     if !term.tty {
         // One TAB-separated line: `software<TAB>version<TAB>max_response_items`. Chosen so
         // `gea nodeinfo | cut -f2` is the version check a script wants.
+        // raw on purpose: the flavour's name is gea's own word for the software
         let _ = writeln!(
             o,
             "{}\t{}\t{}",
