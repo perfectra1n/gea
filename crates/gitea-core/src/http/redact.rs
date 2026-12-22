@@ -359,6 +359,13 @@ fn host_with_path(after: &str, scheme_relative: bool) -> bool {
     }
     let path = &after[host_len..];
     let goes_on = |rest: &str| rest.chars().next().is_some_and(|c| !c.is_whitespace());
+    // A dotted host that ends the address (the text, a space, a query, a fragment): `user:pw@
+    // git.example.org` is a credential in front of a host as much as one with a path is.
+    let ends =
+        path.is_empty() || path.starts_with(['?', '#']) || path.starts_with(char::is_whitespace);
+    if host.contains('.') && ends {
+        return true;
+    }
     if scheme_relative || host.contains('.') {
         return path.starts_with(['/', ':']) && goes_on(&path[1..]);
     }
@@ -1282,6 +1289,10 @@ mod tests {
             ("alice:pa\"ss@h.test/o/r", "<redacted>@h.test/o/r"),
             ("u:p@h.test/x,v:q@h.test/y", "<redacted>@h.test/<redacted>@h.test/y"),
             ("push u:p@gitea:3000/o/r.git", "push <redacted>@gitea:3000/o/r.git"),
+            // A dotted host with nothing after it is an address too.
+            ("ada:s3cret@forge.test", "<redacted>@forge.test"),
+            ("log in as ada:s3cret@forge.test now", "log in as <redacted>@forge.test now"),
+            ("ada:s3cret@forge.test?x=1", "<redacted>@forge.test?x=1"),
             // A password with an `@` in it: the userinfo runs to the last `@` before the host.
             ("push ada:p@ss@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
             ("//user:p@ss@forge.test/x", "//<redacted>@forge.test/x"),
@@ -1295,7 +1306,6 @@ mod tests {
         for text in [
             "a:b",
             "x@y",
-            "ada:s3cret@forge.test",
             "git@forge.test:o/r.git",
             "cc:bob@example.com said so",
             "npm:react@18.2.0 is pinned",
