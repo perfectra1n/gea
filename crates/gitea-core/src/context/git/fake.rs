@@ -402,6 +402,12 @@ impl GitCtx for FakeGit {
             ["status", "--porcelain", "--untracked-files=normal"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
             }
+            ["status", "--porcelain", "-z", "--untracked-files=no"] => {
+                let tracked: Vec<&str> =
+                    self.status.lines().filter(|l| !l.starts_with("??")).collect();
+                let ended: String = tracked.iter().map(|l| format!("{l}\0")).collect();
+                return Ok(GitOutput::success().with_stdout(ended));
+            }
             ["status", "--porcelain", "--untracked-files=no"] => {
                 let tracked: Vec<&str> =
                     self.status.lines().filter(|l| !l.starts_with("??")).collect();

@@ -144,9 +144,11 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
 /// That is not done: it is an error naming the files and where the changes are.
 pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
     // Unmerged, in `status --porcelain`'s two letters: either side `U`, or both added or deleted.
-    let status = git.run(&["status", "--porcelain", "--untracked-files=no"])?.stdout;
+    // `-z`: each path as it is, NUL-ended, where a plain `--porcelain` quotes one with anything
+    // unusual in it (`"\303\274.txt"`). No renames among unmerged entries, so no second path.
+    let status = git.run(&["status", "--porcelain", "-z", "--untracked-files=no"])?.stdout;
     let files: Vec<&str> = status
-        .lines()
+        .split('\0')
         .filter(|l| matches!(l.get(..2), Some("DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")))
         .filter_map(|l| l.get(3..))
         .collect();

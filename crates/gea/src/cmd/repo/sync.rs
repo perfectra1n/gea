@@ -431,20 +431,22 @@ mod tests {
         let parent = scratch.path().join("parent");
         let clone = scratch.path().join("clone");
         std::fs::create_dir(&parent).unwrap();
+        // Named so that `status` without `-z` quotes it (`"\303\274.txt"`).
+        let name = "\u{fc}.txt";
         assert!(sh(&parent, &["init", "-q", "-b", "main"]));
-        std::fs::write(parent.join("f"), "a\n").unwrap();
-        assert!(sh(&parent, &["add", "f"]) && sh(&parent, &["commit", "-q", "-m", "a"]));
+        std::fs::write(parent.join(name), "a\n").unwrap();
+        assert!(sh(&parent, &["add", name]) && sh(&parent, &["commit", "-q", "-m", "a"]));
         let (from, to) = (parent.to_str().unwrap(), clone.to_str().unwrap());
         assert!(sh(scratch.path(), &["clone", "-q", "-o", "upstream", from, to]));
-        std::fs::write(parent.join("f"), "theirs\n").unwrap();
+        std::fs::write(parent.join(name), "theirs\n").unwrap();
         assert!(sh(&parent, &["commit", "-q", "-am", "theirs"]));
         assert!(sh(&clone, &["config", "merge.autoStash", "true"]));
-        std::fs::write(clone.join("f"), "mine\n").unwrap();
+        std::fs::write(clone.join(name), "mine\n").unwrap();
         let git = GitCli::in_dir(&clone);
         let e = move_branch(&git, "upstream", "main", false).expect_err("conflicts left");
         assert_ne!(e.exit_code(), 0);
         let said = e.to_string();
-        assert!(said.contains("now conflicts in f"), "{said}");
+        assert!(said.contains(&format!("now conflicts in {name}")), "named as it is: {said}");
         assert!(said.contains("git stash list"), "{said}");
     }
 
