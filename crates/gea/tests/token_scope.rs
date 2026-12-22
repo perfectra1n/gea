@@ -874,3 +874,32 @@ fn setting_up_an_instance_below_the_root_writes_nothing_of_the_roots() {
     assert_eq!(git_get("--local", &format!("credential.{base}.useHttpPath")), "");
     assert_eq!(git_get("--global", &format!("credential.{base}.useHttpPath")), "");
 }
+
+/// Bug this prevents: a saved address whose userinfo gea cannot read around (kept as written)
+/// printed with its password by `auth status`, `doctor` and the refusal of a host named over
+/// https that is saved over http.
+#[test]
+fn a_saved_address_is_printed_masked_everywhere() {
+    let dir = tmp();
+    let url = "http://me:s3cr/et@127.0.0.1:9";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[host_entry("127.0.0.1:9", url, "t")]);
+    for args in [
+        &["auth", "status"][..],
+        &["doctor"],
+        &["api", "user", "--no-retry", "--host", "https://127.0.0.1:9"],
+    ] {
+        let out = cmd(dir.path())
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .expect("runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains("s3cr"), "{args:?}: {said}");
+    }
+}

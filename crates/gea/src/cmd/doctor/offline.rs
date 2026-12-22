@@ -428,7 +428,7 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
                     "git asks gea about {} without the repository's path, which gea needs to tell \
                      it from {} on the same address",
                     on_this_address.join(", "),
-                    entry.url
+                    gitea_core::http::redact::url(&entry.url)
                 );
                 let fix = check.fix.clone().or_else(|| Some(setup()));
                 Check::warning(CheckName::Git, format!("{}; {note}", check.detail), fix)
@@ -436,14 +436,20 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
                 // Never the value: a helper written inline can carry a password.
                 Check::warning(
                     CheckName::Git,
-                    format!("{version}; another credential helper answers for {}", entry.url),
+                    format!(
+                        "{version}; another credential helper answers for {}",
+                        gitea_core::http::redact::url(&entry.url)
+                    ),
                     Some(setup()),
                 )
             }
         }
         Ok(_) => Check::warning(
             CheckName::Git,
-            format!("{version}; no credential helper is set for {}", entry.url),
+            format!(
+                "{version}; no credential helper is set for {}",
+                gitea_core::http::redact::url(&entry.url)
+            ),
             Some(setup()),
         ),
         Err(e) => Check::from_error(CheckName::Git, Some(&version), &e),
@@ -454,6 +460,7 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
 /// executable file, and a warning when it has gone (gea moved, an old build deleted), since git
 /// would then fail every clone, fetch and push of the instance's repositories.
 fn helper_check(version: &str, url: &str, path: &Path, setup: Fix) -> Check {
+    let url = gitea_core::http::redact::url(url);
     use is_executable::IsExecutable;
     if path.is_file() && path.is_executable() {
         return Check::ok(

@@ -451,6 +451,9 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
 pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
     let dry_run = crate::session::withholding_log().is_some();
     for MissingPath { url, scope } in paths_missing(git, hosts) {
+        let real_key = format!("credential.{url}.useHttpPath");
+        // As it is printed: a saved address keeps a userinfo gea could not read around.
+        let url = gitea_core::http::redact::url(&url).into_owned();
         let key = format!("credential.{url}.useHttpPath");
         let why = "another instance gea knows shares its address, and only the path tells them \
                    apart";
@@ -474,7 +477,7 @@ pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
             ));
             continue;
         }
-        match git.try_run(&["config", flag, &key, "true"]) {
+        match git.try_run(&["config", flag, &real_key, "true"]) {
             Ok(out) if out.ok => support::warn(&format!(
                 "note: set {key}=true in the {scope} git configuration, where gea's helper for \
                  it is set, so git sends the repository's path to gea for {url}: {why}"

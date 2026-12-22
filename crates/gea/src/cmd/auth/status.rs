@@ -150,7 +150,7 @@ impl Row {
     fn to_json(&self) -> Value {
         json!({
             "host": self.host.to_string(),
-            "url": self.url,
+            "url": gitea_core::http::redact::url(&self.url),
             "login": self.login,
             "active": self.active,
             "active_host": self.active_host,
@@ -202,6 +202,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     for super::setup_git::MissingPath { url, .. } in
         super::setup_git::paths_missing(git.as_ref(), &setup.hosts)
     {
+        let url = gitea_core::http::redact::url(&url);
         crate::cmd::support::warn(&format!(
             "warning: git asks gea about {url} without the repository's path, so gea cannot tell \
              it from another instance on that address and answers nothing; run `gea auth \
@@ -540,7 +541,7 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
             if current.is_some() {
                 writeln!(out)?;
             }
-            writeln!(out, "{} ({})", row.host, row.url)?;
+            writeln!(out, "{} ({})", row.host, gitea_core::http::redact::url(&row.url))?;
             current = Some(&row.host);
         }
         match &row.outcome {

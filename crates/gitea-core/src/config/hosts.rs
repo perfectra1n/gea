@@ -1486,13 +1486,13 @@ impl Hosts {
                      name it {}",
                     crate::http::redact::typed(named),
                     h.name,
-                    h.url,
+                    crate::http::redact::url(&h.url),
                     crate::error::render::command(
                         "auth login",
                         Some(&format!("https://{}", h.name)),
                         None
                     ),
-                    h.url,
+                    crate::http::redact::url(&h.url),
                 )))
             }
             found => Ok(found),
