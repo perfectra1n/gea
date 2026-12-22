@@ -149,6 +149,10 @@ pub(crate) fn gea_helper_path(value: &str) -> Option<std::path::PathBuf> {
     (path.len() > name.len() && matches!(name, "gea" | "gea.exe")).then(|| path.into())
 }
 
+/// A host `setup-git` configures: its key, the steps, the notes said first, and the addresses
+/// [`below_the_root`] it, read back once written.
+type Planned = (HostKey, Vec<Step>, Vec<String>, Vec<String>);
+
 pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
         return Err(support::usage("--all configures every host; drop --host"));
@@ -255,7 +259,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let entry = hosts
                 .get(key)
                 .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
-            let paths = needing_the_path(entry);
+            let below = below_the_root(hosts, entry);
+            let paths: Vec<String> =
+                needing_the_path(entry).into_iter().chain(below.iter().cloned()).collect();
             let (steps, left) =
                 stale_only(plan(entry, &helper, mode, &paths), |k| read_all(k, &scope));
             let notes: Vec<String> = insecure_note(entry)
@@ -264,41 +270,57 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 .chain(ca_note(entry))
                 .chain(left.iter().map(|key| left_note(key, entry, &scope)))
                 .collect();
-            Ok((key.clone(), steps, notes))
+            Ok((key.clone(), steps, notes, below))
         },
-        |(key, _, _): &(HostKey, Vec<Step>, Vec<String>)| key.clone(),
+        |(key, _, _, _): &Planned| key.clone(),
     ))?;
 
     let mut out = Emit::plain(globals);
     let dry_run = crate::session::dry_run();
-    crate::runtime::block_on_value(plan.run(
-        async |(key, steps, notes): (HostKey, Vec<Step>, Vec<String>)| {
-            for note in &notes {
-                support::warn(note);
-            }
-            match &dry_run {
-                // `git config` is run directly rather than through a checkout's `GitCtx`, so the
-                // dry run records the steps itself; the report prints them as pasteable lines.
-                Some(dry_run) => {
-                    let log = dry_run.log();
-                    for step in &steps {
-                        log.withhold(Withheld::Command(WithheldCommand {
-                            program: "git".to_owned(),
-                            dir: scope_dir(&scope).map(Path::to_path_buf),
-                            args: argv(step, &scope),
-                        }));
-                    }
-                    Ok(())
+    crate::runtime::block_on_value(plan.run(async |(key, steps, notes, below): Planned| {
+        for note in &notes {
+            support::warn(note);
+        }
+        match &dry_run {
+            // `git config` is run directly rather than through a checkout's `GitCtx`, so the
+            // dry run records the steps itself; the report prints them as pasteable lines.
+            Some(dry_run) => {
+                let log = dry_run.log();
+                for step in &steps {
+                    log.withhold(Withheld::Command(WithheldCommand {
+                        program: "git".to_owned(),
+                        dir: scope_dir(&scope).map(Path::to_path_buf),
+                        args: argv(step, &scope),
+                    }));
                 }
-                None => {
-                    for step in &steps {
-                        run_git(step, &scope)?;
-                    }
-                    out.line(&format!("git will now authenticate to {key} with your gea token"))
-                }
+                Ok(())
             }
-        },
-    ))?;
+            None => {
+                for step in &steps {
+                    run_git(step, &scope)?;
+                }
+                // Read back as git reads it, here: a setting elsewhere (this checkout's, or
+                // one that outranks the file just written) may still keep the path back.
+                let git = crate::runtime::work_dir_git();
+                let unsent: Vec<String> = below
+                    .iter()
+                    .filter(|url| !path_sent(git.as_ref(), url))
+                    .map(|url| gitea_core::http::redact::url(url).into_owned())
+                    .collect();
+                if !unsent.is_empty() {
+                    return Err(support::usage(format!(
+                        "git still does not send the repository's path to gea for {}, \
+                             which shares {key}'s address, so the helper cannot tell git's \
+                             requests for {key} from that one's and answers them with nothing. \
+                             Find what sets it (git config --show-origin --get-urlmatch \
+                             credential.useHttpPath URL) and make it true",
+                        unsent.join(", ")
+                    )));
+                }
+                out.line(&format!("git will now authenticate to {key} with your gea token"))
+            }
+        }
+    }))?;
     if dry_run.is_some() {
         return Ok(());
     }
@@ -316,8 +338,10 @@ fn refuse_unless_answered(globals: &GlobalOpts, setup: &mut Setup, key: &HostKey
     let host = entry.host_flag().unwrap_or_else(|| key.to_string());
     // Asked as git asks for this instance: its scheme, its host as read, and its subpath.
     let read = key.as_read();
-    // With a repository's path, as git sends it once `useHttpPath` is set: without one the
-    // helper answers nothing for an address another saved instance shares.
+    // With a repository's path, as git sends it once `useHttpPath` is set: whether there is a
+    // token to answer with. git asks about the root without one, which the helper answers only
+    // once git sends the path for the instances below it; that is written by this command and
+    // read back after it (see `run`).
     let path = format!("{}/owner/repository.git", read.subpath().trim_matches('/'));
     let (answers, said) = super::git_credential::would_answer(
         globals,
@@ -393,12 +417,39 @@ fn local_checkout() -> Result<PathBuf> {
 /// (`credential.<url>.useHttpPath`): a subpath install's own, always, since anything else may
 /// sit behind the same proxy, and git sends the path to a helper only when asked to.
 ///
-/// The instance at the root of an address needs none: the helper takes a request with no path
-/// for the instance at the root (see `git_credential`), so no other instance's configuration
-/// is ever written, in whatever scope its own helper is set.
+/// The instance at the root of an address needs none of its own: the helper takes a request with
+/// no path for the instance at the root once git sends the path for every one under a prefix
+/// there ([`below_the_root`]), which `setup-git` for the root sets in its own scope.
 fn needing_the_path(entry: &HostEntry) -> Vec<String> {
     let under_a_prefix = !entry.name.as_read().subpath().is_empty();
     under_a_prefix.then(|| entry.url.trim_end_matches('/').to_owned()).into_iter().collect()
+}
+
+/// Whether git sends the repository's path to a credential helper for `url`: its
+/// `credential.useHttpPath`, read as git reads it, every file and URL pattern included. A git
+/// that cannot be run sends nothing gea knows of.
+pub(crate) fn path_sent(git: &dyn GitCtx, url: &str) -> bool {
+    git.try_run(&["config", "--type=bool", "--get-urlmatch", "credential.useHttpPath", url])
+        .is_ok_and(|out| out.ok && out.stdout.trim() == "true")
+}
+
+/// The addresses of the instances saved under a prefix of `entry`'s address, when `entry` is at
+/// its root: git asks about the root without a path, which the helper takes for the root's only
+/// once git sends the path for each of these (see `git_credential`). `setup-git` for the root
+/// has git send it, in its own scope.
+fn below_the_root(hosts: &Hosts, entry: &HostEntry) -> Vec<String> {
+    let read = entry.name.as_read();
+    if !read.subpath().is_empty() {
+        return Vec::new();
+    }
+    hosts
+        .hosts()
+        .iter()
+        .filter(|h| h.name != entry.name)
+        .filter(|h| h.name.as_read().authority() == read.authority())
+        .filter(|h| !h.name.as_read().subpath().is_empty())
+        .map(|h| h.url.trim_end_matches('/').to_owned())
+        .collect()
 }
 
 /// An address of a saved instance git calls gea for whose path git does not send, although
@@ -416,9 +467,6 @@ pub(crate) struct MissingPath {
 
 /// Every [`MissingPath`], read through `git`, as git itself reads its configuration.
 pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath> {
-    let read = |args: &[&str]| {
-        git.try_run(args).ok().filter(|out| out.ok).map(|out| out.stdout.trim().to_owned())
-    };
     let mut missing: Vec<MissingPath> = Vec::new();
     let saved = hosts.hosts();
     for entry in saved.iter().filter(|e| e.origin == Origin::File) {
@@ -439,10 +487,7 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
             continue;
         };
         for url in needing_the_path(entry) {
-            let sent =
-                read(&["config", "--type=bool", "--get-urlmatch", "credential.useHttpPath", &url])
-                    .is_some_and(|v| v == "true");
-            if !sent && !missing.iter().any(|m| m.url == url) {
+            if !path_sent(git, &url) && !missing.iter().any(|m| m.url == url) {
                 missing.push(MissingPath { url, scope: scope.clone() });
             }
         }

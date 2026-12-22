@@ -285,16 +285,7 @@ fn lookup(
             .iter()
             .filter(|h| !h.name.as_read().subpath().is_empty())
             .map(|h| h.url.trim_end_matches('/').to_owned())
-            .filter(|url| {
-                !git.try_run(&[
-                    "config",
-                    "--type=bool",
-                    "--get-urlmatch",
-                    "credential.useHttpPath",
-                    url,
-                ])
-                .is_ok_and(|out| out.ok && out.stdout.trim() == "true")
-            })
+            .filter(|url| !super::setup_git::path_sent(git.as_ref(), url))
             .collect();
         if !root_saved || !unsent.is_empty() {
             let why = if root_saved {

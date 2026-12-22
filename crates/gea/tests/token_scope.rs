@@ -892,6 +892,79 @@ fn setting_up_an_instance_below_the_root_writes_nothing_of_the_roots() {
     assert_eq!(git_get("--global", &format!("credential.{base}.useHttpPath")), "");
 }
 
+/// Bug this prevents: `setup-git` for the instance at the root of an address reporting success
+/// while another saved instance under a prefix there had no `useHttpPath`: git asks about the
+/// root without a path, which the helper then refuses as possibly the other's, so every push to
+/// the root asked for a password. setup-git has git send the path for the instances under a
+/// prefix, in its own scope, and claims nothing when git still would not.
+#[test]
+fn setting_up_the_root_has_git_send_the_path_for_the_instances_below_it() {
+    let dir = tmp();
+    let base = "http://127.0.0.1:9";
+    let name = "127.0.0.1:9";
+    write_hosts(
+        dir.path(),
+        Some(name),
+        &[
+            host_entry(name, base, "root-token"),
+            host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let gitconfig = dir.path().join("gitconfig");
+    let git_get = |key: &str| {
+        let out = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args(["--get", key])
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let gea = |at: &std::path::Path| {
+        let mut c = cmd(dir.path());
+        c.current_dir(at).env("HOME", dir.path());
+        c
+    };
+    // Where git, in a checkout, is told never to send the path for the one below: nothing
+    // setup-git writes globally changes that, and it does not say git will now authenticate.
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let ok = std::process::Command::new("git")
+        .args(["config", "--local", &format!("credential.{base}/sub.useHttpPath"), "false"])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = gea(&clone).args(["auth", "setup-git", "--host", name]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}{why}");
+    assert!(!said.contains("git will now authenticate"), "{said}");
+    assert!(why.contains(&format!("{base}/sub")), "{why}");
+
+    // Elsewhere, the path is sent for the one below, in the global file the root's helper is
+    // written to, and git's request for the root, which has no path, is answered.
+    let out = gea(dir.path()).args(["auth", "setup-git", "--host", name]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("git will now authenticate"));
+    assert_eq!(git_get(&format!("credential.{base}/sub.useHttpPath")), "true");
+    assert_eq!(git_get(&format!("credential.{base}.useHttpPath")), "");
+    let out = gea(dir.path())
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\n\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("password=root-token\n"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Bug this prevents: a saved address whose userinfo gea cannot read around (kept as written)
 /// printed with its password by `auth status`, `doctor` and the refusal of a host named over
 /// https that is saved over http.
