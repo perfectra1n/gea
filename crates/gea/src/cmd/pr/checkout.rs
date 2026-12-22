@@ -938,13 +938,32 @@ mod tests {
         let repo = tempfile::tempdir().expect("a scratch directory");
         let root = repo.path().join("main");
         std::fs::create_dir(&root).unwrap();
+        // Real git, kept from the machine's configuration and environment (a runner's global
+        // config, a `GIT_DIR` from a hook) and from background maintenance, which could hold a
+        // lock the next step needs. A failure prints git's stderr, so it explains itself.
         let sh = |dir: &Path, args: &[&str]| {
             let out = std::process::Command::new("git")
                 .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
                 .args(args)
                 .output()
                 .unwrap();
+            if !out.status.success() {
+                eprintln!(
+                    "git {} in {} failed ({}):\n{}",
+                    args.join(" "),
+                    dir.display(),
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
             out.status.success()
         };
         assert!(sh(&root, &["init", "-q", "-b", "main"]));
