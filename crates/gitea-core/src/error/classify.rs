@@ -696,14 +696,19 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
 
     // The root is a collection itself (`/users/{username}`, `/orgs/{org}`), so it is walked too.
     // A known root alone (`/settings`, `/repos`) names nothing: its route is what is missing.
+    let mut holder_at = None;
     let (kind, id, org) = match segs.as_slice() {
         [_] => (UNNAMED, String::new(), None),
-        _ => name_path(routes_of(ctx), &segs, &ctx.method),
+        _ => {
+            let (kind, id, org, at) = name_path_at(routes_of(ctx), &segs, &ctx.method);
+            holder_at = at;
+            (kind, id, org)
+        }
     };
     // A route past a user, an organization or a team that names the holder itself: only its own
     // probe can tell a missing holder from a sub-route this Gitea does not have, as the
     // repository's probe does for a repository. Found, or not asked, the route is missing.
-    if names_its_holder(&segs, &id) {
+    if names_its_holder(&segs, holder_at) {
         match ctx.holder_probe {
             RepoProbe::Missing => {}
             // Found: the holder is there, so the route is what this Gitea lacks.
@@ -1106,18 +1111,18 @@ impl Template {
                 TemplateSeg::Param(name)
                     if i + 1 == self.segs.len() && PATH_PARAMS.contains(name) =>
                 {
-                    params.push(Matched { name, value: path[at..].join("/"), before });
+                    params.push(Matched { name, value: path[at..].join("/"), before, at });
                     return Some((params, literals));
                 }
                 TemplateSeg::Param(name) => {
-                    params.push(Matched { name, value: value.to_owned(), before });
+                    params.push(Matched { name, value: value.to_owned(), before, at });
                 }
                 TemplateSeg::Diff(name) => {
                     let (x, suffix) = value.rsplit_once('.')?;
                     if x.is_empty() || !DIFF_TYPES.contains(&suffix) {
                         return None;
                     }
-                    params.push(Matched { name, value: x.to_owned(), before });
+                    params.push(Matched { name, value: x.to_owned(), before, at });
                 }
             }
             at += 1;
@@ -1145,6 +1150,8 @@ struct Matched<'p> {
     value: String,
     /// The literal segment just before it in the template, when there is one.
     before: Option<&'p str>,
+    /// Its segment's position in the path.
+    at: usize,
 }
 
 /// Kinds named by the literal before a parameter in the routes [`KINDS`] has no word for.
@@ -1176,7 +1183,7 @@ fn spec_named(
     routes: Option<&RouteTable>,
     segs: &[&str],
     method: &str,
-) -> Option<(Resource, String, Option<String>)> {
+) -> Option<(Resource, String, Option<String>, Option<usize>)> {
     let (template, params) = best_match(routes?.templates.iter(), segs)?;
     let root = template.literal(0);
     let repo_names = usize::from(root == Some("repos")) * 2;
@@ -1196,7 +1203,7 @@ fn spec_named(
                 _ => None,
             })
             .map_or(UNNAMED, |(k, _)| k);
-        return Some((kind, String::new(), None));
+        return Some((kind, String::new(), None, None));
     };
     let end = params[start + 1..]
         .iter()
@@ -1233,7 +1240,7 @@ fn spec_named(
         let repo_write =
             root == Some("repos") && template.takes_body(method) && collection.is_some();
         if feature || repo_write {
-            return Some((collection.unwrap_or(UNNAMED), String::new(), None));
+            return Some((collection.unwrap_or(UNNAMED), String::new(), None, None));
         }
     }
     // Something an organization holds is missing *in* it: "there is no team devs in acme".
@@ -1269,7 +1276,7 @@ fn spec_named(
         (["owner", "type", ..], [_, rest @ ..]) if kind == Resource::Package => rest.join("/"),
         _ => values.join("/"),
     };
-    Some((kind, id, org))
+    Some((kind, id, org, Some(first.at)))
 }
 
 /// [`spec_named`], else [`resource_of`] over the path's words: the repository's own segments
@@ -1279,6 +1286,18 @@ fn name_path(
     segs: &[&str],
     method: &str,
 ) -> (Resource, String, Option<String>) {
+    let (kind, id, org, _) = name_path_at(routes, segs, method);
+    (kind, id, org)
+}
+
+/// [`name_path`], with the path position of the parameter the identifier came from, when it
+/// came from one: what tells the holder (`/users/{alice}/…`) from a value that equals it
+/// (`/users/alice/following/{alice}`).
+fn name_path_at(
+    routes: Option<&RouteTable>,
+    segs: &[&str],
+    method: &str,
+) -> (Resource, String, Option<String>, Option<usize>) {
     if let Some(named) = spec_named(routes, segs, method) {
         return named;
     }
@@ -1291,7 +1310,9 @@ fn name_path(
         ["orgs", org, _, ..] if kind != Resource::Org => Some((*org).to_owned()),
         _ => None,
     };
-    (kind, id, org)
+    // By words alone, the position is a guess: the second segment when the value is its.
+    let at = (segs.get(1) == Some(&id.as_str())).then_some(1);
+    (kind, id, org, at)
 }
 
 /// `owner/name` from a repository path, or `None` when the path is not repository-scoped.
@@ -1340,14 +1361,14 @@ fn names_holder_in(routes: Option<&RouteTable>, path: &str, method: &str) -> boo
     if segs.len() < 3 {
         return false;
     }
-    let (_, id, _) = name_path(routes, &segs, method);
-    names_its_holder(&segs, &id)
+    let (_, _, _, at) = name_path_at(routes, &segs, method);
+    names_its_holder(&segs, at)
 }
 
 /// Whether `id`, what a 404 on `segs` names, is the user, organization or team the path goes
 /// on past.
-fn names_its_holder(segs: &[&str], id: &str) -> bool {
-    segs.len() > 2 && HOLDERS.contains(&segs[0]) && segs[1] == id
+fn names_its_holder(segs: &[&str], at: Option<usize>) -> bool {
+    segs.len() > 2 && HOLDERS.contains(&segs[0]) && at == Some(1)
 }
 
 /// Whether a 404 on this path warrants the one cheap `GET /repos/{owner}/{repo}` probe.
@@ -2025,6 +2046,12 @@ mod tests {
                 other => panic!("{path}: {other:?}"),
             }
         };
+        // A user following a user of the same name names the one followed, not the holder.
+        assert!(!names_holder_in(Some(spec_table()), "/users/alice/following/alice", "GET"));
+        assert_eq!(
+            classify_with("GET", "/users/alice/following/alice", RepoProbe::Exists),
+            (Resource::User, "alice".to_owned())
+        );
         // A holder is probed only when what the route would name is the holder.
         for (method, path) in [
             ("DELETE", "/orgs/acme/members/bob"),
