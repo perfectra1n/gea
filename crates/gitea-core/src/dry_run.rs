@@ -664,7 +664,16 @@ const READ_FORMS: &[ReadForm] = &[
     ReadForm { sub: "merge-tree", flags: &["--write-tree"], positionals: Positionals::AtMost(2) },
     ReadForm {
         sub: "ls-files",
-        flags: &["--cached", "-c", "--others", "-o", "--exclude-standard", "--error-unmatch", "-z"],
+        flags: &[
+            "--cached",
+            "-c",
+            "--others",
+            "-o",
+            "--exclude-standard",
+            "--error-unmatch",
+            "-z",
+            "-v",
+        ],
         positionals: Positionals::Any,
     },
     ReadForm {

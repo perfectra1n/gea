@@ -1050,7 +1050,8 @@ fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) 
         let busy = match tree.operation_in_progress() {
             Ok(Some(op)) => Some(format!("{} is stopped there", op.noun())),
             Ok(None) => match tree.try_run(&["status", "--porcelain", "--untracked-files=all"]) {
-                Ok(out) if out.ok && out.stdout.trim().is_empty() => None,
+                Ok(out) if out.ok && out.stdout.trim().is_empty() => hidden_files(tree, worktree)
+                    .map(|files| format!("git was told to look away from {}", files.join(", "))),
                 Ok(out) if out.ok => Some("it holds changes or untracked files".to_owned()),
                 Ok(out) => Some(out.detail().to_owned()),
                 Err(e) if gitea_core::dry_run::withheld(&e) => return,
@@ -1068,6 +1069,25 @@ fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) 
         Err(e) if gitea_core::dry_run::withheld(&e) => {}
         Err(e) => warn_kept(worktree, &e.to_string()),
     }
+}
+
+/// The files in the worktree at `dir` that git was told to look away from (`update-index
+/// --assume-unchanged`, a lowercase tag in `ls-files -v`, and `--skip-worktree`, `S`, when the file
+/// is there; a sparse checkout marks what it leaves out `S` too, and that is not there): no `git
+/// status` covers an edit to one. `None` when there are none, or git cannot say.
+fn hidden_files(tree: &dyn GitCtx, dir: &str) -> Option<Vec<String>> {
+    // `-z`: a name as it is, where git would otherwise quote one like `q"t`.
+    let listed = tree.stdout_of(&["ls-files", "-v", "-z"]).ok()?;
+    let hidden: Vec<String> = listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once(' '))
+        .filter(|(tag, name)| {
+            tag.chars().all(|c| c.is_ascii_lowercase())
+                || (*tag == "S" && Path::new(dir).join(name).symlink_metadata().is_ok())
+        })
+        .map(|(_, name)| name.to_owned())
+        .collect();
+    (!hidden.is_empty()).then_some(hidden)
 }
 
 /// The empty directories a removed worktree leaves under `gea/backport` (one an older gea made
@@ -3050,6 +3070,14 @@ mod tests {
         std::fs::write(Path::new(&path).join("a"), "edited\n").unwrap();
         remove_worktree(&git, Some(&tree), &path);
         assert!(Path::new(&path).join("a").is_file(), "an edit keeps it");
+        sh(Path::new(&path), &["checkout", "--", "a"]);
+        // An edit git was told to look away from (`update-index --assume-unchanged`, or
+        // `--skip-worktree`), which no `git status` shows, keeps it too.
+        sh(Path::new(&path), &["update-index", "--assume-unchanged", "a"]);
+        std::fs::write(Path::new(&path).join("a"), "hidden edit\n").unwrap();
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(Path::new(&path).join("a").is_file(), "a hidden edit keeps it");
+        sh(Path::new(&path), &["update-index", "--no-assume-unchanged", "a"]);
         sh(Path::new(&path), &["checkout", "--", "a"]);
         remove_worktree(&git, Some(&tree), &path);
         assert!(!Path::new(&path).exists(), "clean, it goes");
