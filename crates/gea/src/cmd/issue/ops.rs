@@ -2347,6 +2347,35 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `--ref` with a whole commit id that the repository does not have
+    /// stored unchecked, linking the issue to nothing. It is looked up as a commit too.
+    #[test]
+    fn a_whole_commit_id_is_looked_up() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for (commit, sent) in [
+            (Canned::json(200, format!(r#"{{"sha":"{sha}"}}"#)), true),
+            (Canned::json(404, r#"{"message":"not found"}"#), false),
+        ] {
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake = Arc::new(testing::on(
+                fake,
+                "GET",
+                &format!("/api/v1/repos/o/r/git/commits/{sha}"),
+                commit,
+            ));
+            let argv = ["issue", "edit", "1", "--ref", sha, "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            if sent {
+                result.unwrap();
+                let body = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+                assert_eq!(body, serde_json::json!({"ref": sha}));
+            } else {
+                let e = result.unwrap_err();
+                assert!(e.to_string().contains("no branch, tag or commit"), "{e}");
+            }
+        }
+    }
+
     /// `--remove-deadline` clears the date through the deadline route, and patches nothing.
     #[test]
     fn edit_remove_deadline_sends_unset_due_date_only() {

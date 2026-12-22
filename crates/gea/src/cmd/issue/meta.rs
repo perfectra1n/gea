@@ -148,8 +148,9 @@ impl fmt::Display for IssueRef {
 pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<String> {
     let name = r.as_str();
     let hex = name.bytes().all(|b| b.is_ascii_hexdigit());
+    // A whole commit id is no branch or tag name anyone writes: looked up as a commit alone.
     if hex && matches!(name.len(), 40 | 64) {
-        return Ok(name.to_owned());
+        return as_commit(api, slug, name).await;
     }
     // Another kind of ref (`refs/pull/3/head`, `refs/notes/…`): Gitea stores it, and nothing
     // here can look it up.
@@ -162,42 +163,9 @@ pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<Str
     match looked_up(api, slug, name).await {
         Ok(Some(full)) => Ok(full),
         // An abbreviated commit id, which Gitea links too: looked up as a commit.
-        Ok(None) if hex && name.len() >= 7 => {
-            match api
-                .repo()
-                .get_single_commit(&slug.owner, &slug.name, name, &Default::default())
-                .await
-            {
-                Ok(_) => Ok(name.to_owned()),
-                Err(e) if e.answered_not_found() => Err(support::usage(format!(
-                    "{slug} has no branch, tag or commit {}; --ref names one",
-                    crate::output::table::defang_quoted(name)
-                ))),
-                Err(e) => {
-                    support::warn(&format!(
-                        "--ref {} could not be checked as a commit ({e}); it is sent as typed",
-                        crate::output::table::defang_quoted(name)
-                    ));
-                    Ok(name.to_owned())
-                }
-            }
-        }
+        Ok(None) if hex && name.len() >= 7 => as_commit(api, slug, name).await,
         Ok(None) => {
-            // Neither exists: told apart from a repository whose code is switched off.
-            let has_code =
-                api.repo().get(&slug.owner, &slug.name).await.map_or(true, |r| r.has_code);
-            if has_code {
-                return Err(support::usage(format!(
-                    "{slug} has no branch or tag {}; --ref names a branch or a tag",
-                    crate::output::table::defang_quoted(name)
-                )));
-            }
-            support::warn(&format!(
-                "{slug} has its code switched off, so --ref {} could not be checked; it is sent \
-                 as typed",
-                crate::output::table::defang_quoted(name)
-            ));
-            Ok(name.to_owned())
+            unchecked_if_no_code(api, slug, name, "has no branch or tag", "a branch or a tag").await
         }
         Err(e)
             if matches!(
@@ -214,6 +182,50 @@ pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<Str
         }
         Err(e) => Err(e),
     }
+}
+
+/// `name`, hex, as a commit of `slug`: sent as typed when there is one, which Gitea links. One
+/// there is not is refused, unless the repository's code is switched off; one that cannot be
+/// looked up (a `403`) is sent as typed, with a warning.
+async fn as_commit(api: &Api, slug: &RepoSlug, name: &str) -> Result<String> {
+    let query = Default::default();
+    match api.repo().get_single_commit(&slug.owner, &slug.name, name, &query).await {
+        Ok(_) => Ok(name.to_owned()),
+        Err(e) if e.answered_not_found() => {
+            unchecked_if_no_code(api, slug, name, "has no branch, tag or commit", "one").await
+        }
+        Err(e) => {
+            support::warn(&format!(
+                "--ref {} could not be checked as a commit ({e}); it is sent as typed",
+                crate::output::table::defang_quoted(name)
+            ));
+            Ok(name.to_owned())
+        }
+    }
+}
+
+/// A ref nothing in `slug` answers to: refused (`{slug} {missing} NAME; --ref names {what}`),
+/// unless the repository has its code switched off, where nothing could, and it is sent as typed
+/// with a warning.
+async fn unchecked_if_no_code(
+    api: &Api,
+    slug: &RepoSlug,
+    name: &str,
+    missing: &str,
+    what: &str,
+) -> Result<String> {
+    let has_code = api.repo().get(&slug.owner, &slug.name).await.map_or(true, |r| r.has_code);
+    if has_code {
+        return Err(support::usage(format!(
+            "{slug} {missing} {}; --ref names {what}",
+            crate::output::table::defang_quoted(name)
+        )));
+    }
+    support::warn(&format!(
+        "{slug} has its code switched off, so --ref {} could not be checked; it is sent as typed",
+        crate::output::table::defang_quoted(name)
+    ));
+    Ok(name.to_owned())
 }
 
 /// [`resolve_ref`]'s lookups: the full ref `name` is, `None` for no branch or tag, or a refusal
