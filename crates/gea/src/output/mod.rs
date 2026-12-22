@@ -705,7 +705,7 @@ fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)>
                     let (file, target) = create_through(path)?;
                     (file, Some(target))
                 }
-                Err(e) if nobody_reads(&e) => {
+                Err(e) if nobody_reads(&e, path) => {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         format!(
@@ -816,15 +816,18 @@ fn blocking(_file: &std::fs::File) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `e` is a non-waiting open of a FIFO that has no reader.
-fn nobody_reads(e: &io::Error) -> bool {
+/// Whether `e` is a non-waiting open of a FIFO that has no reader: `ENXIO`, and `path` is a
+/// FIFO. A socket or a device gives `ENXIO` too, and is not blamed on a reader.
+fn nobody_reads(e: &io::Error, path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::FileTypeExt;
         e.raw_os_error() == Some(libc::ENXIO)
+            && std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
     }
     #[cfg(not(unix))]
     {
-        let _ = e;
+        let _ = (e, path);
         false
     }
 }
@@ -1406,6 +1409,19 @@ mod tests {
             .unwrap();
         assert!(status.success(), "the child failed");
         assert!(dir.path().join("target").exists());
+    }
+
+    /// Bug this prevents: `--output` naming a socket (which `open` refuses with the same
+    /// "no such device" a FIFO without a reader gives) blamed on a FIFO nobody reads. Only a
+    /// FIFO is called one; anything else gets the system's own error.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_not_called_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let e = open_dest_as(&Dest::File(socket), Secrecy::Secret).map(drop).unwrap_err();
+        assert!(!e.to_string().contains("FIFO"), "{e}");
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
