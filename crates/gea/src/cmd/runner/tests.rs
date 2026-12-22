@@ -538,3 +538,30 @@ fn a_file_in_a_directory_you_cannot_write_is_narrowed_and_written_in_place() {
     assert_eq!(now, "s3cret\n");
     assert_eq!(mode, 0o600);
 }
+
+/// Bug this prevents: `gea runner token --dry-run --output token.txt` opening the file before
+/// the (withheld) request, creating it, narrowing it to 0600 and recording it as written, all
+/// for a token that was never asked for. A dry run does not touch the destination before the
+/// report: an existing file keeps its mode, and gets only the dry run's report.
+#[cfg(unix)]
+#[test]
+fn a_dry_run_does_not_open_a_credentials_destination() {
+    use std::os::unix::fs::PermissionsExt;
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake = Arc::new(on(t::transport(), "POST", route, minted()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token.txt");
+    std::fs::write(&path, "the old token\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let arg = path.display().to_string();
+    let (result, _) = t::run_captured(
+        &["runner", "token", "--dry-run", "--output", &arg],
+        Arc::clone(&fake),
+        t::checkout,
+    );
+    let _ = result;
+    assert!(t::calls(&fake, "POST", route).is_empty(), "a dry run sent the request");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "a dry run narrowed the file");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "the old token\n");
+}

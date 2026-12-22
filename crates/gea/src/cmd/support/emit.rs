@@ -290,7 +290,13 @@ impl Emit {
     /// written stops it before the server does anything, rather than after, with the answer
     /// gone. For a secret this opens (or creates) the file and makes it private, or refuses one
     /// someone else owns; it is emptied only once the answer is written.
+    ///
+    /// Not under a dry run: the request it guards is withheld, so the destination is left
+    /// exactly as it is (not created, not narrowed, not recorded as written) for the report.
     pub fn open_now(&mut self) -> Result<()> {
+        if crate::session::dry_run().is_some() {
+            return Ok(());
+        }
         open(&mut self.dest.borrow_mut()).map(|_| ())
     }
 
