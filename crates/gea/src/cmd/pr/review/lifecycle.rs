@@ -227,7 +227,7 @@ pub async fn run_submit(
     };
     // Whatever refuses it from here on, a body typed in an editor or a prompt is kept.
     let submitted = finish.await.map_err(|e| match typed {
-        true => super::create::keep_draft_on(e, "your review body", || {
+        true => super::create::keep_draft_on(e, "your review body is", || {
             super::create::save_draft(rt, &found, &kept_text, "md")
         }),
         false => e,
@@ -912,6 +912,8 @@ mod tests {
         crate::runtime::testing::configure("editor", "printf 'typed words' >");
         let e = run(&["pr", "review", "submit", "42", "-c", "-e"], &f).unwrap_err();
         let hint = e.ctx.hint.clone().unwrap_or_default();
+        // "is saved", not "saved".
+        assert!(hint.contains("your review body is saved in "), "{hint}");
         let path = hint.rsplit("saved in ").next().expect("a path").trim();
         let kept = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{hint}: {e}"));
         let _ = std::fs::remove_file(path);
@@ -1078,6 +1080,45 @@ mod tests {
         let e = run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("m0ved"), "{e}");
+    }
+
+    /// Bug this prevents: an AGit pull request (pushed to refs/for/…, with no head branch) was
+    /// taken for a fork when its pull ref was refused, and the older-draft check skipped; Gitea
+    /// reports an AGit pull request's `head.sha` from that very ref (28.4's convert `ToAPIPullRequest`
+    /// for `PullRequestFlowAGit`), so it is read again and compared.
+    #[test]
+    fn with_a_refused_pull_ref_an_agit_head_is_still_checked() {
+        let agit = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"refs/pull/42/head","label":"","sha":"m0ved"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+        let draft = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"commit_id":"abc"}]"#;
+        let pr = move |_: &gitea_core::http::transport::RecordedCall| Canned::json(200, agit);
+        let denied = Canned::json(
+            403,
+            r#"{"message":"token does not have at least one of required scope(s): [read:repository]"}"#,
+        );
+        let f = fake_parts((draft, draft), Canned::json(200, r#"{"login":"me"}"#), pr, denied);
+        let e = run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("m0ved"), "{e}");
+    }
+
+    /// Bug this prevents: the "head not checked" note said once a process, so a second run in
+    /// the same process (a test, a library user) never said it. Once a run.
+    #[test]
+    fn the_unchecked_note_is_said_once_a_run() {
+        let draft = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"commit_id":"0ld"}]"#;
+        for _ in 0..2 {
+            let said = testing::asides(|| {
+                let pr = |_: &gitea_core::http::transport::RecordedCall| Canned::json(200, PR);
+                let denied = Canned::json(
+                    403,
+                    r#"{"message":"token does not have at least one of required scope(s): [read:repository]"}"#,
+                );
+                let f =
+                    fake_parts((draft, draft), Canned::json(200, r#"{"login":"me"}"#), pr, denied);
+                run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap();
+            });
+            assert_eq!(said.iter().filter(|s| s.contains("not checked")).count(), 1, "{said:?}");
+        }
     }
 
     /// Bug this prevents: comparing the draft with the fork's `head.sha`, which can be ahead of
