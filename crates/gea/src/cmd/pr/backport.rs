@@ -171,6 +171,11 @@ pub struct Args {
     #[arg(long = "continue", id = "resume", conflicts_with_all = ["pr", "to", "keep"])]
     pub resume: bool,
 
+    /// With --continue: push the backport though commits of the pull request are missing from
+    /// it, which you skipped on purpose; they are recorded as skipped, and named
+    #[arg(long, requires = "resume")]
+    pub skip_missing: bool,
+
     #[command(flatten)]
     pub yes: YesArg,
 }
@@ -1244,16 +1249,15 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
         let skipped: Vec<String> = get(KEY_SKIPPED)
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
-        let missing = missing_picks(git, &branch, &onto, &picks, &skipped)?;
-        if !missing.is_empty() {
-            return Err(usage(defang_line(&format!(
-                "{branch} lacks {} of the pull request's commits, whose pick was given up: {}; \
-                 pick {} onto it (`{}`), then run this again",
-                missing.len(),
-                missing.join(", "),
-                if missing.len() == 1 { "it" } else { "them" },
-                support::git_hint(&["cherry-pick", "-x", &missing.join(" ")]),
-            ))));
+        let given_up = settle_picks(git, &branch, &onto, &picks, &skipped, args.skip_missing)?;
+        if !given_up.is_empty() {
+            support::note(
+                rt.term(),
+                &defang_line(&format!(
+                    "pushing {branch} without {}, skipped on purpose (--skip-missing)",
+                    given_up.join(", ")
+                )),
+            );
         }
     }
     let found = match get(KEY_REPO) {
@@ -1317,6 +1321,42 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
         }
     }
     Ok(opened)
+}
+
+/// Settle the commits of `picks` missing from `branch` ([`missing_picks`]) before `--continue`
+/// pushes it: refused, with the two ways out (keep each as an empty commit with its `-x` line, or
+/// `--skip-missing`); or, with `skip_missing`, recorded as skipped by the user, and answered so the
+/// caller names them.
+fn settle_picks(
+    git: &dyn GitCtx,
+    branch: &str,
+    onto: &str,
+    picks: &[String],
+    skipped: &[String],
+    skip_missing: bool,
+) -> Result<Vec<String>> {
+    let missing = missing_picks(git, branch, onto, picks, skipped)?;
+    if missing.is_empty() {
+        return Ok(missing);
+    }
+    if skip_missing {
+        let all: Vec<&str> = skipped.iter().chain(&missing).map(String::as_str).collect();
+        git.config_set_local(&format!("branch.{branch}.{KEY_SKIPPED}"), &all.join(" "))?;
+        return Ok(missing);
+    }
+    let mut keep = vec!["cherry-pick", "-x", "--allow-empty", "--keep-redundant-commits"];
+    keep.extend(missing.iter().map(String::as_str));
+    Err(usage(defang_line(&format!(
+        "{branch} lacks {} of the pull request's commits, whose pick was given up: {}; pick {} \
+         onto it in its worktree (`{}` keeps one whose change is there already, with its \
+         cherry-picked-from line), or, if you skipped {} on purpose, run this again with \
+         --skip-missing",
+        missing.len(),
+        missing.join(", "),
+        if missing.len() == 1 { "it" } else { "them" },
+        support::git_hint(&keep),
+        if missing.len() == 1 { "it" } else { "them" },
+    ))))
 }
 
 /// The commits of `picks` that `branch` (started at `onto`) does not have: neither picked onto it
@@ -2290,6 +2330,30 @@ mod tests {
             "{said}"
         );
         testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents: a pick the user skipped on purpose (the target has its change in a form
+    /// no patch id matches) blocking `--continue` for good. The refusal offers both ways out:
+    /// keep the pick as an empty commit with its `-x` line, or `--skip-missing`, which records
+    /// it as skipped by the user and goes on, naming it.
+    #[test]
+    fn a_missing_pick_can_be_kept_empty_or_skipped_on_purpose() {
+        let picks = vec!["aaaa".to_owned()];
+        let git = FakeGit::repo(); // `git cherry` answers nothing: not on the branch
+        let e = settle_picks(&git, "b", "onto", &picks, &[], false).expect_err("missing");
+        let said = e.to_string();
+        assert!(
+            said.contains("git cherry-pick -x --allow-empty --keep-redundant-commits aaaa"),
+            "{said}"
+        );
+        assert!(said.contains("--skip-missing"), "{said}");
+        let skipped = settle_picks(&git, "b", "onto", &picks, &[], true).expect("skipped");
+        assert_eq!(skipped, picks);
+        let recorded = git.config_snapshot();
+        assert_eq!(
+            recorded.get(&format!("branch.b.{KEY_SKIPPED}")).map(String::as_str),
+            Some("aaaa")
+        );
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
