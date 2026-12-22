@@ -150,4 +150,20 @@ mod tests {
         assert!(out.contains("alice\\u{200b}@example.org"), "{out}");
         assert!(out.contains("@al\\u{200d}ice"), "{out}");
     }
+
+    /// Bug this prevents: `commit list`'s AUTHOR column showing a login as prose, so a zero-width
+    /// space in it was kept. A login is a name; only a display name is prose.
+    #[test]
+    fn a_list_author_login_is_a_name() {
+        let term = crate::cmd::support::testing::plain_tty();
+        let by_login: Commit =
+            serde_json::from_value(serde_json::json!({"author": {"login": "al\u{200b}ice"}}))
+                .unwrap();
+        assert_eq!(super::super::author(&by_login).shown(&term), "al\\u{200b}ice");
+        let by_name: Commit = serde_json::from_value(
+            serde_json::json!({"commit": {"author": {"name": "\u{5e9}\u{200f}"}}}),
+        )
+        .unwrap();
+        assert_eq!(super::super::author(&by_name).shown(&term), "\u{5e9}\u{200f}");
+    }
 }

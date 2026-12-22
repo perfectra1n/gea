@@ -178,12 +178,12 @@ pub fn describe(event: &TimelineComment, here: &RepoSlug) -> String {
         EventKind::Reopen => "reopened this".to_owned(),
         // Gitea writes "1" in the body of an added label and nothing for a removed one.
         EventKind::Label => {
-            let name = event.label.as_ref().map_or("a label", |l| l.name.as_str());
+            // A name inside a prose sentence: defanged as a name before the sentence is built.
+            let name =
+                event.label.as_ref().map_or_else(|| "a label".to_owned(), |l| defang_line(&l.name));
             if body == "1" {
-                // raw on purpose: a table cell, which `Table::row` defangs
                 format!("added label {name}")
             } else {
-                // raw on purpose: a table cell, which `Table::row` defangs
                 format!("removed label {name}")
             }
         }
@@ -252,7 +252,7 @@ pub fn describe(event: &TimelineComment, here: &RepoSlug) -> String {
         EventKind::ChangeTargetBranch => {
             change("the target branch", &event.old_ref, &event.new_ref)
         }
-        EventKind::DeleteBranch => format!("deleted the branch {}", event.old_ref),
+        EventKind::DeleteBranch => format!("deleted the branch {}", defang_line(&event.old_ref)),
         EventKind::PullScheduledMerge => "scheduled this to merge when checks pass".to_owned(),
         EventKind::PullCancelScheduledMerge => "cancelled the scheduled merge".to_owned(),
         EventKind::Other(kind) => kind,
@@ -280,7 +280,7 @@ fn milestone(event: &TimelineComment) -> String {
 /// The user or team an assignment or review request names.
 fn assignee(event: &TimelineComment) -> String {
     match (&event.assignee, &event.assignee_team) {
-        (Some(user), _) => user.login.clone(),
+        (Some(user), _) => defang_line(&user.login),
         (None, Some(team)) => format!("team {}", defang_line(&team.name)),
         (None, None) => "someone".to_owned(),
     }
@@ -295,14 +295,15 @@ fn issue_ref(issue: Option<&Issue>, here: &RepoSlug) -> String {
         !name.is_empty() && name.parse::<RepoSlug>().map_or(true, |slug| !slug.same_repo(here))
     });
     match elsewhere {
-        Some(name) => format!("{name}#{}", issue.number),
+        Some(name) => format!("{}#{}", defang_line(name), issue.number),
         None => format!("#{}", issue.number),
     }
 }
 
 /// "changed `what` from `old` to `new`".
+/// "changed `what` from `old` to `new`", the two values (refs, dates) defanged as names.
 fn change(what: &str, old: &str, new: &str) -> String {
-    format!("changed {what} from {old} to {new}")
+    format!("changed {what} from {} to {}", defang_line(old), defang_line(new))
 }
 
 /// `text`, then the body after a space when there is one.
@@ -321,6 +322,29 @@ mod tests {
 
     fn event(json: serde_json::Value) -> TimelineComment {
         serde_json::from_value(json).expect("a timeline event")
+    }
+
+    /// Bug this prevents: a label, a login or a branch named in an event's sentence keeping a
+    /// zero-width space or a direction mark, because the sentence is prose: `main\u{200b}` read
+    /// as `main`. Every name in it is defanged as a name before the sentence is built.
+    #[test]
+    fn names_in_a_sentence_are_defanged_as_names() {
+        let z = "\u{200b}";
+        let label = event(
+            serde_json::json!({"type": "label", "body": "1", "label": {"name": format!("bug{z}")}}),
+        );
+        assert_eq!(describe(&label), "added label bug\\u{200b}");
+        let assigned = event(
+            serde_json::json!({"type": "assignees", "assignee": {"login": format!("eve{z}")}}),
+        );
+        assert_eq!(describe(&assigned), "assigned eve\\u{200b}");
+        let deleted =
+            event(serde_json::json!({"type": "delete_branch", "old_ref": format!("main{z}")}));
+        assert_eq!(describe(&deleted), "deleted the branch main\\u{200b}");
+        let moved = event(serde_json::json!({
+            "type": "change_target_branch", "old_ref": format!("a{z}"), "new_ref": "b",
+        }));
+        assert!(describe(&moved).contains("a\\u{200b}"), "{}", describe(&moved));
     }
 
     /// Bug this prevents: an event type rendered as its raw type string, or two types sharing

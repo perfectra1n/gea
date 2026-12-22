@@ -372,12 +372,13 @@ async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, Cel
         .workflow_runs
         .iter()
         .map(|r| {
+            // The branch, a name inside the line, is defanged as a name first.
             // raw on purpose: `fact_prose` defangs the whole line as the table shows it
             let line = format!(
                 "{} {} · {} · {}",
                 run::outcome(&r.status, &r.conclusion),
                 r.display_title,
-                r.head_branch,
+                defang_line(&r.head_branch),
                 support::render::ago(r.started_at.as_ref(), Blank::Dash)
             );
             fact_prose(&format!("run {}", r.id), line)
@@ -1442,7 +1443,7 @@ mod tests {
             "/api/v1/repos/o/r/actions/workflows/ci.yml/runs",
             Canned::json(
                 200,
-                r#"{"total_count":1,"workflow_runs":[{"id":42,"status":"completed","conclusion":"success","display_title":"\u05e9\u200f 1 2","head_branch":"main"}]}"#,
+                r#"{"total_count":1,"workflow_runs":[{"id":42,"status":"completed","conclusion":"success","display_title":"\u05e9\u200f 1 2","head_branch":"main\u200b"}]}"#,
             ),
         ));
         let (result, out) = t::run_captured(
@@ -1452,6 +1453,8 @@ mod tests {
         );
         result.unwrap();
         assert!(out.contains("\u{5e9}\u{200f} 1 2"), "{out}");
+        // The branch is a name inside the prose line: its zero-width space is shown.
+        assert!(out.contains("main\\u{200b}"), "{out}");
     }
 
     /// Two workflows, `ci.yml` named "CI" and `release.yml` and `nightly.yml` both named
