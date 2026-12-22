@@ -144,7 +144,8 @@ pub enum UrlReading {
     /// hides nothing; else a password, or a user name, which no shape tells from a token.
     Userinfo { git_login: bool },
     /// Text that starts like a URL, that no URL parser reads, and that has an `@` after its
-    /// `://` (a password holding a `/`, `?` or `#`, `https://ada:pa/ss@host/…`, is one):
+    /// `://`, or past the whitespace it stops at before any `/`, `?` or `#` (a password holding
+    /// a `/`, `?`, `#` or a space, `https://ada:pa/ss@host/…`, is one):
     /// nothing can say safely what it holds. One with no `@` there hides no password, and is
     /// [`UrlReading::Plain`].
     Unreadable,
@@ -164,19 +165,26 @@ pub fn url_readings(raw: &str) -> Vec<UrlReading> {
                 UrlReading::Userinfo { git_login: u.username() == "git" && u.password().is_none() }
             }
             // Unreadable only where a password could hide: an `@` after the `://`, in what
-            // would be its authority or path. Else (`http://` alone, a port out of range) it
+            // would be its authority or path, or further on, past the whitespace the URL
+            // stopped at, before any `/`, `?` or `#` (a password with a space in it,
+            // `https://ada:my pass@host/…`). Else (`http://` alone, a port out of range) it
             // hides nothing.
-            Err(_) if token[token.find("://").map_or(0, |at| at + 3)..].contains('@') => {
-                UrlReading::Unreadable
+            Err(_) => {
+                let in_token = token[token.find("://").map_or(0, |at| at + 3)..].contains('@');
+                let end = token.as_ptr() as usize - raw.as_ptr() as usize + token.len();
+                let further = raw[end..]
+                    .chars()
+                    .take_while(|c| !matches!(c, '/' | '?' | '#'))
+                    .any(|c| c == '@');
+                if in_token || further { UrlReading::Unreadable } else { UrlReading::Plain }
             }
-            Err(_) => UrlReading::Plain,
         })
         .collect()
 }
 
 /// Every `scheme://…` URL in `raw`, as [`url_readings`] reads them: from its scheme up to the
 /// next whitespace, without the punctuation wrapping it, one inside another's query included.
-pub fn url_tokens(raw: &str) -> Vec<&str> {
+fn url_tokens(raw: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     for word in raw.split_whitespace() {
         for (i, _) in word.match_indices("://") {
@@ -819,6 +827,9 @@ mod tests {
             ("Lint (*://)", vec![Plain]),
             ("Probe https://localhost:99999/x", vec![Plain]),
             ("Probe https://localhost:99999/x@forge.test/o", vec![Unreadable]),
+            // A password holding a space: the `@` is past the whitespace the URL stopped at.
+            ("Mirror to https://ada:my pass@forge.test/x", vec![Unreadable]),
+            ("Mirror to https://ada:my pass/x@forge.test/x", vec![Plain]),
         ] {
             assert_eq!(url_readings(text), want, "{text}");
             let address = written_as_url(unwrapped(text)) || want.iter().any(|r| *r != Plain);
