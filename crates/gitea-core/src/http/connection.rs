@@ -343,14 +343,44 @@ impl Connection {
             return Ok(());
         }
         let host = target.host_str().unwrap_or_default();
-        let Ok(uri) = target.as_str().parse::<http::Uri>() else { return Ok(()) };
         let refused = |what: String| {
             usage(what).with_hint(format!(
                 "reach {host} directly with NO_PROXY={host}, or use an http:// proxy, whose \
                  connection to {host} is still TLS end to end"
             ))
         };
-        match proxies.matcher.intercept(&uri) {
+        // An `http` instance is the same instance once it moves to https (`InstanceScope`), and
+        // goes through whatever proxy is set for https then: both are checked.
+        let mut forms = vec![target.clone()];
+        if target.scheme() == "http" {
+            let mut upgraded = target.clone();
+            if upgraded.set_scheme("https").is_ok() {
+                forms.push(upgraded);
+            }
+        }
+        for form in &forms {
+            // Read as the client sends it; one that cannot be is refused, not let through.
+            let Ok(uri) = form.as_str().parse::<http::Uri>() else {
+                return Err(refused(format!(
+                    "{host}'s address cannot be read to tell whether a proxy would carry its {}",
+                    own.join(" and ")
+                )));
+            };
+            self.through_one(host, &uri, proxies, &own, &refused)?;
+        }
+        Ok(())
+    }
+
+    /// [`Connection::through_proxy`] for one form of the address.
+    fn through_one(
+        &self,
+        host: &str,
+        uri: &http::Uri,
+        proxies: &Proxies,
+        own: &[&'static str],
+        refused: &dyn Fn(String) -> Error,
+    ) -> Result<()> {
+        match proxies.matcher.intercept(uri) {
             Some(proxy) if proxy.uri().scheme_str() == Some("https") => {
                 let shown = crate::http::redact::url(&proxy.uri().to_string()).into_owned();
                 Err(refused(format!(
@@ -360,7 +390,7 @@ impl Connection {
                 )))
             }
             Some(_) => Ok(()),
-            None => match proxies.unread_for(&uri) {
+            None => match proxies.unread_for(uri) {
                 Some(raw) => Err(refused(format!(
                     "the proxy address set for {host}, {}, cannot be read, so whether {host}'s \
                      {} would reach it cannot be told",
@@ -587,6 +617,35 @@ mod tests {
         c.through_proxy(&target, &https()).expect("nothing of the host's own");
         let (c, _) = resolve(&InstanceSettings::default(), true).unwrap();
         c.through_proxy(&target, &https()).expect_err("--insecure-skip-tls-verify");
+    }
+
+    /// Bug this prevents: an instance saved as `http://` reached through `HTTPS_PROXY` with its
+    /// TLS settings once it moves to https, which counts as the same instance: the guard looked
+    /// at `http://` alone, which that proxy is not for.
+    #[test]
+    fn an_http_instance_is_checked_for_its_move_to_https() {
+        let insecure =
+            InstanceSettings { insecure: Insecure::SkipVerification, ..Default::default() };
+        let (c, _) = resolve(&insecure, false).unwrap();
+        let proxies = Proxies::of("", "https://proxy.example:3128", "");
+        for plain in ["http://git.example.org/api/v1", "http://git.example.org:3000/api/v1"] {
+            let target = reqwest::Url::parse(plain).unwrap();
+            c.through_proxy(&target, &proxies).expect_err(plain);
+        }
+    }
+
+    /// The guard reads the instance's address as the HTTP client does (`reqwest::Url`, the same
+    /// parse), so nothing passes it unread (fjo's guard read it another way). Any URL of
+    /// printable ASCII reads as a `http::Uri` too, which is what the proxy matcher takes.
+    #[test]
+    fn every_printable_address_reads_as_the_matcher_takes_it() {
+        for b in 0x20u8..0x7f {
+            let c = b as char;
+            let text = format!("https://git.example.org/a{c}b?c{c}d");
+            if let Ok(url) = reqwest::Url::parse(&text) {
+                assert!(url.as_str().parse::<http::Uri>().is_ok(), "{text}");
+            }
+        }
     }
 
     /// Bug this prevents (found in fjo): a proxy address the guard could not read let through,
