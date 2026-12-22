@@ -1133,6 +1133,7 @@ mod tests {
     /// the exact bytes.
     #[test]
     fn a_forced_terminal_does_not_change_a_piped_credential() {
+        crate::output::tty::testing::streams_are_terminals(false);
         let printed = crate::output::capture::install();
         let mut e = Emit::plain(&GlobalOpts::default()).bind(&Term::tty(80));
         assert!(e.term().tty, "the console is a (forced) terminal");
@@ -1147,6 +1148,7 @@ mod tests {
     /// even though the bytes went into a file. Where the bytes really go decides.
     #[test]
     fn a_forced_terminal_does_not_decode_piped_text() {
+        crate::output::tty::testing::streams_are_terminals(false);
         let printed = crate::output::capture::install();
         let mut e = Emit::plain(&GlobalOpts::default()).bind(&Term::tty(80));
         let written = e.render_text(|w| w.write_all(b"PK\x03\x04\xff\x00"));

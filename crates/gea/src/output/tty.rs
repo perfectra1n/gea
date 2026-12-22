@@ -125,7 +125,25 @@ pub fn path_is_terminal(_path: &std::path::Path) -> bool {
 
 /// Whether `stream` really is a terminal, ignoring `GEA_FORCE_TTY`.
 pub fn stream_is_terminal(stream: Stream) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = testing::STREAMS.with(std::cell::Cell::get) {
+        return answer;
+    }
     is_terminal(stream)
+}
+
+/// Test seams for the process's own streams.
+#[cfg(test)]
+pub mod testing {
+    thread_local! {
+        pub(super) static STREAMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Have [`super::stream_is_terminal`] answer `answer` on this thread, whatever the real
+    /// stdout and stderr are, so a test does not depend on how `cargo test` was run.
+    pub fn streams_are_terminals(answer: bool) {
+        STREAMS.with(|s| s.set(Some(answer)));
+    }
 }
 
 fn is_terminal(stream: Stream) -> bool {
