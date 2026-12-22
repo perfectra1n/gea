@@ -51,9 +51,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         }
         "tablerender" => {
             arity(name, args, 0..=0, line)?;
-            // Written where the call is, by the caller, past the defang of printed text.
-            ctx.flush_table();
-            Ok(Value::String(String::new()))
+            Ok(Value::String(ctx.flush_table()))
         }
         "timeago" => {
             arity(name, args, 1..=1, line)?;

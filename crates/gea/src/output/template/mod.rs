@@ -218,6 +218,18 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `{{printf "%s== end ==" tablerender}}` printing `== end ==` before
+    /// the table, because `tablerender` held its table until the action was written. The table
+    /// is the call's value, written where the call is.
+    #[test]
+    fn tablerender_writes_its_table_where_it_is_called() {
+        let out = render(
+            r#"{{range .}}{{tablerow .number}}{{end}}{{printf "%s== end ==" tablerender}}"#,
+            &Term::piped(),
+        );
+        assert_eq!(out, "1\n22\n== end ==");
+    }
+
     /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
     /// template truncated, formatted or joined it. Styling survives `truncate`, `printf` and
     /// `join`, and the server text mixed into it was defanged before the template saw it.
