@@ -256,6 +256,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         let job = Job {
             git,
             remote: &remote,
+            push_to: &push_to,
             number: n,
             picks: &picks,
             to,
@@ -538,7 +539,7 @@ fn rejected(
     keep: bool,
     resume: &Command,
 ) -> (StepFailure, Option<Kept>) {
-    let (branch, remote) = (job.branch, job.remote);
+    let (branch, remote) = (job.branch, job.push_to);
     if keep {
         let finish = continue_on(resume, branch);
         let drop = support::git_hint(&["branch", "-D", branch]);
@@ -671,7 +672,11 @@ fn abort_pick(git: &dyn GitCtx) {
 /// One `--to`.
 struct Job<'a> {
     git: &'a dyn GitCtx,
+    /// The remote the target is fetched from.
     remote: &'a str,
+    /// The remote the backport branch is pushed to, which may be another
+    /// (`remote.<name>.pushurl`): where the server's branch of the name is.
+    push_to: &'a str,
     number: i64,
     picks: &'a [String],
     to: &'a str,
@@ -735,12 +740,12 @@ impl Job<'_> {
         }
         // A branch of the name on the server is somebody else's (this clone has none to be the
         // backport's): found now, before the pick, not by the push after it.
-        if git.ls_remote_ref(self.remote, &format!("refs/heads/{branch}"))?.is_some() {
+        if git.ls_remote_ref(self.push_to, &format!("refs/heads/{branch}"))?.is_some() {
             return Err(usage(defang_line(&format!(
                 "{} already has a branch {branch}; choose another name with --branch <name>, or \
                  delete it there with `{}` if it is not needed",
-                self.remote,
-                support::git_hint(&["push", self.remote, "--delete", branch])
+                self.push_to,
+                support::git_hint(&["push", self.push_to, "--delete", branch])
             ))));
         }
         let worktree = worktree_path(git, branch)?;
@@ -1888,6 +1893,7 @@ mod tests {
         Job {
             git,
             remote: "origin",
+            push_to: "origin",
             number: 42,
             picks,
             to: "release/1",
@@ -1896,6 +1902,27 @@ mod tests {
             slug: &SLUG,
             milestone: None,
         }
+    }
+
+    /// Bug this prevents: a backport fetched through one remote and pushed through another
+    /// (`remote.<name>.pushurl`) naming the fetch remote where it says the server already has
+    /// the branch, and advising `git push <fetch remote> --delete`, which deletes it elsewhere or
+    /// nowhere. Every push, refusal and hint about the server's branch names the push remote.
+    #[test]
+    fn the_server_branch_is_the_push_remotes() {
+        let picks = vec!["c1".to_owned()];
+        let git = FakeGit::repo()
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_advertised("refs/heads/backport-42-release-1", "theirs");
+        let job = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        let e = job.start().expect_err("the server has the branch");
+        let said = e.to_string();
+        assert!(said.contains("pushes already has a branch"), "{said}");
+        assert!(said.contains("git push pushes --delete backport-42-release-1"), "{said}");
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("ls-remote pushes refs/heads/backport-42-release-1"), "{lines}");
+        assert!(lines.contains("fetch upstream refs/heads/release/1"), "{lines}");
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
@@ -2296,6 +2323,7 @@ mod tests {
         let job = Job {
             git: &git,
             remote: "origin",
+            push_to: "origin",
             number: 42,
             picks: &picks,
             to: "release/1",
