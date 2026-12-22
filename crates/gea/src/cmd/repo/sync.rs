@@ -83,7 +83,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
                         .to_owned(),
                 ));
             }
-            let slug = dest.complete(rt.host(), &api, DefaultOwner::Me).await?;
+            let slug = dest
+                .complete(rt.certain_host(globals, dest.host())?, &api, DefaultOwner::Me)
+                .await?;
             remote_sync(rt, &api, &slug, args.branch.as_ref().map(RefName::as_str), args.merge)
                 .await
         }
@@ -153,7 +155,7 @@ async fn local_sync(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) 
     // is — which in a fork clone is `upstream`, thanks to remote-name scoring. That is exactly the
     // repository a `gea pr create` here would target, so the two commands agree by construction.
     let base = match &args.source {
-        Some(s) => s.complete(rt.host(), api, DefaultOwner::Me).await?,
+        Some(s) => s.complete(rt.certain_host(globals, s.host())?, api, DefaultOwner::Me).await?,
         None => rt.repo(globals)?.slug.clone(),
     };
     let remote = super::remote_for(rt, &base)?.ok_or_else(|| no_remote(&base))?;

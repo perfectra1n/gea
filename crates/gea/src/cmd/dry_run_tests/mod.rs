@@ -31,6 +31,7 @@ mod cases_misc;
 mod cases_pr_flags;
 mod cases_pr_workflow;
 mod cases_repo;
+mod tied;
 
 /// One write: `argv` after `gea` (without `--dry-run`, which the harness adds), the reads that
 /// must be answered for it to reach its write, and the `git` it sees.

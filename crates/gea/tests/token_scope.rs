@@ -1658,3 +1658,52 @@ fn a_link_to_a_read_only_hosts_file_is_left_alone() {
     assert!(said.contains("somebody else's"), "{said}");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
 }
+
+/// Bug this prevents: in a checkout whose SSH remote is on a hostname two saved instances share
+/// (127.0.0.1 on two ports here), a repository named by a path or without its host taken to the
+/// active instance, a guess: `api`, `raw`, `web` and `repo view o/r` asked it. Each is refused,
+/// asking nothing; `--host` settles it, and `repo set-default HOST/o/r`, as the refusal says.
+#[test]
+fn nothing_names_a_repository_on_a_guessed_instance() {
+    let (active, active_seen) = recording_host();
+    let (other, other_seen) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let gea = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .current_dir(&clone)
+            .args(args)
+            .arg("--no-retry")
+            .output()
+            .expect("runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for args in [
+        &["api", "repos/o/r"][..],
+        &["api", "-X", "PUT", "user/starred/o/r"],
+        &["raw", "repo", "get", "o", "r"],
+        &["web", "o/r/settings"],
+        &["repo", "view", "o/r"],
+    ] {
+        let (ok, said) = gea(args);
+        assert!(!ok, "{args:?}: {said}");
+        assert!(said.contains("more than one saved instance"), "{args:?}: {said}");
+    }
+    let asked = |seen: &Heads| heads(seen).into_iter().filter(|h| h.contains("/repos/")).count();
+    assert_eq!(asked(&active_seen), 0, "{:?}", heads(&active_seen));
+    assert_eq!(asked(&other_seen), 0, "{:?}", heads(&other_seen));
+
+    // Named with --host, the repository is that instance's.
+    let (_, said) = gea(&["--host", b, "api", "repos/o/r"]);
+    assert!(asked(&other_seen) > 0, "{said}");
+    // Pinned with its host, as the refusal says, it is that instance's from then on.
+    let (ok, said) = gea(&["repo", "set-default", &format!("{b}/o/r")]);
+    assert!(ok, "{said}");
+    let before = asked(&other_seen);
+    let _ = gea(&["api", "repos/{owner}/{repo}"]);
+    assert!(asked(&other_seen) > before, "{:?}", heads(&other_seen));
+    assert_eq!(asked(&active_seen), 0, "{:?}", heads(&active_seen));
+}

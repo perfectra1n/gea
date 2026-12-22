@@ -142,7 +142,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             create::check(a)?;
             in_runtime(globals, emit, async |rt, out| create::run(rt, globals, a, out).await)
         }
-        Cmd::Clone(a) => in_runtime(globals, emit, async |rt, _| clone::run(rt, a).await),
+        Cmd::Clone(a) => in_runtime(globals, emit, async |rt, _| clone::run(rt, globals, a).await),
         Cmd::Fork(a) => {
             in_runtime(globals, emit, async |rt, out| fork::run(rt, globals, a, out).await)
         }
@@ -215,7 +215,9 @@ pub async fn target(
     arg: Option<&RepoArg>,
 ) -> Result<RepoSlug> {
     match arg {
-        Some(arg) => arg.complete(rt.host(), api, DefaultOwner::Me).await,
+        Some(arg) => {
+            arg.complete(rt.certain_host(globals, arg.host())?, api, DefaultOwner::Me).await
+        }
         None => Ok(rt.repo(globals)?.slug.clone()),
     }
 }

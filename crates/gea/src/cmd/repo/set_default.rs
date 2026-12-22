@@ -97,9 +97,20 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 
     let candidates = candidates(rt)?;
     match &args.repo {
+        // A host named, in the repository or with `--host`, is recorded with it: how a checkout
+        // whose remote may be on either of two saved instances says which.
+        Some(arg) if arg.owner().is_some() && (arg.host().is_some() || rt.host_named()) => {
+            let host = match arg.host() {
+                Some(named) => rt.saved_host(named)?,
+                None => rt.host().clone(),
+            };
+            let slug = RepoSlug::new(arg.owner().unwrap_or_default(), arg.name());
+            record_on(rt, &candidates, &host, &slug)
+        }
         Some(arg) => {
             let api = support::api(rt);
-            let slug = arg.complete(rt.host(), &api, DefaultOwner::Me).await?;
+            let host = rt.certain_host(globals, arg.host())?;
+            let slug = arg.complete(host, &api, DefaultOwner::Me).await?;
             record(rt, &candidates, &slug)
         }
         None => pick(rt, &candidates),
@@ -157,6 +168,27 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
 /// working after `git remote set-url`. The literal `owner/name` only when no remote's URL parses,
 /// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
 /// remotes in score order and would otherwise never reach it.
+/// Records `slug` on `host` for this checkout: as the base repository of the remote whose URL is
+/// it on that host, or else as `host/owner/name`, which names the host outright.
+fn record_on(
+    rt: &Runtime,
+    candidates: &[Candidate],
+    host: &gitea_core::config::HostKey,
+    slug: &RepoSlug,
+) -> Result<()> {
+    if host == rt.host() && candidates.iter().any(|c| c.slug.as_ref() == Some(slug)) {
+        return record(rt, candidates, slug);
+    }
+    let Some(remote) = candidates.first() else {
+        return Err(usage(format!(
+            "this checkout has no Git remotes. Add one or pass -R {host}/{slug} with each command."
+        )));
+    };
+    rt.git().config_set_local(&resolved_key(&remote.remote), &format!("{host}/{slug}"))?;
+    support::note(rt.term(), &format!("{host}/{slug} saved for remote {}", remote.remote));
+    Ok(())
+}
+
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
     let git = rt.git();
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {

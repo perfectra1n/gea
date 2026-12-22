@@ -673,6 +673,43 @@ impl Runtime {
         Ok(self.repo.get_or_init(|| ctx))
     }
 
+    /// Refuses a request about a repository on this runtime's host when that host is only a
+    /// guess: nothing named it (`--host`, the environment), and the checkout's remote may be on
+    /// either of two saved instances ([`ErrorKind::RemoteOnSeveralHosts`]), of which this is only
+    /// the active one. For the commands that take a path (`api`, `raw`, `web`) and so name a
+    /// repository without resolving one.
+    pub fn refuse_a_guessed_host(&self, globals: &GlobalOpts) -> Result<()> {
+        if matches!(self.source, HostSource::Flag | HostSource::Env(_)) {
+            return Ok(());
+        }
+        match self.repo(globals) {
+            Err(e) if matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// This runtime's host, for a repository given with `named` as its host (or none): refused,
+    /// for a repository named without one, where the host is only a guess
+    /// ([`Runtime::refuse_a_guessed_host`]). A named host is checked against this one where
+    /// the repository is completed.
+    pub fn certain_host(&self, globals: &GlobalOpts, named: Option<&str>) -> Result<&HostKey> {
+        if named.is_none() {
+            self.refuse_a_guessed_host(globals)?;
+        }
+        Ok(&self.host)
+    }
+
+    /// The saved host `named` is, as `hosts.toml` has it.
+    pub fn saved_host(&self, named: &str) -> Result<HostKey> {
+        self.hosts.lookup(named)
+    }
+
+    /// Whether this runtime's host was named for the command (`--host`, the environment),
+    /// rather than found.
+    pub fn host_named(&self) -> bool {
+        matches!(self.source, HostSource::Flag | HostSource::Env(_))
+    }
+
     /// One `--debug` line. Deliberately never prints headers or request bodies: the
     /// `Authorization`, `Sudo`, and `X-GITEA-OTP` headers are assembled inside the client,
     /// and a trace that cannot see them cannot leak them. URLs go through
@@ -1494,6 +1531,17 @@ pub mod testing {
         static CREDENTIAL: RefCell<Option<CredentialState>> = const { RefCell::new(None) };
         static WARNINGS: RefCell<Vec<Error>> = const { RefCell::new(Vec::new()) };
         static RETRY: RefCell<Option<RetryPolicy>> = const { RefCell::new(None) };
+        static TIED: RefCell<bool> = const { RefCell::new(false) };
+    }
+
+    /// The second instance [`tie`] saves on [`BASE`]'s hostname.
+    pub const TIED_TO: &str = "https://forge.test:8443";
+
+    /// Have every runtime on this thread, until [`clear`], save a second instance on
+    /// [`BASE`]'s hostname ([`TIED_TO`]): a checkout whose SSH remote is `git@forge.test:…` is
+    /// then on either.
+    pub fn tie() {
+        TIED.with(|t| *t.borrow_mut() = true);
     }
 
     /// How many seam runtimes have been built with `transport`, on any thread: for a test that a
@@ -1550,6 +1598,7 @@ pub mod testing {
         CREDENTIAL.with(|c| *c.borrow_mut() = None);
         WARNINGS.with(|w| w.borrow_mut().clear());
         RETRY.with(|r| *r.borrow_mut() = None);
+        TIED.with(|t| *t.borrow_mut() = false);
     }
 
     /// Draw for `term` rather than a pipe in every runtime this thread builds, until [`clear`]:
@@ -1634,6 +1683,10 @@ pub mod testing {
         hosts.set_active(&host)?;
         // The login a seam runtime acts as, with no token on file: nothing here reads one.
         hosts.add_login(&host, "tester", None, Vec::new(), None)?;
+        if TIED.with(|t| *t.borrow()) {
+            let other = hosts.add_host(TIED_TO)?.name.clone();
+            hosts.add_login(&other, "tester", None, Vec::new(), None)?;
+        }
         let mut config = Config::empty_at(nowhere);
         for (key, value) in SETTINGS.with(|c| c.borrow().clone()) {
             config.set(None, key, &value)?;

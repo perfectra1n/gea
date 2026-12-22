@@ -249,6 +249,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::Repos(_) | Cmd::Users(_) | Cmd::Topics(_) | Cmd::Code(_) => {}
     }
     support::in_runtime(globals, emit, async |rt, emit| {
+        // A typed `-R` narrows the search as typed (see `Where`): with no host in it, its host is
+        // this runtime's, which must be no guess.
+        if let Some(r) = &globals.repo {
+            rt.certain_host(globals, r.host.as_deref())?;
+        }
         let api = support::api(rt);
         match &args.command {
             Cmd::Repos(a) => repos(emit, globals, &api, a).await,

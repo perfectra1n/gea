@@ -24,6 +24,7 @@ use super::protocol::{ProtocolArgs, remote_url};
 
 use crate::args::{DefaultOwner, RepoArg};
 use crate::cmd::support;
+use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::defang_line;
 use crate::runtime::Runtime;
@@ -66,9 +67,12 @@ pub struct Args {
     pub git_args: Vec<OsString>,
 }
 
-pub async fn run(rt: &Runtime, args: &Args) -> Result<()> {
+pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> {
     let api = support::api(rt);
-    let slug = args.repo.complete(rt.host(), &api, DefaultOwner::Me).await?;
+    let slug = args
+        .repo
+        .complete(rt.certain_host(globals, args.repo.host())?, &api, DefaultOwner::Me)
+        .await?;
     let repo = api.repo().get(&slug.owner, &slug.name).await?;
     clone(rt, args, &slug, &repo)
 }

@@ -1,0 +1,104 @@
+//! No command guesses which instance a repository is on.
+//!
+//! In a checkout whose SSH remote is on a hostname two saved instances share, the active one is
+//! only one of them, and a repository looked up there may be somebody else's. Every command that
+//! names a repository, taken from the checkout or given with `-R` and no host, has to stop
+//! before it asks anything about it.
+
+use std::sync::Arc;
+
+use gitea_core::context::git::FakeGit;
+use gitea_core::error::ErrorKind;
+
+use super::{all_cases, transport};
+use crate::cmd::support::testing::run_argv;
+use crate::runtime::testing as seam;
+
+/// A checkout that is on either instance.
+fn tied() -> FakeGit {
+    FakeGit::repo().with_branch("feature").with_remote("origin", "git@forge.test:o/r.git")
+}
+
+/// Command lines that name a repository through a path, or a typed `-R` read as it is, rather
+/// than resolving one.
+const PATHS: &[&[&str]] = &[
+    &["api", "-X", "DELETE", "/api/v1/repos/o/r"],
+    &["api", "repos/o/r/new-in-a-later-gitea"],
+    &["api", "-X", "PUT", "user/starred/o/r"],
+    &["api", "-X", "PUT", "teams/3/repos/o/r"],
+    &["api", "repos/{owner}/{repo}/issues"],
+    // Reads that take a typed `-R` as it is, rather than resolving it.
+    &["search", "issues", "bug", "-R", "o/r"],
+    &["notification", "list", "-R", "o/r"],
+];
+
+/// Whether `call` (`METHOD /path`) is about one repository.
+fn names_a_repository(call: &str) -> bool {
+    let (_, path) = call.split_once(' ').expect("METHOD PATH");
+    match path.strip_prefix("/api/v1") {
+        Some(path) => crate::api::names_repository(path),
+        None => path.starts_with("/o/r"),
+    }
+}
+
+/// What `argv` asked for in a tied checkout, and how it ended: as a dry run, which asks what it
+/// would read and withholds every write, so nothing here writes.
+fn asked(argv: &[&str], reads: &[(&str, &str)]) -> (Vec<String>, gitea_core::Result<()>) {
+    seam::tie();
+    let fake = Arc::new(transport(reads));
+    let argv = [argv, &["--dry-run"]].concat();
+    let result = run_argv(&argv, fake.clone(), tied);
+    let calls = fake.calls().into_iter().map(|c| format!("{} {}", c.method, c.path)).collect();
+    (calls, result)
+}
+
+/// Bug this prevents: a command that reaches the active instance with a repository it took
+/// from the checkout, or was given with `-R` and no host, without asking whether that is where
+/// the repository is: `repo delete o/r` deleted the other instance's namesake.
+#[test]
+fn no_command_asks_a_guessed_instance_for_a_repository() {
+    let mut wrong = Vec::new();
+    for case in all_cases() {
+        let said = case.argv.join(" ");
+        let (calls, _) = asked(case.argv, case.reads);
+        if calls.iter().any(|c| names_a_repository(c)) {
+            wrong.push(format!("{said}: {calls:?}"));
+        }
+        // The same with `-R` naming the repository without its host.
+        if !case.argv.contains(&"-R") {
+            let argv = [case.argv, &["-R", "o/r"]].concat();
+            if crate::cli::Parsed::from_argv(
+                &std::iter::once("gea")
+                    .chain(argv.iter().copied())
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+            .is_ok()
+            {
+                let (calls, _) = asked(&argv, case.reads);
+                if calls.iter().any(|c| names_a_repository(c)) {
+                    wrong.push(format!("{said} -R o/r: {calls:?}"));
+                }
+            }
+        }
+    }
+    for argv in PATHS {
+        let (calls, result) = asked(argv, &[]);
+        let refused =
+            result.is_err_and(|e| matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }));
+        if !refused || !calls.is_empty() {
+            wrong.push(format!("{}: not refused, {calls:?}", argv.join(" ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What no repository is about goes to the active instance, as it does anywhere.
+#[test]
+fn what_names_no_repository_still_goes_to_the_active_instance() {
+    for argv in [&["api", "user"][..], &["api", "repos/search"]] {
+        let (calls, result) = asked(argv, &[]);
+        result.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert!(!calls.is_empty(), "{argv:?}");
+    }
+}

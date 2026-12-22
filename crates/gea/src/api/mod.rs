@@ -450,8 +450,51 @@ async fn endpoint_path(
         Some((path, qs)) => (path, split_query(qs)?),
         None => (trimmed, Vec::new()),
     };
-    let path = as_sent(path)?;
-    Ok((strip_api_prefix(&path), query))
+    let path = strip_api_prefix(&as_sent(path)?);
+    // A repository's route on a host that is only a guess goes nowhere.
+    if names_repository(&path) {
+        rt.refuse_a_guessed_host(globals)?;
+    }
+    Ok((path, query))
+}
+
+/// Whether `path`, an API path (`/repos/o/r/issues`, `/user/starred/o/r`), is about one
+/// repository: the operation it is, matched as Gitea routes it (a literal word where the
+/// operation has one, any segment for a parameter, the most literal operation winning), has a
+/// `{repo}` parameter. A path under `/repos/OWNER/NAME` that matches no operation (a route newer
+/// than this build) is taken for one as well.
+pub(crate) fn names_repository(path: &str) -> bool {
+    let segments: Vec<&str> = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let best = gitea_client::meta::OPS
+        .iter()
+        .filter_map(|op| {
+            let template: Vec<&str> = op.path.split('/').filter(|s| !s.is_empty()).collect();
+            if template.len() != segments.len() {
+                return None;
+            }
+            let mut literal = 0;
+            for (t, s) in template.iter().zip(&segments) {
+                if t.starts_with('{') {
+                    continue;
+                }
+                if !t.eq_ignore_ascii_case(s) {
+                    return None;
+                }
+                literal += 1;
+            }
+            Some((literal, op.path))
+        })
+        .max_by_key(|(literal, _)| *literal);
+    match best {
+        Some((_, template)) => template.contains("{repo}"),
+        None => segments.first() == Some(&"repos") && segments.len() >= 3,
+    }
 }
 
 /// `endpoint` with every `\` in its path (in front of any `?`) read as the `/` a URL parser reads

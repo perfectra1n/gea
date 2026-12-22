@@ -173,6 +173,10 @@ async fn execute(
     let method = method(args)?;
     let body = body_for(args, &parsed, &method)?;
     let path = substitute(&raw_path, rt, globals)?;
+    // A page of a repository or its owner, on a host that is only a guess, is asked nowhere.
+    if names_an_owner(&path) {
+        rt.refuse_a_guessed_host(globals)?;
+    }
     // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
     // not compile — so a usage error never follows a write that already happened.
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
@@ -573,6 +577,43 @@ fn classify(
         Some(m) => format!("{} {path}: {m}", resp.status.as_u16()),
         None => format!("{} {path}", resp.status),
     }))
+}
+
+/// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`): every
+/// route but Gitea's own top-level ones (`user/…`, `explore/…`, `admin/…`), which no owner's
+/// name can take.
+fn names_an_owner(path: &str) -> bool {
+    const GITEA_S_OWN: &[&str] = &[
+        "",
+        "-",
+        "admin",
+        "api",
+        "assets",
+        "attachments",
+        "avatars",
+        "captcha",
+        "devtest",
+        "explore",
+        "favicon.ico",
+        "help",
+        "install",
+        "issues",
+        "login",
+        "manifest.json",
+        "metrics",
+        "milestones",
+        "notifications",
+        "org",
+        "pulls",
+        "repo",
+        "robots.txt",
+        "serviceworker.js",
+        "swagger.v1.json",
+        "user",
+        "healthz",
+    ];
+    let first = path.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
+    !GITEA_S_OWN.iter().any(|own| own.eq_ignore_ascii_case(first))
 }
 
 /// Whether `at`, a redirect's path from the origin's root, is a page of the owner and repository

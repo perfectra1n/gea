@@ -192,6 +192,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         Cmd::View(_) | Cmd::Read(_) | Cmd::Unread(_) | Cmd::Pin(_) | Cmd::Unpin(_) => {}
     }
     support::in_runtime(globals, emit, async |rt, emit| {
+        // A typed `-R` is read directly (see `threads`): with no host in it, its host is this
+        // runtime's, which must be no guess.
+        if let Some(r) = &globals.repo {
+            rt.certain_host(globals, r.host.as_deref())?;
+        }
         let api = support::api(rt);
         match &args.command {
             Cmd::List(a) => list::list(rt, emit, globals, &api, a).await,

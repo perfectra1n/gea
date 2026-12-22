@@ -99,6 +99,10 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;
+        // An operation on one repository, on a host that is only a guess, goes nowhere.
+        if op.path.contains("{repo}") {
+            rt.refuse_a_guessed_host(globals)?;
+        }
 
         // `bind` wants the repository up front, and only operations with a `ctx_fill` parameter
         // can use one. A resolution failure is swallowed on purpose: `bind`'s own message names
