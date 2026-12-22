@@ -2347,9 +2347,13 @@ mod tests {
     /// presigned URL's query, and placed at that host.
     #[tokio::test]
     async fn an_unreachable_redirect_target_is_named_as_that() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let dead = closed.local_addr().expect("addr").port();
-        drop(closed);
+        // Bound and never listened on, and held for the whole test: every connection is refused,
+        // and no other process can take the port meanwhile. (Bound and dropped, it was free for
+        // anything to take, and on CI something did.)
+        let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("a socket");
+        held.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).expect("bind");
+        let dead = held.local_addr().expect("addr").as_socket().expect("an IP address").port();
         let location: &'static str =
             Box::leak(format!("http://localhost:{dead}/bucket/a?X-Amz-Signature=s3cret").into());
         let (port, _seen) = recording_server(302, location);

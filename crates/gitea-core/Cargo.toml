@@ -47,3 +47,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "test-util", "net", "io-util"] }
 # The hermetic TLS tests' server only (tests/tls.rs); already in the tree through reqwest.
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# A port held bound and never listened on, which refuses every connection while the test holds it
+# (no free-port-then-close race); already in the tree through tokio and hyper-util.
+socket2 = "0.6"

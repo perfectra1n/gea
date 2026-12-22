@@ -64,3 +64,5 @@ tokio = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
+# A port held bound and never listened on, for a server that must refuse; already in the tree.
+socket2 = "0.6"
