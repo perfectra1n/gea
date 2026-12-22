@@ -142,8 +142,10 @@ async fn tidy(
                         blocked.said(),
                         blocked.them()
                     ),
-                    // Said, and the command's answer once the rest is cleaned up.
+                    // Warned at once, so no later failure can drop it, and the command's answer
+                    // once the rest is cleaned up.
                     FastForward::Conflicts(said) => {
+                        support::warn(&conflicts_warning(base, &said));
                         conflicts = Some(said);
                         format!("switched to {base}, but its fast-forward left conflicts")
                     }
@@ -189,6 +191,13 @@ async fn tidy(
         Some(said) => Err(usage(said)),
         None => Ok(()),
     }
+}
+
+/// The warning for the base's fast-forward that left the uncommitted changes in conflict, said as
+/// soon as it is found: `said` names the files, where the changes are kept, and how to have them
+/// back.
+fn conflicts_warning(base: &str, said: &str) -> String {
+    defang_line(&format!("warning: switched to {base}, but {said}"))
 }
 
 /// The error for a head branch on the server that has to stay, which `pr clean` exits with;
@@ -775,6 +784,13 @@ mod tests {
         match cleanup::fast_forward(&clashed, "main", "origin") {
             cleanup::FastForward::Conflicts(said) => {
                 assert!(said.contains("now conflicts in f.txt"), "{said}");
+                // Bug this prevents: the conflicts said only by the error at the very end, which
+                // a later failure (the server's branch, a fork remote) replaced. A warning says
+                // them at once: the files, where the changes are, and how to have them back.
+                let warned = conflicts_warning("main", &said);
+                assert!(warned.starts_with("warning: switched to main, but"), "{warned}");
+                assert!(warned.contains("f.txt") && warned.contains("git stash list"), "{warned}");
+                assert!(warned.contains("git stash pop"), "{warned}");
             }
             other => panic!("{other:?}"),
         }
