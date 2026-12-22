@@ -513,8 +513,9 @@ async fn spelled(
         }
         // raw on purpose: the name the user typed, quoted
         [] => Err(usage(format!(
-            "Gitea did not recognise {noun} {name:?}: it ignores a name it does not know, and \
-             would have listed issues without it"
+            "Gitea did not recognise {noun} {name:?}; a spelling in another case may exist, \
+             which the first {PROBE} results did not carry. Gitea ignores a name it does not \
+             know, and would have listed issues without it"
         ))),
         several => {
             let listed: Vec<String> = several.iter().map(|v| format!("{v:?}")).collect();
@@ -1390,7 +1391,11 @@ mod tests {
             // Instance-wide, a search that was not filtered cannot tell a name no repository
             // has from one Gitea did not take: it says what it knows.
             if argv[2] != "-R" && argv[0] == "search" {
-                assert!(e.to_string().contains("Gitea did not recognise"), "{argv:?}: {e}");
+                let said = e.to_string();
+                assert!(said.contains("Gitea did not recognise"), "{argv:?}: {e}");
+                // Bug this prevents: a search that was not filtered taken as proof there is no
+                // such name, where only a spelling in another case may be there.
+                assert!(said.contains("a spelling in another case may exist"), "{argv:?}: {e}");
             }
         }
         // Instance-wide Gitea matches a name exactly on PostgreSQL and SQLite: another case is
