@@ -406,7 +406,10 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
     let setup =
         || Fix::gea(render::command_with("auth setup-git", &[], Some(entry.name.as_str()), None));
     // Every helper git runs for the instance, gea's among them wherever it stands.
-    let helpers = crate::cmd::auth::setup_git::helpers_for(git, &entry.url);
+    let helpers = match crate::cmd::auth::setup_git::helpers_for(git, &entry.url) {
+        Ok(helpers) => helpers,
+        Err(e) => return Check::from_error(CheckName::Git, Some(&version), &e),
+    };
     if helpers.is_empty() {
         return Check::warning(
             CheckName::Git,

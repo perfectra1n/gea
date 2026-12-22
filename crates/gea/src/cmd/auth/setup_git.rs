@@ -431,6 +431,7 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
         }
         // gea among the helpers git runs for the instance, in the file it is set in.
         let Some(scope) = helpers_for(git, &entry.url)
+            .unwrap_or_default()
             .into_iter()
             .find(|(_, value)| gea_helper_path(value).is_some())
             .map(|(scope, _)| scope)
@@ -453,14 +454,36 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
 /// (`global`, `local`, …): the unscoped ones and those whose URL pattern `url` falls under, in
 /// the order git reads them, an empty value clearing those read before it, as git clears them.
 /// `git config --get-urlmatch` gives only one, which may be another tool's when gea's is set too.
-pub(crate) fn helpers_for(git: &dyn GitCtx, url: &str) -> Vec<(String, String)> {
-    let Ok(out) =
-        git.try_run(&["config", "--show-scope", "--get-regexp", r"^credential\..*helper$"])
-    else {
-        return Vec::new();
+///
+/// A git older than 2.26 has no `--show-scope`: the helpers are then read without it, and each
+/// one's scope is `unknown`, which nothing writes to. A failure of git itself is the `Err`, so
+/// it is not taken for "no helper".
+///
+/// A pattern applies when it is `url` or a path prefix of it at a `/`, its scheme and host alike
+/// in any case. git also matches a pattern with a `*` in its host and one naming a user; those
+/// are not read here, and an instance set up only through one is not seen as gea's.
+pub(crate) fn helpers_for(
+    git: &dyn GitCtx,
+    url: &str,
+) -> gitea_core::Result<Vec<(String, String)>> {
+    const KEYS: &str = r"^credential\..*helper$";
+    let scoped = git.try_run(&["config", "--show-scope", "--get-regexp", KEYS])?;
+    // `--get-regexp` exits 1 when nothing matches; anything else that is not success is git
+    // refusing the option (exit 129), read again without it.
+    let (out, scoped) = if scoped.ok || (scoped.code == Some(1) && scoped.stderr.trim().is_empty())
+    {
+        (scoped, true)
+    } else {
+        (git.try_run(&["config", "--get-regexp", KEYS])?, false)
     };
     if !out.ok {
-        return Vec::new();
+        if out.code == Some(1) && out.stderr.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(support::usage(format!(
+            "git could not list its credential helpers: {}",
+            out.stderr.trim()
+        )));
     }
     let url = url.trim_end_matches('/');
     let applies = |pattern: &str| {
@@ -472,8 +495,11 @@ pub(crate) fn helpers_for(git: &dyn GitCtx, url: &str) -> Vec<(String, String)> 
     };
     let mut helpers = Vec::new();
     for line in out.stdout.lines() {
-        // `scope<TAB>key value`.
-        let Some((scope, rest)) = line.split_once('\t') else { continue };
+        // `[scope<TAB>]key value`.
+        let (scope, rest) = match line.split_once('\t') {
+            Some((scope, rest)) if scoped => (scope, rest),
+            _ => ("unknown", line),
+        };
         let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
         let Some(pattern) = key
             .strip_prefix("credential.")
@@ -490,7 +516,7 @@ pub(crate) fn helpers_for(git: &dyn GitCtx, url: &str) -> Vec<(String, String)> 
             helpers.push((scope.to_owned(), value.trim().to_owned()));
         }
     }
-    helpers
+    Ok(helpers)
 }
 
 /// Has git send the path for every address [`paths_missing`] names, in the configuration file

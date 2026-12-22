@@ -966,3 +966,60 @@ fn a_missing_path_is_reported_for_what_shares_an_address_and_fixed_there() {
     let said = said_about_paths(&both, "127.0.0.1:9", &set, &["doctor"]);
     assert!(said.contains(&format!("gea auth setup-git --host {base}/sub")), "{said}");
 }
+
+/// Bug this prevents: on a git older than 2.26, which has no `config --show-scope`, gea's
+/// helper read as absent: `doctor` said no helper was set, and a missing `useHttpPath` went
+/// unreported. The helpers are read without the option then.
+#[cfg(unix)]
+#[test]
+fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
+    use std::os::unix::fs::PermissionsExt;
+    let real = String::from_utf8(
+        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    let stub = tmp();
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = --show-scope ]; then \
+         echo \"error: unknown option \\`show-scope'\" >&2; exit 129; fi; done\nexec {} \"$@\"\n",
+        real.trim()
+    );
+    let git = stub.path().join("git");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+
+    let gea = env!("CARGO_BIN_EXE_gea");
+    let helper = format!("!{gea} auth git-credential");
+    let base = "http://127.0.0.1:9";
+    let entries = [
+        host_entry("127.0.0.1:9", base, "root-token"),
+        host_entry("127.0.0.1:9/sub", &format!("{base}/sub"), "sub-token"),
+    ];
+    let dir = tmp();
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &entries);
+    let gitconfig = dir.path().join("gitconfig");
+    let ok = std::process::Command::new(real.trim())
+        .args(["config", "--file"])
+        .arg(&gitconfig)
+        .args(["credential.helper", &helper])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let run = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .env("PATH", &path)
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .expect("runs");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let said = run(&["auth", "status"]);
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
+    let said = run(&["doctor"]);
+    assert!(!said.contains("no credential helper is set"), "{said}");
+}
