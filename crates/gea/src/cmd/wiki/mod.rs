@@ -515,14 +515,17 @@ async fn revisions(
     // The route ignores `limit` and serves the history in pages of its own size (Gitea's
     // `[git] COMMITS_RANGE_SIZE`), so a page shorter than any size asked for says nothing about
     // whether it was the last. The walk ends on an empty page, once the history's `count`
-    // commits were read, or when the window is full; never on a short page.
+    // commits were read, or when the window is full; never on a short page. A history that
+    // never ends (a server that ignores `page`) stops at the paginator's page ceiling, with its
+    // error: what was read is not printed as if it were all.
+    let max_pages = gitea_core::http::paginate::MAX_PAGES;
     let window = support::Window::new(None, globals);
     let reach = window.reach();
     let start = args.page_number.max(1);
     let mut count = None;
     let mut commits: Vec<gitea_model::WikiCommit> = Vec::new();
-    support::envelope(
-        None,
+    let walked = support::envelope(
+        Some(i32::try_from(max_pages).unwrap_or(i32::MAX)),
         async |page| {
             let query = gitea_client::query::RepoGetWikiPageRevisionsQuery::default()
                 .with_page(start.saturating_add(page - 1));
@@ -543,6 +546,12 @@ async fn revisions(
         },
     )
     .await?;
+    if walked == support::Walked::Capped {
+        return Err(Error::new(gitea_core::ErrorKind::PaginationDidNotTerminate {
+            pages: max_pages,
+            items: commits.len(),
+        }));
+    }
     window.apply_vec(&mut commits);
 
     // The wiki's own `count`, so this is one of the few tables that can honestly say "N of M"
@@ -867,6 +876,30 @@ mod tests {
         assert_eq!(revisions_listed(&base, &fake), 30, "the default limit still applies");
         // `--page-number` still starts where it says: the third page holds the last 20.
         assert_eq!(revisions_listed(&with(&["--page-number", "3", "--paginate"]), &fake), 20);
+    }
+
+    /// Bug this prevents: a wiki history that never ends (a server that ignores `page` and
+    /// reports a count it never reaches) walked for ever. The walk stops at the paginator's
+    /// page ceiling and says so with the paginator's error, rather than printing what it read
+    /// as if it were all.
+    #[test]
+    fn a_history_that_never_ends_stops_at_the_page_ceiling_and_says_so() {
+        let fake = crate::cmd::support::testing::on_fn(
+            crate::cmd::support::testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/wiki/revisions/Home",
+            |_| Canned::json(200, r#"{"commits":[{"sha":"01"}],"count":999999999}"#),
+        );
+        let fake = Arc::new(fake);
+        let (result, _) = crate::cmd::support::testing::run_captured(
+            &["wiki", "revisions", "Home", "--paginate", "--json", "sha"],
+            Arc::clone(&fake),
+            crate::cmd::support::testing::checkout,
+        );
+        let err = result.expect_err("a walk that never ends is an error");
+        assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
+        let pages = gitea_core::http::paginate::MAX_PAGES;
+        assert_eq!(fake.call_count(), usize::try_from(pages).unwrap());
     }
 
     #[test]
