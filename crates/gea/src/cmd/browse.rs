@@ -211,7 +211,7 @@ impl FromStr for Target {
         }
         // An address is already a page: read as a path in the repository, it would be printed
         // inside another one, password and all. Named masked.
-        if gitea_core::types::written_as_url(s) {
+        if gitea_core::types::written_as_address(s) {
             return Err(Refusal::new(format!(
                 "{} is an address, not a page of this repository; open it as it is, or name a \
                  number, a commit id or a path",
@@ -225,7 +225,7 @@ impl FromStr for Target {
         // hold `:` and `@` otherwise (`docs/a:b@c/d.md`).
         if !s.starts_with('/')
             && !s.starts_with("./")
-            && (gitea_core::types::carries_credentials(s)
+            && (gitea_core::types::carries_credentials(gitea_core::types::unwrapped(s))
                 || gitea_core::types::credentials_before_a_path(s))
         {
             return Err(Refusal::new(format!(

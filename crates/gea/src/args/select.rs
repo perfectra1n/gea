@@ -64,7 +64,8 @@ impl FromStr for PrSelector {
         let typed = gitea_core::types::echoed(s);
         let named = if let Some(url) = Self::parse_url(s) {
             PrRef::Url(url)
-        } else if gitea_core::types::written_as_url(s) || gitea_core::types::carries_credentials(s)
+        } else if gitea_core::types::written_as_address(s)
+            || gitea_core::types::surely_carries_credentials(gitea_core::types::unwrapped(s))
         {
             return Err(super::Refusal::new(format!(
                 "{typed} is not a pull request: an address names one only as \
@@ -137,6 +138,14 @@ mod tests {
     /// no scheme, which a branch name may well be.
     #[test]
     fn a_selector_is_echoed_masked() {
+        // A one-word host before OWNER/NAME may be a fork's branch: looked up as typed, echoed
+        // masked.
+        let sel = "alice:deps@scope/pkg/v2".parse::<PrSelector>().unwrap();
+        assert_eq!(sel.named(), &PrRef::Branch("alice:deps@scope/pkg/v2".to_owned()));
+        assert!(!sel.as_str().contains("alice:deps@"), "{}", sel.as_str());
+        // A URL in punctuation is refused, never looked up with its password.
+        assert!("<https://ada:s3cret@forge.test/o/r>".parse::<PrSelector>().is_err());
+        assert!("ada:pw@localhost/o/r".parse::<PrSelector>().is_err());
         // A branch is echoed as typed, so a hint built from it pastes back; a URL's password
         // is masked.
         let sel = "alice:deps@v2/bump".parse::<PrSelector>().unwrap();

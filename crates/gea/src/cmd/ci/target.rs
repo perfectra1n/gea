@@ -104,7 +104,7 @@ impl FromStr for Target {
         // them: a number that is none, or an address naming no pull request, is refused there.
         // A pull request's path without its host (`/o/r/pulls/42`) too, as `gea pr` takes it.
         // A URL that is no pull request's (a commit's, a run's) is none of the forms gea ci takes.
-        if gitea_core::types::written_as_url(s) && PrSelector::parse_url(s).is_none() {
+        if gitea_core::types::written_as_address(s) && PrSelector::parse_url(s).is_none() {
             return Err(Refusal::new(format!(
                 "{} is not a target gea ci takes: pass a pull request (its number or URL), a \
                  branch, or a commit SHA",
@@ -121,7 +121,7 @@ impl FromStr for Target {
         }
         // Surely an address with a password in it: refused, as browse and workflow arguments
         // refuse it, and named masked.
-        if gitea_core::types::carries_credentials(s) {
+        if gitea_core::types::surely_carries_credentials(gitea_core::types::unwrapped(s)) {
             return Err(Refusal::new(format!(
                 "{} is an address with a password in it, not a pull request, a branch or a \
                  commit",
@@ -436,6 +436,14 @@ mod tests {
             assert!(!e.contains("s3cret"), "{e}");
         }
         assert!(matches!("alice:deps@v2/bump".parse::<Target>(), Ok(Target::Branch(_))));
+        // A one-word host before OWNER/NAME may be a fork's branch: looked up as typed.
+        assert_eq!(
+            "alice:deps@scope/pkg/v2".parse::<Target>().ok(),
+            Some(Target::Branch("alice:deps@scope/pkg/v2".into()))
+        );
+        // A URL in punctuation is refused, never sent with its password.
+        let e = "<https://ada:s3cret@forge.test/o/r>".parse::<Target>().unwrap_err().to_string();
+        assert!(!e.contains("s3cret"), "{e}");
         // Bare digits too long for a number are left to the commit and branch lookups.
         assert!(matches!(
             "20261222093000123456".parse::<Target>(),

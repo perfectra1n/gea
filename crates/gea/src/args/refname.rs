@@ -67,7 +67,7 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// (`alice:deps@v2/bump`, `alice:update@package.json`) is taken as written, and shown as typed
 /// ([`gitea_core::types::echoed`]).
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
-    if gitea_core::types::written_as_url(raw) {
+    if gitea_core::types::written_as_address(raw) {
         return Err(Refusal::new(format!(
             "{} is an address, not a branch; --head takes BRANCH, OWNER:BRANCH or \
              OWNER/REPO:BRANCH",

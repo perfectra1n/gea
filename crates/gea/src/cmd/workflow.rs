@@ -1109,7 +1109,7 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 /// that looks like an address is compared with the repository's names first, in
 /// [`resolve_file`], and refused there only when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    if gitea_core::types::written_as_url(raw)
+    if gitea_core::types::written_as_address(raw)
         || (looks_like_file(raw) && gitea_core::types::carries_credentials(raw))
     {
         return Err(address_refused(raw));
@@ -1120,7 +1120,9 @@ pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args
 /// A workflow *file* as `gea ci -W` takes it, matched against runs here and never compared
 /// with names: a URL, or anything that surely holds a password, is refused outright.
 pub(crate) fn workflow_file_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    if gitea_core::types::written_as_url(raw) || gitea_core::types::carries_credentials(raw) {
+    if gitea_core::types::written_as_address(raw)
+        || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(raw))
+    {
         return Err(address_refused(raw));
     }
     Ok(raw.to_owned())
