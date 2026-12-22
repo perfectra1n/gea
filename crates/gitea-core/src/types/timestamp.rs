@@ -17,12 +17,44 @@ use jiff::Timestamp as JiffTimestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// An instant in time, serialized as RFC 3339.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Timestamp(JiffTimestamp);
+///
+/// It remembers the UTC offset it was written in, when it was read from text: Gitea writes a
+/// time in its own zone, and that offset is the only way to know the server's calendar day of a
+/// due date, which it keeps at 23:59:59 of that day there ([`Timestamp::written_offset`]). Two
+/// timestamps are equal, ordered and hashed by their instant alone, whatever offset each was
+/// written in, and a timestamp is serialized in UTC as before.
+#[derive(Debug, Clone, Copy)]
+pub struct Timestamp(JiffTimestamp, Option<jiff::tz::Offset>);
+
+impl PartialEq for Timestamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Timestamp {}
+
+impl PartialOrd for Timestamp {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Timestamp {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for Timestamp {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl Timestamp {
     pub const fn from_jiff(t: JiffTimestamp) -> Self {
-        Self(t)
+        Self(t, None)
     }
 
     pub const fn as_jiff(self) -> JiffTimestamp {
@@ -30,7 +62,29 @@ impl Timestamp {
     }
 
     pub fn now() -> Self {
-        Self(JiffTimestamp::now())
+        Self(JiffTimestamp::now(), None)
+    }
+
+    /// The UTC offset the text this was read from was written in (`+09:00`, `Z` for UTC), or
+    /// `None` for one made in memory or read from text with no offset to tell.
+    pub const fn written_offset(self) -> Option<jiff::tz::Offset> {
+        self.1
+    }
+
+    /// Read RFC 3339 `text`, remembering its offset.
+    fn parse(text: &str) -> Result<Self, jiff::Error> {
+        let at = text.parse::<JiffTimestamp>()?;
+        // The date and time as written, before the offset, against the instant: their difference
+        // is the offset. `Z` and `+00:00` alike are UTC.
+        let offset = text
+            .get(..19)
+            .and_then(|local| local.parse::<jiff::civil::DateTime>().ok())
+            .and_then(|local| local.to_zoned(jiff::tz::TimeZone::UTC).ok())
+            .and_then(|local| {
+                let seconds = local.timestamp().as_second() - at.as_second();
+                i32::try_from(seconds).ok().and_then(|s| jiff::tz::Offset::from_seconds(s).ok())
+            });
+        Ok(Self(at, offset))
     }
 
     /// True for Go's zero time and the unix epoch, both of which Gitea uses to mean
@@ -51,7 +105,7 @@ impl Default for Timestamp {
     /// `Default` here, that one field would make its struct — and therefore the container-level
     /// `#[serde(default)]` the whole forward-compatibility story rests on — impossible to derive.
     fn default() -> Self {
-        Self(JiffTimestamp::UNIX_EPOCH)
+        Self(JiffTimestamp::UNIX_EPOCH, None)
     }
 }
 
@@ -63,7 +117,7 @@ impl fmt::Display for Timestamp {
 
 impl From<JiffTimestamp> for Timestamp {
     fn from(t: JiffTimestamp) -> Self {
-        Self(t)
+        Self(t, None)
     }
 }
 
@@ -76,7 +130,7 @@ impl Serialize for Timestamp {
 impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        s.parse::<JiffTimestamp>().map(Self).map_err(serde::de::Error::custom)
+        Self::parse(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -94,11 +148,8 @@ where
     if s.is_empty() {
         return Ok(None);
     }
-    match s.parse::<JiffTimestamp>() {
-        Ok(t) => {
-            let t = Timestamp(t);
-            Ok(if t.is_unset() { None } else { Some(t) })
-        }
+    match Timestamp::parse(s) {
+        Ok(t) => Ok(if t.is_unset() { None } else { Some(t) }),
         Err(_) => {
             crate::error::compat::note_unparsed("timestamp", s);
             Ok(None)
@@ -117,6 +168,18 @@ mod tests {
             t: Option<Timestamp>,
         }
         serde_json::from_str::<W>(json).unwrap().t
+    }
+
+    /// Gitea writes a time in its own zone; the offset is kept for the server's calendar day,
+    /// and two writings of one instant are still one timestamp.
+    #[test]
+    fn the_offset_written_is_kept_beside_the_instant() {
+        let west = de(r#"{"t":"2026-12-31T23:59:59-05:00"}"#).unwrap();
+        assert_eq!(west.written_offset(), Some(jiff::tz::offset(-5)));
+        let utc = de(r#"{"t":"2027-01-01T04:59:59Z"}"#).unwrap();
+        assert_eq!(utc.written_offset(), Some(jiff::tz::Offset::UTC));
+        assert_eq!(west, utc);
+        assert_eq!(serde_json::to_string(&west).unwrap(), r#""2027-01-01T04:59:59Z""#);
     }
 
     #[test]
