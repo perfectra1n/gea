@@ -657,7 +657,7 @@ impl Client {
                 headers.append(n, v);
             }
         }
-        Some(self.error_from(req, resp.status, &headers, &resp.body).await)
+        Some(self.error_from(req, resp.status, &headers, &resp.body, false).await)
     }
 
     /// A streamed body plus its media type, for `zip`, `octet-stream`, and `gzip` responses.
@@ -1102,7 +1102,11 @@ impl Client {
                 let location = headers.get(http::header::LOCATION).and_then(|v| v.to_str().ok());
                 self.hop_failure(req, &hop, status.as_u16(), Some(&bytes), location)
             }
-            None => self.error_from(req, status.as_u16(), &headers, &bytes).await,
+            None => {
+                // A URL given whole and not under the API root is a web route's.
+                let web = url.is_some_and(|u| !u.starts_with(self.inner.api_base.as_str()));
+                self.error_from(req, status.as_u16(), &headers, &bytes, web).await
+            }
         })
     }
 
@@ -1696,6 +1700,7 @@ impl Client {
         status: u16,
         headers: &HeaderMap,
         body: &[u8],
+        web: bool,
     ) -> Error {
         let path = self.wire_path(req);
         let mut cctx = ClassifyCtx {
@@ -1714,6 +1719,7 @@ impl Client {
             uploading: None,
             // The routes the client registered.
             routes: None,
+            web,
         }
         // The authoritative scope, when the caller had one: generated code passes the value
         // codegen derived, layer 2 passes `OpMeta::scope`. `with_op_scope` treats `None` and a
@@ -2834,6 +2840,20 @@ mod tests {
                 assert!(said.iter().any(|w| w.contains("proxy")), "{case}: {said:?}");
             }
         }
+    }
+
+    /// Bug this prevents: a missing release asset or attachment (a web route's 404, which
+    /// Gitea answers in plain text) reported as an unexpected answer rather than as missing.
+    #[tokio::test]
+    async fn a_web_routes_plain_404_is_a_missing_thing() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::text(404, "Not found.\n")));
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t)
+            .build()
+            .unwrap();
+        let e = c.web_bytes("https://git.example.org/o/r/releases/download/v1/a.zip").await;
+        let e = e.err().expect("not there");
+        assert!(e.is_not_found(), "{:?}", e.kind());
     }
 
     /// Bug this prevents: the `Date` of something before Gitea (a proxy's 502, a gateway's 429,

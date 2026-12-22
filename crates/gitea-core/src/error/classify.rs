@@ -177,6 +177,9 @@ pub struct ClassifyCtx {
     /// ([`register_routes`]). A test passes its own, so what it classifies never depends on
     /// what else in the process registered first.
     pub routes: Option<&'static RouteTable>,
+    /// The request went to a web route (a release asset, an attachment), not the API: Gitea
+    /// answers those in its web context's own words.
+    pub web: bool,
 }
 
 impl ClassifyCtx {
@@ -477,7 +480,10 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             path: path.clone(),
             instance: ctx.instance.clone(),
         },
-        404 if !sb.is_html && !is_giteas_own_404(&ctx.method, body, &path) => {
+        // The API's rule alone: Gitea's web routes answer a request that does not ask for HTML
+        // in plain text (`Not found.`, `notFoundInternal` in services/context/context_response.go;
+        // `Not Found` from `http.Error`).
+        404 if !ctx.web && !sb.is_html && !is_giteas_own_404(&ctx.method, body, &path) => {
             ErrorKind::UnexpectedStatus { status, body_excerpt: sb.raw.clone() }
         }
         404 => classify_404(&sb, &path, ctx),
@@ -1982,6 +1988,22 @@ mod tests {
             let c = ClassifyCtx { path: path.into(), ..ctx() };
             let kind = classify(404, &HeaderMap::new(), b"", &c);
             assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "{path}: {kind:?}");
+        }
+    }
+
+    /// Bug this prevents: a 404 of Gitea's web routes (a release asset, an attachment) taken
+    /// for something before Gitea. Its web context answers a request that does not ask for HTML
+    /// in plain text, `Not found.` (`notFoundInternal`, services/context/context_response.go),
+    /// so the API's rule for its own 404 is no rule for them.
+    #[test]
+    fn a_web_routes_404_in_plain_text_is_giteas() {
+        let plain = headers(&[("content-type", "text/plain; charset=utf-8")]);
+        let web = ClassifyCtx { web: true, ..ctx() };
+        for body in [&b"Not found.\n"[..], b"Not Found\n"] {
+            let kind = classify(404, &plain, body, &web);
+            assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "{body:?}: {kind:?}");
+            let kind = classify(404, &plain, body, &ctx());
+            assert!(matches!(kind, ErrorKind::UnexpectedStatus { .. }), "API {body:?}: {kind:?}");
         }
     }
 
