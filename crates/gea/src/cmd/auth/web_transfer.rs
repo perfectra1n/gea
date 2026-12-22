@@ -94,7 +94,11 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let mut setup = Setup::load()?;
     let (key, _) = resolve(&mut setup, globals)?;
     let url = setup.hosts.get(&key).map(|e| e.url.clone()).ok_or_else(|| {
-        Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })
+        Error::new(ErrorKind::UnknownHost {
+            given: key.to_string(),
+            login_as: key.to_string(),
+            known: setup.hosts.known(),
+        })
     })?;
 
     let raw = crate::cmd::support::interact::piped_stdin(

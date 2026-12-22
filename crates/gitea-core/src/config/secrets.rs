@@ -579,6 +579,7 @@ impl CredStore for FileStore {
                 if !hosts.set_web_session(host, login, Some(copy)) {
                     return Err(Error::new(ErrorKind::UnknownHost {
                         given: host.to_string(),
+                        login_as: host.to_string(),
                         known: Vec::new(),
                     }));
                 }
@@ -657,12 +658,29 @@ impl<'a> EnvStore<'a> {
     ///
     /// The answer is a yes or a no: the secret itself is never kept for it.
     pub fn serves(&self, host: &HostKey, hosts: &Hosts, slot: Slot) -> bool {
-        self.held_in(host, hosts, slot).is_some()
+        self.held_in(host, hosts.get(host), hosts, slot).is_some()
+    }
+
+    /// [`EnvStore::serves`] for `candidate`, an entry not saved yet: judged as the entry it would
+    /// be, its scheme included, so a token for `https://h` is never adopted for `http://h`.
+    pub fn serves_entry(
+        &self,
+        candidate: &super::hosts::HostEntry,
+        hosts: &Hosts,
+        slot: Slot,
+    ) -> bool {
+        self.held_in(&candidate.name, Some(candidate), hosts, slot).is_some()
     }
 
     /// The variable holding the environment's secret for `slot`, when [`EnvStore::serves`] says
-    /// it may go to `host`. The value read to find it is wiped at once.
-    fn held_in(&self, host: &HostKey, hosts: &Hosts, slot: Slot) -> Option<String> {
+    /// it may go to `host`, whose entry is `entry`. The value read to find it is wiped at once.
+    fn held_in(
+        &self,
+        host: &HostKey,
+        entry: Option<&super::hosts::HostEntry>,
+        hosts: &Hosts,
+        slot: Slot,
+    ) -> Option<String> {
         let found = slot_vars(slot).iter().find_map(|var| {
             self.env.lookup(var).map(|mut found| {
                 found.value.zeroize();
@@ -679,7 +697,6 @@ impl<'a> EnvStore<'a> {
             });
         // The host as a later run reads it: its whole address where its name alone would read
         // back with another scheme.
-        let entry = hosts.get(host);
         let spelled = entry.and_then(super::hosts::HostEntry::host_flag);
         let held = |problem: String| {
             self.warnings.borrow_mut().push(ErrorKind::Warning {
@@ -771,7 +788,7 @@ impl CredStore for EnvStore<'_> {
         slot: Slot,
         hosts: &Hosts,
     ) -> Result<Option<Token>> {
-        let Some(var) = self.held_in(host, hosts, slot) else { return Ok(None) };
+        let Some(var) = self.held_in(host, hosts.get(host), hosts, slot) else { return Ok(None) };
         // Named by the variable actually set, which an aliasing environment may answer from
         // another name: the 401 has to point at the variable the user exported.
         let Some(super::EnvValue { name, value: mut plain }) = self.env.lookup(&var) else {

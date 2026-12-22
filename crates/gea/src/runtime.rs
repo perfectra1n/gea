@@ -1037,10 +1037,10 @@ pub fn locate(
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<Selection> {
-    hosts.adopt_env_host(globals.host.as_deref(), env)?;
     // An explicit `--host`/`$GEA_HOST`/`$GITEA_HOST` outranks anything resolution could find,
     // so there is nothing to learn from `git` — and no reason to spend three subprocesses on a
-    // CI invocation that already named its host.
+    // CI invocation that already named its host. [`resolve_host`] adopts it, once, when the
+    // environment's token is for it; nothing else here names a host to adopt.
     if let Some(source) = named_explicitly(globals, env) {
         let host = resolve_host(globals.host.as_deref(), hosts, env)?;
         return Ok(Selection { host, source, repo: None });

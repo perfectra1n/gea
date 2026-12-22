@@ -1628,10 +1628,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "use the server address without /api/v1.",
             )),
 
-        UnknownHost { given, known } => a
+        UnknownHost { given, login_as, known } => a
             .fact("asked for", given)
             .fact("configured", if known.is_empty() { "(none)".to_owned() } else { known.join(", ") })
-            .todo(Line::step(1, format!("gea auth login --host {given}")).and_text("  (add it)"))
+            .todo(
+                Line::step(1, format!("gea auth login --host {}", crate::dry_run::shell_word(login_as)))
+                    .and_text("  (add it)"),
+            )
             .todo(Line::step(2, "gea auth status").and_text("  (list configured hosts)"))
             .todo(Line::note(
                 "git.example.org and www.git.example.org are separate hosts.",
@@ -3701,7 +3704,11 @@ mod tests {
                 cause: "407 Proxy Authentication Required".into(),
             },
             NoHostConfigured,
-            UnknownHost { given: "codeberg.org".into(), known: vec!["git.example.org".into()] },
+            UnknownHost {
+                given: "codeberg.org".into(),
+                login_as: "codeberg.org".into(),
+                known: vec!["git.example.org".into()],
+            },
             NotAuthenticated { host: "git.example.org".into() },
             UnknownLogin {
                 host: "git.example.org".into(),

@@ -1032,7 +1032,11 @@ pub enum ErrorKind {
     // ---------------------------------------------------------- config and auth
     NoHostConfigured,
     UnknownHost {
+        /// The host as typed, masked: for showing.
         given: String,
+        /// The same host as `gea auth login --host` must name it, without credentials: for the
+        /// remedy to paste.
+        login_as: String,
         known: Vec<String>,
     },
     NotAuthenticated {

@@ -1043,7 +1043,11 @@ impl Hosts {
     pub fn instance_unset(&mut self, key: &HostKey, k: InstanceKey) -> Result<Vec<InstanceKey>> {
         let known = self.known();
         let Some(entry) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         let settings = &mut entry.settings;
         let mut removed = Vec::new();
@@ -1111,7 +1115,11 @@ impl Hosts {
     ) -> Result<()> {
         let known = self.known();
         let Some(host) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         match host.login_mut(user) {
             Some(l) => {
@@ -1148,7 +1156,11 @@ impl Hosts {
     pub fn remove_login(&mut self, key: &HostKey, user: &str) -> Result<bool> {
         let known = self.known();
         let Some(host) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         let before = host.logins.len();
         host.logins.retain(|l| l.user != user);
@@ -1167,7 +1179,11 @@ impl Hosts {
     pub fn select_login(&mut self, key: &HostKey, user: &str) -> Result<()> {
         let known = self.known();
         let Some(host) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         if host.login(user).is_none() {
             let have: Vec<&str> = host.logins.iter().map(|l| l.user.as_str()).collect();
@@ -1282,7 +1298,7 @@ impl Hosts {
         // leaves this one "not configured", rather than adopted to be sent nothing.
         let typed = flag.is_some().then(|| key.clone());
         let store = super::secrets::EnvStore::new(env).typed_host(typed);
-        let served = store.serves(&key, self, super::secrets::Slot::Api);
+        let served = store.serves_entry(&entry, self, super::secrets::Slot::Api);
         // Said, not swallowed: the host is then "not configured", and this is why.
         self.warnings.extend(store.take_warnings());
         if !served {
@@ -1419,10 +1435,24 @@ impl Hosts {
     /// Refused as not configured, naming the host without any credentials typed into it: the
     /// message and its `auth login --host` remedy are printed, and pasted.
     fn unknown_host(&self, given: &str) -> Error {
-        // Masked the broad way: this is an echo of what was typed, not an address to paste.
-        let given = crate::http::redact::typed(given);
-        Error::new(ErrorKind::UnknownHost { given, known: self.known() })
+        // The echo of what was typed is masked the broad way; the command to paste names the
+        // host without its credentials, as a later run reads it.
+        let shown = crate::http::redact::typed(given);
+        let login_as = login_spelling(given).unwrap_or_else(|| shown.clone());
+        Error::new(ErrorKind::UnknownHost { given: shown, login_as, known: self.known() })
     }
+}
+
+/// How `gea auth login --host` must name the host `given` reads as, for a remedy to paste: without
+/// any credentials typed into it, and with its scheme where the name alone would read back with
+/// another one ([`HostEntry::host_flag`]). `None` when `given` reads as no host.
+pub fn login_spelling(given: &str) -> Option<String> {
+    let entry = HostEntry::from_input(given).ok()?;
+    let name = entry.name.without_credentials().unwrap_or_else(|| entry.name.clone());
+    Some(match entry.host_flag() {
+        Some(_) => format!("{}://{name}", entry.url.split_once("://")?.0),
+        None => name.to_string(),
+    })
 }
 
 /// [`Hosts::shown_as`], over `hosts`.
@@ -1758,7 +1788,7 @@ mod tests {
         let err =
             h.resolve_host(Some("git.exmaple.org"), &super::super::MapEnv::new()).unwrap_err();
         match &*err.kind {
-            ErrorKind::UnknownHost { given, known } => {
+            ErrorKind::UnknownHost { given, known, .. } => {
                 assert_eq!(given, "git.exmaple.org");
                 assert_eq!(known, &["codeberg.org".to_owned(), "git.example.org".to_owned()]);
             }

@@ -826,15 +826,22 @@ fn setup_git_local_keeps_other_helpers_and_still_clones() {
     let (ok, text) = git_try(&checkout, &git_env, &["fetch", "--quiet", "origin"]);
     assert!(ok, "git could not fetch with gea's helper after the kept one:\n{text}");
 
-    // `--all`: the live host and one that cannot be reached; both are configured, offline.
+    // `--all`: the live host and one that cannot be reached, each with a token the helper would
+    // give git, are both configured, offline. A third, whose login has no token stored, is
+    // skipped with a note: the helper would answer git for it with nothing.
     let hosts = cfg.read("hosts.toml");
     let unreachable = "\n[[hosts]]\nname = \"localhost:1\"\nurl = \"http://localhost:1\"\n\
-                       active_login = \"nobody\"\n\n[[hosts.logins]]\nuser = \"nobody\"\n";
+                       active_login = \"nobody\"\n\n[[hosts.logins]]\nuser = \"nobody\"\n\
+                       token = \"a-stored-token\"\n\
+                       \n[[hosts]]\nname = \"localhost:2\"\nurl = \"http://localhost:2\"\n\
+                       active_login = \"none\"\n\n[[hosts.logins]]\nuser = \"none\"\n";
     std::fs::write(cfg.dir.join("hosts.toml"), format!("{hosts}{unreachable}")).unwrap();
     let all = inst.gea_env(Path::new("."), &env, ["auth", "setup-git", "--all"]);
     all.assert_ok("gea auth setup-git --all");
+    assert!(all.stderr.contains("skipping localhost:2"), "{}", all.stderr);
     let gitconfig = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap_or_default();
     assert!(gitconfig.contains("http://localhost:1"), "{gitconfig}");
+    assert!(!gitconfig.contains("http://localhost:2"), "{gitconfig}");
     assert!(gitconfig.contains(inst.base_url.trim_end_matches('/')), "{gitconfig}");
 }
 

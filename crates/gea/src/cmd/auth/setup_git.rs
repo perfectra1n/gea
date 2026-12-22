@@ -161,6 +161,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let keys: Vec<HostKey> = if args.all {
         let mut keys = Vec::new();
         let mut skipped = 0usize;
+        let mut unanswered = 0usize;
         for h in setup.hosts.hosts().iter().filter(|h| !h.logins.is_empty()) {
             if active_login_signs(h) {
                 skipped += 1;
@@ -169,11 +170,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                      over HTTPS needs a token",
                     h.name
                 ));
+            } else if let Err(why) = refuse_unless_answered(globals, &setup, &h.name) {
+                unanswered += 1;
+                support::warn(&format!("note: skipping {}: {why}", h.name));
             } else {
                 keys.push(h.name.clone());
             }
         }
         match (keys.is_empty(), skipped) {
+            (true, _) if unanswered > 0 => {
+                return Err(support::usage(
+                    "the git credential helper would give git no token for any host gea has a \
+                     login for (see the notes above): nothing was configured",
+                ));
+            }
             (true, 0) => return Err(Error::new(ErrorKind::NoHostConfigured)),
             // Hosts there are, every one skipped: say so, with the ways out, rather than
             // send the user to log in to hosts they are logged in to.
@@ -190,26 +200,6 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         keys
     } else {
         let key = common::resolve_host(globals, &mut setup)?;
-        // An instance known only from the environment is configured only when the helper will
-        // answer git for it, by the helper's own rule.
-        if setup.hosts.get(&key).is_some_and(|e| e.origin == gitea_core::config::Origin::Env) {
-            let (answers, why) =
-                super::git_credential::answers_with_env_token(&setup.hosts, &key, common::env());
-            if !answers {
-                let why = why
-                    .first()
-                    .map(|k| format!(" ({})", gitea_core::error::render::headline(k)))
-                    .unwrap_or_default();
-                let host = setup.hosts.get(&key).and_then(HostEntry::host_flag);
-                let host = host.unwrap_or_else(|| key.to_string());
-                return Err(support::usage(format!(
-                    "{key} is not saved, and the git credential helper gives git a token from the \
-                     environment only for the instance the environment names{why}; name it for \
-                     the token, then run this again: export GEA_HOST={}",
-                    gitea_core::dry_run::shell_word(&host)
-                )));
-            }
-        }
         if setup.hosts.get(&key).is_some_and(active_login_signs) {
             return Err(support::usage(format!(
                 "the active login on {key} signs requests with an SSH key, and git over HTTPS \
@@ -222,6 +212,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 common::token_instead(Some(key.as_str()))
             )));
         }
+        refuse_unless_answered(globals, &setup, &key)?;
         vec![key]
     };
 
@@ -278,6 +269,35 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     }
     out.line(&format!("Helper: {helper}"))
+}
+
+/// Refuse to configure the helper for `key` when the helper would answer git for it with nothing,
+/// asking the helper's own lookup ([`super::git_credential::would_answer`]), so the two cannot
+/// drift: an instance known only from the environment whose token is not bound to it, or a saved
+/// login with no token stored, or only an environment token issued for another instance.
+fn refuse_unless_answered(globals: &GlobalOpts, setup: &Setup, key: &HostKey) -> Result<()> {
+    let Some(entry) = setup.hosts.get(key) else { return Ok(()) };
+    let Some((scheme, _)) = entry.url.split_once("://") else { return Ok(()) };
+    // Asked as git asks for this instance: its scheme, its host as read, and its subpath.
+    let read = key.as_read();
+    let (answers, said) =
+        super::git_credential::would_answer(globals, scheme, read.authority(), read.subpath());
+    if answers {
+        return Ok(());
+    }
+    let why = said
+        .iter()
+        .map(|line| line.trim_start_matches("warning: ").to_owned())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
+    let host = entry.host_flag().unwrap_or_else(|| key.to_string());
+    let host = gitea_core::dry_run::shell_word(&host);
+    Err(support::usage(format!(
+        "the git credential helper would give git no token for {key}{why}. Log in to it \
+         (gea auth login --host {host}), or name it as the instance an environment token is for, \
+         then run this again: export GEA_HOST={host}"
+    )))
 }
 
 /// Whether the login the helper answers with, the host's active one, signs its requests (by its

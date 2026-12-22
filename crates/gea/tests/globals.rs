@@ -611,6 +611,41 @@ fn gea_as_the_refusing_askpass_answers_nothing() {
         .success();
 }
 
+/// Bug this prevents: an environment token for `https://h` adopting a `--host http://h` it is not
+/// for, because the scheme was checked only against saved entries, and the candidate was not yet
+/// one.
+#[test]
+fn an_unsaved_host_on_another_scheme_is_not_adopted() {
+    let (plain, seen) = recording_host();
+    let https = plain.replacen("http://", "https://", 1);
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GITEA_HOST", &https)
+        .env("GITEA_TOKEN", "an-https-token")
+        .args(["api", "user", "--no-retry", "--host", &plain])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is not configured"), "{stderr}");
+    assert!(seen.lock().unwrap().iter().all(|h| !h.contains("an-https-token")));
+}
+
+/// Bug this prevents: a held-back token's warning said twice, once for each time resolution
+/// considered adopting the host.
+#[test]
+fn a_held_back_token_is_said_once() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GITEA_TOKEN", "t")
+        .args(["api", "user", "--host", "unsaved.example"])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("$GITEA_TOKEN is for").count(), 1, "{stderr}");
+}
+
 /// Bug this prevents: `GEA_WEB_SESSION` held back from a host typed with `--host`, though the
 /// user's own `GEA_TOKEN` follows it there: the web session was read without the typed host, so
 /// a last-resort `GITEA_SERVER_URL` vetoed it.
@@ -994,6 +1029,36 @@ fn setup_git_refuses_an_instance_the_helper_would_not_answer_for() {
         .args(["auth", "setup-git"])
         .assert()
         .success();
+
+    // A saved instance, by the helper's own lookup: no login and a token for another instance,
+    // a login with no token stored and a token that names no instance, both refused; a login
+    // with a token stored, configured.
+    let me = "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n";
+    let me_with_token = format!("{me}token = \"me-token\"\n");
+    for (logins, env, ok) in [
+        ("", &[("GITEA_HOST", "https://ci.example"), ("GITEA_TOKEN", "t")][..], false),
+        (me, &[("GEA_TOKEN", "t")], false),
+        (&me_with_token, &[], true),
+    ] {
+        let dir = tmp();
+        saved_active_host(dir.path(), "http://127.0.0.1:9", logins);
+        let mut c = cmd(dir.path());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c
+            .env_remove("GEA_CREDENTIAL_STORE")
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["auth", "setup-git", "--host", "http://127.0.0.1:9"])
+            .output()
+            .expect("runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), ok, "{logins:?} {env:?}: {stderr}");
+        if !ok {
+            assert!(stderr.contains("GEA_HOST"), "{stderr}");
+        }
+    }
 }
 
 /// Bug this prevents: `gea auth status --host H` neither adopting an unsaved host the
@@ -1010,6 +1075,32 @@ fn auth_status_resolves_its_host_as_every_command_does() {
         .expect("runs");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("$GITEA_TOKEN is for https://ci.example"), "{stderr}");
+}
+
+/// Bug this prevents: a remedy that cannot run. The host someone typed is shown masked in the
+/// fact line, but the command to paste names it without its credentials, as a later run reads it.
+#[test]
+fn a_remedy_for_a_typed_host_names_it_without_credentials() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .args(["api", "user", "--host", "https://u:Qz8pw@h.example/?new_password=Qz8np"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("Qz8"), "{said}");
+    assert!(said.contains("gea auth login --host h.example"), "a runnable remedy: {said}");
+    let out = cmd(dir.path())
+        .env("GEA_HOST", "http://u:Qz8pw@plain.example:3000/?new_password=Qz8np")
+        .args(["doctor"])
+        .output()
+        .expect("runs");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!said.contains("Qz8"), "{said}");
+    assert!(
+        said.contains("auth login --host http://plain.example:3000"),
+        "a runnable remedy: {said}"
+    );
 }
 
 /// Bug this prevents: a host or URL someone typed echoed in a hint or a warning with a secret in

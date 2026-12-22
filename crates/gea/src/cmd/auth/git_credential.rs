@@ -59,7 +59,10 @@ fn run_with(
     if args.operation != "get" {
         return Ok(());
     }
-    let Some((login, token)) = lookup(globals, &request) else { return Ok(()) };
+    let mut say = |line: String| crate::cmd::support::warn(&line);
+    let Some((login, token)) = lookup(globals, &request, Mode::Answer, &mut say) else {
+        return Ok(());
+    };
     // A signing login has no secret for git, which asks over HTTPS; git moves on to its next
     // helper, or prompts. One line on stderr says why, since git shows it to the user.
     let Some(secret) = token.secret() else {
@@ -139,7 +142,48 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
 /// instead of letting git fall through to the next helper or prompt. So the old token is
 /// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
 /// a push is about to be refused.
-fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Credential)> {
+/// Whether [`lookup`] is answering git, or only saying whether it would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// For git: an OAuth session about to lapse is renewed first.
+    Answer,
+    /// For `auth setup-git`, before it configures the helper: whether it would answer, and
+    /// nothing renewed.
+    Dry,
+}
+
+/// Whether the helper would answer git asking over `protocol` for `host` (with `path`), by the
+/// very lookup it answers with ([`Mode::Dry`]), and what it would say on the way: for
+/// `auth setup-git`, which must not configure the helper for an instance it would answer with
+/// nothing, so the two cannot drift.
+pub(crate) fn would_answer(
+    globals: &GlobalOpts,
+    protocol: &str,
+    host: &str,
+    path: &str,
+) -> (bool, Vec<String>) {
+    // This crate's tests run commands against a seam with no credential store behind it.
+    #[cfg(test)]
+    if crate::runtime::testing::active() {
+        return (true, Vec::new());
+    }
+    let request: Request = vec![
+        ("protocol".to_owned(), protocol.to_owned()),
+        ("host".to_owned(), host.to_owned()),
+        ("path".to_owned(), path.to_owned()),
+    ];
+    let mut said = Vec::new();
+    let found = lookup(globals, &request, Mode::Dry, &mut |line| said.push(line));
+    let answers = found.is_some_and(|(_, credential)| credential.secret().is_some());
+    (answers, said)
+}
+
+fn lookup(
+    globals: &GlobalOpts,
+    request: &Request,
+    mode: Mode,
+    say: &mut dyn FnMut(String),
+) -> Option<(String, common::Credential)> {
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
     let mut setup = Setup::load().ok()?;
@@ -150,7 +194,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     if let Some((_, named)) = env_instance(env) {
         let _ = setup.hosts.adopt_env_host(Some(&named), env);
         for kind in setup.hosts.take_warnings() {
-            crate::cmd::support::warn(&one_line(&kind));
+            say(one_line(&kind));
         }
     }
 
@@ -160,7 +204,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let key = match setup.hosts.match_prefix(host, path) {
         Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
         Err(e) => {
-            common::warn(&e);
+            say(one_line(e.kind()));
             return None;
         }
     };
@@ -181,7 +225,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         Err(_) if globals.login.is_none() => {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
             for kind in why {
-                crate::cmd::support::warn(&one_line(&kind));
+                say(one_line(&kind));
             }
             if !answers {
                 return None;
@@ -199,11 +243,14 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // keyring is the normal state of a CI runner and is not.
     for kind in creds.take_warnings() {
         if !matches!(kind, ErrorKind::KeyringUnavailable { .. }) {
-            crate::cmd::support::warn(&one_line(&kind));
+            say(one_line(&kind));
         }
     }
     let token = token.ok()??;
     let credential = common::Credential::new(token);
+    if mode == Mode::Dry {
+        return Some((login, credential));
+    }
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
     // one-line warning on stderr, not an error (see above): the old access token may still have
@@ -228,7 +275,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
                     }
                 });
                 for kind in warnings.into_iter().map(ErrorKind::from).chain(insecure) {
-                    crate::cmd::support::warn(&one_line(&kind));
+                    say(one_line(&kind));
                 }
                 conn
             });

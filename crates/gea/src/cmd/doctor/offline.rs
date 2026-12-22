@@ -280,7 +280,9 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
         let saved = hosts.is_some_and(|h| matches!(h.resolve(&found.value), Ok(Some(_))));
         let token = gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| env.get(v).is_some());
         if !saved && !token {
-            let host = gitea_core::http::redact::typed(&found.value);
+            // The command names the host without credentials, as a later run reads it.
+            let host = gitea_core::config::hosts::login_spelling(&found.value)
+                .unwrap_or_else(|| gitea_core::http::redact::typed(&found.value));
             let fix = render::command_with("auth login", &[], Some(&host), None);
             problems.push((
                 format!(
