@@ -575,6 +575,15 @@ struct SavedHosts<'a> {
     hosts: Vec<&'a HostEntry>,
 }
 
+/// A setting `hosts.toml` holds for `host` in a form gea cannot use: ignored, and written back
+/// as it was by every save until the setting is set or unset (see `instance::repair`).
+#[derive(Debug, Clone)]
+struct HeldSetting {
+    host: HostKey,
+    path: Vec<String>,
+    value: toml::Value,
+}
+
 /// Whether `a` and `b` are one origin's: the same scheme and the same effective port (443 for
 /// https and 80 for http when none is written). The one rule for handing a credential to an
 /// address: [`HostEntry::serves_origin`] and [`HostEntry::named_by`] both ask it.
@@ -609,6 +618,7 @@ pub struct Hosts {
     data: HostsFile,
     warnings: Vec<ErrorKind>,
     dirty: bool,
+    held: Vec<HeldSetting>,
 }
 
 impl Hosts {
@@ -624,6 +634,7 @@ impl Hosts {
     /// is `gea auth login`, which the [`ErrorKind::NoHostConfigured`] renderer prints.
     pub fn load_at(path: &Path) -> Result<Self> {
         let mut warnings = Vec::new();
+        let mut held = Vec::new();
         let mut data = match std::fs::read_to_string(path) {
             Ok(text) => {
                 if let Some(w) = permission_warning(path) {
@@ -634,7 +645,7 @@ impl Hosts {
                 // as its text reads, which locates and masks what the error quotes.
                 let mut table: toml::Table =
                     toml::from_str(&text).map_err(|e| invalid_toml(path, &text, &e))?;
-                super::instance::repair(&mut table, &mut warnings);
+                super::instance::repair(&mut table, &mut warnings, &mut held);
                 match table.try_into::<HostsFile>() {
                     Ok(file) => file,
                     Err(_) => {
@@ -777,7 +788,15 @@ impl Hosts {
             }
             said.push(alias);
         }
-        Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
+        // Held under the host's name as it is used now (credentials taken out of it above).
+        let held = held
+            .into_iter()
+            .filter_map(|h: super::instance::Held| {
+                let host = data.hosts.get(h.index)?.name.clone();
+                Some(HeldSetting { host, path: h.path, value: h.value })
+            })
+            .collect();
+        Ok(Self { path: path.to_owned(), data, warnings, dirty: false, held })
     }
 
     /// An empty in-memory set of hosts, for tests and for the first `auth login`.
@@ -787,6 +806,7 @@ impl Hosts {
             data: HostsFile::default(),
             warnings: Vec::new(),
             dirty: false,
+            held: Vec::new(),
         }
     }
 
@@ -838,11 +858,54 @@ impl Hosts {
             extra: &self.data.extra,
             hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
         };
-        let text = toml::to_string_pretty(&saved)
-            .map_err(|e| local_failure("cannot serialize hosts", e))?;
+        let serialize = |e| local_failure("cannot serialize hosts", e);
+        let text = if self.held.is_empty() {
+            toml::to_string_pretty(&saved).map_err(serialize)?
+        } else {
+            // What gea could not read goes back where it was, unless the setting is set again.
+            let mut table = toml::Table::try_from(&saved).map_err(serialize)?;
+            self.put_back_held(&mut table);
+            toml::to_string_pretty(&table).map_err(serialize)?
+        };
         write_atomic(&self.path, &text, Some(0o600))?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Writes every [`HeldSetting`] into `table`, the file about to be saved, at its host's
+    /// table, where nothing has been set in its place. A host no longer saved takes its own with
+    /// it.
+    fn put_back_held(&self, table: &mut toml::Table) {
+        let Some(toml::Value::Array(hosts)) = table.get_mut("hosts") else { return };
+        for held in &self.held {
+            let host = hosts
+                .iter_mut()
+                .filter_map(toml::Value::as_table_mut)
+                .find(|t| t.get("name").and_then(toml::Value::as_str) == Some(held.host.as_str()));
+            let Some(host) = host else { continue };
+            // A setting of the host's own, or a header within its `headers`.
+            let into = match held.path.as_slice() {
+                [_] => Some(host),
+                [table, _] => host
+                    .entry(table.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut(),
+                _ => None,
+            };
+            if let (Some(into), Some(last)) = (into, held.path.last()) {
+                into.entry(last.clone()).or_insert_with(|| held.value.clone());
+            }
+        }
+    }
+
+    /// Forget the held value of `k` for `host` (see [`HeldSetting`]): the setting was set or
+    /// unset. Whether there was one.
+    fn release_held(&mut self, host: &HostKey, k: InstanceKey) -> bool {
+        let before = self.held.len();
+        self.held.retain(|h| {
+            !(&h.host == host && h.path.first().map(String::as_str) == Some(k.as_str()))
+        });
+        self.held.len() != before
     }
 
     // ---------------------------------------------------------------------------- hosts
@@ -1184,6 +1247,10 @@ impl Hosts {
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
         }
+        self.release_held(key, k);
+        for gone in &cleared {
+            self.release_held(key, *gone);
+        }
         Ok(cleared)
     }
 
@@ -1229,6 +1296,8 @@ impl Hosts {
             entry.settings.client_cert = Some(cert);
             entry.settings.client_key = Some(private_key);
         }
+        self.release_held(key, InstanceKey::ClientCert);
+        self.release_held(key, InstanceKey::ClientKey);
         Ok(())
     }
 
@@ -1264,6 +1333,16 @@ impl Hosts {
                 take(k, !std::mem::take(&mut settings.insecure).is_verify());
             }
             InstanceKey::SshHost => take(k, settings.ssh_host.take().is_some()),
+        }
+        // A value gea could not read goes too: unsetting is how the user says to drop it.
+        let mut released = vec![k];
+        if k == InstanceKey::ClientCert {
+            released.push(InstanceKey::ClientKey);
+        }
+        for gone in released {
+            if self.release_held(key, gone) && !removed.contains(&gone) {
+                removed.push(gone);
+            }
         }
         if !removed.is_empty() {
             self.dirty = true;
@@ -3106,6 +3185,50 @@ kind = "pat"
         assert_eq!(h.instance_get(&key, InstanceKey::Headers).unwrap(), "x-b: $B_VAR");
         let e = h.instance_set(&key, InstanceKey::Headers, "Authorization: x", dir.path());
         assert!(e.is_err());
+    }
+
+    /// Bug this prevents: any save (a login to another host, `auth switch`) deleting a
+    /// hand-edited setting gea could not read, and a top-level key a newer gea writes, though
+    /// neither was the command's to change. They stay as written, and are only ignored; setting
+    /// one again replaces it.
+    #[test]
+    fn what_gea_cannot_read_stays_in_the_file_through_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\ninsecure = \"yes\"\nca_file = 7\nssh_host = 2222\n\n\
+             [hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n",
+        );
+        let text = format!("future_setting = 1\n{text}");
+        let mut h = load_text(&dir, &text);
+        h.add_host("https://other.example").unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        for kept in [
+            "future_setting = 1",
+            "insecure = \"yes\"",
+            "ca_file = 7",
+            "ssh_host = 2222",
+            "x-bad = 2",
+            "x-ok = \"1\"",
+            "other.example",
+        ] {
+            assert!(saved.contains(kept), "{kept} lost:\n{saved}");
+        }
+        // Still ignored, and said, when read again.
+        let again = load_text(&dir, &saved);
+        let key = HostKey::parse("git.example.org").unwrap();
+        assert!(again.get(&key).unwrap().settings.insecure.is_verify());
+        assert!(!again.warnings().is_empty());
+        // Set again, the readable value replaces the one held.
+        let mut h = again;
+        h.instance_set(&key, InstanceKey::SshHost, "work-forge", dir.path()).unwrap();
+        h.instance_unset(&key, InstanceKey::CaFile).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("ssh_host = \"work-forge\"") && !saved.contains("2222"), "{saved}");
+        assert!(!saved.contains("ca_file"), "{saved}");
+        assert!(saved.contains("insecure = \"yes\""), "{saved}");
     }
 
     /// Bug this prevents: one hand-edited setting (`insecure = "yes"`, a number for a path)

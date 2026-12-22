@@ -142,20 +142,31 @@ impl InstanceSettings {
 ///
 /// `insecure` is a bool, or the strings `"true"`/`"false"`; a path is an absolute one; a
 /// `client_key` has its `client_cert`; `headers` is a table of strings a request can carry.
-/// Anything else is removed, with a warning naming the setting and the way back: set it again,
-/// set the certificate first, or nothing for a header that cannot be configured. The next save
-/// then leaves it out.
-pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
+/// Anything else is taken out of what is read, with a warning naming the setting and the way
+/// back: set it again, set the certificate first, or nothing for a header that cannot be
+/// configured. What is taken out is handed to `held`, as the index of its host in the file, its
+/// path in the host's table and its value as written, for a save to keep in the file: it is
+/// ignored, never deleted behind the user's back.
+pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>, held: &mut Vec<Held>) {
     let Some(toml::Value::Array(hosts)) = file.get_mut("hosts") else { return };
-    for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+    for (index, host) in hosts.iter_mut().enumerate() {
+        let Some(host) = host.as_table_mut() else { continue };
         let name = host.get("name").and_then(toml::Value::as_str).unwrap_or("?").to_owned();
         let again = |k: InstanceKey| WarningFix::SetAgain { key: k, host: name.clone() };
-        let mut drop = |table: &mut toml::Table, key: &str, k: InstanceKey, reason: &str, fix| {
-            table.remove(key);
+        let mut drop = |table: &mut toml::Table,
+                        within: Option<&str>,
+                        key: &str,
+                        k: InstanceKey,
+                        reason: &str,
+                        fix| {
+            if let Some(value) = table.remove(key) {
+                let path = within.into_iter().chain([key]).map(str::to_owned).collect();
+                held.push(Held { index, path, value });
+            }
             warnings.push(ErrorKind::Warning {
                 problem: format!(
-                    "the {k} setting for {name} in hosts.toml is ignored, and dropped on the \
-                     next save: {reason}"
+                    "the {k} setting for {name} in hosts.toml is ignored, and kept in the file \
+                     as written: {reason}"
                 ),
                 fix,
             });
@@ -168,9 +179,9 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
                 Ok(i) => {
                     host.insert("insecure".to_owned(), toml::Value::Boolean(bool::from(i)));
                 }
-                Err(_) => drop(host, "insecure", insecure, neither, again(insecure)),
+                Err(_) => drop(host, None, "insecure", insecure, neither, again(insecure)),
             },
-            Some(_) => drop(host, "insecure", insecure, neither, again(insecure)),
+            Some(_) => drop(host, None, "insecure", insecure, neither, again(insecure)),
         }
         // `config set` stores a path absolute; a relative one, hand-written, would be read
         // against wherever gea runs, and by git against the checkout: two different files.
@@ -183,7 +194,7 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
                 Some(Some(_)) => "it is not an absolute path",
                 Some(None) => "it is not a file path",
             };
-            drop(host, k.as_str(), k, why, again(k));
+            drop(host, None, k.as_str(), k, why, again(k));
         }
         // A key with no certificate is no identity, and fails every request to the host;
         // without it the host is reached with no client certificate. A certificate without a
@@ -192,14 +203,15 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
         let key = InstanceKey::ClientKey;
         if host.contains_key(key.as_str()) && !host.contains_key(InstanceKey::ClientCert.as_str()) {
             let fix = WarningFix::SetCertFirst { host: name.clone() };
-            drop(host, key.as_str(), key, "it is set without client_cert", fix);
+            drop(host, None, key.as_str(), key, "it is set without client_cert", fix);
         }
         let ssh_host = InstanceKey::SshHost;
         if host
             .get(ssh_host.as_str())
             .is_some_and(|v| v.as_str().is_none_or(|s| s.parse::<SshHost>().is_err()))
         {
-            drop(host, ssh_host.as_str(), ssh_host, "it is not a host[:port]", again(ssh_host));
+            let why = "it is not a host[:port]";
+            drop(host, None, ssh_host.as_str(), ssh_host, why, again(ssh_host));
         }
         let headers_key = InstanceKey::Headers;
         match host.get_mut("headers") {
@@ -221,15 +233,26 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>) {
                             WarningFix::NotConfigurable { header: header.clone() },
                         ),
                     };
-                    drop(headers, &header, headers_key, &format!("header {header} {why}"), fix);
+                    let why = format!("header {header} {why}");
+                    drop(headers, Some("headers"), &header, headers_key, &why, fix);
                 }
             }
             Some(_) => {
                 let why = "it is not a table of headers";
-                drop(host, "headers", headers_key, why, again(headers_key));
+                drop(host, None, "headers", headers_key, why, again(headers_key));
             }
         }
     }
+}
+
+/// A value [`repair`] took out of a host's table: kept for the file, ignored for use.
+#[derive(Debug, Clone)]
+pub(crate) struct Held {
+    /// The host's index in the file's `hosts`.
+    pub index: usize,
+    /// Where in the host's table: `[setting]`, or `["headers", name]`.
+    pub path: Vec<String>,
+    pub value: toml::Value,
 }
 
 /// Why a stored header cannot be sent, as [`repair`] says it and offers a way back.

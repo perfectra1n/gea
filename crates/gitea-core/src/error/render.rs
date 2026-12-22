@@ -2290,7 +2290,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, blank(command("config set client_cert FILE", Some(host), None))))
             .todo(Line::step(2, blank(command("config set client_key FILE", Some(host), None)))),
         Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
-            "nothing to set again: {header} cannot be configured, and the next save leaves it out."
+            "nothing to set again: {header} cannot be configured; remove it from hosts.toml."
         ))),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
@@ -5015,8 +5015,8 @@ mod tests {
         );
         ends(
             WarningFix::NotConfigurable { header: "authorization".into() },
-            "  nothing to set again: authorization cannot be configured, and the next save\n  \
-             leaves it out.",
+            "  nothing to set again: authorization cannot be configured; remove it from\n  \
+             hosts.toml.",
         );
     }
 
