@@ -54,15 +54,22 @@ impl PrSelector {
 impl FromStr for PrSelector {
     type Err = super::Refusal;
 
-    /// A URL first, then a number (`#` allowed), and anything else is a branch, except a value
-    /// that is written as a number and is not one (`0`, `-3`, too large): that is refused
-    /// with the number's own reason, rather than looked up as a branch nobody meant.
+    /// A pull request URL first, then a number (`#` allowed), and anything else is a branch,
+    /// except a value that is written as a number and is not one (`0`, `-3`, too large), refused
+    /// with the number's own reason, and an address that names no pull request (an issue's URL,
+    /// a repository's, `USER:PASS@HOST/…`), refused named masked rather than looked up, and
+    /// kept, as a branch.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // A value with a scheme or a leading `//` is a URL, never a branch (git refuses `:` and
-        // `//` in a branch name), so its credentials are masked wherever it is kept.
+        // Only the echo is masked; a branch is looked up as typed.
         let typed = gitea_core::types::masked(s);
         let named = if let Some(url) = Self::parse_url(s) {
             PrRef::Url(url)
+        } else if gitea_core::types::written_as_url(s) || gitea_core::types::carries_credentials(s)
+        {
+            return Err(super::Refusal::new(format!(
+                "{typed} is not a pull request: an address names one only as \
+                 https://HOST/OWNER/NAME/pulls/N; pass that, its number, or its branch"
+            )));
         } else if let Ok(index) = s.parse::<IssueIndex>() {
             PrRef::Number(index)
         } else if written_as_number(s) {
@@ -121,8 +128,17 @@ mod tests {
     /// no scheme, which a branch name may well be.
     #[test]
     fn a_selector_is_echoed_masked() {
-        let sel = "ada:s3cret@forge.test/o/r".parse::<PrSelector>().unwrap();
+        let sel = "ada:s3cret@gitea/o/r".parse::<PrSelector>().unwrap();
         assert!(!sel.as_str().contains("s3cret"), "{}", sel.as_str());
+        // An address that names no pull request is no branch: refused, and named masked.
+        for raw in [
+            "https://ada:s3cret@forge.test/o/r/issues/5",
+            "https://forge.test/o/r",
+            "ada:s3cret@forge.test/o/r",
+        ] {
+            let e = raw.parse::<PrSelector>().unwrap_err().to_string();
+            assert!(e.contains("not a pull request") && !e.contains("s3cret"), "{raw}: {e}");
+        }
         let e = "0".parse::<PrSelector>().unwrap_err().to_string();
         assert_eq!(e.matches("numbered from 1").count(), 1, "{e}");
     }
@@ -141,8 +157,6 @@ mod tests {
         assert_eq!(url("https://h:3000/sub/o/r/pulls/12", "h:3000/sub"), want);
         assert_eq!(url("/o/r/pull/12", "h"), want);
         assert_eq!(named("feature/x"), PrRef::Branch("feature/x".to_owned()));
-        // A URL that names no pull request is somebody's branch name, not an error.
-        assert_eq!(named("https://h/o/r"), PrRef::Branch("https://h/o/r".to_owned()));
     }
 
     #[test]
