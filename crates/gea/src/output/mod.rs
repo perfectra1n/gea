@@ -113,10 +113,12 @@ impl Dest {
     /// The terminal what is written here is drawn for, by a command running on `console`:
     /// `console` itself for stdout, and a pipe for a file. A file is read by a program
     /// (`git apply`, `cut`, `jq`) as a pipe is, so it gets no colour, padding, banner or
-    /// pretty-printing, whatever terminal wrote it.
+    /// pretty-printing, whatever terminal wrote it. A path that is a terminal (`/dev/tty`, a
+    /// `/dev/pts/N`) is one, though, and is drawn for, and filtered, as a terminal.
     pub fn drawn_for(&self, console: &Term) -> Term {
         match self {
             Self::Stdout => *console,
+            Self::File(path) if tty::path_is_terminal(path) => Term { tty: true, ..*console },
             Self::File(_) => Term::piped(),
         }
     }
@@ -1285,6 +1287,25 @@ mod tests {
         if std::fs::metadata(&stdout).is_ok_and(|m| !m.is_file()) {
             assert!(open_dest_as(&Dest::File(stdout), Secrecy::Secret).is_ok());
         }
+    }
+
+    /// **Security.** Bug this prevents: `--output /dev/tty` (or a `/dev/pts/N`) treated as a
+    /// file, so a human view was written to the screen unfiltered, escapes and all. A path that
+    /// is a terminal is drawn for as the terminal it is, and so is filtered.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_path_that_is_a_terminal_is_drawn_for_as_one() {
+        let ptmx = PathBuf::from("/dev/ptmx");
+        if !tty::path_is_terminal(&ptmx) {
+            return; // no pseudo-terminals here
+        }
+        assert!(Dest::File(ptmx).drawn_for(&Term::tty(80)).tty);
+        assert!(Dest::File(ptmx_free()).drawn_for(&Term::tty(80)) == Term::piped());
+    }
+
+    /// A path that is not a terminal: a plain file.
+    fn ptmx_free() -> PathBuf {
+        std::env::temp_dir().join("gea-not-a-terminal")
     }
 
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write
