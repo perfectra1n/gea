@@ -318,9 +318,15 @@ impl WebClient {
     /// port), wherever its path is: under the web root, or, behind a proxy that strips the web
     /// root's path, outside it.
     pub fn same_origin(&self, location: &str) -> bool {
-        let Ok(base) = url::Url::parse(&format!("{}/", self.web_base)) else { return false };
-        let Ok(to) = base.join(location) else { return false };
-        !location.is_empty() && to.origin() == base.origin()
+        self.origin_path(location).is_some()
+    }
+
+    /// The path `location`, a redirect's target, has on this instance's origin, from the
+    /// origin's root (not the web root's); `None` when it is on another origin.
+    pub fn origin_path(&self, location: &str) -> Option<String> {
+        let base = url::Url::parse(&format!("{}/", self.web_base)).ok()?;
+        let to = base.join(location).ok()?;
+        (!location.is_empty() && to.origin() == base.origin()).then(|| to.path().to_owned())
     }
 
     /// Resolve an instance-relative path against the web root.

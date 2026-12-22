@@ -535,14 +535,26 @@ fn classify(
             )));
         }
         // On the instance's origin, outside its web root: Gitea behind a proxy that strips the
-        // root's path points there after a write it took. Done, and said where it pointed.
-        if done && client.same_origin(location) {
-            return Ok(Some(format!(
-                "note: {} {path}: done, most likely; the server pointed to {shown}, outside the \
-                 instance's web root (a proxy in front that strips its path?), which gea web \
-                 does not follow: check it there",
-                resp.status
-            )));
+        // root's path points there after a write it took, at a page of the owner and repository
+        // the write was about. Done, and said where it pointed. Anywhere else there (an SSO
+        // proxy's sign-in, another application) is no "done": refused, saying the write may
+        // have happened.
+        if done && let Some(at) = client.origin_path(location) {
+            if leads_to_the_routes_own_page(path, &at) {
+                return Ok(Some(format!(
+                    "note: {} {path}: done, most likely; the server pointed to {shown}, outside \
+                     the instance's web root (a proxy in front that strips its path?), which gea \
+                     web does not follow: check it there",
+                    resp.status
+                )));
+            }
+            return Err(Error::new(ErrorKind::UnexpectedStatus {
+                status: resp.status.as_u16(),
+                body_excerpt: format!(
+                    "{path} redirected to {shown}, outside the instance's web root, which gea \
+                     web does not follow; the write may have happened: check it there, or with -i"
+                ),
+            }));
         }
         return Err(Error::new(ErrorKind::UnexpectedStatus {
             status: resp.status.as_u16(),
@@ -561,6 +573,24 @@ fn classify(
         Some(m) => format!("{} {path}: {m}", resp.status.as_u16()),
         None => format!("{} {path}", resp.status),
     }))
+}
+
+/// Whether `at`, a redirect's path from the origin's root, is a page of the owner and repository
+/// (or the owner alone) the web route `path` is about: where Gitea, behind a proxy that strips
+/// its web root, sends a write it took (`o/r/projects/new` to `/o/r/projects/3`).
+fn leads_to_the_routes_own_page(path: &str, at: &str) -> bool {
+    let route: Vec<&str> = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let page: Vec<&str> = at.split('/').filter(|s| !s.is_empty()).collect();
+    let owner_and_repo = route.len().min(2);
+    owner_and_repo > 0
+        && page.len() >= owner_and_repo
+        && route[..owner_and_repo].iter().zip(&page).all(|(r, p)| r.eq_ignore_ascii_case(p))
 }
 
 #[cfg(test)]
@@ -821,6 +851,17 @@ mod tests {
         for location in ["/o/r/projects/3", "https://h.example/o/r"] {
             let note = ok(303, Some(location), &post).unwrap().expect("said");
             assert!(note.contains("outside") && note.contains(location), "{note}");
+        }
+        // Anywhere else on the origin (an SSO proxy's sign-in, another application) is no
+        // "done": refused, saying the write may have happened.
+        for location in ["/oauth2/start?rd=%2Fgitea%2Fo%2Fr", "/other-app/x", "/x/y/z"] {
+            let e = ok(303, Some(location), &post).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{location}: {e}");
+            let shown = gitea_core::error::render::render(
+                &e,
+                gitea_core::error::render::Color::from_tty(false),
+            );
+            assert!(shown.contains("may have happened"), "{location}: {shown}");
         }
         for (status, location, method) in [
             (303, Some("/gitea/o/r/projects"), &get),
