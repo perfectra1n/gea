@@ -1266,7 +1266,8 @@ impl Client {
         }
         // The body tells Gitea's own answer apart: buffered, as an error's is small.
         let Response { status: code, headers, body, redirected_to, course } = resp;
-        let bytes = collect(body).await.unwrap_or_default();
+        // A body that breaks off is that failure, with the status it came with.
+        let bytes = collect(body).await.map_err(|e| e.with_ctx(self.ctx(req, Some(status))))?;
         let resp = Response {
             redirected_to,
             course,
@@ -2840,6 +2841,38 @@ mod tests {
                 assert!(said.iter().any(|w| w.contains("proxy")), "{case}: {said:?}");
             }
         }
+    }
+
+    /// Bug this prevents: an answer whose body broke off read as an empty one when its `Date` was
+    /// checked, so a stall or a dropped connection became an unrelated error. The body's own
+    /// failure stands, with the status the answer had.
+    #[tokio::test]
+    async fn a_body_that_breaks_off_is_that_failure() {
+        struct Broken;
+        impl transport::Transport for Broken {
+            fn execute(
+                &self,
+                _: transport::HttpRequest,
+            ) -> futures::future::BoxFuture<'_, Result<Response>> {
+                Box::pin(async {
+                    let mut headers = http::HeaderMap::new();
+                    headers.insert("content-type", "application/json".parse().unwrap());
+                    let body = futures::stream::iter([
+                        Ok(bytes::Bytes::from_static(b"{\"mess")),
+                        Err(Error::new(ErrorKind::Io(std::io::Error::other("reset")))),
+                    ])
+                    .boxed();
+                    Ok(Response::new(http::StatusCode::NOT_FOUND, headers, body))
+                })
+            }
+        }
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(Arc::new(Broken))
+            .build()
+            .unwrap();
+        let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Io(_)), "{:?}", e.kind());
+        assert_eq!(e.ctx.status, Some(404));
     }
 
     /// Bug this prevents: a missing release asset or attachment (a web route's 404, which
