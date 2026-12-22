@@ -225,8 +225,8 @@ pub fn find_in<'a>(
         // mistake, and acting on the id alone would change the wrong board.
         if !same_name_ci(&board.title, name) {
             return Err(usage(format!(
-                "board {id} is called {:?}, not {name:?}; give its title with --id, or drop --id",
-                board.title
+                "board {id} is called {}, not {name:?}; give its title with --id, or drop --id",
+                crate::output::table::defang_quoted_prose(&board.title)
             )));
         }
         return Ok(board);
@@ -299,14 +299,14 @@ pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
     pick(&board.columns, name, |c| c.title.as_str(), Matching::Exact).map(|c| c.id).map_err(
         |miss| match miss {
             Miss::None { known } => not_found(&format!(
-                "no column called {name:?} on {:?}. It has: {}",
-                board.title,
+                "no column called {name:?} on {}. It has: {}",
+                crate::output::table::defang_quoted_prose(&board.title),
                 known.join(", ")
             )),
             Miss::Ambiguous { hits } => usage(format!(
-                "{} columns on {:?} are called {name:?}; rename one",
+                "{} columns on {} are called {name:?}; rename one",
                 hits.len(),
-                board.title
+                crate::output::table::defang_quoted_prose(&board.title)
             )),
         },
     )
@@ -432,9 +432,9 @@ pub async fn delete_column(api: &Api, scope: &Scope, id: ProjectId, column: &Col
     // Checked here rather than left to the server, so the refusal says what to do about it.
     if column.default {
         return Err(usage(format!(
-            "{:?} is the board's default column, where issues land when no column is given, and \
+            "{} is the board's default column, where issues land when no column is given, and \
              Gitea will not delete it. Make another column the default first.",
-            column.title
+            crate::output::table::defang_quoted_prose(&column.title)
         )));
     }
     at!(
@@ -631,9 +631,12 @@ impl IssueBoards {
         match (titled, by_id) {
             (Some((_, named)), Some((_, numbered))) if named.id != numbered.id => {
                 Err(usage(format!(
-                    "{title:?} is the title of board id:{} and the id of board {:?}; pass \
+                    "{title:?} is the title of board id:{} and the id of board {}; pass \
                      id:{} or id:{} instead",
-                    named.id, numbered.title, numbered.id, named.id
+                    named.id,
+                    crate::output::table::defang_quoted_prose(&numbered.title),
+                    numbered.id,
+                    named.id
                 )))
             }
             (Some(hit), _) | (None, Some(hit)) => Ok(Some(hit)),

@@ -1517,8 +1517,9 @@ mod tests {
     /// The output filter catches every control but the SGR and OSC 8 sequences gea draws itself,
     /// so such a value can still hide text or fake a link; `notification view` and `wiki view`
     /// did. Every `format!`, `write!`, `writeln!` or `push_str` here that puts one of the fields
-    /// below into its text must defang it (`defang_line`, `defang_block`,
-    /// `render::markdown`, `sanitize`), format it with `{:?}` (which escapes controls), or say on
+    /// below into its text must defang it (`defang_line`, `defang_block`, `defang_quoted`,
+    /// `render::markdown`, `sanitize`; `{:?}` is not one: its quoting escapes the joiners and
+    /// marks prose keeps, and is not gea's to choose for display), or say on
     /// its line, or the one above, `// raw on purpose: <why>` (a request body, a value that
     /// is defanged where it is printed).
     #[test]
@@ -1856,7 +1857,10 @@ mod tests {
                 // An inline capture (`{name}`) shows the local of that name.
                 Some(name)
             };
-            if let Some(arg) = arg.filter(|_| !spec.ends_with('?')) {
+            // `{:?}` shows the value too: Rust's debug quoting escapes controls, but also every
+            // joiner and mark prose keeps, and is not gea's to choose for display.
+            let _ = spec;
+            if let Some(arg) = arg {
                 shown.push(arg);
             }
             rest = &rest[(close + 1).min(rest.len())..];
@@ -2046,9 +2050,13 @@ mod tests {
     fn the_server_text_scan_reads_placeholders_and_fields() {
         let shown = |call: &'static str| shown_raw(call, call.find('(').unwrap() + 1);
         assert_eq!(shown(r#"format!("{} {x}", a.title)"#), [" a.title", "x"]);
-        assert!(shown(r#"format!("Deleted {:?}", a.title)"#).is_empty());
-        assert_eq!(shown(r#"format!("{{lit}} {} {:?}", n, a.title)"#), [" n"]);
-        assert_eq!(shown(r#"writeln!(out, "{1} {0:?}", a.title, b.login)"#), [" b.login"]);
+        // `{:?}` shows the value too: debug quoting is not a defang for display.
+        assert_eq!(shown(r#"format!("Deleted {:?}", a.title)"#), [" a.title"]);
+        assert_eq!(shown(r#"format!("{{lit}} {} {:?}", n, a.title)"#), [" n", " a.title"]);
+        assert_eq!(
+            shown(r#"writeln!(out, "{1} {0:?}", a.title, b.login)"#),
+            [" b.login", " a.title"]
+        );
         assert_eq!(shown(r#"push_str(&x.body)"#), ["&x.body"]);
         assert!(shown(r#"push_str(&format!("{}", x.body))"#).is_empty());
         assert!(names("format!(\"{}\", pr.title)", "title"));
@@ -2063,7 +2071,10 @@ mod tests {
         let code = "let Issue { title, .. } = &i; let (title, n) = (defang_line(title), 1);";
         assert!(tainted_locals(code, &["title"], &["defang"]).is_empty(), "a defanged rebinding");
         assert!(!names("&body[..body.len()]", "body"), "a range is not a field");
-        assert_eq!(shown(r##"format!("#{number} ({name}) {title:?}")"##), ["number", "name"]);
+        assert_eq!(
+            shown(r##"format!("#{number} ({name}) {title:?}")"##),
+            ["number", "name", "title"]
+        );
         assert!(mentions("&who", "who") && mentions("who.as_str()", "who"));
         assert!(!mentions("who.len", "who") && !mentions("x.who", "who"));
         assert!(!mentions("whom", "who"));

@@ -516,7 +516,10 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
         }
         match remote_url::resolve(url, &targets) {
             Resolution::Matched { host, .. } | Resolution::NotARepoPath { host, .. } => {
-                matched.push(format!("remote {:?} reaches {host}", remote.name));
+                matched.push(format!(
+                    "remote {} reaches {host}",
+                    crate::output::table::defang_quoted(&remote.name)
+                ));
             }
             Resolution::UnknownHost { url } => unknown.push((remote.name.clone(), url.authority())),
             Resolution::Unparseable => {}

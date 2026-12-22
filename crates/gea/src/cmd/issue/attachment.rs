@@ -600,7 +600,12 @@ async fn rename(here: &Here<'_>, a: &EditArgs, emit: &mut Emit) -> Result<()> {
     refuse_taken(here.host, &others, std::slice::from_ref(&a.name), "pick another name")?;
     let renamed = here.host.rename(here.api, here.slug, old.id, &a.name).await?;
     emit.one_text(&renamed, |_| {
-        format!("Renamed {:?} to {:?} on {}\n", old.name, renamed.name, defang_line(holder.name))
+        format!(
+            "Renamed {} to {} on {}\n",
+            crate::output::table::defang_quoted(&old.name),
+            crate::output::table::defang_quoted(&renamed.name),
+            defang_line(holder.name)
+        )
     })
 }
 
@@ -614,12 +619,20 @@ async fn delete(here: &Here<'_>, a: &DeleteArgs, emit: &mut Emit) -> Result<()> 
     )
     .await?;
     plan.confirm(a.yes, |attachment| {
-        format!("delete attachment {:?} from {}", attachment.name, defang_line(holder.name))
+        format!(
+            "delete attachment {} from {}",
+            crate::output::table::defang_quoted(&attachment.name),
+            defang_line(holder.name)
+        )
     })?;
     plan.run(async |attachment| {
         host.delete(api, slug, attachment.id).await?;
         emit.one_text(&attachment, |_| {
-            format!("Deleted {:?} from {}\n", attachment.name, defang_line(holder.name))
+            format!(
+                "Deleted {} from {}\n",
+                crate::output::table::defang_quoted(&attachment.name),
+                defang_line(holder.name)
+            )
         })
     })
     .await

@@ -932,7 +932,11 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     )
     .await?;
     plan.confirm(a.yes, |asset| {
-        format!("Delete asset {:?} from {}", asset.name, defang_line(&release.tag_name))
+        format!(
+            "Delete asset {} from {}",
+            crate::output::table::defang_quoted(&asset.name),
+            defang_line(&release.tag_name)
+        )
     })?;
     let api = &cx.api;
     plan.run_emitting(
@@ -948,7 +952,13 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
                 .await?;
             Ok(asset)
         },
-        |asset| format!("Deleted asset {:?} from {}\n", asset.name, defang_line(&release.tag_name)),
+        |asset| {
+            format!(
+                "Deleted asset {} from {}\n",
+                crate::output::table::defang_quoted(&asset.name),
+                defang_line(&release.tag_name)
+            )
+        },
     )
     .await
 }
@@ -961,7 +971,10 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     // Against the asset's own name, not the one typed: a lookup ignores case, so `A.TGZ` finds
     // `a.tgz`, and renaming it to `A.TGZ` is a change.
     if a.new_name.as_str() == asset.name {
-        return Err(support::usage(format!("the asset is already called {:?}", asset.name)));
+        return Err(support::usage(format!(
+            "the asset is already called {}",
+            crate::output::table::defang_quoted(&asset.name)
+        )));
     }
     // Gitea would accept the duplicate, and a release with two files of one name serves one of
     // them at random. Compared as `release download` compares them, ignoring case: two names
@@ -988,9 +1001,9 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .await?;
     cx.emit.one_text(&renamed, |_| {
         format!(
-            "Renamed asset {:?} to {:?} on {}\n",
-            asset.name,
-            renamed.name,
+            "Renamed asset {} to {} on {}\n",
+            crate::output::table::defang_quoted(&asset.name),
+            crate::output::table::defang_quoted(&renamed.name),
             defang_line(&release.tag_name)
         )
     })

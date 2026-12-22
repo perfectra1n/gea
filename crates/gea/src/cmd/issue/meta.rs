@@ -272,7 +272,14 @@ pub async fn place(api: &Api, term: &Term, issue: &Issue, board: &Board) -> Resu
     let Board { scope, board } = board;
     let view = project::view(api, scope, board).await?;
     if project::column_holding(&view, issue.id).is_some() {
-        support::note(term, &format!("#{} is already on {:?}", issue.number, board.title));
+        support::note(
+            term,
+            &format!(
+                "#{} is already on {}",
+                issue.number,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ),
+        );
         return Ok(());
     }
     let column = project::default_column(&view, scope)?;
@@ -284,7 +291,14 @@ pub async fn unplace(api: &Api, term: &Term, issue: &Issue, board: &Board) -> Re
     let Board { scope, board } = board;
     let view = project::view(api, scope, board).await?;
     let Some(column) = project::column_holding(&view, issue.id) else {
-        support::note(term, &format!("#{} is not on {:?}", issue.number, board.title));
+        support::note(
+            term,
+            &format!(
+                "#{} is not on {}",
+                issue.number,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ),
+        );
         return Ok(());
     };
     project::remove_card(api, scope, board.id, column, issue.id).await

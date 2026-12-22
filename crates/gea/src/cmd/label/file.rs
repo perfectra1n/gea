@@ -94,7 +94,10 @@ impl LabelSpec {
             return Err("its name or description has a line break".to_owned());
         }
         if flags(description).is_some() {
-            return Err(format!("its description {description:?} would read back as flags"));
+            return Err(format!(
+                "its description {} would read back as flags",
+                crate::output::table::defang_quoted_prose(description)
+            ));
         }
         // raw on purpose: a line of the label file this command writes, which keeps the name as it is
         let mut row = format!("{color} {}", self.name);
@@ -177,9 +180,9 @@ impl LabelFile {
         for label in labels {
             let row = LabelSpec::from(label).row().map_err(|why| {
                 support::usage(format!(
-                    "label {:?} cannot be written as a label file row: {why}; use `{json_export}` \
+                    "label {} cannot be written as a label file row: {why}; use `{json_export}` \
                      to keep it whole",
-                    label.name
+                    crate::output::table::defang_quoted(&label.name)
                 ))
             })?;
             text.push_str(&row);

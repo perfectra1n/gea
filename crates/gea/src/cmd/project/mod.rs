@@ -548,7 +548,10 @@ async fn set_state(
     let plan = boards(api, &scope, a).await?;
     plan.run(async |found| {
         ops::set_state(api, &scope, found.id, closed).await?;
-        emit.line(&format!("✓ {said} board {:?}", found.title))
+        emit.line(&format!(
+            "✓ {said} board {}",
+            crate::output::table::defang_quoted_prose(&found.title)
+        ))
     })
     .await
 }
@@ -564,10 +567,18 @@ async fn cmd_delete(
     let plan = boards(api, &scope, &a.targets).await?;
     // Deleting a board destroys its columns and its cards' placement. Confirming is the house
     // rule for a destructive verb, and `--yes` is how a script says it meant it.
-    plan.confirm(a.yes, |found| format!("delete board {:?} and its columns", found.title))?;
+    plan.confirm(a.yes, |found| {
+        format!(
+            "delete board {} and its columns",
+            crate::output::table::defang_quoted_prose(&found.title)
+        )
+    })?;
     plan.run(async |found| {
         ops::delete(api, &scope, found.id).await?;
-        emit.line(&format!("✓ deleted board {:?}", found.title))
+        emit.line(&format!(
+            "✓ deleted board {}",
+            crate::output::table::defang_quoted_prose(&found.title)
+        ))
     })
     .await
 }
@@ -631,19 +642,27 @@ async fn cmd_create(
         };
         if patch.is_empty() {
             return Err(usage(format!(
-                "nothing to change on board {:?}; with --update-existing, pass --description or \
+                "nothing to change on board {}; with --update-existing, pass --description or \
                  --card-type",
-                taken.title
+                crate::output::table::defang_quoted_prose(&taken.title)
             )));
         }
         let edited = ops::edit(api, &scope, taken.id, &patch).await?;
-        return emit.line(&format!("✓ updated board {:?} (id {})", edited.title, edited.id));
+        return emit.line(&format!(
+            "✓ updated board {} (id {})",
+            crate::output::table::defang_quoted_prose(&edited.title),
+            edited.id
+        ));
     }
     let description = a.description.as_deref().unwrap_or_default();
     let card_type = a.card_type.unwrap_or_default();
     let made =
         ops::create(api, &scope, &a.title, description, a.template.as_str(), card_type).await?;
-    emit.line(&format!("✓ created board {:?} (id {})", made.title, made.id))
+    emit.line(&format!(
+        "✓ created board {} (id {})",
+        crate::output::table::defang_quoted_prose(&made.title),
+        made.id
+    ))
 }
 
 async fn cmd_edit(
@@ -672,15 +691,19 @@ async fn cmd_edit(
             Err(Miss::None { .. }) => {}
             Ok(other) => {
                 return Err(usage(format!(
-                    "board {} is already called {:?}; pick another title",
-                    other.id, other.title
+                    "board {} is already called {}; pick another title",
+                    other.id,
+                    crate::output::table::defang_quoted_prose(&other.title)
                 )));
             }
             Err(Miss::Ambiguous { hits }) => return Err(ops::clash(&scope, new, &hits)),
         }
     }
     let edited = ops::edit(api, &scope, found.id, &patch).await?;
-    emit.line(&format!("✓ updated board {:?}", edited.title))
+    emit.line(&format!(
+        "✓ updated board {}",
+        crate::output::table::defang_quoted_prose(&edited.title)
+    ))
 }
 
 /// The board a column command names, read whole.
@@ -714,7 +737,11 @@ async fn cmd_column(
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
             let found = ops::find(api, &scope, &a.project, By::Title).await?;
             ops::add_column(api, &scope, found.id, &a.title, new_column_colour(a)).await?;
-            emit.line(&format!("✓ added column {:?} to {:?}", a.title, found.title))
+            emit.line(&format!(
+                "✓ added column {} to {}",
+                crate::output::table::defang_quoted_prose(&a.title),
+                crate::output::table::defang_quoted_prose(&found.title)
+            ))
         }
         ColumnCmd::Edit(a) => {
             // Nothing to change is a usage error before any request, the rule every other edit
@@ -727,7 +754,11 @@ async fn cmd_column(
             let column = ops::column_of(&board, &a.column)?;
             let (title, color) = (a.title.as_deref(), a.color.as_ref());
             ops::edit_column(api, &scope, board.id, column, title, color).await?;
-            emit.line(&format!("✓ updated column {:?} on {:?}", a.column, board.title))
+            emit.line(&format!(
+                "✓ updated column {:?} on {}",
+                a.column,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ))
         }
         ColumnCmd::Move(a) => {
             let (scope, board) =
@@ -744,7 +775,11 @@ async fn cmd_column(
             };
             let ordered = ops::reordered(&board.columns, moving, to)?;
             ops::reorder_columns(api, &scope, board.id, &ordered).await?;
-            emit.line(&format!("✓ moved column {:?} on {:?}", a.column, board.title))
+            emit.line(&format!(
+                "✓ moved column {:?} on {}",
+                a.column,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ))
         }
         ColumnCmd::Delete(a) => {
             let (scope, board) =
@@ -758,8 +793,9 @@ async fn cmd_column(
             support::confirm(
                 a.yes,
                 support::Action::Fragment(&format!(
-                    "delete column {:?} from {:?}",
-                    a.column, board.title
+                    "delete column {:?} from {}",
+                    a.column,
+                    crate::output::table::defang_quoted_prose(&board.title)
                 )),
             )?;
             ops::delete_column(api, &scope, board.id, column).await?;
@@ -785,7 +821,11 @@ async fn cmd_card(
                 None => ops::default_column(&board, &scope)?,
             };
             ops::add_card(api, &scope, board.id, column, issue).await?;
-            emit.line(&format!("✓ put #{} on {:?}", a.issue, board.title))
+            emit.line(&format!(
+                "✓ put #{} on {}",
+                a.issue,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ))
         }
         CardCmd::Move(a) => {
             let scope = Scope::resolve(rt, globals, api, a.scope.owner.as_deref()).await?;
@@ -804,7 +844,12 @@ async fn cmd_card(
             let board = locate(api, &scope, a.project.as_deref(), issue, number).await?;
             let column = ops::column_of(&board, &a.to)?;
             ops::move_card(api, &scope, board.id, column, issue).await?;
-            emit.line(&format!("✓ moved #{} to {:?} on {:?}", a.issue, a.to, board.title))
+            emit.line(&format!(
+                "✓ moved #{} to {:?} on {}",
+                a.issue,
+                a.to,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ))
         }
         CardCmd::Remove(a) => {
             let (scope, board) =
@@ -820,7 +865,11 @@ async fn cmd_card(
                 ))
             })?;
             ops::remove_card(api, &scope, board.id, column, issue).await?;
-            emit.line(&format!("✓ took #{} off {:?}", a.issue, board.title))
+            emit.line(&format!(
+                "✓ took #{} off {}",
+                a.issue,
+                crate::output::table::defang_quoted_prose(&board.title)
+            ))
         }
     }
 }
@@ -861,7 +910,10 @@ async fn locate(
         _ => Err(usage(format!(
             "that issue is on {} open boards ({}); name the one you mean with --project",
             hits.len(),
-            hits.iter().map(|b| format!("{:?}", b.title)).collect::<Vec<_>>().join(", ")
+            hits.iter()
+                .map(|b| crate::output::table::defang_quoted_prose(&b.title))
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }

@@ -308,9 +308,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             Some(slug),
         );
         return Err(support::usage(format!(
-            "{slug} already has a milestone titled {:?} (id {}); pass --update-existing to \
+            "{slug} already has a milestone titled {} (id {}); pass --update-existing to \
              change it, or use `{edit}`",
-            existing.title, existing.id,
+            crate::output::table::defang_quoted_prose(&existing.title),
+            existing.id,
         )));
     }
     let description = create_description(cx, a, existing.as_ref())?;
@@ -325,7 +326,10 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         };
         if patch.is_empty() {
             // Nothing would change, so nothing was sent: not "Updated".
-            let said = format!("Milestone {:?} already exists, unchanged", existing.title);
+            let said = format!(
+                "Milestone {} already exists, unchanged",
+                crate::output::table::defang_quoted_prose(&existing.title)
+            );
             return emit_said(cx, &existing, &said);
         }
         let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
@@ -399,8 +403,9 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     {
         let slug = cx.repo()?;
         return Err(support::usage(format!(
-            "{slug} already has a milestone titled {:?} (id {}); pick another title",
-            other.title, other.id
+            "{slug} already has a milestone titled {} (id {}); pick another title",
+            crate::output::table::defang_quoted_prose(&other.title),
+            other.id
         )));
     }
     let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
@@ -428,13 +433,20 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
     let repo = cx.repo()?.to_string();
     plan.confirm(a.yes, |existing| {
         format!(
-            "Delete milestone {:?} from {repo} ({} open, {} closed issue(s) lose it)",
-            existing.title, existing.open_issues, existing.closed_issues
+            "Delete milestone {} from {repo} ({} open, {} closed issue(s) lose it)",
+            crate::output::table::defang_quoted_prose(&existing.title),
+            existing.open_issues,
+            existing.closed_issues
         )
     })?;
     plan.run(async |existing| {
         cx.api.issue().delete_milestone(cx.owner()?, cx.name()?, &existing.id.to_string()).await?;
-        cx.emit.one_text(&existing, |_| format!("Deleted milestone {:?}\n", existing.title))
+        cx.emit.one_text(&existing, |_| {
+            format!(
+                "Deleted milestone {}\n",
+                crate::output::table::defang_quoted_prose(&existing.title)
+            )
+        })
     })
     .await
 }
@@ -472,8 +484,11 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
 
     if found.is_empty() && !cx.emit.machine() {
         let (_, many) = a.kind.noun();
-        let otherwise =
-            format!("no {} {many} in milestone {:?}", a.state.as_query(), milestone.title);
+        let otherwise = format!(
+            "no {} {many} in milestone {}",
+            a.state.as_query(),
+            crate::output::table::defang_quoted_prose(&milestone.title)
+        );
         support::note(&cx.term, &window.empty_note(None, otherwise));
     }
     let term = *cx.emit.term();
@@ -485,8 +500,8 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
         issue_ops::issue_rows(table, &found, &term, kind);
         // The milestone's own counters, which is the number people are after: "2 of 5 done".
         table.banner(format!(
-            "Milestone {:?}: {} open, {} closed, due {}",
-            milestone.title,
+            "Milestone {}: {} open, {} closed, due {}",
+            crate::output::table::defang_quoted_prose(&milestone.title),
             milestone.open_issues,
             milestone.closed_issues,
             support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
@@ -595,7 +610,14 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()>
 // ------------------------------------------------------------------------------- helpers
 
 fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
-    emit_said(cx, milestone, &format!("{verb} milestone {:?}", milestone.title))
+    emit_said(
+        cx,
+        milestone,
+        &format!(
+            "{verb} milestone {}",
+            crate::output::table::defang_quoted_prose(&milestone.title)
+        ),
+    )
 }
 
 /// `milestone`, said for a person as `said` and its state and due date.

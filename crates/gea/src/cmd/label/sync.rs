@@ -83,8 +83,8 @@ pub async fn sync(
     for spec in wanted {
         if seen.iter().any(|name| same_name_ci(name, &spec.name)) {
             support::warn(&format!(
-                "note: {:?} is named twice, ignoring case; only the first is copied",
-                spec.name
+                "note: {} is named twice, ignoring case; only the first is copied",
+                crate::output::table::defang_quoted(&spec.name)
             ));
             continue;
         }
@@ -104,9 +104,9 @@ pub async fn sync(
             }
             (Err(Miss::Ambiguous { hits }), _) => {
                 support::warn(&format!(
-                    "note: left {:?} alone: {} labels in {scope} match it ignoring case, and no \
+                    "note: left {} alone: {} labels in {scope} match it ignoring case, and no \
                      single one exactly",
-                    spec.name,
+                    crate::output::table::defang_quoted(&spec.name),
                     hits.len()
                 ));
                 report.ambiguous.push(spec.name.clone());

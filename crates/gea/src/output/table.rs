@@ -359,6 +359,17 @@ pub fn defang_line(text: &str) -> String {
     escape(text, Keep::Nothing)
 }
 
+/// `text` in double quotes, defanged as a name: how a message quotes a name the server sent (a
+/// label, an asset), in place of Rust's debug quoting, which is not gea's to choose for display.
+pub fn defang_quoted(text: &str) -> String {
+    format!("\"{}\"", defang_line(text))
+}
+
+/// [`defang_quoted`] for prose (a title): a joiner or a mark the writer meant is kept.
+pub fn defang_quoted_prose(text: &str) -> String {
+    format!("\"{}\"", defang_prose_line(text))
+}
+
 /// [`defang_line`] for prose on one line (a title, a description in a cell): every control is
 /// escaped, `\t`, `\n` and `\r` included, and so are the bidi embeddings, overrides, isolates
 /// and line separators, but the marks a writer means are kept ([`gitea_core::text::unprintable_in_prose`]):
