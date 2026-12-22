@@ -178,8 +178,9 @@ async fn execute(
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
-    let sent = request(rt, m, &path, body).await;
-    let resp = emptied_on_error(rt.term(), globals, sent)?;
+    let mut reached = Reached::No;
+    let sent = request(rt, m, &path, body, &mut reached).await;
+    let resp = after_request(rt.term(), globals, sent, reached)?;
     outcome(rt.term(), globals, args, &triad, &resp)?;
     classify(&resp, &path)
 }
@@ -197,6 +198,30 @@ fn outcome(
     match emptied_on_error(term, globals, write_outcome(term, globals, args, triad, resp))? {
         Some(after_writing) => Err(after_writing),
         None => Ok(()),
+    }
+}
+
+/// How far a request got: whether anything went out on the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reached {
+    /// Nothing was sent: no session stored, no client, a sign-in prompt refused, a dry run.
+    No,
+    /// A sign-in or the request itself went out.
+    Network,
+}
+
+/// The request's `result`, with `--output`'s file emptied on an error once something `reached`
+/// the network ([`emptied_on_error`]). An error before anything was sent leaves the file as it
+/// was: this run produced no answer to replace it with, and was never going to.
+fn after_request<T>(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    result: Result<T>,
+    reached: Reached,
+) -> Result<T> {
+    match reached {
+        Reached::Network => emptied_on_error(term, globals, result),
+        Reached::No => result,
     }
 }
 
@@ -228,6 +253,7 @@ pub(crate) async fn request(
     method: Method,
     path: &str,
     body: WebBody,
+    reached: &mut Reached,
 ) -> Result<WebResponse> {
     let client = rt.web_client()?;
     // Withheld before the session is touched, so a dry run of a board move neither moves the
@@ -253,9 +279,11 @@ pub(crate) async fn request(
     // may since have been dropped. Minting now rather than sending a cookie-less request, which
     // would take the lapsed path anyway one round trip later.
     if cred.session.is_none() {
+        *reached = Reached::Network;
         cred = renew(rt, &client, cred).await?;
     }
 
+    *reached = Reached::Network;
     let resp = send(&client, method.clone(), path, body.clone(), &cred).await?;
     if !worth_renewing(&resp) {
         return Ok(resp);
@@ -600,6 +628,28 @@ mod tests {
         let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
         let term = crate::output::Term::piped();
         assert!(outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: `gea web … --output f` with no web session stored emptying `f`,
+    /// an earlier run's answer, though nothing was sent: the missing session, a client that
+    /// could not be built and a refused sign-in prompt all fail before the network. Only an
+    /// error after a request (or a sign-in) went out empties the file.
+    #[test]
+    fn an_error_before_anything_is_sent_leaves_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let term = crate::output::Term::piped();
+        let missing = || -> Result<()> {
+            Err(gitea_core::Error::new(gitea_core::error::ErrorKind::WebSessionMissing {
+                host: "git.example.org".to_owned(),
+            }))
+        };
+        std::fs::write(&path, "kept\n").unwrap();
+        assert!(after_request(&term, &globals, missing(), Reached::No).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
+        assert!(after_request(&term, &globals, missing(), Reached::Network).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
