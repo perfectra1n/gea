@@ -448,6 +448,8 @@ struct Inner {
     /// Whether a `DELETE` whose retry Gitea answered with its own `404` is done: see
     /// [`Client::deleting`].
     gone_is_deleted: bool,
+    /// Whether only a `429` is retried: see [`Client::once`].
+    rate_limits_only: bool,
 }
 
 /// What [`Client::dispatch_as`] hands back: the last response, and where it came from when
@@ -848,7 +850,9 @@ impl Client {
     }
 
     /// The same client — instance, credential, transport — that sends each request once, with
-    /// no retry: for a write that is not safe to repeat.
+    /// no retry after an answer that may have been lost: for a write that is not safe to repeat.
+    /// A `429` is still retried as the policy allows, since a rate limit refuses a request before
+    /// anything is done; a `5xx` or a transport failure is not.
     ///
     /// A `DELETE` is retried by default, as HTTP calls it idempotent, but not every route is: one
     /// that names its target by id *or by name* (Gitea's `DELETE /milestones/{id}` falls back to
@@ -856,7 +860,7 @@ impl Client {
     /// after an answer that was lost. Send such a request through this client, and settle a lost
     /// answer by reading back.
     pub fn once(&self) -> Client {
-        self.derived(RetryPolicy::none(), self.inner.gone_is_deleted)
+        self.derived(self.inner.retry, self.inner.gone_is_deleted, true)
     }
 
     /// The same client, for a `DELETE` of one thing by an id that is never reused (an
@@ -866,12 +870,12 @@ impl Client {
     /// delete that was done. A `404` to the first attempt is still the error it is, and so is
     /// one that does not read as Gitea's JSON (a proxy's page).
     pub fn deleting(&self) -> Client {
-        self.derived(self.inner.retry, true)
+        self.derived(self.inner.retry, true, self.inner.rate_limits_only)
     }
 
     /// This client with its own retry policy and [`Client::deleting`] switch; everything else
     /// is shared or copied.
-    fn derived(&self, retry: RetryPolicy, gone_is_deleted: bool) -> Client {
+    fn derived(&self, retry: RetryPolicy, gone_is_deleted: bool, rate_limits_only: bool) -> Client {
         Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
@@ -893,6 +897,7 @@ impl Client {
                 upgrade_warned: AtomicBool::new(self.inner.upgrade_warned.load(Ordering::Relaxed)),
                 clock_warned: AtomicBool::new(self.inner.clock_warned.load(Ordering::Relaxed)),
                 gone_is_deleted,
+                rate_limits_only,
             }),
         }
     }
@@ -935,6 +940,7 @@ impl Client {
                 upgrade_warned: AtomicBool::new(false),
                 clock_warned: AtomicBool::new(false),
                 gone_is_deleted: false,
+                rate_limits_only: false,
             }),
         }
     }
@@ -1274,9 +1280,12 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
-                        // A bound that this wait would cross ends the request with this answer.
+                        // A bound that this wait would cross ends the request with this answer;
+                        // under `once`, so does any reason but a rate limit.
                         retry::Decision::Retry { after, reason }
-                            if bound::may_retry(started, after) =>
+                            if bound::may_retry(started, after)
+                                && (!self.inner.rate_limits_only
+                                    || reason == retry::RetryReason::RateLimited) =>
                         {
                             // A bare hop's outage is that host's (an object store's), not the
                             // instance's.
@@ -1303,7 +1312,7 @@ impl Client {
                     );
                     match decision {
                         retry::Decision::Retry { after, reason }
-                            if bound::may_retry(started, after) =>
+                            if bound::may_retry(started, after) && !self.inner.rate_limits_only =>
                         {
                             let host =
                                 e.ctx.host.clone().unwrap_or_else(|| self.inner.host.clone());
@@ -2120,6 +2129,7 @@ impl ClientBuilder {
                 upgrade_warned: AtomicBool::new(false),
                 clock_warned: AtomicBool::new(false),
                 gone_is_deleted: false,
+                rate_limits_only: false,
             }),
         })
     }
@@ -2961,6 +2971,24 @@ mod tests {
         let e = c.once().empty(Request::delete("/repos/o/r/milestones/7")).await.unwrap_err();
         assert!(matches!(*e.kind, ErrorKind::ServerError { .. }), "{e:?}");
         assert_eq!(t.call_count(), 1);
+    }
+
+    /// [`Client::once`] still retries a `429`: a rate limit refuses the request before anything
+    /// is done, so the delete it refused has not happened.
+    #[tokio::test]
+    async fn once_still_retries_a_rate_limit() {
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::DELETE,
+            "/api/v1/repos/o/r/milestones/7",
+            vec![Canned::new(429), Canned::new(204)],
+        ));
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap();
+        c.once().empty(Request::delete("/repos/o/r/milestones/7")).await.unwrap();
+        assert_eq!(t.call_count(), 2);
     }
 
     /// A client over `t` that retries with no wait between tries.
