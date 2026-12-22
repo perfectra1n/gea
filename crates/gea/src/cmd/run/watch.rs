@@ -39,7 +39,7 @@ pub(super) async fn watch(
     let slug = &ctx.slug;
     let expected = match &args.expect_head {
         Some(rev) => {
-            let git = resolve::from_checkout(&ctx.source).then(|| rt.git());
+            let git = resolve::checkout_is_of(rt, ctx).await.then(|| rt.git());
             Some(target::revision(git, api, slug, rev).await?)
         }
         None => None,

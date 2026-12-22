@@ -56,7 +56,7 @@ impl Filter {
             Some(w) => Some(workflow::resolve_file(api, slug, w, None).await?.name),
             None => None,
         };
-        let git = resolve::from_checkout(&ctx.source).then(|| rt.git());
+        let git = resolve::checkout_is_of(rt, ctx).await.then(|| rt.git());
         let head_sha = match &args.commit {
             Some(rev) => Some(target::revision(git, api, slug, rev).await?),
             None => None,

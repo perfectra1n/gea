@@ -21,7 +21,7 @@
 use std::str::FromStr;
 
 use clap::Args as ClapArgs;
-use gitea_core::context::{GitCtx, RepoContext, RepoSource};
+use gitea_core::context::{GitCtx, RepoContext};
 use gitea_core::error::Result;
 use gitea_core::http::encode;
 use gitea_core::types::AbbrevSha;
@@ -288,7 +288,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     support::in_runtime(globals, emit, async |rt, emit| {
         let ctx = rt.repo(globals)?.clone();
-        let cwd = working_dir(rt, &ctx.source, args.target.as_ref())?;
+        let cwd = working_dir(rt, &ctx, args.target.as_ref()).await?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
         let url = build_url(root, args, &resolve_ref(rt, args, &ctx).await?, &cwd)?;
         if args.no_browser {
@@ -325,7 +325,9 @@ async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref
             // The server cannot say (down, an expired token): the checked-out branch, as
             // before there was a question to ask, rather than no page at all. Only for the
             // checkout's own repository: one named by -R or the environment need not have it.
-            Err(_) if from_checkout(&ctx.source) => return Ok(Ref::Branch(candidate.clone())),
+            Err(_) if support::resolve::checkout_is_of(rt, ctx).await => {
+                return Ok(Ref::Branch(candidate.clone()));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -376,21 +378,12 @@ fn needs_ref(args: &Args) -> bool {
 /// — the repository root — for any other target, outside a checkout, and when the repository
 /// was named by `-R` or the environment rather than found from the checkout, where the working
 /// directory is no place in it.
-fn working_dir(rt: &Runtime, source: &RepoSource, target: Option<&Target>) -> Result<String> {
+async fn working_dir(rt: &Runtime, ctx: &RepoContext, target: Option<&Target>) -> Result<String> {
     let dotted = matches!(target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
-    if !from_checkout(source) || !dotted {
+    if !dotted || !support::resolve::checkout_is_of(rt, ctx).await {
         return Ok(String::new());
     }
     Ok(rt.git().show_prefix()?.unwrap_or_default())
-}
-
-/// Whether the repository was found from the checkout (its git config or a remote), rather than
-/// named by `-R` or the environment: only then is the checkout's state about it.
-fn from_checkout(source: &RepoSource) -> bool {
-    match source {
-        RepoSource::GitConfig { .. } | RepoSource::Remote { .. } => true,
-        RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url => false,
-    }
 }
 
 /// Whether `path`'s first segment is `.` or `..`: a path from where the shell is.
@@ -982,19 +975,27 @@ mod output_contract {
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("repository root"), "{e}");
 
-        // At the root of the checkout, and with `-R` naming the repository rather than the
-        // checkout, `.` is the repository root.
+        // At the root of the checkout, `.` is the repository root.
         let (result, printed) =
             t::run_captured(&["browse", "-n", "."], Arc::new(t::transport()), t::checkout);
         result.expect("at the root");
         assert_eq!(printed, format!("{tree}\n"));
+        // `-R` naming this checkout's repository is about this checkout; naming another, the
+        // working directory is no place in it, and `.` is that one's root.
         let (result, printed) = t::run_captured(
             &["browse", "-n", "./x.md", "-R", "o/r", "--branch", "feature"],
             Arc::new(t::transport()),
             in_docs,
         );
-        result.expect("-R");
-        assert_eq!(printed, format!("{tree}/x.md\n"));
+        result.expect("-R o/r");
+        assert_eq!(printed, format!("{tree}/docs/x.md\n"));
+        let (result, printed) = t::run_captured(
+            &["browse", "-n", "./x.md", "-R", "x/y", "--branch", "feature"],
+            Arc::new(t::transport()),
+            in_docs,
+        );
+        result.expect("-R x/y");
+        assert_eq!(printed, "https://forge.test/x/y/src/branch/feature/x.md\n");
     }
 
     /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.

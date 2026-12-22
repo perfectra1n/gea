@@ -139,7 +139,7 @@ pub async fn view(rt: &Runtime, globals: &GlobalOpts, a: &ViewArgs, emit: &mut E
     let name = match &a.branch {
         Some(b) => b.to_string(),
         // The checkout's branch says something only about the checkout's repository.
-        None if resolve::from_checkout(&ctx.source) => {
+        None if resolve::checkout_is_of(rt, ctx).await => {
             resolve::current_or_default_branch(rt.git(), &api, &slug).await?
         }
         None => resolve::default_branch(&api, &slug).await?,

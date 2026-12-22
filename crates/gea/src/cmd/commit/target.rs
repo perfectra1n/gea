@@ -65,7 +65,7 @@ pub async fn resolve(
     let slug = ctx.slug.clone();
     let sha = match rev {
         Some(rev) => resolve::commit_of(api, &slug, rev).await?,
-        None => match here(rt, &ctx.source)? {
+        None => match here(rt, ctx).await? {
             Some(Here::Detached(sha)) => on_server(api, &slug, sha).await?,
             Some(Here::Branch(branch)) => {
                 let tip = resolve::branch_tip(api, &slug, &branch).await?;
@@ -95,7 +95,7 @@ pub async fn list_from(
     let slug = ctx.slug.clone();
     let from = match rev {
         Some(rev) => Some(rev.to_string()),
-        None => match here(rt, &ctx.source)? {
+        None => match here(rt, ctx).await? {
             Some(Here::Branch(branch)) => {
                 let tip = resolve::branch_tip(api, &slug, &branch).await?;
                 resolve::note_if_local_differs(rt.git(), &branch, &tip);
@@ -110,8 +110,8 @@ pub async fn list_from(
 
 /// Where the checkout is, when it is the repository's checkout at all; `None` outside one, or
 /// when `-R`/`$GEA_REPO` named a repository the checkout's branch says nothing about.
-fn here(rt: &Runtime, source: &gitea_core::context::RepoSource) -> Result<Option<Here>> {
-    if !resolve::from_checkout(source) || rt.git().git_dir()?.is_none() {
+async fn here(rt: &Runtime, ctx: &gitea_core::context::RepoContext) -> Result<Option<Here>> {
+    if rt.git().git_dir()?.is_none() || !resolve::checkout_is_of(rt, ctx).await {
         return Ok(None);
     }
     resolve::here(rt.git(), INSTEAD).map(Some)
