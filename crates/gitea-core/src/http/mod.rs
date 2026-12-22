@@ -2078,10 +2078,13 @@ fn json_pointer(path: &serde_path_to_error::Path) -> String {
     if out.is_empty() { "/".to_owned() } else { out }
 }
 
+/// The start of a body, for an error that quotes it. Its JSON loses the values of its secrets
+/// and its URLs their credentials before it is cut: in half a secret nothing says that it is one.
 fn excerpt(bytes: &[u8]) -> String {
     const MAX: usize = 400;
     let s = String::from_utf8_lossy(bytes);
-    let s = s.trim();
+    let s = redact::secrets_in_json_text(s.trim());
+    let s = &*redact::urls_in_text(&s);
     if s.chars().count() <= MAX {
         return s.to_owned();
     }
@@ -2529,6 +2532,16 @@ mod tests {
             panic!("expected Decode, got {:?}", e.kind());
         };
         assert!(expected.contains("array"), "{expected}");
+    }
+
+    /// Bug this prevents: a runner registration answer cut short (so not decodable) quoted in the
+    /// error with its token, and with credentials in a URL it holds.
+    #[test]
+    fn an_excerpt_masks_the_secrets_it_quotes() {
+        let e = excerpt(br#"{"token":"AAAABBBBCCCCDDDD", "url":"https://u:Pq8xZZ@h/o"#);
+        assert!(!e.contains("AAAABBBB"), "{e}");
+        assert!(!e.contains("Pq8xZZ"), "{e}");
+        assert!(e.contains(r#""url""#), "{e}");
     }
 
     #[test]

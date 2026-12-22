@@ -378,6 +378,9 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
 }
 
 fn clip(s: &str) -> String {
+    // Masked before it is cut: in half a secret nothing says that it is one.
+    let s = crate::http::redact::secrets_in_json_text(s);
+    let s = &*crate::http::redact::urls_in_text(&s);
     if s.chars().count() <= EXCERPT {
         return s.to_owned();
     }
@@ -1573,6 +1576,14 @@ mod tests {
         let b = parse_body(&headers(&[("content-type", "text/html")]), b"<html>404 page</html>");
         assert!(b.is_html);
         assert_eq!(b.best_message(), "", "an HTML page is not a message");
+    }
+
+    /// Bug this prevents: a secret in an error body quoted back at the user as its raw excerpt.
+    #[test]
+    fn a_quoted_body_masks_the_secrets_in_it() {
+        let b = parse_body(&headers(&[]), br#"{"sha1":"AAAABBBBCCCCDDDD","id":3"#);
+        assert!(!b.raw.contains("AAAABBBB"), "{}", b.raw);
+        assert!(b.raw.contains(r#""id":3"#), "{}", b.raw);
     }
 
     #[test]
