@@ -1344,7 +1344,8 @@ pub fn landed_commits(
                  but merges)"
             )));
         }
-        refuse_merges_of_their_own(git, &range)?;
+        // The pull request's side only: `M` itself, in `M^1..M`, is Gitea's own merge.
+        refuse_merges_of_their_own(git, &format!("{merge}^1..{merge}^2"))?;
         return Ok(commits);
     }
     // The fallback is the commit that landed, picked whole: never a merge commit.
@@ -1636,8 +1637,8 @@ mod tests {
         let plain = FakeGit::repo().with_response(out("M B1 H")).with_response(out("c1\nc2"));
         assert_eq!(landed_commits(&plain, "M", "B", "H").unwrap(), ["c1", "c2"]);
         let lines = plain.command_lines().join("\n");
-        assert!(lines.contains("rev-list --reverse --no-merges M^1..M"), "{lines}");
-        assert!(!lines.contains("M^1..M^2"), "{lines}");
+        assert!(lines.contains("rev-list --reverse --no-merges M^1..M --"), "{lines}");
+        assert!(!lines.contains("--no-merges M^1..M^2"), "{lines}");
     }
 
     /// Bug this prevents, with real git: a pull request that merged the base into itself and
@@ -1702,6 +1703,19 @@ mod tests {
         sh(&["merge", "-q", "--no-ff", "-m", "Merge clean", "clean"]);
         let landed = sh(&["rev-parse", "HEAD"]);
         assert_eq!(landed_commits(&git, &landed, &base, &d2).unwrap(), [d1, d2]);
+    }
+
+    /// Bug this prevents: Gitea's own merge commit `M`, in `M^1..M`, checked as if it were one of
+    /// the pull request's merges, so every merged pull request's backport was refused on a git
+    /// without `merge-tree --write-tree` (before 2.38). Only the pull request's side, `M^1..M^2`,
+    /// is checked.
+    #[test]
+    fn only_the_pull_requests_own_merges_are_checked() {
+        let git = FakeGit::repo().with_response(out("M B1 H")).with_response(out("c1\nc2"));
+        assert_eq!(landed_commits(&git, "M", "B", "H").unwrap(), ["c1", "c2"]);
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("rev-list --merges --parents M^1..M^2 --"), "{lines}");
+        assert!(!lines.contains("rev-list --merges --parents M^1..M --"), "{lines}");
     }
 
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
