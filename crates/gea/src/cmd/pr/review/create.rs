@@ -322,6 +322,8 @@ async fn send(
     }
     let keep = Keep::of(draft.as_ref(), unknown);
     let (body, typed) = body(rt, args, &event, comments.is_empty(), &keep)?;
+    // The draft's own body, untouched, is not lost by a refusal: nothing to keep.
+    let typed = typed && draft.as_ref().is_none_or(|d| d.body.trim_end() != body.trim_end());
     let kept_text = body.clone();
     let finish = async {
         // Added to a draft, the draft keeps its commit: Gitea moves the whole draft to the
@@ -1625,6 +1627,22 @@ mod tests {
         .unwrap_err();
         let hint = e.ctx.hint.clone().unwrap_or_default();
         assert!(hint.contains("read:user") && !hint.contains("review submit"), "{hint}");
+    }
+
+    /// Bug this prevents: a body that was the draft's own, untouched in the editor, written to a
+    /// recover file on a refusal, though nothing of it was lost.
+    #[test]
+    fn an_untouched_draft_body_is_not_kept_in_a_file() {
+        let was = r#"[{"id":7,"state":"PENDING","body":"half-written","comments_count":1,"user":{"login":"me"}}]"#;
+        let now = r#"[{"id":7,"state":"PENDING","body":"edited in the browser","comments_count":1,"user":{"login":"me"}}]"#;
+        let fake = fake_listing(was, now, Canned::json(200, r#"{"login":"me"}"#), "abc");
+        crate::runtime::testing::configure("editor", "true");
+        let argv =
+            ["pr", "review", "42", "-R", "o/r", "--pending", "-e", "--line", "README.md:1=x"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(!hint.contains("saved in"), "{hint}");
     }
 
     /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
