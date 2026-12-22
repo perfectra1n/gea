@@ -227,9 +227,13 @@ pub async fn mint(
         Err(e) => return Err(e),
     };
     if made.sha1.trim().is_empty() {
-        return Err(may_be_there(support::usage(
-            "the server answered the token request without the token's value".to_owned(),
-        )));
+        let missing = Error::new(ErrorKind::Decode {
+            pointer: "/sha1".to_owned(),
+            expected: "the new token's value, which the answer to the token request lacks"
+                .to_owned(),
+            body_excerpt: "(not shown: it can hold a credential)".to_owned(),
+        });
+        return Err(may_be_there(missing));
     }
     Ok(made)
 }
@@ -559,6 +563,10 @@ mod tests {
             assert_eq!(said.contains("a token named n may have been made"), named, "{said}");
             if named {
                 assert!(said.contains("https://forge.test/user/settings/applications"), "{said}");
+            }
+            // An answer without the value is the server's failing, not a usage error.
+            if named {
+                assert_ne!(e.exit_code(), 2, "{said}");
             }
         }
     }
