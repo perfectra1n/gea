@@ -633,19 +633,37 @@ pub async fn patch_milestone(
     existing: &Milestone,
     patch: &MilestonePatch,
 ) -> Result<Milestone> {
-    let path = format!(
+    let mut patch = patch.clone();
+    if patch.due_on.is_none() {
+        patch.due_on = due_on_as_written(cx, existing).await?;
+    }
+    cx.api.client().json(Request::patch(milestone_path(cx, existing)?).json_body(&patch)?).await
+}
+
+/// `existing`'s due date as the server writes it, in its own zone with its offset, or `None`
+/// when it has none: read by id, which `existing` has, so the lookup cannot fall back to a
+/// title. Not read at all for a milestone listed without one.
+///
+/// The text, not the instant: its date and time are the server's, which is what tells whether
+/// it is the end of a given day there ([`crate::args::DueDay::is_due_on`]), and sent back it
+/// names the same day on every version.
+pub async fn due_on_as_written(cx: &Cx, existing: &Milestone) -> Result<Option<String>> {
+    if existing.due_on.is_none_or(|at| at.is_unset()) {
+        return Ok(None);
+    }
+    let read: serde_json::Value =
+        cx.api.client().json(Request::get(milestone_path(cx, existing)?)).await?;
+    Ok(read.get("due_on").and_then(serde_json::Value::as_str).map(str::to_owned))
+}
+
+/// `/repos/{owner}/{repo}/milestones/{id}` of `existing`.
+fn milestone_path(cx: &Cx, existing: &Milestone) -> Result<String> {
+    Ok(format!(
         "/repos/{}/{}/milestones/{}",
         gitea_core::http::encode::seg(cx.owner()?)?,
         gitea_core::http::encode::seg(cx.name()?)?,
         existing.id
-    );
-    let mut patch = patch.clone();
-    if patch.due_on.is_none() && existing.due_on.is_some_and(|at| !at.is_unset()) {
-        // By id, which `existing` has: the lookup cannot fall back to a title.
-        let read: serde_json::Value = cx.api.client().json(Request::get(path.clone())).await?;
-        patch.due_on = read.get("due_on").and_then(serde_json::Value::as_str).map(str::to_owned);
-    }
-    cx.api.client().json(Request::patch(path).json_body(&patch)?).await
+    ))
 }
 
 pub async fn patch_release(cx: &Cx, id: ReleaseId, patch: &ReleasePatch) -> Result<Release> {

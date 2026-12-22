@@ -319,11 +319,16 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let due = a.deadline;
     if let Some(existing) = existing {
         // Only what differs from the milestone as it is: a value it already has is no change.
+        // The due date is compared as the server writes it, in its own zone.
+        let written = match due {
+            Some(_) => shared::due_on_as_written(cx, &existing).await?,
+            None => None,
+        };
         let patch = MilestonePatch {
             description: description.filter(|d| *d != existing.description),
             state: a.state.filter(|s| existing.state != gitea_model::StateType::from(s.as_str())),
             due_on: due
-                .filter(|d| existing.due_on.is_none_or(|at| !d.is_at(at)))
+                .filter(|d| written.as_deref().is_none_or(|w| !d.is_due_on(w)))
                 .map(DueDay::api_form),
             ..MilestonePatch::default()
         };
@@ -1474,6 +1479,57 @@ mod output_contract {
                 edits.last().map(|c| c.body_str()).as_deref(),
                 Some(r#"{"due_on":"2027-01-15T00:00:00Z"}"#)
             );
+        }
+
+        /// Bug this prevents: `create --update-existing -d D` saying "unchanged" over a due date
+        /// that is the end of another day where the server is, because one instant is the end of
+        /// a day in two zones; and leaving an older gea's 23:59:59 at UTC+13 where it was. The
+        /// stored due date is read as the server writes it and compared in its own zone.
+        #[test]
+        fn update_existing_compares_the_due_date_in_the_servers_zone() {
+            for (written, sent) in [
+                ("2026-12-31T23:59:59+09:00", false),
+                ("2026-12-31T23:59:59Z", false),
+                ("2026-12-31T10:59:59Z", true),
+                ("2026-12-30T23:59:59-11:00", true),
+            ] {
+                let listed =
+                    format!(r#"[{{"id":7,"title":"1.0","state":"open","due_on":"{written}"}}]"#);
+                let fake = t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/repos/o/r/milestones",
+                    t::one_page(&listed),
+                );
+                let one =
+                    format!(r#"{{"id":7,"title":"1.0","state":"open","due_on":"{written}"}}"#);
+                let fake = t::on(
+                    fake,
+                    "GET",
+                    "/api/v1/repos/o/r/milestones/7",
+                    Canned::json(200, one.clone()),
+                );
+                let fake = Arc::new(t::on(
+                    fake,
+                    "PATCH",
+                    "/api/v1/repos/o/r/milestones/7",
+                    Canned::json(200, one),
+                ));
+                let argv = [
+                    "milestone",
+                    "create",
+                    "1.0",
+                    "-d",
+                    "2026-12-31",
+                    "--update-existing",
+                    "-R",
+                    "o/r",
+                ];
+                let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+                result.unwrap();
+                let patches = t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7");
+                assert_eq!(!patches.is_empty(), sent, "{written}");
+            }
         }
 
         /// The detail view: progress as a share of everything in the milestone, the due date,
