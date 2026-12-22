@@ -65,18 +65,21 @@ impl Cell {
         Self::Drawn(text.into())
     }
 
-    /// The cell's content as given: text not yet defanged, or what gea drew.
-    pub fn as_str(&self) -> &str {
+    /// The cell as it is shown on `term`: defanged as its kind is, or what gea drew. The one
+    /// way to read a cell for display.
+    pub fn shown(&self, term: &Term) -> String {
         match self {
-            Self::Name(s) | Self::Prose(s) | Self::Drawn(s) => s,
+            Self::Name(text) => defang_cell(text, term, defang_line),
+            Self::Prose(text) => defang_cell(text, term, defang_prose_line),
+            Self::Drawn(drawn) => drawn.clone(),
         }
     }
 
-    fn into_shown(self, term: &Term) -> String {
+    /// The cell's content exactly as given, the server's text not defanged. Never for display:
+    /// only for a test, or for machine output, which is not drawn for a terminal.
+    pub fn raw_unsafe(&self) -> &str {
         match self {
-            Self::Name(text) => defang_cell(&text, term, defang_line),
-            Self::Prose(text) => defang_cell(&text, term, defang_prose_line),
-            Self::Drawn(drawn) => drawn,
+            Self::Name(s) | Self::Prose(s) | Self::Drawn(s) => s,
         }
     }
 }
@@ -139,7 +142,7 @@ impl Table {
         S: Into<Cell>,
     {
         let term = self.term;
-        self.rows.push(cells.into_iter().map(|c| c.into().into_shown(&term)).collect());
+        self.rows.push(cells.into_iter().map(|c| c.into().shown(&term)).collect());
         self
     }
 

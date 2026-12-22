@@ -347,6 +347,12 @@ async fn view(
     emit.detail(as_json(&entry, &parsed, &state), rows)
 }
 
+/// The lines `workflow run --follow` says on stderr before the logs: each value as a cell of its
+/// kind shows it, defanged, never as the server sent it.
+fn follow_summary(rows: &[(String, Cell)], term: &crate::output::Term) -> Vec<String> {
+    rows.iter().map(|(key, value)| format!("{key}: {}", value.shown(term))).collect()
+}
+
 /// How many of a workflow's newest runs `workflow view` lists.
 const RECENT_RUNS: i32 = 5;
 
@@ -451,8 +457,8 @@ async fn dispatch(
     }
     // Following: the logs are the output, so the summary goes to stderr, always: a script that
     // captures the logs still needs to know which run they are.
-    for (key, value) in &rows[..4] {
-        support::warn(&format!("{key}: {}", value.as_str()));
+    for line in follow_summary(&rows[..4], rt.term()) {
+        support::warn(&line);
     }
     if started.workflow_run_id == 0 {
         // The dispatch went through, so this is not a failure of the command: there is only no
@@ -1130,6 +1136,16 @@ fn read_input(source: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// **Security.** Bug this prevents: `workflow run --follow` printing the run's URL, as
+    /// the server sent it, in the summary it writes before the logs: an SGR or a hyperlink in it
+    /// passed the stderr filter. Each value is shown as its cell shows it, defanged.
+    #[test]
+    fn the_follow_summary_shows_values_defanged() {
+        let rows = vec![("url".to_owned(), Cell::name("https://x\x1b[8mhidden\x1b[0m"))];
+        let lines = super::follow_summary(&rows, &crate::output::Term::tty(80));
+        assert_eq!(lines, ["url: https://x^[[8mhidden^[[0m"]);
+    }
+
     /// The repository the tests' commands run against.
     fn here() -> RepoContext {
         crate::cmd::support::testing::here("o", "r")

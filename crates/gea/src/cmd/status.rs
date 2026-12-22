@@ -740,7 +740,7 @@ mod tests {
     #[test]
     fn rows_name_their_repository_and_subject_kind() {
         let row = issue_row(&issue("them/proj", 42, ""));
-        assert_eq!((row[0].as_str(), row[1].as_str()), ("them/proj#42", "t"));
+        assert_eq!((row[0].raw_unsafe(), row[1].raw_unsafe()), ("them/proj#42", "t"));
         let thread =
             |v: Value| -> NotificationThread { serde_json::from_value(v).expect("a thread") };
         let row = activity_row(&thread(json!({
@@ -748,9 +748,16 @@ mod tests {
             "repository": { "id": 1, "full_name": "them/proj" },
             "subject": { "type": "Pull", "title": "needs your review" },
         })));
-        assert_eq!((row[0].as_str(), row[1].as_str()), ("them/proj (Pull)", "needs your review"));
+        assert_eq!(
+            (row[0].raw_unsafe(), row[1].raw_unsafe()),
+            ("them/proj (Pull)", "needs your review")
+        );
         let row = activity_row(&thread(json!({ "id": 2, "subject": { "type": "Issue" } })));
-        assert_eq!(row[0].as_str(), "Issue", "a thread with no repository still names its kind");
+        assert_eq!(
+            row[0].raw_unsafe(),
+            "Issue",
+            "a thread with no repository still names its kind"
+        );
     }
 
     /// "Failing" means what is failing now: a workflow fixed by a later run on the same branch
