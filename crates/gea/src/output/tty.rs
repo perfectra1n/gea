@@ -88,7 +88,10 @@ pub fn path_is_terminal(path: &std::path::Path) -> bool {
 fn probe(path: &std::path::Path) -> bool {
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     #[cfg(test)]
-    PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut probes = PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *probes.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
     std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
         && std::fs::OpenOptions::new()
             .write(true)
@@ -98,12 +101,14 @@ fn probe(path: &std::path::Path) -> bool {
 }
 
 #[cfg(all(unix, test))]
-static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PROBES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// How many paths this process has probed.
+/// How many times this process has probed `path`.
 #[cfg(all(unix, test))]
-fn probes() -> usize {
-    PROBES.load(std::sync::atomic::Ordering::SeqCst)
+fn probes(path: &std::path::Path) -> usize {
+    let probes = PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    probes.get(path).copied().unwrap_or(0)
 }
 
 /// Whether the file `--output` names is a terminal device: never, off Unix.
@@ -276,11 +281,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out");
         std::fs::write(&path, "").unwrap();
-        let before = probes();
+        // Counted for this path alone: another test probing another path cannot race it.
         assert!(!path_is_terminal(&path));
         assert!(!path_is_terminal(&path));
-        assert!(!path_is_terminal(std::path::Path::new("/dev/null")));
-        assert_eq!(probes() - before, 2);
+        assert_eq!(probes(&path), 1);
     }
 
     /// A file `--output` names is a terminal only when it is one: a regular file (which must not
