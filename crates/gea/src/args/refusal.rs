@@ -28,6 +28,14 @@ impl Refusal {
         Self(gitea_core::types::masked_text(&message.into()))
     }
 
+    /// A refusal whose message quotes values already passed through
+    /// [`gitea_core::types::echoed`], which masks what surely carries credentials and keeps the
+    /// rest as typed: masked again broadly, a name such as `alice:deps@v2/bump~` would be hidden
+    /// from the person who has to fix it.
+    pub fn echoing(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
     /// The refusal behind a clap error, when a value parser of ours is what clap is reporting.
     pub fn in_clap(e: &clap::Error) -> Option<&Self> {
         if e.kind() != ClapKind::ValueValidation {

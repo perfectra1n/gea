@@ -114,9 +114,10 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     match why_not(name) {
         None => Ok(raw.to_owned()),
         // The whole value, masked: the part alone may be what masking would have missed.
-        Some(why) => Err(Refusal::new(format!(
+        // Named as typed, so it can be fixed; masked only if it surely carries credentials.
+        Some(why) => Err(Refusal::echoing(format!(
             "{} is not a branch: {name_shown} is not a valid branch name: {why}",
-            gitea_core::types::masked(raw),
+            gitea_core::types::echoed(raw),
             name_shown = "the part after the first `:`"
         ))),
     }
@@ -194,6 +195,9 @@ mod tests {
         // A value that surely holds a password is not sent, and never shown.
         // Ambiguous between a fork's branch and an address: the refusal names the form that is
         // not, and that form is taken.
+        // A fork's head that is no valid ref is named as typed, so it can be fixed.
+        let e = head_branch("alice:deps@v2/bump~").unwrap_err().to_string();
+        assert!(e.contains("alice:deps@v2/bump~"), "{e}");
         let e = head_branch("alice:deps@scope/pkg/v2").unwrap_err().to_string();
         assert!(e.contains("OWNER/REPO:BRANCH") && e.contains("ambiguous"), "{e}");
         assert_eq!(
