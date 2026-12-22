@@ -210,12 +210,12 @@ pub fn find<'a, R: Rule>(
                     // Gitea keeps branch rule names unique, so this is a damaged database:
                     // nothing gea or the API can send picks one of them.
                     None => usage(format!(
-                        "{slug} has several {} {} {:?}, and the routes address them by that \
+                        "{slug} has several {} {} {}, and the routes address them by that \
                          pattern, so no command can tell them apart; ask the instance's \
                          administrator to remove the duplicates",
                         R::NOUN.many,
                         R::NOUN.called,
-                        crate::output::table::defang_line(&name),
+                        crate::output::table::defang_quoted(&name),
                     )),
                 });
             }

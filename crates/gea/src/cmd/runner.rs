@@ -463,13 +463,13 @@ impl Runners<'_> {
                 let ids: Vec<String> = hits.iter().map(|r| r.id.to_string()).collect();
                 let first = ids.first().map_or("", String::as_str);
                 Err(usage(format!(
-                    "{} has {} runners named {:?} (ids {}); Gitea does not require runner names to \
+                    "{} has {} runners named {} (ids {}); Gitea does not require runner names to \
                      be unique, and gea will not guess which you meant. Name one by its id, as in \
                      `{}`; to tell them apart for good, remove one with `{}` and register it \
                      again under another name (Gitea cannot rename a runner)",
                     self.scope,
                     hits.len(),
-                    defang_line(name),
+                    crate::output::table::defang_quoted(name),
                     ids.join(", "),
                     self.command(&format!("runner view id:{first}")),
                     self.command(&format!("runner delete id:{first}")),

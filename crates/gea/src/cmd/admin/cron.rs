@@ -84,8 +84,8 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             let known = task_names(api).await?;
             if !known.iter().any(|n| n == &a.task) {
                 return Err(support::usage(format!(
-                    "this instance has no scheduled task called {:?}.\nit knows: {}",
-                    a.task,
+                    "this instance has no scheduled task called {}.\nit knows: {}",
+                    crate::output::table::defang_quoted(&a.task),
                     known.join(", ")
                 )));
             }

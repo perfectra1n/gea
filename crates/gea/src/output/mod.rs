@@ -2018,7 +2018,9 @@ mod tests {
             } else {
                 Some(name)
             };
-            if spec.ends_with('?') && arg.is_some_and(named) {
+            // A local named after a server field, or text already defanged, which debug
+            // quoting would escape a second time.
+            if spec.ends_with('?') && arg.is_some_and(|a| named(a) || a.contains("defang")) {
                 return true;
             }
             rest = &rest[(close + 1).min(rest.len())..];
@@ -2033,6 +2035,9 @@ mod tests {
         assert!(debug_quotes_a_named_local(r#"format!("remote {:?} is", name)"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("put it on {title}")"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("{:?}", e.kind())"#, fields));
+        // Debug quoting of text already defanged escapes it twice (`^[` becomes `"^["`, a `\`
+        // doubled): `defang_quoted` is the one quoting.
+        assert!(debug_quotes_a_named_local(r#"format!("called {:?}", defang_line(n))"#, fields));
         // A positional placeholder is read as its argument.
         assert!(debug_quotes_a_named_local(r#"format!("{0:?} and {0}", title)"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("{1:?} {0}", title, e.kind())"#, fields));
