@@ -40,6 +40,9 @@ const NO_PROMPT_ARGS: [&str; 4] = ["-c", "core.askPass=", "-c", "credential.inte
 /// and hooks git runs share its environment, and a gea run that way must never be taken for it.
 const REFUSING_ASKPASS: &str = "false";
 
+/// What every git gea runs carries before its subcommand: see [`GitCli::command`].
+const QUIET_SIGNATURES: [&str; 2] = ["-c", "log.showSignature=false"];
+
 /// The variables that tell git which repository, work tree and index to use, wherever it runs:
 /// git sets them for a hook, an `!` alias and `rebase --exec` (in a linked worktree, `GIT_DIR`
 /// and `GIT_WORK_TREE` among them), and a gea started from one inherits them. A git that gea
@@ -212,6 +215,9 @@ impl GitCli {
             find_repository_from_dir(&mut cmd);
         }
         cmd.args(self.trusted.git_args());
+        // No gpg lines among a `log` or `show` gea parses, whatever the user's configuration
+        // says: with `log.showSignature`, git prints them on stdout beside the commits.
+        cmd.args(QUIET_SIGNATURES);
         if self.may_prompt.is_some_and(|may| !may()) {
             cmd.args(NO_PROMPT_ARGS)
                 .env("GIT_TERMINAL_PROMPT", "0")
@@ -477,11 +483,17 @@ mod tests {
     use super::*;
     use crate::context::git::{Checkout, in_the_way};
 
+    /// The arguments of `git fetch origin` as `git` builds them, without [`QUIET_SIGNATURES`],
+    /// which every one carries (asserted here once).
     fn args_of(git: &GitCli) -> Vec<String> {
-        git.command(&[OsString::from("fetch"), OsString::from("origin")])
+        let mut args: Vec<String> = git
+            .command(&[OsString::from("fetch"), OsString::from("origin")])
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
-            .collect()
+            .collect();
+        let at = args.windows(2).position(|w| w == QUIET_SIGNATURES).expect("quiet signatures");
+        args.drain(at..at + 2);
+        args
     }
 
     /// Bug this prevents: `--insecure-skip-tls-verify` reaching the API client but not the
@@ -870,6 +882,34 @@ mod tests {
             assert!(e.to_string().contains("would read a word starting with '-'"), "#{i}: {e}");
         }
         assert_eq!(work(), before, "nothing was touched");
+    }
+
+    /// Bug this prevents: `log.showSignature` set in the user's configuration putting gpg's own
+    /// lines among a `git log` gea parses, so a "gpg: …" line was read as a commit. Every git gea
+    /// runs has it off.
+    #[test]
+    #[cfg(unix)]
+    fn a_shown_signature_never_reaches_a_parsed_log() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let gpg = root.join("fake-gpg");
+        std::fs::write(
+            &gpg,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --verify ] && { echo 'gpg: Signature made by nobody' >&2; echo '[GNUPG:] GOODSIG 0 t'; exit 0; }; done\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED D 1 8 00 0 X' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gpg, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let tree = root.join("r");
+        std::fs::create_dir(&tree).unwrap();
+        git_ok(&tree, &["init", "-q", "-b", "main"]);
+        git_ok(&tree, &["config", "gpg.program", gpg.to_str().unwrap()]);
+        git_ok(&tree, &["config", "log.showSignature", "true"]);
+        git_ok(&tree, &["commit", "-q", "-S", "--allow-empty", "-m", "signed"]);
+        let git = GitCli::in_dir(&tree);
+        let only = git.commits_only_in("HEAD", &["--remotes"]).unwrap();
+        let subjects: Vec<&str> = only.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(subjects, ["signed"], "{only:?}");
     }
 
     /// Every operation git can leave stopped half-way in a work tree is found, from the state it
