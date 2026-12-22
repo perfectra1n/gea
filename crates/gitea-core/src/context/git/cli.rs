@@ -525,16 +525,17 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 /// `TimedOut`) once it has run longer than `limit`. Its stdout and stderr are read as it runs,
 /// so a process that writes a lot cannot block on a full pipe.
 ///
-/// git runs in a process group of its own, and the whole group is stopped at the limit, so a
-/// hook or helper it started stops with it. Once git has exited, its output is waited for only
-/// a moment ([`DRAIN_GRACE`]): a process git started can hold the pipes open after it.
+/// git stays in gea's own process group, so Ctrl-C reaches it as usual. At the limit only git
+/// itself is stopped, by its own handle while it is still this run's unreaped child. Once git has
+/// exited, whatever it wrote is kept: a pipe that something it started still holds open is given
+/// [`DRAIN_GRACE`], then left to its reader thread, which ends when that process closes it.
+/// Nothing is signalled after git has been reaped.
 fn output_within(
     mut cmd: Command,
     limit: Option<std::time::Duration>,
 ) -> std::io::Result<std::process::Output> {
     use std::io::Read as _;
     let Some(limit) = limit else { return cmd.output() };
-    own_group(&mut cmd);
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
@@ -551,81 +552,35 @@ fn output_within(
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let deadline = std::time::Instant::now() + limit;
-    let timed_out = |child: &mut std::process::Child| {
-        stop_group(child);
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("git took longer than {}ms and was stopped", limit.as_millis()),
-        )
-    };
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            return Err(timed_out(&mut child));
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("stopped after it ran longer than {}ms", limit.as_millis()),
+            ));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    // git has exited, and its output is all but read. Something it started may still hold the
-    // pipes open: that is given a moment, then stopped with the rest of the group, which closes
-    // them, and git's own output is kept.
-    let read = |grace| {
-        let stdout = stdout.recv_timeout(grace).ok()?;
-        let stderr = stderr.recv_timeout(grace).ok()?;
-        Some((stdout, stderr))
+    // Each pipe on its own: one that has closed is kept, and only one still held is waited for,
+    // until the grace ends.
+    let grace_ends = std::time::Instant::now() + DRAIN_GRACE;
+    let take = |pipe: &std::sync::mpsc::Receiver<Vec<u8>>| {
+        pipe.recv_timeout(grace_ends.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_default()
     };
-    let (stdout, stderr) = match read(DRAIN_GRACE) {
-        Some(both) => both,
-        None => {
-            stop_group(&mut child);
-            read(DRAIN_GRACE).ok_or_else(|| timed_out(&mut child))?
-        }
-    };
+    let stdout = take(&stdout);
+    let stderr = take(&stderr);
     Ok(std::process::Output { status, stdout, stderr })
 }
 
 /// How long the output of a git that has exited is waited for, once it has: what is left in
 /// the pipes is read at once, unless something git started holds them open.
 const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Start `cmd` in a process group of its own, which [`stop_group`] stops whole.
-#[cfg(unix)]
-fn own_group(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    cmd.process_group(0);
-}
-
-#[cfg(windows)]
-fn own_group(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn own_group(_: &mut Command) {}
-
-/// Stop `child` and every process in its group, then reap it.
-fn stop_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = i32::try_from(child.id()).ok().and_then(rustix::process::Pid::from_raw) {
-        // The group `own_group` made, whose id is the child's own pid: this run's processes only.
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
-    #[cfg(windows)]
-    {
-        // The tree under this run's own child, by its pid; `kill` below is the fallback.
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
 
 #[cfg(test)]
 mod tests {
@@ -662,6 +617,21 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
+    /// Bug this prevents: a git that exited 0 with its output in hand reported as timed out,
+    /// because something it started still held the other pipe: the output that had arrived was
+    /// dropped with the wait for the rest.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_process_keeps_the_output_that_arrived() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo ok; (sleep 5 >/dev/null &)"]);
+        let started = std::time::Instant::now();
+        let out = output_within(cmd, Some(std::time::Duration::from_secs(4))).expect("its output");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
     /// Bug this prevents: a git that has exited, while something it started holds its output,
     /// keeping completion waiting for the rest of the limit. Once git has exited, its output is
     /// waited for only a moment.
@@ -675,35 +645,6 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
-    /// Bug this prevents: a git stopped at its limit leaving what it started (a hook, a
-    /// credential helper) running. git runs in a process group of its own, which is stopped
-    /// whole.
-    #[cfg(unix)]
-    #[test]
-    fn a_stopped_process_takes_what_it_started_with_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()));
-        let e = output_within(cmd, Some(std::time::Duration::from_millis(300))).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        let pid = pid.trim();
-        // Reaped by init once killed; give it a moment.
-        let mut alive = true;
-        for _ in 0..50 {
-            let status = std::process::Command::new("sh")
-                .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
-                .status()
-                .unwrap();
-            if !status.success() {
-                alive = false;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(!alive, "the background sleep {pid} outlived the stopped process");
-    }
     use crate::context::git::{Checkout, in_the_way};
 
     /// The arguments of `git fetch origin` as `git` builds them, without [`QUIET_SIGNATURES`],
