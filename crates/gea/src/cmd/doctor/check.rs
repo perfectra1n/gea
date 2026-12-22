@@ -218,7 +218,7 @@ fn runs_as_shown(command: &str) -> bool {
     let angled = command.contains(['<', '>']);
     let placeholder = command.split_whitespace().any(|word| {
         // `SHA256:…`: a key's fingerprint, to be filled in.
-        if word.starts_with("SHA256:") {
+        if word.starts_with("SHA256:") || names_an_example_host(word) {
             return true;
         }
         let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
@@ -226,6 +226,18 @@ fn runs_as_shown(command: &str) -> bool {
     });
     let placeholder = angled || placeholder;
     !placeholder && !command.contains("/path/to/") && !command.contains("config set headers")
+}
+
+/// Whether `word` names one of the hosts reserved for examples (RFC 2606: `example.org`,
+/// `.com`, `.net`, and any name under them), which a remedy writes for a host to fill in.
+fn names_an_example_host(word: &str) -> bool {
+    word.split(['/', ':', '=', '@', '\'', '"'])
+        .map(|part| part.trim_end_matches('.').to_ascii_lowercase())
+        .any(|part| {
+            ["example.org", "example.com", "example.net"]
+                .iter()
+                .any(|e| part == *e || part.ends_with(&format!(".{e}")))
+        })
 }
 
 impl std::fmt::Display for Fix {
@@ -429,6 +441,9 @@ mod tests {
             "gea config set headers 'NAME:' --host forge.test",
             "gea config set ssh_host ALIAS --host forge.test",
             "gea --otp <CODE> <command>",
+            "gea auth login --host git.example.org",
+            "NO_PROXY=git.example.org gea auth status",
+            "gea auth login --host https://example.org",
             "gea auth login --ssh-key <key file> --host forge.test",
             "ssh-add <key file>",
             "gea auth login --with-password --otp 123456 --host forge.test",
