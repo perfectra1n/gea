@@ -170,8 +170,8 @@ pub fn holds_a_url_token(raw: &str) -> bool {
 /// The userinfo of every URL in `raw`: after each `://`, up to the next whitespace, the text
 /// before an `@`. Ended at the authority's end (`/`, `?` or `#`) when an `@` comes before it,
 /// as a URL parser reads one; else, as [`credentials_before_a_repository`] reads a password
-/// with a `/` in it, at an `@` after a `user:` that a real host follows
-/// (`https://ada:pa/ss@forge.test/…`), so a password's `/`, `?` or `#` does not end it; never
+/// with a `/` in it, at an `@` after a `user:` that a host follows (a real one, `localhost`, or
+/// a one-word host before an OWNER/NAME path: `https://ada:pa/ss@forge.test/…`), so a password's `/`, `?` or `#` does not end it; never
 /// after a `HOST:PORT`. An `@` in a path (`https://h/o/r/@x`, `https://h:4873/@acme.io`) is no
 /// userinfo.
 fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
@@ -193,9 +193,16 @@ fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
         if digits(port) {
             return None;
         }
+        // The host after the `@`: a real one, `localhost`, or a one-word host before an
+        // OWNER/NAME path, as `carries_credentials` reads one.
         word.match_indices('@').map(|(at, _)| at).find_map(|at| {
-            let host = word[at + 1..].split(['/', '?', '#']).next().unwrap_or_default();
-            real_host(host, true).then_some(&word[..at])
+            let rest = &word[at + 1..];
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let path = rest[host.len()..].split(['?', '#']).next().unwrap_or_default();
+            let one_word = !host.is_empty()
+                && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                && path.split('/').filter(|s| !s.is_empty()).count() >= 2;
+            (real_host(host, true) || host == "localhost" || one_word).then_some(&word[..at])
         })
     })
 }
@@ -764,6 +771,15 @@ mod tests {
         // A password holding a `/`, `?` or `#` still ends at the `@` a real host follows.
         for slashed in ["x=https://a:p/ss@h.example/o", "x=https://a:p?ss@h.example/o"] {
             assert!(written_as_address(slashed), "{slashed}");
+        }
+        // So it does where `localhost`, or a one-word host before an OWNER/NAME path, follows.
+        for slashed in [
+            "x=https://ada:pa/ss@localhost",
+            "x=https://ada:pa/ss@localhost/o",
+            "x=https://ada:pa/ss@gitea/o/r",
+        ] {
+            assert!(written_as_address(slashed), "{slashed}");
+            assert!(holds_a_url_password(slashed), "{slashed}");
         }
         // An `@` in a path is no userinfo, a dotted name after it (a scoped package) included.
         assert!(!written_as_address("Mirror to https://h.example:3000/o/@x"));
