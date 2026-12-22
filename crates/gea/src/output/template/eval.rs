@@ -73,7 +73,16 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
             Node::Text(t) => out.push_str(t),
             Node::Emit { expr, .. } => {
                 let v = eval(ctx, expr, dot)?;
-                out.push_str(&to_text(&v));
+                let text = to_text(&v);
+                // On a terminal, what is printed is defanged here, the last step before the
+                // output, unless gea drew it (`color`, `autocolor`, `hyperlink`, whose text was
+                // defanged first). The data's strings are defanged already, so this catches a
+                // `range` key, which is bound raw, and whatever a function built from one.
+                if ctx.term.tty && !drawn(expr) {
+                    out.push_str(&crate::output::table::defang_block(&text));
+                } else {
+                    out.push_str(&text);
+                }
             }
             Node::Assign { name, value, .. } => {
                 let v = eval(ctx, value, dot)?;
@@ -88,7 +97,7 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
             }
             Node::Range { over, key, val, body, otherwise, .. } => {
                 let subject = eval(ctx, over, dot)?;
-                let pairs = iterate(&subject, ctx.term.tty);
+                let pairs = iterate(&subject);
                 if pairs.is_empty() {
                     let depth = ctx.vars.len();
                     walk(ctx, otherwise, dot, out)?;
@@ -110,6 +119,22 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
         }
     }
     Ok(())
+}
+
+/// Whether `expr`'s value holds text gea drew: a call in it styles text (`color`, `autocolor`,
+/// `hyperlink`, whose text was defanged first), so defanging the whole would undo the styling.
+/// `printf "%s" (color "red" .x)` is drawn; `printf "%s" $k` is not.
+fn drawn(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { name, args, .. } => {
+            matches!(
+                name.as_str(),
+                "color" | "autocolor" | "hyperlink" | "tablerow" | "tablerender"
+            ) || args.iter().any(drawn)
+        }
+        Expr::Pipe(lhs, rhs) => drawn(lhs) || drawn(rhs),
+        _ => false,
+    }
 }
 
 fn eval(ctx: &mut Ctx, expr: &Expr, dot: &Value) -> Result<Value, Error> {
@@ -203,20 +228,16 @@ pub fn truthy(v: &Value) -> bool {
 /// document order (`serde_json`'s `preserve_order` feature keeps it). Anything else yields
 /// nothing, so `{{range .not_a_list}}` is empty rather than an error.
 ///
-/// Drawn for a terminal, a key is defanged as prose here, where a template can print it: the
-/// data's keys are otherwise left as they are, so a lookup finds the field it names.
-fn iterate(v: &Value, tty: bool) -> Vec<(Value, Value)> {
+/// A key is bound as it is, so a function given it works on the key itself; it is defanged
+/// where it is printed (see [`walk`]).
+fn iterate(v: &Value) -> Vec<(Value, Value)> {
     match v {
         Value::Array(items) => {
             items.iter().enumerate().map(|(i, v)| (Value::from(i), v.clone())).collect()
         }
-        Value::Object(map) => map
-            .iter()
-            .map(|(k, v)| {
-                let key = if tty { crate::output::table::defang_prose_line(k) } else { k.clone() };
-                (Value::from(key), v.clone())
-            })
-            .collect(),
+        Value::Object(map) => {
+            map.iter().map(|(k, v)| (Value::from(k.clone()), v.clone())).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -291,6 +312,18 @@ mod tests {
     fn range_with_index_and_element() {
         let d = json!(["a", "b"]);
         assert_eq!(r("{{range $i, $v := .}}{{$i}}={{$v}} {{end}}", d), "0=a 1=b ");
+    }
+
+    /// Bug this prevents: `range` binding a key already defanged, so a function given `$k`
+    /// (`printf`, a lookup by it) worked on text that is not the key. The key is bound as it is
+    /// and defanged where it is printed, on a terminal, `printf` included.
+    #[test]
+    fn a_range_key_is_bound_raw_and_defanged_where_printed() {
+        let data = json!({"k\u{1b}": 1});
+        assert_eq!(iterate(&data)[0].0, json!("k\u{1b}"));
+        let term = Term::tty(80);
+        let nodes = parse(r#"{{range $k, $v := .}}{{printf "%s!" $k}}{{end}}"#).unwrap();
+        assert_eq!(render(&nodes, &data, &term).unwrap(), "k^[!");
     }
 
     #[test]
