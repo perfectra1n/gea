@@ -140,33 +140,42 @@ pub fn holds_a_url_password(raw: &str) -> bool {
 }
 
 /// The userinfo of every URL in `raw`: after each `://`, up to the next whitespace, the text
-/// before an `@`. Ended at the authority's end (`/`, `?` or `#`) when an `@` comes before it,
-/// as a URL parser reads one; else, as [`credentials_before_a_repository`] reads a password
-/// with a `/` in it, at an `@` after a `user:` that a host follows (a real one, `localhost`, or
-/// a one-word host before an OWNER/NAME path: `https://ada:pa/ss@forge.test/…`), so a
-/// password's `/`, `?` or `#` does not end it; never after a `HOST:PORT`. An `@` in a path
-/// (`https://h/o/r/@x`, `https://h:4873/@acme.io`) is no userinfo.
+/// before an `@`. Read as follows, since a password may hold a `/`, `?` or `#`, which a URL
+/// parser would take for the authority's end:
+///
+/// 1. An `@` before the authority's first `/`, `?` or `#` ends the userinfo there, as a URL
+///    parser reads one (`https://ada:s3cret@forge.test/…`).
+/// 2. Else, an authority that is a dotted host or `localhost`, a `:`, a port of digits and then
+///    a `/` (`https://npm.example:4873/@acme.io/…`, a scoped package in a path) is a
+///    `HOST:PORT`, and holds no userinfo whatever `@` follows.
+/// 3. Else, a `user:` in front of the first `/`, `?` or `#` starts a userinfo that ends at the
+///    first `@` a host follows: a real one, `localhost`, or a one-word host before an
+///    OWNER/NAME path, as [`carries_credentials`] reads one (`https://ada:pa/ss@forge.test/…`,
+///    `https://ada:2024#Winter@forge.test/…`, `https://ada:1234/x@forge.test/…`: a user with no
+///    `.` in it before digits is a password's, not a port's).
+///
+/// An `@` in a path (`https://h/o/r/@x`) is no userinfo.
 pub fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
     raw.match_indices("://").filter_map(|(i, _)| {
         let rest = &raw[i + 3..];
         let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
         let authority = word.split(['/', '?', '#']).next().unwrap_or_default();
+        // 1. A URL parser's reading.
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
             return Some(userinfo);
         }
-        // A user then a `:` before any `/`, `?` or `#`: what a password may hold follows. Not
-        // a `HOST:PORT` (`npm.example:4873/@acme.io/…`, a scoped package in a path): a port is
-        // all digits, where a password that is would hold no `/`, `?` or `#` to be read past.
-        let (user, after) = word.split_once(':')?;
-        if user.is_empty() || user.contains(['/', '?', '#']) {
+        let (user, port) = authority.split_once(':')?;
+        if user.is_empty() {
             return None;
         }
-        let port = after.split(['/', '?', '#']).next().unwrap_or_default();
-        if digits(port) {
+        // 2. A `HOST:PORT` then a `/`.
+        let slash_follows =
+            word[authority.len()..].starts_with('/') || authority.len() == word.len();
+        let host = user.contains('.') || user.eq_ignore_ascii_case("localhost");
+        if host && digits(port) && slash_follows {
             return None;
         }
-        // The host after the `@`: a real one, `localhost`, or a one-word host before an
-        // OWNER/NAME path, as `carries_credentials` reads one.
+        // 3. A password read past its `/`, `?` and `#`, to an `@` a host follows.
         word.match_indices('@').map(|(at, _)| at).find_map(|at| {
             let rest = &word[at + 1..];
             let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -174,7 +183,8 @@ pub fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
             let one_word = !host.is_empty()
                 && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 && path.split('/').filter(|s| !s.is_empty()).count() >= 2;
-            (real_host(host, true) || host == "localhost" || one_word).then_some(&word[..at])
+            let localhost = host.eq_ignore_ascii_case("localhost");
+            (real_host(host, true) || localhost || one_word).then_some(&word[..at])
         })
     })
 }
@@ -761,6 +771,27 @@ mod tests {
         ] {
             assert!(!written_as_address(scoped), "{scoped}");
             assert!(!holds_a_url_password(scoped), "{scoped}");
+        }
+    }
+
+    /// Bug this prevents: a password that is digits up to a `#` or a `/`
+    /// (`https://ada:2024#Winter@forge.test/…`, `https://ada:1234/x@forge.test/…`) read as a
+    /// `HOST:PORT`, so its URL was not seen to carry one. Only a dotted host or `localhost`
+    /// with a port, then a `/`, is a `HOST:PORT` whatever `@` follows (a scoped package).
+    #[test]
+    fn a_password_of_digits_is_no_port() {
+        for (url, userinfo) in [
+            ("x=https://ada:2024#Winter@forge.test/o/r", Some("ada:2024#Winter")),
+            ("x=https://ada:1234/x@forge.test/o/r", Some("ada:1234/x")),
+            ("x=https://ada:pa/ss@forge.test/o/r", Some("ada:pa/ss")),
+            ("x=https://ada:s3cret@forge.test/o/r", Some("ada:s3cret")),
+            ("Publish to https://npm.example:4873/@acme.io/widgets", None),
+            ("Publish to https://localhost:4873/@acme.io/widgets", None),
+            ("Mirror to https://h.example:3000/o/@x", None),
+            ("Mirror to https://forge.test/o/r/@types/node", None),
+        ] {
+            assert_eq!(url_userinfos(url).next(), userinfo, "{url}");
+            assert_eq!(written_as_address(url), userinfo.is_some(), "{url}");
         }
     }
 
