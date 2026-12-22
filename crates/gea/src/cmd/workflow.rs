@@ -1721,6 +1721,10 @@ mod tests {
             "Mirror to https://ada.lovelace:2024/x@forge.test/o/r",
             "Publish to https://[::1]:4873/@acme.io/widgets",
             "Mirror to https://forge.test:/o/@acme.io",
+            // A URL no parser reads but with no `@` to hide a password behind.
+            "Check http:// links",
+            "Lint (*://)",
+            "Probe https://localhost:99999/x",
         ] {
             assert_eq!(workflow_arg(ok).unwrap(), ok);
         }

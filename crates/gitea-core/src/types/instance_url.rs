@@ -141,8 +141,10 @@ pub enum UrlReading {
     /// A URL with a userinfo: `git_login` when it is `git`'s login alone (`git@host`), which
     /// hides nothing; else a password, or a user name, which no shape tells from a token.
     Userinfo { git_login: bool },
-    /// Text that starts like a URL and that no URL parser reads (a password holding a `/`, `?`
-    /// or `#`, `https://ada:pa/ss@host/…`, is one): nothing can say safely what it holds.
+    /// Text that starts like a URL, that no URL parser reads, and that has an `@` after its
+    /// `://` (a password holding a `/`, `?` or `#`, `https://ada:pa/ss@host/…`, is one):
+    /// nothing can say safely what it holds. One with no `@` there hides no password, and is
+    /// [`UrlReading::Plain`].
     Unreadable,
 }
 
@@ -170,7 +172,13 @@ pub fn url_readings(raw: &str) -> Vec<UrlReading> {
                 Ok(u) => UrlReading::Userinfo {
                     git_login: u.username() == "git" && u.password().is_none(),
                 },
-                Err(_) => UrlReading::Unreadable,
+                // Unreadable only where a password could hide: an `@` after the `://`, in what
+                // would be its authority or path. Else (`http://` alone, a port out of range)
+                // it hides nothing.
+                Err(_) if token[token.find("://").map_or(0, |at| at + 3)..].contains('@') => {
+                    UrlReading::Unreadable
+                }
+                Err(_) => UrlReading::Plain,
             });
         }
     }
@@ -796,6 +804,11 @@ mod tests {
             // A URL inside another's query is read too.
             ("https://h.example/go?u=https://a:b@x.example/y", vec![Plain, other]),
             ("CI: lint", vec![]),
+            // A URL no parser reads with no `@` after its `://` hides no password: plain.
+            ("Check http:// links", vec![Plain]),
+            ("Lint (*://)", vec![Plain]),
+            ("Probe https://localhost:99999/x", vec![Plain]),
+            ("Probe https://localhost:99999/x@forge.test/o", vec![Unreadable]),
         ] {
             assert_eq!(url_readings(text), want, "{text}");
             let address = written_as_url(unwrapped(text)) || want.iter().any(|r| *r != Plain);
