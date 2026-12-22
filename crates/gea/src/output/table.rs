@@ -442,7 +442,6 @@ fn escape(text: &str, keep: Keep) -> String {
 /// styled is a [`Cell::Drawn`]), `render::fact` every detail value, and each free-form view
 /// ([`defang_line`], [`defang_block`]) the server text it prints.
 pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
-    let bytes = text.as_bytes();
     let mut out = String::new();
     let mut copied = 0; // `text[..copied]` is in `out` (or needed no change)
     let mut i = 0;
@@ -451,7 +450,7 @@ pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
         let rest = &text[i..];
         let Some(c) = rest.chars().next() else { break };
         if c == '\x1b'
-            && let Some(len) = drawn_sequence(&bytes[i..])
+            && let Some(len) = drawn_sequence(&text[i..])
         {
             i += len;
             continue;
@@ -478,17 +477,20 @@ pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The length of the escape sequence `seq` starts with when it is one gea draws: an SGR
-/// (`ESC [`, digits, `;` and `:`, then `m`) or an OSC 8 hyperlink (`ESC ] 8 ;`, printable ASCII,
-/// then the `ESC \` terminator).
-fn drawn_sequence(seq: &[u8]) -> Option<usize> {
-    if let Some(params) = seq.strip_prefix(b"\x1b[") {
+/// (`ESC [`, digits, `;` and `:`, then `m`) or an OSC 8 hyperlink (`ESC ] 8 ;`, printable
+/// characters, then the `ESC \` terminator).
+fn drawn_sequence(seq: &str) -> Option<usize> {
+    if let Some(params) = seq.as_bytes().strip_prefix(b"\x1b[") {
         let n =
             params.iter().take_while(|b| b.is_ascii_digit() || matches!(b, b';' | b':')).count();
         return (params.get(n) == Some(&b'm')).then_some(2 + n + 1);
     }
-    let body = seq.strip_prefix(b"\x1b]8;")?;
-    let n = body.iter().take_while(|b| (0x20..0x7f).contains(*b)).count();
-    body[n..].starts_with(b"\x1b\\").then_some(4 + n + 2)
+    // Any printable target: gea's own are percent-encoded to ASCII, but a link is still one
+    // with a non-ASCII character in it. A control (an ESC that is not the terminator, a BEL)
+    // ends the match, and the sequence is escaped.
+    let body = seq.strip_prefix("\x1b]8;")?;
+    let n: usize = body.chars().take_while(|c| !c.is_control()).map(char::len_utf8).sum();
+    body[n..].starts_with("\x1b\\").then_some(4 + n + 2)
 }
 
 #[cfg(test)]

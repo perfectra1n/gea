@@ -914,6 +914,24 @@ mod tests {
         assert_eq!(fake.call_count(), usize::try_from(pages).unwrap());
     }
 
+    /// Bug this prevents: a link whose address is not ASCII (`/über`) losing its hyperlink on a
+    /// terminal, because the output filter took the non-ASCII target for something gea did not
+    /// draw and escaped the sequence. gea's own links are percent-encoded to ASCII, and the
+    /// filter accepts any printable target.
+    #[test]
+    fn a_link_to_a_non_ascii_page_stays_a_link() {
+        let here = crate::cmd::support::testing::here("o", "r");
+        let term = Term { tty: true, width: 80, color: true, hyperlinks: true };
+        let page =
+            render_page(&term, "Home", "see [it](https://git.example.org/über)\n", 0, false, &here);
+        let shown = crate::output::table::inert(&page);
+        assert!(shown.contains("\x1b]8;;https://git.example.org/%C3%BCber\x1b\\"), "{shown:?}");
+        assert!(!shown.contains("^["), "{shown:?}");
+        // A target gea did not encode still passes, as long as it is printable.
+        let raw = "\x1b]8;;https://h/über\x1b\\x\x1b]8;;\x1b\\";
+        assert_eq!(crate::output::table::inert(raw), raw);
+    }
+
     /// **Security.** Bug this prevents: a wiki page reaching the terminal (through the pager,
     /// which runs `less -R`) with the escape sequences its author committed, so a page could
     /// retitle the window, hide text or fake a link. The title and the page are defanged before

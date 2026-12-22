@@ -144,7 +144,25 @@ pub fn hyperlink(term: &Term, url: &str, text: &str) -> String {
         return text.to_string();
     }
     // ESC ] 8 ; params ; URI ST  <text>  ESC ] 8 ; ; ST
-    format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+    format!("\x1b]8;;{}\x1b\\{text}\x1b]8;;\x1b\\", ascii_uri(url))
+}
+
+/// `url` with every byte outside printable ASCII percent-encoded (`/über` as `/%C3%BCber`): the
+/// form RFC 3986 gives it, and one a terminal cannot mistake for the end of the sequence. A `%`
+/// already there is kept, so an encoded URL is not encoded twice.
+fn ascii_uri(url: &str) -> std::borrow::Cow<'_, str> {
+    if url.bytes().all(|b| b.is_ascii_graphic()) {
+        return std::borrow::Cow::Borrowed(url);
+    }
+    let mut out = String::with_capacity(url.len() + 8);
+    for b in url.bytes() {
+        if b.is_ascii_graphic() {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Byte length of the ANSI escape sequence `s` starts with, if it starts with one.
