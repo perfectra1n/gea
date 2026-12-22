@@ -361,13 +361,24 @@ pub fn defang_line(text: &str) -> String {
 
 /// `text` in double quotes, defanged as a name: how a message quotes a name the server sent (a
 /// label, an asset), in place of Rust's debug quoting, which is not gea's to choose for display.
+///
+/// A `"` or a `\` inside is escaped (`\"`, `\\`), so the text cannot close its quotes and
+/// make what follows read as part of the message.
 pub fn defang_quoted(text: &str) -> String {
-    format!("\"{}\"", defang_line(text))
+    format!("\"{}\"", defang_line(&escape_quotes(text)))
 }
 
 /// [`defang_quoted`] for prose (a title): a joiner or a mark the writer meant is kept.
 pub fn defang_quoted_prose(text: &str) -> String {
-    format!("\"{}\"", defang_prose_line(text))
+    format!("\"{}\"", defang_prose_line(&escape_quotes(text)))
+}
+
+/// `text` with each `\` and `"` escaped by a backslash, for inside double quotes.
+fn escape_quotes(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\\', '"']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// [`defang_line`] for prose on one line (a title, a description in a cell): every control is
@@ -652,6 +663,15 @@ mod tests {
         // A joiner prose keeps anywhere: it reorders nothing.
         assert_eq!(defang_prose_line("main\u{200d}"), "main\u{200d}");
         assert_eq!(defang_line("main\u{200d}"), "main\\u{200d}");
+    }
+
+    /// **Security.** Bug this prevents: a label named `bug" from other/repo (` closing the
+    /// quotes a confirmation puts around it, so `delete label "bug" from other/repo ("…"`
+    /// read as another target. A quote or a backslash inside is escaped.
+    #[test]
+    fn a_quoted_name_cannot_close_its_quotes() {
+        assert_eq!(defang_quoted("bug\" from x (\\"), "\"bug\\\" from x (\\\\\"");
+        assert_eq!(defang_quoted_prose("a \"title\""), "\"a \\\"title\\\"\"");
     }
 
     /// A block keeps its layout (`\t`, `\n`, `\r\n`) and loses the rest of the controls, a

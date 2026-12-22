@@ -20,7 +20,7 @@ use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
-use crate::output::table::{defang_line, defang_prose_line};
+use crate::output::table::{defang_line, defang_prose_line, defang_quoted_prose};
 
 /// The flags a timeline takes, shared by `issue timeline` and `pr timeline`.
 #[derive(Debug, ClapArgs)]
@@ -197,8 +197,11 @@ pub fn describe(event: &TimelineComment, here: &RepoSlug) -> String {
             }
         }
         EventKind::ChangeTitle => {
-            // raw on purpose: a prose table cell, which `Table::row` defangs as prose
-            format!("changed the title from \"{}\" to \"{}\"", event.old_title, event.new_title)
+            format!(
+                "changed the title from {} to {}",
+                defang_quoted_prose(&event.old_title),
+                defang_quoted_prose(&event.new_title)
+            )
         }
         EventKind::IssueRef | EventKind::CommentRef | EventKind::PullRef => {
             format!("referenced this from {}", issue_ref(event.ref_issue.as_ref(), here))
