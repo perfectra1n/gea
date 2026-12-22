@@ -875,6 +875,9 @@ pub enum FastForward {
     Failed,
     /// git refused to overwrite or remove these local files.
     InTheWay(Blocked),
+    /// Moved, but the uncommitted changes `merge.autoStash` put back clash with it: what
+    /// [`support::refuse_conflicts_left`] says, naming them.
+    Conflicts(String),
 }
 
 /// After switching to `base`, bring it up to date with `remote`: the commit `remote` has for it
@@ -885,7 +888,10 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
         return FastForward::Failed;
     };
     match git.merge_ff_only(&tip) {
-        Ok(true) => FastForward::Done,
+        Ok(true) => match support::refuse_conflicts_left(git, base) {
+            Ok(()) => FastForward::Done,
+            Err(e) => FastForward::Conflicts(e.to_string()),
+        },
         Ok(false) => FastForward::Failed,
         Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),
     }

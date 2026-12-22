@@ -84,6 +84,8 @@ async fn tidy(
     by: Match,
 ) -> Result<()> {
     let Here { git, api, term, target } = *here;
+    // The base's fast-forward, done, that left the uncommitted changes in conflict: the answer.
+    let mut left_in_conflict: Option<String> = None;
     let host = target.key;
     let n = found.pr.number;
     if PrState::from(&found.pr).is_open() {
@@ -126,6 +128,7 @@ async fn tidy(
         ),
         Some(Pruned::Deleted { branch, switched_to }) => {
             if let Some(base) = switched_to {
+                let mut conflicts = None;
                 let level =
                     remote.map_or(FastForward::Failed, |r| cleanup::fast_forward(git, base, r));
                 let said = match level {
@@ -139,8 +142,14 @@ async fn tidy(
                         blocked.said(),
                         blocked.them()
                     ),
+                    // Said, and the command's answer once the rest is cleaned up.
+                    FastForward::Conflicts(said) => {
+                        conflicts = Some(said);
+                        format!("switched to {base}, but its fast-forward left conflicts")
+                    }
                 };
                 support::note(term, &defang_line(&said));
+                left_in_conflict = conflicts;
             }
             support::note(term, &defang_line(&format!("deleted local branch {branch}")));
         }
@@ -176,7 +185,10 @@ async fn tidy(
         };
         support::note(term, &defang_line(&said));
     }
-    Ok(())
+    match left_in_conflict {
+        Some(said) => Err(usage(said)),
+        None => Ok(()),
+    }
 }
 
 /// The error for a head branch on the server that has to stay, which `pr clean` exits with;
@@ -757,6 +769,15 @@ mod tests {
             cleanup::fast_forward(&FakeGit::repo(), "main", "origin"),
             cleanup::FastForward::Failed
         );
+        // Bug this prevents: with `merge.autoStash`, a fast-forward whose stashed changes came
+        // back as conflicts reported as done. It says so, naming them.
+        let clashed = advertised().with_status("UU f.txt");
+        match cleanup::fast_forward(&clashed, "main", "origin") {
+            cleanup::FastForward::Conflicts(said) => {
+                assert!(said.contains("now conflicts in f.txt"), "{said}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]
