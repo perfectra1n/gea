@@ -29,6 +29,10 @@
 //! existing review. With no verdict flag they make a `COMMENT` review, the one verdict that cannot
 //! be a mistake.
 //!
+//! **A review is of the code it was written on.** It is sent against `--commit`, or the head read
+//! before any editor opened, never left for Gitea to fill in with the head on arrival: a push
+//! while the review was being written makes it stale rather than an approval of unseen code.
+//!
 //! Each path is checked against the files the pull request changes before anything is sent.
 //! Gitea answers 200 to a comment on a path the diff does not contain, and files it where no view
 //! will ever show it (measured on 28.1), so without the check a typo is a comment that silently
@@ -253,9 +257,12 @@ async fn send(
     emit: &mut Emit,
 ) -> Result<()> {
     let event = event.map_or_else(|| Verdict::default().required(), Ok)?;
+    // With no commit named, the head read before any editor opened: Gitea files a review sent
+    // without one against the head as it is on arrival, so a push while the review was being
+    // written would have it approve code nobody saw. Pinned, Gitea marks it stale instead.
     let commit_id = match &args.commit {
         Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
-        None => pinned,
+        None => pinned.or_else(|| head_of(found)),
     };
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
@@ -295,6 +302,11 @@ async fn send(
     };
     support::note(rt.term(), &note);
     Ok(())
+}
+
+/// The pull request's head as `found` read it, if it says.
+fn head_of(found: &common::Found) -> Option<String> {
+    found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty())
 }
 
 /// Refuse a review that is not pending while I have a pending one on the pull request.
@@ -415,7 +427,7 @@ async fn comments_on_diff(
     keep: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
-    let commit = found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty());
+    let commit = head_of(found);
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
         api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
@@ -794,6 +806,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
+    }
+
+    /// Bug this prevents — read from Gitea 28.4's `CreatePullReview`: a review sent with no
+    /// `commit_id` is filed against the head the server sees when it arrives, so an approval
+    /// typed while someone pushed landed, fresh, on code its author never saw. Every review is
+    /// sent against the head read before any editor opened, which Gitea marks stale if the head
+    /// has moved since.
+    #[test]
+    fn a_review_is_pinned_to_the_head_read_before_any_editor() {
+        for verdict in [&["-a"][..], &["-c", "-b", "x"][..], &["-r", "-b", "x"][..]] {
+            let fake = fake();
+            let mut argv = vec!["pr", "review", "42", "-R", "o/r"];
+            argv.extend_from_slice(verdict);
+            testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+            assert_eq!(sent(&fake)["commit_id"], "abc", "{verdict:?}");
+        }
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //! * **submit** finishes a pending review (`gea pr review --pending`) with a verdict. Without
 //!   `--review` it finds *my* pending review: `state == PENDING` and written by the authenticated
 //!   user. Gitea allows one per user and pull request, but an older server or a race can leave
-//!   two; then the ids are listed and nothing is guessed.
+//!   two; then the ids are listed and nothing is guessed. Gitea files the verdict against the head
+//!   as it is when submitted, so approving (or requesting changes on) a draft written on an older
+//!   head is confirmed first, naming both commits (`--yes` skips the question).
 //! * **delete** removes reviews, several at once (each checked first, confirmed once). The server
 //!   refuses anything but a pending review or one of your own; its message is kept.
 //! * **dismiss** marks someone's review as no longer counting, with a reason (required: the
@@ -34,7 +36,8 @@ Submit your pending review with a verdict.
 
 Without --review, submits your own pending review on the pull request; start one with
 `gea pr review --pending`. A comment or a change request needs a body unless the review
-already has inline comments.
+already has inline comments. Approving or requesting changes on a draft written on an older
+head asks first (--yes skips the question): Gitea files the verdict against the head as it is now.
 
   gea pr review submit --approve
   gea pr review submit 42 --comment -b 'a few nits inline'
@@ -55,6 +58,9 @@ pub struct SubmitArgs {
 
     #[command(flatten)]
     pub body: BodyOpts,
+
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -168,6 +174,22 @@ pub async fn run_submit(
     if wants_words && body.trim().is_empty() {
         return Err(Error::new(ErrorKind::Cancelled));
     }
+    if matches!(event, ReviewStateType::Approved | ReviewStateType::RequestChanges) {
+        // Read again after an editor: a push while it was open moves what Gitea would approve.
+        let head = if args.body.editor {
+            let (o, n) = (&found.slug.owner, &found.slug.name);
+            api.repo().get_pull_request(o, n, found.index()).await?.head.map(|h| h.sha)
+        } else {
+            found.pr.head.as_ref().map(|h| h.sha.clone())
+        };
+        confirm_older_draft(
+            &review,
+            head.as_deref().unwrap_or_default(),
+            &event,
+            &found,
+            args.yes,
+        )?;
+    }
 
     let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
     let submitted = api
@@ -189,6 +211,38 @@ pub async fn run_submit(
         &format!("Submitted review {} on #{} as {}", review.id, found.pr.number, event.as_str()),
     );
     Ok(())
+}
+
+/// Confirm a verdict on a draft written on another commit than the head.
+///
+/// Submitting cannot name a commit: Gitea 28.4's `SubmitPullReview` pins the review to the head
+/// as it is then, so the verdict would be on code the draft never saw, and never marked stale.
+fn confirm_older_draft(
+    review: &PullReview,
+    head: &str,
+    event: &ReviewStateType,
+    found: &common::Found,
+    yes: YesArg,
+) -> Result<()> {
+    let was = review.commit_id.as_str();
+    if was.is_empty() || head.is_empty() || was == head {
+        return Ok(());
+    }
+    let short = |sha: &str| sha.chars().take(7).collect::<String>();
+    let verdict = match event {
+        ReviewStateType::Approved => "approve",
+        _ => "request changes on",
+    };
+    let question = format!(
+        "Pending review {} was written on {}, but #{}'s head is now {}, and Gitea would {verdict} \
+         {} as if the draft had seen it. Submit it anyway?",
+        review.id,
+        short(was),
+        found.pr.number,
+        short(head),
+        short(head)
+    );
+    interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
 
 /// The authenticated user's pending review on this pull request (state `PENDING`, written by
@@ -445,6 +499,36 @@ mod tests {
             run(&["pr", "review", "dismiss", "42", "--review", "9", "-b", " "], &f).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e:?}");
         assert!(e.to_string().contains("-b/--body"), "{e}");
+    }
+
+    /// Bug this prevents — read from Gitea 28.4's `SubmitPullReview`: submitting pins the review
+    /// to the head as it is then, whatever the draft was written on, so a draft started before a
+    /// push was approved as if it had seen the new code. An approval or a change request of a
+    /// draft written on another commit is refused without `--yes`, naming both; a comment is not
+    /// a verdict on the code, and goes ahead.
+    #[test]
+    fn submitting_a_verdict_on_a_draft_of_an_older_head_needs_yes() {
+        let old = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"commit_id":"0ld0ld0ld0ld"}]"#;
+        for verdict in [&["-a"][..], &["-r", "-b", "no"][..]] {
+            let f = fake(old);
+            let mut argv = vec!["pr", "review", "submit", "42", "--no-input"];
+            argv.extend_from_slice(verdict);
+            let e = run(&argv, &f).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{verdict:?}: {e}");
+            let said = e.to_string();
+            assert!(said.contains("0ld0ld0") && said.contains("abc"), "{said}");
+            assert!(said.contains("--yes"), "{said}");
+            assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+
+            argv.push("--yes");
+            run(&argv, &f).unwrap();
+            assert_eq!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").len(), 1);
+        }
+        let f = fake(old);
+        run(&["pr", "review", "submit", "42", "-c", "--no-input"], &f).unwrap();
+        // A draft of the head itself goes ahead.
+        let f = fake(r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"commit_id":"abc"}]"#);
+        run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap();
     }
 
     #[test]
