@@ -1118,6 +1118,8 @@ mod tests {
                 run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap();
             });
             assert_eq!(said.iter().filter(|s| s.contains("not checked")).count(), 1, "{said:?}");
+            // Bug this prevents: the note named only one cause of a refused ref.
+            assert!(said.iter().any(|s| s.contains("read:repository")), "{said:?}");
         }
     }
 
