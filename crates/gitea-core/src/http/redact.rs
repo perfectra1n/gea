@@ -265,8 +265,8 @@ fn schemed_urls_in_text(s: &str) -> Cow<'_, str> {
 /// The userinfo in front of an `@` is read back to whitespace only, never to `=`, `(` or a
 /// quote, since a password may hold any of them (base64's `=` padding above all): read back to
 /// one of them, the rest of the password was left in the clear. Within a word it starts after
-/// the last `/` (the path of an address before it), and a word's leading bracket, quote or
-/// `key=` is not part of it. Each `@` reads back no further than the one before it, so the text
+/// the last `/` (the path of an address before it), and the punctuation in front of its user (a
+/// bracket, a quote, a `key=`, JSON's `{"key":"`, a list's `,`) is not part of it. Each `@` reads back no further than the one before it, so the text
 /// is walked a bounded number of times: linear however many it holds.
 fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
     if !s.contains('@') {
@@ -329,18 +329,26 @@ fn credential_start(before: &str) -> Option<usize> {
     if let Some(after) = rest.strip_prefix("//") {
         return (!after.is_empty() && !after.contains('/')).then_some(start + 2);
     }
-    let colon = rest.find(':')?;
-    if let Some(eq) = rest[..colon].rfind('=') {
-        start += eq + 1;
-    }
+    rest.find(':')?;
     // Within a word, the address before this one ends at its path's last `/`.
     if let Some(slash) = before[start..].rfind('/') {
         start += slash + 1;
     }
-    let (user, password) = before[start..].split_once(':')?;
+    // The user is a word: it starts after the punctuation in front of it (a `key=`, JSON's
+    // `{"key":"`, a list's `,`), which no user name holds. Its `:` is the first one with a user
+    // in front of it: a password may hold a quote or a `:`, and is masked whole.
+    let word = &before[start..];
+    let (colon, from) = word.match_indices(':').find_map(|(colon, _)| {
+        let from = word[..colon].rfind(USER_ENDS).map_or(0, |d| d + 1);
+        (from < colon).then_some((colon, from))
+    })?;
+    let (user, password) = (&word[from..colon], &word[colon + 1..]);
     let scheme_like = SCHEME_LIKE.iter().any(|s| s.eq_ignore_ascii_case(user));
-    (!user.is_empty() && !password.is_empty() && !scheme_like).then_some(start)
+    (!password.is_empty() && !scheme_like).then_some(start + from)
 }
+
+/// What a user name in front of a password never holds, so the user starts after it.
+const USER_ENDS: &[char] = &['"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>', ',', ';', '='];
 
 /// The commit trailers and mail headers that name an address, written without their space
 /// (`Signed-off-by:alice@example.com`, `To:bob@example.com`).
@@ -1328,7 +1336,7 @@ mod tests {
             ("auth=alice:cGFzcw==@h.test/o/r", "auth=<redacted>@h.test/o/r"),
             ("(alice:pa(ss)@h.test/o/r)", "(<redacted>@h.test/o/r)"),
             ("alice:pa\"ss@h.test/o/r", "<redacted>@h.test/o/r"),
-            ("u:p@h.test/x,v:q@h.test/y", "<redacted>@h.test/<redacted>@h.test/y"),
+            ("u:p@h.test/x,v:q@h.test/y", "<redacted>@h.test/x,<redacted>@h.test/y"),
             ("push u:p@gitea:3000/o/r.git", "push <redacted>@gitea:3000/o/r.git"),
             // A dotted host with nothing after it is an address too.
             ("ada:s3cret@forge.test", "<redacted>@forge.test"),
@@ -1345,6 +1353,11 @@ mod tests {
             // A hyphenated user is a user, not a trailer, unless it is a trailer's name.
             ("deploy-bot:ghp_abc@git.example.org", "<redacted>@git.example.org"),
             ("as my-user:pw@host.tld now", "as <redacted>@host.tld now"),
+            // In JSON the credential starts after the quote that opens its string.
+            ("{\"url\":\"ada:s3cret@forge.test/x\"}", "{\"url\":\"<redacted>@forge.test/x\"}"),
+            ("[\"a\",\"ada:s3cret@forge.test\"]", "[\"a\",\"<redacted>@forge.test\"]"),
+            // A password holding a quote and a `:` is masked whole.
+            ("ada:p\"a:ss@forge.test/x", "<redacted>@forge.test/x"),
             // A password with an `@` in it: the userinfo runs to the last `@` before the host.
             ("push ada:p@ss@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
             ("//user:p@ss@forge.test/x", "//<redacted>@forge.test/x"),
@@ -1378,6 +1391,9 @@ mod tests {
             "Co-authored-by:bob@example.org and more",
             "Reviewed-by:carol@example.org",
             "reply-to:dave@example.org",
+            // JSON punctuation is no part of a user name.
+            "{\"website\":\"bob@example.com/page\"}",
+            "{\"a\":1,\"mail\":\"bob@example.com\"}",
             "To:bob@example.com",
             "From:alice@example.com?",
         ] {
