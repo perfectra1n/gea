@@ -26,8 +26,10 @@ use std::borrow::Cow;
 use std::io::Write;
 
 use clap::{ArgMatches, Args};
+use gitea_core::context::{RepoContext, RepoSource};
 use gitea_core::error::{Error, ErrorKind, Result, usage};
 use gitea_core::http::{Accept, Body, Client, Mime, RawResponse, Request, encode, redact};
+use gitea_core::types::RepoSlug;
 use serde_json::Value;
 
 use crate::cmd::support::{self, machine::Triad};
@@ -532,6 +534,18 @@ fn strip_api_prefix(endpoint: &str) -> String {
     format!("/{rest}")
 }
 
+/// The owner and name segments of a `repos/OWNER/NAME/…` path, as written (a placeholder
+/// included), or `None` for a path about no one repository.
+fn repo_in_path(endpoint: &str) -> Option<(&str, &str)> {
+    let path = endpoint.split(['?', '#']).next().unwrap_or_default().trim();
+    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix("api/v1/").unwrap_or(path);
+    let mut segments = path.strip_prefix("repos/")?.split('/');
+    let owner = segments.next().filter(|s| !s.is_empty())?;
+    let name = segments.next().filter(|s| !s.is_empty())?;
+    Some((owner, name))
+}
+
 /// Replace `{owner}`, `{repo}`, and `{branch}`.
 ///
 /// Values are percent-encoded as path segments on the way in: an owner is a single segment, and
@@ -545,11 +559,34 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
             "repo" => rt.repo(globals)?.slug.name.clone(),
             "branch" => {
                 let instead = "the branch in the path instead of {branch}";
-                // A path that spells its repository out does not ask which one this is.
-                if endpoint.contains("{owner}") || endpoint.contains("{repo}") {
-                    support::resolve::current_branch_of(rt, rt.repo(globals)?, instead)?
-                } else {
-                    support::resolve::current_branch(rt.git(), instead)?
+                // The checked-out branch is only this checkout's repository's: a path about
+                // another repository, by placeholder or spelled out, is refused.
+                match repo_in_path(endpoint) {
+                    Some(("{owner}", "{repo}")) => {
+                        support::resolve::current_branch_of(rt, rt.repo(globals)?, instead)?
+                    }
+                    Some((owner, name)) => {
+                        let fill = |seg: &str, from: fn(&RepoSlug) -> &String| -> Result<String> {
+                            Ok(match seg {
+                                "{owner}" | "{repo}" => from(&rt.repo(globals)?.slug).clone(),
+                                literal => literal.to_owned(),
+                            })
+                        };
+                        let named = RepoContext {
+                            host: rt.host().clone(),
+                            login: None,
+                            slug: RepoSlug::new(
+                                fill(owner, |s| &s.owner)?,
+                                fill(name, |s| &s.name)?,
+                            ),
+                            source: RepoSource::Url,
+                        };
+                        support::resolve::current_branch_of(rt, &named, instead)?
+                    }
+                    None if endpoint.contains("{owner}") || endpoint.contains("{repo}") => {
+                        support::resolve::current_branch_of(rt, rt.repo(globals)?, instead)?
+                    }
+                    None => support::resolve::current_branch(rt.git(), instead)?,
                 }
             }
             other => {
@@ -686,6 +723,40 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{repo}: {e}");
             assert!(e.to_string().contains("request path"), "{repo}: {e}");
             assert!(fake.calls().is_empty(), "{repo}: {:?}", fake.calls());
+        }
+    }
+
+    /// Bug this prevents: `gea api 'repos/x/y/branches/{branch}'` in a checkout of o/r on
+    /// `feature` asking x/y about o/r's checked-out branch, which on x/y is another branch or
+    /// none. A path that names its repository fills `{branch}` only in a checkout of that one;
+    /// elsewhere it is refused, asking for the branch, before anything is sent.
+    #[test]
+    fn branch_is_filled_only_in_a_checkout_of_the_repository_the_path_names() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::{Canned, FakeTransport};
+        use std::sync::Arc;
+
+        for endpoint in ["repos/x/y/branches/{branch}", "/api/v1/repos/x/r/branches/{branch}"] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+            let e = testing::run_argv(&["api", endpoint], fake.clone(), testing::checkout)
+                .expect_err("not a checkout of the path's repository");
+            assert_eq!(e.exit_code(), 2, "{endpoint}: {e}");
+            assert!(e.to_string().contains("instead of {branch}"), "{endpoint}: {e}");
+            assert!(fake.calls().is_empty(), "{endpoint}: {:?}", fake.calls());
+        }
+        for endpoint in [
+            "repos/o/r/branches/{branch}",
+            "repos/{owner}/{repo}/branches/{branch}",
+            "repos/{owner}/r/branches/{branch}",
+        ] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+            testing::run_argv(&["api", endpoint], fake.clone(), testing::checkout)
+                .unwrap_or_else(|e| panic!("{endpoint}: {e}"));
+            let calls = fake.calls();
+            assert!(
+                calls.iter().any(|c| c.path.ends_with("/repos/o/r/branches/feature")),
+                "{calls:?}"
+            );
         }
     }
 
