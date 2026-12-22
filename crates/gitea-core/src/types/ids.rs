@@ -27,22 +27,28 @@ pub struct ParseIdError {
 
 impl fmt::Display for ParseIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let digits = self.input.trim().strip_prefix('#');
-        if digits.and_then(positive).is_some() {
-            // Only a database id gets here with `#N`: a number would have parsed.
-            return write!(
-                f,
-                "{:?} is not an id: `#` marks an issue or pull request number, so write the id \
-                 without it",
-                self.input
-            );
+        let input = &self.input;
+        let trimmed = input.trim();
+        if trimmed.starts_with("##") {
+            return write!(f, "{input:?} is not a number: write it with at most one `#`");
         }
-        if self.input.trim().trim_start_matches('#').bytes().all(|b| b.is_ascii_digit())
-            && !self.input.trim().trim_start_matches('#').is_empty()
-        {
-            return write!(f, "{:?} is not an id: they are numbered from 1", self.input);
+        let hashed = trimmed.strip_prefix('#');
+        let digits = hashed.unwrap_or(trimmed);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return write!(f, "{input:?} is not a number");
         }
-        write!(f, "{:?} is not a number", self.input)
+        if digits.bytes().all(|b| b == b'0') {
+            return write!(f, "{input:?} is not an id: they are numbered from 1");
+        }
+        if digits.parse::<i64>().is_err() {
+            return write!(f, "{input:?} is too large to be an id");
+        }
+        // Digits that parse: only a database id refuses them, for their `#`.
+        write!(
+            f,
+            "{input:?} is not an id: `#` marks an issue or pull request number, so write the id \
+             without it"
+        )
     }
 }
 
@@ -260,6 +266,19 @@ mod tests {
             assert!(bad.parse::<CommentId>().is_err(), "{bad:?}");
         }
         assert_eq!("007".parse::<CommentId>().unwrap(), CommentId::new(7));
+        // Each refusal says what is wrong with it.
+        let said = |s: &str| s.parse::<IssueIndex>().unwrap_err().to_string();
+        assert!(said("0").contains("numbered from 1"), "{}", said("0"));
+        assert!(said("#00").contains("numbered from 1"), "{}", said("#00"));
+        assert!(
+            said("99999999999999999999").contains("too large"),
+            "{}",
+            said("99999999999999999999")
+        );
+        for not_zero in ["##3", "##0", "-3", "abc", "99999999999999999999"] {
+            assert!(!said(not_zero).contains("numbered from 1"), "{not_zero}: {}", said(not_zero));
+        }
+        assert!(said("##3").contains("one `#`"), "{}", said("##3"));
         assert_eq!(" 3 ".parse::<CommentId>().unwrap(), CommentId::new(3));
     }
 
