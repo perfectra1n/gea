@@ -737,3 +737,22 @@ fn a_branch_name_shows_its_joiner() {
         assert!(out.contains("\u{627}\\u{200c}\u{644}"), "tty={tty}: {out:?}");
     }
 }
+
+/// `branch delete`'s help says what `--force` (the global flag: a command may not declare its own,
+/// clap panics on the duplicate) does here: deletes a branch open pull requests use, closing them.
+#[test]
+fn delete_help_says_force_closes_the_pull_requests_that_use_the_branch() {
+    let mut cli = crate::cli::command();
+    let delete = cli
+        .find_subcommand_mut("branch")
+        .and_then(|b| b.find_subcommand_mut("delete"))
+        .expect("branch delete");
+    let help = delete.render_long_help().to_string();
+    let joined = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains(
+            "--force deletes it even though open pull requests use it, and they will be closed"
+        ),
+        "{help}"
+    );
+}

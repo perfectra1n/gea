@@ -52,14 +52,18 @@ pub struct RenameArgs {
     pub to: RefName,
 }
 
-#[derive(Debug, ClapArgs)]
-#[command(long_about = "\
+/// `gea branch delete --help`. On the variant in `cmd::branch`: a doc comment there overrides a
+/// `long_about` on this struct.
+pub const DELETE_LONG_ABOUT: &str = "\
 Delete branches on the server. Every branch is checked before any is deleted, and the default
-branch is refused, as is one an open pull request is based on or has as its head (Gitea
-closes those): --force deletes it anyway.
+branch is refused, as is one an open pull request is based on or has as its head: Gitea
+closes those. --force deletes it even though open pull requests use it, and they will be
+closed.
 
   gea branch delete old-feature
-  gea branch delete old-a old-b --yes")]
+  gea branch delete old-a old-b --yes";
+
+#[derive(Debug, ClapArgs)]
 pub struct DeleteArgs {
     /// The branches to delete
     #[arg(value_name = "BRANCH", required = true, num_args = 1..)]
