@@ -23,6 +23,11 @@ if [ -z "${GEA_BIN:-}" ]; then
     GEA_BIN="$ROOT/target/debug/gea"
 fi
 [ -x "$GEA_BIN" ] || { echo "error: $GEA_BIN is not an executable gea" >&2; exit 1; }
+# docker takes a relative mount source for a volume's name, so the path is made absolute.
+case "$GEA_BIN" in
+    /*) ;;
+    *) GEA_BIN="$(cd "$(dirname "$GEA_BIN")" && pwd)/$(basename "$GEA_BIN")" ;;
+esac
 
 docker run --rm --network none \
     -v "$GEA_BIN:/usr/local/bin/gea:ro" \
