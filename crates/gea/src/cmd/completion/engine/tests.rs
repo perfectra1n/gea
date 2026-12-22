@@ -919,6 +919,18 @@ fn a_flag_with_its_value_completes_only_the_flag() {
     assert!(calls.iter().all(|c| !c.query.contains("--repo")), "{calls:?}");
 }
 
+/// Bug this prevents: a value that starts with `-` after `--` (`label delete -- -w<TAB>` for a
+/// label named `-wip`) completing nothing, as though it were a flag. After `--` every word is a
+/// value, so the positional is completed for it.
+#[test]
+fn after_a_double_dash_a_dashed_word_is_a_value() {
+    let body = r#"[{"name":"-wip","description":"x"},{"name":"bug","description":"y"}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
+    let found = tab(&["gea", "label", "delete", "--", "-w"], &fake);
+    assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
+}
+
 /// Bug this prevents: fish inserting a candidate that starts with `~` (a branch or a label named
 /// `~wip`) as it is, so the shell read it as a home directory and the command got another word.
 /// fish escapes what it inserts, but not a leading `~`, so such a candidate is not offered to

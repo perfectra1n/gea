@@ -31,6 +31,11 @@ pub struct Context {
 }
 
 impl Context {
+    /// Whether a `--` came before the word being completed, after which every word is a value.
+    pub fn after_double_dash(&self) -> bool {
+        self.words.iter().take(self.index).skip(1).any(|w| w == "--")
+    }
+
     /// Read `words[..index]` against `tree`, leniently: a line half typed (a required argument
     /// still missing, an unknown flag) still yields its globals and its command. A line clap
     /// cannot read at all yields an empty context, for which the sources that need nothing from

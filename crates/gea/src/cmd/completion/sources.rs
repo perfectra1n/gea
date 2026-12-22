@@ -391,7 +391,8 @@ fn walk(cmd: Command, path: &str, ctx: &Arc<Context>) -> Command {
                 let current = current.to_string_lossy();
                 // A word that starts with `-` is a flag (`--repo=o`), which clap also offers to
                 // the positional: nothing is fetched for it, and it is never sent as a query.
-                if positional && current.starts_with('-') {
+                // After `--` it is a value like any other.
+                if positional && current.starts_with('-') && !ctx.after_double_dash() {
                     return Vec::new();
                 }
                 candidates(source, &ctx, &id, &current)
