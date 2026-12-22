@@ -37,7 +37,7 @@ use super::context::{self, Context};
 use super::{Shell, VAR, sources};
 
 /// The shell a completion request names, when [`VAR`] makes one and `argv` is the scripts' own
-/// call, `gea -- WORDS`: `None` (one `var_os`, at once) when the variable is unset, empty or
+/// call, `gea -- WORDS`, or a bare `gea` (or `gea --`) asking for the script: `None` (one `var_os`, at once) when the variable is unset, empty or
 /// `0`, which is every run that is not a TAB, and for any other command line, so a variable a
 /// failed completion left set does not turn `gea issue list` into a completion request.
 pub fn requested(argv: &[OsString]) -> Option<std::ffi::OsString> {
@@ -47,7 +47,9 @@ pub fn requested(argv: &[OsString]) -> Option<std::ffi::OsString> {
 /// [`requested`] with the variable's value passed in.
 pub fn request_from(var: Option<OsString>, argv: &[OsString]) -> Option<OsString> {
     let name = var?;
-    let scripts_call = argv.get(1).is_some_and(|a| a == "--") && argv.len() > 2;
+    // `gea -- WORDS` completes; a bare `gea` or `gea --` prints the registration script, as
+    // `source <(GEA_COMPLETE=bash gea)` expects.
+    let scripts_call = argv.len() == 1 || argv.get(1).is_some_and(|a| a == "--");
     (!name.is_empty() && name != "0" && scripts_call).then_some(name)
 }
 

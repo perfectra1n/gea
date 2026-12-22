@@ -519,7 +519,10 @@ fn only_the_scripts_call_is_a_completion_request() {
     let set = Some(OsString::from("bash"));
     assert_eq!(request_from(set.clone(), &words(&["gea", "--", "gea", "is"])), set);
     assert_eq!(request_from(set.clone(), &words(&["gea", "issue", "list"])), None);
-    assert_eq!(request_from(set, &words(&["gea"])), None);
+    assert_eq!(request_from(set.clone(), &words(&["gea", "--version"])), None);
+    // A bare `gea` asks for the registration script, as clap's documented setup runs it.
+    assert_eq!(request_from(set.clone(), &words(&["gea"])), set);
+    assert_eq!(request_from(set.clone(), &words(&["gea", "--"])), set);
     assert_eq!(request_from(None, &words(&["gea", "--", "gea"])), None);
 }
 

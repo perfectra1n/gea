@@ -513,6 +513,26 @@ fn an_unknown_shell_is_refused() {
     assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
 }
 
+/// Bug this prevents: `source <(GEA_COMPLETE=bash gea)`, the registration clap documents,
+/// running gea's usual no-command output instead of printing the script, once only the scripts'
+/// own `gea -- WORDS` call was taken for a completion request. A bare `gea`, or `gea --`, with
+/// the variable set prints the script; any other command line still runs as itself.
+#[test]
+fn a_bare_gea_with_the_variable_set_prints_the_script() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&[][..], &["--"][..]] {
+        let out = cmd(dir.path()).env("GEA_COMPLETE", "bash").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        let script = text(&out.stdout);
+        assert!(
+            script.contains("complete ") && script.contains("dynamic completion"),
+            "{args:?}: {script}"
+        );
+    }
+    let out = cmd(dir.path()).env("GEA_COMPLETE", "bash").arg("--version").output().unwrap();
+    assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
+}
+
 /// A script `gea completion` writes (as an install or `gea upgrade` writes it) is one the doctor
 /// calls current; one an older gea left is a warning with the command that regenerates it.
 #[test]
