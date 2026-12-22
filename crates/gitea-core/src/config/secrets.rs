@@ -1640,6 +1640,36 @@ mod tests {
         assert!(creds.store(&mut hosts, &key, "perf3ct", &"x".into(), Grant::default()).is_err());
     }
 
+    /// Bug this prevents: one run that found its token only in the environment recording
+    /// `credential_store = "env"` for the host, so every later run read the environment alone
+    /// and called a login whose token sat in the file or the keyring not logged in. The
+    /// environment is never a store a host's credentials are kept in, so it is never recorded.
+    #[test]
+    fn a_token_read_from_the_environment_never_records_the_environment_as_the_store() {
+        for (preference, keyring) in [
+            (CredentialStore::File, FakeKeyring::new()),
+            (CredentialStore::Keyring, FakeKeyring::new()),
+            (CredentialStore::Keyring, FakeKeyring::unavailable(KeyringCause::NoBackend)),
+        ] {
+            let (_d, mut hosts, key) = fixture();
+            let env = MapEnv::new().with("GITEA_TOKEN", "envtok");
+            let mut creds =
+                Credentials::new(&env).with_preference(preference).with_keyring(Box::new(keyring));
+            let got = creds.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
+            assert_eq!(got.expose(), "envtok", "{preference:?}");
+            assert_ne!(hosts.cached_store(&key), Some(CredentialStore::Env), "{preference:?}");
+
+            // The token saved later is found once the variable is gone.
+            hosts.add_login(&key, "perf3ct", Some("filetok".into()), vec![], None).unwrap();
+            let empty = MapEnv::new();
+            let mut next = Credentials::new(&empty)
+                .with_preference(preference)
+                .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
+            let got = next.token(&mut hosts, &key, "perf3ct").unwrap();
+            assert_eq!(got.map(|t| t.expose().to_owned()).as_deref(), Some("filetok"));
+        }
+    }
+
     #[test]
     fn a_one_off_store_override_is_never_written_back() {
         // Found by running the real binary: a single

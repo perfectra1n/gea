@@ -705,6 +705,12 @@ impl Hosts {
                 });
             }
         }
+        // Written by an earlier version whenever a token came from the environment, which hid
+        // the stored one from then on. The environment is no store a host's credentials are
+        // kept in; asking for it for good is `config.toml`'s `credential_store` to do.
+        for h in &mut data.hosts {
+            h.credential_store = h.credential_store.filter(|s| *s != CredentialStore::Env);
+        }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
 
@@ -897,8 +903,12 @@ impl Hosts {
 
     /// Records which credential store actually worked for this host, so the next invocation
     /// does not repeat a probe that failed.
+    ///
+    /// The environment is never recorded: a variable set for one command says nothing about the
+    /// next, and a recorded `env` would keep the stored credentials from being read at all.
     pub fn set_cached_store(&mut self, key: &HostKey, store: CredentialStore) {
-        if let Some(h) = self.data.hosts.iter_mut().find(|h| &h.name == key)
+        if store != CredentialStore::Env
+            && let Some(h) = self.data.hosts.iter_mut().find(|h| &h.name == key)
             && h.credential_store != Some(store)
         {
             h.credential_store = Some(store);
@@ -2353,6 +2363,29 @@ mod tests {
     /// Bug this prevents: logging out one of two names saved for the one instance, while it was
     /// active, making whichever host came first in the file active, rather than the other name
     /// for the instance that was in use.
+    /// Bug this prevents: `credential_store = "env"`, which an earlier version recorded after one
+    /// run whose token came from the environment, hiding the stored credentials for good. Such
+    /// an entry is ignored when the file is read, and the environment is never recorded.
+    #[test]
+    fn the_environment_is_never_a_hosts_recorded_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+             credential_store = \"env\"\n",
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        assert_eq!(hosts.cached_store(&key), None);
+        hosts.set_cached_store(&key, CredentialStore::Env);
+        assert_eq!(hosts.cached_store(&key), None);
+        assert!(!hosts.is_dirty());
+        hosts.set_cached_store(&key, CredentialStore::File);
+        assert_eq!(hosts.cached_store(&key), Some(CredentialStore::File));
+    }
+
     #[test]
     fn removing_the_active_host_keeps_active_on_the_same_instance() {
         let dir = tempfile::tempdir().unwrap();

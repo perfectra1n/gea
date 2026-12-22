@@ -1,0 +1,139 @@
+//! Which instance a credential goes to, end to end through the real binary: a host or a
+//! repository named on the command line, in the environment, by a pasted URL or by git, and the
+//! credential helper.
+//!
+//! Every server here is a loopback listener that records each request's head, so a test sees
+//! which token reached which path. Nothing reaches a real host.
+
+use assert_cmd::Command;
+
+/// An empty configuration in `dir`, with every variable that could select a host, a repository
+/// or a token removed.
+fn cmd(dir: &std::path::Path) -> Command {
+    let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
+    c.env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
+    for var in [
+        "GEA_CREDENTIAL_STORE",
+        "GEA_HOST",
+        "GITEA_HOST",
+        "GITEA_CLI_HOST",
+        "GITEA_INSTANCE_URL",
+        "GITEA_SERVER_URL",
+        "GITEA_ACTIONS",
+        "GEA_TOKEN",
+        "GITEA_TOKEN",
+        "GEA_REPO",
+        "GITEA_REPO",
+        "GEA_USER",
+        "GITEA_USER",
+        "GEA_WEB_SESSION",
+        "GEA_ERROR_FORMAT",
+        "XDG_CONFIG_HOME",
+        "NO_COLOR",
+        "CLICOLOR_FORCE",
+    ] {
+        c.env_remove(var);
+    }
+    c.timeout(std::time::Duration::from_secs(60));
+    c
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temporary directory")
+}
+
+type Heads = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A loopback server answering every request with `status` (`302 Found`), the header lines
+/// `extra` (each ending in `\r\n`) and `{}`, and keeping each request's head (its request line
+/// and headers), so a test sees which credential reached which path. Returns
+/// `http://127.0.0.1:PORT` and the heads.
+fn recording_host_answering(status: &'static str, extra: &'static str) -> (String, Heads) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let seen: Heads = std::sync::Arc::default();
+    let heads = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            heads.lock().unwrap().push(head);
+            let body = "{}";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 {extra}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+/// `hosts.toml` (mode 0600) in `dir`, holding `entries`, with `active` as the active host.
+fn write_hosts(dir: &std::path::Path, active: Option<&str>, entries: &[String]) {
+    let path = dir.join("hosts.toml");
+    let head = active.map(|a| format!("active = \"{a}\"\n\n")).unwrap_or_default();
+    std::fs::write(&path, head + &entries.concat()).unwrap();
+    std::fs::write(dir.join("config.toml"), "credential_store = \"file\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Bug this prevents: a secret from the environment written down. A web session in
+/// `GEA_WEB_SESSION` renewed by a command was stored in `hosts.toml` (or the keyring) of the
+/// machine that ran it, and a token read from the environment recorded
+/// `credential_store = "env"`, which hid the stored credentials from every later run.
+#[test]
+fn a_secret_from_the_environment_is_written_nowhere() {
+    // Every answer is a sign-in that took: a redirect away from the login page with a session.
+    let (base, _) = recording_host_answering(
+        "302 Found",
+        "Location: /\r\nSet-Cookie: i_like_gitea=the-renewed-session; Path=/; HttpOnly\r\n\
+         Set-Cookie: gitea_incredible=the-renewed-remember; Path=/; Max-Age=86400\r\n",
+    );
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\n"
+    );
+    write_hosts(dir.path(), Some(&name), &[entry]);
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"the-remember-token","remember_expires_at":"2099-01-01T00:00:00Z"}"#;
+    let out = cmd(dir.path())
+        .env("GEA_WEB_SESSION", session)
+        .args(["web", "o/r/projects"])
+        .output()
+        .expect("runs");
+    let _ = cmd(dir.path())
+        .env("GEA_TOKEN", "the-env-token")
+        .args(["api", "user", "--no-retry"])
+        .output()
+        .expect("runs");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    for secret in [
+        "the-renewed-session",
+        "the-renewed-remember",
+        "the-remember-token",
+        "the-env-token",
+        "\"env\"",
+    ] {
+        assert!(
+            !saved.contains(secret),
+            "{secret} written down: {saved}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

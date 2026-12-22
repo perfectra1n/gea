@@ -81,6 +81,10 @@ pub struct Runtime {
     /// `host`, when the user typed it with `--host`: the host their own environment token and
     /// web session follow (see `EnvStore::typed_host`).
     typed_host: Option<HostKey>,
+    /// The web session, once read, when it came from the environment (`GEA_WEB_SESSION`), and
+    /// whatever it was renewed to: such a session is never written to a store, so one command
+    /// uses it and the machine that ran it keeps nothing.
+    env_session: Option<WebCredential>,
     /// What the credential the client sends is, and where it came from; never its value.
     credential: CredentialState,
     client: Client,
@@ -488,6 +492,7 @@ impl Runtime {
             source,
             login,
             typed_host: typed,
+            env_session: None,
             credential,
             client,
             term,
@@ -702,6 +707,9 @@ impl Runtime {
     /// [`ErrorKind::WebSessionMissing`], which is one place to get that message right rather than
     /// two.
     pub fn load_web_credential(&mut self) -> Result<Option<WebCredential>> {
+        if let Some(cred) = &self.env_session {
+            return Ok(Some(cred.clone()));
+        }
         let Some(login) = self.login.clone() else {
             return Ok(None);
         };
@@ -716,7 +724,12 @@ impl Runtime {
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
         // whether a credential was found, and never in a dry run.
         save_bookkeeping(&mut self.hosts)?;
-        Ok(token.and_then(|t| WebCredential::parse(t.expose())))
+        let Some(token) = token else { return Ok(None) };
+        let cred = WebCredential::parse(token.expose());
+        if matches!(token.source(), TokenSource::Env { .. }) {
+            self.env_session.clone_from(&cred);
+        }
+        Ok(cred)
     }
 
     /// Persist a web credential — freshly minted or just renewed — for the active host and
@@ -726,7 +739,14 @@ impl Runtime {
     /// rule for the same reason: a session sent but never written down is a session a crash
     /// between the two would throw away, forcing a second `/user/login` round trip the first one
     /// already paid for.
+    ///
+    /// One renewed from the environment's session is kept for this command alone: it was given
+    /// to this run, and the disk or keyring of the machine that ran it is not where it belongs.
     pub fn store_web_credential(&mut self, cred: &WebCredential) -> Result<()> {
+        if let Some(kept) = &mut self.env_session {
+            *kept = cred.clone();
+            return Ok(());
+        }
         let login = self.login.clone().ok_or_else(|| {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;
@@ -801,8 +821,11 @@ fn authenticate(
         let refreshable = stored.can_refresh();
         let url = ctx.hosts.get(ctx.host).map(|e| e.url.clone());
         let fresh = match (mode, ctx.login, &url) {
+            // Renewing writes the new session to a store, and nothing from the environment is
+            // written anywhere: an OAuth session in `GEA_TOKEN` is used as it is.
             (Mode::Command, Some(l), Some(url))
                 if refreshable
+                    && !matches!(source, TokenSource::Env { .. })
                     && stored.is_expiring(oauth_refresh::SKEW, jiff::Timestamp::now()) =>
             {
                 match oauth_refresh::refresh_blocking(
@@ -1584,6 +1607,7 @@ pub mod testing {
             source: HostSource::Active,
             login: Some("tester".to_owned()),
             typed_host: None,
+            env_session: None,
             credential,
             warnings: kept,
             client,
