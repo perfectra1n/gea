@@ -80,8 +80,8 @@ impl GitCli {
 
     /// Ask `may_prompt` as each git process starts, and when it says no, run git so that it
     /// cannot prompt either: `GIT_TERMINAL_PROMPT=0`, an empty `GIT_ASKPASS` and `core.askPass`,
-    /// no `SSH_ASKPASS`, `credential.interactive=false`, `GCM_INTERACTIVE=never`, and no
-    /// controlling terminal for it or anything it runs ([`detach_children_with`]). git asks on `/dev/tty` whatever its stdin is, so without this a
+    /// no `SSH_ASKPASS` (and `SSH_ASKPASS_REQUIRE=never`), no `DISPLAY` or `WAYLAND_DISPLAY`,
+    /// `credential.interactive=false`, `GCM_INTERACTIVE=never`, and no controlling terminal for it or anything it runs ([`detach_children_with`]). git asks on `/dev/tty` whatever its stdin is, so without this a
     /// command told not to prompt (`--no-input`) still hangs on a password git wants. Asked late
     /// rather than read once, so a setting learned after this context was made (a host's
     /// `prompt = "disabled"`) holds too.
@@ -203,7 +203,14 @@ impl GitCli {
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GIT_ASKPASS", "")
                 .env("GCM_INTERACTIVE", "never")
-                .env_remove("SSH_ASKPASS");
+                .env_remove("SSH_ASKPASS")
+                // OpenSSH 8.4 and later: never run an askpass program, whatever is set.
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                // An older ssh runs `SSH_ASKPASS` only with a display to show it on, and so may a
+                // graphical credential helper: with neither display, neither can ask. git and a
+                // helper that only reads a store need no display.
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY");
             detach(&mut cmd);
         }
         cmd.args(argv)
@@ -510,7 +517,10 @@ mod tests {
                     (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
                 })
                 .filter(|(k, _)| {
-                    k.contains("ASKPASS") || k == "GIT_TERMINAL_PROMPT" || k == "GCM_INTERACTIVE"
+                    k.contains("ASKPASS")
+                        || k.ends_with("DISPLAY")
+                        || k == "GIT_TERMINAL_PROMPT"
+                        || k == "GCM_INTERACTIVE"
                 })
                 .collect()
         };
@@ -524,10 +534,13 @@ mod tests {
         assert_eq!(
             env,
             [
+                ("DISPLAY".to_owned(), None),
                 ("GCM_INTERACTIVE".to_owned(), Some("never".to_owned())),
                 ("GIT_ASKPASS".to_owned(), Some(String::new())),
                 ("GIT_TERMINAL_PROMPT".to_owned(), Some("0".to_owned())),
                 ("SSH_ASKPASS".to_owned(), None),
+                ("SSH_ASKPASS_REQUIRE".to_owned(), Some("never".to_owned())),
+                ("WAYLAND_DISPLAY".to_owned(), None),
             ]
         );
         for git in [GitCli::new(), GitCli::new().prompting_when(|| true)] {
