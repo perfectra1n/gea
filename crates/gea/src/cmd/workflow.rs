@@ -1107,8 +1107,7 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 /// would be matched by its last segment, or when a file (which is sent as typed when it cannot
 /// be read) surely holds a password ([`gitea_core::types::carries_credentials`]). A display name
 /// that looks like an address is compared with the repository's names first, in
-/// [`resolve_file`], and refused there only when none is it. `ada:s3cret@gitea/o/r`, with a
-/// one-word host, cannot be told from a name, so it is taken and shown as typed.
+/// [`resolve_file`], and refused there only when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
     if gitea_core::types::written_as_url(raw)
         || (looks_like_file(raw) && gitea_core::types::carries_credentials(raw))
@@ -1662,6 +1661,7 @@ mod tests {
         // typed when it cannot be read); a name is compared first (see below).
         for raw in [
             "ada:s3cret@forge.test/o/r/ci.yml",
+            "ada:pw@localhost/o/r/ci.yml",
             "git+ssh://forge.test/o/r",
             "//forge.test/o/r/ci.yml",
         ] {

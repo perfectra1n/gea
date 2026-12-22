@@ -210,21 +210,25 @@ impl FromStr for Target {
             ));
         }
         // An address is already a page: read as a path in the repository, it would be printed
-        // inside another one, password and all. Only a URL or a sure credential is refused; a
-        // path may hold `:` and `@` (`docs/a:b@c/d.md`). Named masked.
-        if gitea_core::types::written_as_url(s) || gitea_core::types::carries_credentials(s) {
+        // inside another one, password and all. Named masked.
+        if gitea_core::types::written_as_url(s) {
             return Err(Refusal::new(format!(
                 "{} is an address, not a page of this repository; open it as it is, or name a \
                  number, a commit id or a path",
                 gitea_core::types::masked(s)
             )));
         }
-        // `USER:PASS@HOST/path` with any host, one word included: rare enough in a repository's
-        // path to refuse, with the way to name such a path anyway, a leading `./`.
-        if !s.starts_with("./") && gitea_core::types::credentials_before_a_path(s) {
+        // `USER:PASS@HOST/path`, a sure credential or one with any host (one word included):
+        // rare enough in a repository's path to refuse, with the way to name such a path
+        // anyway, a leading `./`. A path may hold `:` and `@` otherwise (`docs/a:b@c/d.md`).
+        if !s.starts_with("./")
+            && (gitea_core::types::carries_credentials(s)
+                || gitea_core::types::credentials_before_a_path(s))
+        {
             return Err(Refusal::new(format!(
-                "{} reads as an address with a password in it; if it is a path in the \
-                 repository, write it with a leading ./",
+                "{} is an address, not a page of this repository; open it as it is, or name a \
+                 number, a commit id or a path (a path that reads like this is written with a \
+                 leading ./)",
                 gitea_core::types::masked(s)
             )));
         }

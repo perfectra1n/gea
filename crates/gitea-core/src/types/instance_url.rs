@@ -40,10 +40,10 @@ pub fn written_as_url(raw: &str) -> bool {
 /// True only when, at some `@`, what comes before is a user name (or none, as a token is
 /// often written) and a non-empty password with no whitespace or `/` in either, and what comes
 /// after is a real host — a dotted name ending in an alphabetic top-level domain or an IP
-/// address followed by a `/` path, or a name or address with a `:PORT`. A bare `@host.tld`
-/// with nothing after it is as much a name, and is only masked. `ada:s3cret@gitea/o/r`, with a one-word host and no port, cannot be told
-/// from a branch called `s3cret@gitea/o/r` of the owner `ada`, so it is not one (and is masked
-/// for display all the same).
+/// address followed by a `/` path, a name or address with a `:PORT`, or a one-word host
+/// (`localhost`, `gitea`) followed by at least an OWNER/NAME path. A bare `@host.tld` with
+/// nothing after it, or a one-word host with one segment after it (`alice:deps@v2/bump`), is as
+/// much a name, and is only masked.
 pub fn carries_credentials(raw: &str) -> bool {
     let raw = raw.trim();
     // Every `@`, not only the last: one further on (`…/o/r/@x`) does not hide those before it.
@@ -62,8 +62,13 @@ pub fn carries_credentials(raw: &str) -> bool {
         }
         // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
         // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
-        let (authority, path) = rest.split_once('/').map_or((rest, false), |(a, _)| (a, true));
-        real_host(authority, path)
+        let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+        // Or a one-word host (`localhost`, `gitea`) before an OWNER/NAME path, which is how a
+        // clone address reads; one segment after it (`alice:deps@v2/bump`) is a branch's name.
+        let one_word = !authority.is_empty()
+            && authority.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && path.split('/').filter(|s| !s.is_empty()).count() >= 2;
+        real_host(authority, rest.contains('/')) || one_word
     })
 }
 
@@ -497,15 +502,18 @@ mod tests {
             // `_` in a host's label, as a container's name has it.
             "ada:s3cret@gitea_web:3000/o/r",
             "ada:s3cret@git_host.example.com/o/r",
+            // A one-word host before an OWNER/NAME path, `localhost` among them.
+            "ada:pw@localhost/o/r",
+            "ada:s3cret@gitea/o/r",
         ] {
             assert!(carries_credentials(yes), "{yes:?}");
+            assert!(!echoed(yes).contains("s3cret") && !echoed(yes).contains(":pw@"), "{yes:?}");
             assert!(!masked(yes).contains("s3cret"), "{yes:?}");
         }
         for no in [
             "Publish: @acme/widgets",
             "alice:deps@v2/bump",
             "docs/a:b@c/d.md",
-            "ada:s3cret@gitea/o/r",
             "ada:bump-node@v20.x",
             "fix@v2",
             "a:b",

@@ -74,15 +74,8 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
             gitea_core::types::masked(raw)
         )));
     }
-    // What surely holds a password is not sent. Display masking decides none of it.
-    if gitea_core::types::carries_credentials(raw) {
-        return Err(Refusal::new(format!(
-            "{} looks like an address with a password in it, not a branch; --head takes BRANCH, \
-             OWNER:BRANCH or OWNER/REPO:BRANCH",
-            gitea_core::types::masked(raw)
-        )));
-    }
-    // Nor, here alone, `USER:PASS@HOST/OWNER/NAME` read broadly: it is ambiguous with a fork's
+    // `USER:PASS@HOST/OWNER/NAME` read broadly, before the strict test, so that its refusal
+    // names the way out: it is ambiguous with a fork's
     // branch, so it is refused with the OWNER/REPO:BRANCH form, which no address has (a user
     // name holds no `/`) and which is therefore taken. Gitea's API takes that form for a pull
     // request's head: `CreatePullRequest` reads `base..head` through `parseCompareInfo`, whose
@@ -93,6 +86,14 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
         return Err(Refusal::new(format!(
             "{} is ambiguous: it reads as an address with a password in it; if it is a fork's \
              branch, name its repository too, as OWNER/REPO:BRANCH",
+            gitea_core::types::masked(raw)
+        )));
+    }
+    // What surely holds a password is not sent. Display masking decides none of it.
+    if gitea_core::types::carries_credentials(raw) {
+        return Err(Refusal::new(format!(
+            "{} looks like an address with a password in it, not a branch; --head takes BRANCH, \
+             OWNER:BRANCH or OWNER/REPO:BRANCH",
             gitea_core::types::masked(raw)
         )));
     }
