@@ -219,6 +219,7 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         Some(_) | None => attachment::AttachArg { files: a.attach.files.clone() },
     };
     attach.check()?;
+    attach.check_instance(&cx.api).await?;
     let mut draft = compose(cx, a, saved).await?;
     // Kept in the draft, so a create that fails saves them for `--recover` too.
     draft.boards = boards.iter().map(meta::Board::id).collect();

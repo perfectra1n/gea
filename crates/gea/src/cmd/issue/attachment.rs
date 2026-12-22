@@ -704,6 +704,59 @@ impl AttachArg {
         upload_names(&self.files, None).map(drop)
     }
 
+    /// Refuse, before anything is written, a file the instance will not take, as its attachment
+    /// settings say (`GET /settings/attachment`): attachments switched off, a file larger than
+    /// its limit, or one whose extension its list of allowed types leaves out. Otherwise the
+    /// issue or comment was made first and its file refused afterwards. A list that names a
+    /// media type (`image/*`) is judged by the file's content, which only the server reads: a
+    /// file is refused for its type only when the list names extensions alone. Nothing is read
+    /// when no file is given, and settings that cannot be read refuse nothing.
+    pub async fn check_instance(&self, api: &Api) -> Result<()> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        // Settings that cannot be read leave the judgement to the upload, which says why.
+        let Ok(settings) = api.settings().get_general_attachment_settings().await else {
+            return Ok(());
+        };
+        if !settings.enabled {
+            return Err(support::usage(
+                "this instance has attachments switched off, so --attachment cannot be used",
+            ));
+        }
+        let allowed: Vec<String> = settings
+            .allowed_types
+            .replace('|', ",")
+            .split(',')
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let by_extension_only = !allowed.is_empty() && allowed.iter().all(|t| t.starts_with('.'));
+        let names = upload_names(&self.files, None)?;
+        for (path, name) in self.files.iter().zip(&names) {
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let limit = u64::try_from(settings.max_size).unwrap_or(0).saturating_mul(1 << 20);
+            if limit > 0 && size > limit {
+                return Err(support::usage(format!(
+                    "{} is larger than the {} MiB this instance takes as an attachment",
+                    path.display(),
+                    settings.max_size
+                )));
+            }
+            let extension = std::path::Path::new(name)
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                .unwrap_or_default();
+            if by_extension_only && !allowed.contains(&extension) {
+                return Err(support::usage(format!(
+                    "this instance does not take {name:?} as an attachment; it takes {}",
+                    allowed.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a name `host` already has an attachment under, for a host that exists before the
     /// command writes (an edited comment): checked before the edit, as `upload` checks.
     pub fn refuse_taken(&self, host: Host, existing: &[Attachment]) -> Result<()> {
@@ -756,6 +809,44 @@ mod tests {
     use crate::cmd::support::testing as t;
 
     const ISSUE: &str = "/api/v1/repos/o/r/issues/4/assets";
+
+    /// Bug this prevents: `issue create --attachment notes.exe` (or a file over the limit, or
+    /// with attachments switched off) making the issue and then failing its upload. The
+    /// instance's attachment settings are read first and such a file is refused before anything
+    /// is written.
+    #[test]
+    fn a_file_the_instance_will_not_take_is_refused_before_the_issue_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("notes.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let big = dir.path().join("big.txt");
+        std::fs::write(&big, vec![b'x'; 2 << 20]).unwrap();
+        let exe = exe.display().to_string();
+        let big = big.display().to_string();
+        let settings = |s: &str| {
+            Arc::new(t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/settings/attachment",
+                Canned::json(200, s.to_owned()),
+            ))
+        };
+        let types = r#"{"enabled":true,"allowed_types":".txt,.zip","max_size":1,"max_files":5}"#;
+        let off = r#"{"enabled":false,"allowed_types":"","max_size":4,"max_files":5}"#;
+        for (file, s, said) in [
+            (&exe, types, "does not take \"notes.exe\""),
+            (&big, types, "larger than the 1 MiB"),
+            (&exe, off, "attachments switched off"),
+        ] {
+            let fake = settings(s);
+            let argv =
+                ["issue", "create", "--title", "t", "-b", "", "--attachment", file, "-R", "o/r"];
+            let e = t::run_argv(&argv, fake.clone(), t::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains(said), "{said}: {e}");
+            assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET")), "{said}");
+        }
+    }
 
     /// Bug this prevents: a delete whose answer was lost to a `502`, retried, and reported as a
     /// failure because the retry found the attachment already gone.
