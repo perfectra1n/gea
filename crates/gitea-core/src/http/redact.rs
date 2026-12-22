@@ -330,8 +330,12 @@ fn credential_start(before: &str) -> Option<usize> {
         return (!after.is_empty() && !after.contains('/')).then_some(start + 2);
     }
     rest.find(':')?;
-    // Within a word, the address before this one ends at its path's last `/`.
-    if let Some(slash) = before[start..].rfind('/') {
+    // Within a word, the address before this one ends at its path's last `/`, when a
+    // `user:password` follows it; with none after the last `/`, the `/` is the password's
+    // (`ada:s3/cr3t`), and the word is read whole.
+    if let Some(slash) = before[start..].rfind('/')
+        && before[start + slash + 1..].contains(':')
+    {
         start += slash + 1;
     }
     // The user is a word: it starts after the punctuation in front of it (a `key=`, JSON's
@@ -344,7 +348,9 @@ fn credential_start(before: &str) -> Option<usize> {
     })?;
     let (user, password) = (&word[from..colon], &word[colon + 1..]);
     let scheme_like = SCHEME_LIKE.iter().any(|s| s.eq_ignore_ascii_case(user));
-    (!password.is_empty() && !scheme_like).then_some(start + from)
+    // `scheme://`: a URL's, which the first pass masked already, not a user and a password.
+    let a_scheme = password.starts_with("//");
+    (!password.is_empty() && !scheme_like && !a_scheme).then_some(start + from)
 }
 
 /// What a user name in front of a password never holds, so the user starts after it.
@@ -1464,6 +1470,9 @@ mod tests {
             // In JSON the credential starts after the quote that opens its string.
             ("{\"url\":\"ada:s3cret@forge.test/x\"}", "{\"url\":\"<redacted>@forge.test/x\"}"),
             ("[\"a\",\"ada:s3cret@forge.test\"]", "[\"a\",\"<redacted>@forge.test\"]"),
+            // A password holding a `/`, with no address before it in the word.
+            ("push ada:s3/cr3t@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            ("ada:a/b/c@forge.test:o/r.git", "<redacted>@forge.test:o/r.git"),
             // A password holding a quote and a `:` is masked whole.
             ("ada:p\"a:ss@forge.test/x", "<redacted>@forge.test/x"),
             // A password with an `@` in it: the userinfo runs to the last `@` before the host.
@@ -1495,6 +1504,8 @@ mod tests {
             "u:p@h/x",
             // A commit trailer or mail header written without its space names an address, and
             // no host follows it: no credential.
+            // A URL masked already is left as it is, its scheme included.
+            "\"https://<redacted>@forge.test/o/r/pulls/42\"",
             "Signed-off-by:alice@example.com",
             "Co-authored-by:bob@example.org and more",
             "Reviewed-by:carol@example.org",
