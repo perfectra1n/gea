@@ -468,12 +468,17 @@ pub(crate) fn targets(
     globals: &GlobalOpts,
 ) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
-    let mut selector = positional.map(str::parse::<PrSelector>).transpose().map_err(Error::from)?;
-    if let Some(raw) = positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
-        let named = CommentRef::parse(raw)?;
-        selector.clone_from(&named.pr_url);
-        refs.insert(0, named);
-    }
+    // A comment URL first, so one that names no pull request gets the comment's own guidance
+    // rather than the pull request selector's refusal.
+    let selector = match positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
+        Some(raw) => {
+            let named = CommentRef::parse(raw)?;
+            let selector = named.pr_url.clone();
+            refs.insert(0, named);
+            selector
+        }
+        None => positional.map(str::parse::<PrSelector>).transpose().map_err(Error::from)?,
+    };
     if refs.is_empty() {
         let list = support::Reach::of(globals).typed("pr threads");
         let list = match positional {
@@ -757,6 +762,22 @@ mod tests {
         for bad in ["abc", "https://git.example.org/o/r/pulls/42", "https://x/o/r#issuecomment-1"] {
             assert_eq!(CommentRef::parse(bad).unwrap_err().exit_code(), 2, "{bad}");
         }
+    }
+
+    /// Bug this prevents: a comment URL in the pull request's slot that names no pull request
+    /// (an issue's comment) refused by the pull request selector, with none of the comment's
+    /// own guidance about the URL it wants.
+    #[test]
+    fn a_comment_url_positional_gets_the_comment_guidance() {
+        let globals = GlobalOpts::default();
+        let e = targets(
+            Some("https://git.example.org/o/r/issues/42#issuecomment-7"),
+            &[],
+            "--comment",
+            &globals,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("review comment URL"), "{e}");
     }
 
     /// A scheme-relative comment URL is a comment URL, as it is a pull request URL everywhere
