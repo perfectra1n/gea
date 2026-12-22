@@ -31,9 +31,10 @@ const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
 /// arithmetic below inside `u128`.
 const MAX_DECIMALS: usize = 20;
 
-/// The largest count of a smaller unit [`human`] prints rather than approximate in a larger
-/// one: `1025 KiB` is exact and readable, where `10486785 KiB` would be neither at a glance.
-const EXACT_UP_TO: u128 = 1 << 20;
+/// The count of a smaller unit [`human`] prints, exactly, rather than approximate in a larger
+/// one: four digits at most (`1025 B`, `1023 KiB`), where `734213 B` or `500000 KiB` would not
+/// be read at a glance.
+const EXACT_UP_TO: u128 = 10_000;
 
 /// The bytes in unit `i` of [`UNITS`].
 fn unit_bytes(i: usize) -> u128 {
@@ -42,10 +43,10 @@ fn unit_bytes(i: usize) -> u128 {
 
 /// A byte count for a human: `1.5 GiB`, `912 B`, `unlimited`, `~10.4 GiB`.
 ///
-/// Exact when it can be: a whole number of a unit, or a whole number of tenths of one, or a
-/// whole number (under [`EXACT_UP_TO`]) of a smaller unit, bytes included, prints as such and [`parse`] reads
-/// it back to the same bytes. Anything else is rounded to a tenth
-/// and marked `~`, because `10 GiB` for 10.4 GiB reads back 400 MiB smaller; [`parse`] refuses
+/// Exact when it can be, and readable: a whole number of the largest unit that fits, or a whole
+/// number of tenths of it, or a whole number of a smaller unit (bytes included) of four digits
+/// at most ([`EXACT_UP_TO`]), prints as such and [`parse`] reads it back to the same bytes.
+/// Anything else is rounded to a tenth of the largest unit that fits and marked `~`, because `10 GiB` for 10.4 GiB reads back 400 MiB smaller; [`parse`] refuses
 /// the mark rather than take an approximation for the real size. Integer arithmetic
 /// throughout, so no size is off by what a float could not hold.
 pub fn human(bytes: i64) -> String {
@@ -211,6 +212,10 @@ mod tests {
         assert_eq!(human(1_049_600), "1025 KiB");
         // Bytes are a unit too: 1025 of them are exactly that.
         assert_eq!(human(1_025), "1025 B");
+        assert_eq!(human(1_047_552), "1023 KiB");
+        // Exact only while the count is four digits at most; beyond, approximate and readable.
+        assert_eq!(human(734_213), "~717.0 KiB");
+        assert_eq!(human(512_000_000), "~488.3 MiB");
         assert_eq!(parse("1025 KiB").unwrap(), 1_049_600);
         assert_eq!(human(10 * 1_024), "10 KiB");
         assert_eq!(human(1_610_612_736), "1.5 GiB");
@@ -280,7 +285,7 @@ mod tests {
     #[test]
     fn a_printed_size_is_exact_or_says_it_is_not() {
         assert_eq!(human(11_166_914_970), "~10.4 GiB");
-        assert_eq!(human(1_048_575), "1048575 B");
+        assert_eq!(human(1_048_575), "~1.0 MiB");
         assert_eq!(human(1_048_577), "~1.0 MiB");
         assert_eq!(human(10 * 1_024), "10 KiB");
         assert_eq!(human(1_536), "1.5 KiB");
