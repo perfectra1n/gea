@@ -284,6 +284,8 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
     let (said, why) = get("protocol=https\nhost=h.test");
     assert_eq!(said, "", "answered a request that may be about h.test/sub");
     assert!(why.contains("does not send the path for https://h.test/sub"), "{why}");
+    // The one command that repairs it, for the instance at the root.
+    assert!(why.contains("run `gea auth setup-git --host h.test`"), "{why}");
     // Once git sends it, a request without one is the root's.
     let ok = std::process::Command::new("git")
         .args(["config", "--file"])

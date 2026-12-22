@@ -491,7 +491,6 @@ fn unnamed_among_several(
         .filter(|h| h.name.same_host(host, HostPart::Authority))
         .collect();
     if split_segments(path).is_empty() && sharing.len() > 1 {
-        let root_saved = sharing.iter().any(|h| h.name.as_read().subpath().is_empty());
         let git = crate::runtime::work_dir_git();
         let mut unsent: Vec<String> = Vec::new();
         for h in sharing.iter().filter(|h| !h.name.as_read().subpath().is_empty()) {
@@ -506,8 +505,11 @@ fn unnamed_among_several(
                 }
             }
         }
-        if !root_saved || !unsent.is_empty() {
-            let why = if root_saved {
+        let root = sharing.iter().find(|h| h.name.as_read().subpath().is_empty());
+        let (why, fix) = match root {
+            Some(_) if unsent.is_empty() => return false,
+            // setup-git for the root has git send the path for every instance below it.
+            Some(root) => (
                 format!(
                     "git does not send the path for {}, so this request may be about it",
                     unsent
@@ -515,20 +517,29 @@ fn unnamed_among_several(
                         .map(|u| gitea_core::http::redact::url(u).into_owned())
                         .collect::<Vec<_>>()
                         .join(", ")
-                )
-            } else {
-                "none of them is at its root".to_owned()
-            };
-            say(
-                format!(
-                    "more than one instance gea knows is on {host}, and git did not say which it \
-                     is asking about ({why}); run `gea auth setup-git --host HOST` for each one \
-                     you use there"
                 ),
-                Remedy::None,
-            );
-            return true;
-        }
+                format!(
+                    "run `{}`, which has git send it",
+                    gitea_core::error::render::command(
+                        "auth setup-git",
+                        Some(root.name.as_str()),
+                        None
+                    )
+                ),
+            ),
+            None => (
+                "none of them is at its root".to_owned(),
+                "run `gea auth setup-git --host HOST` for each one you use there".to_owned(),
+            ),
+        };
+        say(
+            format!(
+                "more than one instance gea knows is on {host}, and git did not say which it is \
+                 asking about ({why}); {fix}"
+            ),
+            Remedy::None,
+        );
+        return true;
     }
     false
 }
