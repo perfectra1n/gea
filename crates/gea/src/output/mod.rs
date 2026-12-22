@@ -750,7 +750,7 @@ fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
                 // A relative target is relative to the directory the link really is in, so
                 // `..` climbs from there, not from how the link's path is spelled.
                 target = match target.parent() {
-                    Some(dir) if next.is_relative() => std::fs::canonicalize(dir)?.join(next),
+                    Some(dir) if next.is_relative() => real_dir(dir)?.join(next),
                     _ => next,
                 }
             }
@@ -760,11 +760,18 @@ fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
     // The name that does not exist yet, under its real directory: the path recorded as made
     // is the file that was created, however the links spelled it.
     if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
-        target = std::fs::canonicalize(dir)?.join(name);
+        target = real_dir(dir)?.join(name);
     }
     let mut options = opening();
     without_waiting(private(options.write(true).create_new(true)));
     Ok((options.open(&target)?, target))
+}
+
+/// Where `dir` really is: canonicalized, the empty parent of a bare name (`token`) being the
+/// working directory.
+fn real_dir(dir: &Path) -> io::Result<PathBuf> {
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    std::fs::canonicalize(dir)
 }
 
 /// Options for opening an output file: with `O_NOCTTY`, so a terminal named by `--output`
@@ -1368,6 +1375,37 @@ mod tests {
         let (_, made) = create_through(&link).unwrap();
         assert_eq!(made, root.join("dotfiles/shared/token").canonicalize().unwrap());
         assert!(root.join("dotfiles/shared/token").exists());
+    }
+
+    /// Bug this prevents: `--output token`, a bare name that is a dangling relative symlink,
+    /// failing with "No such file", because the link's parent is the empty path and that does
+    /// not resolve. An empty parent is the working directory. Run in a child process whose
+    /// working directory is a scratch one, so this process's own is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_link_name_resolves_from_the_working_directory() {
+        const CHILD: &str = "GEA_TEST_BARE_LINK_DIR";
+        if let Ok(dir) = std::env::var(CHILD) {
+            // The child: its working directory is `dir`, and `token -> target` is in it.
+            let (_, made) = create_through(Path::new("token")).unwrap();
+            let made = made.canonicalize().unwrap();
+            assert_eq!(made, Path::new(&dir).join("target").canonicalize().unwrap());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("token")).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::tests::a_bare_link_name_resolves_from_the_working_directory",
+            ])
+            .arg("--nocapture")
+            .env(CHILD, dir.path())
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child failed");
+        assert!(dir.path().join("target").exists());
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
