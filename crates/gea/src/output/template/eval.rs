@@ -37,11 +37,23 @@ pub struct Ctx<'a> {
     /// `truncate`; everything else in it is the data's, and is defanged where it is shown
     /// ([`Ctx::shown`]).
     pub drawn: std::collections::BTreeSet<String>,
+    /// Tables rendered by `{{tablerender}}`, waiting to be written where the call was: the
+    /// table's text is defanged cell by cell, and what the renderer adds (a reset after a
+    /// truncated styled cell) is its own, so it bypasses [`Ctx::shown`].
+    flushed: String,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
-        Self { term, root, vars: Vec::new(), table: Table::new(term), drawn: Default::default() }
+        Self {
+            term,
+            root,
+            vars: Vec::new(),
+            table: Table::new(term),
+            // The reset `truncate` adds after cutting styled text is gea's too.
+            drawn: if term.color { ["\x1b[0m".to_owned()].into() } else { Default::default() },
+            flushed: String::new(),
+        }
     }
 
     /// Record `sequence` as one gea drew.
@@ -89,14 +101,20 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// Render the buffered rows and clear the buffer.
-    pub fn flush_table(&mut self) -> String {
+    /// Render the buffered rows, clear the buffer, and hold the table to be written: the one
+    /// flush, for `{{tablerender}}` and for the rows left at the end alike.
+    pub fn flush_table(&mut self) {
         if self.table.is_empty() {
-            return String::new();
+            return;
         }
         let rendered = self.table.render_to_string();
         self.table = Table::new(self.term);
-        rendered
+        self.flushed.push_str(&rendered);
+    }
+
+    /// The tables flushed since the last call, to write as they are.
+    fn take_flushed(&mut self) -> String {
+        std::mem::take(&mut self.flushed)
     }
 }
 
@@ -113,7 +131,8 @@ pub fn render(nodes: &[Node], data: &Value, term: &Term) -> Result<String, Error
     let mut out = String::new();
     let dot = data.clone();
     walk(&mut ctx, nodes, &dot, &mut out)?;
-    out.push_str(&ctx.flush_table());
+    ctx.flush_table();
+    out.push_str(&ctx.take_flushed());
     Ok(out)
 }
 
@@ -133,6 +152,7 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
                 } else {
                     out.push_str(&text);
                 }
+                out.push_str(&ctx.take_flushed());
             }
             Node::Assign { name, value, .. } => {
                 let v = eval(ctx, value, dot)?;

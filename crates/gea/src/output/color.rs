@@ -285,10 +285,15 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len());
     let mut w = 0;
     let mut styled = false;
+    let mut linked = false; // an OSC 8 link opened and not yet closed
     for piece in pieces(s) {
         match piece {
             Piece::Escape(escape) => {
-                styled = true;
+                if let Some(target) = escape.strip_prefix("\x1b]8;") {
+                    linked = !target.trim_start_matches(|c| c != ';').starts_with(";\x1b");
+                } else {
+                    styled = true;
+                }
                 out.push_str(escape);
             }
             Piece::Char(c) => {
@@ -302,6 +307,9 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
         }
     }
     out.push(ELLIPSIS);
+    if linked {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
     if styled {
         out.push_str("\x1b[0m");
     }

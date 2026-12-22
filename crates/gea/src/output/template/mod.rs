@@ -197,6 +197,27 @@ mod tests {
         assert_eq!(out, "x^[[8mhidden open\n");
     }
 
+    /// Bug this prevents: an explicit `{{tablerender}}` on a terminal escaping the reset the
+    /// table adds when it truncates a styled cell, so the row ended `^[[0m`, while the implicit
+    /// flush at the end of the template did not; and a truncated link left open, so every line
+    /// after it was part of the link. Both flushes are one, and a truncation closes a link.
+    #[test]
+    fn a_truncated_styled_cell_ends_cleanly_however_the_table_is_flushed() {
+        let term = Term { color: true, hyperlinks: true, width: 24, tty: true };
+        let long = "a title long enough to be cut at this width";
+        let data = serde_json::json!([{"title": long, "url": "https://git.example.org/o/r"}]);
+        for src in [
+            r#"{{range .}}{{tablerow "x" (color "red" .title)}}{{end}}{{tablerender}}"#,
+            r#"{{range .}}{{tablerow "x" (color "red" .title)}}{{end}}"#,
+            r#"{{range .}}{{tablerow "x" (hyperlink .url .title)}}{{end}}{{tablerender}}"#,
+        ] {
+            let out = Template::parse(src).unwrap().render(&data, &term).unwrap();
+            assert!(!out.contains("^["), "{src}: {out:?}");
+            let opened = out.matches("\x1b]8;;https").count();
+            assert_eq!(opened, out.matches("\x1b]8;;\x1b\\").count(), "{src}: {out:?}");
+        }
+    }
+
     /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
     /// template truncated, formatted or joined it. Styling survives `truncate`, `printf` and
     /// `join`, and the server text mixed into it was defanged before the template saw it.
