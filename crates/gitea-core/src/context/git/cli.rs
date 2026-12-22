@@ -124,6 +124,11 @@ impl GitCli {
         self
     }
 
+    /// The longest each git process may run, if limited. See [`GitCli::with_time_limit`].
+    pub fn time_limit(&self) -> Option<std::time::Duration> {
+        self.time_limit
+    }
+
     /// Run every command under `trusted`: each git process carries `-c http.<root>.…` for each
     /// root in it (`sslVerify=false` with `followRedirects=false`, `sslCAInfo`, `sslCert`,
     /// `sslKey`), and nothing else changes.

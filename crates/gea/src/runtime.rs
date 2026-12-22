@@ -1010,7 +1010,9 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
         Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
     };
-    cli.prompting_when(git_may_prompt)
+    let cli = cli.prompting_when(git_may_prompt);
+    // Answering a TAB, no git may hold the prompt up: see `session::begin_completion`.
+    if crate::session::completing() { cli.with_time_limit(COMPLETION_GIT_LIMIT) } else { cli }
 }
 
 /// Whether a git process may ask the person at the keyboard: unless prompting is refused outright
@@ -1935,6 +1937,19 @@ mod tests {
     /// Bug this prevents: a relative `--cwd` (`--cwd ../other`) joined onto a path twice, so
     /// `git_in("proj")` ran in `../other/../other/proj`. `--cwd` is made absolute when parsed, and
     /// a checkout path is resolved once, into a type nothing resolves again.
+    /// Bug this prevents: API completions waiting on git with no time limit, because only the
+    /// git contexts the sources build themselves had one; the runtime an API lookup builds
+    /// resolves the repository through git of its own. While completing, every git is limited.
+    #[test]
+    fn every_git_made_while_completing_has_the_time_limit() {
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(checkout_git(None).time_limit(), None);
+        crate::session::begin_completion();
+        assert_eq!(checkout_git(None).time_limit(), Some(COMPLETION_GIT_LIMIT));
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(checkout_git(None).time_limit(), None);
+    }
+
     #[test]
     fn a_relative_cwd_is_resolved_once() {
         let globals = GlobalOpts { cwd: ".".parse().ok(), ..GlobalOpts::default() };

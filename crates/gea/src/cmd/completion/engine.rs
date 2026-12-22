@@ -248,6 +248,7 @@ pub fn complete(
     // `--cwd` on the line, and from here on nothing may write or ask.
     crate::session::begin(&ctx.globals);
     crate::session::begin_inspect();
+    crate::session::begin_completion();
     let mut tree = sources::annotate(tree, &ctx).add(SubcommandCandidates::new(aliases));
     // Files a command reads or writes stay relative to the shell's directory, `--cwd` or not
     // (`docs/porcelain-conventions.md`); only a path naming a checkout follows `--cwd`, which
