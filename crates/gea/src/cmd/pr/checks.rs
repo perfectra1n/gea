@@ -127,8 +127,11 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     // What a watch saw last before it stopped on a closed or merged pull request, and it.
     let stopped: std::cell::RefCell<Option<(Observed, PullRequest)>> = Default::default();
+    // The pull request as the last poll read it: whether a merge is still there to advise.
+    let last_read: std::cell::RefCell<Option<PullRequest>> = Default::default();
     let observe = async || {
         let now = current(&api, &found).await?;
+        *last_read.borrow_mut() = Some(now.clone());
         let sha = head_sha(&now).unwrap_or_else(|| sha.clone());
         let mut status =
             narrowed(required.as_ref(), status_checks::combined(&api, &found.slug, &sha).await?);
@@ -171,8 +174,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
     let at = Checked { host: rt.host(), slug: &found.slug, sha: &last.sha, subject: subject() };
     let shown = status_checks::present(rt, emit, &last.status, at);
-    if args.watch && shown.is_ok() && ended == Ended::Settled {
-        support::note(rt.term(), &passed_on(&found, rt.host(), &last.sha));
+    if args.watch
+        && shown.is_ok()
+        && ended == Ended::Settled
+        && let Some(now) = last_read.borrow().as_ref()
+        && let Some(said) = passed_on(&found, rt.host(), &last.sha, now)
+    {
+        support::note(rt.term(), &said);
     }
     after_watch(shown, ended, || timed_out(args, &found, rt.host(), waited_of(ended)))
 }
@@ -180,13 +188,23 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
 /// What a watch whose checks passed says: the head commit they passed on, which may not be the
 /// head by the time anyone merges, and the merge of exactly that commit. A merge without it takes
 /// whatever was pushed since, which no check has seen.
-fn passed_on(found: &common::Found, host: &HostKey, sha: &CommitSha) -> String {
+/// `None` when the pull request, as last read (`now`), is merged or closed: there is no merge to
+/// advise.
+fn passed_on(
+    found: &common::Found,
+    host: &HostKey,
+    sha: &CommitSha,
+    now: &PullRequest,
+) -> Option<String> {
+    if now.merged || now.state != StateType::Open {
+        return None;
+    }
     let n = found.pr.number;
     let merge = found.command(host, &format!("pr merge {n} --match-head-commit {sha}"));
-    format!(
+    Some(format!(
         "the checks passed on {}; merge that commit, and nothing pushed after it, with `{merge}`",
         sha.short()
-    )
+    ))
 }
 
 /// How long a watch that `ended` waited (zero when it settled).
@@ -482,7 +500,20 @@ mod tests {
             pr: gitea_model::PullRequest { number: 7.into(), ..Default::default() },
         };
         let host = HostKey::parse("forge.test").unwrap();
-        let said = passed_on(&found, &host, &SHA.parse().unwrap());
+        let open = gitea_model::PullRequest { state: StateType::Open, ..Default::default() };
+        let said = passed_on(&found, &host, &SHA.parse().unwrap(), &open).expect("open");
+        // Bug this prevents: a merge advised for a pull request merged or closed by the time its
+        // checks passed, which can only be refused.
+        for gone in [
+            gitea_model::PullRequest {
+                state: StateType::Closed,
+                merged: true,
+                ..Default::default()
+            },
+            gitea_model::PullRequest { state: StateType::Closed, ..Default::default() },
+        ] {
+            assert_eq!(passed_on(&found, &host, &SHA.parse().unwrap(), &gone), None);
+        }
         assert!(
             said.contains(&format!(
                 "`gea pr merge 7 --match-head-commit {SHA} --host forge.test -R o/r`"
