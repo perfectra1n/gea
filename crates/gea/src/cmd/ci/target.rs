@@ -258,15 +258,21 @@ async fn resolve_branch(
     // A fork's pull request is never "the branch's pull request": a fork opening one from its own
     // `main` has a head labelled `main` too, and matching on the name alone made `gea ci main`
     // report the fork's commit as the base repository's `main`.
+    // A branch that reads as a password before a host (`alice:deps@scope/pkg/v2`, which
+    // `echoed` would mask) is looked up as typed, but a hint names what it resolved to: the
+    // pull request's number, or the commit. Either pastes back to the same thing and carries
+    // nothing that looks like a password, where a masked name would look up another branch.
+    let hidden = |s: &String| gitea_core::types::echoed(s) != *s;
     let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: OPEN_PR_SCAN };
     if let Some(pr) = support::resolve::pr_for_branch(api, slug, branch, how).await? {
+        let selector = selector.map(|s| if hidden(&s) { pr.number.to_string() } else { s });
         return from_pr(slug.clone(), &pr, selector);
     }
     let sha = resolve::branch_tip(api, slug, branch).await?;
     // Looked up as typed; shown as typed too, so a hint pastes back, but masked when it surely
     // holds a password.
     let shown = gitea_core::types::echoed(branch);
-    let selector = selector.map(|s| gitea_core::types::echoed(&s));
+    let selector = selector.map(|s| if hidden(&s) { sha.to_string() } else { s });
     Ok(Found { slug: slug.clone(), label: format!("branch {shown}"), sha, selector })
 }
 
@@ -703,6 +709,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
+    }
+
+    /// Bug this prevents: a fork's branch that reads as a password before a host
+    /// (`alice:deps@scope/pkg/v2`), looked up as typed, printed as typed in every hint that
+    /// repeats the target. A hint names what it resolved to instead, which carries nothing
+    /// that looks like a password and pastes back to the same thing: the pull request's
+    /// number, or the commit.
+    #[tokio::test]
+    async fn a_branch_that_reads_as_a_password_is_named_by_what_it_resolved_to() {
+        const BRANCH: &str = "alice:deps@scope/pkg/v2";
+        let list = format!("[{}]", pr_json(2626, BRANCH, SHA));
+        let fake = Arc::new(on_fn(
+            with_settings(testing::transport()),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| paged(c, &list),
+        ));
+        let r = resolve_branch(&testing::api(fake), &slug(), BRANCH, Some(BRANCH.into()))
+            .await
+            .unwrap();
+        assert_eq!(r.selector.as_deref(), Some("2626"));
+
+        let fake = Arc::new(on(
+            on_fn(with_settings(testing::transport()), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                paged(c, "[]")
+            }),
+            "GET",
+            "/api/v1/repos/o/r/branches/alice%3Adeps%40scope%2Fpkg%2Fv2",
+            Canned::json(200, format!(r#"{{"name":"{BRANCH}","commit":{{"id":"{SHA}"}}}}"#)),
+        ));
+        let r = resolve_branch(&testing::api(fake), &slug(), BRANCH, Some(BRANCH.into()))
+            .await
+            .unwrap();
+        assert_eq!(r.sha.as_str(), SHA);
+        assert_eq!(r.selector.as_deref(), Some(SHA));
+        // A branch that reads as none is still named as typed.
+        assert!(!gitea_core::types::carries_credentials("renovate/zip-9.x"));
     }
 
     #[tokio::test]
