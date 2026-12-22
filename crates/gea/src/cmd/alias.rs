@@ -731,19 +731,25 @@ fn expand_words(
     let mut prefix: Vec<String> = Vec::new();
 
     for _ in 0..MAX_DEPTH {
-        if seen.contains(&head) {
-            seen.push(head);
+        if let Some(start) = seen.iter().position(|s| *s == head) {
             // Reachable only from a hand-edited config.toml, since `set` refuses cycles. Still
             // checked, because the alternative is an infinite loop before any output.
-            // The fix is built by the shared builder, which quotes the name and defangs it.
-            let fix = gitea_core::error::render::command_with("alias delete", &[name], None, None);
-            let chain: Vec<String> =
-                seen.iter().map(|s| crate::output::table::defang_line(s)).collect();
+            // The alias that closes the cycle (whose expansion leads back into it) is the one to
+            // delete: the alias run may only lead into the loop. The fix is built by the shared
+            // builder, which quotes the name and defangs it.
+            let closer = seen.last().map_or(name, String::as_str);
+            let fix =
+                gitea_core::error::render::command_with("alias delete", &[closer], None, None);
+            let cycle: Vec<String> = seen[start..]
+                .iter()
+                .chain(std::iter::once(&head))
+                .map(|s| crate::output::table::defang_line(s))
+                .collect();
             return Err(support::usage(format!(
                 "the alias {} expands in a loop: {}. Fix it with `{fix}` or by editing \
                  config.toml.",
                 crate::output::table::defang_quoted(name),
-                chain.join(" -> ")
+                cycle.join(" -> ")
             )));
         }
         // A user alias a command now has the name of is the command, past the first word too.
@@ -887,6 +893,19 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: an alias loop's fix naming the alias the user ran, which is not in
+    /// the loop when it only leads into one (`a -> b -> c -> b`): deleting `a` fixes nothing.
+    /// The fix names the alias that closes the cycle, and the message lists the cycle.
+    #[test]
+    fn the_fix_for_an_alias_loop_names_the_alias_that_closes_it() {
+        let aliases: BTreeMap<String, String> =
+            [("a", "b"), ("b", "c"), ("c", "b")].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+        let e = expand_words("a", &[], &aliases, &BTreeMap::new()).unwrap_err().to_string();
+        let fix = gitea_core::error::render::command_with("alias delete", &["c"], None, None);
+        assert!(e.contains(&format!("`{fix}`")), "{e}");
+        assert!(e.contains("b -> c -> b"), "{e}");
+    }
 
     /// **Security.** Bug this prevents: the fix for an alias loop printed with the alias's name
     /// pasted into the command as it was, so a hand-edited name with a space, a `;` or an
