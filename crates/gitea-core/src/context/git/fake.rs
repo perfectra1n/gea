@@ -445,8 +445,8 @@ impl GitCtx for FakeGit {
             // No file git was told to look away from.
             ["ls-files", "-v", "-z"] => return Ok(GitOutput::success()),
             // No `pr checkout --detach` records (`refs/gea/pr/*`), and forgetting one succeeds.
-            ["for-each-ref", _, "refs/gea/pr"] => return Ok(GitOutput::success()),
-            ["update-ref", "-d", refname] if refname.starts_with("refs/gea/") => {
+            ["for-each-ref", .., "refs/gea/pr"] => return Ok(GitOutput::success()),
+            ["update-ref", "-d", refname, ..] if refname.starts_with("refs/gea/") => {
                 return Ok(GitOutput::success());
             }
             ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {

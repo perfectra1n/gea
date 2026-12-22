@@ -105,11 +105,11 @@ fn checkout(
     // What a refusal advises running again, reaching this pull request from anywhere.
     let again = retry(args, index, rt.host(), slug).to_string();
     // Every way but `--worktree` moves this work tree's HEAD.
-    let left = match &args.worktree {
-        Some(_) => Vec::new(),
+    let (left, stood_on) = match &args.worktree {
+        Some(_) => (Vec::new(), Vec::new()),
         None => {
             refuse_mid_operation(git, index)?;
-            detached_commits(git)?
+            (detached_commits(git)?, detached_records_here(git))
         }
     };
 
@@ -124,7 +124,7 @@ fn checkout(
         }
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         say_left_behind(git, &left);
-        prune_detached(git, Some(index));
+        prune_detached(git, &stood_on, Some(index));
         return post(rt, git, args);
     }
 
@@ -144,7 +144,7 @@ fn checkout(
     place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     say_left_behind(git, &left);
-    prune_detached(git, None);
+    prune_detached(git, &stood_on, None);
     post(rt, git, args)
 }
 
@@ -169,16 +169,29 @@ fn record_detached(git: &dyn GitCtx, index: i64, head: &str) -> Result<()> {
     git.run(&["update-ref", &format!("{DETACHED}/{index}"), head]).map(|_| ())
 }
 
-/// Forget the [`DETACHED`] records this work tree has moved off: all of them but `keep`'s, the
-/// pull request just checked out detached. Best-effort: one left over only keeps a commit the
+/// The [`DETACHED`] records this work tree's HEAD is on, detached: those a checkout that moves it
+/// may forget ([`prune_detached`]). None on a branch.
+fn detached_records_here(git: &dyn GitCtx) -> Vec<String> {
+    if !matches!(git.current_branch(), Ok(None)) {
+        return Vec::new();
+    }
+    let on = git.stdout_of(&["for-each-ref", "--points-at=HEAD", "--format=%(refname)", DETACHED]);
+    on.map(|on| on.lines().map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Forget `stood_on`, the [`DETACHED`] records this work tree's HEAD was on before a checkout moved
+/// it ([`detached_records_here`]), but `keep`'s (the pull request just checked out detached) and
+/// any another worktree's HEAD is on still. Best-effort: one left over only keeps a commit the
 /// server has.
-fn prune_detached(git: &dyn GitCtx, keep: Option<i64>) {
-    let Ok(listed) = git.stdout_of(&["for-each-ref", "--format=%(refname)", DETACHED]) else {
-        return;
-    };
+fn prune_detached(git: &dyn GitCtx, stood_on: &[String], keep: Option<i64>) {
+    let Ok(listed) = git.stdout_of(&["worktree", "list", "--porcelain"]) else { return };
+    let heads: Vec<&str> = listed.lines().filter_map(|l| l.strip_prefix("HEAD ")).collect();
     let kept = keep.map(|n| format!("{DETACHED}/{n}"));
-    for refname in listed.lines().filter(|r| Some(*r) != kept.as_deref()) {
-        let _ = git.try_run(&["update-ref", "-d", refname]);
+    for refname in stood_on.iter().filter(|r| Some(r.as_str()) != kept.as_deref()) {
+        let Ok(Some(at)) = git.ref_id(refname) else { continue };
+        if !heads.contains(&at.as_str()) {
+            let _ = git.try_run(&["update-ref", "-d", refname, &at]);
+        }
     }
 }
 
@@ -833,13 +846,23 @@ mod tests {
         sh(&["commit", "-q", "--allow-empty", "-m", "mine"]);
         let left = detached_commits(&git).unwrap();
         assert_eq!(left.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["mine"]);
-        // Bug this prevents: every `--detach` leaving a `refs/gea/pr/<n>` behind for good. Moving
-        // on drops those it no longer stands on: all but the one just checked out.
-        record_detached(&git, 6, &head).unwrap();
-        prune_detached(&git, Some(6));
-        assert_eq!(sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]), "refs/gea/pr/6");
-        prune_detached(&git, None);
-        assert_eq!(sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]), "");
+        // Bug this prevents: every `--detach` leaving a `refs/gea/pr/<n>` behind for good, or
+        // the other way, moving off one record dropping another worktree's. A checkout drops
+        // only the records this worktree stood on and moved off, and never one another
+        // worktree's HEAD is on.
+        let records = || sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]);
+        sh(&["checkout", "-q", "--detach", &head]);
+        let other = repo.path().join("other");
+        sh(&["worktree", "add", "-q", "--detach", other.to_str().unwrap(), &head]);
+        record_detached(&git, 6, "HEAD~1").unwrap(); // a record this worktree is not on
+        let stood_on = detached_records_here(&git);
+        assert_eq!(stood_on, ["refs/gea/pr/5"]);
+        sh(&["checkout", "-q", "main"]);
+        prune_detached(&git, &stood_on, None);
+        assert_eq!(records(), "refs/gea/pr/5\nrefs/gea/pr/6", "the other worktree is on 5");
+        sh(&["worktree", "remove", "--force", other.to_str().unwrap()]);
+        prune_detached(&git, &stood_on, None);
+        assert_eq!(records(), "refs/gea/pr/6", "moved off 5; 6 was never stood on here");
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its
