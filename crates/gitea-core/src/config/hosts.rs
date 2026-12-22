@@ -981,12 +981,38 @@ impl Hosts {
         }
     }
 
-    /// Puts back into `merged` each host this run logged in to that another gea removed
-    /// meanwhile: as this run has it (`ours`), with this run's logins on it and no other, the
+    /// Puts this run's logins into `merged` as this run has them: replacing the entry, where the
+    /// file has the login; and with each host this run logged in to that another gea removed
+    /// meanwhile, put back: as this run has it (`ours`), with this run's logins on it and no other, the
     /// active one among them.
     fn bring_back_logged_in(&self, merged: &mut toml::Table, ours: &toml::Table) {
-        for (key, _) in &self.logged_in {
+        for (key, user) in &self.logged_in {
             if hosts_in(merged).any(|t| named(t, key)) {
+                // There: this run's login replaces the entry whole, never merged key by key with
+                // what another gea saved under it (a web session, a token in the file).
+                let login_of = |t: &toml::Table| {
+                    t.get("logins").and_then(toml::Value::as_array).and_then(|ls| {
+                        ls.iter()
+                            .find(|l| l.get("user").and_then(toml::Value::as_str) == Some(user))
+                            .cloned()
+                    })
+                };
+                let Some(mine) = hosts_in(ours).find(|t| named(t, key)).and_then(login_of) else {
+                    continue;
+                };
+                let Some(toml::Value::Array(hosts)) = merged.get_mut("hosts") else { continue };
+                for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+                    if !named(host, key) {
+                        continue;
+                    }
+                    if let Some(toml::Value::Array(logins)) = host.get_mut("logins")
+                        && let Some(at) = logins
+                            .iter_mut()
+                            .find(|l| l.get("user").and_then(toml::Value::as_str) == Some(user))
+                    {
+                        *at = mine.clone();
+                    }
+                }
                 continue;
             }
             let Some(mut host) = hosts_in(ours).find(|t| named(t, key)).cloned() else {
@@ -3098,6 +3124,36 @@ kind = "pat"
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("a.example") && saved.contains("new"), "{saved}");
         assert!(!saved.contains("bob"), "a removed login came back:\n{saved}");
+    }
+
+    /// Bug this prevents: a login made while another gea saved something under the same login
+    /// (a web session, a token in the file) keeping that, merged key by key into this run's new
+    /// login: a stale secret beside the new token. This run's login replaces the entry whole.
+    #[test]
+    fn a_new_login_replaces_its_entry_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.add_login(&a, "ada", Some("old".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea saves a web session under the same login meanwhile.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text =
+            text.replace("token = \"old\"", "token = \"old\"\nweb_session = \"stale-session\"");
+        std::fs::write(
+            &path,
+            format!("{text}\n[[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n"),
+        )
+        .unwrap();
+        h.logged_in(&a, "ada");
+        h.add_login(&a, "ada", Some("new".into()), vec![], None).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("new") && saved.contains("b.example"), "{saved}");
+        assert!(!saved.contains("stale-session"), "{saved}");
     }
 
     /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
