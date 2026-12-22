@@ -486,6 +486,60 @@ mod tests {
         }
     }
 
+    /// The same through the client every command builds (`runtime::client_builder`), whose
+    /// 404 probe is on, as the test seam's is not: the probe of `/users/acme` runs, its 200 makes
+    /// the user route's 404 a missing route, its 403 makes it either, and the listing falls back
+    /// to the organization's route each time.
+    #[tokio::test]
+    async fn the_real_client_probes_the_holder_and_still_falls_back() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::error::ErrorKind;
+        use gitea_core::http::transport::Canned;
+        use gitea_core::http::{Auth, RetryPolicy};
+        for (probe, want_route) in [
+            (Canned::json(200, r#"{"id":3,"login":"acme"}"#), true),
+            (Canned::json(403, "{}"), false),
+        ] {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/users/acme/repos",
+                Canned::json(404, r#"{"message":"not found"}"#),
+            );
+            let fake = t::on(fake, "GET", "/api/v1/users/acme", probe);
+            let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/orgs/acme/repos", |c| {
+                t::paged(c, r#"[{"full_name":"acme/widget"}]"#)
+            }));
+            let client = crate::runtime::client_builder(
+                t::BASE,
+                gitea_core::http::Credentials::new(Auth::token("t")),
+                &gitea_core::http::Connection::default(),
+            )
+            .transport(Arc::clone(&fake) as Arc<dyn gitea_core::http::Transport>)
+            .retry(RetryPolicy::none())
+            .build()
+            .unwrap();
+            let api = Api::new(client);
+            let q = gitea_client::query::UserListReposQuery::default();
+            let e = futures::TryStreamExt::try_collect::<Vec<_>>(api.user().list_repos("acme", &q))
+                .await
+                .unwrap_err();
+            assert_eq!(fake.calls_to(&"GET".parse().unwrap(), "/api/v1/users/acme").len(), 1);
+            if want_route {
+                assert!(matches!(e.kind(), ErrorKind::RouteNotFound { .. }), "{:?}", e.kind());
+            } else {
+                let either = matches!(e.kind(), ErrorKind::HolderOrRouteNotFound { .. });
+                assert!(either, "{:?}", e.kind());
+            }
+            let window = support::Window::new(None, &crate::global::GlobalOpts::default());
+            let found = fetch(&api, Some("acme"), &args(&["t"]), window).await.unwrap();
+            assert_eq!(
+                found.iter().map(|r| r.full_name.as_str()).collect::<Vec<_>>(),
+                ["acme/widget"]
+            );
+        }
+    }
+
     /// `--page` counts the repositories that pass the filters: page 2 of `--fork -L 2` is the
     /// third and fourth fork, wherever they sit in the listing.
     #[tokio::test]
