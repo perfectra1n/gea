@@ -1375,7 +1375,7 @@ mod tests {
     }
 
     fn deleted(git: &gitea_core::context::git::FakeGit) -> bool {
-        git.action_starting_with(&["branch", "-D", "topic"]).is_some()
+        git.action_starting_with(&["branch", "-D", "--end-of-options", "topic"]).is_some()
     }
 
     /// The local branch goes when everything on it reached the server: its tip is the pull

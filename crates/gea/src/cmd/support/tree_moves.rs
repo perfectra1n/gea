@@ -110,7 +110,8 @@ pub enum Forwarded {
 /// A branch that only lags, with a clean tree, that git still would not move (an `index.lock`
 /// left behind, a failing hook) is neither: git's own failure is returned as it came.
 pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<Forwarded> {
-    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+    gitea_core::context::git::refname::refuse_option("a revision to fast-forward to", target)?;
+    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", target];
     let out = git.try_run(&argv)?;
     if out.ok {
         return Ok(Forwarded::Done);

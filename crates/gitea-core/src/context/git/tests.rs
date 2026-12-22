@@ -217,9 +217,9 @@ fn checkout_covers_switching_detaching_and_creating() {
     assert_eq!(
         lines(&git),
         [
-            "checkout --no-overwrite-ignore main --",
-            "checkout --no-overwrite-ignore --detach FETCH_HEAD --",
-            "checkout --no-overwrite-ignore -b pr/7 FETCH_HEAD --",
+            "checkout --no-overwrite-ignore --end-of-options main --",
+            "checkout --no-overwrite-ignore --detach --end-of-options FETCH_HEAD --",
+            "checkout --no-overwrite-ignore -b pr/7 --end-of-options FETCH_HEAD --",
         ]
     );
 }
@@ -242,7 +242,11 @@ fn branches_are_created_and_deleted() {
     assert!(git.delete_branch("topic", true).expect("git ran"));
     assert_eq!(
         lines(&git),
-        ["branch topic origin/main", "branch --force topic", "branch -D topic",]
+        [
+            "branch --end-of-options topic origin/main",
+            "branch --force --end-of-options topic",
+            "branch -D --end-of-options topic",
+        ]
     );
 }
 
@@ -398,7 +402,7 @@ fn an_empty_range_has_no_commits() {
 fn a_worktree_is_added_detached_so_the_branch_stays_put() {
     let git = FakeGit::repo();
     git.worktree_add(Path::new("../review-42"), "pr/42", true).expect("worktree");
-    assert_eq!(lines(&git), ["worktree add --detach ../review-42 pr/42"]);
+    assert_eq!(lines(&git), ["worktree add --detach --end-of-options ../review-42 pr/42"]);
 }
 
 #[test]
@@ -418,7 +422,7 @@ fn a_silent_failure_still_names_the_command_and_the_exit_code() {
     let git = FakeGit::repo().with_response(GitOutput::failure(129, String::new()));
     let err = git.checkout(&Checkout::Rev("main".into())).unwrap_err();
     let (command, stderr, status) = git_failed(&err);
-    assert_eq!(command, "git checkout --no-overwrite-ignore main --");
+    assert_eq!(command, "git checkout --no-overwrite-ignore --end-of-options main --");
     assert!(stderr.is_empty(), "{stderr}");
     assert_eq!(status, Some(129));
 }
@@ -430,7 +434,7 @@ fn the_trait_is_object_safe() {
     let git = FakeGit::repo();
     let dynamic: &dyn GitCtx = &git;
     dynamic.checkout(&Checkout::Rev("main".into())).expect("checkout through a trait object");
-    assert_eq!(lines(&git), ["checkout --no-overwrite-ignore main --"]);
+    assert_eq!(lines(&git), ["checkout --no-overwrite-ignore --end-of-options main --"]);
 }
 
 /// Untracked files do not make the tree dirty for a checkout or a fast-forward.

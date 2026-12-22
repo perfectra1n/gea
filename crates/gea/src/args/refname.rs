@@ -146,43 +146,10 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
 
 /// What `git check-ref-format` would object to in `name`, if anything.
 fn why_not(name: &str) -> Option<&'static str> {
-    const FORBIDDEN: &[char] = &['~', '^', ':', '?', '*', '[', '\\'];
-    if name.is_empty() {
-        return Some("it is empty");
-    }
-    if name == "@" {
-        return Some("a lone '@' means HEAD");
-    }
-    if name == "HEAD" {
-        return Some("HEAD names the checked-out commit, so a ref called HEAD is ambiguous");
-    }
-    if name.starts_with('-') {
-        return Some("it starts with '-'");
-    }
-    if name.starts_with('/') || name.ends_with('/') {
-        return Some("it starts or ends with '/'");
-    }
-    if name.ends_with('.') || name.ends_with(".lock") {
-        return Some("it ends with '.' or '.lock'");
-    }
-    if name.contains("..") || name.contains("//") || name.contains("@{") {
-        return Some("it contains '..', '//' or '@{'");
-    }
-    if name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock")) {
-        return Some("a component starts with '.' or ends with '.lock'");
-    }
-    if name.chars().any(|c| not_in_a_ref(c) || FORBIDDEN.contains(&c)) {
-        return Some("it contains a space, a control character, or one of ~ ^ : ? * [ \\");
-    }
-    None
+    gitea_core::context::git::refname::branch_name_problem(name)
 }
 
-/// Whether git refuses `c` anywhere in a ref name for being a space or a control character:
-/// exactly git's set, ASCII space and ASCII control (DEL included). Other Unicode spaces and the
-/// C1 range are bytes git accepts, so a ref holding them can exist and must stay nameable.
-pub(super) fn not_in_a_ref(c: char) -> bool {
-    c == ' ' || c.is_ascii_control()
-}
+pub(super) use gitea_core::context::git::refname::not_in_a_ref;
 
 #[cfg(test)]
 mod tests {

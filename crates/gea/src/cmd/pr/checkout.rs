@@ -21,13 +21,14 @@ use std::path::Path;
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::config::HostKey;
+use gitea_core::context::git::refname::{branch_name_problem, is_object_id};
 use gitea_core::context::git::{Checkout, FetchSpec, GitCtx};
 use gitea_core::error::render::{self, Command};
 use gitea_core::types::RepoSlug;
 use gitea_model::PullRequest;
 
 use super::common;
-use crate::args::PrSelector;
+use crate::args::{PrSelector, RefName};
 use crate::cmd::support;
 use crate::cmd::support::usage;
 use crate::global::GlobalOpts;
@@ -52,7 +53,7 @@ pub struct Args {
     /// Local branch name. Defaults to the head branch of a pull request from this repository,
     /// otherwise (a fork's, an AGit one, or a head named like the base) `pr/<number>`
     #[arg(short = 'b', long, value_name = "NAME")]
-    pub branch: Option<String>,
+    pub branch: Option<RefName>,
 
     /// Check out a detached HEAD instead of creating a branch
     #[arg(long, conflicts_with_all = ["branch", "worktree"])]
@@ -284,7 +285,7 @@ fn retry(args: &Args, index: i64, host: &HostKey, slug: &RepoSlug) -> Command {
         Some(slug),
     );
     let cmd = match &args.branch {
-        Some(name) => cmd.flag_value("-b", name),
+        Some(name) => cmd.flag_value("-b", name.as_str()),
         None => cmd,
     };
     let cmd = if args.detach { cmd.flag("--detach") } else { cmd };
@@ -399,7 +400,7 @@ fn fetch_head_commit(
     // Not advertised, so not fetched by that name: the API's commit, if it is here already or
     // the head branch, in the repository `remote` points at, brings it.
     let head = pr.head.as_ref();
-    let from_api = head.map(|h| h.sha.as_str()).filter(|sha| !sha.is_empty());
+    let from_api = head.map(|h| h.sha.as_str()).filter(|sha| is_object_id(sha));
     if let Some(sha) = from_api {
         let commit = format!("{sha}^{{commit}}");
         if git.rev_exists(&commit)? {
@@ -409,7 +410,10 @@ fn fetch_head_commit(
             side.and_then(|b| b.repo.as_ref()).map(|r| r.full_name.to_lowercase())
         };
         let in_base = name(head).is_some() && name(head) == name(pr.base.as_ref());
-        if let Some(branch) = head.map(|h| h.r#ref.as_str()).filter(|b| in_base && !b.is_empty()) {
+        // A name git would take as a branch: anything else (`a:refs/heads/main`) is a refspec
+        // that writes a local ref, or an option.
+        let named = |b: &&str| in_base && branch_name_problem(b).is_none();
+        if let Some(branch) = head.map(|h| h.r#ref.as_str()).filter(named) {
             let refname = format!("refs/heads/{branch}");
             // A fallback: a failure falls through to the explanation below, except a dry run's
             // withheld fetch, which is what the preview stops at.
@@ -492,10 +496,12 @@ fn post(rt: &Runtime, git: &dyn GitCtx, args: &Args) -> Result<()> {
 /// either somebody else's or does not exist. It is also collision-proof, which a contributor's
 /// `patch-1` very much is not: a fork's `main` taken for the local `main` would move it onto the
 /// fork's unmerged commits. A head in this repository named like the base or the default branch
-/// ([`super::cleanup::protected_name`]) is `pr/<number>` too; only `-b` names one of those.
+/// ([`super::cleanup::protected_name`]) is `pr/<number>` too; only `-b` names one of those. So
+/// is a head branch git would not take as a branch name: the server's name is somebody else's
+/// text, and one starting with `-` would reach git as an option.
 pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> String {
     if let Some(name) = &args.branch {
-        return name.clone();
+        return name.as_str().to_owned();
     }
     let index = pr.number.get();
     match pr.head.as_ref() {
@@ -503,6 +509,7 @@ pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> St
             if common::head_in_repo(slug, pr)
                 && !head.r#ref.is_empty()
                 && !head.r#ref.contains('/')
+                && branch_name_problem(&head.r#ref).is_none()
                 && !super::cleanup::protected_name(&head.r#ref, pr) =>
         {
             head.r#ref.clone()
@@ -596,6 +603,60 @@ mod tests {
         });
         assert_eq!(at(&["gea"], &default), "pr/42", "named like the default branch");
         assert_eq!(at(&["gea", "-b", "main"], &into_main), "main", "-b is what was asked for");
+    }
+
+    /// Bug this prevents: a pull request from this repository whose head branch is called `-f`
+    /// checked out as the local branch `-f`, so the switch ran `git checkout -f --` and threw
+    /// away the staged and unstaged work in the checkout. A head branch git would not take as a
+    /// branch name is `pr/<number>`, and `-b` takes only a name git would.
+    #[test]
+    fn a_head_branch_git_would_not_take_as_a_name_is_never_the_local_branch() {
+        for head in ["-f", "--force", "a..b", "x.lock", "a b", "HEAD", "@"] {
+            let at = local_branch(&args(&["gea"]), &base(), &pr(head, Some("them/proj"), 0));
+            assert_eq!(at, "pr/42", "{head:?}");
+        }
+        for bad in ["-f", "a..b"] {
+            #[derive(clap::Parser, Debug)]
+            struct Harness {
+                #[command(flatten)]
+                args: Args,
+            }
+            let parsed = <Harness as clap::Parser>::try_parse_from(["gea", &format!("-b={bad}")]);
+            assert!(parsed.is_err(), "-b {bad:?} was taken");
+        }
+    }
+
+    /// Bug this prevents, with real git: a branch called `-f` (from the server, or there already)
+    /// switched to as `git checkout -f --`, discarding the work tree's changes. Refused, the work
+    /// as it was.
+    #[test]
+    fn switching_to_a_branch_named_like_an_option_keeps_the_work() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f"), "committed\n").unwrap();
+        sh(&["add", "f"]);
+        sh(&["commit", "-q", "-m", "a"]);
+        sh(&["update-ref", "refs/heads/-f", "HEAD"]);
+        std::fs::write(root.join("f"), "my edit\n").unwrap();
+        let git = GitCli::in_dir(root);
+        let e = switch_to(&git, "-f", None).expect_err("refused");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "my edit\n");
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("main"));
     }
 
     /// Bug this prevents: naming a local branch after an AGit pull request's internal ref, which is
@@ -726,7 +787,7 @@ mod tests {
     fn a_failed_fallback_fetch_is_explained() {
         use gitea_core::context::git::{FakeGit, GitOutput};
         let pull = "refs/pull/5/head";
-        let mut same_repo = with_sha("apisha");
+        let mut same_repo = with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5");
         let repo = |full: &str| {
             Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
         };
@@ -751,11 +812,18 @@ mod tests {
     fn an_unadvertised_head_falls_back_to_the_api_commit_only_when_present() {
         use gitea_core::context::git::FakeGit;
         let pull = "refs/pull/5/head";
-        let present = FakeGit::repo().with_rev("apisha^{commit}");
-        let head = fetch_head_commit(&present, "origin", pull, &with_sha("apisha"), AGAIN).unwrap();
-        assert_eq!(head, "apisha^{commit}");
+        let present = FakeGit::repo().with_rev("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5^{commit}");
+        let head = fetch_head_commit(
+            &present,
+            "origin",
+            pull,
+            &with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"),
+            AGAIN,
+        )
+        .unwrap();
+        assert_eq!(head, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5^{commit}");
 
-        for p in [with_sha("apisha"), with_sha("")] {
+        for p in [with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"), with_sha("")] {
             let e = fetch_head_commit(&FakeGit::repo(), "origin", pull, &p, AGAIN).unwrap_err();
             assert_eq!(e.exit_code(), 2);
             assert!(
@@ -773,7 +841,7 @@ mod tests {
     fn an_unadvertised_head_is_never_fetched_by_its_pull_ref() {
         use gitea_core::context::git::FakeGit;
         let pull = "refs/pull/5/head";
-        let mut same_repo = with_sha("apisha");
+        let mut same_repo = with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5");
         let repo = |full: &str| {
             Some(gitea_model::Repository { full_name: full.to_owned(), ..Default::default() })
         };
@@ -790,8 +858,15 @@ mod tests {
         assert!(lines.contains("fetch origin refs/heads/feature"), "{lines}");
         assert!(!lines.contains(&format!("fetch origin {pull}")), "{lines}");
 
-        let present = FakeGit::repo().with_rev("apisha^{commit}");
-        fetch_head_commit(&present, "origin", pull, &with_sha("apisha"), AGAIN).unwrap();
+        let present = FakeGit::repo().with_rev("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5^{commit}");
+        fetch_head_commit(
+            &present,
+            "origin",
+            pull,
+            &with_sha("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"),
+            AGAIN,
+        )
+        .unwrap();
         assert!(!present.command_lines().iter().any(|l| l.starts_with("fetch")), "already here");
     }
 
@@ -850,7 +925,9 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
-            lines.contains("merge-base --is-ancestor refs/heads/feature fresh^{commit}"),
+            lines.contains(
+                "merge-base --is-ancestor --end-of-options refs/heads/feature fresh^{commit}"
+            ),
             "{lines}"
         );
         assert!(lines.contains("update-ref refs/heads/feature fresh^{commit} old"), "{lines}");
@@ -1010,7 +1087,10 @@ mod tests {
         let git = current_feature();
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}"),
+            "{lines}"
+        );
         assert!(!lines.contains(":feature"), "no refspec into the checked-out branch: {lines}");
     }
 
@@ -1030,7 +1110,9 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
-            lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
+            lines.contains(
+                "checkout --no-overwrite-ignore -B feature --end-of-options fresh^{commit}"
+            ),
             "{lines}"
         );
     }
@@ -1043,7 +1125,10 @@ mod tests {
         let git = current_feature().with_status(" M f.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", false, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}"),
+            "{lines}"
+        );
 
         let refused = current_feature().with_status(" M f.txt\n").with_diverged_branch();
         let e = update_branch(&refused, "origin", &pr("feature", None, 0), "feature", false, AGAIN)
@@ -1084,7 +1169,9 @@ mod tests {
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
         assert!(
-            lines.contains("checkout --no-overwrite-ignore -B feature fresh^{commit}"),
+            lines.contains(
+                "checkout --no-overwrite-ignore -B feature --end-of-options fresh^{commit}"
+            ),
             "{lines}"
         );
     }
@@ -1099,7 +1186,7 @@ mod tests {
         assert!(
             git.command_lines()
                 .join("\n")
-                .contains("merge --ff-only --no-overwrite-ignore fresh^{commit}")
+                .contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}")
         );
         let git = diverged_feature().with_status("?? scratch.txt\n");
         let e = update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN)
@@ -1116,7 +1203,10 @@ mod tests {
         let git = current_feature().with_status("?? scratch.txt\n");
         update_branch(&git, "origin", &pr("feature", None, 0), "feature", true, AGAIN).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore fresh^{commit}"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options fresh^{commit}"),
+            "{lines}"
+        );
         assert!(!lines.contains("-B feature"), "{lines}");
     }
 
@@ -1135,8 +1225,8 @@ mod tests {
         let said = |argv: &[&str]| retry(&parse(argv), 5, &host, &slug).to_string();
         assert_eq!(said(&["x", "5"]), "gea pr checkout 5 --host h -R o/r");
         assert_eq!(
-            said(&["x", "5", "-b", "my work", "-f"]),
-            "gea pr checkout 5 --host h -R o/r -b 'my work' -f"
+            said(&["x", "5", "-b", "my$work", "-f"]),
+            "gea pr checkout 5 --host h -R o/r -b 'my$work' -f"
         );
         assert_eq!(said(&["x", "5", "--detach"]), "gea pr checkout 5 --host h -R o/r --detach");
     }
@@ -1165,7 +1255,10 @@ mod tests {
         let lines = git.command_lines();
         // On the branch, not detached at its tip: the branch is free, and the push configuration
         // `track` writes is for the branch the worktree is on.
-        assert!(lines.iter().any(|l| l == "worktree add ../review feature"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "worktree add --end-of-options ../review feature"),
+            "{lines:?}"
+        );
         assert!(!lines.iter().any(|l| l.starts_with("checkout")), "{lines:?}");
     }
 
@@ -1242,7 +1335,9 @@ mod tests {
         assert_eq!(placed, Placed::Detached("/fake/feature".into()));
         let lines = git.command_lines();
         assert!(
-            lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
+            lines
+                .iter()
+                .any(|l| l == "worktree add --detach --end-of-options ../review fresh^{commit}"),
             "{lines:?}"
         );
         assert!(
@@ -1287,7 +1382,7 @@ mod tests {
             assert!(matches!(placed, Placed::Detached(_)), "{placed:?}");
             let lines = git.command_lines();
             assert!(
-                lines.iter().any(|l| l == "worktree add --detach ../review fresh^{commit}"),
+                lines.iter().any(|l| l == "worktree add --detach --end-of-options ../review fresh^{commit}"),
                 "{lines:?}"
             );
             assert!(

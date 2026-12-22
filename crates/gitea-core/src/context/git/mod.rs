@@ -45,6 +45,7 @@
 pub mod agit;
 mod cli;
 mod fake;
+pub mod refname;
 mod scrub;
 mod spec;
 mod trust;
@@ -229,6 +230,7 @@ pub trait GitCtx {
     /// `--quiet` as well as `--verify`, so a missing revision is an exit code and not a line
     /// of noise on the user's terminal.
     fn rev_exists(&self, rev: &str) -> Result<bool> {
+        refname::refuse_option("a revision", rev)?;
         self.succeeds(&["rev-parse", "--verify", "--quiet", rev])
     }
 
@@ -242,7 +244,8 @@ pub trait GitCtx {
 
     /// Whether `ancestor` is reachable from `descendant` — "can this fast-forward".
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
-        self.succeeds(&["merge-base", "--is-ancestor", ancestor, descendant])
+        refuse_options(&[("a revision", ancestor), ("a revision", descendant)])?;
+        self.succeeds(&["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant])
     }
 
     /// `git status --porcelain`, trimmed. Empty means a clean work tree.
@@ -313,6 +316,7 @@ pub trait GitCtx {
     /// `git log` of every message in `<range>`, oldest first, each followed by a NUL.
     #[doc(hidden)]
     fn log_messages(&self, range: &str) -> Result<String> {
+        refname::refuse_option("a revision range", range)?;
         self.stdout_of(&["log", "--reverse", "--no-merges", "--pretty=format:%B%x00", range, "--"])
     }
 
@@ -326,6 +330,7 @@ pub trait GitCtx {
     /// `None` when it advertises no such ref. A read: nothing local changes, and no object is
     /// fetched.
     fn ls_remote_ref(&self, remote: &str, refname: &str) -> Result<Option<String>> {
+        refuse_options(&[("a remote", remote), ("a ref", refname)])?;
         let out = self.run(&["ls-remote", remote, refname])?;
         Ok(out.stdout.lines().find_map(|line| {
             let (id, name) = line.split_once('\t')?;
@@ -334,11 +339,13 @@ pub trait GitCtx {
     }
 
     fn remote_add(&self, name: &str, url: &str) -> Result<()> {
+        refuse_options(&[("a remote's name", name), ("a remote's URL", url)])?;
         self.run(&["remote", "add", name, url]).map(|_| ())
     }
 
     /// `git remote rename`, which also rewrites every `branch.*.remote` that referred to it.
     fn remote_rename(&self, from: &str, to: &str) -> Result<()> {
+        refuse_options(&[("a remote's name", from), ("a remote's name", to)])?;
         self.run(&["remote", "rename", from, to]).map(|_| ())
     }
 
@@ -346,12 +353,17 @@ pub trait GitCtx {
 
     /// `git clone`, with git's progress meter on the terminal. Returns where it landed.
     fn clone_repo(&self, spec: &CloneSpec) -> Result<PathBuf> {
+        refname::refuse_option("a URL to clone", &spec.url)?;
         self.checked(&spec.argv(), GitIo::Inherit)?;
         Ok(spec.target_dir())
     }
 
     /// `git fetch`.
     fn fetch(&self, spec: &FetchSpec) -> Result<()> {
+        refname::refuse_option("a remote", &spec.remote)?;
+        for refspec in &spec.refspecs {
+            refname::refuse_option("a refspec", refspec)?;
+        }
         let io = if spec.progress { GitIo::Inherit } else { GitIo::Capture };
         self.checked(&spec.argv(), io).map(|_| ())
     }
@@ -363,6 +375,10 @@ pub trait GitCtx {
     /// that turned a refusal into an `Err` before the caller could relay it would discard the
     /// only useful part. Use [`GitCtx::push_or_fail`] when there is nothing to read.
     fn push(&self, spec: &PushSpec) -> Result<GitOutput> {
+        refname::refuse_option("a remote", &spec.remote)?;
+        for refspec in &spec.refspecs {
+            refname::refuse_option("a refspec", refspec)?;
+        }
         let io = if spec.progress { GitIo::Inherit } else { GitIo::Capture };
         self.exec(&spec.argv(), io)
     }
@@ -401,6 +417,7 @@ pub trait GitCtx {
 
     /// `git checkout`.
     fn checkout(&self, what: &Checkout) -> Result<()> {
+        refuse_options(&what.operands())?;
         self.checked(&what.argv(), GitIo::Capture).map(|_| ())
     }
 
@@ -410,12 +427,14 @@ pub trait GitCtx {
     /// be deleted — where failing the whole command for something that already succeeded on
     /// the server would be reporting the wrong outcome.
     fn try_checkout(&self, what: &Checkout) -> Result<bool> {
+        refuse_options(&what.operands())?;
         Ok(self.exec(&what.argv(), GitIo::Capture)?.ok)
     }
 
     /// `git show-ref --verify --hash <refname>`: the id `refname` (a full ref name) points at, or
     /// `None` when there is no such ref.
     fn ref_id(&self, refname: &str) -> Result<Option<String>> {
+        refname::refuse_option("a ref", refname)?;
         let out = self.try_run(&["show-ref", "--verify", "--hash", refname])?;
         Ok(out.ok.then(|| out.stdout.trim().to_owned()).filter(|id| !id.is_empty()))
     }
@@ -424,16 +443,22 @@ pub trait GitCtx {
     /// `old` (with `None`, only if it does not exist yet) — a compare-and-swap, so a ref someone
     /// moved meanwhile is refused rather than overwritten.
     fn update_ref(&self, refname: &str, new: &str, old: Option<&str>) -> Result<()> {
+        refuse_options(&[("a ref", refname), ("a commit", new), ("a commit", old.unwrap_or(""))])?;
         self.checked(&to_argv(&["update-ref", refname, new, old.unwrap_or("")]), GitIo::Capture)
             .map(|_| ())
     }
 
     /// `git branch [-f] <name> [<start-point>]` — create a branch without switching to it.
     fn create_branch(&self, name: &str, start_point: Option<&str>, force: bool) -> Result<()> {
+        refuse_options(&[
+            ("a branch to create", name),
+            ("a start point", start_point.unwrap_or("")),
+        ])?;
         let mut args: Vec<&str> = vec!["branch"];
         if force {
             args.push("--force");
         }
+        args.push("--end-of-options");
         args.push(name);
         if let Some(start) = start_point {
             args.push(start);
@@ -446,12 +471,14 @@ pub trait GitCtx {
     /// git refuses `-d` for an unmerged branch, and that refusal is information rather than a
     /// failure — the caller decides whether losing the commits is acceptable.
     fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
-        self.succeeds(&["branch", if force { "-D" } else { "-d" }, name])
+        refname::refuse_option("a branch to delete", name)?;
+        self.succeeds(&["branch", if force { "-D" } else { "-d" }, "--end-of-options", name])
     }
 
     /// `git merge --ff-only <target>`, reporting "it would not fast-forward" as `false`.
     fn merge_ff_only(&self, target: &str) -> Result<bool> {
-        let args = ["merge", "--ff-only", "--no-overwrite-ignore", target];
+        refname::refuse_option("a revision to fast-forward to", target)?;
+        let args = ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", target];
         let out = self.try_run(&args)?;
         // Untracked or ignored files in the way, or that the move would remove, are not a
         // divergence: the caller says which.
@@ -541,10 +568,12 @@ pub trait GitCtx {
 
     /// `git worktree add [--detach] <path> <rev>`.
     fn worktree_add(&self, path: &Path, rev: &str, detach: bool) -> Result<()> {
+        refname::refuse_option("a revision for a worktree", rev)?;
         let mut argv: Vec<OsString> = vec!["worktree".into(), "add".into()];
         if detach {
             argv.push("--detach".into());
         }
+        argv.push("--end-of-options".into());
         argv.push(path.as_os_str().to_owned());
         argv.push(OsString::from(rev));
         self.checked(&argv, GitIo::Capture).map(|_| ())
@@ -642,6 +671,11 @@ pub fn removed_in_the_way(err: &Error) -> Option<Vec<String>> {
         ErrorKind::GitFailed { stderr, .. } => files_git_would_remove(stderr),
         _ => None,
     }
+}
+
+/// [`refname::refuse_option`] for each `(what, value)`.
+fn refuse_options(operands: &[(&str, &str)]) -> Result<()> {
+    operands.iter().try_for_each(|(what, value)| refname::refuse_option(what, value))
 }
 
 fn to_argv(args: &[&str]) -> Vec<OsString> {

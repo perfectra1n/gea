@@ -408,7 +408,7 @@ mod tests {
     }
 
     fn deleted(git: &FakeGit, branch: &str) -> bool {
-        git.action_starting_with(&["branch", "-D", branch]).is_some()
+        git.action_starting_with(&["branch", "-D", "--end-of-options", branch]).is_some()
     }
 
     fn merged_checkout() -> FakeGit {
@@ -625,10 +625,13 @@ mod tests {
             .with_ancestor("refs/heads/topic", HEAD);
         clean(&git, &server(), &found("o/r", "closed"), Match::Name).await.unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("checkout --no-overwrite-ignore main"), "{lines}");
+        assert!(lines.contains("checkout --no-overwrite-ignore --end-of-options main"), "{lines}");
         // The commit the fetch brought, not `origin/main`, which a single-branch clone (or a
         // narrowed refspec) never updates.
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore basetip"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options basetip"),
+            "{lines}"
+        );
         assert!(deleted(&git, "topic"));
     }
 

@@ -347,21 +347,29 @@ impl Checkout {
     ///
     /// They end with `--`, so every name before it is a revision: without it, `git checkout
     /// docs` with no branch `docs` reads `docs` as a path and silently replaces the edits under
-    /// it with the index's copy.
+    /// it with the index's copy. And the revision follows `--end-of-options`, so it is never an
+    /// option: a branch called `-f` would otherwise make `git checkout -f --`, which throws the
+    /// work tree's changes away.
     pub fn argv(&self) -> Vec<OsString> {
         let mut argv: Vec<OsString> = vec!["checkout".into(), "--no-overwrite-ignore".into()];
         match self {
-            Self::Rev(rev) => argv.push(OsString::from(rev)),
+            Self::Rev(rev) => {
+                argv.push("--end-of-options".into());
+                argv.push(OsString::from(rev));
+            }
             Self::Detach(rev) => {
                 argv.push("--detach".into());
+                argv.push("--end-of-options".into());
                 argv.push(OsString::from(rev));
             }
             Self::NewBranch { branch, start_point, force, track } => {
                 if !track {
                     argv.push("--no-track".into());
                 }
+                // `-b`'s value is the branch, whatever it starts with.
                 argv.push(if *force { "-B".into() } else { OsString::from("-b") });
                 argv.push(OsString::from(branch));
+                argv.push("--end-of-options".into());
                 if let Some(start) = start_point {
                     argv.push(OsString::from(start));
                 }
@@ -369,6 +377,18 @@ impl Checkout {
         }
         argv.push("--".into());
         argv
+    }
+
+    /// The names this puts on git's command line: what [`super::refname::refuse_option`] checks.
+    pub fn operands(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Rev(rev) | Self::Detach(rev) => vec![("a revision to check out", rev)],
+            Self::NewBranch { branch, start_point, .. } => {
+                let mut names = vec![("a branch to create", branch.as_str())];
+                names.extend(start_point.as_deref().map(|s| ("a start point", s)));
+                names
+            }
+        }
     }
 }
 
@@ -447,15 +467,30 @@ mod tests {
         };
         assert_eq!(
             render(Checkout::Rev("main".into())),
-            ["checkout", "--no-overwrite-ignore", "main", "--"]
+            ["checkout", "--no-overwrite-ignore", "--end-of-options", "main", "--"]
         );
         assert_eq!(
             render(Checkout::Detach("FETCH_HEAD".into())),
-            ["checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD", "--"]
+            [
+                "checkout",
+                "--no-overwrite-ignore",
+                "--detach",
+                "--end-of-options",
+                "FETCH_HEAD",
+                "--"
+            ]
         );
         assert_eq!(
             render(Checkout::new_branch("pr/7").from_point("FETCH_HEAD")),
-            ["checkout", "--no-overwrite-ignore", "-b", "pr/7", "FETCH_HEAD", "--"]
+            [
+                "checkout",
+                "--no-overwrite-ignore",
+                "-b",
+                "pr/7",
+                "--end-of-options",
+                "FETCH_HEAD",
+                "--"
+            ]
         );
         assert_eq!(
             render(
@@ -467,6 +502,7 @@ mod tests {
                 "--no-track",
                 "-B",
                 "main",
+                "--end-of-options",
                 "upstream/main",
                 "--"
             ]
@@ -474,7 +510,7 @@ mod tests {
         // `-B` and not `-b --force`: the latter is not a thing, and would fail at runtime.
         assert_eq!(
             render(Checkout::new_branch("pr/7").forced(true)),
-            ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--"]
+            ["checkout", "--no-overwrite-ignore", "-B", "pr/7", "--end-of-options", "--"]
         );
     }
 

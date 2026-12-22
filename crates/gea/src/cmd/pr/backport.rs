@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
+use gitea_core::context::git::refname::branch_name_problem;
 use gitea_core::context::git::{GitCtx, PushSpec};
 use gitea_core::error::render::{self, Command};
 use gitea_core::error::{StepFailure, TargetsPhase};
@@ -219,6 +220,16 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let n = pr.number.get();
     if !pr.merged || pr.merge_commit_sha.is_empty() {
         return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
+    }
+    // Both reach git as revisions, so each must be a commit's id and nothing else: a word that
+    // is not one plain run of letters and digits (an option's `-`, a range's `..`, a ref's `/`)
+    // is not the server's to name.
+    for (what, id) in [("merge commit", &pr.merge_commit_sha), ("merge base", &pr.merge_base)] {
+        if !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(usage(defang_line(&format!(
+                "the server reported {id:?} as #{n}'s {what}, which is not a commit id; backport                  it by hand with `git cherry-pick -x`"
+            ))));
+        }
     }
     let base = base_branch(pr)?;
     let remote = remote_of(rt, &found)?;
@@ -566,7 +577,14 @@ fn conflicted(said: String) -> StepFailure {
 /// and fetching `refs/heads/` with no name would fail with git's words instead: refused first.
 fn base_branch(pr: &PullRequest) -> Result<&str> {
     match pr.base.as_ref().map(|b| b.r#ref.as_str()) {
-        Some(base) if !base.trim().is_empty() => Ok(base),
+        Some(base) if !base.trim().is_empty() => match branch_name_problem(base) {
+            None => Ok(base),
+            // Fetched as `refs/heads/<base>`: a name git refuses is not one to hand it.
+            Some(why) => Err(usage(defang_line(&format!(
+                "the server says #{} was merged into {base:?}, which is not a branch name git                  accepts ({why}); backport it by hand with `git cherry-pick -x`",
+                pr.number
+            )))),
+        },
         _ => Err(usage(format!(
             "the server did not say which branch #{} was merged into, so its commits cannot be \
              found on it; backport it by hand with `git cherry-pick -x`",
@@ -705,7 +723,16 @@ impl Job<'_> {
         }
         let worktree = worktree_path(git, branch)?;
         // At the target's commit, not its branch, which may be checked out elsewhere.
-        git.run(&["worktree", "add", "--quiet", "-b", branch, &worktree, &onto])?;
+        git.run(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            branch,
+            "--end-of-options",
+            &worktree,
+            &onto,
+        ])?;
         Ok(Started::At { onto, worktree })
     }
 
@@ -1766,13 +1793,13 @@ mod tests {
         let lines = git.command_lines().join("\n");
         assert!(
             lines.contains(&format!(
-                "worktree add --quiet -b backport-42-release-1 {WORKTREE} onto"
+                "worktree add --quiet -b backport-42-release-1 --end-of-options {WORKTREE} onto"
             )),
             "{lines}"
         );
         assert!(lines.contains("cherry-pick --abort"), "{lines}");
         assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
-        assert!(lines.contains("branch -D backport-42-release-1"), "{lines}");
+        assert!(lines.contains("branch -D --end-of-options backport-42-release-1"), "{lines}");
         assert!(!git.command_lines().iter().any(|l| l.starts_with("checkout")), "{lines}");
 
         // The next target takes the pick cleanly, and its worktree goes once it has.
@@ -1790,7 +1817,7 @@ mod tests {
         assert!(lines.contains("cherry-pick -x --allow-empty c1"), "{lines}");
         assert!(
             lines.contains(
-                "-b backport-42-release-2 /fake/repo/.git/gea/backport/backport-42-release-2 onto2"
+                "-b backport-42-release-2 --end-of-options /fake/repo/.git/gea/backport/backport-42-release-2 onto2"
             ),
             "{lines}"
         );
@@ -1870,7 +1897,10 @@ mod tests {
         let (failure, kept) = rejected(&job(&git, &picks), &push, false, &RESUME);
         assert_eq!(kept, None);
         let lines = git.command_lines();
-        assert!(lines.iter().any(|l| l == "branch -D backport-42-release-1"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "branch -D --end-of-options backport-42-release-1"),
+            "{lines:?}"
+        );
         assert_eq!(kept_branch(&git, None).unwrap(), None, "a rerun meets no unfinished backport");
         let said = &failure.reason;
         assert!(said.contains("the local branch backport-42-release-1 was deleted"), "{said}");
@@ -1958,7 +1988,10 @@ mod tests {
             let lines = git.command_lines().join("\n");
             assert!(lines.contains("cherry-pick --abort"), "keep={keep}: {lines}");
             assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
-            assert!(lines.contains("branch -D backport-42-release-1"), "keep={keep}: {lines}");
+            assert!(
+                lines.contains("branch -D --end-of-options backport-42-release-1"),
+                "keep={keep}: {lines}"
+            );
             assert!(!lines.contains("cherry-pick --skip"), "not an empty pick: {lines}");
         }
     }

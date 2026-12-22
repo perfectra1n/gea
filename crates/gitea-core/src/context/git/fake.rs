@@ -359,7 +359,7 @@ impl GitCtx for FakeGit {
                 let line = id.map(|id| format!("{id}\t{refname}\n")).unwrap_or_default();
                 return Ok(GitOutput::success().with_stdout(line));
             }
-            ["merge-base", "--is-ancestor", a, b] => {
+            ["merge-base", "--is-ancestor", "--end-of-options", a, b] => {
                 let pair = ((*a).to_owned(), (*b).to_owned());
                 return Ok(ok_or_no(self.ancestors.contains(&pair)));
             }
@@ -400,7 +400,7 @@ impl GitCtx for FakeGit {
                 return Ok(GitOutput::success().with_stdout(tracked.join("\n")));
             }
             // git checks a branch out in one worktree at a time.
-            ["checkout", "--no-overwrite-ignore", rev, "--"]
+            ["checkout", "--no-overwrite-ignore", "--end-of-options", rev, "--"]
                 if self.worktree_branches.iter().any(|b| b == rev) =>
             {
                 return Ok(GitOutput::failure(
@@ -422,7 +422,7 @@ impl GitCtx for FakeGit {
                     .collect();
                 return Ok(GitOutput::success().with_stdout(lines.join("\n")));
             }
-            ["branch", "-D" | "-d", name] => {
+            ["branch", "-D" | "-d", "--end-of-options", name] => {
                 self.branches.borrow_mut().retain(|b| b.name != *name);
                 return Ok(self
                     .responses
@@ -430,7 +430,7 @@ impl GitCtx for FakeGit {
                     .pop_front()
                     .unwrap_or_else(GitOutput::success));
             }
-            ["merge", "--ff-only", "--no-overwrite-ignore", _] => {
+            ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", _] => {
                 if !self.in_the_way.is_empty() || !self.removed_in_the_way.is_empty() {
                     return Ok(self.refused("merge"));
                 }

@@ -742,8 +742,14 @@ fn form_allows(form: &ReadForm, args: &[String]) -> bool {
     if after.is_some() && !matches!(form.positionals, Positionals::Any) {
         return false;
     }
-    let (flags, positionals): (Vec<&String>, Vec<&String>) =
+    // `--end-of-options` ends them too: what follows is revisions, however they are spelled.
+    let (args, operands) = match args.iter().position(|a| a == "--end-of-options") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[][..]),
+    };
+    let (flags, mut positionals): (Vec<&String>, Vec<&String>) =
         args.iter().partition(|a| a.starts_with('-') && a.len() > 1);
+    positionals.extend(operands);
     let flag_ok = |a: &str| {
         form.flags.iter().any(|f| if f.ends_with('=') { a.starts_with(f) } else { a == *f })
     };
@@ -1156,6 +1162,8 @@ mod tests {
             &["-C", "/r", "rev-parse", "--git-common-dir"],
             &["log", "--reverse", "--no-merges", "--pretty=format:%s", "main..HEAD"],
             &["merge-base", "--is-ancestor", "a", "b"],
+            // `--end-of-options` ends the options too: a revision named like one is a revision.
+            &["merge-base", "--is-ancestor", "--end-of-options", "-f", "b"],
             // What `pr backport` reads to find the commits a pull request landed.
             &["rev-list", "--parents", "--max-count=1", "m"],
             &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],

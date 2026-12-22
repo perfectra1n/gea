@@ -293,7 +293,11 @@ mod tests {
             "Reset main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("checkout --no-overwrite-ignore --no-track -B main tip"), "{lines}");
+        assert!(
+            lines
+                .contains("checkout --no-overwrite-ignore --no-track -B main --end-of-options tip"),
+            "{lines}"
+        );
         assert!(!lines.contains("reset --hard"), "{lines}");
     }
 
@@ -315,7 +319,11 @@ mod tests {
         );
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("ls-remote upstream refs/heads/main"), "{lines}");
-        assert!(lines.contains(&format!("merge --ff-only --no-overwrite-ignore {tip}")), "{lines}");
+        assert!(
+            lines
+                .contains(&format!("merge --ff-only --no-overwrite-ignore --end-of-options {tip}")),
+            "{lines}"
+        );
         assert!(!lines.contains("upstream/main"), "{lines}");
 
         let git = FakeGit::repo()
@@ -325,7 +333,7 @@ mod tests {
             .with_diverged_branch();
         move_branch(&git, "upstream", "main", true).unwrap();
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains(&format!("--no-track -B main {tip}")), "{lines}");
+        assert!(lines.contains(&format!("--no-track -B main --end-of-options {tip}")), "{lines}");
 
         // A remote without the branch is said so, not taken for a divergence.
         let e = move_branch(&FakeGit::repo().with_branch("main"), "upstream", "main", true)
@@ -356,7 +364,10 @@ mod tests {
             "Fast-forwarded main to upstream/main"
         );
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("merge --ff-only --no-overwrite-ignore tip"), "{lines}");
+        assert!(
+            lines.contains("merge --ff-only --no-overwrite-ignore --end-of-options tip"),
+            "{lines}"
+        );
         assert!(!lines.contains("checkout") && !lines.contains("stash"), "{lines}");
 
         // Edits git refuses to overwrite: named as such, not as a divergence.

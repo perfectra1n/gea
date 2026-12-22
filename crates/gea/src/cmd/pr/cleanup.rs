@@ -1004,7 +1004,7 @@ mod tests {
                 why: KeptBecause::CheckedOutElsewhere("/fake/topic".to_owned())
             }
         );
-        assert!(elsewhere.action_starting_with(&["branch", "-D"]).is_none());
+        assert!(elsewhere.action_starting_with(&["branch", "-D", "--end-of-options"]).is_none());
 
         let refused = merged()
             .with_branch("topic")
@@ -1014,8 +1014,12 @@ mod tests {
         let pruned = prune(&refused, &found("them/proj"), Some("origin"), Match::Name).unwrap();
         assert_eq!(pruned, Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Refused });
         let lines = refused.command_lines();
-        let back = lines.iter().rposition(|l| l == "checkout --no-overwrite-ignore topic --");
-        let away = lines.iter().position(|l| l == "checkout --no-overwrite-ignore main --");
+        let back = lines
+            .iter()
+            .rposition(|l| l == "checkout --no-overwrite-ignore --end-of-options topic --");
+        let away = lines
+            .iter()
+            .position(|l| l == "checkout --no-overwrite-ignore --end-of-options main --");
         assert!(back.is_some() && back > away, "switched back: {lines:?}");
     }
 
@@ -1130,7 +1134,7 @@ mod tests {
             prune(&git, &found("them/proj"), Some("origin"), Match::Name).unwrap(),
             Pruned::Kept { branch: "topic".to_owned(), why: KeptBecause::Unpushed }
         );
-        assert!(git.action_starting_with(&["branch", "-D"]).is_none());
+        assert!(git.action_starting_with(&["branch", "-D", "--end-of-options"]).is_none());
     }
 
     #[test]
@@ -1176,7 +1180,10 @@ mod tests {
             .with_local_branch("trunk", HEAD, None)
             .with_ancestor("refs/heads/main", HEAD);
         assert_eq!(prune(&git, &pr, Some("origin"), Match::HeadSha).unwrap(), Pruned::NothingLocal);
-        assert!(git.action_starting_with(&["branch", "-D"]).is_none(), "main is untouched");
+        assert!(
+            git.action_starting_with(&["branch", "-D", "--end-of-options"]).is_none(),
+            "main is untouched"
+        );
 
         // A copy of the head while the base is elsewhere (an ordinary merge's merge commit) is
         // the head's; at the base's own tip it is indistinguishable from a branch cut from it,

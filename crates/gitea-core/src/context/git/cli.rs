@@ -824,6 +824,59 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("docs/x")).unwrap(), "my edit\n");
     }
 
+    /// Bug this prevents: a branch name the server supplied (a pull request's head called `-f`)
+    /// reaching git where it reads a revision, so `git checkout -f --` threw away the staged and
+    /// unstaged work in the checkout and exited 0. No write a [`GitCtx`] method makes hands git
+    /// such a name, and where git reads a revision it follows `--end-of-options`, so one that got
+    /// past the check would still be a name.
+    #[test]
+    fn a_name_that_reads_as_an_option_never_reaches_git_as_one() {
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f"), "committed\n").unwrap();
+        git_ok(root, &["add", "f"]);
+        git_ok(root, &["commit", "-q", "-m", "a"]);
+        git_ok(root, &["update-ref", "refs/heads/-f", "HEAD"]);
+        std::fs::write(root.join("f"), "my edit\n").unwrap();
+        std::fs::write(root.join("g"), "staged\n").unwrap();
+        git_ok(root, &["add", "g"]);
+        let git = GitCli::in_dir(root);
+        let work = || {
+            (
+                std::fs::read_to_string(root.join("f")).unwrap(),
+                git.stdout_of(&["status", "--porcelain"]).unwrap_or_default(),
+            )
+        };
+        let before = work();
+        assert_eq!(before.1, "M f\nA  g", "an edit and a staged file");
+        let refused = [
+            git.checkout(&Checkout::Rev("-f".into())).err(),
+            git.try_checkout(&Checkout::Detach("-f".into())).err(),
+            git.checkout(&Checkout::new_branch("x").from_point("-f")).err(),
+            git.create_branch("--force", None, false).err(),
+            git.delete_branch("-f", true).err(),
+            git.merge_ff_only("-f").err(),
+            git.is_ancestor("-f", "main").err(),
+            git.rev_exists("--all").err(),
+            git.worktree_add(&root.join("wt"), "-f", true).err(),
+            git.fetch(&super::super::FetchSpec::new("origin").with_refspec("--upload-pack=x"))
+                .err(),
+            git.remote_add("x", "--upload-pack=touch pwned").err(),
+        ];
+        for (i, e) in refused.into_iter().enumerate() {
+            let e = e.unwrap_or_else(|| panic!("#{i} was handed to git"));
+            assert_eq!(e.exit_code(), 2, "#{i}: {e}");
+            assert!(e.to_string().contains("would read a word starting with '-'"), "#{i}: {e}");
+        }
+        assert_eq!(work(), before, "nothing was touched");
+        // Past the check, `--end-of-options` keeps it a name: the switch keeps the work.
+        let out = git.exec(&Checkout::Rev("-f".into()).argv(), GitIo::Capture).unwrap();
+        assert!(out.ok, "{}", out.stderr);
+        assert_eq!(git.current_branch().unwrap().as_deref(), Some("-f"));
+        assert_eq!(work(), before, "switched with the work kept");
+    }
+
     /// A ref moved only from where it was read: `update_ref` refuses one that has moved since
     /// (or, with no old id, one that exists), and `ref_id` reads where one is.
     #[test]
