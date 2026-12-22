@@ -497,8 +497,7 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
     } else {
         // Whether this opening made the file: one it made and never wrote is removed again,
         // and so is one an error below leaves behind.
-        let (file, created) = open_secret_file(path)?;
-        let made = created.then(|| path.to_path_buf());
+        let (file, made) = open_secret_file(path)?;
         let gone = made.clone();
         removing_on_error(gone.as_deref(), move || -> io::Result<Box<dyn Write>> {
             let meta = file.metadata()?;
@@ -636,36 +635,45 @@ fn inherited(path: &Path) -> bool {
         || ["/dev/stdout", "/dev/stderr"].iter().any(|p| path == Path::new(p))
 }
 
-/// `path` opened for writing, never truncated, and whether this open created it: an exclusive
-/// create first (only its owner can read the new file), then the file already there. The
+/// `path` opened for writing, never truncated, and the file this open created, if it did: an
+/// exclusive create first (only its owner can read the new file), then the file already there,
+/// then, for a symlink to a file not there yet, its target created through it. The
 /// answer is what the open did, not a look beforehand that another process could overtake.
 ///
 /// Opened without waiting, so a FIFO nobody reads fails here rather than hanging the command
 /// before it has asked the server for anything; the descriptor then blocks again, as a write
 /// should.
-fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, bool)> {
-    let opened =
-        match without_waiting(private(std::fs::OpenOptions::new().write(true).create_new(true)))
-            .open(path)
-        {
-            Ok(file) => (file, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                match without_waiting(std::fs::OpenOptions::new().write(true)).open(path) {
-                    Ok(file) => (file, false),
-                    Err(e) if nobody_reads(&e) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            format!(
-                                "{} is a FIFO nobody is reading; start its reader first",
-                                path.display()
-                            ),
-                        ));
-                    }
-                    Err(e) => return Err(e),
+fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)> {
+    let new = || {
+        let mut options = std::fs::OpenOptions::new();
+        without_waiting(private(options.write(true)));
+        options
+    };
+    let opened = match new().create_new(true).open(path) {
+        Ok(file) => (file, Some(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            match without_waiting(std::fs::OpenOptions::new().write(true)).open(path) {
+                Ok(file) => (file, None),
+                // A symlink to a file not there yet (a dotfiles link): the exclusive create does
+                // not follow it, so the target is created through it, 0600 like any new file.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let file = new().create(true).open(path)?;
+                    (file, std::fs::canonicalize(path).ok())
                 }
+                Err(e) if nobody_reads(&e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!(
+                            "{} is a FIFO nobody is reading; start its reader first",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        };
+        }
+        Err(e) => return Err(e),
+    };
     blocking(&opened.0)?;
     Ok(opened)
 }
@@ -1138,6 +1146,34 @@ mod tests {
         assert!(e.to_string().contains("nobody is reading"), "{e}");
     }
 
+    /// Bug this prevents: `--output ~/.config/tool/token`, a dotfiles symlink to a file not
+    /// written yet, refused with "No such file" because the exclusive create does not follow a
+    /// link and the fallback did not create. The target is created through the link, readable
+    /// by its owner alone, and the owner and kind checks apply to what was opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_missing_file_creates_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-token");
+        let link = dir.path().join("token");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut out = open_dest_as(&Dest::File(link.clone()), Secrecy::Secret).expect("opens");
+        out.write_all(b"s3cret\n").unwrap();
+        drop(out);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "s3cret\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        // Made and never written, the target is removed again; the link stays.
+        let other = dir.path().join("other");
+        let link2 = dir.path().join("token2");
+        std::os::unix::fs::symlink(&other, &link2).unwrap();
+        drop(open_dest_as(&Dest::File(link2.clone()), Secrecy::Secret).unwrap());
+        assert!(!other.exists());
+        assert!(std::fs::symlink_metadata(&link2).is_ok());
+    }
+
     /// Bug this prevents: whether this run made the file decided by a look before the open, so
     /// a file another process created in between counted as this run's, and was removed when
     /// the command failed. The open itself says: an exclusive create first, then the existing
@@ -1147,11 +1183,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fresh = dir.path().join("fresh");
         let (_, made) = open_secret_file(&fresh).unwrap();
-        assert!(made && fresh.exists());
+        assert!(made.as_deref() == Some(fresh.as_path()) && fresh.exists());
         let old = dir.path().join("old");
         std::fs::write(&old, "kept").unwrap();
         let (_, made) = open_secret_file(&old).unwrap();
-        assert!(!made);
+        assert!(made.is_none());
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "kept");
     }
 
