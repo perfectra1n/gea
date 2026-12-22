@@ -701,13 +701,16 @@ fn refuse_over(
         let verb = if one { "was" } else { "were" };
         said.push_str(&format!(": this review's {} {verb} not sent", own.join(" and ")));
     }
-    let keep = if comments > 0 {
-        format!(
+    let keep = match (comments > 0, args.verdict.chosen().is_some()) {
+        (false, _) => String::new(),
+        (true, true) => format!(
             "add this review's inline comments to the draft first by running it again with \
              --pending in place of {flag}; then "
-        )
-    } else {
-        String::new()
+        ),
+        // The verdict came from the inline comments alone: there is no flag to replace.
+        (true, false) => "add --pending and run it again, to add this review's inline comments \
+                          to the draft first; then "
+            .to_owned(),
     };
     let hint = if known {
         let delete = found.command(host, &format!("pr review delete {n} --review {}", first.id));
@@ -1509,6 +1512,17 @@ mod tests {
                 said.iter().find(|s| s.contains("stale")).unwrap_or_else(|| panic!("{said:?}"));
             assert!(note.contains(says), "{note}");
         }
+    }
+
+    /// Bug this prevents: a refusal of a review whose verdict came only from `--line` said to run
+    /// it again "with --pending in place of --comment", a flag that was never given.
+    #[test]
+    fn a_verdict_implied_by_lines_says_add_pending() {
+        let fake = fake_with(MY_DRAFT);
+        let argv = ["pr", "review", "42", "-R", "o/r", "--line", "README.md:1=x"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("add --pending") && !hint.contains("in place of"), "{hint}");
     }
 
     /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
