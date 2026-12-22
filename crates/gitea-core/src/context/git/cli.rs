@@ -526,8 +526,8 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
 /// so a process that writes a lot cannot block on a full pipe.
 ///
 /// git runs in a process group of its own, and the whole group is stopped at the limit, so a
-/// hook or helper it started stops with it. Reading the output also ends at the limit: a process
-/// git started can hold the pipes open after git itself has exited.
+/// hook or helper it started stops with it. Once git has exited, its output is waited for only
+/// a moment ([`DRAIN_GRACE`]): a process git started can hold the pipes open after it.
 fn output_within(
     mut cmd: Command,
     limit: Option<std::time::Duration>,
@@ -567,12 +567,27 @@ fn output_within(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    let left = || deadline.saturating_duration_since(std::time::Instant::now());
-    match (stdout.recv_timeout(left()), stderr.recv_timeout(left())) {
-        (Ok(stdout), Ok(stderr)) => Ok(std::process::Output { status, stdout, stderr }),
-        _ => Err(timed_out(&mut child)),
-    }
+    // git has exited, and its output is all but read. Something it started may still hold the
+    // pipes open: that is given a moment, then stopped with the rest of the group, which closes
+    // them, and git's own output is kept.
+    let read = |grace| {
+        let stdout = stdout.recv_timeout(grace).ok()?;
+        let stderr = stderr.recv_timeout(grace).ok()?;
+        Some((stdout, stderr))
+    };
+    let (stdout, stderr) = match read(DRAIN_GRACE) {
+        Some(both) => both,
+        None => {
+            stop_group(&mut child);
+            read(DRAIN_GRACE).ok_or_else(|| timed_out(&mut child))?
+        }
+    };
+    Ok(std::process::Output { status, stdout, stderr })
 }
+
+/// How long the output of a git that has exited is waited for, once it has: what is left in
+/// the pipes is read at once, unless something git started holds them open.
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Start `cmd` in a process group of its own, which [`stop_group`] stops whole.
 #[cfg(unix)]
@@ -645,6 +660,19 @@ mod tests {
         let started = std::time::Instant::now();
         let _ = output_within(cmd, Some(std::time::Duration::from_millis(500)));
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    /// Bug this prevents: a git that has exited, while something it started holds its output,
+    /// keeping completion waiting for the rest of the limit. Once git has exited, its output is
+    /// waited for only a moment.
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_process_is_not_waited_on_for_the_rest_of_the_limit() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5 & echo ok"]);
+        let started = std::time::Instant::now();
+        let _ = output_within(cmd, Some(std::time::Duration::from_secs(4)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
     /// Bug this prevents: a git stopped at its limit leaving what it started (a hook, a
