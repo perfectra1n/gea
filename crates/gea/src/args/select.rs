@@ -83,11 +83,11 @@ impl FromStr for PrSelector {
     }
 }
 
-/// All ASCII digits, bare or after one `#` or `-`: a number, whether or not a usable one. `+3`
-/// is not written as a number anyone means, so it is left to the branch lookup.
+/// All ASCII digits, bare or after one `#`, `-` or `+`: a number, whether or not a usable one,
+/// refused with the number's own reason when it is not (`+3` is not how a number is written).
 pub(crate) fn written_as_number(s: &str) -> bool {
     let t = s.trim();
-    let digits = t.strip_prefix(['#', '-']).unwrap_or(t);
+    let digits = t.strip_prefix(['#', '-', '+']).unwrap_or(t);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -119,8 +119,8 @@ mod tests {
         let e = "0".parse::<PrSelector>().unwrap_err().to_string();
         assert!(e.contains("numbered from 1"), "{e}");
         assert_eq!(named("##3"), PrRef::Branch("##3".to_owned()));
-        // Only bare digits, `#N` and `-N` read as numbers; `+3` is a branch's name.
-        assert_eq!(named("+3"), PrRef::Branch("+3".to_owned()));
+        // Bare digits, `#N`, `-N` and `+N` read as numbers.
+        assert!("+3".parse::<PrSelector>().is_err(), "+3 is written as a number");
         assert_eq!(named("fix-3"), PrRef::Branch("fix-3".to_owned()));
     }
 

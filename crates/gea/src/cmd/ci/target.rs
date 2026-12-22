@@ -438,7 +438,8 @@ mod tests {
         assert!(matches!("alice:deps@v2/bump".parse::<Target>(), Ok(Target::Branch(_))));
         // Written as a number that is none, or as an address naming no pull request: refused,
         // as `gea pr` refuses them.
-        for raw in ["-3", "0", "#0", "https://ada:s3cret@forge.test/o/r", "//h/o/r/tree/main"] {
+        for raw in ["-3", "+3", "0", "#0", "https://ada:s3cret@forge.test/o/r", "//h/o/r/tree/main"]
+        {
             let e = raw.parse::<Target>().unwrap_err().to_string();
             assert!(!e.contains("s3cret"), "{raw}: {e}");
         }
