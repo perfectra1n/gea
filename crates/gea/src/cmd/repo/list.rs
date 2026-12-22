@@ -256,9 +256,9 @@ impl Selectable for Row<'_> {
     fn label(&self) -> String {
         let about = self.repo.description.lines().next().unwrap_or_default().trim();
         if about.is_empty() {
-            self.repo.full_name.clone()
+            defang_line(&self.repo.full_name)
         } else {
-            format!("{}  {about}", defang_line(&self.repo.full_name))
+            format!("{}  {}", defang_line(&self.repo.full_name), defang_line(about))
         }
     }
 
@@ -402,6 +402,24 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// **Security.** Bug this prevents: a repository's name or description reaching the
+    /// terminal raw as a `--select` choice. The picker draws its labels itself, past the output
+    /// filter, so each label is defanged where it is built (and the picker defangs every choice
+    /// again).
+    #[test]
+    fn a_select_label_is_defanged() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        for description in [String::new(), format!("about{h}\nmore")] {
+            let repo = Repository {
+                full_name: format!("o/r{h}"),
+                description: description.clone(),
+                ..Repository::default()
+            };
+            let label = Row { repo: &repo, mine: false }.label();
+            crate::cmd::support::testing::assert_inert(&label);
+        }
+    }
 
     fn args(words: &[&str]) -> Args {
         #[derive(clap::Parser)]

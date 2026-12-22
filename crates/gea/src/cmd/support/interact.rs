@@ -279,7 +279,7 @@ pub fn confirm(yes: YesArg, action: Action<'_>) -> Result<()> {
     }
     let answered = prompted(
         CONFIRMATION,
-        inquire::Confirm::new(&action.question()).with_default(false).prompt(),
+        inquire::Confirm::new(&shown(&action.question())).with_default(false).prompt(),
     )?;
     if answered { Ok(()) } else { Err(Error::new(ErrorKind::Cancelled)) }
 }
@@ -315,11 +315,14 @@ pub fn ask_with_help(
     help: Option<&str>,
 ) -> Result<String> {
     ensure_allowed(needed)?;
-    let mut q = inquire::Text::new(prompt);
-    if let Some(d) = default {
+    // Everything the prompt draws is defanged, the default included: a default the server
+    // sent (a title) is drawn as it would be in any view, and accepting it gives that text.
+    let (prompt, default, help) = (shown(prompt), default.map(shown), help.map(shown));
+    let mut q = inquire::Text::new(&prompt);
+    if let Some(d) = &default {
         q = q.with_default(d);
     }
-    if let Some(h) = help {
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
     prompted(needed, q.prompt())
@@ -748,8 +751,21 @@ pub fn confirm_typed(yes: YesArg, expected: &str, refusal: String) -> Result<()>
 /// two of them rendered the same way.
 pub fn select(needed: Needed<'_>, prompt: &str, options: &[String]) -> Result<usize> {
     ensure_allowed(needed)?;
-    prompted(needed, inquire::Select::new(prompt, options.to_vec()).raw_prompt())
-        .map(|chosen| chosen.index)
+    let (prompt, shown) = (shown(prompt), shown_choices(options));
+    prompted(needed, inquire::Select::new(&prompt, shown).raw_prompt()).map(|chosen| chosen.index)
+}
+
+/// Text a prompt draws, defanged: the picker writes to the terminal itself, past the output
+/// filter, and its question and choices are often what the server sent (a repository's name,
+/// a job's title).
+fn shown(text: &str) -> String {
+    crate::output::table::defang_line(text)
+}
+
+/// [`shown`] for a picker's choices. The picker answers with an index, so what is drawn can
+/// differ from the value it stands for.
+fn shown_choices(options: &[String]) -> Vec<String> {
+    options.iter().map(|o| shown(o)).collect()
 }
 
 /// One-of-many, as a picker on a terminal and a usage error naming `flag` otherwise.
@@ -773,7 +789,10 @@ pub fn choose(
                     options.join(", ")
                 )));
             }
-            prompted(Needed::Flag(flag), inquire::Select::new(question, options).prompt())
+            let question = shown(question);
+            let picker = inquire::Select::new(&question, shown_choices(&options));
+            let index = prompted(Needed::Flag(flag), picker.raw_prompt())?.index;
+            Ok(options.into_iter().nth(index).unwrap_or_default())
         }
     }
 }
@@ -782,7 +801,7 @@ pub fn choose(
 /// cancellation: the caller decides what it means.
 pub fn ask_yes_no(needed: Needed<'_>, question: &str) -> Result<bool> {
     ensure_allowed(needed)?;
-    prompted(needed, inquire::Confirm::new(question).with_default(false).prompt())
+    prompted(needed, inquire::Confirm::new(&shown(question)).with_default(false).prompt())
 }
 
 /// Read a secret that will be stored and can never be read back, entered twice and compared, so
@@ -831,12 +850,13 @@ fn non_empty(needed: Needed<'_>, value: String) -> Result<String> {
 /// The hidden prompt itself, which takes any answer, empty included.
 fn hidden(needed: Needed<'_>, prompt: &str, help: Option<&str>) -> Result<String> {
     ensure_allowed(needed)?;
-    let mut q = inquire::Password::new(prompt)
+    let (prompt, help) = (shown(prompt), help.map(shown));
+    let mut q = inquire::Password::new(&prompt)
         // The value is being sent to a server, not chosen: a confirmation prompt would ask
         // the user to type a secret they are copy-pasting twice.
         .without_confirmation()
         .with_display_mode(inquire::PasswordDisplayMode::Masked);
-    if let Some(h) = help {
+    if let Some(h) = &help {
         q = q.with_help_message(h);
     }
     prompted(needed, q.prompt())
