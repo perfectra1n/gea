@@ -826,14 +826,17 @@ pub async fn run_edit(
     sets: EditSets<'_>,
     emit: &mut Emit,
 ) -> Result<()> {
-    let (updated, notes, steps) = edit(rt, globals, args, sets).await?;
+    let (updated, notes, steps, changed) = edit(rt, globals, args, sets).await?;
     for line in &notes {
         support::note(rt.term(), line);
     }
     if emit.machine() {
         emit.json(&updated)?;
     } else {
-        support::note(rt.term(), &format!("Updated #{}", updated.number));
+        // "Updated" only for something written: an edit whose every change was refused is
+        // shown as found, with the report of what failed.
+        let verb = if changed { "Updated" } else { "Found" };
+        support::note(rt.term(), &format!("{verb} #{}", updated.number));
         emit.line(&updated.html_url)?;
     }
     steps.finish()
@@ -884,7 +887,7 @@ async fn edit(
     globals: &GlobalOpts,
     args: &EditArgs,
     sets: EditSets<'_>,
-) -> Result<(PullRequest, Vec<String>, FollowUps)> {
+) -> Result<(PullRequest, Vec<String>, FollowUps, bool)> {
     let EditSets { labels, assignees, reviewers } = sets;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
@@ -1062,7 +1065,8 @@ async fn edit(
     let milestone = sent_milestone.filter(|id| *id != 0 || (cleared && read_again));
     let sent = sent_fields(args, sent_assignees.as_deref(), milestone);
     sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
-    Ok((updated, notes, steps))
+    let changed = !patched_nothing || steps.did_any();
+    Ok((updated, notes, steps, changed))
 }
 
 /// The flag that sent milestone `id` on `pr edit`, whose clear is an empty `-m`.
@@ -1796,7 +1800,7 @@ mod tests {
             .expect_err("the PATCH fails");
 
         let fake = routes(Canned::json(200, pr));
-        let (updated, notes, _) =
+        let (updated, notes, _, _) =
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);
         assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);

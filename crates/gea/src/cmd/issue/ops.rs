@@ -929,11 +929,13 @@ async fn comment(rt: &Runtime, cx: &mut Cx, a: &CommentArgs) -> Result<()> {
 // ----------------------------------------------------------------------------------- edit
 
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
-    let (issue, notes, steps) = apply_edit(cx, a).await?;
+    let (issue, notes, steps, changed) = apply_edit(cx, a).await?;
     for note in &notes {
         support::note(&cx.term, note);
     }
-    emit_issue(cx, &issue, "Updated")?;
+    // "Updated" only for something written: an edit whose every change was refused is shown as
+    // found, with the report of what failed.
+    emit_issue(cx, &issue, if changed { "Updated" } else { "Found" })?;
     steps.finish()
 }
 
@@ -942,7 +944,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
 /// and dependencies), each recorded so a failed one is reported with what was done. The notes come
 /// back only once the `PATCH` has gone through, so a failed edit never prints a note about a
 /// change it did not make.
-async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, FollowUps)> {
+async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, FollowUps, bool)> {
     let assignees = validate_edit(a)?;
     // Every board is found before anything is written.
     let (add_boards, remove_boards) = a.projects.find(&cx.api, cx.repo()?).await?;
@@ -1029,7 +1031,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
             Err(e) => steps.fail(format!("read issue #{n} again to show it"), e)?,
         }
     }
-    Ok((issue, notes, steps))
+    let changed = !patch.is_empty() || steps.did_any();
+    Ok((issue, notes, steps, changed))
 }
 
 /// The assignee flags an edit was given, to name in [`shared::Asked`].
@@ -2311,6 +2314,32 @@ mod tests {
         assert!(retry.iter().any(|r| r.to_string().contains("--add-label bug")), "{retry:?}");
     }
 
+    /// Bug this prevents: "Updated issue #1" printed over an edit whose only change, a label,
+    /// was refused. Nothing was written: the issue is shown as found, with the report.
+    #[test]
+    fn an_edit_whose_every_change_was_refused_is_not_updated() {
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(403, r#"{"message":"no"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--add-label", "bug", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was found");
+        assert!(!out.contains("Updated"), "{out}");
+        assert!(out.contains("Found issue #1"), "{out}");
+    }
+
     /// Bug this prevents: an issue's author without write access told "Updated" when Gitea
     /// answered the edit with a success having skipped the assignees. The answer is compared
     /// with what was sent, and a field it does not carry fails the command, naming the flag; a
@@ -3555,7 +3584,7 @@ mod tests {
         let patched = r#"{"number":4,"title":"x","state":"open","labels":[]}"#;
         let fake = routes(Canned::json(200, patched));
         let mut working = cx(fake, &buf, &globals, Term::piped());
-        let (issue, notes, _) = apply_edit(&mut working, &args).await.expect("edited");
+        let (issue, notes, _, _) = apply_edit(&mut working, &args).await.expect("edited");
         assert_eq!(issue.title, "x");
         assert_eq!(notes, [r#"label "docs" is not attached; nothing to remove"#]);
     }

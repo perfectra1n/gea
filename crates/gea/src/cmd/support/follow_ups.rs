@@ -130,6 +130,11 @@ impl FollowUps {
         self.failed.is_empty()
     }
 
+    /// Whether any step went through.
+    pub fn did_any(&self) -> bool {
+        !self.done.is_empty()
+    }
+
     /// The repository a retry names, when it names one.
     pub fn repo(&self) -> Option<&RepoRef> {
         self.carry.repo.as_ref()
