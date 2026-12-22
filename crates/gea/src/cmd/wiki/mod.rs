@@ -548,7 +548,11 @@ async fn revisions(
                 .get_wiki_page_revisions(&slug.owner, &slug.name, &wire_name(&args.page), &query)
                 .await
                 .map_err(|e| explain(e, slug, Some(&args.page)))?;
-            count = Some(list.count);
+            // The history's size, stated only for a walk from its start: from page 3, "20 of
+            // 120" would read as the first 20.
+            if start == 1 {
+                count = Some(list.count);
+            }
             // `count` is the whole history's, so it ends a walk that starts at its beginning;
             // one that starts further in reads on to the empty page.
             let total = if start == 1 { list.count } else { i64::MAX };
@@ -967,6 +971,28 @@ mod tests {
         let out = render_page(&term, &format!("Home{h}"), &content, 3, true, &here);
         crate::cmd::support::testing::assert_inert(&out);
         assert!(out.contains("first line\n"), "{out}");
+    }
+
+    /// Bug this prevents: `wiki revisions --page-number 3` saying "Showing 20 of 120", which
+    /// reads as the first 20 of the history. Started further in, the table states only what it
+    /// shows.
+    #[test]
+    fn a_walk_started_further_in_states_no_total() {
+        let fake = history(120, 50);
+        let run = |argv: &[&str]| {
+            crate::runtime::testing::draw_for(Term::tty(80));
+            let (result, out) = crate::cmd::support::testing::run_captured(
+                argv,
+                Arc::clone(&fake),
+                crate::cmd::support::testing::checkout,
+            );
+            result.unwrap();
+            out
+        };
+        let first = run(&["wiki", "revisions", "Home"]);
+        assert!(first.contains("Showing 30 of 120 revisions"), "{first}");
+        let later = run(&["wiki", "revisions", "Home", "--page-number", "3", "--paginate"]);
+        assert!(later.contains("Showing 20 revisions"), "{later}");
     }
 
     #[test]
