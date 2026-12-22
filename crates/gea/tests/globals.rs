@@ -206,11 +206,12 @@ fn a_dry_run_writes_nothing_to_hosts_toml() {
     );
 }
 
-/// Bug this prevents: a dry run that renews an OAuth session writing the store bookkeeping it
-/// had withheld along with the renewed token. Saving the token is the one write a dry run makes,
-/// since the old one may be spent; it is the only thing that changes in `hosts.toml`.
+/// Bug this prevents: a dry run that renews an OAuth session leaving `hosts.toml` wrong about it.
+/// Saving the renewed session, and the store it now lives in, is the one write a dry run makes,
+/// since the old one may be spent; a record pointing elsewhere would have the next run read the
+/// stale copy.
 #[test]
-fn a_dry_run_that_renews_a_session_saves_only_the_session() {
+fn a_dry_run_that_renews_a_session_saves_it_and_where_it_is() {
     let (server, _) = recording_host_answering(
         r#"{"access_token":"renewed-access","token_type":"bearer","expires_in":3600,"refresh_token":"renewed-refresh"}"#,
     );
@@ -235,7 +236,8 @@ fn a_dry_run_that_renews_a_session_saves_only_the_session() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
     assert!(saved.contains("renewed-refresh"), "the renewed session is saved: {saved}");
-    assert!(!saved.contains("credential_store"), "the withheld bookkeeping is not: {saved}");
+    assert!(saved.contains("credential_store = \"file\""), "with where it is: {saved}");
+    assert!(!saved.contains("old-refresh"), "and no stale copy: {saved}");
 }
 
 #[test]

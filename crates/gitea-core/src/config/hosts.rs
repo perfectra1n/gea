@@ -1282,7 +1282,7 @@ impl Hosts {
         // leaves this one "not configured", rather than adopted to be sent nothing.
         let typed = flag.is_some().then(|| key.clone());
         let store = super::secrets::EnvStore::new(env).typed_host(typed);
-        let served = store.check(&key, self, super::secrets::Slot::Api).is_some();
+        let served = store.serves(&key, self, super::secrets::Slot::Api);
         // Said, not swallowed: the host is then "not configured", and this is why.
         self.warnings.extend(store.take_warnings());
         if !served {

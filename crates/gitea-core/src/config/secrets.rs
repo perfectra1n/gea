@@ -617,7 +617,7 @@ pub struct EnvStore<'a> {
     bound_only: bool,
     /// The host the user typed with `--host`, if they did. See [`EnvStore::typed_host`].
     typed_host: Option<HostKey>,
-    /// Why a token was held back, and what [`EnvStore::check`] could not decide quietly, for the
+    /// Why a token was held back, and what [`EnvStore::serves`] could not decide quietly, for the
     /// caller to say: a token the environment holds is never dropped in silence.
     warnings: RefCell<Vec<ErrorKind>>,
 }
@@ -647,20 +647,29 @@ impl<'a> EnvStore<'a> {
         self
     }
 
-    /// The environment's secret for `slot` when it may be sent to `host`, else `None` with a
-    /// warning saying why: the variable, the instance it is for and the variable that names that
+    /// Whether the environment's secret for `slot` may be sent to `host`. When it may not, a
+    /// warning says why: the variable, the instance it is for and the variable that names that
     /// instance. A token is for the instance `GEA_HOST`/`GITEA_HOST` names; failing those, the one
     /// `GITEA_INSTANCE_URL` or Actions' `GITEA_SERVER_URL` names, unless the user typed `--host`
     /// with a token of their own ([`EnvStore::typed_host`]); failing all of them, any host,
     /// unless this store is [`bound_only`](EnvStore::bound_only). A named instance `hosts.toml`
     /// saves twice binds the token to nothing, with that refusal as the warning.
-    pub fn check(&self, host: &HostKey, hosts: &Hosts, slot: Slot) -> Option<super::EnvValue> {
-        let vars = match slot {
-            Slot::Api => TOKEN_VARS,
-            Slot::Web => WEB_SESSION_VARS,
-        };
-        let found = vars.iter().find_map(|var| self.env.lookup(var))?;
-        let users_own = found.name.starts_with("GEA_");
+    ///
+    /// The answer is a yes or a no: the secret itself is never kept for it.
+    pub fn serves(&self, host: &HostKey, hosts: &Hosts, slot: Slot) -> bool {
+        self.held_in(host, hosts, slot).is_some()
+    }
+
+    /// The variable holding the environment's secret for `slot`, when [`EnvStore::serves`] says
+    /// it may go to `host`. The value read to find it is wiped at once.
+    fn held_in(&self, host: &HostKey, hosts: &Hosts, slot: Slot) -> Option<String> {
+        let found = slot_vars(slot).iter().find_map(|var| {
+            self.env.lookup(var).map(|mut found| {
+                found.value.zeroize();
+                found.name
+            })
+        })?;
+        let users_own = found.starts_with("GEA_");
         let named = ["GEA_HOST", "GITEA_HOST"]
             .into_iter()
             .find_map(|var| self.env.get(var).map(|url| (var, url)))
@@ -676,7 +685,7 @@ impl<'a> EnvStore<'a> {
             self.warnings.borrow_mut().push(ErrorKind::Warning {
                 problem,
                 fix: crate::error::WarningFix::NameTheInstance {
-                    var: found.name.clone(),
+                    var: found.clone(),
                     host: spelled.clone().unwrap_or_else(|| host.to_string()),
                 },
             });
@@ -685,9 +694,8 @@ impl<'a> EnvStore<'a> {
         let Some((by, url)) = named else {
             if self.bound_only {
                 return held(format!(
-                    "${} names no instance, so the git credential helper does not give it to git \
-                     for {host}",
-                    found.name
+                    "${found} names no instance, so the git credential helper does not give it to \
+                     git for {host}"
                 ));
             }
             return Some(found);
@@ -709,15 +717,22 @@ impl<'a> EnvStore<'a> {
             return Some(found);
         }
         held(format!(
-            "${} is for {} (${by} names it), so gea did not send it to {host}",
-            found.name,
+            "${found} is for {} (${by} names it), so gea did not send it to {host}",
             crate::http::redact::without_credentials(&url)
         ))
     }
 
-    /// Why [`EnvStore::check`] held a token back, once each.
+    /// Why [`EnvStore::serves`] held a token back, once each.
     pub fn take_warnings(&self) -> Vec<ErrorKind> {
         std::mem::take(&mut *self.warnings.borrow_mut())
+    }
+}
+
+/// The variables the environment's secret for `slot` is read from, in order.
+fn slot_vars(slot: Slot) -> &'static [&'static str] {
+    match slot {
+        Slot::Api => TOKEN_VARS,
+        Slot::Web => WEB_SESSION_VARS,
     }
 }
 
@@ -756,10 +771,12 @@ impl CredStore for EnvStore<'_> {
         slot: Slot,
         hosts: &Hosts,
     ) -> Result<Option<Token>> {
-        let Some(found) = self.check(host, hosts, slot) else { return Ok(None) };
+        let Some(var) = self.held_in(host, hosts, slot) else { return Ok(None) };
         // Named by the variable actually set, which an aliasing environment may answer from
         // another name: the 401 has to point at the variable the user exported.
-        let super::EnvValue { name, value: mut plain } = found;
+        let Some(super::EnvValue { name, value: mut plain }) = self.env.lookup(&var) else {
+            return Ok(None);
+        };
         let secret = SecretString::from(plain.as_str());
         plain.zeroize();
         Ok(Some(Token::new(secret, TokenSource::Env { var: name })))
@@ -851,10 +868,12 @@ impl<'a> Credentials<'a> {
         }
     }
 
-    /// Whether to note in `hosts.toml` which store answered (`credential_store`), as reading and
-    /// storing a credential do by default. Off for a dry run, which writes nothing to the
-    /// configuration: a credential it must renew is then stored with no bookkeeping beside it,
-    /// and none is left pending for a later save.
+    /// Whether reading a credential notes in `hosts.toml` which store answered
+    /// (`credential_store`), the probe result that spares the next run a doomed keyring round
+    /// trip. Off for a dry run, which writes nothing to the configuration. Storing a credential
+    /// records its store whatever this says: a renewed credential and where it is are one
+    /// thing, and a record left pointing at the old store would have the next run read the
+    /// stale copy.
     #[must_use]
     pub fn record_store(mut self, yes: bool) -> Self {
         self.record_store = yes;
@@ -1119,9 +1138,11 @@ impl<'a> Credentials<'a> {
             let wrote = self.set_in(CredentialStore::Keyring, host, login, slot, token, hosts);
             match wrote {
                 Ok(source) => {
-                    if self.record_store {
-                        hosts.set_cached_store(host, CredentialStore::Keyring);
-                    }
+                    // Where the credential now is, recorded with it, and the file's copy, now
+                    // stale, removed: a renewal read back from the wrong store is a session
+                    // whose refresh token is already spent. Recorded even in a dry run.
+                    self.file.delete(host, login, slot, hosts)?;
+                    hosts.set_cached_store(host, CredentialStore::Keyring);
                     hosts.save_if_dirty()?;
                     return Ok(source);
                 }
@@ -1142,9 +1163,9 @@ impl<'a> Credentials<'a> {
             CredentialStore::File
         };
         let source = self.set_in(kind, host, login, slot, token, hosts)?;
-        if self.record_store {
-            hosts.set_cached_store(host, kind);
-        }
+        // Recorded with the credential, even in a dry run (see above): a store recorded as the
+        // keyring would be read first, and hold the stale copy.
+        hosts.set_cached_store(host, kind);
         hosts.save_if_dirty()?;
         Ok(source)
     }
@@ -1409,6 +1430,94 @@ mod tests {
             })
             .collect();
         assert_eq!(fixes, ["http://plain.example:3000"]);
+    }
+
+    /// One keyring two `Credentials` share, as two runs on one machine share the real one.
+    struct Shared<'k>(&'k FakeKeyring);
+
+    impl CredStore for Shared<'_> {
+        fn kind(&self) -> CredentialStore {
+            self.0.kind()
+        }
+        fn get(
+            &self,
+            host: &HostKey,
+            login: &str,
+            slot: Slot,
+            hosts: &Hosts,
+        ) -> Result<Option<Token>> {
+            self.0.get(host, login, slot, hosts)
+        }
+        fn set(
+            &self,
+            host: &HostKey,
+            login: &str,
+            slot: Slot,
+            token: &SecretString,
+            hosts: &mut Hosts,
+        ) -> Result<TokenSource> {
+            self.0.set(host, login, slot, token, hosts)
+        }
+        fn delete(&self, host: &HostKey, login: &str, slot: Slot, hosts: &mut Hosts) -> Result<()> {
+            self.0.delete(host, login, slot, hosts)
+        }
+    }
+
+    /// Bug this prevents: a dry run renewing a credential into another store than the one
+    /// `hosts.toml` records, and leaving the record as it was, so the next run read the stale
+    /// copy first, its refresh token already spent. A renewed credential and where it is are one
+    /// thing: a write always records its store, and moving to the keyring removes the file's
+    /// stale copy. Only the probe result a read would cache is withheld from a dry run.
+    #[test]
+    fn a_dry_run_renewal_records_where_the_credential_now_is() {
+        let env = MapEnv::new();
+        // From the file to the keyring.
+        let (_d, mut hosts, key) = fixture();
+        hosts.add_login(&key, "perf3ct", Some("old-in-file".into()), vec![], None).unwrap();
+        hosts.set_cached_store(&key, CredentialStore::File);
+        hosts.save().unwrap();
+        let keyring = FakeKeyring::new();
+        let mut dry = Credentials::new(&env)
+            .with_preference(CredentialStore::Keyring)
+            .record_store(false)
+            .with_keyring(Box::new(Shared(&keyring)));
+        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        let mut hosts = Hosts::load_at(hosts.path()).unwrap();
+        let mut next = Credentials::new(&env)
+            .with_preference(CredentialStore::Keyring)
+            .with_keyring(Box::new(Shared(&keyring)));
+        let got = next.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
+        assert_eq!(got.expose(), "renewed", "file to keyring");
+        let on_disk = std::fs::read_to_string(hosts.path()).unwrap();
+        assert!(!on_disk.contains("old-in-file"), "the stale copy is gone: {on_disk}");
+
+        // From the keyring to the file, when the keyring is out of reach for the dry run.
+        let (_d, mut hosts, key) = fixture();
+        let keyring =
+            FakeKeyring::new().holding(key.as_str(), "perf3ct", Slot::Api, "old-in-keyring");
+        hosts.set_cached_store(&key, CredentialStore::Keyring);
+        hosts.save().unwrap();
+        let mut dry = Credentials::new(&env)
+            .record_store(false)
+            .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
+        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        let mut hosts = Hosts::load_at(hosts.path()).unwrap();
+        let mut next = Credentials::new(&env).with_keyring(Box::new(Shared(&keyring)));
+        let got = next.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
+        assert_eq!(got.expose(), "renewed", "keyring to file");
+    }
+
+    /// Bug this prevents: a held-back environment token copied into a decision that only needed
+    /// a yes or a no. `serves` answers without handing out the secret.
+    #[test]
+    fn whether_an_environment_token_serves_a_host_is_a_yes_or_a_no() {
+        let (_d, hosts, saved) = fixture();
+        let env = MapEnv::new().with("GITEA_HOST", "other.example").with("GITEA_TOKEN", "t");
+        let store = EnvStore::new(&env);
+        assert!(!store.serves(&saved, &hosts, Slot::Api));
+        assert_eq!(store.take_warnings().len(), 1, "held back aloud");
+        let env = MapEnv::new().with("GITEA_TOKEN", "t");
+        assert!(EnvStore::new(&env).serves(&saved, &hosts, Slot::Api));
     }
 
     #[test]
