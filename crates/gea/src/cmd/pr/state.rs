@@ -840,6 +840,18 @@ async fn edit(
     let EditSets { labels, assignees, reviewers } = sets;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
+    // Gitea answers a new base for a merged pull request with a success and leaves it where it
+    // was: refused here, before anything is written.
+    if let Some(base) = &args.base
+        && found.pr.merged
+        && *base != found.pr.base.as_ref().map(|b| b.r#ref.as_str()).unwrap_or_default()
+    {
+        return Err(usage(format!(
+            "pull request #{} is merged, and a merged pull request keeps its base; --base {base} \
+             was not sent",
+            found.pr.number
+        )));
+    }
     // Every team named, every board and every other issue is found before anything is written.
     let named: Vec<&Principal> = reviewers.add.iter().chain(reviewers.remove).collect();
     super::reviewers::check(&api, &found.slug, &named).await?;
@@ -1812,6 +1824,30 @@ mod tests {
         let argv = ["pr", "edit", "7", "-R", "o/r", "--remove-reviewer", "bob"];
         testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
         assert_eq!(testing::calls(&fake, "DELETE", route).len(), 1);
+    }
+
+    /// Bug this prevents: `pr edit --base B` on a merged pull request reported as done: Gitea
+    /// answers it with a success and keeps the base. It is refused before anything is sent.
+    #[test]
+    fn a_new_base_for_a_merged_pull_request_is_refused() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"closed","merged":true,"base":{"ref":"main"}}"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        ));
+        let argv = ["pr", "edit", "7", "--base", "dev", "--title", "x", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("merged"), "{e}");
+        assert!(testing::requests(&fake).iter().all(|r| r.starts_with("GET")));
     }
 
     /// Bug this prevents: `pr edit --title T --add-label L` writing the label before a `PATCH`
