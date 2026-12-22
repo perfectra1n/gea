@@ -181,21 +181,25 @@ impl DueDay {
     }
 
     /// Whether `written`, a due date as Gitea writes it (RFC 3339, in the server's own zone), is
-    /// already this day: its date as written is the day, whatever its time (23:59:59 as Gitea
-    /// keeps one, or another a create stored as sent), or it is the very instant
-    /// [`DueDay::api_form`] sends for the day (midnight UTC, written in a zone west of UTC as the
-    /// evening before). Read in the one zone the server wrote, so one instant is one day.
+    /// already this day as Gitea keeps one: 23:59:59 on it, in the offset written. Read in that
+    /// one zone, so one instant is one day; any other time (an instant a create stored as sent,
+    /// such as the 23:59:59 at UTC+13 an older gea sent) is not, and is sent again, which is how
+    /// an old early deadline gets repaired.
+    ///
+    /// A server that writes its times in one zone (`DEFAULT_UI_LOCATION`) but takes the end of
+    /// a day in another (its process zone) stores a time that is never 23:59:59 as written: its
+    /// due dates are sent again on every `--update-existing`, which Gitea answers with the same
+    /// due date. That "Updated" is harmless, and the price of repairing the early ones.
     pub fn is_due_on(self, written: &str) -> bool {
         // The date and time as written, before the offset (`Z` included, which jiff will not
         // read as a civil time); the whole has to be an instant first.
         let written = written.trim();
-        let Ok(at) = written.parse::<jiff::Timestamp>() else { return false };
-        let sent = self.api_form().parse::<jiff::Timestamp>().ok();
-        sent == Some(at)
-            || written
-                .get(..19)
-                .and_then(|t| t.parse::<jiff::civil::DateTime>().ok())
-                .is_some_and(|local| local.date() == self.day)
+        written.parse::<jiff::Timestamp>().is_ok()
+            && written.get(..19).and_then(|t| t.parse::<jiff::civil::DateTime>().ok()).is_some_and(
+                |local| {
+                    local.date() == self.day && local.time() == jiff::civil::time(23, 59, 59, 0)
+                },
+            )
     }
 }
 
@@ -413,16 +417,16 @@ mod tests {
         assert!(due.is_due_on("2026-12-31T23:59:59Z"));
         assert!(due.is_due_on("2026-12-31T23:59:59-05:00"), "the end of the 31st at UTC-5");
         assert!(due.is_due_on("2026-12-31T23:59:59+09:00"), "the end of the 31st at UTC+9");
-        // Another time on the day, as a create stored it, is the day too.
-        assert!(due.is_due_on("2026-12-31T10:59:59Z"));
+        // Any other time is repaired: a create's instant, an older gea's 23:59:59 at UTC+13 on a
+        // server at UTC, midnight UTC written west of UTC.
+        assert!(!due.is_due_on("2026-12-31T10:59:59Z"));
+        assert!(!due.is_due_on("2026-12-31T00:00:00Z"));
+        assert!(!due.is_due_on("2026-12-30T19:00:00-05:00"));
+        // ... unless the server's own zone is UTC+13, where it is the day's end.
         assert!(due.is_due_on("2026-12-31T23:59:59+13:00"));
-        // The instant the deadline routes are sent, midnight UTC, written west of UTC.
-        assert!(due.is_due_on("2026-12-30T19:00:00-05:00"));
-        assert!(due.is_due_on("2026-12-31T00:00:00Z"));
         // One instant, one day: the end of the 30th, in the zone it was written in.
         assert!(!due.is_due_on("2026-12-30T23:59:59Z"));
         assert!(!due.is_due_on("2026-12-30T23:59:59-11:00"));
-        assert!(!due.is_due_on("2027-01-01T00:00:01+14:00"));
         let json = serde_json::to_string(&due).unwrap();
         assert_eq!(json, r#""2026-12-31""#);
         let back: DueDay = serde_json::from_str(r#""2026-12-31T10:59:59Z""#).unwrap();
