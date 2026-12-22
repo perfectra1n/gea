@@ -28,30 +28,33 @@ pub fn written_as_url(raw: &str) -> bool {
 /// Whether `raw` surely is `USER:PASS@HOST…` with no scheme: the one test a refusal may rest
 /// on, where [`masked`] is the broad one display uses.
 ///
-/// True only when, at the last `@`, what comes before is a user name and a non-empty password
-/// with no whitespace or `/` in either, and what comes after is a real host — a dotted name
-/// ending in an alphabetic top-level domain, an IP address, or a name with a `:PORT` — then a
-/// `/` path or nothing. `ada:s3cret@gitea/o/r`, with a one-word host and no port, cannot be told
+/// True only when, at the last `@`, what comes before is a user name (or none, as a token is
+/// often written) and a non-empty password with no whitespace or `/` in either, and what comes
+/// after is a real host — a dotted name ending in an alphabetic top-level domain or an IP
+/// address followed by a `/` path, or a name or address with a `:PORT`. A bare `@host.tld`
+/// with nothing after it is as much a name, and is only masked. `ada:s3cret@gitea/o/r`, with a one-word host and no port, cannot be told
 /// from a branch called `s3cret@gitea/o/r` of the owner `ada`, so it is not one (and is masked
 /// for display all the same).
 pub fn carries_credentials(raw: &str) -> bool {
     let raw = raw.trim();
     let Some((userinfo, rest)) = raw.rsplit_once('@') else { return false };
     let Some((user, password)) = userinfo.split_once(':') else { return false };
-    let plausible = |u: &str| {
-        !u.is_empty()
-            && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    };
+    // An empty user is a token's usual shape (`:TOKEN@host/…`).
+    let plausible =
+        |u: &str| u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
     if !plausible(user)
         || password.is_empty()
         || userinfo.chars().any(|c| c.is_whitespace() || c == '/')
     {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or(rest);
+    // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
+    // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
+    let (authority, path) = rest.split_once('/').map_or((rest, false), |(a, _)| (a, true));
     if let Some(v6) = authority.strip_prefix('[') {
         return v6.split_once(']').is_some_and(|(inside, after)| {
-            !inside.is_empty() && (after.is_empty() || after.strip_prefix(':').is_some_and(digits))
+            let port = after.strip_prefix(':').is_some_and(digits);
+            !inside.is_empty() && (port || (path && after.is_empty()))
         });
     }
     let name = |h: &str| {
@@ -66,7 +69,7 @@ pub fn carries_credentials(raw: &str) -> bool {
             .is_some_and(|l| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic()));
     match authority.rsplit_once(':') {
         Some((host, port)) => name(host) && digits(port),
-        None => name(authority) && (ipv4 || tld),
+        None => path && name(authority) && (ipv4 || tld),
     }
 }
 
@@ -120,7 +123,11 @@ const WRAPPING: &[char] =
 /// credentials hidden), and anything else as typed. Broad on purpose: it only ever hides text.
 pub fn masked(raw: &str) -> String {
     let wrapping = |c: char| c.is_whitespace() || WRAPPING.contains(&c);
-    let start = raw.len() - raw.trim_start_matches(wrapping).len();
+    let mut start = raw.len() - raw.trim_start_matches(wrapping).len();
+    // `:TOKEN@host`: a leading `:` before an `@` is an empty user's, not wrapping.
+    if raw[..start].ends_with(':') && raw[start..].contains('@') {
+        start -= 1;
+    }
     let end = raw.trim_end_matches(wrapping).len().max(start);
     let (lead, core, trail) = (&raw[..start], &raw[start..end], &raw[end..]);
     if written_as_url(core) {
@@ -332,7 +339,8 @@ mod tests {
             "ada:s3cret@10.0.0.1/o/r",
             "ada:p@ss@forge.test/o/r",
             "ada:s3cret@[::1]:3000/o",
-            "ada:s3cret@forge.test",
+            ":t0ken@forge.test/o/r",
+            "ada:s3cret@forge.test:3000",
         ] {
             assert!(carries_credentials(yes), "{yes:?}");
         }
@@ -344,11 +352,18 @@ mod tests {
             "ada:bump-node@v20.x",
             "fix@v2",
             "a:b",
-            ":s3cret@forge.test/o",
             "ada:@forge.test/o",
+            // Nothing after the host: a branch or a name as much as an address.
+            "alice:bump@1.2.3.4",
+            "alice:update@package.json",
+            "notify:team@example.com",
+            "ada:s3cret@forge.test",
         ] {
             assert!(!carries_credentials(no), "{no:?}");
         }
+        // An empty user is still a credential, and masked.
+        let shown = masked_text("push to :t0ken@forge.test/o/r now");
+        assert!(!shown.contains("t0ken"), "{shown}");
     }
 
     /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a

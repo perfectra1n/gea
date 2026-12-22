@@ -165,6 +165,9 @@ mod tests {
             "x@y",
             "feature/x",
             "alice:deps@v2/bump",
+            "alice:bump@1.2.3.4",
+            "alice:update@package.json",
+            "notify:team@example.com",
             // One word after the `@` and no port: no different from a branch, so taken, and
             // only masked for display.
             "ada:s3cret@gitea/o/r",
@@ -176,9 +179,10 @@ mod tests {
             "ada:s3cret@forge.test/o/r",
             "ada:s3cret@forge.test:3000/o/r",
             "ada:s3cret@10.0.0.1/o/r",
+            ":t0ken@forge.test/o/r",
         ] {
             let e = head_branch(credential).expect_err(credential).to_string();
-            assert!(!e.contains("s3cret"), "{credential}: {e}");
+            assert!(!e.contains("s3cret") && !e.contains("t0ken"), "{credential}: {e}");
         }
         for bad in [
             "https://ada:s3cret@forge.test/o/r",
