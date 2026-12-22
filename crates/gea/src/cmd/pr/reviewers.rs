@@ -75,18 +75,28 @@ pub async fn step(
 
 /// The reviews of `found`, which [`nothing_withdrawn`] reads, when there are `withdrawn`
 /// requests to judge; none, and no request, otherwise.
+///
+/// Read only for that note: when they cannot be, `None` (said under `--debug`), and the
+/// withdrawal goes ahead without it.
 pub async fn reviews_for(
+    rt: &crate::runtime::Runtime,
     api: &Api,
     found: &super::common::Found,
     withdrawn: &[String],
-) -> Result<Vec<PullReview>> {
+) -> Option<Vec<PullReview>> {
     if withdrawn.is_empty() {
-        return Ok(Vec::new());
+        return Some(Vec::new());
     }
     let query = gitea_client::query::RepoListPullReviewsQuery::default();
     let (o, r) = (&found.slug.owner, &found.slug.name);
     let reviews = api.repo().list_pull_reviews(o, r, found.index(), &query);
-    futures::TryStreamExt::try_collect(reviews).await
+    futures::TryStreamExt::try_collect(reviews)
+        .await
+        .map_err(|e| {
+            let n = found.pr.number;
+            rt.trace(&format!("reviews of #{n} not read, so no note on withdrawals: {e}"));
+        })
+        .ok()
 }
 
 /// What a withdrawal of `withdrawn`'s review requests on #`number` did not do, by `reviews`, the

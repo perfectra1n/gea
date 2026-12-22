@@ -723,7 +723,7 @@ async fn edit(
     SetEdit::new(&asked, &withdrawn).validate("reviewer", Compare::IgnoreCase)?;
     let this = found.pr.number;
     // Who has a request to withdraw, as Gitea decides it, read before anything is written.
-    let reviews_before = super::reviewers::reviews_for(&api, &found, &withdrawn).await?;
+    let reviews_before = super::reviewers::reviews_for(rt, &api, &found, &withdrawn).await;
     args.depends.validate(this)?;
     let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
     let links = args.depends.links();
@@ -818,7 +818,8 @@ async fn edit(
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
     if super::reviewers::step(&api, slug, this, Ask::Withdraw, unask, &mut steps).await? {
-        notes.extend(super::reviewers::nothing_withdrawn(&withdrawn, &reviews_before, this));
+        let nothing = |reviews| super::reviewers::nothing_withdrawn(&withdrawn, reviews, this);
+        notes.extend(reviews_before.as_deref().map(nothing).unwrap_or_default());
     }
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
@@ -1353,6 +1354,34 @@ mod tests {
                 "dee was not asked to review #7; there was no request to withdraw",
             ]
         );
+    }
+
+    /// Bug this prevents: `--remove-reviewer` failing outright when the reviews, read only to
+    /// say whether anything was withdrawn, could not be listed. The withdrawal goes ahead; the
+    /// note is left out.
+    #[test]
+    fn a_withdrawal_goes_ahead_when_the_reviews_cannot_be_read() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/7/reviews",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let route = "/api/v1/repos/o/r/pulls/7/requested_reviewers";
+        let fake = Arc::new(testing::on(fake, "DELETE", route, testing::empty()));
+        let argv = ["pr", "edit", "7", "-R", "o/r", "--remove-reviewer", "bob"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(testing::calls(&fake, "DELETE", route).len(), 1);
     }
 
     /// `pr edit` sends the same due-date fields `issue edit` does.
