@@ -819,9 +819,11 @@ impl Client {
     /// `/api/packages/{owner}/{type}/…` — with the client's credential, error classification,
     /// redaction and dry-run seam. Any 2xx is success and its body is drained.
     ///
-    /// Sent **once, never retried**: a registry `PUT` is not idempotent (a second attempt after
-    /// one that landed is a 409 for a file that is there), so the caller decides what a failure
-    /// means. `scope` is the token scope the route needs, so a 403 names it as a generated
+    /// Sent **once** ([`Client::once`]): a registry `PUT` is not idempotent (a second attempt
+    /// after one that landed is a 409 for a file that is there), so it is not repeated after an
+    /// answer that may have been lost, and the caller decides what a failure means. A `429` is
+    /// the exception and is sent again: a rate limit refuses the request before anything is
+    /// done. `scope` is the token scope the route needs, so a 403 names it as a generated
     /// operation's would. A failure's `request:` line names `path`, not an `/api/v1/…` path that
     /// does not exist.
     ///
@@ -4411,6 +4413,27 @@ mod tests {
         let e = c.root_empty(Method::PUT, &path, Body::None, "write:package").await.unwrap_err();
         assert!(e.to_string().contains("--sudo"), "{e}");
         assert!(fake.calls().is_empty());
+    }
+
+    /// The registry `PUT` is sent again after a `429` alone, as its doc says.
+    #[tokio::test]
+    async fn root_empty_is_sent_again_after_a_rate_limit_only() {
+        let path = RootPath::new(["api", "packages", "acme", "generic", "t", "1", "f"]).unwrap();
+        let url = "/api/packages/acme/generic/t/1/f";
+        for (first, calls) in [(Canned::new(429), 2), (Canned::new(503), 1)] {
+            let t = Arc::new(FakeTransport::new().on_sequence(
+                Method::PUT,
+                url,
+                vec![first, Canned::new(201)],
+            ));
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(t.clone())
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .build()
+                .unwrap();
+            let _ = c.root_empty(Method::PUT, &path, Body::None, "write:package").await;
+            assert_eq!(t.call_count(), calls);
+        }
     }
 
     #[tokio::test]
