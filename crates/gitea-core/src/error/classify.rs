@@ -1161,7 +1161,9 @@ fn spec_named(
         let feature = trailing.iter().any(|w| FEATURES.contains(w));
         // A create in a repository's collection: the repository is there (the probe says so),
         // and the holder may be, too.
-        let repo_write = root == Some("repos") && method != "GET" && collection.is_some();
+        // A DELETE has no body to blame, and names the holder as a GET does.
+        let creates = matches!(method, "POST" | "PUT" | "PATCH");
+        let repo_write = root == Some("repos") && creates && collection.is_some();
         if feature || repo_write {
             return Some((collection.unwrap_or(UNNAMED), String::new(), None));
         }
@@ -1901,6 +1903,9 @@ mod tests {
         assert_eq!(id, "", "the collection, not pull request 5");
         assert_eq!(named("/orgs/acme/members"), (Resource::Org, "acme".to_owned(), None));
         assert_eq!(named("/repos/o/r/issues/5/comments").1, "5");
+        // A DELETE names the holder as a GET does: it has no body to blame.
+        assert_eq!(named_by("DELETE", "/repos/o/r/issues/5/labels").1, "5");
+        assert_eq!(named_by("DELETE", "/repos/o/r/issues/5/times").1, "5");
         // An action on the holder is still about it.
         assert_eq!(named_by("POST", "/repos/o/r/pulls/5/merge").1, "5");
         // And by the words alone, for a path no route matches.
