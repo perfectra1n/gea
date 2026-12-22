@@ -240,7 +240,18 @@ fn lookup(
     // `host` is a host and a port. Whatever a reader of URLs would take for something else in
     // it (a path, a query, a userinfo) is a way to have a token answered for one instance and
     // sent to another.
-    let host = request.get("host").filter(|h| !h.contains(['/', '?', '#', '@', '\\']))?;
+    let host = request.get("host")?;
+    if host.contains(['/', '?', '#', '@', '\\']) {
+        say(
+            format!(
+                "git asked about the host {:?}, which is more than a host and a port; gea \
+                 answers nothing for it",
+                gitea_core::http::redact::typed(host)
+            ),
+            Remedy::None,
+        );
+        return None;
+    }
     let path = request.get("path").unwrap_or("");
     let env = common::env();
     // The instance the environment names, with a token there for it (a Gitea Actions job's

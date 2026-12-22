@@ -296,10 +296,14 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
         ("protocol=https\nhost=one.test#.evil.test", None),
         ("protocol=https\nhost=evil.test@one.test", None),
     ] {
-        let (said, _) = get(request);
+        let (said, why) = get(request);
         match token {
             Some(t) => assert!(said.contains(&format!("password={t}\n")), "{request}: {said}"),
-            None => assert_eq!(said, "", "{request}"),
+            None => {
+                assert_eq!(said, "", "{request}");
+                // Said why, where git shows a helper's stderr.
+                assert!(why.contains("more than a host and a port"), "{request}: {why}");
+            }
         }
     }
 }
