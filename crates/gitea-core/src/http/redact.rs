@@ -284,7 +284,7 @@ fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
         let from = floor.max(emitted);
         floor = at + 1;
         if let Some(start) = credential_start(&s[from..at])
-            && host_with_path(&s[at + 1..])
+            && host_with_path(&s[at + 1..], s[..from + start].ends_with("//"))
         {
             out.push_str(&s[emitted..from + start]);
             out.push_str(MASK);
@@ -327,17 +327,34 @@ fn credential_start(before: &str) -> Option<usize> {
     (!user.is_empty() && !password.is_empty() && !scheme_like).then_some(start)
 }
 
-/// Whether `after`, what follows an `@`, is a host followed by a path (`host/x`, `host:o/r`):
-/// what an address is. A host alone (`x@y`, `react@18.2.0`) is not one.
-fn host_with_path(after: &str) -> bool {
+/// Digest algorithms, which an image reference writes after an `@` (`nginx:1.25@sha256:…`):
+/// never a host.
+const DIGESTS: &[&str] =
+    &["sha1", "sha224", "sha256", "sha384", "sha512", "md5", "blake2b", "blake3"];
+
+/// Whether `after`, what follows an `@`, is a host followed by a path: what an address is.
+///
+/// After `//` any host will do. With no scheme at all the host must be a real one, a dotted
+/// name with a path (`host.example/x`, `host.example:o/r`) or a name and a port with one
+/// (`gitea:3000/x`), and no digest algorithm: `x@y`, `react@18.2.0` and an image's
+/// `name:tag@sha256:…` are none.
+fn host_with_path(after: &str, scheme_relative: bool) -> bool {
     let host_len = after.find(['/', ':', '?', '#']).unwrap_or(after.len());
     let host = &after[..host_len];
-    let is_host = !host.is_empty()
+    let is_name = !host.is_empty()
         && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']'));
+    if !is_name || DIGESTS.iter().any(|d| d.eq_ignore_ascii_case(host)) {
+        return false;
+    }
     let path = &after[host_len..];
-    is_host
-        && path.starts_with(['/', ':'])
-        && path[1..].chars().next().is_some_and(|c| !c.is_whitespace())
+    let goes_on = |rest: &str| rest.chars().next().is_some_and(|c| !c.is_whitespace());
+    if scheme_relative || host.contains('.') {
+        return path.starts_with(['/', ':']) && goes_on(&path[1..]);
+    }
+    // `name:port/path`.
+    let Some(port_and_path) = path.strip_prefix(':') else { return false };
+    let digits = port_and_path.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && port_and_path[digits..].starts_with('/') && goes_on(&port_and_path[digits + 1..])
 }
 
 /// Where the token containing a `://` at `at` starts: the character after the nearest left
@@ -1245,14 +1262,15 @@ mod tests {
             ("push ada:s3cret@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
             ("push ada:s3cret@forge.test/o/r", "push <redacted>@forge.test/o/r"),
             ("url=ada:s3cret@h.test/x", "url=<redacted>@h.test/x"),
-            ("'//a:b@h/x' and 'c:d@h/y'", "'//<redacted>@h/x' and '<redacted>@h/y'"),
+            ("'//a:b@h/x' and 'c:d@h.test/y'", "'//<redacted>@h/x' and '<redacted>@h.test/y'"),
             // A password holds what a word is otherwise split at: base64's `=` padding, a
             // parenthesis, a quote.
             ("push alice:cGFzcw==@h.test/o/r", "push <redacted>@h.test/o/r"),
             ("auth=alice:cGFzcw==@h.test/o/r", "auth=<redacted>@h.test/o/r"),
             ("(alice:pa(ss)@h.test/o/r)", "(<redacted>@h.test/o/r)"),
             ("alice:pa\"ss@h.test/o/r", "<redacted>@h.test/o/r"),
-            ("u:p@h/x,v:q@h/y", "<redacted>@h/<redacted>@h/y"),
+            ("u:p@h.test/x,v:q@h.test/y", "<redacted>@h.test/<redacted>@h.test/y"),
+            ("push u:p@gitea:3000/o/r.git", "push <redacted>@gitea:3000/o/r.git"),
         ] {
             assert_eq!(urls_in_text(text), want, "{text}");
         }
@@ -1269,17 +1287,22 @@ mod tests {
             "see // a comment",
             "// TODO: x@y",
             "o/r:main@abc",
+            // An image digest is no host, and a bare name with a path is no address.
+            "docker pull nginx:1.25@sha256:4c0f1e5b0c3d9e8f7a6b5c4d3e2f1a0b/x",
+            "image registry.test/app:1.0@sha256:4c0f1e5b0c3d",
+            "pin app:1.0@sha512:ab12/cd",
+            "u:p@h/x",
         ] {
             assert_eq!(urls_in_text(text), text, "{text}");
         }
         // A scheme's URL is still masked as before, beside one without.
         assert_eq!(
-            urls_in_text("https://a:x@h/1 and b:y@h/2"),
-            "https://<redacted>@h/1 and <redacted>@h/2"
+            urls_in_text("https://a:x@h/1 and b:y@h.test/2"),
+            "https://<redacted>@h/1 and <redacted>@h.test/2"
         );
-        let body = |n| "see //u:pw@h/x and u:pw@h:o/r ".repeat(n);
+        let body = |n| "see //u:pw@h/x and u:pw@h.test:o/r ".repeat(n);
         assert_linear("bare addresses", 5_000, body, |s| assert!(!urls_in_text(s).contains("pw")));
-        let word = |n| "u:pw@h/x,".repeat(n);
+        let word = |n| "u:pw@h.test/x,".repeat(n);
         assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
     }
 
