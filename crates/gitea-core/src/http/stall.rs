@@ -9,10 +9,11 @@
 //! went, since the connection never asks for more. The clock runs from the last piece the
 //! connection took, whatever the body's own source is doing: hyper says nothing of what it has
 //! flushed, so a source slower than the limit (a program writing to gea's standard input that
-//! pauses longer) is a stall too. The clock starts once the request is written (its body first
-//! taken, or, with none, its end asked for), so a wait for a connection to be free (an HTTP/2
-//! connection's streams all taken) is no stall either; a small body in memory is not watched,
-//! and its clock starts as it is handed to reqwest. The answer's body is timed from when each piece of it is asked
+//! pauses longer) is a stall too. The clock of a streamed or large body starts once the body is
+//! first taken, so a wait for a connection to be free (an HTTP/2 connection's streams all taken)
+//! is no stall for it. A request without a body, or with a small one in memory, is left as it
+//! is, so reqwest can send it again over a refused HTTP/2 stream; its clock starts as it is
+//! handed to reqwest. The answer's body is timed from when each piece of it is asked
 //! for ([`body`]), so a slow reader of it (a pager) is no stall. Opening the connection is not
 //! counted either: until it is open nothing has been sent, and `connect_timeout` bounds it
 //! ([`watch_connects`]).
@@ -183,17 +184,17 @@ fn watch(request: &mut reqwest::Request, clock: &Clock) {
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     match request.body_mut() {
-        // A small body in memory is sent in one step, and stays one reqwest can send again over an
-        // HTTP/2 stream the server refused: so it is not watched, and its clock runs from now.
+        // No body, or a small one in memory sent in one step: left as it is, one reqwest can send
+        // again over an HTTP/2 stream the server refused or a connection it is shutting down
+        // (`REFUSED_STREAM`, `GOAWAY`). Its clock runs from now, paused while a connection is
+        // opened for it and started again when that connect ends.
+        None => clock.start(),
         Some(body) if body.as_bytes().is_some_and(|b| b.len() <= PIECE) => clock.start(),
         Some(body) => {
             clock.sending();
             let inner = std::mem::take(body);
-            *body = reqwest::Body::wrap(Watched::of(Some(inner), left, clock));
+            *body = reqwest::Body::wrap(Watched::of(inner, left, clock));
         }
-        // No body: an empty one, watched to learn when the request is written (hyper asks
-        // whether it has ended then), as a bodiless request is sent as before.
-        None => *request.body_mut() = Some(reqwest::Body::wrap(Watched::of(None, None, clock))),
     }
 }
 
@@ -304,9 +305,8 @@ struct Watched {
 }
 
 impl Watched {
-    /// `body` (none: an empty one), `left` bytes long when the request says so, telling `clock`.
-    fn of(body: Option<reqwest::Body>, left: Option<u64>, clock: &Clock) -> Watched {
-        let inner = body.unwrap_or_else(|| reqwest::Body::from(Bytes::new()));
+    /// `body`, `left` bytes long when the request says so, telling `clock`.
+    fn of(inner: reqwest::Body, left: Option<u64>, clock: &Clock) -> Watched {
         Watched { inner, rest: Bytes::new(), left, clock: clock.clone() }
     }
 }
@@ -460,15 +460,38 @@ mod tests {
         assert_eq!(clock.overdue(started, limit), Some(Phase::Connect));
     }
 
-    /// Bug this prevents: the time a request waits before it is written (an HTTP/2
-    /// connection's streams all taken, so it waits for one) counted as a stall of the server's,
-    /// and a write said to be maybe done when nothing of it had gone. The clock starts once the
-    /// request is written: its body first taken, or, with none, its end asked for.
+    /// Bug this prevents: a request without a body (or with a small one in memory) wrapped to
+    /// be watched, which reqwest cannot send again over an HTTP/2 stream the server refused or
+    /// a connection it is shutting down (`REFUSED_STREAM`, `GOAWAY`).
+    #[test]
+    fn a_request_reqwest_may_send_again_is_left_as_it_is() {
+        let client = reqwest::Client::new();
+        for (method, body) in [
+            (reqwest::Method::GET, None),
+            (reqwest::Method::DELETE, None),
+            (reqwest::Method::POST, Some(b"{}".to_vec())),
+        ] {
+            let mut b = client.request(method.clone(), "https://h.example/x");
+            if let Some(body) = body {
+                b = b.body(body);
+            }
+            let mut request = b.build().expect("request");
+            watch(&mut request, &Clock::fresh());
+            assert!(request.try_clone().is_some(), "{method}: reqwest can send it again");
+        }
+    }
+
+    /// Bug this prevents: the time a request with a streamed body waits before it is written
+    /// (an HTTP/2 connection's streams all taken, so it waits for one) counted as a stall of the
+    /// server's, and a write said to be maybe done when nothing of it had gone. Its clock starts
+    /// once its body is first taken.
     #[tokio::test(start_paused = true)]
     async fn a_request_waiting_to_be_written_is_no_stall() {
         let limit = Duration::from_secs(3);
-        for body in [None, Some(reqwest::Body::wrap_stream(chunks(1, 10)))] {
+        {
+            let body = reqwest::Body::wrap_stream(chunks(1, 10));
             let clock = Clock::fresh();
+            clock.sending();
             let started = Instant::now();
             let watched = Watched::of(body, None, &clock);
             tokio::time::advance(limit * 2).await;
@@ -488,10 +511,10 @@ mod tests {
         assert_eq!(clock.overdue(started, limit), Some(Phase::Connect));
     }
 
-    /// A bodiless request is written as hyper asks whether its body has ended, so a server
-    /// silent after it is a stall waiting for the answer, noticed within the limit.
+    /// A bodiless request is timed from when it is handed over, so a server silent after it is
+    /// a stall waiting for the answer, noticed within the limit.
     #[tokio::test]
-    async fn a_bodiless_request_is_timed_from_when_it_is_written() {
+    async fn a_bodiless_request_is_timed_from_when_it_is_handed_over() {
         let port = silent(None).await;
         let client = watch_connects(reqwest::Client::builder()).build().expect("client");
         for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
@@ -506,7 +529,7 @@ mod tests {
                     .expect("noticed within the limit, not the connect limit");
             assert!(matches!(got, Err(Phase::Headers)), "{got:?}");
         }
-        // And sent as before: no body, so neither a length nor chunks.
+        // And sent as it was: no body, so neither a length nor chunks.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let head = tokio::spawn(async move {
