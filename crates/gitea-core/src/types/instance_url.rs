@@ -156,11 +156,32 @@ pub enum UrlReading {
 /// the punctuation wrapping it (`<https://…>`, `(https://…),`); one inside another's query
 /// (`?u=https://a:b@h/…`) is read as well.
 pub fn url_readings(raw: &str) -> Vec<UrlReading> {
-    let mut readings = Vec::new();
+    url_tokens(raw)
+        .into_iter()
+        .map(|token| match url::Url::parse(token) {
+            Ok(u) if u.username().is_empty() && u.password().is_none() => UrlReading::Plain,
+            Ok(u) => {
+                UrlReading::Userinfo { git_login: u.username() == "git" && u.password().is_none() }
+            }
+            // Unreadable only where a password could hide: an `@` after the `://`, in what
+            // would be its authority or path. Else (`http://` alone, a port out of range) it
+            // hides nothing.
+            Err(_) if token[token.find("://").map_or(0, |at| at + 3)..].contains('@') => {
+                UrlReading::Unreadable
+            }
+            Err(_) => UrlReading::Plain,
+        })
+        .collect()
+}
+
+/// Every `scheme://…` URL in `raw`, as [`url_readings`] reads them: from its scheme up to the
+/// next whitespace, without the punctuation wrapping it, one inside another's query included.
+pub fn url_tokens(raw: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
     for word in raw.split_whitespace() {
         for (i, _) in word.match_indices("://") {
-            // The scheme: RFC 3986's letters, digits, `+`, `-` and `.`, starting with a letter.
-            // After the last character that is none of them, stepped past by its own length:
+            // The scheme: RFC 3986's letters, digits, `+`, `-` and `.`, starting with a letter,
+            // after the last character that is none of them, stepped past by its own length:
             // it may be a curly quote or an arrow, several bytes long.
             let start = word[..i]
                 .char_indices()
@@ -168,23 +189,10 @@ pub fn url_readings(raw: &str) -> Vec<UrlReading> {
                 .map_or(0, |(p, c)| p + c.len_utf8());
             let start =
                 start + word[start..i].find(|c: char| c.is_ascii_alphabetic()).unwrap_or(i - start);
-            let token = word[start..].trim_end_matches(|c: char| WRAPPING.contains(&c));
-            readings.push(match url::Url::parse(token) {
-                Ok(u) if u.username().is_empty() && u.password().is_none() => UrlReading::Plain,
-                Ok(u) => UrlReading::Userinfo {
-                    git_login: u.username() == "git" && u.password().is_none(),
-                },
-                // Unreadable only where a password could hide: an `@` after the `://`, in what
-                // would be its authority or path. Else (`http://` alone, a port out of range)
-                // it hides nothing.
-                Err(_) if token[token.find("://").map_or(0, |at| at + 3)..].contains('@') => {
-                    UrlReading::Unreadable
-                }
-                Err(_) => UrlReading::Plain,
-            });
+            tokens.push(word[start..].trim_end_matches(|c: char| WRAPPING.contains(&c)));
         }
     }
-    readings
+    tokens
 }
 
 /// `raw` without the whitespace and punctuation wrapping it (a `:` before an `@` kept, an empty

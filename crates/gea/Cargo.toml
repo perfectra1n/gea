@@ -33,6 +33,8 @@ open.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
+# A URL in a workflow display name is read as a browser reads it before it is refused.
+url.workspace = true
 jiff.workspace = true
 futures.workspace = true
 tokio.workspace = true

@@ -1494,6 +1494,7 @@ dependencies = [
  "terminal_size",
  "tokio",
  "unicode-width",
+ "url",
  "zip",
 ]
 

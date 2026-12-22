@@ -1108,7 +1108,8 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 /// or a server reads it ([`gitea_core::types::url_readings`]). Refused here when written as a
 /// URL, punctuation around it aside, which would be matched by its last segment; when it holds
 /// a URL with any other userinfo (a password, a token, or a user name, which no shape tells
-/// from a token), or one that cannot be read at all; or when a file (which is sent as typed
+/// from a token), one that cannot be read at all, or one with an `@` the display masking would
+/// hide behind (a password up to a `#`, a scoped package in a path); or when a file (which is sent as typed
 /// when it cannot be read) holds a URL with any userinfo, or surely a password
 /// ([`gitea_core::types::carries_credentials`]). The refusal names the file name, which always
 /// works. A display name that looks like an address is compared with the repository's names
@@ -1126,6 +1127,7 @@ pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args
     }
     if gitea_core::types::written_as_url(gitea_core::types::unwrapped(raw))
         || readings.contains(&UrlReading::Userinfo { git_login: false })
+        || gitea_core::types::url_tokens(raw).into_iter().any(masking_would_hide)
         || (looks_like_file(gitea_core::types::unwrapped(raw))
             && (gitea_core::types::written_as_address(raw)
                 || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(raw))))
@@ -1133,6 +1135,22 @@ pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args
         return Err(address_refused(raw));
     }
     Ok(raw.to_owned())
+}
+
+/// Whether the broad display masking ([`gitea_core::types::masked`]) would hide part of a URL
+/// in a workflow's display name: a conservative check beyond what a server reads, since a
+/// password may stand before any `@` (`https://ada:2024#Winter@forge.test/…`, which a server
+/// reads as a fragment). `git`'s login alone (`https://git@host/…`) is let through, as the
+/// URL with that login left out.
+fn masking_would_hide(token: &str) -> bool {
+    let token = match url::Url::parse(token) {
+        Ok(mut u) if u.username() == "git" && u.password().is_none() => {
+            let _ = u.set_username("");
+            u.to_string()
+        }
+        _ => token.to_owned(),
+    };
+    gitea_core::types::masked(&token) != token
 }
 
 /// A workflow *file* as `gea ci -W` takes it, matched against runs here and never compared
@@ -1714,19 +1732,28 @@ mod tests {
             "CI: lint",
             "x:y.yaml",
             "Publish: @acme/widgets",
-            // A host, a port and a path, as a server reads them: no userinfo in any.
-            "Publish to https://npm.example:4873/@acme.io/widgets",
-            "Publish to https://gitea:3000/o/@acme.io/w",
-            "Notify https://jenkins:8080/job/x?to=ops@acme.io",
-            "Mirror to https://ada.lovelace:2024/x@forge.test/o/r",
-            "Publish to https://[::1]:4873/@acme.io/widgets",
-            "Mirror to https://forge.test:/o/@acme.io",
+            // A port with no `@` after it.
+            "Publish to https://npm.example:4873/widgets",
             // A URL no parser reads but with no `@` to hide a password behind.
             "Check http:// links",
             "Lint (*://)",
             "Probe https://localhost:99999/x",
         ] {
             assert_eq!(workflow_arg(ok).unwrap(), ok);
+        }
+        // A display name is held to the broad masking too, beyond what a server reads: a URL
+        // with an `@` the masking would hide behind (a password up to a `#`, or a scoped
+        // package in a path) is refused, as the file name always works.
+        for masked in [
+            "Mirror to https://ada:2024#Winter@forge.test/o/r",
+            "Mirror to https://ada:1234/x@forge.test/o/r",
+            "Publish to https://npm.example:4873/@acme.io/widgets",
+            "Notify https://jenkins:8080/job/x?to=ops@acme.io",
+            "Mirror to https://forge.test/o/r/@types/node",
+        ] {
+            let e = workflow_arg(masked).unwrap_err().to_string();
+            assert!(e.contains("not a workflow") && e.contains("always works"), "{e}");
+            assert!(!e.contains("Winter") && !e.contains("1234/x"), "{e}");
         }
         // A URL no parser reads (a password holding a `/`, `?` or `#`) cannot be read safely,
         // and is refused, masked, pointing at the file name.
