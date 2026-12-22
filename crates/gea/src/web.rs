@@ -393,6 +393,11 @@ fn write_response(
         let value: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
         triad.render(value, emit.term(), &mut out)?;
+        // What `--json`, `--jq` or `--template` made is a document, written exactly as every
+        // command writes its machine output; only the bare response is a view to filter.
+        if wants_pipeline {
+            return emit.render_screened(|w| w.write_all(&out));
+        }
     } else {
         out.extend_from_slice(resp.text().as_bytes());
     }
@@ -443,6 +448,27 @@ mod tests {
         written.unwrap();
         assert_eq!(printed.text(), "", "nothing reaches stdout when --output names a file");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}\n");
+    }
+
+    /// Bug this prevents: `gea web … --jq .name` on a terminal writing the filter's answer
+    /// through the human-view filter, so a value came out escaped where every other command's
+    /// `--jq` prints it as it is. `--json` and `--jq` output is a document, written exactly.
+    #[test]
+    fn jq_output_on_a_terminal_is_exact() {
+        let globals = GlobalOpts { jq: Some(".name".to_owned()), ..GlobalOpts::default() };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"{\"name\":\"a\\u202eb\"}"),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let printed = crate::output::capture::install();
+        let tty = crate::output::Term { tty: true, width: 80, color: false, hyperlinks: false };
+        let written = write_response(&tty, &globals, &args(&["o/r/projects"]), &triad, &resp);
+        crate::output::capture::release();
+        written.unwrap();
+        assert_eq!(printed.text(), "a\u{202e}b\n");
     }
 
     /// Bug this prevents: a refused request leaving an earlier run's response in `--output`'s
