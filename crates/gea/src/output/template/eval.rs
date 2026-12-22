@@ -88,7 +88,7 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
             }
             Node::Range { over, key, val, body, otherwise, .. } => {
                 let subject = eval(ctx, over, dot)?;
-                let pairs = iterate(&subject);
+                let pairs = iterate(&subject, ctx.term.tty);
                 if pairs.is_empty() {
                     let depth = ctx.vars.len();
                     walk(ctx, otherwise, dot, out)?;
@@ -202,14 +202,21 @@ pub fn truthy(v: &Value) -> bool {
 /// `(key, value)` pairs for `range`. Arrays yield integer indices, objects yield their keys in
 /// document order (`serde_json`'s `preserve_order` feature keeps it). Anything else yields
 /// nothing, so `{{range .not_a_list}}` is empty rather than an error.
-fn iterate(v: &Value) -> Vec<(Value, Value)> {
+///
+/// Drawn for a terminal, a key is defanged as prose here, where a template can print it: the
+/// data's keys are otherwise left as they are, so a lookup finds the field it names.
+fn iterate(v: &Value, tty: bool) -> Vec<(Value, Value)> {
     match v {
         Value::Array(items) => {
             items.iter().enumerate().map(|(i, v)| (Value::from(i), v.clone())).collect()
         }
-        Value::Object(map) => {
-            map.iter().map(|(k, v)| (Value::from(k.clone()), v.clone())).collect()
-        }
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                let key = if tty { crate::output::table::defang_prose_line(k) } else { k.clone() };
+                (Value::from(key), v.clone())
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }

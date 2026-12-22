@@ -58,9 +58,9 @@ impl Template {
     /// calls `tablerender`. See [`eval::render`].
     ///
     /// Drawn for a terminal, every string in `data` is [defanged](crate::output::table::defang_block)
-    /// first, and every key as a name: the server's text reaches the template clean, so what
-    /// `color`, `autocolor` and `hyperlink` add is the only control in the output and is trusted
-    /// as it is. Numbers, booleans and the shape of the data are untouched, so truthiness and
+    /// first, and a key where `range` prints it: the server's text reaches the template clean,
+    /// so what `color`, `autocolor` and `hyperlink` add is the only control in the output and is
+    /// trusted as it is. Numbers, booleans and the shape of the data are untouched, so truthiness and
     /// `printf` see what they always saw. Into a pipe or an `--output` file the data is used as
     /// it came: those get the exact bytes. (`--json` and `--jq` never come here, and stay raw.)
     pub fn render(&self, data: &Value, term: &Term) -> Result<String, Error> {
@@ -72,15 +72,16 @@ impl Template {
     }
 }
 
-/// `value` with every string in it, at any depth, defanged as a block (its lines and tabs kept),
-/// and every object key as a name.
+/// `value` with every string in it, at any depth, defanged as a block (its lines and tabs kept).
+/// Object keys are left as they are, so a lookup finds the field it names; `range`, the one
+/// place a template prints a key, defangs it there.
 fn defanged(value: &Value) -> Value {
-    use crate::output::table::{defang_block, defang_line};
+    use crate::output::table::defang_block;
     match value {
         Value::String(s) => Value::String(defang_block(s)),
         Value::Array(items) => Value::Array(items.iter().map(defanged).collect()),
         Value::Object(map) => {
-            Value::Object(map.iter().map(|(k, v)| (defang_line(k), defanged(v))).collect())
+            Value::Object(map.iter().map(|(k, v)| (k.clone(), defanged(v))).collect())
         }
         other => other.clone(),
     }
@@ -105,6 +106,19 @@ mod tests {
 
     fn render(src: &str, term: &Term) -> String {
         Template::parse(src).expect(src).render(&prs(), term).expect(src)
+    }
+
+    /// Bug this prevents: object keys rewritten in the data a template looks up, so a key the
+    /// name filter changes (one with an RLM, a zero-width space) no longer matched the field the
+    /// template named, and a key printed by `range` escaped the marks prose keeps. Keys are
+    /// left as they are for lookups and defanged, as prose, only where `range` prints one.
+    #[test]
+    fn keys_are_looked_up_as_they_are_and_defanged_where_printed() {
+        let term = Term::tty(80);
+        let data = json!({"x\u{200f}y": 1, "k\u{1b}": 2});
+        let t = Template::parse("{{range $k, $v := .}}{{$k}}={{$v}} {{end}}").unwrap();
+        assert_eq!(t.render(&data, &term).unwrap(), "x\u{200f}y=1 k^[=2 ");
+        assert_eq!(defanged(&data), json!({"x\u{200f}y": 1, "k\u{1b}": 2}));
     }
 
     /// Bug this prevents: a template that builds rows but never calls `{{tablerender}}`
