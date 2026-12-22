@@ -465,7 +465,8 @@ mod tests {
     /// its password, where browse and workflow arguments refuse it.
     #[test]
     fn a_target_that_holds_a_password_is_refused() {
-        for raw in ["ada:s3cret@forge.test/o/r", "ada:s3cret@10.0.0.1/o/r"] {
+        for raw in ["ada:s3cret@forge.test/o/r", "ada:s3cret@10.0.0.1/o/r", "ada:s3cret@localhost"]
+        {
             let e = raw.parse::<Target>().unwrap_err().to_string();
             assert!(!e.contains("s3cret"), "{e}");
         }

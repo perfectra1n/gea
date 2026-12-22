@@ -40,8 +40,9 @@ pub fn written_as_url(raw: &str) -> bool {
 /// True only when, at some `@`, what comes before is a user name (or none, as a token is
 /// often written) and a non-empty password with no whitespace or `/` in either, and what comes
 /// after is a real host — a dotted name ending in an alphabetic top-level domain or an IP
-/// address followed by a `/` path, a name or address with a `:PORT`, or a one-word host
-/// (`localhost`, `gitea`) followed by at least an OWNER/NAME path. A bare `@host.tld` with
+/// address followed by a `/` path, a name or address with a `:PORT`, `localhost` whatever
+/// follows it, or another one-word host (`gitea`) followed by at least an OWNER/NAME path. A
+/// bare `@host.tld` with
 /// nothing after it, or a one-word host with one segment after it (`alice:deps@v2/bump`), is as
 /// much a name, and is only masked.
 pub fn carries_credentials(raw: &str) -> bool {
@@ -49,10 +50,10 @@ pub fn carries_credentials(raw: &str) -> bool {
 }
 
 /// [`carries_credentials`] without its one-word-host reading: a host that is surely one (a
-/// dotted name ending in a top-level domain, an IP address or `localhost`, with a path after
-/// it, or any with a `:PORT`). What a selector, which may be a fork's branch, is refused on; a
-/// one-word host before OWNER/NAME (`alice:deps@scope/pkg/v2`) may be such a branch, and is
-/// only masked.
+/// dotted name ending in a top-level domain or an IP address, with a path after it;
+/// `localhost`, whatever follows it; or any with a `:PORT`). What a selector, which may be a
+/// fork's branch, is refused on; a one-word host before OWNER/NAME (`alice:deps@scope/pkg/v2`)
+/// may be such a branch, and is only masked.
 pub fn surely_carries_credentials(raw: &str) -> bool {
     credentials(raw, Sureness::Sure)
 }
@@ -64,9 +65,6 @@ enum Sureness {
     Sure,
     /// A one-word host before OWNER/NAME as well.
     Carried,
-    /// For display alone, what no refusal rests on as well: `localhost` with nothing after it
-    /// (`bob:hotfix@localhost`), a branch's name as much as an address, but hidden at no cost.
-    Shown,
 }
 
 /// The one test behind [`carries_credentials`] and [`surely_carries_credentials`].
@@ -110,15 +108,14 @@ fn credentials(raw: &str, how: Sureness) -> bool {
         // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
         // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
         let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
-        // `localhost` as a dotted host is: with a path after it (a `:PORT` is `real_host`'s).
-        let path_follows = rest.contains('/');
-        let localhost = authority == "localhost" && (path_follows || how == Sureness::Shown);
-        if real_host(authority, path_follows) || localhost {
+        // `localhost` is a host whatever follows it: a branch named so is still named in the
+        // OWNER/REPO:BRANCH form, where `--head` takes it.
+        if real_host(authority, rest.contains('/')) || authority == "localhost" {
             return true;
         }
         // Or, carried, a one-word host (`gitea`) before an OWNER/NAME path, which is how a
         // clone address reads; one segment after it (`alice:deps@v2/bump`) is a branch's name.
-        how != Sureness::Sure
+        how == Sureness::Carried
             && !authority.is_empty()
             && authority.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             && path.split('/').filter(|s| !s.is_empty()).count() >= 2
@@ -390,9 +387,8 @@ fn masked_chunk(chunk: &str) -> String {
 }
 
 /// `raw` as a value a user typed is echoed back in a label or a hint: a URL masked as a URL is,
-/// one that carries credentials ([`carries_credentials`]) masked, and so is a bare
-/// `user:pass@localhost`, which no refusal rests on; anything else as typed, so a branch
-/// display masking would hide (`alice:deps@v2/bump`) can be pasted back.
+/// one that carries credentials ([`carries_credentials`]) masked, and anything else as typed,
+/// so a branch display masking would hide (`alice:deps@v2/bump`) can be pasted back.
 pub fn echoed(raw: &str) -> String {
     by_word(raw, |word| {
         // A URL anywhere in the word, punctuation around it or `x=` before it.
@@ -403,8 +399,7 @@ pub fn echoed(raw: &str) -> String {
         let wrapping = |c: char| WRAPPING.contains(&c);
         let start = credentials_start(word);
         let core = word[start..].trim_end_matches(wrapping);
-        // Read for display: `user:pass@localhost` with nothing after it is masked too.
-        if credentials(core, Sureness::Shown) { masked_word(word) } else { word.to_owned() }
+        if carries_credentials(core) { masked_word(word) } else { word.to_owned() }
     })
 }
 
@@ -716,21 +711,22 @@ mod tests {
         assert!(shown.contains("https://") && !shown.contains(":pw"), "{shown}");
     }
 
-    /// Bug this prevents: `bob:hotfix@localhost`, a branch as much as anything, refused as an
-    /// address with a password. `localhost` is a host only with a path after it, as a dotted
-    /// host or an IP address is; with a `:PORT` it is one either way.
+    /// Bug this prevents: `gea ci ada:pw@localhost` sent the password as a branch's name.
+    /// `localhost` is a sure host whatever follows it, as it always was: refused and masked. A
+    /// fork's branch named so is still named in the OWNER/REPO:BRANCH form.
     #[test]
-    fn localhost_with_nothing_after_it_is_no_address() {
-        for name in ["bob:hotfix@localhost", "see bob:hotfix@localhost"] {
-            assert!(!carries_credentials(name), "{name}");
-            assert!(!surely_carries_credentials(name), "{name}");
-        }
-        for address in ["ada:pw@localhost/o/r", "ada:pw@localhost:3000"] {
-            assert!(surely_carries_credentials(address), "{address}");
-        }
-        // Refused on by nothing, it is still masked wherever it is shown: hiding costs nothing.
-        for shown in [echoed("bob:hotfix@localhost"), masked("bob:hotfix@localhost")] {
-            assert!(!shown.contains("hotfix@") && shown.ends_with("@localhost"), "{shown}");
+    fn localhost_is_a_sure_host_whatever_follows_it() {
+        for address in [
+            "ada:pw@localhost",
+            "see ada:pw@localhost",
+            "ada:pw@localhost/o/r",
+            "ada:pw@localhost:3000",
+        ] {
+            let core = address.trim_start_matches("see ");
+            assert!(surely_carries_credentials(core), "{address}");
+            assert!(carries_credentials(core), "{address}");
+            assert!(!echoed(address).contains(":pw@"), "{address}");
+            assert!(!masked(address).contains(":pw@"), "{address}");
         }
     }
 

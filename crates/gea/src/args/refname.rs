@@ -165,6 +165,15 @@ mod tests {
         }
     }
 
+    /// `localhost` is a sure host: `--head ada:pw@localhost` is refused, naming the
+    /// OWNER/REPO:BRANCH form, in which a fork's branch named `x@localhost` is taken.
+    #[test]
+    fn a_head_at_localhost_is_refused_with_the_form_that_names_such_a_branch() {
+        let e = head_branch("ada:pw@localhost").unwrap_err().to_string();
+        assert!(e.contains("OWNER/REPO:BRANCH") && !e.contains(":pw@"), "{e}");
+        assert_eq!(head_branch("ada/fork:x@localhost").unwrap(), "ada/fork:x@localhost");
+    }
+
     /// `--base` is a ref name as git checks one, and git refuses `:`, so a `user:pass@…` value is
     /// no branch for that reason. `--head` is BRANCH, or OWNER:BRANCH or OWNER/REPO:BRANCH split
     /// at the first `:` as Gitea splits it, the branch held to the same rules; but a value that
