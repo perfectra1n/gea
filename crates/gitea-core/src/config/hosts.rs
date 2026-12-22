@@ -1593,7 +1593,11 @@ fn without_userinfo(url: &str) -> Option<std::result::Result<String, ()>> {
         // reads as a userinfo cut short at a `/` in its password (`me:s3cr/et@h`).
         None => {
             let before = rest.split_once('@')?.0;
-            before.contains(':').then_some(Err(()))
+            // `user:pa` of `user:pa/ss@host`: a `:` before the first `/`, followed by no port.
+            let first = before.split('/').next().unwrap_or(before);
+            let (_, after) = first.split_once(':')?;
+            let port = !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit());
+            (!port).then_some(Err(()))
         }
     }
 }
@@ -2519,13 +2523,16 @@ mod tests {
             assert_eq!(hosts.hosts()[0].url, want, "{url}");
             assert!(!format!("{:?}", hosts.warnings()).contains("cannot read around"), "{url}");
         }
-        // An `@` in a path is no userinfo: the address is left alone, and nothing said.
-        let url = "https://h.example/gitea@2";
-        std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
-            .unwrap();
-        let hosts = Hosts::load_at(&path).unwrap();
-        assert_eq!(hosts.hosts()[0].url, url);
-        assert!(!format!("{:?}", hosts.warnings()).contains("cannot read around"));
+        // An `@` in a path is no userinfo, behind a port too: the address is left alone, and
+        // nothing said.
+        for url in ["https://h.example/gitea@2", "https://h.example:3000/gitea@2"] {
+            let toml = format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n");
+            std::fs::write(&path, toml).unwrap();
+            let hosts = Hosts::load_at(&path).unwrap();
+            assert_eq!(hosts.hosts()[0].url, url);
+            let said = format!("{:?}", hosts.warnings());
+            assert!(!said.contains("cannot read around"), "{url}: {said}");
+        }
         // One whose `@` cannot be read around is left as it is, never masked, and said.
         let url = "https://me:s3cr/et@h.example";
         std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
