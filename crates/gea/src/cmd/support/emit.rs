@@ -174,6 +174,21 @@ impl Dest {
     /// The terminal output written here is drawn for, on a command running on `console`: the
     /// pipe's plain form for `--output`'s file (see [`output::Dest::drawn_for`]), and `console`
     /// for stdout or a test's buffer.
+    /// Whether what is written here really reaches a terminal
+    /// ([`output::reaches_a_terminal`]), whatever `GEA_FORCE_TTY` says; a test's buffer is a
+    /// terminal when `console` is one.
+    fn reaches_a_terminal(&self, console: &Term) -> bool {
+        let Self::Lazy { sink, .. } = self;
+        match sink {
+            Sink::Output(path) => {
+                let _ = console; // a real destination is asked, not the console
+                output::reaches_a_terminal(&output::dest_for(path.as_deref()))
+            }
+            #[cfg(test)]
+            Sink::Buffer(_) | Sink::ClosedPipe => console.tty,
+        }
+    }
+
     fn drawn_for(&self, console: &Term) -> Term {
         let Self::Lazy { sink, .. } = self;
         match sink {
@@ -557,7 +572,10 @@ impl Emit {
                 body_excerpt: String::new(),
             }));
         }
-        if self.term.tty { self.text(&format!("{text}\n")) } else { self.screened(text) }
+        // Where the bytes really go decides, not a forced terminal: a pipe or a file always gets
+        // the exact bytes.
+        let terminal = self.term.tty && self.dest.borrow().reaches_a_terminal(&self.term);
+        if terminal { self.text(&format!("{text}\n")) } else { self.screened(text) }
     }
 
     /// [`Emit::render_screened`] for a string.
@@ -1105,6 +1123,21 @@ mod tests {
         let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::tty(80));
         e.credential(token).unwrap();
         assert_eq!(buf.text(), "ab^[]0;x^Gcd\n");
+    }
+
+    /// **Security.** Bug this prevents: `GEA_FORCE_TTY=1 gea auth token | cmd` writing the
+    /// token filtered and with a newline into the pipe, because a credential's form followed
+    /// the forced terminal rather than where the bytes really go. A pipe or a file always gets
+    /// the exact bytes.
+    #[test]
+    fn a_forced_terminal_does_not_change_a_piped_credential() {
+        let printed = crate::output::capture::install();
+        let mut e = Emit::plain(&GlobalOpts::default()).bind(&Term::tty(80));
+        assert!(e.term().tty, "the console is a (forced) terminal");
+        let written = e.credential("ab\tcd");
+        crate::output::capture::release();
+        written.unwrap();
+        assert_eq!(printed.text(), "ab\tcd");
     }
 
     /// Bug this prevents: a server answering with an empty token and gea reporting success
