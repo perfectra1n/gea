@@ -63,7 +63,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
 
     // A terminal is not a destination for this. `--force` is the flag that already means
     // "yes, really write that to my terminal" everywhere else in the tool.
-    if globals.output.is_none() && crate::output::tty::stdout_is_terminal() && !globals.force {
+    if goes_to_a_terminal(globals) && !globals.force {
         return Err(usage(format!(
             "refusing to print a web session to the terminal: it authenticates the whole {} \
              account until {}, and cannot be scoped. Pipe it (`| gh secret set GEA_WEB_SESSION`), \
@@ -83,6 +83,15 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     ));
     // A credential, written exactly: never through the human-view filter.
     Emit::plain(globals).secret().screened(&format!("{}\n", cred.to_export_json()?))
+}
+
+/// Whether the export would land on a terminal: stdout when it is one, or an `--output` that
+/// names one (`/dev/tty`, a `/dev/pts/N`), which is a screen as much as stdout is.
+fn goes_to_a_terminal(globals: &GlobalOpts) -> bool {
+    match &globals.output {
+        None => crate::output::tty::stdout_is_terminal(),
+        Some(path) => crate::output::tty::path_is_terminal(path),
+    }
 }
 
 pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
@@ -148,4 +157,29 @@ fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)>
     }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
     Ok((key, login))
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    /// **Security.** Bug this prevents: `gea auth export --web --output /dev/tty` printing the
+    /// session on the screen, the one place the command refuses to put it, because only stdout
+    /// was checked. An `--output` that is a terminal counts as one; a file does not.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_that_is_a_terminal_counts_as_one() {
+        let ptmx = std::path::PathBuf::from("/dev/ptmx");
+        if !crate::output::tty::path_is_terminal(&ptmx) {
+            return; // no pseudo-terminals here
+        }
+        let to_tty = GlobalOpts { output: Some(ptmx), ..GlobalOpts::default() };
+        assert!(goes_to_a_terminal(&to_tty));
+        let dir = tempfile::tempdir().unwrap();
+        let to_file =
+            GlobalOpts { output: Some(dir.path().join("session.json")), ..GlobalOpts::default() };
+        assert!(!goes_to_a_terminal(&to_file));
+        let null = GlobalOpts { output: Some("/dev/null".into()), ..GlobalOpts::default() };
+        assert!(!goes_to_a_terminal(&null));
+    }
 }
