@@ -180,8 +180,24 @@ async fn execute(
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
     let sent = request(rt, m, &path, body).await;
     let resp = emptied_on_error(rt.term(), globals, sent)?;
-    write_outcome(rt.term(), globals, args, &triad, &resp)?;
+    outcome(rt.term(), globals, args, &triad, &resp)?;
     classify(&resp, &path)
+}
+
+/// [`write_outcome`], with `--output`'s file emptied when writing it fails (a `--jq` or
+/// `--template` that fails on the answer, a full disk), as every error after the request is.
+/// A failure reported after the response was written on purpose leaves what was written.
+fn outcome(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    args: &WebArgs,
+    triad: &crate::cmd::support::machine::Triad,
+    resp: &WebResponse,
+) -> Result<()> {
+    match emptied_on_error(term, globals, write_outcome(term, globals, args, triad, resp))? {
+        Some(after_writing) => Err(after_writing),
+        None => Ok(()),
+    }
 }
 
 /// `result`, with `--output`'s file emptied when it is an error: once the request has been
@@ -359,24 +375,28 @@ fn write_outcome(
     args: &WebArgs,
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
-) -> Result<()> {
+) -> Result<Option<gitea_core::Error>> {
     if args.include || resp.status.is_success() || resp.status.is_redirection() {
         write_response(term, globals, args, triad, resp)
     } else {
-        crate::cmd::support::Emit::plain(globals).bind(term).nothing()
+        crate::cmd::support::Emit::plain(globals).bind(term).nothing().map(|()| None)
     }
 }
 
 /// The response, on `--output`'s file or stdout: as it came under `-i`, through the
 /// `--json`/`--jq`/`--template` pipeline when it is JSON, verbatim otherwise. `term` is the
 /// terminal the command runs on; a file is drawn for as a pipe is.
+///
+/// `Ok(Some(e))` is a failure reported after what there was to write was written (an HTML
+/// answer to `--jq`, whose `-i` headers are still shown): the caller fails with it, leaving the
+/// file as written.
 fn write_response(
     term: &crate::output::Term,
     globals: &GlobalOpts,
     args: &WebArgs,
     triad: &crate::cmd::support::machine::Triad,
     resp: &WebResponse,
-) -> Result<()> {
+) -> Result<Option<gitea_core::Error>> {
     let mut emit = crate::cmd::support::Emit::plain(globals).bind(term);
     let mut out: Vec<u8> = Vec::new();
     if args.include {
@@ -401,30 +421,26 @@ fn write_response(
     if wants_pipeline && !looks_json {
         // `-i` still shows the status and headers it asked for.
         emit.render_text(|w| w.write_all(&out))?;
-        return Err(usage(format!(
+        return Ok(Some(usage(format!(
             "the request was sent ({}), but this route answered HTML, which --json, --jq and \
              --template cannot filter. Drop them, or use -i to see the response as it came.",
             resp.status
-        )));
+        ))));
     }
 
     if looks_json {
-        let value: serde_json::Value = emptied_on_error(
-            term,
-            globals,
-            serde_json::from_slice(&resp.body)
-                .map_err(|e| usage(format!("the response is not valid JSON: {e}"))),
-        )?;
+        let value: serde_json::Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
         triad.render(value, emit.term(), &mut out)?;
         // What `--json`, `--jq` or `--template` made is a document, written exactly as every
         // command writes its machine output; only the bare response is a view to filter.
         if wants_pipeline {
-            return emit.render_screened(|w| w.write_all(&out));
+            return emit.render_screened(|w| w.write_all(&out)).map(|()| None);
         }
     } else {
         out.extend_from_slice(resp.text().as_bytes());
     }
-    emit.render_text(|w| w.write_all(&out))
+    emit.render_text(|w| w.write_all(&out)).map(|()| None)
 }
 
 /// Turn a non-success status into a failure, the way `gea api` does.
@@ -536,7 +552,7 @@ mod tests {
         };
         resp.headers.insert("content-type", "application/json".parse().unwrap());
         let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
-        let written = write_response(&term, &globals, &args(&["o/r/projects"]), &triad, &resp);
+        let written = outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp);
         assert!(written.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
@@ -560,6 +576,31 @@ mod tests {
         assert!(emptied_on_error::<()>(&term, &globals, Err(usage("refused"))).is_err());
         crate::session::begin(&GlobalOpts::default());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
+    }
+
+    /// Bug this prevents: a `--jq` that fails on the answer (`.a.b` where `.a` is a number)
+    /// leaving an earlier run's response in `--output`'s file. Writing the outcome is under the
+    /// same rule as the request: an error empties the file.
+    #[test]
+    fn a_filter_that_fails_on_the_answer_empties_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let globals = GlobalOpts {
+            output: Some(path.clone()),
+            jq: Some(".a.b".to_owned()),
+            ..GlobalOpts::default()
+        };
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(br#"{"a":1}"#),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let term = crate::output::Term::piped();
+        assert!(outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     fn args(target: &[&str]) -> WebArgs {
