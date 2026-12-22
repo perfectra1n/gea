@@ -1116,6 +1116,27 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `milestone close 1.0` (id 7), deleted meanwhile, reading the due date
+    /// of the milestone *titled* `7`, to which Gitea's id route falls back, and writing it onto
+    /// whatever answered the `PATCH`. The answer to the read must be milestone 7.
+    #[tokio::test]
+    async fn a_due_date_read_by_id_must_be_that_milestones() {
+        let fake = Arc::new(with_milestones().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/milestones/7",
+            Canned::json(200, r#"{"id":12,"title":"7","due_on":"2027-03-01T23:59:59Z"}"#),
+        ));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx =
+            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        let e = set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("1.0"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "PATCH"), "nothing is patched");
+    }
+
     #[tokio::test]
     async fn an_unknown_title_lists_the_titles_that_exist() {
         let fake = Arc::new(with_milestones());

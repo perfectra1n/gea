@@ -741,6 +741,21 @@ pub async fn due_on_as_written(cx: &Cx, existing: &Milestone) -> Result<Option<S
     }
     let read: serde_json::Value =
         cx.api.client().json(Request::get(milestone_path(cx, existing)?)).await?;
+    // The route falls back from an id to a title: milestone 7 gone, it answers with the one
+    // titled `7`, whose due date is not this one's.
+    if read.get("id").and_then(serde_json::Value::as_i64) != Some(existing.id.get()) {
+        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+            resource: Some(format!(
+                "milestone {}",
+                crate::output::table::defang_quoted_prose(&existing.title)
+            )),
+            state: Some("gone".to_owned()),
+            server_message: format!(
+                "milestone {} is no longer there; its id answered with another milestone",
+                existing.id
+            ),
+        }));
+    }
     Ok(read.get("due_on").and_then(serde_json::Value::as_str).map(str::to_owned))
 }
 
