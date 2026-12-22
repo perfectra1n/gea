@@ -510,8 +510,20 @@ pub mod capture {
 /// shell redirect does (`gea issue list --output p & cat p`), and the descriptor that open
 /// gives must still be a FIFO. Only a credential's FIFO fails at once when nobody reads it.
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
+    create_file_settled(path, blocking)
+}
+
+/// [`create_file`], with the step that makes the descriptor wait again a parameter: the seam a
+/// test fails it through. A failure there removes a file the open made.
+fn create_file_settled(
+    path: &Path,
+    block: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<std::fs::File> {
     let mut options = opening();
     options.write(true).create(true).truncate(true);
+    // Only to know what to remove if the open's last step fails: the open itself decides the
+    // rest from its descriptor.
+    let existed = std::fs::symlink_metadata(path).is_ok();
     let file = match without_waiting(&mut options).open(path) {
         Ok(file) => file,
         Err(e) if nobody_reads(&e, path) => {
@@ -528,7 +540,8 @@ fn create_file(path: &Path) -> io::Result<std::fs::File> {
         }
         Err(e) => return Err(e),
     };
-    blocking(&file)?;
+    let made = (!existed).then(|| path.to_path_buf());
+    let (file, _) = settled((file, made), block)?;
     crate::session::note_opened(path);
     Ok(file)
 }
@@ -1504,6 +1517,22 @@ mod tests {
         std::fs::File::open(&fifo).unwrap().read_to_string(&mut got).unwrap();
         writer.join().unwrap().unwrap();
         assert_eq!(got, "listed\n");
+    }
+
+    /// Bug this prevents: plain output's `--output` file left behind, empty, when making its
+    /// descriptor wait again failed after the open created it. A file the open made is removed;
+    /// one that was there is left.
+    #[test]
+    fn a_failed_plain_open_removes_the_file_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = |_: &std::fs::File| -> io::Result<()> { Err(io::Error::other("fcntl")) };
+        let fresh = dir.path().join("fresh");
+        assert!(create_file_settled(&fresh, failing).is_err());
+        assert!(!fresh.exists());
+        let had = dir.path().join("had");
+        std::fs::write(&had, "x").unwrap();
+        assert!(create_file_settled(&had, failing).is_err());
+        assert!(had.exists());
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
