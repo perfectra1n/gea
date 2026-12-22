@@ -160,8 +160,8 @@ pub fn parse_link(value: &str) -> Links {
 /// Collect the `Link` header(s) from a response.
 ///
 /// Multiple `Link` headers are legal and equivalent to one comma-joined header, so all values
-/// are parsed. Absent entirely → `Links::default()` with `present: false`, which is what
-/// rule (c) keys off.
+/// are parsed. Absent entirely → `Links::default()` with `present: false`: no rule (a), and
+/// the walk goes by the total or an empty page.
 pub fn links(headers: &HeaderMap) -> Links {
     let joined: Vec<&str> =
         headers.get_all("link").iter().filter_map(|v| v.to_str().ok()).collect();
@@ -222,7 +222,8 @@ impl fmt::Display for StopReason {
             StopReason::LinkExhausted => "the Link header offered no next page",
             StopReason::EmptyPage => "the page was empty",
             StopReason::ShortPageWithoutLink => {
-                "no Link header or total, and the page was shorter than the honoured page size"
+                "no Link header or total, and a short page (no longer produced: an empty page ends \
+                 such a walk)"
             }
             StopReason::TotalReached => "x-total-count was reached",
             StopReason::UserLimit => "the requested limit was reached",
@@ -300,21 +301,11 @@ pub struct Paginator {
     /// and an intent counter left at 1 would re-request a page already yielded. Duplicated items
     /// with a successful exit code is the same class of bug as losing them.
     pub pages_seen: u32,
-    /// The per-page `limit` sent with every page ([`effective_limit`]), when one was. Recorded
-    /// for `--debug`; a short page never ends the walk, whatever size was sent.
-    pub page_size: Option<usize>,
 }
 
 impl Paginator {
     pub fn new(user_limit: Option<usize>) -> Self {
         Self { user_limit, ..Self::default() }
-    }
-
-    /// The per-page `limit` this walk sends, when it sends one. See [`Paginator::page_size`].
-    #[must_use]
-    pub fn with_page_size(mut self, page_size: Option<usize>) -> Self {
-        self.page_size = page_size;
-        self
     }
 
     /// How many items of a freshly-fetched page to keep, honouring `--limit`.
@@ -388,8 +379,8 @@ impl Paginator {
 /// The per-page `limit` query parameter to send.
 ///
 /// When `/settings/api` answered, clamp the request to what the instance will actually honour;
-/// asking for more than `max_response_items` achieves nothing except manufacturing the
-/// short-page ambiguity that rule (c) exists to survive.
+/// asking for more than `max_response_items` achieves nothing except clamped pages, which cost
+/// no data (a short page never ends a walk) but say nothing either.
 ///
 /// When it did **not** answer, send nothing and let the server pick. Guessing a limit we cannot
 /// validate is how you get a value the instance clamps — the exact situation we were trying to
@@ -513,7 +504,7 @@ mod tests {
     /// short page the last (an endpoint that filters a page after cutting it returns one before
     /// the end), so only an empty page ends the walk: one request more, and nothing lost.
     fn rule_c_a_short_page_is_confirmed_by_an_empty_one() {
-        let mut p = Paginator::new(None).with_page_size(Some(50));
+        let mut p = Paginator::new(None);
         assert_eq!(p.advance(&info(50, None, None)).unwrap(), Next::Page(2));
         assert_eq!(p.advance(&info(50, None, None)).unwrap(), Next::Page(3));
         assert_eq!(p.advance(&info(17, None, None)).unwrap(), Next::Page(4));
@@ -527,7 +518,7 @@ mod tests {
     /// evidence, and only an empty page overrules it.
     #[test]
     fn rule_c_never_overrules_a_total_still_unreached() {
-        let mut p = Paginator::new(None).with_page_size(Some(50));
+        let mut p = Paginator::new(None);
         assert_eq!(p.advance(&info(50, None, Some(120))).unwrap(), Next::Page(2));
         assert_eq!(p.advance(&info(40, None, Some(120))).unwrap(), Next::Page(3));
         assert_eq!(
@@ -537,13 +528,12 @@ mod tests {
         assert_eq!(p.cumulative, 120);
     }
 
-    /// Bug this prevents: a short page taken as the last when the server never honoured the
-    /// page size asked for. A first page shorter than the `limit` sent says the server pages
-    /// some other way (it ignores `limit`, or filters each page after cutting it), so a later
-    /// short page proves nothing; only an empty page ends that walk.
+    /// Bug this prevents: a short page taken as the last when the server pages some other way
+    /// than the size asked for (it ignores `limit`, or filters each page after cutting it): a
+    /// short page proves nothing, and only an empty page ends the walk.
     #[test]
-    fn rule_c_needs_the_page_size_to_have_been_honoured() {
-        let mut p = Paginator::new(None).with_page_size(Some(50));
+    fn rule_c_only_an_empty_page_ends_a_walk_with_short_pages() {
+        let mut p = Paginator::new(None);
         for (n, returned) in [45, 50, 44, 50, 10].into_iter().enumerate() {
             let page = u32::try_from(n).unwrap() + 2;
             assert_eq!(p.advance(&info(returned, None, None)).unwrap(), Next::Page(page));
@@ -551,7 +541,7 @@ mod tests {
         assert_eq!(p.advance(&info(0, None, None)).unwrap(), Next::Stop(StopReason::EmptyPage));
         assert_eq!(p.cumulative, 199);
 
-        // With no page size sent, the server chose one, and nothing says it is the first page's.
+        // Whatever page size the server chose.
         let mut p = Paginator::new(None);
         assert_eq!(p.advance(&info(30, None, None)).unwrap(), Next::Page(2));
         assert_eq!(p.advance(&info(20, None, None)).unwrap(), Next::Page(3));
@@ -649,7 +639,7 @@ mod tests {
     /// number `MAX_PAGES` terminates normally instead of being reported as a runaway.
     #[test]
     fn rule_f_does_not_fire_when_another_rule_would_have_stopped_us_anyway() {
-        let mut p = Paginator::new(None).with_page_size(Some(50));
+        let mut p = Paginator::new(None);
         for _ in 1..MAX_PAGES {
             p.advance(&info(50, None, None)).unwrap();
         }
@@ -685,7 +675,7 @@ mod tests {
     }
 
     /// When `/settings/api` is unavailable we send no `limit` at all. Guessing one we cannot
-    /// validate re-creates the clamped-page ambiguity rule (c) exists to survive.
+    /// validate only invites a value the instance clamps without saying so.
     #[test]
     fn effective_limit_is_unset_when_settings_api_did_not_answer() {
         let unknown = Capabilities::conservative(); // settings_known == false
@@ -762,8 +752,8 @@ mod tests {
         /// list --limit 100` would silently lose everything past item 50, and a cleanup script
         /// built on it would silently stop working.
         ///
-        /// The walk sends the clamped size (`/settings/api` says 50), page 1 shows the server
-        /// honours it, and rule (c) ends the walk only on a page shorter than that.
+        /// A short page never ends the walk: the pages are read until one comes back empty
+        /// (rule b), so the clamp loses nothing.
         #[tokio::test]
         async fn a_server_that_clamps_100_to_50_still_yields_every_item() {
             let t = instance_with_120_issues_and_no_link_header();
@@ -1035,8 +1025,8 @@ mod tests {
         ///
         /// `max_response_items` is 3 rather than 50 only so the test costs 30,000 items instead
         /// of half a million; nothing about the shape depends on the number. The page is full by
-        /// the instance's own declared maximum, which is what makes rule (c) inapplicable — the
-        /// honoured page size is 3 and every later page is also 3.
+        /// the instance's own declared maximum, and no page is ever short or empty, so no rule
+        /// but (f) can end it.
         ///
         /// # How this fails when rule (f) regresses
         ///
@@ -1160,7 +1150,7 @@ mod tests {
         }
 
         /// A single short page with no `Link` header is one page, not the start of an infinite
-        /// walk — rule (c) must not fire on page 1 and rule (d) closes it out.
+        /// walk: rule (d) closes it out when the total says so.
         #[tokio::test]
         async fn a_single_short_page_is_fetched_once() {
             let t = Arc::new(

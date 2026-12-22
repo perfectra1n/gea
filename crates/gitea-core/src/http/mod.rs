@@ -2184,7 +2184,6 @@ impl<T: DeserializeOwned> PageWalk<T> {
                 let caps = self.client.capabilities().await.ok();
                 self.per_page = paginate::effective_limit(self.paging.per_page, caps.as_deref());
                 self.per_page_resolved = true;
-                self.paginator.page_size = self.per_page.and_then(|n| usize::try_from(n).ok());
             }
             if let Some(n) = self.per_page {
                 req.set_query("limit", n);

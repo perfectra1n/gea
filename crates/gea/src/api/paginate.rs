@@ -43,11 +43,7 @@ pub async fn walk(client: &Client, base: &Request, limit: Option<usize>) -> Resu
         paginate::effective_limit(None, caps.as_deref())
     };
 
-    // The page size every request carries: the one sent here, or the `limit` the user wrote
-    // into the path, which every page repeats.
-    let typed = base.query.iter().find(|(k, _)| k == "limit").and_then(|(_, v)| v.parse().ok());
-    let page_size = per_page.and_then(|n| usize::try_from(n).ok()).or(typed);
-    let mut paginator = Paginator::new(limit).with_page_size(page_size);
+    let mut paginator = Paginator::new(limit);
     let mut pages = Vec::new();
     let mut items = 0usize;
     let mut page = 1u32;
