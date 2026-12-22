@@ -521,7 +521,8 @@ mod tests {
             // Up to the last `@`: a password may hold one.
             assert!(!text.contains("ss@forge.test"), "{text}");
         }
-        assert_eq!(mask_addresses("'fix@v2' 'ada:fix@v2'"), "'fix@v2' 'ada:fix@v2'");
+        // `fix@v2` is no address; `ada:fix@v2` may hide one, and over-masking only hides text.
+        assert_eq!(mask_addresses("'fix@v2' 'a:b'"), "'fix@v2' 'a:b'");
         // Masked in the styled rendering too, its colours kept.
         let words: Vec<std::ffi::OsString> = ["gea", "ci", "view", "ada:s3cret@forge.test/o/r"]
             .into_iter()
