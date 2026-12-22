@@ -615,3 +615,62 @@ fn a_url_given_as_a_name_is_masked_wherever_the_request_is_quoted() {
         assert!(!said.contains("s3cret"), "{args:?}: {said}");
     }
 }
+
+/// Bug this prevents: a pasted run URL refused because the checkout it was run in would not
+/// resolve (a remote on a host gea does not know, or on another instance than `--host`), and
+/// a run URL of `x/y` refused in a checkout whose remote was only pinned with `set-default`'s
+/// `base`. The URL names its own repository; only one named outright can contradict it.
+#[test]
+fn a_run_url_needs_no_checkout_that_resolves() {
+    let (dir, (a, a_seen), (b, _)) = two_instances();
+    let a_name = a.trim_start_matches("http://");
+    let run = format!("{a}/x/y/actions/runs/5");
+    let elsewhere = tmp();
+    let github = checkout(elsewhere.path(), "https://github.com/me/proj.git");
+    let other = tmp();
+    let on_b = checkout(other.path(), &format!("{b}/c/d.git"));
+    let based = tmp();
+    let pinned = checkout(based.path(), &format!("{a}/c/d.git"));
+    let ok = std::process::Command::new("git")
+        .args(["config", "remote.origin.gea-resolved", "base"])
+        .current_dir(&pinned)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    for (clone, host) in [(&github, None), (&on_b, Some(a_name)), (&pinned, None)] {
+        a_seen.lock().unwrap().clear();
+        let mut c = cmd(dir.path());
+        c.current_dir(clone).args(["run", "view", &run]);
+        if let Some(h) = host {
+            c.args(["--host", h]);
+        }
+        let out = c.output().expect("runs");
+        let asked = heads(&a_seen);
+        assert!(
+            asked.iter().any(|h| h.contains("/repos/x/y/actions/runs/5")),
+            "{clone:?}: {asked:?}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Bug this prevents: a pull request or run URL written with `https://` acted on through a
+/// host saved over plain http, its token in the clear.
+#[test]
+fn an_https_url_is_never_acted_on_over_plain_http() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "the-token")]);
+    for url in [format!("https://{name}/o/r/pulls/1"), format!("https://{name}/o/r/actions/runs/5")]
+    {
+        let verb = if url.contains("pulls") { "pr" } else { "run" };
+        let out = cmd(dir.path()).args([verb, "view", &url]).output().expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("over plain http"), "{url}: {said}");
+        assert!(heads(&seen).is_empty(), "{url}: {:?}", heads(&seen));
+    }
+}

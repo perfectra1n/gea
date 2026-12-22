@@ -755,18 +755,14 @@ pub fn from_checkout(source: &RepoSource) -> bool {
 }
 
 /// The repository the user named outright for this command (`-R`, the environment, a
-/// `gea repo set-default` choice), or `None` when the command has only the checkout's remotes or
-/// nothing to go on.
-pub fn named_repo<'a>(
-    rt: &'a crate::runtime::Runtime,
+/// `gea repo set-default owner/name` choice), or `None` when the command has only the
+/// checkout's remotes or nothing to go on: see [`gitea_core::context::named_repo`], which
+/// resolves no remote, so a checkout that would not resolve is no name and no failure.
+pub fn named_repo(
+    rt: &crate::runtime::Runtime,
     globals: &crate::global::GlobalOpts,
-) -> Result<Option<&'a gitea_core::context::RepoContext>> {
-    match rt.repo(globals) {
-        Ok(ctx) if ctx.source.is_named() => Ok(Some(ctx)),
-        Ok(_) => Ok(None),
-        Err(e) if matches!(e.kind(), ErrorKind::RepoNotResolved { .. }) => Ok(None),
-        Err(e) => Err(e),
-    }
+) -> Result<Option<(RepoSlug, RepoSource)>> {
+    gitea_core::context::named_repo(globals.repo.as_ref(), rt.git(), &crate::env::PROCESS)
 }
 
 /// The repository a command works in when it was given `typed`, a pull request or run URL
@@ -774,26 +770,31 @@ pub fn named_repo<'a>(
 ///
 /// The URL names its own repository, and wins over the checkout's remotes, whose repository
 /// it is not about. A repository the user named outright ([`named_repo`]) and the URL must
-/// agree, or the command is refused before any request, naming both.
+/// agree, or the command is refused before any request, naming both. A URL written with
+/// `https://` is refused when the command reaches the instance over plain http.
 pub fn repo_for_url(
     rt: &crate::runtime::Runtime,
     globals: &crate::global::GlobalOpts,
     typed: &str,
     slug: &RepoSlug,
 ) -> Result<gitea_core::context::RepoContext> {
-    match named_repo(rt, globals)? {
-        Some(here) if here.slug.same_repo(slug) => Ok(here.clone()),
-        Some(here) => Err(super::usage(format!(
-            "{typed} is about {slug}, but {} names {}; they must agree, so drop one of them",
-            here.source, here.slug
-        ))),
-        None => Ok(gitea_core::context::RepoContext {
-            host: rt.host().clone(),
-            login: rt.login().map(str::to_owned),
-            slug: slug.clone(),
-            source: RepoSource::Url,
-        }),
-    }
+    gitea_core::types::refuse_plain_http(typed, typed, rt.client().web_base())?;
+    let source = match named_repo(rt, globals)? {
+        Some((named, source)) if !named.same_repo(slug) => {
+            return Err(super::usage(format!(
+                "{typed} is about {slug}, but {source} names {named}; they must agree, so drop \
+                 one of them"
+            )));
+        }
+        Some((_, source)) => source,
+        None => RepoSource::Url,
+    };
+    Ok(gitea_core::context::RepoContext {
+        host: rt.host().clone(),
+        login: rt.login().map(str::to_owned),
+        slug: slug.clone(),
+        source,
+    })
 }
 
 /// The commit at the tip of `branch` on the server. A branch that does not exist is
