@@ -162,12 +162,6 @@ fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
     Ok(out)
 }
 
-/// Write the choice for `slug`, using the narrowest form that works.
-///
-/// `base` when a remote's URL already names the repository — self-maintaining, because it keeps
-/// working after `git remote set-url`. The literal `owner/name` only when no remote's URL parses,
-/// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
-/// remotes in score order and would otherwise never reach it.
 /// Records `slug` on `host` for this checkout: as the base repository of the remote whose URL is
 /// it on that host, or else as `host/owner/name`, which names the host outright.
 fn record_on(
@@ -199,6 +193,12 @@ fn record_on(
     Ok(())
 }
 
+/// Write the choice for `slug`, using the narrowest form that works.
+///
+/// `base` when a remote's URL already names the repository — self-maintaining, because it keeps
+/// working after `git remote set-url`. The literal `owner/name` only when no remote's URL parses,
+/// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
+/// remotes in score order and would otherwise never reach it.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
     let git = rt.git();
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
