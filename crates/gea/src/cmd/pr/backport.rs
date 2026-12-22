@@ -1215,10 +1215,29 @@ fn ready_to_push(
     if let Some((dir, tree)) = tree {
         // The pick is the worktree's: one still stopped there is the user's to finish first.
         if tree.cherry_pick_in_progress()? {
-            return Err(usage(format!(
+            return Err(usage(defang_line(&format!(
                 "the cherry-pick in {dir} is not finished; resolve the conflicts there, `git add` \
                  them and run `git cherry-pick --continue`, then run this again"
-            )));
+            ))));
+        }
+        // Nor is anything else stopped there: a rebase or a merge leaves the branch half made.
+        if let Some(op) = tree.operation_in_progress()? {
+            return Err(usage(defang_line(&format!(
+                "{dir} is in the middle of {}, so {branch} may be half made; finish it or give \
+                 it up there first ({}), then run this again",
+                op.noun(),
+                op.way_out()
+            ))));
+        }
+        // The resolved pick is on the branch only while the worktree is on it.
+        let on = tree.current_branch()?;
+        if on.as_deref() != Some(branch) {
+            let at = on.map_or_else(|| "a detached HEAD".to_owned(), |b| format!("on {b}"));
+            return Err(usage(defang_line(&format!(
+                "the worktree {dir} is {at}, not {branch}, so what was resolved there may not be \
+                 on {branch}; check it out there (`{}`) and run this again",
+                support::git_hint(&["checkout", branch])
+            ))));
         }
         return has_commits();
     }
@@ -1963,6 +1982,26 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `--continue` pushing the backport branch while its worktree was on
+    /// another branch or a detached HEAD (where the resolved pick may be), or in the middle of a
+    /// rebase or merge, publishing half of it. Each is refused, saying what to do there first.
+    #[test]
+    fn continue_refuses_a_worktree_not_on_the_backport_or_mid_operation() {
+        let git = FakeGit::repo().with_response(out("picked"));
+        for (tree, said) in
+            [(FakeGit::repo(), "detached HEAD"), (FakeGit::repo().with_branch("other"), "on other")]
+        {
+            let e = ready_to_push(&git, "backport-42-release-1", "onto", Some(("/wt", &tree)))
+                .expect_err(said);
+            assert!(e.to_string().contains(said), "{e}");
+            assert!(e.to_string().contains("backport-42-release-1"), "{e}");
+        }
+        let on_it = FakeGit::repo().with_branch("backport-42-release-1");
+        assert!(
+            ready_to_push(&git, "backport-42-release-1", "onto", Some(("/wt", &on_it))).unwrap()
+        );
+    }
+
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
     fn pick(job: &Job<'_>, git: &FakeGit, keep: bool) -> Result<Outcome> {
         match job.start()? {
@@ -2470,8 +2509,8 @@ mod tests {
         );
         let picked = FakeGit::repo().with_config(&key, "picked").with_response(out("c1"));
         assert!(ready_to_push(&picked, "b", "onto", None).unwrap());
-        // The worktree is there, and the user finished its pick.
-        let tree = FakeGit::repo();
+        // The worktree is there, on the branch, and the user finished its pick.
+        let tree = FakeGit::repo().with_branch("b");
         let picking = picking.with_response(out("c1"));
         assert!(ready_to_push(&picking, "b", "onto", Some(("/w/b", &tree))).unwrap());
         // A check only: nothing is recorded until the push is under way, so a declined prompt,
@@ -2494,7 +2533,7 @@ mod tests {
     fn an_empty_pick_is_never_recorded_picked() {
         let key = format!("branch.b.{KEY_STATE}");
         let picking = FakeGit::repo().with_config(&key, "picking").with_response(out(""));
-        let tree = FakeGit::repo();
+        let tree = FakeGit::repo().with_branch("b");
         assert!(!ready_to_push(&picking, "b", "onto", Some(("/w/b", &tree))).unwrap());
         assert!(
             !picking.command_lines().iter().any(|l| l.starts_with("config --local")),
