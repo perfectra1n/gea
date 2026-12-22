@@ -59,8 +59,10 @@ fn run_with(
     if args.operation != "get" {
         return Ok(());
     }
+    let Ok(mut setup) = Setup::load() else { return Ok(()) };
     let mut say = |line: String| crate::cmd::support::warn(&line);
-    let Some((login, token)) = lookup(globals, &request, Mode::Answer, &mut say) else {
+    let Some((login, Some(token))) = lookup(globals, &mut setup, &request, Mode::Answer, &mut say)
+    else {
         return Ok(());
     };
     // A signing login has no secret for git, which asks over HTTPS; git moves on to its next
@@ -156,8 +158,15 @@ enum Mode {
 /// very lookup it answers with ([`Mode::Dry`]), and what it would say on the way: for
 /// `auth setup-git`, which must not configure the helper for an instance it would answer with
 /// nothing, so the two cannot drift.
+///
+/// Asked of `setup`, the one the caller already loaded, so `hosts.toml`'s load warnings are said
+/// once. Only what no store can change refuses: no login and no environment token bound to the
+/// instance, a login that signs with an SSH key, a login with no token in a store that was read.
+/// A store out of reach now (a keyring with no session behind it) is no refusal: the helper runs
+/// later, in a session that may have it.
 pub(crate) fn would_answer(
     globals: &GlobalOpts,
+    setup: &mut Setup,
     protocol: &str,
     host: &str,
     path: &str,
@@ -173,20 +182,32 @@ pub(crate) fn would_answer(
         ("path".to_owned(), path.to_owned()),
     ];
     let mut said = Vec::new();
-    let found = lookup(globals, &request, Mode::Dry, &mut |line| said.push(line));
-    let answers = found.is_some_and(|(_, credential)| credential.secret().is_some());
+    let found = lookup(globals, setup, &request, Mode::Dry, &mut |line| said.push(line));
+    let answers = match found {
+        // Kept in a store out of reach for now: the helper may well reach it.
+        Some((_, None)) => true,
+        Some((_, Some(credential))) if credential.secret().is_some() => true,
+        Some((login, Some(_))) => {
+            said.push(format!("{login} signs requests with an SSH key, and has no token for git"));
+            false
+        }
+        None => false,
+    };
     (answers, said)
 }
 
+///
+/// `None` is no answer; a credential of `None` (only in [`Mode::Dry`]) is a login whose token
+/// may sit in a store out of reach for now.
 fn lookup(
     globals: &GlobalOpts,
+    setup: &mut Setup,
     request: &Request,
     mode: Mode,
     say: &mut dyn FnMut(String),
-) -> Option<(String, common::Credential)> {
+) -> Option<(String, Option<common::Credential>)> {
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
-    let mut setup = Setup::load().ok()?;
     let env = common::env();
     // The instance the environment names, with a token there for it (a Gitea Actions job's
     // `GITEA_SERVER_URL` and `GITEA_TOKEN`), is a candidate like a saved one, as it is for every
@@ -231,9 +252,14 @@ fn lookup(
                 return None;
             }
             let token = EnvStore::bound_only(env).get(&key, "", Slot::Api, &setup.hosts);
-            return Some((ENV_USERNAME.to_owned(), common::Credential::new(token.ok()??)));
+            return Some((ENV_USERNAME.to_owned(), Some(common::Credential::new(token.ok()??))));
         }
-        Err(_) => return None,
+        Err(e) => {
+            if mode == Mode::Dry {
+                say(gitea_core::error::render::headline(e.kind()));
+            }
+            return None;
+        }
     };
     // A saved login whose stores hold nothing falls back to the environment, as every command
     // does, but only to a token the environment issued for this instance.
@@ -241,15 +267,26 @@ fn lookup(
     let token = creds.token(&mut setup.hosts, &key, &login);
     // An environment token held back is said (one line, as git shows it); an unreachable
     // keyring is the normal state of a CI runner and is not.
+    let mut out_of_reach = false;
     for kind in creds.take_warnings() {
-        if !matches!(kind, ErrorKind::KeyringUnavailable { .. }) {
+        if matches!(kind, ErrorKind::KeyringUnavailable { .. }) {
+            out_of_reach = true;
+        } else {
             say(one_line(&kind));
         }
     }
-    let token = token.ok()??;
+    let token = match token {
+        Ok(Some(token)) => token,
+        Ok(None) | Err(_) if mode == Mode::Dry && out_of_reach => return Some((login, None)),
+        Ok(None) if mode == Mode::Dry => {
+            say(format!("{login} has no token stored for {key}"));
+            return None;
+        }
+        _ => return None,
+    };
     let credential = common::Credential::new(token);
     if mode == Mode::Dry {
-        return Some((login, credential));
+        return Some((login, Some(credential)));
     }
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
@@ -305,7 +342,7 @@ fn lookup(
     // fetch, and rewriting the file under a `git` process's feet buys nothing. A refresh is the
     // exception and saves itself, because a rotated refresh token that is not recorded is a
     // session that cannot be renewed again.
-    Some((login, credential))
+    Some((login, Some(credential)))
 }
 
 /// Whether the helper answers git for `key`, which has no saved login of its own, with the

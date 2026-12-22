@@ -587,6 +587,100 @@ fn no_input_has_ssh_ask_an_askpass_that_answers_no() {
     }
 }
 
+/// Bug this prevents: setup-git refusing a host because its keyring could not be reached at that
+/// moment. The helper runs later, in a session that may have it, so an unreachable store is no
+/// reason to refuse; only what no store can change is.
+#[test]
+fn setup_git_does_not_refuse_for_a_keyring_out_of_reach() {
+    let dir = tmp();
+    saved_active_host(
+        dir.path(),
+        "http://127.0.0.1:9",
+        "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n",
+    );
+    cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "keyring")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git", "--host", "http://127.0.0.1:9"])
+        .assert()
+        .success();
+}
+
+/// Bug this prevents: `setup-git --all` with every host skipped blaming one reason when hosts
+/// were skipped for two: an SSH-key login, and no token the helper would give git.
+#[test]
+fn setup_git_all_names_every_reason_it_skipped_a_host() {
+    let dir = tmp();
+    let hosts = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\nactive_login = \"signer\"\n\n\
+                 [[hosts.logins]]\nuser = \"signer\"\nkind = \"ssh-signature\"\n\
+                 token = '{\"v\":1,\"kind\":\"ssh-signature\",\"key\":\"agent\",\"key_id\":\"SHA256:abc\"}'\n\n\
+                 [[hosts]]\nname = \"127.0.0.1:10\"\nurl = \"http://127.0.0.1:10\"\nactive_login = \"me\"\n\n\
+                 [[hosts.logins]]\nuser = \"me\"\n";
+    let path = dir.path().join("hosts.toml");
+    std::fs::write(&path, hosts).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = cmd(dir.path())
+        .env("GEA_CREDENTIAL_STORE", "file")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git", "--all"])
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let error = stderr.lines().find(|l| l.starts_with("error:")).unwrap_or_default();
+    assert!(error.contains("SSH key") && error.contains("no token"), "{stderr}");
+}
+
+/// Bug this prevents: setup-git saying `hosts.toml`'s load warnings twice, once for itself and
+/// once for the helper's lookup it asks, which loaded the files again.
+#[test]
+fn setup_git_says_a_load_warning_once() {
+    let dir = tmp();
+    let path = dir.path().join("hosts.toml");
+    std::fs::write(
+        &path,
+        "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\ninsecure = \"yes\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = cmd(dir.path())
+        .env("GEA_TOKEN", "t")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git", "--host", "127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("the insecure setting for").count(), 1, "{stderr}");
+}
+
+/// Bug this prevents: `gea auth logout --host H` resolving its host apart from every other
+/// command, so a token held back from an unsaved host went unsaid.
+#[test]
+fn auth_logout_resolves_its_host_as_every_command_does() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GITEA_TOKEN", "t")
+        .args(["auth", "logout", "--host", "unsaved.example"])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("$GITEA_TOKEN is for https://ci.example"), "{stderr}");
+}
+
 /// The askpass a git that may not prompt is given is `false`: a program that answers no, found
 /// on PATH as git and ssh look one up, or, where there is none, one that cannot be run, which
 /// both read as no answer too. Never gea itself, which a hook or the credential helper, run with

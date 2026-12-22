@@ -162,22 +162,39 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let mut keys = Vec::new();
         let mut skipped = 0usize;
         let mut unanswered = 0usize;
-        for h in setup.hosts.hosts().iter().filter(|h| !h.logins.is_empty()) {
-            if active_login_signs(h) {
+        let with_logins: Vec<(HostKey, bool)> = setup
+            .hosts
+            .hosts()
+            .iter()
+            .filter(|h| !h.logins.is_empty())
+            .map(|h| (h.name.clone(), active_login_signs(h)))
+            .collect();
+        for (name, signs) in &with_logins {
+            if *signs {
                 skipped += 1;
                 support::warn(&format!(
                     "note: skipping {}: its active login signs requests with an SSH key, and git \
                      over HTTPS needs a token",
-                    h.name
+                    name
                 ));
-            } else if let Err(why) = refuse_unless_answered(globals, &setup, &h.name) {
+            } else if let Err(why) = refuse_unless_answered(globals, &mut setup, name) {
                 unanswered += 1;
-                support::warn(&format!("note: skipping {}: {why}", h.name));
+                support::warn(&format!("note: skipping {}: {why}", name));
             } else {
-                keys.push(h.name.clone());
+                keys.push(name.clone());
             }
         }
         match (keys.is_empty(), skipped) {
+            // Skipped for both reasons: say both, so neither is fixed only to meet the other.
+            (true, signed) if unanswered > 0 && signed > 0 => {
+                return Err(support::usage(format!(
+                    "nothing was configured: {signed} host(s) have an active login that signs \
+                     requests with an SSH key, and git over HTTPS needs a token; the git \
+                     credential helper would give git no token for the other {unanswered} (see \
+                     the notes above). Use SSH remotes (gea config set git_protocol ssh), or {}",
+                    common::token_instead(None)
+                )));
+            }
             (true, _) if unanswered > 0 => {
                 return Err(support::usage(
                     "the git credential helper would give git no token for any host gea has a \
@@ -212,7 +229,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 common::token_instead(Some(key.as_str()))
             )));
         }
-        refuse_unless_answered(globals, &setup, &key)?;
+        refuse_unless_answered(globals, &mut setup, &key)?;
         vec![key]
     };
 
@@ -275,13 +292,20 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// asking the helper's own lookup ([`super::git_credential::would_answer`]), so the two cannot
 /// drift: an instance known only from the environment whose token is not bound to it, or a saved
 /// login with no token stored, or only an environment token issued for another instance.
-fn refuse_unless_answered(globals: &GlobalOpts, setup: &Setup, key: &HostKey) -> Result<()> {
+fn refuse_unless_answered(globals: &GlobalOpts, setup: &mut Setup, key: &HostKey) -> Result<()> {
     let Some(entry) = setup.hosts.get(key) else { return Ok(()) };
     let Some((scheme, _)) = entry.url.split_once("://") else { return Ok(()) };
+    let scheme = scheme.to_owned();
+    let host = entry.host_flag().unwrap_or_else(|| key.to_string());
     // Asked as git asks for this instance: its scheme, its host as read, and its subpath.
     let read = key.as_read();
-    let (answers, said) =
-        super::git_credential::would_answer(globals, scheme, read.authority(), read.subpath());
+    let (answers, said) = super::git_credential::would_answer(
+        globals,
+        setup,
+        &scheme,
+        read.authority(),
+        read.subpath(),
+    );
     if answers {
         return Ok(());
     }
@@ -291,7 +315,6 @@ fn refuse_unless_answered(globals: &GlobalOpts, setup: &Setup, key: &HostKey) ->
         .collect::<Vec<_>>()
         .join("; ");
     let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
-    let host = entry.host_flag().unwrap_or_else(|| key.to_string());
     let host = gitea_core::dry_run::shell_word(&host);
     Err(support::usage(format!(
         "the git credential helper would give git no token for {key}{why}. Log in to it \
