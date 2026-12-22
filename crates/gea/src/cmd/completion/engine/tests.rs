@@ -915,3 +915,14 @@ fn a_flag_with_its_value_completes_only_the_flag() {
     assert!(calls.iter().all(|c| !c.path.ends_with("/issues")), "{calls:?}");
     assert!(calls.iter().all(|c| !c.query.contains("--repo")), "{calls:?}");
 }
+
+/// Bug this prevents: fish inserting a candidate that starts with `~` (a branch or a label named
+/// `~wip`) as it is, so the shell read it as a home directory and the command got another word.
+/// fish escapes what it inserts, but not a leading `~`, so such a candidate is not offered to
+/// fish, as bash's and elvish's are not when the shell would read them as something else.
+#[test]
+fn fish_is_not_offered_a_leading_tilde() {
+    assert_eq!(for_shell(Shell::Fish, "~wip"), None);
+    assert_eq!(for_shell(Shell::Fish, "w~ip").as_deref(), Some("w~ip"));
+    assert_eq!(for_shell(Shell::Zsh, "~wip").as_deref(), Some("~wip"));
+}

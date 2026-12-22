@@ -283,11 +283,14 @@ fn aliases() -> Vec<CompletionCandidate> {
 /// inserts the completion text verbatim too, but reads a word in single quotes literally, so
 /// anything it would not read as one plain word — a space, a `,` (an array), a leading `@`
 /// (splatting), a `$`, a quote — is offered single-quoted, a `'` inside doubled. zsh's and
-/// fish's scripts quote what they insert.
+/// fish's scripts quote what they insert, fish all but a leading `~`, which is dropped.
 fn for_shell(shell: Shell, value: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     match shell {
-        Shell::Zsh | Shell::Fish => Some(Cow::Borrowed(value)),
+        // fish escapes what it inserts, but not a leading `~`, which it would then read as a
+        // home directory: such a candidate is not offered.
+        Shell::Fish => (!value.starts_with('~')).then_some(Cow::Borrowed(value)),
+        Shell::Zsh => Some(Cow::Borrowed(value)),
         Shell::Bash | Shell::Elvish => (!splits_or_expands(value)).then_some(Cow::Borrowed(value)),
         Shell::PowerShell => Some(powershell_word(value)),
     }
