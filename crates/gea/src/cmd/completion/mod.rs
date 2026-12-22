@@ -199,23 +199,33 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     $results = @()
     try {
         $words = [System.Collections.Generic.List[string]]::new()
+        $index = -1
         foreach ($element in $commandAst.CommandElements) {
             $extent = $element.Extent
             if ($extent.StartOffset -gt $cursorPosition) { break }
-            if ($extent.EndOffset -gt $cursorPosition) {
-                # The word under the cursor, cut at it, as typed.
+            if ($extent.EndOffset -ge $cursorPosition) {
+                # The word under the cursor, cut at it, as typed, and the last word passed.
+                # Empty, it is not passed at all: gea completes an empty word past the last.
                 $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
                 $text = $text.TrimStart([char[]]@([char]39, [char]34))
-            } elseif ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
-                      $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+                $index = $words.Count
+                if ($text -ne '') { $words.Add($text) }
+                break
+            }
+            if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+                $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
                 $text = $element.Value
             } else {
                 $text = $extent.Text
             }
+            # PowerShell 5.1 (and 7 with Legacy argument passing) drops an empty argument to a
+            # native command, which would move every later word, the cursor's included. A space
+            # stands in for it: still a word, still empty of anything to complete from.
+            if ($text -eq '') { $text = ' ' }
             $words.Add($text)
         }
-        $index = $words.Count - 1
-        if ($wordToComplete -eq '') { $index = $words.Count }
+        # The cursor past every word (after a space): an empty word, after the last.
+        if ($index -lt 0) { $index = $words.Count }
         $env:GEA_COMPLETE = 'powershell'
         $env:_CLAP_COMPLETE_INDEX = [string]$index
         $results = & gea -- @words
