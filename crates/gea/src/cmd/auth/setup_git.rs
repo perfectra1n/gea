@@ -152,6 +152,19 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if args.all && globals.host.is_some() {
         return Err(support::usage("--all configures every host; drop --host"));
     }
+    // The helper git runs answers for the host's active login and is never given `--login`, so
+    // judging it with one would judge a different helper from the one git asks.
+    if let Some(login) = &globals.login {
+        return Err(support::usage(format!(
+            "--login does not apply: the git credential helper answers git with the host's active \
+             login. To have it use {login}, make that login active first: {}",
+            gitea_core::error::render::command(
+                &format!("auth switch --login {}", gitea_core::dry_run::shell_word(login)),
+                globals.host.as_deref(),
+                None
+            )
+        )));
+    }
     let mut setup = Setup::load()?;
     let scope =
         if args.local { ConfigScope::Local(local_checkout()?) } else { ConfigScope::Global };
@@ -161,19 +174,46 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     let keys: Vec<HostKey> = if args.all {
         let mut keys = Vec::new();
         let mut skipped = 0usize;
-        for h in setup.hosts.hosts().iter().filter(|h| !h.logins.is_empty()) {
-            if active_login_signs(h) {
+        let mut unanswered = 0usize;
+        let with_logins: Vec<(HostKey, bool)> = setup
+            .hosts
+            .hosts()
+            .iter()
+            .filter(|h| !h.logins.is_empty())
+            .map(|h| (h.name.clone(), active_login_signs(h)))
+            .collect();
+        for (name, signs) in &with_logins {
+            if *signs {
                 skipped += 1;
                 support::warn(&format!(
                     "note: skipping {}: its active login signs requests with an SSH key, and git \
                      over HTTPS needs a token",
-                    h.name
+                    name
                 ));
+            } else if let Err(why) = refuse_unless_answered(globals, &mut setup, name) {
+                unanswered += 1;
+                support::warn(&format!("note: skipping {}: {why}", name));
             } else {
-                keys.push(h.name.clone());
+                keys.push(name.clone());
             }
         }
         match (keys.is_empty(), skipped) {
+            // Skipped for both reasons: say both, so neither is fixed only to meet the other.
+            (true, signed) if unanswered > 0 && signed > 0 => {
+                return Err(support::usage(format!(
+                    "nothing was configured: {signed} host(s) have an active login that signs \
+                     requests with an SSH key, and git over HTTPS needs a token; the git \
+                     credential helper would give git no token for the other {unanswered} (see \
+                     the notes above). Use SSH remotes (gea config set git_protocol ssh), or {}",
+                    common::token_instead(None)
+                )));
+            }
+            (true, _) if unanswered > 0 => {
+                return Err(support::usage(
+                    "the git credential helper would give git no token for any host gea has a \
+                     login for (see the notes above): nothing was configured",
+                ));
+            }
             (true, 0) => return Err(Error::new(ErrorKind::NoHostConfigured)),
             // Hosts there are, every one skipped: say so, with the ways out, rather than
             // send the user to log in to hosts they are logged in to.
@@ -189,8 +229,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         }
         keys
     } else {
-        let key =
-            crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+        let key = common::resolve_host(globals, &mut setup)?;
         if setup.hosts.get(&key).is_some_and(active_login_signs) {
             return Err(support::usage(format!(
                 "the active login on {key} signs requests with an SSH key, and git over HTTPS \
@@ -203,6 +242,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 common::token_instead(Some(key.as_str()))
             )));
         }
+        refuse_unless_answered(globals, &mut setup, &key)?;
         vec![key]
     };
 
@@ -216,6 +256,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let (steps, left) = stale_only(plan(entry, &helper, mode), |k| read_all(k, &scope));
             let notes: Vec<String> = insecure_note(entry)
                 .into_iter()
+                .chain(env_note(entry))
                 .chain(ca_note(entry))
                 .chain(left.iter().map(|key| left_note(key, entry, &scope)))
                 .collect();
@@ -258,6 +299,58 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         return Ok(());
     }
     out.line(&format!("Helper: {helper}"))
+}
+
+/// Refuse to configure the helper for `key` when the helper would answer git for it with nothing,
+/// asking the helper's own lookup ([`super::git_credential::would_answer`]), so the two cannot
+/// drift: an instance known only from the environment whose token is not bound to it, or a saved
+/// login with no token stored, or only an environment token issued for another instance.
+fn refuse_unless_answered(globals: &GlobalOpts, setup: &mut Setup, key: &HostKey) -> Result<()> {
+    let Some(entry) = setup.hosts.get(key) else { return Ok(()) };
+    let Some((scheme, _)) = entry.url.split_once("://") else { return Ok(()) };
+    let scheme = scheme.to_owned();
+    let host = entry.host_flag().unwrap_or_else(|| key.to_string());
+    // Asked as git asks for this instance: its scheme, its host as read, and its subpath.
+    let read = key.as_read();
+    let (answers, said) = super::git_credential::would_answer(
+        globals,
+        setup,
+        &scheme,
+        read.authority(),
+        read.subpath(),
+    );
+    if answers {
+        return Ok(());
+    }
+    use super::git_credential::Remedy;
+    let why = said
+        .iter()
+        .map(|(line, _)| line.trim_start_matches("warning: ").to_owned())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
+    let host = gitea_core::dry_run::shell_word(&host);
+    // The way out for each reason given: an environment token held back is paired with the host
+    // through GEA_HOST, a missing token is a login; a reason that carries its own command (or has
+    // none) adds nothing. With no reason at all, there is nothing to answer with: log in.
+    let wants = |r: Remedy| said.iter().any(|(_, remedy)| *remedy == r);
+    let mut remedies = Vec::new();
+    if wants(Remedy::LogIn) || said.is_empty() {
+        remedies.push(format!("log in to it (gea auth login --host {host})"));
+    }
+    if wants(Remedy::NameTheInstance) {
+        remedies.push(format!(
+            "name it as the instance the environment token is for (export GEA_HOST={host})"
+        ));
+    }
+    let then = if remedies.is_empty() {
+        String::new()
+    } else {
+        format!(". To configure it, {}, then run this again", remedies.join(", or "))
+    };
+    Err(support::usage(format!(
+        "the git credential helper would give git no token for {key}{why}{then}"
+    )))
 }
 
 /// Whether the login the helper answers with, the host's active one, signs its requests (by its
@@ -360,6 +453,21 @@ fn insecure_note(entry: &HostEntry) -> Option<String> {
                 None
             ),
             host = entry.name
+        )
+    })
+}
+
+/// What to say about an instance known only from the environment (a Gitea Actions job's): the
+/// helper answers git with the environment's token, so only while git runs with it set.
+fn env_note(entry: &HostEntry) -> Option<String> {
+    (entry.origin == gitea_core::config::Origin::Env).then(|| {
+        let var = gitea_core::config::secrets::TOKEN_VARS
+            .iter()
+            .find(|v| common::env().get(v).is_some())
+            .unwrap_or(&"GITEA_TOKEN");
+        format!(
+            "note: {} is not saved; git gets the token in ${var}, and only while it is set",
+            entry.name
         )
     })
 }

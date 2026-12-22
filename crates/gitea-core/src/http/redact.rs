@@ -18,7 +18,7 @@
 //! less:
 //!
 //! 1. **The query.** Everything from the first `?` or `#` is read as `name=value` pairs, split on
-//!    `&`, `#` and any further `?`, and the value of every [`SENSITIVE_QUERY`] name is masked,
+//!    `&`, `#` and any further `?`, and the value of every name [`is_sensitive_query`] holds is masked,
 //!    whatever its case or percent-encoding. A fragment is read the same way, for an implicit
 //!    grant's `#access_token=`. With or without a scheme: `gea api /repos/o/r?token=…` is one.
 //! 2. **The userinfo.** When the value holds an `@`, everything from the start of its authority
@@ -55,38 +55,21 @@ pub const SENSITIVE_HEADERS: &[&str] = &[
     "digest",
 ];
 
-/// Query parameter names whose values must never be printed.
+/// Query parameter names masked although the word rule ([`is_sensitive_name`]) does not mask
+/// them in a body. Every other sensitive query name is masked by that rule, the same one a body
+/// key is masked by, so a credential sent in the query (`gea api --input FILE -f new_password=…`)
+/// is masked exactly when it would be in a body.
 ///
-/// The last four are the OAuth2 flow's. `code` is the non-obvious one and the reason this list
-/// is not just "things called token": an authorization code is single-use, but until it is spent
-/// it is a bearer credential that anyone can exchange for a real token, and `--debug` prints the
-/// URL of the very request that spends it. `client_secret` is here defensively — gea is a public
-/// client and never sends one — because a user pointing `--client-id` at a confidential
-/// application would otherwise put it in a pasted log.
-///
-/// The rest are the names other forges and storage servers take a secret by. They are here, in
-/// the one list, so that an address `gea` refuses for carrying a credential is masked by the same
-/// rule wherever it is printed: a refusal never shows what it refused for.
-pub const SENSITIVE_QUERY: &[&str] = &[
-    "token",
-    "access_token",
-    "private_token",
-    "code",
-    "refresh_token",
-    "client_secret",
-    "code_verifier",
-    "auth_token",
-    "oauth_token",
-    "password",
-    "passwd",
-    "secret",
-    "key",
-    "api_key",
-    "apikey",
-];
+/// `code` is the OAuth2 authorization code: single-use, but until it is spent it is a bearer
+/// credential that anyone can exchange for a real token, and `--debug` prints the URL of the very
+/// request that spends it. `key` is how storage servers and other forges take an API key. Neither
+/// is masked in a body, where `code` is a file's or a snippet's and `key` an SSH or GPG *public*
+/// key.
+pub const SENSITIVE_QUERY_NAMES: &[&str] = &["code", "key"];
 
-/// Words that mark a JSON or form key as holding a secret, matched case-insensitively as
-/// substrings: `password`, `new_password`, `authorization_header`, `client_secret`, …
+/// Words that mark a name, a JSON or form key or a query parameter, as holding a secret, matched
+/// case-insensitively as substrings: `password`, `new_password`, `authorization_header`,
+/// `client_secret`, `access_token`, …
 ///
 /// A bare `key` is deliberately absent: an SSH or GPG *public* key is not a secret, and masking
 /// it would make the preview of `gea user ssh-key add` useless.
@@ -94,8 +77,10 @@ pub const SENSITIVE_QUERY: &[&str] = &[
 /// The list follows Gitea's own form and API field names: the account form's `old_password`,
 /// `password` and `retype`; the two-factor forms' `passcode` and scratch `token`; OAuth's
 /// `client_secret`, `code_verifier` and `refresh_token`; an authentication source's
-/// `bind_password` and `oauth2_secret`; a webhook's `authorization_header`.
-pub const SENSITIVE_BODY_WORDS: &[&str] = &[
+/// `bind_password` and `oauth2_secret`; a webhook's `authorization_header`. Other forges' and
+/// storage servers' query names (`private_token`, `auth_token`, `api_key`, `apikey`, `passwd`)
+/// are covered by the same words.
+pub const SENSITIVE_WORDS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
@@ -114,15 +99,19 @@ pub const SENSITIVE_BODY_WORDS: &[&str] = &[
 ];
 
 /// Words too short to match as substrings (`otp` is in `footprint`), so matched only as a whole
-/// segment of a key split on `_`, `-` and `.`: `otp`, `totp_code`, `X-Gitea-OTP`.
-pub const SENSITIVE_BODY_SEGMENTS: &[&str] = &["otp", "totp"];
+/// segment of a name split on `_`, `-` and `.`: `otp`, `totp_code`, `X-Gitea-OTP`.
+pub const SENSITIVE_SEGMENTS: &[&str] = &["otp", "totp"];
 
-/// Whether a request-body key holds a secret. See [`SENSITIVE_BODY_WORDS`] and
-/// [`SENSITIVE_BODY_SEGMENTS`].
-pub fn is_sensitive_body_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    SENSITIVE_BODY_WORDS.iter().any(|w| key.contains(w))
-        || key.split(['_', '-', '.']).any(|segment| SENSITIVE_BODY_SEGMENTS.contains(&segment))
+/// Whether a name, a request-body key or a query parameter, holds a secret: the one rule for
+/// both. See [`SENSITIVE_WORDS`] and [`SENSITIVE_SEGMENTS`]; a query also masks
+/// [`SENSITIVE_QUERY_NAMES`] ([`is_sensitive_query`]).
+///
+/// It reads the name alone, never the value or the URL around it, so it masks the same whatever
+/// any parser makes of the rest.
+pub fn is_sensitive_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    SENSITIVE_WORDS.iter().any(|w| name.contains(w))
+        || name.split(['_', '-', '.']).any(|segment| SENSITIVE_SEGMENTS.contains(&segment))
 }
 
 /// Where a request body is going: what [`body_value`] needs beyond a key and a value.
@@ -170,7 +159,7 @@ pub fn is_actions_secret_route(url: &str) -> bool {
 
 /// The one rule for a value in a request body, whatever the encoding:
 ///
-/// 1. masked whole when its key looks like a secret (see [`is_sensitive_body_key`]);
+/// 1. masked whole when its key looks like a secret (see [`is_sensitive_name`]);
 /// 2. when its key names a URL (`url`, `target_url`, a webhook's `config.url`, …) and the URL
 ///    points anywhere but the instance the request goes to, its path and query are masked and
 ///    only `scheme://host` is kept. A webhook receiver's URL *is* its credential — Slack's
@@ -184,7 +173,7 @@ pub fn is_actions_secret_route(url: &str) -> bool {
 /// whether `application/x-www-form-urlencoded` or multipart.
 pub fn body_value(cx: BodyContext<'_>, key: &str, value: &str) -> String {
     let key = cx.key(key);
-    if is_sensitive_body_key(key) && !value.is_empty() {
+    if is_sensitive_name(key) && !value.is_empty() {
         return MASK.to_owned();
     }
     if key.to_ascii_lowercase().ends_with("url")
@@ -348,7 +337,7 @@ pub fn json_body(cx: BodyContext<'_>, value: &mut serde_json::Value) {
                     // A non-string under a secret key (a number PIN, a nested credential object)
                     // is a secret too; a boolean or null is a setting, not a secret.
                     Value::Number(_) | Value::Array(_) | Value::Object(_)
-                        if is_sensitive_body_key(key) =>
+                        if is_sensitive_name(key) =>
                     {
                         *item = Value::String(MASK.to_owned());
                     }
@@ -370,8 +359,40 @@ pub fn is_sensitive_header(name: &str) -> bool {
     SENSITIVE_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
+/// The exact names a credential is passed by in a query, for refusing an address that carries
+/// one: Gitea's own (`token`, `access_token`), the OAuth2 flow's, and the names other forges and
+/// storage servers take a secret by. Narrower than the masking on purpose ([`is_sensitive_query`]
+/// masks any name holding a credential word): a refusal stops a command, so it must not fire on
+/// a benign name such as `tokenizer`, while masking a benign value costs nothing.
+pub const CREDENTIAL_QUERY_NAMES: &[&str] = &[
+    "token",
+    "access_token",
+    "private_token",
+    "code",
+    "refresh_token",
+    "client_secret",
+    "code_verifier",
+    "auth_token",
+    "oauth_token",
+    "password",
+    "passwd",
+    "secret",
+    "key",
+    "api_key",
+    "apikey",
+];
+
+/// Whether a query parameter is, by its exact name, a credential: the refusal's rule
+/// ([`CREDENTIAL_QUERY_NAMES`]), compared ASCII-case-insensitively. Masking uses the broader
+/// [`is_sensitive_query`].
+pub fn is_credential_query_name(name: &str) -> bool {
+    CREDENTIAL_QUERY_NAMES.iter().any(|q| q.eq_ignore_ascii_case(name))
+}
+
+/// Whether a query parameter's value is masked: [`is_sensitive_name`], the rule a body key is
+/// masked by, or one of [`SENSITIVE_QUERY_NAMES`].
 pub fn is_sensitive_query(name: &str) -> bool {
-    SENSITIVE_QUERY.iter().any(|q| q.eq_ignore_ascii_case(name))
+    is_sensitive_name(name) || SENSITIVE_QUERY_NAMES.iter().any(|q| q.eq_ignore_ascii_case(name))
 }
 
 /// Redact a header value if the header is sensitive, otherwise pass it through.
@@ -474,16 +495,28 @@ pub fn typed(value: &str) -> String {
     format!("{lead}{}{trail}", url(core))
 }
 
-/// A URL with its credentials left out rather than masked, for a command meant to be pasted:
-/// no userinfo, and no sensitive query parameter. A hint that printed [`MASK`] into a command
-/// would hand the reader one that cannot run.
+/// A URL with every secret left out rather than masked, for a command meant to be pasted: no
+/// userinfo, and no query or fragment pair the masking would mask ([`is_sensitive_query`]). The
+/// rule for every pasteable output but one: a hint, a follow-up command, a completion. A hint
+/// that printed [`MASK`] into a command would hand the reader one that cannot run.
 ///
 /// The userinfo is left out only when [`TypedUrl`](crate::types::TypedUrl) reads the value as
 /// having one, so a command never names another host than the value did: the `@` of
-/// `https://h/o/r/src/branch/a@b` is in a path, and the value keeps its host `h`. Each query pair
-/// with a value [`url()`] masks is left out. A value `TypedUrl` refuses is [`url()`]'s, masks
-/// and all: no reading of it can say which host it names.
-pub fn without_credentials(u: &str) -> String {
+/// `https://h/o/r/src/branch/a@b` is in a path, and the value keeps its host `h`. A value
+/// `TypedUrl` refuses is [`url()`]'s, masks and all: no reading of it can say which host it names.
+pub fn without_sensitive_params(u: &str) -> String {
+    without_params(u, is_sensitive_query)
+}
+
+/// [`without_sensitive_params`], leaving out only the pairs named for a credential
+/// ([`is_credential_query_name`]), the narrow rule an import address is refused by: for printing
+/// an address gea accepted (`CloneUrl`), which then prints whole. Nothing else pasteable uses it.
+pub fn without_credential_params(u: &str) -> String {
+    without_params(u, is_credential_query_name)
+}
+
+/// The two printers above: no userinfo, and no query or fragment pair whose name `drops`.
+fn without_params(u: &str, drops: fn(&str) -> bool) -> String {
     let u = u.trim();
     let Ok(typed) = crate::types::TypedUrl::parse(u) else {
         return url(u).into_owned();
@@ -495,29 +528,52 @@ pub fn without_credentials(u: &str) -> String {
             after = &after[at + 1..];
         }
     }
-    // Only the query rule: what is left of the value has been read, and an `@` in it is no
-    // userinfo.
-    let after = masked(after, secret_query_spans(after));
+    // What is left of the value has been read, and an `@` in it is no userinfo. Its query and
+    // fragment lose the pairs that name a credential, and keep every other pair as typed.
     let mut out = lead.to_owned();
-    let Some((before, query)) = after.split_once('?') else {
-        out.push_str(&after);
+    let Some(cut) = after.find(['?', '#']) else {
+        out.push_str(after);
         return out;
     };
-    out.push_str(before);
-    let (query, fragment) = match query.split_once('#') {
+    out.push_str(&after[..cut]);
+    let rest = &after[cut..];
+    let (query, fragment) = match rest.split_once('#') {
         Some((q, f)) => (q, Some(f)),
-        None => (query, None),
+        None => (rest, None),
     };
-    let kept: Vec<&str> = query.split('&').filter(|p| !p.contains(MASK)).collect();
-    if !kept.is_empty() {
+    let query = without_pairs(query.strip_prefix('?').unwrap_or(query), drops);
+    if !query.is_empty() {
         out.push('?');
-        out.push_str(&kept.join("&"));
+        out.push_str(&query);
     }
-    if let Some(fragment) = fragment {
+    if let Some(fragment) = fragment.map(|f| without_pairs(f, drops)).filter(|f| !f.is_empty()) {
         out.push('#');
-        out.push_str(fragment);
+        out.push_str(&fragment);
     }
     out
+}
+
+/// A query or a fragment without the `name=value` pairs whose name `drops` reads as a secret,
+/// every other piece, a bare word with no `=` included, kept as typed. Pairs are split on `&` and on any further `?`, as the masking splits them; a
+/// dropped pair's value runs to the next `&`, as a server reads it, so `token=Ab12?Cd34` goes
+/// whole.
+fn without_pairs(pairs: &str, drops: fn(&str) -> bool) -> String {
+    let mut kept = Vec::new();
+    for piece in pairs.split('&') {
+        let mut subs = Vec::new();
+        for sub in piece.split('?') {
+            // Only a `name=value` pair carries a value to leave out; a bare word (`#token`,
+            // `?key`) is kept as typed.
+            if sub.split_once('=').is_some_and(|(name, _)| drops(&percent_decoded(name))) {
+                break;
+            }
+            subs.push(sub);
+        }
+        if !subs.is_empty() && !(subs.len() == 1 && subs[0].is_empty()) {
+            kept.push(subs.join("?"));
+        }
+    }
+    kept.join("&")
 }
 
 /// What the masking reads as `value`'s userinfo, `@` excluded: from the start of its authority to
@@ -713,7 +769,44 @@ mod tests {
         ] {
             assert_eq!(url(value), kept, "{value}");
             assert_eq!(typed(value), kept, "{value}");
-            assert!(!without_credentials(value).contains("Qz8Vt4"), "{value}");
+            assert!(!without_sensitive_params(value).contains("Qz8Vt4"), "{value}");
+        }
+    }
+
+    /// Bug this prevents: `gea api -X POST x --input b.json -f new_password=… --dry-run` printing
+    /// the field in clear, because a query name was masked only when it was one of a short exact
+    /// list while the same name in a body was masked by the word rule. One predicate decides both,
+    /// so a name is masked in a query whenever it would be in a body, and the query's own
+    /// OAuth names (`code`, `key`) stay masked.
+    #[test]
+    fn a_query_name_is_masked_whenever_a_body_key_would_be() {
+        for name in [
+            "new_password",
+            "old_password",
+            "retype",
+            "passcode",
+            "otp",
+            "totp_code",
+            "user_token",
+            "bind_password",
+            "oauth2_secret",
+            "recovery_code",
+            "authorization_header",
+            "code",
+            "key",
+            "token",
+            "Access_Token",
+        ] {
+            assert!(is_sensitive_query(name), "{name}");
+            let value = format!("https://h/x?page=1&{name}=Qz8Vt4");
+            assert!(!url(&value).contains("Qz8Vt4"), "{name}: {}", url(&value));
+        }
+        for name in ["page", "limit", "type", "state", "sort", "q", "footprint", "keyword"] {
+            assert!(!is_sensitive_query(name), "{name}");
+        }
+        // Every name the body rule masks, the query rule masks.
+        for word in SENSITIVE_WORDS.iter().chain(SENSITIVE_SEGMENTS) {
+            assert!(is_sensitive_name(word) && is_sensitive_query(word), "{word}");
         }
     }
 
@@ -730,13 +823,66 @@ mod tests {
             ("https://u:P@ssW0rdQ@h/o/r/pulls/1", "https://h/o/r/pulls/1"),
             ("//TOKEN@h:3000/o/r", "//h:3000/o/r"),
             ("u:p@h/o/r?token=Qz8Vt4", "h/o/r"),
-            ("https://h/o/r?a=1?token=Qz8Vt4#f", "https://h/o/r#f"),
+            ("https://h/o/r?a=1?token=Qz8Vt4#f", "https://h/o/r?a=1#f"),
             ("https://h/o/r?next=a@b&token=Qz8Vt4", "https://h/o/r?next=a@b"),
         ] {
-            assert_eq!(without_credentials(value), kept, "{value}");
+            assert_eq!(without_sensitive_params(value), kept, "{value}");
         }
         // Read as no URL at all, a value keeps its masks rather than lose a host.
-        assert_eq!(without_credentials("https://u:S3cr?tZq9@h/o"), "https://<redacted>@h/o");
+        assert_eq!(without_sensitive_params("https://u:S3cr?tZq9@h/o"), "https://<redacted>@h/o");
+    }
+
+    /// Bug this prevents: an accepted address printed short of a parameter that merely sounds like
+    /// a secret (`?tokenizer=`). The pasteable form leaves out exactly the pairs an address is
+    /// refused for carrying ([`is_credential_query_name`]) and prints the rest whole; masking,
+    /// for display, stays broad.
+    #[test]
+    fn leaving_out_credentials_drops_only_credential_parameters() {
+        assert_eq!(
+            without_credential_params("https://h/o/r?tokenizer=x&token=Qz8Vt4&page=2"),
+            "https://h/o/r?tokenizer=x&page=2"
+        );
+        assert_eq!(url("https://h/o/r?tokenizer=x"), "https://h/o/r?tokenizer=<redacted>");
+    }
+
+    /// Bug this prevents: a pasteable command printing a secret under a name that is not an exact
+    /// credential name (`?new_password=`), because every pasteable output shared the narrow rule
+    /// meant for an accepted import address. Two printers, by the rule each applies: an accepted
+    /// address prints whole but for credential names; everything else pasteable leaves out
+    /// every pair the masking would mask.
+    #[test]
+    fn each_pasteable_printer_applies_its_own_rule() {
+        let u = "https://u:p@h/o/r?new_password=Qz8np&tokenizer=t&token=Qz8tk&page=2";
+        assert_eq!(without_sensitive_params(u), "https://h/o/r?page=2");
+        assert_eq!(
+            without_credential_params(u),
+            "https://h/o/r?new_password=Qz8np&tokenizer=t&page=2"
+        );
+        let ci = crate::error::render::ci_command(
+            "status",
+            Some("https://h/o/r/pulls/1?new_password=Qz8np"),
+            None,
+            None,
+        )
+        .to_string();
+        assert!(!ci.contains("Qz8np"), "{ci}");
+    }
+
+    /// Bug this prevents: a query piece or a fragment with no `=` left out because its bare word
+    /// reads as a secret's name (`#token`, `?key`): there is no value to leave out. Only
+    /// `name=value` pairs are dropped.
+    #[test]
+    fn a_piece_with_no_value_is_kept() {
+        assert_eq!(without_sensitive_params("https://h/o/r#token"), "https://h/o/r#token");
+        assert_eq!(
+            without_sensitive_params("https://h/o/r?key&page=2"),
+            "https://h/o/r?key&page=2"
+        );
+        assert_eq!(
+            without_credential_params("https://h/o/r?token#secret"),
+            "https://h/o/r?token#secret"
+        );
+        assert_eq!(without_sensitive_params("https://h/o/r?token=x#key=y"), "https://h/o/r");
     }
 
     /// Every masker, every shape: no fragment of any password survives.
@@ -750,7 +896,7 @@ mod tests {
             // `leaving_out_credentials_never_changes_the_host`). Every other one loses them.
             //
             // The exemption is deliberate, and it is why `https://Ab3q/Cd4w/Ef5z@h` comes back
-            // whole from `without_credentials` alone: the standard reads it as host `ab3q` with
+            // whole from `without_sensitive_params` alone: the standard reads it as host `ab3q` with
             // path `/Cd4w/Ef5z@h`, so stripping a "userinfo" there would aim the command at a
             // different host than the one the command used. It cannot leak in practice: every
             // argument that takes a host refuses an `@` after the authority before any parse, so
@@ -759,7 +905,7 @@ mod tests {
             // `json_body`) still hides it, as this loop checks.
             let bare = crate::types::TypedUrl::parse(value).is_ok_and(|t| !t.has_credentials());
             if !bare {
-                said.push(without_credentials(value));
+                said.push(without_sensitive_params(value));
             }
             if value.contains("://") {
                 said.push(text(value, &[]).into_owned());

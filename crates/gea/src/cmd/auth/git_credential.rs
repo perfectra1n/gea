@@ -27,6 +27,9 @@ use gitea_core::ErrorKind;
 use gitea_core::Result;
 use gitea_core::error::TlsProblem;
 
+use gitea_core::config::Origin;
+use gitea_core::config::secrets::{CredStore, EnvStore, Slot, env_instance};
+
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
 
@@ -56,7 +59,12 @@ fn run_with(
     if args.operation != "get" {
         return Ok(());
     }
-    let Some((login, token)) = lookup(globals, &request) else { return Ok(()) };
+    let Ok(mut setup) = Setup::load() else { return Ok(()) };
+    let mut say = |line: String, _: Remedy| crate::cmd::support::warn(&line);
+    let Some((login, Some(token))) = lookup(globals, &mut setup, &request, Mode::Answer, &mut say)
+    else {
+        return Ok(());
+    };
     // A signing login has no secret for git, which asks over HTTPS; git moves on to its next
     // helper, or prompts. One line on stderr says why, since git shows it to the user.
     let Some(secret) = token.secret() else {
@@ -114,13 +122,95 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
     Ok(out)
 }
 
+/// What would make [`lookup`] answer, for a reason it gives: what `auth setup-git` suggests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Remedy {
+    /// An environment token was held back from this instance: name it for the token
+    /// (`GEA_HOST`).
+    NameTheInstance,
+    /// No token to give: log in to the instance.
+    LogIn,
+    /// The reason carries its own way out, or there is none to suggest.
+    None,
+}
+
+impl Remedy {
+    /// A held-back environment token's warning asks for [`Remedy::NameTheInstance`]; anything else
+    /// for nothing in particular.
+    fn of(kind: &ErrorKind) -> Self {
+        match kind {
+            ErrorKind::Warning {
+                fix: gitea_core::error::WarningFix::NameTheInstance { .. },
+                ..
+            } => Self::NameTheInstance,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Whether [`lookup`] is answering git, or only saying whether it would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// For git: an OAuth session about to lapse is renewed first.
+    Answer,
+    /// For `auth setup-git`, before it configures the helper: whether it would answer, and
+    /// nothing renewed.
+    Dry,
+}
+
+/// Whether the helper would answer git asking over `protocol` for `host` (with `path`), by the
+/// very lookup it answers with ([`Mode::Dry`]), and what it would say on the way: for
+/// `auth setup-git`, which must not configure the helper for an instance it would answer with
+/// nothing, so the two cannot drift.
+///
+/// Asked of `setup`, the one the caller already loaded, so `hosts.toml`'s load warnings are said
+/// once. Only what no store can change refuses: no login and no environment token bound to the
+/// instance, a login that signs with an SSH key, a login with no token in a store that was read.
+/// A store out of reach now (a keyring with no session behind it) is no refusal: the helper runs
+/// later, in a session that may have it.
+pub(crate) fn would_answer(
+    globals: &GlobalOpts,
+    setup: &mut Setup,
+    protocol: &str,
+    host: &str,
+    path: &str,
+) -> (bool, Vec<(String, Remedy)>) {
+    // This crate's tests run commands against a seam with no credential store behind it.
+    #[cfg(test)]
+    if crate::runtime::testing::active() {
+        return (true, Vec::new());
+    }
+    let request: Request = vec![
+        ("protocol".to_owned(), protocol.to_owned()),
+        ("host".to_owned(), host.to_owned()),
+        ("path".to_owned(), path.to_owned()),
+    ];
+    let mut said = Vec::new();
+    let found =
+        lookup(globals, setup, &request, Mode::Dry, &mut |line, remedy| said.push((line, remedy)));
+    let answers = match found {
+        // Kept in a store out of reach for now: the helper may well reach it.
+        Some((_, None)) => true,
+        Some((_, Some(credential))) if credential.secret().is_some() => true,
+        Some((login, Some(_))) => {
+            said.push((
+                format!("{login} signs requests with an SSH key, and has no token for git"),
+                Remedy::None,
+            ));
+            false
+        }
+        None => false,
+    };
+    (answers, said)
+}
+
 /// The credential for the host git is asking about, or `None`.
 ///
 /// Longest-prefix matching through [`gitea_core::config::Hosts::match_prefix`] rather than a
 /// bare hostname lookup, because two Gitea instances can sit behind one authority at different
 /// path prefixes — the case `setup-git` enables `credential.useHttpPath` for. Matching on the
-/// authority alone would hand instance A's token to instance B.
-/// Resolve a credential for the host git is asking about, renewing an OAuth session first.
+/// authority alone would hand instance A's token to instance B. An OAuth session about to lapse
+/// is renewed first (not in [`Mode::Dry`]).
 ///
 /// # Why the refresh belongs here and not only in `Runtime`
 ///
@@ -136,10 +226,28 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
 /// instead of letting git fall through to the next helper or prompt. So the old token is
 /// answered — it may have minutes left — and the failure goes to stderr, where the user sees why
 /// a push is about to be refused.
-fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Credential)> {
+///
+/// `None` is no answer; a credential of `None` (only in [`Mode::Dry`]) is a login whose token
+/// may sit in a store out of reach for now.
+fn lookup(
+    globals: &GlobalOpts,
+    setup: &mut Setup,
+    request: &Request,
+    mode: Mode,
+    say: &mut dyn FnMut(String, Remedy),
+) -> Option<(String, Option<common::Credential>)> {
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
-    let mut setup = Setup::load().ok()?;
+    let env = common::env();
+    // The instance the environment names, with a token there for it (a Gitea Actions job's
+    // `GITEA_SERVER_URL` and `GITEA_TOKEN`), is a candidate like a saved one, as it is for every
+    // other command: `auth setup-git` configures this helper for it. Never written down.
+    if let Some((_, named)) = env_instance(env) {
+        let _ = setup.hosts.adopt_env_host(Some(&named), env);
+        for kind in setup.hosts.take_warnings() {
+            say(one_line(&kind), Remedy::of(&kind));
+        }
+    }
 
     // Every saved host on git's `host=` is a candidate, a root install among them, so a host
     // that matches nothing here is not saved. One saved under two names is answered with nothing,
@@ -147,16 +255,101 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     let key = match setup.hosts.match_prefix(host, path) {
         Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
         Err(e) => {
-            common::warn(&e);
+            say(one_line(e.kind()), Remedy::None);
             return None;
         }
     };
-    let url = setup.hosts.get(&key).map(|e| e.url.clone())?;
+    // The host alone is not enough: git asking over plain http, or on another port, is not
+    // asking for the instance the token was saved for.
+    let protocol = request.get("protocol")?;
+    let entry = setup.hosts.get(&key)?;
+    if !entry.serves_origin(protocol, host) {
+        return None;
+    }
+    let url = entry.url.clone();
 
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref()).ok()?;
-    let mut creds = setup.credentials(Some(&key));
-    let token = creds.token(&mut setup.hosts, &key, &login).ok()??;
+    let login = match setup.hosts.resolve_login(&key, globals.login.as_deref()) {
+        Ok(login) => login,
+        // Several logins, none of them active: the choice is the user's, and nothing is answered.
+        Err(_)
+            if globals.login.is_none()
+                && setup.hosts.get(&key).is_some_and(|e| e.logins.len() > 1) =>
+        {
+            if mode == Mode::Dry {
+                say(
+                    format!(
+                        "{key} has several logins and none is active: {}",
+                        gitea_core::error::render::command("auth switch", Some(key.as_str()), None)
+                    ),
+                    Remedy::None,
+                );
+            }
+            return None;
+        }
+        // An instance with no saved login, that the environment names: the environment's token
+        // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved is not
+        // answered with a token that belongs to no login.
+        Err(_) if globals.login.is_none() => {
+            let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
+            if !answers && why.is_empty() && mode == Mode::Dry {
+                say(
+                    format!("{key} has no login, and no environment token is for it"),
+                    Remedy::LogIn,
+                );
+            }
+            for kind in why {
+                say(one_line(&kind), Remedy::of(&kind));
+            }
+            if !answers {
+                return None;
+            }
+            let token = EnvStore::bound_only(env).get(&key, "", Slot::Api, &setup.hosts);
+            return Some((ENV_USERNAME.to_owned(), Some(common::Credential::new(token.ok()??))));
+        }
+        Err(e) => {
+            if mode == Mode::Dry {
+                say(gitea_core::error::render::headline(e.kind()), Remedy::None);
+            }
+            return None;
+        }
+    };
+    // A saved login whose stores hold nothing falls back to the environment, as every command
+    // does, but only to a token the environment issued for this instance.
+    let mut creds = setup.credentials(Some(&key)).env_bound_only();
+    let token = creds.token(&mut setup.hosts, &key, &login);
+    // An environment token held back is said (one line, as git shows it); an unreachable
+    // keyring is the normal state of a CI runner and is not.
+    let mut out_of_reach = false;
+    for kind in creds.take_warnings() {
+        if matches!(kind, ErrorKind::KeyringUnavailable { .. }) {
+            out_of_reach = true;
+        } else {
+            say(one_line(&kind), Remedy::of(&kind));
+        }
+    }
+    let token = match token {
+        Ok(Some(token)) => token,
+        Ok(None) | Err(_) if mode == Mode::Dry && out_of_reach => return Some((login, None)),
+        Ok(None) if mode == Mode::Dry => {
+            say(format!("{login} has no token stored for {key}"), Remedy::LogIn);
+            return None;
+        }
+        Err(e) if mode == Mode::Dry => {
+            say(
+                format!(
+                    "{login}'s token could not be read: {}",
+                    gitea_core::error::render::headline(e.kind())
+                ),
+                Remedy::LogIn,
+            );
+            return None;
+        }
+        _ => return None,
+    };
     let credential = common::Credential::new(token);
+    if mode == Mode::Dry {
+        return Some((login, Some(credential)));
+    }
 
     // Renew before answering, if it is an OAuth session that is about to lapse. A failure is a
     // one-line warning on stderr, not an error (see above): the old access token may still have
@@ -181,7 +374,7 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
                     }
                 });
                 for kind in warnings.into_iter().map(ErrorKind::from).chain(insecure) {
-                    crate::cmd::support::warn(&one_line(&kind));
+                    say(one_line(&kind), Remedy::None);
                 }
                 conn
             });
@@ -211,8 +404,32 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // fetch, and rewriting the file under a `git` process's feet buys nothing. A refresh is the
     // exception and saves itself, because a rotated refresh token that is not recorded is a
     // session that cannot be renewed again.
-    Some((login, credential))
+    Some((login, Some(credential)))
 }
+
+/// Whether the helper answers git for `key`, which has no saved login of its own, with the
+/// environment's token: only when the environment names exactly that instance
+/// ([`EnvStore::bound_only`]), since git runs the helper for any host it is configured for. With
+/// why not, when it does not. The one rule, which `auth setup-git` asks too before it configures
+/// the helper for an instance known only from the environment, so the two cannot drift.
+pub(crate) fn answers_with_env_token(
+    hosts: &gitea_core::config::Hosts,
+    key: &gitea_core::config::HostKey,
+    env: &dyn gitea_core::config::Env,
+) -> (bool, Vec<ErrorKind>) {
+    let Some(entry) = hosts.get(key) else { return (false, Vec::new()) };
+    if !(entry.logins.is_empty() || entry.origin == Origin::Env) {
+        return (false, Vec::new());
+    }
+    let store = EnvStore::bound_only(env);
+    let answers = store.serves(key, hosts, Slot::Api);
+    (answers, store.take_warnings())
+}
+
+/// The username answered with a token from the environment, which names no account. Gitea reads
+/// the token from the password and ignores the name; this is the name such a token is
+/// conventionally sent with.
+const ENV_USERNAME: &str = "x-access-token";
 
 /// Said when the helper's OAuth refresh fails on the instance's certificate.
 ///

@@ -1146,7 +1146,7 @@ mod tests {
         );
         assert!(!out.contains("s3cret"), "{out}");
         // The masking that keeps it out of `--debug` and a dry-run report keys on the name.
-        assert!(gitea_core::http::redact::is_sensitive_body_key("password"));
+        assert!(gitea_core::http::redact::is_sensitive_name("password"));
     }
 
     /// `CreateUserOption` carries neither setting, so both ride one follow-up PATCH.

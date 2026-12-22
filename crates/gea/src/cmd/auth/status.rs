@@ -179,8 +179,20 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
 
     let selected: Vec<HostKey> = match globals.host.as_deref() {
-        Some(h) => vec![setup.hosts.resolve_host(Some(h), common::env())?],
-        None => setup.hosts.keys(),
+        Some(_) => vec![common::resolve_host(globals, &mut setup)?],
+        None => {
+            // The instance the environment names, with a token for it (a job's
+            // `GITEA_SERVER_URL` and `GITEA_TOKEN`), is reported beside the saved ones, as every
+            // other command would use it.
+            let env = common::env();
+            if let Some((_, named)) = gitea_core::config::secrets::env_instance(env) {
+                let _ = setup.hosts.adopt_env_host(Some(&named), env);
+                for kind in setup.hosts.take_warnings() {
+                    common::warn(&gitea_core::Error::new(kind));
+                }
+            }
+            setup.hosts.keys()
+        }
     };
     let mut emit = emit.bind(&Term::detect());
 
@@ -219,7 +231,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
 
     // Records which credential store answered, so the next invocation does not repeat a D-Bus
     // round trip that will not work. Failing the command over it would be absurd.
-    if let Err(e) = setup.hosts.save_if_dirty() {
+    if let Err(e) = crate::runtime::save_bookkeeping(&mut setup.hosts) {
         common::warn(&e);
     }
 
@@ -374,25 +386,50 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
     // An `active` naming an instance saved twice marks no host: that refusal is said by every
     // command that uses the active host, and this one still reports each host.
     let active_host = matches!(setup.hosts.active(), Ok(Some(a)) if a == key);
-    let logins: Vec<(String, Vec<String>)> = entry
-        .logins
-        .iter()
-        .filter(|l| only.is_none_or(|u| u == l.user))
-        .map(|l| (l.user.clone(), l.scopes.iter().map(ToString::to_string).collect()))
-        .collect();
+    // An instance known only from the environment has no login: one row, for the environment's
+    // token, as every other command would send it.
+    let env_only = only.is_none() && common::known_only_from_env(&setup.hosts, key);
+    let logins: Vec<(String, Vec<String>)> = if env_only {
+        vec![(String::new(), Vec::new())]
+    } else {
+        entry
+            .logins
+            .iter()
+            .filter(|l| only.is_none_or(|u| u == l.user))
+            .map(|l| (l.user.clone(), l.scopes.iter().map(ToString::to_string).collect()))
+            .collect()
+    };
 
     let mut rows = Vec::new();
     for (login, scopes) in logins {
-        let mut creds = setup.credentials(Some(key));
-        let store = creds.effective_store(&setup.hosts, key);
-        let token = creds.token(&mut setup.hosts, key, &login);
-        for kind in creds.take_warnings() {
-            common::warn(&gitea_core::Error::new(kind));
-        }
+        let typed = common::typed_host(globals, key);
+        let (store, token) = if env_only {
+            let env = gitea_core::config::secrets::EnvStore::new(common::env()).typed_host(typed);
+            let token = gitea_core::config::secrets::CredStore::get(
+                &env,
+                key,
+                "",
+                gitea_core::config::Slot::Api,
+                &setup.hosts,
+            );
+            for kind in env.take_warnings() {
+                common::warn(&gitea_core::Error::new(kind));
+            }
+            (CredentialStore::Env, token)
+        } else {
+            let mut creds = setup.credentials(Some(key)).typed_host(typed);
+            let store = creds.effective_store(&setup.hosts, key);
+            let token = creds.token(&mut setup.hosts, key, &login);
+            for kind in creds.take_warnings() {
+                common::warn(&gitea_core::Error::new(kind));
+            }
+            (store, token)
+        };
 
         // Deliberately read after the API token, and deliberately not network-checked; see the
         // field's comment on `Pending`.
-        let mut web_creds = setup.credentials(Some(key));
+        let mut web_creds =
+            setup.credentials(Some(key)).typed_host(common::typed_host(globals, key));
         let web = web_creds
             .secret(&mut setup.hosts, key, &login, gitea_core::config::Slot::Web)
             .ok()

@@ -348,9 +348,11 @@ fn with_own_advice(kind: &ErrorKind) -> Option<Error> {
             path: path.clone(),
             reason: reason.clone(),
         },
-        ErrorKind::UnknownHost { given, known } => {
-            ErrorKind::UnknownHost { given: given.clone(), known: known.clone() }
-        }
+        ErrorKind::UnknownHost { given, login_as, known } => ErrorKind::UnknownHost {
+            given: given.clone(),
+            login_as: login_as.clone(),
+            known: known.clone(),
+        },
         ErrorKind::OauthRefreshFailed { host, login, reason } => ErrorKind::OauthRefreshFailed {
             host: host.clone(),
             login: login.clone(),
@@ -464,7 +466,11 @@ mod tests {
             ErrorKind::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
             ErrorKind::KeyringUnavailable { cause: KeyringCause::NoBackend },
             ErrorKind::CredFilePermissions { path: "/h/hosts.toml".into(), mode: 0o644 },
-            ErrorKind::UnknownHost { given: "x".into(), known: vec!["git.example.org".into()] },
+            ErrorKind::UnknownHost {
+                given: "x".into(),
+                login_as: "x".into(),
+                known: vec!["git.example.org".into()],
+            },
             ErrorKind::OauthRefreshFailed {
                 host: "git.example.org".into(),
                 login: "alice".into(),

@@ -78,6 +78,9 @@ pub struct Runtime {
     /// Why [`locate`] chose `host`.
     source: HostSource,
     login: Option<String>,
+    /// `host`, when the user typed it with `--host`: the host their own environment token and
+    /// web session follow (see `EnvStore::typed_host`).
+    typed_host: Option<HostKey>,
     /// What the credential the client sends is, and where it came from; never its value.
     credential: CredentialState,
     client: Client,
@@ -318,12 +321,25 @@ impl Runtime {
         let env: &'static dyn Env = SYS_ENV;
         let config = Config::load(env)?;
         let mut hosts = Hosts::load_at(&config.hosts_path())?;
-        let warnings = hosts.take_warnings().into_iter().map(Error::new).collect();
         // `None` is `--cwd`, or the current directory; see `session::checkout_path`. Resolution
         // only reads, so the plain context is enough here; the one commands get is built below,
         // once the TLS policy's trusted roots are known.
         let resolver = checkout_git(crate::session::checkout_path(None).as_ref());
-        let selection = locate(globals, &mut hosts, &resolver, env)?;
+        let located = locate(globals, &mut hosts, &resolver, env);
+        // Taken after resolution, which adds its own (an environment token held back from a
+        // `--host` it is not for), and said even when resolution fails: they are often why.
+        let warnings: Vec<Error> = hosts.take_warnings().into_iter().map(Error::new).collect();
+        let selection = match located {
+            Ok(selection) => selection,
+            Err(e) => {
+                if !crate::session::inspecting() {
+                    for w in &warnings {
+                        exit::warn(w, exit::color());
+                    }
+                }
+                return Err(e);
+            }
+        };
         Ok(Staged { config, hosts, selection, warnings, resolver })
     }
 
@@ -362,23 +378,33 @@ impl Runtime {
             None => hosts.resolve_login(&host, None).ok(),
         };
 
+        // The host typed on the command line, with `--host` or in `-R host/owner/name`, which the
+        // user's own environment token follows.
+        let typed = typed_host(globals, &selection.source).then(|| host.clone());
         let mut creds = gitea_core::config::Credentials::new(env)
-            .with_preference(config.credential_store(Some(host.as_str())));
+            .with_preference(config.credential_store(Some(host.as_str())))
+            .record_store(crate::session::withholding_log().is_none())
+            .typed_host(typed.clone());
         let token = match &login {
             Some(l) => creds.token(&mut hosts, &host, l)?,
             // With no login recorded there is nothing in the keyring or in `hosts.toml` to
             // find, and probing the keyring anyway would emit a "no keyring" warning on a
             // command that needs no credential. An environment token is not login-scoped, so
             // ask only for that.
-            None => EnvStore::new(env).get(&host, "", Slot::Api, &hosts)?,
+            None => {
+                let store = EnvStore::new(env).typed_host(typed.clone());
+                let token = store.get(&host, "", Slot::Api, &hosts)?;
+                warnings.extend(store.take_warnings().into_iter().map(Error::new));
+                token
+            }
         };
         warnings.extend(creds.take_warnings().into_iter().map(Error::new));
 
         // The credential search caches which store answered, so that the next invocation does
         // not pay for a D-Bus round trip that will not work. Failing to record that is not
-        // worth failing the command over. A runtime that only looks writes nothing.
+        // worth failing the command over. A runtime that only looks, and a dry run, write nothing.
         if matches!(mode, Mode::Command)
-            && let Err(e) = hosts.save_if_dirty()
+            && let Err(e) = save_bookkeeping(&mut hosts)
         {
             warnings.push(e);
         }
@@ -461,6 +487,7 @@ impl Runtime {
             host,
             source,
             login,
+            typed_host: typed,
             credential,
             client,
             term,
@@ -678,14 +705,16 @@ impl Runtime {
             return Ok(None);
         };
         let mut creds = gitea_core::config::Credentials::new(SYS_ENV)
-            .with_preference(self.config.credential_store(Some(self.host.as_str())));
+            .with_preference(self.config.credential_store(Some(self.host.as_str())))
+            .record_store(crate::session::withholding_log().is_none())
+            .typed_host(self.typed_host.clone());
         let token = creds.secret(&mut self.hosts, &self.host, &login, Slot::Web)?;
         for kind in creds.take_warnings() {
             exit::warn(&Error::new(kind), exit::color());
         }
         // `secret` looks but does not write; `hosts.toml` only changes here, once, regardless of
-        // whether a credential was found.
-        self.hosts.save_if_dirty()?;
+        // whether a credential was found, and never in a dry run.
+        save_bookkeeping(&mut self.hosts)?;
         Ok(token.and_then(|t| WebCredential::parse(t.expose())))
     }
 
@@ -701,7 +730,8 @@ impl Runtime {
             Error::new(ErrorKind::WebSessionMissing { host: self.host.to_string() })
         })?;
         let mut creds = gitea_core::config::Credentials::new(SYS_ENV)
-            .with_preference(self.config.credential_store(Some(self.host.as_str())));
+            .with_preference(self.config.credential_store(Some(self.host.as_str())))
+            .record_store(crate::session::withholding_log().is_none());
         let doc = cred.to_json()?;
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
         // write, not a wrong one, but the convention (see `Credentials::secret` above) is that
@@ -712,6 +742,30 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+/// Whether the user typed the host on the command line: with `--host`, or in `-R
+/// host/owner/name`, which selected it. Either pairs it with the user's own environment token
+/// (see `EnvStore::typed_host`).
+fn typed_host(globals: &GlobalOpts, source: &HostSource) -> bool {
+    match source {
+        HostSource::Flag => true,
+        HostSource::Repo(RepoSource::Flag) => {
+            globals.repo.as_ref().is_some_and(|r| r.host.is_some())
+        }
+        _ => globals.host.is_some(),
+    }
+}
+
+/// Save what reading a credential noted in `hosts.toml` (which store answered), unless writes are
+/// withheld: a dry run writes nothing to the configuration, and neither does a command that only
+/// looks. A credential renewed during one (an OAuth refresh, a web session signed in again) is
+/// not bookkeeping and is still stored, since the old one may already be spent.
+pub fn save_bookkeeping(hosts: &mut Hosts) -> Result<()> {
+    if crate::session::withholding_log().is_some() {
+        return Ok(());
+    }
+    hosts.save_if_dirty()
 }
 
 /// What [`authenticate`] needs to know about where the credential is for.
@@ -908,11 +962,25 @@ pub fn term_without_runtime(
 
 /// `git` in `dir` — or in `--cwd`, or the current directory, when `dir` is `None`. Plain, for
 /// reading: [`guarded`] is what makes one fit to hand to a command.
+///
+/// Every git gea runs is made here, so every one asks gea's own gate before it may prompt: when
+/// prompting is refused outright (`--no-input`, `GEA_PROMPT_DISABLED`, a dry run,
+/// `prompt = "disabled"`, a command that only looks), git cannot prompt either. gea's own streams
+/// not being a terminal is no refusal for git, which asks on `/dev/tty` or through an askpass
+/// program. See [`GitCli::prompting_when`].
 fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
-    match dir {
+    let cli = match dir {
         Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
-    }
+    };
+    cli.prompting_when(git_may_prompt)
+}
+
+/// Whether a git process may ask the person at the keyboard: unless prompting is refused outright
+/// ([`Asking::Git`](crate::cmd::support::interact::Asking::Git)).
+fn git_may_prompt() -> bool {
+    crate::cmd::support::interact::refusal(crate::cmd::support::interact::Asking::Git, false)
+        .is_none()
 }
 
 /// A git context as commands get it: behind [`DryRunGit`] during a dry run (or in a runtime that
@@ -971,10 +1039,10 @@ pub fn locate(
     git: &dyn GitCtx,
     env: &dyn Env,
 ) -> Result<Selection> {
-    hosts.adopt_env_host(globals.host.as_deref(), env)?;
     // An explicit `--host`/`$GEA_HOST`/`$GITEA_HOST` outranks anything resolution could find,
     // so there is nothing to learn from `git` — and no reason to spend three subprocesses on a
-    // CI invocation that already named its host.
+    // CI invocation that already named its host. [`resolve_host`] adopts it, once, when the
+    // environment's token is for it; nothing else here names a host to adopt.
     if let Some(source) = named_explicitly(globals, env) {
         let host = resolve_host(globals.host.as_deref(), hosts, env)?;
         return Ok(Selection { host, source, repo: None });
@@ -1009,6 +1077,9 @@ pub fn locate(
 /// set up", which says what to do, rather than a host nothing can authenticate to. Commands that
 /// read no checkout (`auth token`, `auth setup-git`, …) call this directly.
 pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<HostKey> {
+    // As [`locate`] does first: a host named but not saved is adopted when the environment's
+    // token is for it, and otherwise is "not configured", with the reason left as a warning.
+    hosts.adopt_env_host(flag, env)?;
     match hosts.resolve_host(flag, env) {
         Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
             fallback_host(hosts, env)?.map(|(host, _)| host).ok_or(e)
@@ -1511,6 +1582,7 @@ pub mod testing {
             host,
             source: HostSource::Active,
             login: Some("tester".to_owned()),
+            typed_host: None,
             credential,
             warnings: kept,
             client,

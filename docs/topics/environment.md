@@ -33,7 +33,8 @@ Every global flag works with every command, before or after the command name:
 `--dry-run` sends the requests that only read and stops at the first one that would
 change something, printing it instead (see `gea help formatting`). An expiring OAuth
 token is still refreshed, and a lapsed web session still signed in, because the dry
-run's own reads need them; nothing else is sent.
+run's own reads need them; nothing else is sent. Apart from storing such a renewed
+credential, a dry run writes nothing to config.toml or hosts.toml.
 
 ## Environment variables
 
@@ -67,7 +68,8 @@ Two kinds of variable are the exception, because for them empty is an answer:
                              checkout remote or hosts.toml entry names one
     GITEA_SERVER_URL         the same last resort after GITEA_INSTANCE_URL, inside Gitea
                              Actions (GITEA_ACTIONS=true) only: the instance the job runs on
-    GEA_TOKEN, GITEA_TOKEN   an access token, used instead of stored credentials
+    GEA_TOKEN, GITEA_TOKEN   an access token, used instead of stored credentials; see
+                             "Which instance an environment token is for" below
     GEA_USER, GITEA_USER     the account, like --login
     GEA_REPO, GITEA_REPO     the repository, like --repo
     GEA_CONFIG_DIR           where config.toml and hosts.toml live
@@ -92,6 +94,37 @@ Two kinds of variable are the exception, because for them empty is an answer:
     PAGER                    the pager, when GEA_PAGER is unset; empty: no pager
     BROWSER                  the browser for --web, when config.toml names none
     SSH_AUTH_SOCK            the ssh-agent a login made with --ssh-agent-key signs through
+
+## Which instance an environment token is for
+
+A token from GEA_TOKEN or GITEA_TOKEN (and a session from GEA_WEB_SESSION) is for the
+instance the environment names, when it names one, and is never sent to another:
+
+- GEA_HOST or GITEA_HOST pairs the token with that instance outright. This is the way to
+  say which instance a token is for: GEA_HOST=git.example.org GEA_TOKEN=… gea …
+- Failing those, GITEA_INSTANCE_URL, or inside Gitea Actions GITEA_SERVER_URL, names the
+  instance, and the token goes nowhere else: a job on a runner whose hosts.toml saves a
+  different instance cannot hand that instance its token. The one exception is your own
+  token: with GEA_TOKEN (not GITEA_TOKEN, which a CI platform may set for you), an
+  instance you type on the command line, with --host or in -R host/owner/name, gets it,
+  since you paired the two yourself.
+- When the environment names no instance, the token is for whichever one the command uses.
+
+A token held back is never dropped silently: gea warns, naming the variable, the instance
+it is for and the variable that named it, and how to pair it with the host you meant. The
+host itself then gets its own saved credential, or none; an unsaved --host is reported as
+not configured. An instance known only from the environment (a job's GITEA_SERVER_URL)
+has no login: `gea auth token` prints its environment token, `gea auth status` reports it
+beside the saved instances, and `gea auth export --web` says there is no session filed
+for it.
+
+The git credential helper `gea auth setup-git` installs is stricter, since git runs it for
+any host it is configured for: it answers with an environment token only for the instance
+the environment names, never for one named only by --host. There it answers for an instance
+with no saved login, and for a saved login whose own stores hold no token, as their
+fallback; never for a --login it cannot find, nor for several logins with none active. In a job with only GITEA_SERVER_URL and GITEA_TOKEN, `gea auth setup-git`
+configures the helper for the job's instance, and the helper gives git the token while it
+is set in git's environment. A bare GEA_TOKEN, naming no instance, is never given to git.
 
 ## Instance settings
 

@@ -470,8 +470,12 @@ fn a_failed_listing_is_an_error_that_offers_an_explicit_version() {
 #[test]
 fn an_unreachable_server_is_a_network_error() {
     let sandbox = Sandbox::new();
-    // Bound and dropped, so the port is known to refuse.
-    let dead = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+    // Bound and never listened on, and held for the whole test: every connection is refused, and
+    // no other process can take the port meanwhile, as one could a port bound and dropped.
+    let held =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("a socket");
+    held.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).expect("bind");
+    let dead = held.local_addr().expect("addr").as_socket().expect("an IP address");
     let stub = Stub { base: format!("http://{dead}"), seen: Arc::default() };
     let out = sandbox.run(&stub, &["upgrade", "--check"]);
     assert_exit(&out, 6);

@@ -970,15 +970,16 @@ fn a_host_saved_under_an_earlier_spelling_is_found_however_it_is_reached() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{user}-token"), "{typed}");
     }
 
+    // Each over its saved scheme: the helper answers only for that.
     for (request, user) in [
-        ("host=127.0.0.1:2\npath=them/proj.git\n", "ip"),
-        ("host=xn--bcher-kva.example\npath=gitea/them/proj.git\n", "sub"),
+        ("protocol=http\nhost=127.0.0.1:2\npath=them/proj.git\n", "ip"),
+        ("protocol=https\nhost=xn--bcher-kva.example\npath=gitea/them/proj.git\n", "sub"),
     ] {
         let mut c = cmd(dir.path());
         file(&mut c);
         let out = c
             .args(["auth", "git-credential", "get"])
-            .write_stdin(format!("protocol=https\n{request}\n"))
+            .write_stdin(format!("{request}\n"))
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);

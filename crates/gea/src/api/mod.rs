@@ -421,17 +421,57 @@ fn endpoint_path(
     rt: &Runtime,
     globals: &GlobalOpts,
 ) -> Result<(String, Vec<(String, String)>)> {
+    // Read as the URL parser will, before anything judges it: `https:\\h\x` is a URL too.
+    let endpoint = &backslashes_as_slashes(endpoint);
     refuse_a_url(endpoint)?;
     let substituted = substitute(endpoint, rt, globals)?;
     let trimmed = substituted.trim();
     if trimmed.is_empty() {
         return Err(usage("the endpoint is empty; try `gea api version`".to_owned()));
     }
+    // Anywhere, the query included: a URL parser ends the query at a `#` too, so what follows
+    // would be shown and never sent.
+    if trimmed.contains('#') {
+        // Quoted masked whole: a fragment can carry a credential (`#access_token=…`).
+        return Err(usage(format!(
+            "{:?} has a fragment (from the `#` on), which a request never sends to the server; \
+             drop it (a `#` meant as part of a name or a value is written `%23`)",
+            redact::typed(trimmed)
+        )));
+    }
     let (path, query) = match trimmed.split_once('?') {
         Some((path, qs)) => (path, split_query(qs)?),
         None => (trimmed, Vec::new()),
     };
-    Ok((strip_api_prefix(path), query))
+    let path = as_sent(path)?;
+    Ok((strip_api_prefix(&path), query))
+}
+
+/// `endpoint` with every `\` in its path (in front of any `?`) read as the `/` a URL parser reads
+/// it as. The query is the query's own: a `\` there is encoded like any other byte.
+fn backslashes_as_slashes(endpoint: &str) -> String {
+    match endpoint.split_once('?') {
+        Some((path, query)) => format!("{}?{query}", path.replace('\\', "/")),
+        None => endpoint.replace('\\', "/"),
+    }
+}
+
+/// The endpoint's path as the URL parser will send it, so the dry run, `--debug` and the request
+/// all name one path. A `\` is read as the `/` the parser reads it as. A tab or a line break,
+/// which the parser drops, and a `.` or `..` segment, however spelled, which it resolves out of
+/// the route named (or out of `/api/v1`), are refused. (A `#` is refused before the path is
+/// split off, by [`endpoint_path`].)
+fn as_sent(path: &str) -> Result<String> {
+    if path.contains(['\t', '\r', '\n']) {
+        return Err(usage(format!(
+            "{:?} has a tab or a line break in its path, which a URL parser drops, so the request \
+             would go to another path than the one shown",
+            redact::typed(path)
+        )));
+    }
+    let path = path.replace('\\', "/");
+    encode::refuse_dots(&path)?;
+    Ok(path)
 }
 
 /// A usage error for an endpoint written as a URL (`https://host/api/v1/user`, `//host/…`).
@@ -642,6 +682,59 @@ mod tests {
             assert!(e.to_string().contains("request path"), "{repo}: {e}");
             assert!(fake.calls().is_empty(), "{repo}: {:?}", fake.calls());
         }
+    }
+
+    /// Bug this prevents: a `#` in an endpoint's path sent as an encoded `%23`, a path the user
+    /// never meant: a `#` starts a fragment, which a request has no use for. It is refused, naming
+    /// the fragment, before anything is sent.
+    #[test]
+    fn a_fragment_in_the_endpoint_is_refused() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::{Canned, FakeTransport};
+        use std::sync::Arc;
+
+        for endpoint in [
+            "repos/o/r/issues#readme",
+            "repos/o/r/contents/a#b?ref=x",
+            "repos/o/r/issues?q=a#b",
+            "repos/o/r/issues?state=open#access_token=Qz8",
+        ] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+            let e = testing::run_argv(&["api", endpoint], fake.clone(), testing::checkout)
+                .expect_err("a fragment");
+            assert_eq!(e.exit_code(), 2, "{endpoint:?}: {e}");
+            let said = e.to_string();
+            assert!(said.contains("fragment") && said.contains("drop"), "{said}");
+            assert!(fake.calls().is_empty(), "{endpoint:?}");
+        }
+    }
+
+    /// Bug this prevents: an endpoint shown one way and sent another. A tab or a line break in
+    /// the path is dropped by the URL parser, so it is refused, with a message that reads as one
+    /// sentence; in the query it is encoded like any other byte, and kept. (A `#` in the path is
+    /// refused too; see `a_fragment_in_the_endpoint_is_refused`.)
+    #[test]
+    fn the_path_shown_is_the_path_sent() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::{Canned, FakeTransport};
+        use std::sync::Arc;
+
+        for endpoint in ["repos/o/r/la\tbels", "repos/o/r/la\nbels", "repos/o/r/la\rbels"] {
+            let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+            let e = testing::run_argv(&["api", endpoint], fake.clone(), testing::checkout)
+                .expect_err("a tab or a line break in the path");
+            assert_eq!(e.exit_code(), 2, "{endpoint:?}: {e}");
+            let said = e.to_string();
+            assert!(said.contains("tab or a line break") && !said.contains("  "), "{said}");
+            assert!(fake.calls().is_empty(), "{endpoint:?}");
+        }
+        let endpoint = "repos/o/r/issues?q=a\tb";
+        let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
+        testing::run_argv(&["api", endpoint], fake.clone(), testing::checkout)
+            .unwrap_or_else(|e| panic!("{endpoint:?}: {e}"));
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "{endpoint:?}");
+        assert!(calls[0].url.ends_with("/api/v1/repos/o/r/issues?q=a%09b"), "{}", calls[0].url);
     }
 
     #[test]

@@ -442,10 +442,27 @@ pub fn workflow_yaml(on: &str, jobs: &[(&str, &str)]) -> String {
     for (name, script) in jobs {
         y.push_str(&format!("  {name}:\n    runs-on: {RUNS_ON}\n    steps:\n      - run: |\n"));
         for line in script.lines() {
-            y.push_str(&format!("          {line}\n"));
+            if line == NEXT_STEP {
+                y.push_str("      - run: |\n");
+            } else {
+                y.push_str(&format!("          {line}\n"));
+            }
         }
     }
     y
+}
+
+/// A line of a [`workflow_yaml`] script that ends one step and starts the next.
+pub const NEXT_STEP: &str = "--- next step ---";
+
+/// A job's script that prints `marker` ([`echo_unseen`]) and then fails, as two steps: the
+/// marker from a step that succeeds, then `exit 1` alone.
+///
+/// Never the two in one step: act_runner can drop the last output of a step that exits non-zero
+/// (seen: a failing job's log with no line from its `printf`, where the passing job's identical
+/// step had one), so a test waiting for that marker would wait on a flush race.
+pub fn fail_after(marker: &str) -> String {
+    format!("{}\n{NEXT_STEP}\nexit 1", echo_unseen(marker))
 }
 
 /// A marker unique to this process and call, for asserting that a job's output (and only that
@@ -573,6 +590,19 @@ mod tests {
         assert!(y.contains("      - run: |\n          echo a\n          echo b\n"), "{y}");
         assert!(y.contains("  bad:\n"), "{y}");
         assert!(!y.contains(":host"), "runs-on names the label, not the spec: {y}");
+    }
+
+    /// Bug this prevents: a failing job's marker missing from its log, so a test waited for a
+    /// line that never came. act_runner can drop the last output of a step that exits non-zero,
+    /// so a marker printed by the failing step itself is a race. The marker is printed by a step
+    /// that succeeds, and the failure is a step of its own after it.
+    #[test]
+    fn a_failing_jobs_marker_is_printed_by_a_step_that_succeeds() {
+        let y = workflow_yaml("[push]", &[("bad", &fail_after("m-k"))]);
+        let steps: Vec<&str> = y.split("      - run: |\n").skip(1).collect();
+        assert_eq!(steps.len(), 2, "{y}");
+        assert!(steps[0].contains("printf") && !steps[0].contains("exit 1"), "{y}");
+        assert_eq!(steps[1].trim(), "exit 1", "{y}");
     }
 
     #[test]

@@ -449,11 +449,15 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
         after.len()
     );
 
-    // And the host is gone, so nothing can still report an account there.
+    // And the saved host is gone. The one account still reported is the environment's: the
+    // harness exports GEA_HOST and GEA_TOKEN, which logout said it cannot clear, and auth status
+    // reports an instance the environment names with a token, as every command would use it.
+    // Nothing is reported from a store.
     let status = inst.gea_env(Path::new("."), &cfg.env(), ["auth", "status"]);
     assert!(
-        !status.ok(),
-        "auth status should not report a logged-in account after logout:\n{}",
+        status.stdout.contains("Token kept in: $GEA_TOKEN")
+            && status.stdout.matches("Logged in to").count() == 1,
+        "auth status after logout should report the environment's token alone:\n{}",
         status.stdout
     );
     no_token_anywhere(&status, &inst.token, "gea auth status after logout");
@@ -826,15 +830,22 @@ fn setup_git_local_keeps_other_helpers_and_still_clones() {
     let (ok, text) = git_try(&checkout, &git_env, &["fetch", "--quiet", "origin"]);
     assert!(ok, "git could not fetch with gea's helper after the kept one:\n{text}");
 
-    // `--all`: the live host and one that cannot be reached; both are configured, offline.
+    // `--all`: the live host and one that cannot be reached, each with a token the helper would
+    // give git, are both configured, offline. A third, whose login has no token stored, is
+    // skipped with a note: the helper would answer git for it with nothing.
     let hosts = cfg.read("hosts.toml");
     let unreachable = "\n[[hosts]]\nname = \"localhost:1\"\nurl = \"http://localhost:1\"\n\
-                       active_login = \"nobody\"\n\n[[hosts.logins]]\nuser = \"nobody\"\n";
+                       active_login = \"nobody\"\n\n[[hosts.logins]]\nuser = \"nobody\"\n\
+                       token = \"a-stored-token\"\n\
+                       \n[[hosts]]\nname = \"localhost:2\"\nurl = \"http://localhost:2\"\n\
+                       active_login = \"none\"\n\n[[hosts.logins]]\nuser = \"none\"\n";
     std::fs::write(cfg.dir.join("hosts.toml"), format!("{hosts}{unreachable}")).unwrap();
     let all = inst.gea_env(Path::new("."), &env, ["auth", "setup-git", "--all"]);
     all.assert_ok("gea auth setup-git --all");
+    assert!(all.stderr.contains("skipping localhost:2"), "{}", all.stderr);
     let gitconfig = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap_or_default();
     assert!(gitconfig.contains("http://localhost:1"), "{gitconfig}");
+    assert!(!gitconfig.contains("http://localhost:2"), "{gitconfig}");
     assert!(gitconfig.contains(inst.base_url.trim_end_matches('/')), "{gitconfig}");
 }
 

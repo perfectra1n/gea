@@ -413,7 +413,7 @@ fn plan(
             // The address without any credentials it carries.
             list(v, |i| {
                 let address =
-                    gitea_core::http::redact::without_credentials(&text(i, "remote_address"));
+                    gitea_core::http::redact::without_sensitive_params(&text(i, "remote_address"));
                 Some(Item::new(text(i, "remote_name"), address))
             })
         }),

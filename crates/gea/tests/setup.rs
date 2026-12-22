@@ -889,7 +889,10 @@ fn setup_git_reads_a_saved_hosts_subpath_as_the_host_reads() {
         ("https://Bücher.Example/gitea/", "xn--bcher-kva.example/gitea", true),
     ] {
         let dir = tmp();
-        with_saved_hosts(dir.path(), &[(name, "http://localhost:1")], None);
+        // Saved at the address its name reads as, as `auth login` saves one: the helper, which
+        // setup-git asks first, answers only for an instance's own address.
+        let url = format!("https://{}", typed);
+        with_saved_hosts(dir.path(), &[(name, &url)], None);
         let out = stdout_of(dir.path(), &["auth", "setup-git", "--host", typed, "--dry-run"]);
         assert_eq!(out.contains("useHttpPath"), subpath, "{name}:\n{out}");
     }

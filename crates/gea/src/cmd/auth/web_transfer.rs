@@ -53,7 +53,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     let mut setup = Setup::load()?;
     let (key, login) = resolve(&mut setup, globals)?;
 
-    let mut creds = setup.credentials(Some(&key));
+    let mut creds = setup.credentials(Some(&key)).typed_host(common::typed_host(globals, &key));
     let found = creds.secret(&mut setup.hosts, &key, &login, Slot::Web)?;
     for kind in creds.take_warnings() {
         warn(&gitea_core::Error::new(kind));
@@ -94,7 +94,11 @@ pub fn import(globals: &GlobalOpts, args: &ImportArgs) -> Result<()> {
     let mut setup = Setup::load()?;
     let (key, _) = resolve(&mut setup, globals)?;
     let url = setup.hosts.get(&key).map(|e| e.url.clone()).ok_or_else(|| {
-        Error::new(ErrorKind::UnknownHost { given: key.to_string(), known: setup.hosts.known() })
+        Error::new(ErrorKind::UnknownHost {
+            given: key.to_string(),
+            login_as: key.to_string(),
+            known: setup.hosts.known(),
+        })
     })?;
 
     let raw = crate::cmd::support::interact::piped_stdin(
@@ -141,8 +145,15 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 /// Host and login exactly as every other `auth` subcommand resolves them, so that
 /// `--host`/`--login` mean here what they mean in `gea auth token`.
 fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    let key = common::resolve_host(globals, setup)?;
+    // An instance known only from the environment has no login a web session is filed under.
+    if globals.login.is_none() && common::known_only_from_env(&setup.hosts, &key) {
+        return Err(usage(format!(
+            "{key} is known only from the environment, with no login saved for it, so there is no \
+             web session filed for it to read or write; log in to it with --with-password, or \
+             set GEA_WEB_SESSION where the session is needed"
+        )));
+    }
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
     Ok((key, login))
 }

@@ -595,6 +595,9 @@ pub enum WarningFix {
     /// A header no request may carry (gea sets it itself, or it is no header name) was dropped
     /// on load. There is nothing to set again: it cannot be configured.
     NotConfigurable { header: String },
+    /// A token in the environment variable `var` was held back from `host`, which it is not for:
+    /// naming `host` as the environment's instance (`GEA_HOST`) pairs the two.
+    NameTheInstance { var: String, host: String },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -1029,7 +1032,11 @@ pub enum ErrorKind {
     // ---------------------------------------------------------- config and auth
     NoHostConfigured,
     UnknownHost {
+        /// The host as typed, masked: for showing.
         given: String,
+        /// The same host as `gea auth login --host` must name it, without credentials: for the
+        /// remedy to paste.
+        login_as: String,
         known: Vec<String>,
     },
     NotAuthenticated {

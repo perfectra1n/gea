@@ -92,11 +92,7 @@ pub fn fallback_host(env: &dyn Env) -> Option<String> {
 /// [`fallback_host`], with the variable that named it: what `gea doctor` reports as the host's
 /// source.
 pub fn fallback_host_from(env: &dyn Env) -> Option<(&'static str, String)> {
-    env.get("GITEA_INSTANCE_URL").map(|url| ("GITEA_INSTANCE_URL", url)).or_else(|| {
-        (env.get("GITEA_ACTIONS").as_deref() == Some("true"))
-            .then(|| env.get("GITEA_SERVER_URL").map(|url| ("GITEA_SERVER_URL", url)))
-            .flatten()
-    })
+    gitea_core::config::secrets::env_fallback_instance(env)
 }
 
 /// One value from the real environment, fallbacks applied. **An empty variable counts as

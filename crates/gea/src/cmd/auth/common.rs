@@ -67,7 +67,33 @@ impl Setup {
     pub fn credentials(&self, host: Option<&HostKey>) -> Credentials<'static> {
         Credentials::new(env())
             .with_preference(self.config.credential_store(host.map(HostKey::as_str)))
+            .record_store(crate::session::withholding_log().is_none())
     }
+}
+
+/// [`crate::runtime::resolve_host`] for `--host`, saying whatever resolving it found worth a
+/// warning (an environment token held back from a host it is not for), whether or not a host
+/// was found: a "not configured" is often explained by it.
+pub fn resolve_host(globals: &crate::global::GlobalOpts, setup: &mut Setup) -> Result<HostKey> {
+    let key = crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, env());
+    for kind in setup.hosts.take_warnings() {
+        warn(&gitea_core::Error::new(kind));
+    }
+    key
+}
+
+/// Whether `key` is an instance known only from the environment (a job's `GITEA_SERVER_URL`,
+/// adopted for its token), with no login saved for it: what it has is the environment's token.
+pub fn known_only_from_env(hosts: &Hosts, key: &HostKey) -> bool {
+    hosts
+        .get(key)
+        .is_some_and(|e| e.origin == gitea_core::config::Origin::Env && e.logins.is_empty())
+}
+
+/// The host typed with `--host`, when it is `key`: the host the user's own environment token
+/// follows (see `EnvStore::typed_host`).
+pub fn typed_host(globals: &crate::global::GlobalOpts, key: &HostKey) -> Option<HostKey> {
+    globals.host.is_some().then(|| key.clone())
 }
 
 /// Report a survivable problem on stderr, keeping the remedy the renderer attaches to it.

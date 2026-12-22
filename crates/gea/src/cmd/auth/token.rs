@@ -29,16 +29,33 @@ or recordings. Piped output has no trailing newline.
 
 pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
-
-    let mut creds = setup.credentials(Some(&key));
-    let token = creds.token(&mut setup.hosts, &key, &login)?;
-    for kind in creds.take_warnings() {
-        common::warn(&gitea_core::Error::new(kind));
-    }
-    if let Err(e) = setup.hosts.save_if_dirty() {
+    let key = common::resolve_host(globals, &mut setup)?;
+    let typed = common::typed_host(globals, &key);
+    let token = if globals.login.is_none() && common::known_only_from_env(&setup.hosts, &key) {
+        // An instance known only from the environment has no login to look up: its token is the
+        // environment's, as every other command sends it.
+        let store = gitea_core::config::secrets::EnvStore::new(common::env()).typed_host(typed);
+        let token = gitea_core::config::secrets::CredStore::get(
+            &store,
+            &key,
+            "",
+            gitea_core::config::Slot::Api,
+            &setup.hosts,
+        )?;
+        for kind in store.take_warnings() {
+            common::warn(&gitea_core::Error::new(kind));
+        }
+        token
+    } else {
+        let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+        let mut creds = setup.credentials(Some(&key)).typed_host(typed);
+        let token = creds.token(&mut setup.hosts, &key, &login)?;
+        for kind in creds.take_warnings() {
+            common::warn(&gitea_core::Error::new(kind));
+        }
+        token
+    };
+    if let Err(e) = crate::runtime::save_bookkeeping(&mut setup.hosts) {
         common::warn(&e);
     }
 

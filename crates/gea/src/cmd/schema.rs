@@ -27,7 +27,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[command(after_long_help = LONG_HELP)]
 pub struct Args {
     /// Only the commands under this one, e.g. `pr` or `issue list`
-    #[arg(value_name = "COMMAND", num_args = 0.., trailing_var_arg = true)]
+    #[arg(value_name = "COMMAND", num_args = 0..)]
     pub command: Vec<String>,
 }
 

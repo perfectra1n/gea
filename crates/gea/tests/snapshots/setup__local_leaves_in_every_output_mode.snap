@@ -79,7 +79,8 @@ Active account is now perf3ct on localhost:1
 -> Some(0)
 
 == gea schema topic list --jq .commands[0].command
--> Some(2)
+gea topic list
+-> Some(0)
 
 == gea help environment --json x
 -> Some(2)

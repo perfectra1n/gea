@@ -579,6 +579,7 @@ impl CredStore for FileStore {
                 if !hosts.set_web_session(host, login, Some(copy)) {
                     return Err(Error::new(ErrorKind::UnknownHost {
                         given: host.to_string(),
+                        login_as: host.to_string(),
                         known: Vec::new(),
                     }));
                 }
@@ -602,18 +603,182 @@ impl CredStore for FileStore {
 
 /// `GEA_TOKEN`, then `GITEA_TOKEN`.
 ///
-/// An environment token is **not host-scoped**: it is used for whichever host the command
-/// targets. That is exactly what CI wants and exactly what surprises someone who exported a
-/// token for one instance and then talked to another — which is why the resulting
-/// [`TokenSource::Env`] names the variable, so the 401 can say so.
+/// An environment token is for the instance the environment names, when it names one
+/// ([`env_instance`]): `GITEA_HOST=h GITEA_TOKEN=… gea …`, or a Gitea Actions job's
+/// `GITEA_SERVER_URL`. It is never sent to any other host, whatever selected that host (`--host`,
+/// a checkout's remote, `hosts.toml`'s `active`): a runner whose `hosts.toml` saves another
+/// instance must not hand that instance the job's token. Such a host gets its own saved
+/// credential, or none. When the environment names no instance the token is used for whichever
+/// host the command targets, as a bare `GEA_TOKEN=… gea --host h …` asks; the resulting
+/// [`TokenSource::Env`] names the variable, so a 401 can say which token was refused.
 pub struct EnvStore<'a> {
     env: &'a dyn Env,
+    /// Serve only the instance the environment names: with none named, no host at all. See
+    /// [`EnvStore::bound_only`].
+    bound_only: bool,
+    /// The host the user typed on the command line (`--host`, or `-R host/owner/name`), if they
+    /// did. See [`EnvStore::typed_host`].
+    typed_host: Option<HostKey>,
+    /// Why a token was held back, and what [`EnvStore::serves`] could not decide quietly, for the
+    /// caller to say: a token the environment holds is never dropped in silence.
+    warnings: RefCell<Vec<ErrorKind>>,
 }
 
 impl<'a> EnvStore<'a> {
     pub fn new(env: &'a dyn Env) -> Self {
-        Self { env }
+        Self { env, bound_only: false, typed_host: None, warnings: RefCell::new(Vec::new()) }
     }
+
+    /// An environment token for the instance the environment names and nothing else: with no
+    /// instance named, none is served. For the git credential helper, which git runs for any
+    /// host it is configured for, and which must not hand a bare `GEA_TOKEN` to whichever one
+    /// asks.
+    pub fn bound_only(env: &'a dyn Env) -> Self {
+        Self { bound_only: true, ..Self::new(env) }
+    }
+
+    /// The host the user typed on the command line (`--host`, or `-R host/owner/name`), so that
+    /// their own token (`GEA_TOKEN`, `GEA_WEB_SESSION`) follows it although a last-resort
+    /// variable (`GITEA_INSTANCE_URL`, Actions' `GITEA_SERVER_URL`) names another instance:
+    /// typing a host with a token one exported is a pairing the user made. Not `GITEA_TOKEN`, which a CI platform may set: it
+    /// stays with the instance the environment names. Nor past `GEA_HOST`/`GITEA_HOST`, which pair
+    /// a host with the environment's token explicitly.
+    #[must_use]
+    pub fn typed_host(mut self, host: Option<HostKey>) -> Self {
+        self.typed_host = host;
+        self
+    }
+
+    /// Whether the environment's secret for `slot` may be sent to `host`. When it may not, a
+    /// warning says why: the variable, the instance it is for and the variable that names that
+    /// instance. A token is for the instance `GEA_HOST`/`GITEA_HOST` names; failing those, the one
+    /// `GITEA_INSTANCE_URL` or Actions' `GITEA_SERVER_URL` names, unless the user typed `--host`
+    /// with a token of their own ([`EnvStore::typed_host`]); failing all of them, any host,
+    /// unless this store is [`bound_only`](EnvStore::bound_only). A named instance `hosts.toml`
+    /// saves twice binds the token to nothing, with that refusal as the warning.
+    ///
+    /// The answer is a yes or a no: the secret itself is never kept for it.
+    pub fn serves(&self, host: &HostKey, hosts: &Hosts, slot: Slot) -> bool {
+        self.held_in(host, hosts.get(host), hosts, slot).is_some()
+    }
+
+    /// [`EnvStore::serves`] for `candidate`, an entry not saved yet: judged as the entry it would
+    /// be, its scheme included, so a token for `https://h` is never adopted for `http://h`.
+    pub fn serves_entry(
+        &self,
+        candidate: &super::hosts::HostEntry,
+        hosts: &Hosts,
+        slot: Slot,
+    ) -> bool {
+        self.held_in(&candidate.name, Some(candidate), hosts, slot).is_some()
+    }
+
+    /// The variable holding the environment's secret for `slot`, when [`EnvStore::serves`] says
+    /// it may go to `host`, whose entry is `entry`. The value read to find it is wiped at once.
+    fn held_in(
+        &self,
+        host: &HostKey,
+        entry: Option<&super::hosts::HostEntry>,
+        hosts: &Hosts,
+        slot: Slot,
+    ) -> Option<String> {
+        let found = slot_vars(slot).iter().find_map(|var| {
+            self.env.lookup(var).map(|mut found| {
+                found.value.zeroize();
+                found.name
+            })
+        })?;
+        let users_own = found.starts_with("GEA_");
+        // By the variable that actually answered: an aliasing environment answers `GEA_HOST` from
+        // the official Gitea CLI's `GITEA_CLI_HOST`, and the warning must name what was set.
+        let named = ["GEA_HOST", "GITEA_HOST"]
+            .into_iter()
+            .find_map(|var| self.env.lookup(var).map(|found| (found.name, found.value)))
+            .or_else(|| {
+                let typed = users_own && self.typed_host.as_ref() == Some(host);
+                env_fallback_instance(self.env)
+                    .filter(|_| !typed)
+                    .map(|(var, url)| (var.to_owned(), url))
+            });
+        // The host as a later run reads it: its whole address where its name alone would read
+        // back with another scheme.
+        let spelled = entry.and_then(super::hosts::HostEntry::host_flag);
+        let held = |problem: String| {
+            self.warnings.borrow_mut().push(ErrorKind::Warning {
+                problem,
+                fix: crate::error::WarningFix::NameTheInstance {
+                    var: found.clone(),
+                    host: spelled.clone().unwrap_or_else(|| host.to_string()),
+                },
+            });
+            None
+        };
+        let Some((by, url)) = named else {
+            if self.bound_only {
+                return held(format!(
+                    "${found} names no instance, so the git credential helper does not give it to \
+                     git for {host}"
+                ));
+            }
+            return Some(found);
+        };
+        // The host, and, when the variable names a scheme, the same scheme and port: a token
+        // issued for `https://h` never travels to `http://h`.
+        let is_host = match hosts.resolve(&url) {
+            Ok(Some(named)) => named.name == *host && named.named_by(&url),
+            Ok(None) => {
+                HostKey::parse(&url).is_ok_and(|key| key == *host)
+                    && entry.is_none_or(|e| e.named_by(&url))
+            }
+            Err(e) => {
+                self.warnings.borrow_mut().push(*e.kind);
+                return None;
+            }
+        };
+        if is_host {
+            return Some(found);
+        }
+        held(format!(
+            "${found} is for {} (${by} names it), so gea did not send it to {host}",
+            crate::http::redact::typed(&url)
+        ))
+    }
+
+    /// Why [`EnvStore::serves`] held a token back, once each.
+    pub fn take_warnings(&self) -> Vec<ErrorKind> {
+        std::mem::take(&mut *self.warnings.borrow_mut())
+    }
+}
+
+/// The variables the environment's secret for `slot` is read from, in order.
+fn slot_vars(slot: Slot) -> &'static [&'static str] {
+    match slot {
+        Slot::Api => TOKEN_VARS,
+        Slot::Web => WEB_SESSION_VARS,
+    }
+}
+
+/// The instance the environment names, with the variable that named it: `GEA_HOST`,
+/// `GITEA_HOST`, `GITEA_INSTANCE_URL`, then, inside Gitea Actions (`GITEA_ACTIONS=true`) only,
+/// `GITEA_SERVER_URL`, the instance the job runs on. An environment token is for this instance
+/// alone ([`EnvStore`]).
+pub fn env_instance(env: &dyn Env) -> Option<(&'static str, String)> {
+    ["GEA_HOST", "GITEA_HOST"]
+        .into_iter()
+        .find_map(|var| env.get(var).map(|url| (var, url)))
+        .or_else(|| env_fallback_instance(env))
+}
+
+/// The environment's last-resort instance, when nothing else names one: `GITEA_INSTANCE_URL`
+/// (the official Gitea CLI's name), then, only inside Gitea Actions (`GITEA_ACTIONS=true`),
+/// `GITEA_SERVER_URL`, which the runner sets to the instance the job runs on. Outside Actions
+/// `GITEA_SERVER_URL` is ignored: it is too generic a name to trust on a developer machine.
+pub fn env_fallback_instance(env: &dyn Env) -> Option<(&'static str, String)> {
+    env.get("GITEA_INSTANCE_URL").map(|url| ("GITEA_INSTANCE_URL", url)).or_else(|| {
+        (env.get("GITEA_ACTIONS").as_deref() == Some("true"))
+            .then(|| env.get("GITEA_SERVER_URL").map(|url| ("GITEA_SERVER_URL", url)))
+            .flatten()
+    })
 }
 
 impl CredStore for EnvStore<'_> {
@@ -623,26 +788,20 @@ impl CredStore for EnvStore<'_> {
 
     fn get(
         &self,
-        _host: &HostKey,
+        host: &HostKey,
         _login: &str,
         slot: Slot,
-        _hosts: &Hosts,
+        hosts: &Hosts,
     ) -> Result<Option<Token>> {
-        let vars = match slot {
-            Slot::Api => TOKEN_VARS,
-            Slot::Web => WEB_SESSION_VARS,
+        let Some(var) = self.held_in(host, hosts.get(host), hosts, slot) else { return Ok(None) };
+        // Named by the variable actually set, which an aliasing environment may answer from
+        // another name: the 401 has to point at the variable the user exported.
+        let Some(super::EnvValue { name, value: mut plain }) = self.env.lookup(&var) else {
+            return Ok(None);
         };
-        for var in vars {
-            if let Some(found) = self.env.lookup(var) {
-                // Named by the variable actually set, which an aliasing environment may answer
-                // from another name: the 401 has to point at the variable the user exported.
-                let super::EnvValue { name, value: mut plain } = found;
-                let secret = SecretString::from(plain.as_str());
-                plain.zeroize();
-                return Ok(Some(Token::new(secret, TokenSource::Env { var: name })));
-            }
-        }
-        Ok(None)
+        let secret = SecretString::from(plain.as_str());
+        plain.zeroize();
+        Ok(Some(Token::new(secret, TokenSource::Env { var: name })))
     }
 
     fn set(
@@ -680,6 +839,12 @@ pub struct Credentials<'a> {
     forced: Option<CredentialStore>,
     preference: CredentialStore,
     insecure: bool,
+    /// Read the environment through [`EnvStore::bound_only`]. See [`Credentials::env_bound_only`].
+    env_bound_only: bool,
+    /// Record in `hosts.toml` which store answered. See [`Credentials::record_store`].
+    record_store: bool,
+    /// The host typed on the command line, for the environment store ([`EnvStore::typed_host`]).
+    typed_host: Option<HostKey>,
     warnings: Vec<ErrorKind>,
 }
 
@@ -718,8 +883,47 @@ impl<'a> Credentials<'a> {
             forced,
             preference: CredentialStore::default(),
             insecure: false,
+            env_bound_only: false,
+            record_store: true,
+            typed_host: None,
             warnings,
         }
+    }
+
+    /// Whether reading a credential notes in `hosts.toml` which store answered
+    /// (`credential_store`), the probe result that spares the next run a doomed keyring round
+    /// trip. Off for a dry run, which writes nothing to the configuration. Storing a credential
+    /// records its store whatever this says: a renewed credential and where it is are one
+    /// thing, and a record left pointing at the old store would have the next run read the
+    /// stale copy.
+    #[must_use]
+    pub fn record_store(mut self, yes: bool) -> Self {
+        self.record_store = yes;
+        self
+    }
+
+    /// Take a token from the environment only for the instance the environment names
+    /// ([`EnvStore::bound_only`]): for the git credential helper.
+    #[must_use]
+    pub fn env_bound_only(mut self) -> Self {
+        self.env_bound_only = true;
+        self
+    }
+
+    /// The host the user typed on the command line, if they did ([`EnvStore::typed_host`]).
+    #[must_use]
+    pub fn typed_host(mut self, host: Option<HostKey>) -> Self {
+        self.typed_host = host;
+        self
+    }
+
+    fn env_store(&self) -> EnvStore<'a> {
+        let store = if self.env_bound_only {
+            EnvStore::bound_only(self.env)
+        } else {
+            EnvStore::new(self.env)
+        };
+        store.typed_host(self.typed_host.clone())
     }
 
     /// The `config.toml` `credential_store` preference. Loses to
@@ -791,7 +995,7 @@ impl<'a> Credentials<'a> {
         match kind {
             CredentialStore::Keyring => self.keyring.get(host, login, slot, hosts),
             CredentialStore::File => self.file.get(host, login, slot, hosts),
-            CredentialStore::Env => EnvStore::new(self.env).get(host, login, slot, hosts),
+            CredentialStore::Env => self.env_store().get(host, login, slot, hosts),
         }
     }
 
@@ -865,10 +1069,17 @@ impl<'a> Credentials<'a> {
         // into `hosts.toml`, and every later run — with that variable now unset — would consult
         // only the environment, find nothing, and report "you are not logged in" while the
         // token sat in the file one line below. Found exactly that way.
-        let may_cache = self.forced.is_none() && !self.insecure;
+        let may_cache = self.record_store && self.forced.is_none() && !self.insecure;
 
         for kind in self.read_order(hosts, host) {
-            let got = self.get_from(kind, host, login, slot, hosts);
+            let got = if kind == CredentialStore::Env {
+                let store = self.env_store();
+                let got = store.get(host, login, slot, hosts);
+                self.warnings.extend(store.take_warnings());
+                got
+            } else {
+                self.get_from(kind, host, login, slot, hosts)
+            };
             match got {
                 Ok(Some(t)) => {
                     if may_cache {
@@ -949,6 +1160,10 @@ impl<'a> Credentials<'a> {
             let wrote = self.set_in(CredentialStore::Keyring, host, login, slot, token, hosts);
             match wrote {
                 Ok(source) => {
+                    // Where the credential now is, recorded with it, and the file's copy, now
+                    // stale, removed: a renewal read back from the wrong store is a session
+                    // whose refresh token is already spent. Recorded even in a dry run.
+                    self.file.delete(host, login, slot, hosts)?;
                     hosts.set_cached_store(host, CredentialStore::Keyring);
                     hosts.save_if_dirty()?;
                     return Ok(source);
@@ -970,6 +1185,8 @@ impl<'a> Credentials<'a> {
             CredentialStore::File
         };
         let source = self.set_in(kind, host, login, slot, token, hosts)?;
+        // Recorded with the credential, even in a dry run (see above): a store recorded as the
+        // keyring would be read first, and hold the stale copy.
         hosts.set_cached_store(host, kind);
         hosts.save_if_dirty()?;
         Ok(source)
@@ -1134,6 +1351,195 @@ mod tests {
             hosts.save_if_dirty().unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{typed}: nothing renamed");
         }
+    }
+
+    /// Bug this prevents: a Gitea Actions job's token sent to whichever instance a runner's
+    /// `hosts.toml` made active. An environment token is for the instance the environment names
+    /// and no other; with none named, it is for whichever host the command targets.
+    #[test]
+    fn an_environment_token_is_for_the_instance_the_environment_names() {
+        let (_d, hosts, saved) = fixture();
+        let job = HostKey::parse("ci.example").unwrap();
+        let actions = |url: &str| {
+            MapEnv::new()
+                .with("GITEA_ACTIONS", "true")
+                .with("GITEA_SERVER_URL", url)
+                .with("GITEA_TOKEN", "job-token")
+        };
+        let token_for = |env: &MapEnv, host: &HostKey| {
+            EnvStore::new(env).get(host, "perf3ct", Slot::Api, &hosts).unwrap()
+        };
+        for env in [
+            actions("https://ci.example"),
+            MapEnv::new().with("GITEA_INSTANCE_URL", "https://ci.example").with("GEA_TOKEN", "t"),
+            MapEnv::new().with("GITEA_HOST", "ci.example").with("GITEA_TOKEN", "t"),
+        ] {
+            assert!(token_for(&env, &saved).is_none(), "another instance gets nothing");
+            assert!(token_for(&env, &job).is_some(), "its own instance gets it");
+        }
+        // Named by the saved instance's URL in any spelling, the saved instance gets it.
+        assert!(token_for(&actions("https://GIT.example.org/"), &saved).is_some());
+        // Outside Actions, GITEA_SERVER_URL names nothing, and the token goes where it is sent.
+        let laptop =
+            MapEnv::new().with("GITEA_SERVER_URL", "https://ci.example").with("GEA_TOKEN", "t");
+        assert!(token_for(&laptop, &saved).is_some());
+        assert!(token_for(&MapEnv::new().with("GEA_TOKEN", "t"), &saved).is_some());
+        // An instance that is no host binds the token to nothing.
+        assert!(token_for(&actions("https://"), &saved).is_none());
+    }
+
+    /// Bug this prevents: an environment naming an instance `hosts.toml` saves twice silently
+    /// sending no token, as though it were for another host. It still sends none, and says why.
+    #[test]
+    fn an_instance_saved_twice_is_a_warning_not_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let text: String = ["https://a:t0kenAAAA1@h.example", "https://b:t0kenBBBB2@h.example"]
+            .iter()
+            .map(|n| format!("[[hosts]]\nname = \"{n}\"\nurl = \"https://h.example\"\n\n"))
+            .collect();
+        crate::config::write_atomic(&path, &text, Some(0o600)).unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        hosts.take_warnings();
+        let key = hosts.keys()[0].clone();
+        let env = MapEnv::new().with("GEA_HOST", "h.example").with("GEA_TOKEN", "t");
+        let store = EnvStore::new(&env);
+        assert!(store.get(&key, "", Slot::Api, &hosts).unwrap().is_none());
+        let said = format!("{:?}", store.take_warnings());
+        assert!(said.contains("both"), "{said}");
+    }
+
+    /// Bug this prevents: a token the environment issued for `https://h` sent to `http://h`, or to
+    /// `https://h:8443`. The instance the environment names is matched by scheme and effective
+    /// port as well as by host, as the credential helper matches git's request; a name with no
+    /// scheme is the saved host's, as it is everywhere.
+    #[test]
+    fn an_environment_token_keeps_to_its_instances_scheme_and_port() {
+        let (_d, hosts, saved) = fixture();
+        let token_for = |named: &str| {
+            let env = MapEnv::new().with("GITEA_HOST", named).with("GITEA_TOKEN", "t");
+            EnvStore::new(&env).get(&saved, "perf3ct", Slot::Api, &hosts).unwrap()
+        };
+        for named in ["git.example.org", "https://git.example.org", "https://git.example.org:443/"]
+        {
+            assert!(token_for(named).is_some(), "{named}");
+        }
+        for named in ["http://git.example.org", "https://git.example.org:8443"] {
+            assert!(token_for(named).is_none(), "{named}");
+        }
+    }
+
+    /// Bug this prevents: the remedy for a token held back from a plain-http instance naming it
+    /// in a way a later run reads as https. `export GEA_HOST=…` is spelled as `--host` is, with
+    /// the whole address where the name alone would read back with another scheme.
+    #[test]
+    fn the_remedy_names_the_host_as_a_later_run_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hosts = Hosts::empty_at(&dir.path().join("hosts.toml"));
+        let key = hosts.add_host("http://plain.example:3000").unwrap().name.clone();
+        let env = MapEnv::new().with("GITEA_HOST", "https://ci.example").with("GITEA_TOKEN", "t");
+        let store = EnvStore::new(&env);
+        assert!(store.get(&key, "", Slot::Api, &hosts).unwrap().is_none());
+        let fixes: Vec<String> = store
+            .take_warnings()
+            .into_iter()
+            .filter_map(|k| match k {
+                ErrorKind::Warning {
+                    fix: crate::error::WarningFix::NameTheInstance { host, .. },
+                    ..
+                } => Some(host),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fixes, ["http://plain.example:3000"]);
+    }
+
+    /// One keyring two `Credentials` share, as two runs on one machine share the real one.
+    struct Shared<'k>(&'k FakeKeyring);
+
+    impl CredStore for Shared<'_> {
+        fn kind(&self) -> CredentialStore {
+            self.0.kind()
+        }
+        fn get(
+            &self,
+            host: &HostKey,
+            login: &str,
+            slot: Slot,
+            hosts: &Hosts,
+        ) -> Result<Option<Token>> {
+            self.0.get(host, login, slot, hosts)
+        }
+        fn set(
+            &self,
+            host: &HostKey,
+            login: &str,
+            slot: Slot,
+            token: &SecretString,
+            hosts: &mut Hosts,
+        ) -> Result<TokenSource> {
+            self.0.set(host, login, slot, token, hosts)
+        }
+        fn delete(&self, host: &HostKey, login: &str, slot: Slot, hosts: &mut Hosts) -> Result<()> {
+            self.0.delete(host, login, slot, hosts)
+        }
+    }
+
+    /// Bug this prevents: a dry run renewing a credential into another store than the one
+    /// `hosts.toml` records, and leaving the record as it was, so the next run read the stale
+    /// copy first, its refresh token already spent. A renewed credential and where it is are one
+    /// thing: a write always records its store, and moving to the keyring removes the file's
+    /// stale copy. Only the probe result a read would cache is withheld from a dry run.
+    #[test]
+    fn a_dry_run_renewal_records_where_the_credential_now_is() {
+        let env = MapEnv::new();
+        // From the file to the keyring.
+        let (_d, mut hosts, key) = fixture();
+        hosts.add_login(&key, "perf3ct", Some("old-in-file".into()), vec![], None).unwrap();
+        hosts.set_cached_store(&key, CredentialStore::File);
+        hosts.save().unwrap();
+        let keyring = FakeKeyring::new();
+        let mut dry = Credentials::new(&env)
+            .with_preference(CredentialStore::Keyring)
+            .record_store(false)
+            .with_keyring(Box::new(Shared(&keyring)));
+        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        let mut hosts = Hosts::load_at(hosts.path()).unwrap();
+        let mut next = Credentials::new(&env)
+            .with_preference(CredentialStore::Keyring)
+            .with_keyring(Box::new(Shared(&keyring)));
+        let got = next.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
+        assert_eq!(got.expose(), "renewed", "file to keyring");
+        let on_disk = std::fs::read_to_string(hosts.path()).unwrap();
+        assert!(!on_disk.contains("old-in-file"), "the stale copy is gone: {on_disk}");
+
+        // From the keyring to the file, when the keyring is out of reach for the dry run.
+        let (_d, mut hosts, key) = fixture();
+        let keyring =
+            FakeKeyring::new().holding(key.as_str(), "perf3ct", Slot::Api, "old-in-keyring");
+        hosts.set_cached_store(&key, CredentialStore::Keyring);
+        hosts.save().unwrap();
+        let mut dry = Credentials::new(&env)
+            .record_store(false)
+            .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
+        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        let mut hosts = Hosts::load_at(hosts.path()).unwrap();
+        let mut next = Credentials::new(&env).with_keyring(Box::new(Shared(&keyring)));
+        let got = next.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
+        assert_eq!(got.expose(), "renewed", "keyring to file");
+    }
+
+    /// Bug this prevents: a held-back environment token copied into a decision that only needed
+    /// a yes or a no. `serves` answers without handing out the secret.
+    #[test]
+    fn whether_an_environment_token_serves_a_host_is_a_yes_or_a_no() {
+        let (_d, hosts, saved) = fixture();
+        let env = MapEnv::new().with("GITEA_HOST", "other.example").with("GITEA_TOKEN", "t");
+        let store = EnvStore::new(&env);
+        assert!(!store.serves(&saved, &hosts, Slot::Api));
+        assert_eq!(store.take_warnings().len(), 1, "held back aloud");
+        let env = MapEnv::new().with("GITEA_TOKEN", "t");
+        assert!(EnvStore::new(&env).serves(&saved, &hosts, Slot::Api));
     }
 
     #[test]

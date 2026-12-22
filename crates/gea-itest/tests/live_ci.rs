@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gea_itest::runner::{echo_unseen, unique_marker, workflow_yaml};
+use gea_itest::runner::{echo_unseen, fail_after, unique_marker, workflow_yaml};
 use gea_itest::{
     Instance, TestRepo, commit_and_push, cover, git, instance_or_skip, runner_or_skip,
 };
@@ -164,10 +164,7 @@ impl Pushed {
 /// The `ok` + `bad` pair every failing test uses: `ok` prints its marker and passes, `bad` prints
 /// its marker and exits 1.
 fn ok_and_bad(marker_ok: &str, marker_bad: &str) -> [(String, String); 2] {
-    [
-        ("ok".to_owned(), echo_unseen(marker_ok)),
-        ("bad".to_owned(), format!("{}\nexit 1", echo_unseen(marker_bad))),
-    ]
+    [("ok".to_owned(), echo_unseen(marker_ok)), ("bad".to_owned(), fail_after(marker_bad))]
 }
 
 fn as_refs(jobs: &[(String, String)]) -> Vec<(&str, &str)> {
@@ -357,13 +354,7 @@ fn status_in_a_checkout_lists_its_failing_workflow() {
     let runner = runner_or_skip!(inst);
     cover!(porcelain: ["status"], hits: ["getWorkflowRuns"]);
     let marker = unique_marker("status-red");
-    let p = Pushed::new(
-        inst,
-        "status-red",
-        "main",
-        "[push]",
-        &[("bad", &format!("{}\nexit 1", echo_unseen(&marker)))],
-    );
+    let p = Pushed::new(inst, "status-red", "main", "[push]", &[("bad", &fail_after(&marker))]);
     let runs = p.wait(1, runner);
     let id = id_of(&runs[0]);
     assert_eq!(runs[0]["conclusion"], "failure", "{runs:?}");
@@ -510,7 +501,7 @@ fn run_view_and_logs_accept_numbers_urls_and_job_names() {
         &[
             ("lint-a", &echo_unseen(&ma)),
             ("lint-b", &echo_unseen(&mb)),
-            ("bad", &format!("{}\nexit 1", echo_unseen(&mbad))),
+            ("bad", &fail_after(&mbad)),
         ],
     );
     let slug = p.slug();
@@ -1226,7 +1217,7 @@ fn workflow_run_follow_prints_the_jobs_log_and_exits_1_on_failure() {
         hits: ["ActionsDispatchWorkflow", "listWorkflowRunJobs", "downloadActionsRunJobLogs", "ActionsListWorkflowRuns"],
     );
     let marker = unique_marker("dispatched");
-    let script = format!("{}\nexit 1", echo_unseen(&marker));
+    let script = fail_after(&marker);
     let p = Pushed::new(inst, "wf-follow", "main", "[workflow_dispatch]", &[("bad", &script)]);
     let slug = p.slug();
 

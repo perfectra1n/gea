@@ -476,6 +476,33 @@ impl HostEntry {
         self.extra.keys().chain(self.logins.iter().flat_map(|l| l.extra.keys())).map(String::as_str)
     }
 
+    /// Whether a request over `protocol` to `authority` (git's credential `protocol=` and
+    /// `host=`) goes where this instance is saved as being: the same scheme, `http` or `https`
+    /// only, and the same effective port (443 is https's when none is written, 80 http's), or the
+    /// safe upgrade, https to an instance saved as http (on its saved port, or 443 when it saved
+    /// none). The host itself is matched by [`Hosts::match_prefix`]. So a token saved for
+    /// `https://h` is never handed to `http://h` or to `https://h:80`, and one goes over plain
+    /// http only to an instance saved as `http://`.
+    pub fn serves_origin(&self, protocol: &str, authority: &str) -> bool {
+        let protocol = protocol.to_ascii_lowercase();
+        let asked = format!("{protocol}://{authority}/");
+        match protocol.as_str() {
+            "http" | "https" if same_origin(&self.url, &asked) => true,
+            // The one step allowed: an instance saved as http reached over https, a safer road to
+            // the same host. On the port it saved, when it saved one; otherwise https's own. Never
+            // the other way: a token saved for https never travels over http.
+            "https" => upgraded(&self.url, &asked),
+            _ => false,
+        }
+    }
+
+    /// Whether a URL that names this instance with a scheme (`GEA_HOST=https://h`) names it as
+    /// it is saved: the same scheme and effective port, as [`HostEntry::serves_origin`] matches
+    /// git's request. A name with no scheme is the saved host's, whatever its scheme.
+    pub fn named_by(&self, named: &str) -> bool {
+        !named.contains("://") || same_origin(&self.url, named)
+    }
+
     /// The REST base, e.g. `https://example.org/gitea/api/v1`.
     pub fn api_base(&self) -> String {
         format!("{}/api/v1", self.url.trim_end_matches('/'))
@@ -530,6 +557,33 @@ struct SavedHosts<'a> {
     active: Option<&'a HostKey>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<&'a HostEntry>,
+}
+
+/// Whether `a` and `b` are one origin's: the same scheme and the same effective port (443 for
+/// https and 80 for http when none is written). The one rule for handing a credential to an
+/// address: [`HostEntry::serves_origin`] and [`HostEntry::named_by`] both ask it.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme().eq_ignore_ascii_case(b.scheme())
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `asked`, an https URL, reaches the http instance `saved` by the safe upgrade: the same
+/// host over https, on the port `saved` writes, or on 443 when it writes none.
+fn upgraded(saved: &str, asked: &str) -> bool {
+    match (url::Url::parse(saved), url::Url::parse(asked)) {
+        (Ok(saved), Ok(asked)) => {
+            saved.scheme().eq_ignore_ascii_case("http")
+                && asked.scheme().eq_ignore_ascii_case("https")
+                && saved.host_str() == asked.host_str()
+                && asked.port_or_known_default() == Some(saved.port().unwrap_or(443))
+        }
+        _ => false,
+    }
 }
 
 /// The parsed `hosts.toml`, plus the warnings gathered while loading it.
@@ -1011,7 +1065,11 @@ impl Hosts {
     pub fn instance_unset(&mut self, key: &HostKey, k: InstanceKey) -> Result<Vec<InstanceKey>> {
         let known = self.known();
         let Some(entry) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         let settings = &mut entry.settings;
         let mut removed = Vec::new();
@@ -1079,7 +1137,11 @@ impl Hosts {
     ) -> Result<()> {
         let known = self.known();
         let Some(host) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         match host.login_mut(user) {
             Some(l) => {
@@ -1116,7 +1178,11 @@ impl Hosts {
     pub fn remove_login(&mut self, key: &HostKey, user: &str) -> Result<bool> {
         let known = self.known();
         let Some(host) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         let before = host.logins.len();
         host.logins.retain(|l| l.user != user);
@@ -1135,7 +1201,11 @@ impl Hosts {
     pub fn select_login(&mut self, key: &HostKey, user: &str) -> Result<()> {
         let known = self.known();
         let Some(host) = self.data.hosts.iter_mut().find(|h| &h.name == key) else {
-            return Err(Error::new(ErrorKind::UnknownHost { given: key.to_string(), known }));
+            return Err(Error::new(ErrorKind::UnknownHost {
+                given: key.to_string(),
+                login_as: key.to_string(),
+                known,
+            }));
         };
         if host.login(user).is_none() {
             let have: Vec<&str> = host.logins.iter().map(|l| l.user.as_str()).collect();
@@ -1221,9 +1291,9 @@ impl Hosts {
     ///
     /// Two deliberate limits:
     ///
-    /// - **A token must already be in the environment.** Adopting a host we have no credential
-    ///   for would only convert a clear "not one of your configured hosts" into a confusing
-    ///   401 later.
+    /// - **A token must already be in the environment, and be for this host** (see
+    ///   [`super::secrets::EnvStore`]). Adopting a host we have no credential for would only
+    ///   convert a clear "not one of your configured hosts" into a confusing 401 later.
     /// - **The entry is never persisted.** `dirty` is left untouched, so a one-off `--host`
     ///   cannot silently accumulate junk in the user's `hosts.toml`.
     pub fn adopt_env_host(&mut self, flag: Option<&str>, env: &dyn Env) -> Result<Option<HostKey>> {
@@ -1246,6 +1316,16 @@ impl Hosts {
         // stays in exactly one place.
         let mut entry = HostEntry::from_input(&given)?;
         let key = entry.name.clone();
+        // The token must be for this host: one the environment issued for another instance
+        // leaves this one "not configured", rather than adopted to be sent nothing.
+        let typed = flag.is_some().then(|| key.clone());
+        let store = super::secrets::EnvStore::new(env).typed_host(typed);
+        let served = store.serves_entry(&entry, self, super::secrets::Slot::Api);
+        // Said, not swallowed: the host is then "not configured", and this is why.
+        self.warnings.extend(store.take_warnings());
+        if !served {
+            return Ok(None);
+        }
         // The login is unknown until we ask the API; the token carries its own identity.
         entry.active_login = None;
         entry.credential_store = Some(CredentialStore::Env);
@@ -1374,9 +1454,27 @@ impl Hosts {
         }
     }
 
+    /// Refused as not configured, naming the host without any credentials typed into it: the
+    /// message and its `auth login --host` remedy are printed, and pasted.
     fn unknown_host(&self, given: &str) -> Error {
-        Error::new(ErrorKind::UnknownHost { given: given.to_owned(), known: self.known() })
+        // The echo of what was typed is masked the broad way; the command to paste names the
+        // host without its credentials, as a later run reads it.
+        let shown = crate::http::redact::typed(given);
+        let login_as = login_spelling(given).unwrap_or_else(|| shown.clone());
+        Error::new(ErrorKind::UnknownHost { given: shown, login_as, known: self.known() })
     }
+}
+
+/// How `gea auth login --host` must name the host `given` reads as, for a remedy to paste: without
+/// any credentials typed into it, and with its scheme where the name alone would read back with
+/// another one ([`HostEntry::host_flag`]). `None` when `given` reads as no host.
+pub fn login_spelling(given: &str) -> Option<String> {
+    let entry = HostEntry::from_input(given).ok()?;
+    let name = entry.name.without_credentials().unwrap_or_else(|| entry.name.clone());
+    Some(match entry.host_flag() {
+        Some(_) => format!("{}://{name}", entry.url.split_once("://")?.0),
+        None => name.to_string(),
+    })
 }
 
 /// [`Hosts::shown_as`], over `hosts`.
@@ -1712,7 +1810,7 @@ mod tests {
         let err =
             h.resolve_host(Some("git.exmaple.org"), &super::super::MapEnv::new()).unwrap_err();
         match &*err.kind {
-            ErrorKind::UnknownHost { given, known } => {
+            ErrorKind::UnknownHost { given, known, .. } => {
                 assert_eq!(given, "git.exmaple.org");
                 assert_eq!(known, &["codeberg.org".to_owned(), "git.example.org".to_owned()]);
             }
