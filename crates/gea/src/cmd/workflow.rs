@@ -1127,12 +1127,20 @@ pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args
     }
     if gitea_core::types::written_as_url(gitea_core::types::unwrapped(raw))
         || readings.contains(&UrlReading::Userinfo { git_login: false })
-        || gitea_core::types::url_tokens(raw).into_iter().any(masking_would_hide)
         || (looks_like_file(gitea_core::types::unwrapped(raw))
             && (gitea_core::types::written_as_address(raw)
                 || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(raw))))
     {
         return Err(address_refused(raw));
+    }
+    // A display name only: an `@` the display masking would hide behind, which a server reads
+    // as a path or a fragment, may still hide a password, so the name is refused for it.
+    if gitea_core::types::url_tokens(raw).into_iter().any(masking_would_hide) {
+        return Err(crate::args::Refusal::new(format!(
+            "{} is not a workflow: a URL in it holds an '@', which may hide a password; name the \
+             workflow by its file name (ci.yml), which always works, or by its path",
+            gitea_core::types::masked(raw)
+        )));
     }
     Ok(raw.to_owned())
 }
@@ -1753,6 +1761,8 @@ mod tests {
         ] {
             let e = workflow_arg(masked).unwrap_err().to_string();
             assert!(e.contains("not a workflow") && e.contains("always works"), "{e}");
+            // And it says why: the `@`, not a password it could see.
+            assert!(e.contains("a URL in it holds an '@', which may hide a password"), "{e}");
             assert!(!e.contains("Winter") && !e.contains("1234/x"), "{e}");
         }
         // A URL no parser reads (a password holding a `/`, `?` or `#`) cannot be read safely,
