@@ -68,6 +68,14 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
             gitea_core::types::masked(raw)
         )));
     }
+    // What looks enough like an address to be masked for display is not sent either.
+    if gitea_core::types::masked(raw) != raw {
+        return Err(Refusal::new(format!(
+            "{} looks like an address with a password in it, not a branch; --head takes BRANCH, \
+             OWNER:BRANCH or OWNER/REPO:BRANCH",
+            gitea_core::types::masked(raw)
+        )));
+    }
     let Some((owner, name)) = raw.split_once(':') else { return branch(raw) };
     let name_ok = |n: &str| {
         !n.is_empty()
@@ -83,7 +91,15 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
              and {owner:?} is no owner"
         )));
     }
-    name.parse::<RefName>().map(|_| raw.to_owned())
+    match why_not(name) {
+        None => Ok(raw.to_owned()),
+        // The whole value, masked: the part alone may be what masking would have missed.
+        Some(why) => Err(Refusal::new(format!(
+            "{} is not a branch: {name_shown} is not a valid branch name: {why}",
+            gitea_core::types::masked(raw),
+            name_shown = "the part after the first `:`"
+        ))),
+    }
 }
 
 /// What `git check-ref-format` would object to in `name`, if anything.
@@ -140,15 +156,16 @@ mod tests {
         let e = branch("ada:s3cret@forge.test/o/r").unwrap_err().to_string();
         assert!(e.contains("not a valid branch or tag name") && !e.contains("s3cret"), "{e}");
         assert_eq!(branch("fix@v2").unwrap(), "fix@v2");
-        for ok in [
-            "ada:bump-node@v20.x",
-            "ada/widget-fork:feature",
-            "a:b",
-            "x@y",
-            "feature/x",
-            "ada:s3cret@forge.test/o/r",
-        ] {
+        for ok in ["ada:bump-node@v20.x", "ada/widget-fork:feature", "a:b", "x@y", "feature/x"] {
             assert_eq!(head_branch(ok).unwrap(), ok);
+        }
+        // A value that looks enough like an address to be masked is not sent; nor shown, when a
+        // part of it is refused.
+        for credential in
+            ["ada:s3cret@forge.test/o/r", "ada:s3cret@forge.test:3000/o/r", "ada:s3cret@gitea/o/r"]
+        {
+            let e = head_branch(credential).expect_err(credential).to_string();
+            assert!(!e.contains("s3cret"), "{credential}: {e}");
         }
         for bad in [
             "https://ada:s3cret@forge.test/o/r",

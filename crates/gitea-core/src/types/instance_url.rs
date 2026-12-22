@@ -50,8 +50,13 @@ fn host(authority: &str, path: bool) -> bool {
     }
     match authority.rsplit_once(':') {
         Some((h, port)) => name(h) && digits(port),
+        // With nothing after it, a name is a host only when it ends in a top-level domain
+        // (`forge.test`), so `bump-node@v20.x` stays a name.
         None => {
-            name(authority) && (path || authority.split('.').filter(|l| !l.is_empty()).count() > 1)
+            let tld = authority.rsplit_once('.').is_some_and(|(rest, last)| {
+                !rest.is_empty() && last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+            name(authority) && (path || tld)
         }
     }
 }
@@ -289,7 +294,15 @@ mod tests {
             let shown = masked_text(text);
             assert!(!shown.contains(secret), "{text:?}: {shown}");
         }
-        for text in ["fix@v2", "a:b", "x@y", "ada:fix@v2", "mail me@home", "see a:b@c"] {
+        for text in [
+            "fix@v2",
+            "a:b",
+            "x@y",
+            "ada:fix@v2",
+            "mail me@home",
+            "see a:b@c",
+            "ada:bump-node@v20.x",
+        ] {
             assert_eq!(masked_text(text), text);
         }
     }
