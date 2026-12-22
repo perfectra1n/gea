@@ -226,6 +226,9 @@ fn delete_refuses_a_branch_open_pull_requests_use_unless_forced() {
     assert_eq!(err.exit_code(), 2, "{err}");
     let said = err.to_string();
     assert!(said.contains("#4 (based on it), #5 (its head)"), "{said}");
+    // The retarget names the one pull request and reaches this repository from anywhere.
+    assert!(said.contains("`gea pr edit 4 --base BASE --host forge.test -R o/r`"), "{said}");
+    t::assert_pasteable(&said);
     assert!(!said.contains("#6"), "{said}");
     assert!(said.contains("--force"), "{said}");
     assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));

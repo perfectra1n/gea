@@ -194,7 +194,7 @@ pub async fn delete(
                 let used =
                     crate::cmd::pr::cleanup::branch_used_by(&api, &slug, b.as_str(), None).await?;
                 if !used.is_empty() {
-                    return Err(in_use(b.as_str(), &slug, &used));
+                    return Err(in_use(b.as_str(), rt.host(), &slug, &used));
                 }
             }
             Ok(found)
@@ -218,14 +218,15 @@ pub async fn delete(
 
 /// The refusal to delete `branch`, which the open pull requests `used` use: deleting it would
 /// close them. Names each, and what frees the branch.
-fn in_use(branch: &str, slug: &RepoSlug, used: &[crate::cmd::pr::cleanup::UsedBy]) -> Error {
-    let list: Vec<String> = used.iter().map(ToString::to_string).collect();
-    usage(defang_line(&format!(
-        "branch {branch} of {slug} is used by open pull request(s) {}, which deleting it would \
-         close; retarget the ones based on it (`gea pr edit NUMBER --base BASE`) and merge or \
-         close the ones whose head it is first, or pass --force to delete it anyway",
-        list.join(", ")
-    )))
+fn in_use(
+    branch: &str,
+    host: &gitea_core::config::HostKey,
+    slug: &RepoSlug,
+    used: &[crate::cmd::pr::cleanup::UsedBy],
+) -> Error {
+    // What frees it, as `pr clean` says it: the retarget command reaching this repository.
+    let said = crate::cmd::pr::cleanup::in_use(branch, host, slug, used, false);
+    usage(defang_line(&format!("{said}; or pass --force to delete it anyway")))
 }
 
 #[cfg(test)]
