@@ -484,15 +484,12 @@ pub async fn run(
                 let place = BaseBranch { slug: &found.slug, name: base, remote: remote.as_deref() };
                 return Err(explain_manual_refusal(err, commit, &place));
             }
-            (Err(err), _) => {
-                let err = blocked_by_dependencies(&api, &found, err).await;
-                return Err(match &strategy {
-                    Strategy::Merge { when: When::ChecksPass, .. } => {
-                        maybe_scheduled(err, &found, rt.host())
-                    }
-                    _ => err,
-                });
+            // `--auto` that failed may have been scheduled all the same: what it says about that
+            // is kept, never replaced by a reading of the dependencies.
+            (Err(err), Strategy::Merge { when: When::ChecksPass, .. }) => {
+                return Err(maybe_scheduled(err, &found, rt.host()));
             }
+            (Err(err), _) => return Err(blocked_by_dependencies(&api, &found, err).await),
         }
     }
     report(rt, &found, &strategy);
@@ -1153,7 +1150,7 @@ mod tests {
     /// refusal names the open dependencies; a 500 with none open stays the server's error.
     #[test]
     fn a_merge_blocked_by_an_open_dependency_names_it() {
-        let run = |deps: &'static str| {
+        let run_with = |extra: &[&str], deps: &'static str| {
             let pr = r#"{"number":5,"title":"t","state":"open","mergeable":true,
                 "html_url":"https://forge.test/acme/r/pulls/5",
                 "head":{"ref":"feature","sha":"0123456789abcdef0123456789abcdef01234567"},
@@ -1172,8 +1169,16 @@ mod tests {
             );
             let fake =
                 Arc::new(testing::on(fake, "POST", MERGE, Canned::json(500, r#"{"message":""}"#)));
-            testing::run_argv(&["pr", "merge", "5", "-R", "acme/r"], fake, testing::checkout)
+            let mut argv = vec!["pr", "merge", "5", "-R", "acme/r"];
+            argv.extend_from_slice(extra);
+            testing::run_argv(&argv, fake, testing::checkout)
         };
+        let run = |deps: &'static str| run_with(&[], deps);
+        // `--auto` whose request failed may have been scheduled all the same: that says so, and
+        // is never replaced by the dependencies.
+        let err = run_with(&["--auto"], r#"[{"number":3,"state":"open"}]"#).expect_err("failed");
+        let hint = err.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("--disable-auto"), "{hint}");
         let err = run(r#"[{"number":3,"state":"open"},{"number":4,"state":"closed"},{"number":9,"state":"open","repository":{"full_name":"other/lib"}}]"#)
             .expect_err("blocked");
         assert_eq!(err.exit_code(), 1, "{err}");
