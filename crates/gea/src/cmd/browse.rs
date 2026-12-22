@@ -219,6 +219,15 @@ impl FromStr for Target {
                 gitea_core::types::masked(s)
             )));
         }
+        // `USER:PASS@HOST/path` with any host, one word included: rare enough in a repository's
+        // path to refuse, with the way to name such a path anyway, a leading `./`.
+        if !s.starts_with("./") && gitea_core::types::credentials_before_a_path(s) {
+            return Err(Refusal::new(format!(
+                "{} reads as an address with a password in it; if it is a path in the \
+                 repository, write it with a leading ./",
+                gitea_core::types::masked(s)
+            )));
+        }
         // `#42` is the issue, as everywhere else in gea.
         let digits = s.strip_prefix('#').unwrap_or(s);
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -580,6 +589,11 @@ mod tests {
         ));
         assert!(matches!("a:b/c.rs".parse::<Target>(), Ok(Target::Path { .. })));
         assert!(matches!("docs/a:b@c/d.md".parse::<Target>(), Ok(Target::Path { .. })));
+        // A one-word host before a path too: a browse target is a path in the repository, and
+        // a `USER:PASS@` in front of one is not, unless written as one, with a leading `./`.
+        let e = "ada:s3cret@gitea/o/r".parse::<Target>().unwrap_err().to_string();
+        assert!(e.contains("./") && !e.contains("s3cret"), "{e}");
+        assert!(matches!("./ada:s3cret@gitea/o/r".parse::<Target>(), Ok(Target::Path { .. })));
         for refused in [
             "ada:s3cret@forge.test:3000/o/r",
             "ada:s3cret@10.0.0.1/o/r",

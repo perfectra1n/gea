@@ -78,7 +78,8 @@ fn real_host(authority: &str, path: bool) -> bool {
         });
     }
     let name = |h: &str| {
-        !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        !h.is_empty()
+            && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     };
     let labels: Vec<&str> = authority.split('.').collect();
     let ipv4 = labels.len() == 4 && labels.iter().all(|l| digits(l) && l.len() <= 3);
@@ -113,6 +114,21 @@ pub fn credentials_before_a_repository(raw: &str) -> bool {
     })
 }
 
+/// Whether `raw` reads as credentials, a host and a path: `USER:PASS@HOST/…`, the user a name,
+/// the host any (`gitea`, one word, included). Broader than [`carries_credentials`], for a
+/// browse target alone, which is a path in a repository, where that shape is rare enough to
+/// refuse with a way to write the path anyway.
+pub fn credentials_before_a_path(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.match_indices('@').map(|(i, _)| i).any(|i| {
+        let Some((user, _)) = raw[..i].split_once(':') else { return false };
+        let name =
+            user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        let Some((authority, path)) = raw[i + 1..].split_once('/') else { return false };
+        name && !raw[..i].contains(char::is_whitespace) && host(authority, true) && !path.is_empty()
+    })
+}
+
 /// Where the credentials of `word` end, read broadly for display: the last `@` with a `:`
 /// somewhere before it and a host after it — a dotted name, a `[…]` IPv6 address, a name with a
 /// `:PORT`, or a one-word name with a path after it. Every `@` is looked at, so a password
@@ -131,7 +147,8 @@ fn credentials_end(word: &str) -> Option<usize> {
 /// Whether `authority` is a host [`credentials_end`] takes, with or without a path after it.
 fn host(authority: &str, path: bool) -> bool {
     let name = |h: &str| {
-        !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        !h.is_empty()
+            && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     };
     if let Some(v6) = authority.strip_prefix('[') {
         return v6.split_once(']').is_some_and(|(inside, after)| {
@@ -477,8 +494,12 @@ mod tests {
             "ada:s3cret@forge.test:3000",
             // An `@` further on does not hide the credentials before it.
             "ada:s3cret@forge.test/o/r/@x",
+            // `_` in a host's label, as a container's name has it.
+            "ada:s3cret@gitea_web:3000/o/r",
+            "ada:s3cret@git_host.example.com/o/r",
         ] {
             assert!(carries_credentials(yes), "{yes:?}");
+            assert!(!masked(yes).contains("s3cret"), "{yes:?}");
         }
         for no in [
             "Publish: @acme/widgets",

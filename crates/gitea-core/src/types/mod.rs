@@ -13,8 +13,9 @@ pub mod typed_url;
 pub use color::{HexColor, ParseColorError};
 pub use duration::{DurationError, HttpTimeout};
 pub use instance_url::{
-    InstanceUrl, OnInstance, carries_credentials, credentials_before_a_repository, echoed, masked,
-    masked_text, refuse_other_host, refuse_plain_http, written_as_url,
+    InstanceUrl, OnInstance, carries_credentials, credentials_before_a_path,
+    credentials_before_a_repository, echoed, masked, masked_text, refuse_other_host,
+    refuse_plain_http, written_as_url,
 };
 pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};
