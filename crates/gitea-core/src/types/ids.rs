@@ -28,7 +28,7 @@ pub struct ParseIdError {
 impl fmt::Display for ParseIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let digits = self.input.trim().strip_prefix('#');
-        if digits.is_some_and(|d| d.parse::<i64>().is_ok()) {
+        if digits.and_then(positive).is_some() {
             // Only a database id gets here with `#N`: a number would have parsed.
             return write!(
                 f,
@@ -37,17 +37,31 @@ impl fmt::Display for ParseIdError {
                 self.input
             );
         }
+        if self.input.trim().trim_start_matches('#').bytes().all(|b| b.is_ascii_digit())
+            && !self.input.trim().trim_start_matches('#').is_empty()
+        {
+            return write!(f, "{:?} is not an id: they are numbered from 1", self.input);
+        }
         write!(f, "{:?} is not a number", self.input)
     }
 }
 
+/// `s` as a strictly positive decimal number: ASCII digits and nothing else, no sign.
+fn positive(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok().filter(|n| *n > 0)
+}
+
 impl std::error::Error for ParseIdError {}
 
-/// `s` as an id, with one leading `#` taken off only when `hash` allows it.
+/// `s` as an id, with one leading `#` taken off only when `hash` allows it: ASCII digits, at
+/// least 1. `+3` and `-3` are what `i64` would take, and neither is anything a user means.
 fn parse_id(s: &str, hash: bool) -> Result<i64, ParseIdError> {
     let t = s.trim();
     let t = if hash { t.strip_prefix('#').unwrap_or(t) } else { t };
-    t.parse::<i64>().map_err(|_| ParseIdError { input: crate::http::redact::typed(s) })
+    positive(t).ok_or_else(|| ParseIdError { input: crate::http::redact::typed(s) })
 }
 
 /// A per-repository number, the `#42` users see: parses with or without one leading `#`.
@@ -234,6 +248,19 @@ mod tests {
         assert!("#3".parse::<ProjectId>().is_err());
         assert!("#3".parse::<RunId>().is_err());
         assert_eq!("3".parse::<NotificationId>().unwrap(), NotificationId::new(3));
+    }
+
+    /// Bug this prevents: `+3`, `-3`, `0` or `#-3` read as ids, so a sign typed by accident
+    /// addressed a row nobody named (or a route Gitea answers oddly for). Digits only, after
+    /// the one `#` a number may have, and at least 1.
+    #[test]
+    fn an_id_is_ascii_digits_and_positive() {
+        for bad in ["+3", "-3", "0", "00", "#-3", "#+3", "#0", "٣", " 3 4", "3_0"] {
+            assert!(bad.parse::<IssueIndex>().is_err(), "{bad:?}");
+            assert!(bad.parse::<CommentId>().is_err(), "{bad:?}");
+        }
+        assert_eq!("007".parse::<CommentId>().unwrap(), CommentId::new(7));
+        assert_eq!(" 3 ".parse::<CommentId>().unwrap(), CommentId::new(3));
     }
 
     #[test]
