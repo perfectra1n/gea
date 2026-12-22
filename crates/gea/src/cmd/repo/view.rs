@@ -239,11 +239,12 @@ fn tags(repo: &Repository) -> Vec<String> {
 /// The rules it *does* implement are chosen so that no *line* can be lost: nothing is reflowed,
 /// nothing is truncated, and no line is dropped. They are still transformations, though —
 /// indentation is added and paired markers are removed, and markdown is whitespace-sensitive — so
-/// they run **only on a terminal**. Piped, the text is returned as the server holds it, not a
-/// two-space-indented copy of it with the fences filed off.
+/// they run **only on a terminal**. Piped, the text is not reformatted: not a two-space-indented
+/// copy of it with the fences filed off.
 ///
-/// Either way the README is [defanged](crate::output::table::defang_block): its lines survive,
-/// its escape sequences and other controls do not.
+/// Either way the README is [defanged](crate::output::table::defang_block), as a diff is in a
+/// pipe, since a pipe so often ends on a terminal: its lines survive, its escape sequences and
+/// other controls do not.
 fn markdown(text: &str, term: &Term) -> String {
     let text = defang_block(text);
     if !term.tty {

@@ -166,11 +166,12 @@ pub fn chip(term: &Term, name: &str, color: &str) -> String {
 /// subset is small. Headings become bold, list bullets become `•`, fenced code is indented and
 /// dimmed, and inline emphasis markers are dropped. Everything else is passed through
 /// verbatim, because mangling text nobody asked to be reformatted is worse than leaving a `*`
-/// on screen. When output is not a terminal the text is otherwise returned unchanged.
+/// on screen. When output is not a terminal the text is not reformatted at all.
 ///
-/// Either way it is [defanged](crate::output::table::defang_block) first: a body is any user's
-/// text, and its lines survive but its escape sequences and other controls do not. `--json`
-/// is how to read the body exactly as the server holds it.
+/// Either way it is [defanged](crate::output::table::defang_block), as a diff is in a pipe: a
+/// body is any user's text, a pipe so often ends on a terminal (`| less -R`), and its lines
+/// survive but its escape sequences and other controls do not. `--json` is how to read the
+/// body exactly as the server holds it.
 pub fn markdown(term: &Term, text: &str) -> String {
     let text = crate::output::table::defang_block(text);
     if !term.tty {
@@ -291,13 +292,15 @@ mod tests {
         assert_eq!(chip("#12345"), "bug");
     }
 
-    /// A piped body must be byte-identical to what the server holds: a script doing
-    /// `gea issue view 1 --json body --jq .body > file` and one doing `gea issue view 1`
-    /// should not disagree about the text.
+    /// A piped body is not reformatted: its lines, indentation and markers are as the server
+    /// holds them, so `gea issue view 1 | grep` finds what the author wrote. It is defanged, as
+    /// a diff in a pipe is, because a pipe so often ends on a terminal (`| less -R`) that an
+    /// escape sequence planted in it would reach one; `--json body` is the exact bytes.
     #[test]
     fn markdown_is_untouched_when_output_is_not_a_terminal() {
         let src = "# Title\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
         assert_eq!(markdown(&Term::piped(), src), src);
+        assert_eq!(markdown(&Term::piped(), "a\x1b[8mhidden\n"), "a^[[8mhidden\n");
         let rendered = markdown(&Term::tty(80), src);
         assert!(rendered.contains("Title"), "{rendered}");
         assert!(rendered.contains("• one"), "{rendered}");
