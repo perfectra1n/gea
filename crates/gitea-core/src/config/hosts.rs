@@ -485,18 +485,21 @@ impl HostEntry {
     /// Whether a request over `protocol` to `authority` (git's credential `protocol=` and
     /// `host=`) goes where this instance is saved as being: the same scheme, `http` or `https`
     /// only, and the same effective port (443 is https's when none is written, 80 http's), or the
-    /// safe upgrade, https to an instance saved as http (on the port it saved, or 443 when it
-    /// saved none, as the transport follows a redirect there). The host itself is matched by [`Hosts::match_prefix`]. So a token saved for
-    /// `https://h` is never handed to `http://h` or to `https://h:80`, and one goes over plain
-    /// http only to an instance saved as `http://`.
+    /// safe upgrade, https to an instance saved as http, by the rule the transport follows a
+    /// redirect there by (`same_port_upgraded`): both on the schemes'
+    /// default ports (`http://h` and `https://h`), or the same port written out
+    /// (`http://h:3000` and `https://h:3000`). The host itself is matched by
+    /// [`Hosts::match_prefix`]. So a token saved for `https://h` is never handed to `http://h`
+    /// or to `https://h:80`, one saved for `http://h:3000` never to `https://h`, and one goes
+    /// over plain http only to an instance saved as `http://`.
     pub fn serves_origin(&self, protocol: &str, authority: &str) -> bool {
         let protocol = protocol.to_ascii_lowercase();
         let asked = format!("{protocol}://{authority}/");
         match protocol.as_str() {
             "http" | "https" if same_origin(&self.url, &asked) => true,
             // The one step allowed: an instance saved as http reached over https, a safer road to
-            // the same host. On the port it saved, when it saved one; otherwise https's own. Never
-            // the other way: a token saved for https never travels over http.
+            // the same host. On the same port written out, or both on the schemes' defaults.
+            // Never the other way: a token saved for https never travels over http.
             "https" => upgraded(&self.url, &asked),
             _ => false,
         }
