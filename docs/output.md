@@ -23,7 +23,7 @@ Projection happens **before** jq, matching `gh`. So `--json state --jq '.[].numb
 
 The piped form is a stable interface. `gea pr list | cut -f2` works, and empty cells stay empty rather than collapsing, so column positions never shift.
 
-A file named by `--output` always gets the piped form, whatever the terminal and whatever `--color`, `CLICOLOR_FORCE` or `GEA_FORCE_TTY` say: it is read by a program, so `gea pr diff 5 --output fix.patch` is a patch `git apply` takes and `gea pr list --output prs.tsv` is the TSV above. Notes and prompts still go to the terminal on stderr.
+A file named by `--output` gets the piped form, whatever the terminal and whatever `--color`, `CLICOLOR_FORCE` or `GEA_FORCE_TTY` say: it is read by a program, so `gea pr diff 5 --output fix.patch` is a patch `git apply` takes and `gea pr list --output prs.tsv` is the TSV above. Notes and prompts still go to the terminal on stderr.
 
 Environment:
 
@@ -178,6 +178,10 @@ The same holds for `gea ci status` on a commit with no Actions runs: it notes th
 ## `--output`
 
 `--output FILE` writes to FILE whatever the command would have written to stdout — the table, the document, the URL, the log — and nothing reaches stdout. Porcelain commands write there through the one output facade, so a new command honours it without trying. The file is opened once per run, on the first write, so a command that prints several things keeps all of them, and a command that fails before printing leaves an existing file untouched. Notes and warnings still go to stderr. The path is relative to the shell's directory, not to `--cwd`.
+
+A command that prints a credential (`auth token`, `auth export --web`, `runner token`, `user token create`) opens the file before it asks the server for anything, so a path that cannot be written stops it first. A new file is created readable by you alone (mode 0600). An existing file of yours is narrowed to 0600 and written in place, and is emptied only when the credential is written, so a request that fails leaves the old one. A file someone else owns is refused. A pipe, a terminal, `/dev/null`, `/dev/stdout` or `/dev/fd/N` is written to as it is, appended to when the shell opened it that way. Narrowing an existing file in place does not reach a process that already has it open: one that opened it while it was readable can still read what is written. When that matters, write the credential to a new path.
+
+A path that is a terminal (`/dev/tty`, a `/dev/pts/N`) is drawn for as the terminal it is, and is filtered as one.
 
 ## `--csv`
 

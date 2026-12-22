@@ -347,6 +347,12 @@ pub enum Secrecy {
     /// alone (mode 0600 on Unix), new or existing, and emptied only by the first write, so it
     /// survives a command that fails first; one owned by someone else is refused. See
     /// `secret_dest` for pipes, terminals and the shell's own descriptors.
+    ///
+    /// The limit: an existing file is narrowed in place, so a process that opened it while it
+    /// was still readable keeps its descriptor and can read what is written. Rename would close
+    /// that, at the cost of the cases in-place writing gets right (a symlink kept, a file in a
+    /// directory you cannot write, the shell's own redirection), so the advice instead is to
+    /// write a credential to a new path when an existing reader matters (docs/output.md).
     Secret,
 }
 
