@@ -86,6 +86,9 @@ request; use --force-push after amending or rebasing commits.
 
 Use --title for the title; -t is reserved for output templates.
 
+--deadline is set through the pull request's issue route once it exists, so it needs
+a token with write:issue as well as write:repository.
+
   gea pr create --fill
   gea pr create --title 'Fix the thing' -b 'Fixes #12' -l bug -r alice
   gea pr create -e --draft
@@ -706,7 +709,9 @@ async fn finish(
     };
     let mut pr = pr;
     let retry = steps.gea(format_args!("pr edit {n} --deadline {due}"));
-    match meta::set_due(api, slug, n, meta::DueDate::Set(due)).await {
+    let set = meta::set_due(api, slug, n, meta::DueDate::Set(due)).await;
+    let set = set.map_err(|e| shared::needs_issue_scope(e, "pr create", "--deadline"));
+    match set {
         Ok(stored) => {
             pr.due_date = stored;
             steps.record("set the due date".to_owned(), retry, Ok(()))?;

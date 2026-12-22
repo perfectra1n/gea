@@ -297,7 +297,7 @@ pub async fn patch_issue(
         gitea_core::http::encode::seg(&slug.name)?,
         index
     );
-    api.client().json(Request::patch(path).json_body(patch)?).await
+    api.client().json(Request::patch(path).json_body(patch)?.scope("write:issue")).await
 }
 
 /// An issue a state change was asked of, and whether it changed or was already in that state.
@@ -609,6 +609,20 @@ pub struct SideWrites<'a> {
     pub clear_milestone: bool,
 }
 
+/// `e`, a write through an issue route refused for want of a token scope, with a hint naming
+/// the scope and the flags of `gea {command}` that need it (`pr edit`, `pr create`): a pull
+/// request's labels, due date and milestone clear go through its issue's routes, which want
+/// `write:issue` where the rest of `pr edit` wants `write:repository`.
+pub fn needs_issue_scope(e: gitea_core::Error, command: &str, flags: &str) -> gitea_core::Error {
+    if !matches!(e.kind(), gitea_core::ErrorKind::InsufficientScope { .. }) {
+        return e;
+    }
+    e.with_hint(format!(
+        "{command} {flags} needs a token with write:issue: these go through the issue's own \
+         routes"
+    ))
+}
+
 /// Write `w` to issue or pull request `n` of `slug` once its `PATCH` has gone through (`group`
 /// is `issue` or `pr`, for the commands that finish one): each a step of `steps`, so a failed
 /// one is reported with what the `PATCH` and the others did, and does not stop the rest.
@@ -634,6 +648,9 @@ pub async fn side_writes(
             retry = retry.flag_value("--remove-label", name);
         }
         let result = write_label_change(api, slug, n, change).await.map(|_| ());
+        let result = result.map_err(|e| {
+            needs_issue_scope(e, &format!("{group} edit"), "--add-label/--remove-label")
+        });
         wrote |= steps.record("change the labels".to_owned(), retry, result)?;
     }
     if let Some(due) = w.due {
@@ -650,6 +667,9 @@ pub async fn side_writes(
             ),
         };
         let result = super::meta::set_due(api, slug, n, due).await.map(|_| ());
+        let result = result.map_err(|e| {
+            needs_issue_scope(e, &format!("{group} edit"), "--deadline/--remove-deadline")
+        });
         wrote |= steps.record(what.to_owned(), retry, result)?;
     }
     if w.clear_milestone {
@@ -658,6 +678,7 @@ pub async fn side_writes(
         let clear = IssuePatch { milestone: Some(0), ..IssuePatch::default() };
         let retry = steps.gea(format_args!("{group} edit {n}")).flag_value("-m", "");
         let result = patch_issue(api, slug, n, &clear).await.map(|_| ());
+        let result = result.map_err(|e| needs_issue_scope(e, &format!("{group} edit"), "-m \"\""));
         cleared = steps.record("take it out of its milestone".to_owned(), retry, result)?;
         wrote |= cleared;
     }
@@ -706,7 +727,7 @@ async fn add_labels(
     );
     let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
     let body = serde_json::json!({ "labels": ids });
-    api.client().json(Request::post(path).json_body(&body)?).await
+    api.client().json(Request::post(path).json_body(&body)?.scope("write:issue")).await
 }
 
 /// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`.

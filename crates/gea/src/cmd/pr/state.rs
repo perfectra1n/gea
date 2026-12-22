@@ -790,6 +790,9 @@ Edit a pull request's title, body, base branch, labels, or assignees.
 Use --add-label/--remove-label and --add-assignee/--remove-assignee to change sets.
 Use --title for titles; -t is reserved for output templates.
 
+The labels, --deadline/--remove-deadline and -m \"\" go through the pull request's issue
+routes, so they need a token with write:issue as well as write:repository.
+
   gea pr edit --title 'Teach the parser about tabs'
   gea pr edit 42 --add-label bug --remove-label needs-triage
   gea pr edit 42 -B main
@@ -2085,6 +2088,51 @@ mod tests {
         let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
         assert_eq!(what, "pull request #7 was updated");
         assert_eq!(failed[0].0, "change the labels");
+    }
+
+    /// Bug this prevents: `pr edit --add-label bug` with a token that has `write:repository` but
+    /// not `write:issue` failing with nothing to say why a pull request's edit wants an issue
+    /// scope. The labels go through the issue's routes; the failure names the scope and the
+    /// command.
+    #[test]
+    fn a_label_step_refused_for_its_scope_names_write_issue_and_the_command() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"}]"#),
+        );
+        let refused = r#"{"message":"token does not have at least one of required scope(s), required=[write:issue]"}"#;
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/7/labels",
+            Canned::json(403, refused),
+        ));
+        let argv = ["pr", "edit", "7", "--add-label", "bug", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        let why = &failed[0].1;
+        let said = format!("{} {}", why.reason, why.hint.clone().unwrap_or_default());
+        assert!(said.contains("write:issue"), "{said}");
+        assert!(
+            said.contains("pr edit --add-label/--remove-label needs a token with write:issue"),
+            "{said}"
+        );
     }
 
     /// Bug this prevents: `pr edit -m 1.0` answered with the pull request in a third milestone,
