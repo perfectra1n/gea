@@ -124,6 +124,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             RESOLVED_BASE => {
                 for url in remote.urls() {
                     if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
+                        hosts.over_https_only(url, host)?;
                         return hosts.lookup_seen(host.as_str()).map(Some);
                     }
                 }
@@ -145,6 +146,7 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
     for remote in &remotes {
         for url in remote.urls() {
             if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
+                hosts.over_https_only(url, host)?;
                 return hosts.lookup_seen(host.as_str()).map(Some);
             }
         }
@@ -283,7 +285,10 @@ pub fn resolve_repo(
                     )));
                 }
                 // One instance: the entry is the one `--host` spells, as the runtime that builds
-                // the client reads it, so the repository and the client share credentials.
+                // the client reads it, so the repository and the client share credentials. `-R`
+                // is looked up too, for what it says of the scheme: one written with https is
+                // never reached over a plain-http entry.
+                hosts.lookup(from_flag)?;
                 hosts.lookup(from_host)?
             }
             (Some(from_flag), None) => hosts.lookup(from_flag)?,
@@ -362,6 +367,7 @@ pub fn resolve_repo(
             for url in remote.urls() {
                 match remote_url::resolve(url, &keys) {
                     Resolution::Matched { host, slug } => {
+                        hosts.over_https_only(url, host)?;
                         return finish(
                             hosts,
                             // `--host` still wins: one `Client` speaks to one host, and that
@@ -419,14 +425,14 @@ pub fn resolve_repo(
 
     // ------------------------------------------------------ 5. and 6. remote-name scoring
     let keys = hosts.remote_targets();
-    let mut matched: Vec<(u8, &Remote, &HostKey, RepoSlug)> = Vec::new();
+    let mut matched: Vec<(u8, &Remote, &HostKey, RepoSlug, &str)> = Vec::new();
     let mut unknown: Option<(&str, RemoteUrl)> = None;
 
     for remote in &ordered {
         for url in remote.urls() {
             match remote_url::resolve(url, &keys) {
                 Resolution::Matched { host, slug } => {
-                    matched.push((remote_score(&remote.name), remote, host, slug));
+                    matched.push((remote_score(&remote.name), remote, host, slug, url));
                     break;
                 }
                 Resolution::UnknownHost { url } => {
@@ -461,8 +467,26 @@ pub fn resolve_repo(
         return Err(Error::new(ErrorKind::RepoNotResolved { tried }));
     }
 
+    // `--host` names the instance: only the remotes on it are candidates, scored among
+    // themselves, so a fork whose `upstream` is on another instance than its `origin` resolves
+    // to whichever remote `--host` names. None on it is a contradiction, refused naming both.
+    if let Some((h, label)) = &host_pref {
+        let named = hosts.lookup(h)?;
+        let on = |host: &HostKey| *host == named || named.same_host(host.as_str(), HostPart::Site);
+        if !matched.iter().any(|(_, _, host, ..)| on(host)) {
+            let (_, remote, host, ..) = &matched[0];
+            return Err(usage(format!(
+                "this checkout's remote {} is a repository on {host}, but {label} says {named}, \
+                 and no remote is on {named}; they must agree. Pass -R owner/name for a \
+                 repository on {named}, or drop {label}",
+                remote.name
+            )));
+        }
+        matched.retain(|(_, _, host, ..)| on(host));
+    }
+
     let top = matched.iter().map(|(s, ..)| *s).max().unwrap_or(0);
-    let at_top: Vec<&(u8, &Remote, &HostKey, RepoSlug)> =
+    let at_top: Vec<&(u8, &Remote, &HostKey, RepoSlug, &str)> =
         matched.iter().filter(|(s, ..)| *s == top).collect();
 
     if at_top.len() > 1 {
@@ -471,7 +495,7 @@ pub fn resolve_repo(
         return Err(Error::new(ErrorKind::AmbiguousRemote {
             candidates: at_top
                 .iter()
-                .map(|(_, remote, host, slug)| RemoteCandidate {
+                .map(|(_, remote, host, slug, _)| RemoteCandidate {
                     remote: remote.name.clone(),
                     host: host.to_string(),
                     slug: slug.to_string(),
@@ -480,7 +504,9 @@ pub fn resolve_repo(
         }));
     }
 
-    let (score, remote, host, slug) = at_top[0];
+    let (score, remote, host, slug, url) = at_top[0];
+    // A remote written with https names the instance over TLS, which a plain-http entry is not.
+    hosts.over_https_only(url, host)?;
     finish(
         hosts,
         explicit_or(hosts, &host_pref, host, &remote.name)?,
@@ -518,21 +544,20 @@ fn explicit_or(
     matched: &HostKey,
     remote: &str,
 ) -> Result<HostKey> {
-    // Matched from a remote, which names the instance: refused when it is saved twice.
-    let seen = hosts.lookup_seen(matched.as_str())?;
     match pref {
         Some((h, label)) => {
             let named = hosts.lookup(h)?;
-            if named == seen || named.same_host(seen.as_str(), HostPart::Site) {
+            if named == *matched || named.same_host(matched.as_str(), HostPart::Site) {
                 return Ok(named);
             }
             Err(usage(format!(
-                "this checkout's remote {remote} is a repository on {seen}, but {label} says \
+                "this checkout's remote {remote} is a repository on {matched}, but {label} says \
                  {named}; they must agree. Pass -R owner/name for a repository on {named}, or \
                  drop {label}"
             )))
         }
-        None => Ok(seen),
+        // Matched from a remote, which names the instance: refused when it is saved twice.
+        None => hosts.lookup_seen(matched.as_str()),
     }
 }
 
@@ -1072,6 +1097,43 @@ mod tests {
         let env = MapEnv::new().with("GEA_REPO", "them/proj");
         let ctx = resolve(&none, &hosts, &env, other()).unwrap();
         assert_eq!(ctx.host.as_str(), "other.example");
+    }
+
+    /// Bug this prevents: `--host B` in a fork whose `origin` is on A and whose `upstream` is
+    /// on B refused (or worse, read on B with the higher-scoring remote's `owner/name` from A).
+    /// `--host` picks among the remotes on its instance, and refuses only when none is there.
+    #[test]
+    fn an_explicit_host_picks_among_the_remotes_on_it() {
+        let hosts = hosts_with(&["a.example", "b.example", "c.example"]);
+        let git = FakeGit::repo()
+            .with_remote("origin", "https://a.example/me/fork.git")
+            .with_remote("upstream", "https://b.example/them/proj.git");
+        let on = |h: &'static str| ResolveOptions { host: Some(h), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), on("b.example")).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("b.example", "them/proj".into()));
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), on("a.example")).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string()), ("a.example", "me/fork".into()));
+        let e = resolve(&git, &hosts, &MapEnv::new(), on("c.example")).unwrap_err().to_string();
+        assert!(e.contains("c.example") && e.contains("must agree"), "{e}");
+    }
+
+    /// Bug this prevents: a checkout whose remote is written with https matched to a host
+    /// saved over plain http, and the command then sending its token there in the clear.
+    #[test]
+    fn an_https_remote_never_selects_a_plain_http_host() {
+        let hosts = hosts_with(&["http://plain.example"]);
+        let git = FakeGit::repo().with_remote("origin", "https://plain.example/o/r.git");
+        let e = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("over plain http"), "{e}");
+        let based = FakeGit::repo()
+            .with_remote("origin", "https://plain.example/o/r.git")
+            .with_config(&resolved_key("origin"), RESOLVED_BASE);
+        let e = resolve(&based, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("over plain http"), "{e}");
+        let plain = FakeGit::repo().with_remote("origin", "http://plain.example/o/r.git");
+        assert!(resolve(&plain, &hosts, &MapEnv::new(), ResolveOptions::default()).is_ok());
+        let ssh = FakeGit::repo().with_remote("origin", "git@plain.example:o/r.git");
+        assert!(resolve(&ssh, &hosts, &MapEnv::new(), ResolveOptions::default()).is_ok());
     }
 
     /// A remote this configuration knows nothing about must not become an error on a path that

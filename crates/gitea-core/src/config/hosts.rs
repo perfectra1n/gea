@@ -829,12 +829,22 @@ impl Hosts {
     ///
     /// A host already saved under any spelling of `input` ([`Hosts::resolve`]) is that host,
     /// under the name it is saved as; a new one is saved as [`HostKey::parse`] spells it.
+    ///
+    /// A saved host named with `https://` that is saved over plain http is moved to https: this
+    /// is how `auth login --host https://NAME`, the remedy [`Hosts::resolve`] gives for such a
+    /// host, takes effect. (Named with `http://`, an https entry stays https.)
     pub fn add_host(&mut self, input: &str) -> Result<&mut HostEntry> {
-        let saved = self.resolve(input)?.map(|h| h.name.clone());
+        let saved = self.naming(input)?.map(|h| h.name.clone());
         let at = saved.and_then(|name| self.data.hosts.iter().position(|h| h.name == name));
         self.dirty = true;
         let pos = match at {
-            Some(pos) => pos,
+            Some(pos) => {
+                if has_scheme(input, "https") {
+                    let entry = &mut self.data.hosts[pos];
+                    entry.url = to_https(&entry.url);
+                }
+                pos
+            }
             None => {
                 let entry = HostEntry::from_input(input)?;
                 // Sorted so the file's diff is stable across `auth login` runs.
@@ -1394,6 +1404,14 @@ impl Hosts {
     /// found: reaching it as saved would send its token in the clear to a user who asked for
     /// TLS. (Typed with `http://`, an `https` entry is found: that only adds TLS.)
     pub fn resolve(&self, input: &str) -> Result<Option<&HostEntry>> {
+        Self::over_its_scheme(input.trim(), self.naming(input)?)
+    }
+
+    /// The saved host `input` names, read as [`Hosts::resolve`] reads it but without its refusal
+    /// of a host named over https and saved over http: for what sends the host nothing, such as
+    /// removing a login or writing a setting, and for [`Hosts::add_host`], which moves such an
+    /// entry to https. Never for picking where a credential goes.
+    pub fn naming(&self, input: &str) -> Result<Option<&HostEntry>> {
         let exact = input.trim();
         // A saved name carries no scheme unless it was saved with one; one written in front of
         // it (`-R https://name/o/r`) still names that entry as saved.
@@ -1405,14 +1423,13 @@ impl Hosts {
             })
             .unwrap_or(exact);
         let saved = |name: &str| self.data.hosts.iter().find(|h| h.name.as_str() == name);
-        let found = match saved(exact).or_else(|| saved(bare)) {
+        Ok(match saved(exact).or_else(|| saved(bare)) {
             Some(h) => Some(h),
             None => match self.shown_as(exact) {
                 Some(h) => Some(h),
                 None => self.find(input)?,
             },
-        };
-        Self::over_its_scheme(exact, found)
+        })
     }
 
     /// The saved host a URL from the environment or a server names (`$GITEA_INSTANCE_URL`), by
@@ -1421,6 +1438,13 @@ impl Hosts {
     /// plain http.
     pub fn find_url(&self, url: &str) -> Result<Option<&HostEntry>> {
         Self::over_its_scheme(url.trim(), self.find(url)?)
+    }
+
+    /// A usage error when `named`, a URL that selected the saved host `key` (a remote's, a
+    /// repository argument's), is written with `https://` and `key` is saved over plain http:
+    /// as [`Hosts::resolve`] refuses such a host typed on its own.
+    pub fn over_https_only(&self, named: &str, key: &HostKey) -> Result<()> {
+        Self::over_its_scheme(named.trim(), self.get(key)).map(|_| ())
     }
 
     /// `found`, the entry `named` selected, unless `named` asks for https and `found` is saved
@@ -1513,7 +1537,7 @@ impl Hosts {
     /// as saved ([`Hosts::resolve`]), so a setting written for it is the one read for it under
     /// any spelling; for a host that is not saved, the name as [`HostKey::parse`] spells it.
     pub fn config_key(&self, input: &str) -> Result<HostKey> {
-        match self.resolve(input)? {
+        match self.naming(input)? {
             Some(h) => Ok(h.name.clone()),
             None => HostKey::parse(input),
         }
@@ -1527,6 +1551,15 @@ impl Hosts {
         let shown = crate::http::redact::typed(given);
         let login_as = login_spelling(given).unwrap_or_else(|| shown.clone());
         Error::new(ErrorKind::UnknownHost { given: shown, login_as, known: self.known() })
+    }
+}
+
+/// `url` over https: an `http://` in front of it replaced, its port and path kept. A port is
+/// kept as written, so `http://h:3000` becomes `https://h:3000`.
+fn to_https(url: &str) -> String {
+    match url.trim().split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => format!("https://{rest}"),
+        _ => url.to_owned(),
     }
 }
 

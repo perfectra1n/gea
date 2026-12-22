@@ -169,6 +169,29 @@ pub fn refuse_other_host(typed: &str, named: &str, host: &HostKey) -> Result<()>
     }
 }
 
+/// A usage error when `named`, the host a command-line value names, is written with `https://`
+/// and the instance the command talks to is reached at `web_base` over plain http: its token
+/// would travel in the clear to someone who asked for TLS. `typed` is the value, for the message.
+pub fn refuse_plain_http(typed: &str, named: &str, web_base: &str) -> Result<()> {
+    let scheme = |v: &str| v.trim().split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    if scheme(named).as_deref() == Some("https") && scheme(web_base).as_deref() == Some("http") {
+        return Err(usage(format!(
+            "{typed} names its instance over https, but this command reaches it at {}, over \
+             plain http, where its token would travel in the clear; log in to it over https: {}",
+            redact::url(web_base),
+            crate::error::render::command(
+                "auth login",
+                Some(&format!(
+                    "https://{}",
+                    web_base.split_once("://").map_or(web_base, |(_, r)| r)
+                )),
+                None
+            ),
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

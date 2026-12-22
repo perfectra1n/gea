@@ -431,3 +431,53 @@ fn conflicting_host_or_repository_sources_are_refused() {
     assert!(!out.status.success() && said.contains("must agree"), "{said}");
     assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
 }
+
+/// Bug this prevents: `--host NAME -R https://NAME/o/r` against a host saved over http reaching
+/// it over http, because only `--host` was looked up when both named the instance; and the
+/// refusal's own remedy, `auth login --host https://NAME`, refused the same way, as did
+/// `auth logout` and `config set`, which send the host nothing.
+#[test]
+fn a_host_named_over_https_by_any_source_is_refused_and_the_remedy_works() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "the-token")]);
+    let https = format!("https://{name}");
+    let out = cmd(dir.path())
+        .args(["api", "repos/{owner}/{repo}", "--no-retry", "--host", &name])
+        .args(["-R", &format!("{https}/o/r")])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("over plain http"), "{said}");
+    assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
+
+    // The remedy is reached: nothing here answers https, so the login fails on the connection,
+    // not on the scheme.
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &https, "--with-token"])
+        .write_stdin("the-new-token\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("over plain http"), "{said}");
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(saved.contains(&format!("url = \"{base}\"")), "nothing saved on a failure: {saved}");
+
+    // A setting written for it over https moves it to https.
+    let out = cmd(dir.path())
+        .args(["config", "set", "ssh_host", "work-forge", "--host", &https])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(saved.contains(&format!("url = \"{https}\"")), "{saved}");
+
+    // Logging out of it over https removes it.
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "the-token")]);
+    let out =
+        cmd(dir.path()).args(["auth", "logout", "--host", &https, "--yes"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    assert!(!saved.contains("the-token"), "{saved}");
+}

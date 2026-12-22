@@ -219,6 +219,9 @@ struct Loaded {
     /// `None` without `--host`: `hosts.toml` is then not read at all, so one that does not load
     /// does not stand in the way of a preference.
     host: Option<(Hosts, HostKey)>,
+    /// `--host` as typed: named with `https://`, an instance setting written for a host saved
+    /// over http moves it to https, as `auth login --host https://…` does.
+    typed: Option<String>,
 }
 
 impl Loaded {
@@ -230,11 +233,11 @@ impl Loaded {
     /// nothing.
     fn of(globals: &GlobalOpts) -> Result<Self> {
         let Some(typed) = globals.host.as_deref() else {
-            return Ok(Self { config: Setup::load_config()?, host: None });
+            return Ok(Self { config: Setup::load_config()?, host: None, typed: None });
         };
         let Setup { config, hosts } = Setup::load()?;
         let host = hosts.config_key(typed)?;
-        Ok(Self { config, host: Some((hosts, host)) })
+        Ok(Self { config, host: Some((hosts, host)), typed: Some(typed.to_owned()) })
     }
 
     /// The per-host section `--host` selects, or `None`.
@@ -250,6 +253,12 @@ impl Loaded {
                 // A saved host's section is under its saved name; anything else is refused,
                 // listing the saved hosts.
                 let host = hosts.lookup(section.as_str())?;
+                if let Some(typed) = self.typed.as_deref().filter(|t| {
+                    t.trim().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                }) {
+                    // The entry `section` names, which this moves to https if it was http.
+                    hosts.add_host(typed)?;
+                }
                 Ok((hosts, host))
             }
             None => Err(no_instance_named(key, &Setup::load()?.hosts)),

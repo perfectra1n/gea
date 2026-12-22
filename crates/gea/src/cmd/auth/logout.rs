@@ -32,7 +32,17 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // `--host` spelled exactly as `hosts.toml` saves a host is that host (`Hosts::resolve`): how
     // one of two names saved for the one instance, which any other spelling of it refuses, is
     // removed.
-    let key = common::resolve_host(globals, &mut setup)?;
+    //
+    // Logging out sends nothing, so a host named over https that is saved over http is the entry
+    // to remove, not one to refuse (`Hosts::naming`).
+    let named = match globals.host.as_deref() {
+        Some(h) => setup.hosts.naming(h)?.map(|e| e.name.clone()),
+        None => None,
+    };
+    let key = match named {
+        Some(key) => key,
+        None => common::resolve_host(globals, &mut setup)?,
+    };
     // No runtime here, so the host's `prompt` setting is adopted by hand.
     crate::session::adopt_host_prompt(setup.config.prompt(Some(key.as_str())));
     // A saved host with no login (written by hand, or left by an older gea) has nothing to log
