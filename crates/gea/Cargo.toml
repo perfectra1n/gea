@@ -70,3 +70,8 @@ assert_cmd.workspace = true
 predicates.workspace = true
 # A port held bound and never listened on, for a server that must refuse; already in the tree.
 socket2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A pseudo-terminal for the test that a unit test never sees a terminal, even run on one; rustix
+# is already in the tree, through tempfile.
+rustix = { version = "1.1", features = ["pty"] }

@@ -157,7 +157,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // file rather than behind a complaint about configuration, a blocking stdin read does not
     // belong inside the async block, and — the part that matters — `edit` with no script at all
     // must fail **before** it spends a request finding out.
-    let ready = Ready::read(globals, &args.command, &mut std::io::stdin())?;
+    let ready = Ready::read(globals, &args.command, &mut crate::output::tty::stdin())?;
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;

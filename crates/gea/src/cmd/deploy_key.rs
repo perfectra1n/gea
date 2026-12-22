@@ -106,7 +106,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // The key is read before the runtime exists: a missing file should be reported as a missing
     // file, not preceded by a complaint about configuration. Reading stdin here also keeps it out
     // of the async block, where a blocking read would stall the reactor.
-    let ready = Ready::read(&args.command, &mut std::io::stdin())?;
+    let ready = Ready::read(&args.command, &mut crate::output::tty::stdin())?;
 
     crate::runtime::block_on(async move {
         let rt = Runtime::new(globals)?;

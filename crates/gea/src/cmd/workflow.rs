@@ -744,7 +744,7 @@ fn collect_inputs(args: &RunArgs) -> Result<BTreeMap<String, String>> {
         }
     }
 
-    let parsed = fields::parse(&specs, &mut std::io::stdin())?;
+    let parsed = fields::parse(&specs, &mut crate::output::tty::stdin())?;
     for field in parsed {
         if field.key.ends_with("[]") || field.key.contains('.') {
             return Err(support::usage(format!(
@@ -1187,7 +1187,7 @@ fn join(values: &[String]) -> String {
 
 fn read_input(source: &str) -> Result<Vec<u8>> {
     if source == "-" {
-        return support::read_stdin_bytes("--input -", &mut std::io::stdin());
+        return support::read_stdin_bytes("--input -", &mut crate::output::tty::stdin());
     }
     std::fs::read(source).map_err(|e| support::usage(format!("--input {source}: {e}")))
 }

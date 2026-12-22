@@ -1480,13 +1480,19 @@ pub mod testing {
         static WARNINGS: RefCell<Vec<Error>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// How many seam runtimes this process has built, on any thread: for a test that a code path
-    /// built none (each test is its own process under nextest).
+    /// How many seam runtimes this thread has built, and the threads it handed its seam to
+    /// ([`snapshot`]): for a test that a code path built none. The test's own count, as the seam
+    /// is its own, so it holds under `cargo test`, where every test shares one process and
+    /// builds runtimes at the same time, as much as under nextest, where each has its own.
     pub fn runtimes_built() -> usize {
-        BUILT.load(std::sync::atomic::Ordering::SeqCst)
+        BUILT.with(|built| built.borrow().load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+    thread_local! {
+        static BUILT: RefCell<Counter> = RefCell::new(Counter::default());
+    }
 
     /// Have the next runtime this thread builds keep `warning`, as a runtime that only looks
     /// keeps what it would have printed.
@@ -1533,6 +1539,7 @@ pub mod testing {
             seam: installed(),
             settings: SETTINGS.with(|c| c.borrow().clone()),
             credential: CREDENTIAL.with(|c| c.borrow().as_ref().map(copy_credential)),
+            built: BUILT.with(|built| built.borrow().clone()),
         }
     }
 
@@ -1541,6 +1548,7 @@ pub mod testing {
         seam: Option<Seam>,
         settings: Vec<(&'static str, String)>,
         credential: Option<CredentialState>,
+        built: Counter,
     }
 
     impl Snapshot {
@@ -1551,6 +1559,7 @@ pub mod testing {
             }
             SETTINGS.with(|c| *c.borrow_mut() = self.settings);
             CREDENTIAL.with(|c| *c.borrow_mut() = self.credential);
+            BUILT.with(|built| *built.borrow_mut() = self.built);
         }
     }
 
@@ -1668,7 +1677,7 @@ pub mod testing {
     }
 
     pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
-        BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BUILT.with(|built| built.borrow().fetch_add(1, std::sync::atomic::Ordering::SeqCst));
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;

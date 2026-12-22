@@ -143,7 +143,7 @@ pub fn run(globals: &GlobalOpts, args: &WebArgs, matches: &ArgMatches) -> Result
     }
 
     let specs = ordered_fields(args, matches);
-    let parsed = fields::parse(&specs, &mut std::io::stdin())?;
+    let parsed = fields::parse(&specs, &mut crate::output::tty::stdin())?;
     let mut rt = Runtime::new(globals)?;
     crate::runtime::block_on(execute(&mut rt, globals, args, parsed))
 }
@@ -370,7 +370,7 @@ fn method_for(args: &WebArgs, positional: Option<String>, any_field: bool) -> Re
 
 fn body_for(args: &WebArgs, parsed: &[fields::Field], method: &str) -> Result<WebBody> {
     if let Some(source) = &args.input {
-        let bytes = read_input(source, &mut std::io::stdin())?;
+        let bytes = read_input(source, &mut crate::output::tty::stdin())?;
         return Ok(WebBody::Json(bytes));
     }
     if parsed.is_empty() || method == "GET" {

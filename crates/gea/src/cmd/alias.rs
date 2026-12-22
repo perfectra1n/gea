@@ -383,7 +383,7 @@ fn delete_in(config: &mut Config, names: &[String]) -> Result<Vec<(String, Strin
 
 fn import(args: &ImportArgs) -> Result<()> {
     let text = if args.file == "-" {
-        support::read_stdin("", &mut std::io::stdin())?
+        support::read_stdin("", &mut crate::output::tty::stdin())?
     } else {
         std::fs::read_to_string(&args.file)
             .map_err(|e| support::usage(format!("{}: {e}", args.file)))?

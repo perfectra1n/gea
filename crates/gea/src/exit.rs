@@ -10,7 +10,7 @@
 //!    purpose. Combined with restoring `SIGPIPE` in `main`, this is what makes that idiom
 //!    silent instead of a panic and a non-zero status.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
@@ -48,7 +48,7 @@ impl From<Error> for Fail {
 /// Whether to colour diagnostics, decided from **stderr** rather than stdout: that is where
 /// they go, and `gea … | jq` should still get a coloured error.
 pub fn color() -> render::Color {
-    render::Color::from_tty(io::stderr().is_terminal())
+    render::Color::from_tty(crate::output::tty::stderr_is_terminal())
 }
 
 /// Print whatever went wrong, drain the compatibility notes, and produce the process's status.
@@ -130,7 +130,7 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
         Err(Fail::Run(e)) if is_broken_pipe(&e) => Settled::Quiet(0),
         // The dry run reached a write and stopped there; the report is the output.
         Err(Fail::Run(e)) if dry_run && gitea_core::dry_run::withheld(&e) => {
-            if io::stderr().is_terminal() {
+            if crate::output::tty::stderr_is_terminal() {
                 // Not "nothing was sent": the reads were, and so was any OAuth token refresh or
                 // web sign-in the reads needed.
                 let _ = writeln!(io::stderr(), "Dry run: no write was sent.");

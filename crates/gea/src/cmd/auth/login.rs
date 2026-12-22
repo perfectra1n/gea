@@ -614,7 +614,7 @@ fn read_token(args: &Args, settings_url: &str, interactive: bool, term: &Term) -
 /// natural way to produce one is `gea ... --with-token < token.txt`, and a token carrying a
 /// `\n` fails authentication with a 401 that says nothing about whitespace.
 fn read_stdin_token() -> Result<String> {
-    let buf = support::read_stdin("--with-token", &mut std::io::stdin())?;
+    let buf = support::read_stdin("--with-token", &mut crate::output::tty::stdin())?;
     match buf.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(t) => Ok(t.to_owned()),
         None => Err(support::usage("--with-token: stdin was empty")),

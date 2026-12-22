@@ -97,7 +97,7 @@ pub fn run(globals: &GlobalOpts, args: &ApiArgs, matches: &ArgMatches) -> Result
     // runtime is built, so a mistyped `--jq`, a field written without an `=`, or a bare `--json`
     // is a usage error rather than `no Gitea host is set up yet`. Reporting a configuration
     // problem for a typo sends the user to fix the wrong thing.
-    let mut stdin = std::io::stdin();
+    let mut stdin = crate::output::tty::stdin();
     let parsed = fields::parse(&ordered_fields(args, matches), &mut stdin)?;
     let method = method(args, globals)?;
     let parts = compile_output(globals)?;
@@ -162,7 +162,7 @@ async fn execute(
     }
 
     req.body = match (&args.input, parsed.is_empty(), fields_to_query) {
-        (Some(source), _, _) => Body::Json(read_input(source, &mut std::io::stdin())?),
+        (Some(source), _, _) => Body::Json(read_input(source, &mut crate::output::tty::stdin())?),
         (None, false, false) => {
             let body = fields::to_body(parsed)?;
             serde_json::to_vec(&body)
