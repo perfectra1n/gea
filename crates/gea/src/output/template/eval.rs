@@ -32,14 +32,61 @@ pub struct Ctx<'a> {
     /// The `tablerow` buffer. Shared with [`Table`] so `tablerender` and the default human
     /// renderer lay out identically.
     pub table: Table,
-    /// For the call being made, whether each argument holds text gea drew (see [`drawn`]):
-    /// `tablerow` draws those cells as they are and shows the rest as prose.
-    pub drawn_args: Vec<bool>,
+    /// Every escape sequence `color`, `autocolor` and `hyperlink` emitted in this render. A
+    /// value carries gea's styling as these exact sequences, through a variable, `printf` or
+    /// `truncate`; everything else in it is the data's, and is defanged where it is shown
+    /// ([`Ctx::shown`]).
+    pub drawn: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
-        Self { term, root, vars: Vec::new(), table: Table::new(term), drawn_args: Vec::new() }
+        Self { term, root, vars: Vec::new(), table: Table::new(term), drawn: Default::default() }
+    }
+
+    /// Record `sequence` as one gea drew.
+    pub fn drew(&mut self, sequence: impl Into<String>) {
+        let sequence = sequence.into();
+        if !sequence.is_empty() {
+            self.drawn.insert(sequence);
+        }
+    }
+
+    /// Whether `text` holds any sequence gea drew.
+    pub fn holds_drawn(&self, text: &str) -> bool {
+        text.contains('\x1b') && self.drawn.iter().any(|d| text.contains(d.as_str()))
+    }
+
+    /// `text` with every sequence gea drew kept as it is and everything between them defanged
+    /// by `defang`: the data's text, whatever escapes it holds, is shown, never obeyed.
+    pub fn shown(&self, text: &str, defang: fn(&str) -> String) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut plain = 0; // `text[plain..i]` is data not yet defanged
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            let drawn = rest
+                .starts_with('\x1b')
+                .then(|| {
+                    self.drawn
+                        .iter()
+                        .filter(|d| rest.starts_with(d.as_str()))
+                        .map(String::len)
+                        .max()
+                })
+                .flatten();
+            match drawn {
+                Some(len) => {
+                    out.push_str(&defang(&text[plain..i]));
+                    out.push_str(&rest[..len]);
+                    i += len;
+                    plain = i;
+                }
+                None => i += rest.chars().next().map_or(1, char::len_utf8),
+            }
+        }
+        out.push_str(&defang(&text[plain..]));
+        out
     }
 
     /// Render the buffered rows and clear the buffer.
@@ -78,11 +125,11 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
                 let v = eval(ctx, expr, dot)?;
                 let text = to_text(&v);
                 // On a terminal, what is printed is defanged here, the last step before the
-                // output, unless gea drew it (`color`, `autocolor`, `hyperlink`, whose text was
-                // defanged first). The data's strings are defanged already, so this catches a
-                // `range` key, which is bound raw, and whatever a function built from one.
-                if ctx.term.tty && !drawn(expr) {
-                    out.push_str(&crate::output::table::defang_block(&text));
+                // output, all but the sequences gea drew (`color`, `autocolor`, `hyperlink`).
+                // The data's strings are defanged already, so this catches a `range` key, which
+                // is bound raw, and whatever a function built from one.
+                if ctx.term.tty {
+                    out.push_str(&ctx.shown(&text, crate::output::table::defang_block));
                 } else {
                     out.push_str(&text);
                 }
@@ -124,22 +171,6 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
     Ok(())
 }
 
-/// Whether `expr`'s value holds text gea drew: a call in it styles text (`color`, `autocolor`,
-/// `hyperlink`, whose text was defanged first), so defanging the whole would undo the styling.
-/// `printf "%s" (color "red" .x)` is drawn; `printf "%s" $k` is not.
-fn drawn(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call { name, args, .. } => {
-            matches!(
-                name.as_str(),
-                "color" | "autocolor" | "hyperlink" | "tablerow" | "tablerender"
-            ) || args.iter().any(drawn)
-        }
-        Expr::Pipe(lhs, rhs) => drawn(lhs) || drawn(rhs),
-        _ => false,
-    }
-}
-
 fn eval(ctx: &mut Ctx, expr: &Expr, dot: &Value) -> Result<Value, Error> {
     match expr {
         Expr::Root => Ok(ctx.root.clone()),
@@ -163,7 +194,6 @@ fn eval(ctx: &mut Ctx, expr: &Expr, dot: &Value) -> Result<Value, Error> {
             for a in args {
                 values.push(eval(ctx, a, dot)?);
             }
-            ctx.drawn_args = args.iter().map(drawn).collect();
             funcs::call(ctx, name, &values, *line)
         }
         Expr::Pipe(lhs, rhs) => {
@@ -177,7 +207,6 @@ fn eval(ctx: &mut Ctx, expr: &Expr, dot: &Value) -> Result<Value, Error> {
                     // Go's rule: the piped value becomes the *last* argument, which is what
                     // makes `.title | truncate 30` read as `truncate 30 .title`.
                     values.push(piped);
-                    ctx.drawn_args = args.iter().map(drawn).chain([drawn(lhs)]).collect();
                     funcs::call(ctx, name, &values, *line)
                 }
                 other => Err(template_err(

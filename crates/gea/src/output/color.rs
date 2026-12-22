@@ -143,8 +143,14 @@ pub fn hyperlink(term: &Term, url: &str, text: &str) -> String {
     if !term.hyperlinks || url.is_empty() {
         return text.to_string();
     }
-    // ESC ] 8 ; params ; URI ST  <text>  ESC ] 8 ; ; ST
-    format!("\x1b]8;;{}\x1b\\{text}\x1b]8;;\x1b\\", ascii_uri(url))
+    let (open, close) = hyperlink_sequences(url);
+    format!("{open}{text}{close}")
+}
+
+/// The OSC 8 sequences that open and close a hyperlink to `url`, its target percent-encoded to
+/// printable ASCII ([`ascii_uri`]): `ESC ] 8 ; ; URI ST` and `ESC ] 8 ; ; ST`.
+pub fn hyperlink_sequences(url: &str) -> (String, String) {
+    (format!("\x1b]8;;{}\x1b\\", ascii_uri(url)), "\x1b]8;;\x1b\\".to_owned())
 }
 
 /// `url` with every byte outside printable ASCII percent-encoded (`/über` as `/%C3%BCber`): the

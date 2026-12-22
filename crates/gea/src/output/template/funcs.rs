@@ -37,11 +37,10 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             // a space in a drawn cell, so a value cannot forge a column or a row.
             let cells: Vec<Cell> = args
                 .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let text = to_text(v);
-                    if ctx.drawn_args.get(i).copied().unwrap_or(false) {
-                        Cell::drawn(text.replace(['\t', '\n', '\r'], " "))
+                .map(|v| {
+                    let text = to_text(v).replace(['\t', '\n', '\r'], " ");
+                    if ctx.holds_drawn(&text) {
+                        Cell::drawn(ctx.shown(&text, crate::output::table::defang_prose_line))
                     } else {
                         Cell::prose(text)
                     }
@@ -77,7 +76,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
                     format!("color {spec:?} is not one of: {}", color::STYLE_NAMES.join(", ")),
                 )
             })?;
-            Ok(Value::String(color::paint(ctx.term, style, &to_text(&args[1]))))
+            Ok(Value::String(paint(ctx, style, &to_text(&args[1]))))
         }
         // Two arities. One argument is `gea`'s own form: look the value up in the state →
         // color map. Two arguments is `gh`'s form (`autocolor "green" .x`), accepted so a
@@ -85,12 +84,16 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "autocolor" => {
             arity(name, args, 1..=2, line)?;
             if args.len() == 1 {
-                Ok(Value::String(color::autocolor(ctx.term, &to_text(&args[0]))))
+                let text = to_text(&args[0]);
+                match color::autocolor_style(&text) {
+                    Some(style) => Ok(Value::String(paint(ctx, style, &text))),
+                    None => Ok(Value::String(text)),
+                }
             } else {
                 let spec = to_text(&args[0]);
                 let text = to_text(&args[1]);
                 match color::style_by_name(&spec) {
-                    Some(style) => Ok(Value::String(color::paint(ctx.term, style, &text))),
+                    Some(style) => Ok(Value::String(paint(ctx, style, &text))),
                     None => Ok(Value::String(text)),
                 }
             }
@@ -118,13 +121,32 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             arity(name, args, 1..=2, line)?;
             let url = to_text(&args[0]);
             let text = args.get(1).map_or_else(|| url.clone(), to_text);
-            Ok(Value::String(color::hyperlink(ctx.term, &url, &text)))
+            if !ctx.term.hyperlinks || url.is_empty() {
+                return Ok(Value::String(text));
+            }
+            let (open, close) = color::hyperlink_sequences(&url);
+            ctx.drew(open.clone());
+            ctx.drew(close.clone());
+            let text = crate::output::table::defang_block(&text);
+            Ok(Value::String(format!("{open}{text}{close}")))
         }
         other => Err(template_err(
             line,
             format!("unknown function {other:?}; available: {}", FUNCTIONS.join(", ")),
         )),
     }
+}
+
+/// `text` in `style`, as [`color::paint`] draws it, with the sequences it emits recorded as
+/// gea's ([`Ctx::drew`]) and the text defanged first: only the styling is gea's, never what it
+/// styles.
+fn paint(ctx: &mut Ctx, style: anstyle::Style, text: &str) -> String {
+    if !ctx.term.color || style == anstyle::Style::new() || text.is_empty() {
+        return text.to_owned();
+    }
+    ctx.drew(style.render().to_string());
+    ctx.drew(style.render_reset().to_string());
+    color::paint(ctx.term, style, &crate::output::table::defang_block(text))
 }
 
 /// Treat a non-array as a one-element list.

@@ -153,6 +153,50 @@ mod tests {
         assert_eq!(piped, "x^[[8mhidden col\topen\n");
     }
 
+    /// Bug this prevents: gea's own colour escaped once it passed through a variable
+    /// (`{{$s := autocolor .state}}{{$s}}`, `{{tablerow $s}}`), because whether text was drawn
+    /// was read from the expression's syntax. What gea drew is known by the value itself.
+    #[test]
+    fn styling_survives_a_variable() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!([{"title": "t", "state": "open"}]);
+        let render = |src: &str| Template::parse(src).unwrap().render(&data, &term).unwrap();
+        let direct = render("{{range .}}{{$s := autocolor .state}}{{$s}}{{end}}");
+        assert!(direct.contains("\u{1b}[") && !direct.contains("^["), "{direct:?}");
+        let row = render("{{range .}}{{$s := autocolor .state}}{{tablerow $s .title}}{{end}}");
+        assert!(row.contains("\u{1b}[") && !row.contains("^["), "{row:?}");
+    }
+
+    /// **Security.** Bug this prevents: a `range` key wrapped in `color` skipping the last
+    /// defang, so `{{color "red" $k}}` ran an OSC sequence a key held. Only gea's own
+    /// sequences are drawn; the text inside them is defanged.
+    #[test]
+    fn a_coloured_key_is_still_defanged() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!({"k\u{1b}]0;x\u{7}": 1});
+        let out = Template::parse(r#"{{range $k, $v := .}}{{color "red" $k}}{{end}}"#)
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("k^[]0;x^G"), "{out:?}");
+        assert!(out.contains("\u{1b}["), "gea's colour stays: {out:?}");
+    }
+
+    /// **Security.** Bug this prevents: in a pipe, a `tablerow` cell holding any styling call
+    /// passing the rest of the cell raw (`printf "%s %s" .title (autocolor .state)`). The parts
+    /// gea did not draw are defanged there too.
+    #[test]
+    fn a_mixed_tablerow_cell_is_defanged_in_a_pipe() {
+        let data = serde_json::json!([{"title": "x\u{1b}[8mhidden", "state": "open"}]);
+        let out = Template::parse(
+            r#"{{range .}}{{tablerow (printf "%s %s" .title (autocolor .state))}}{{end}}"#,
+        )
+        .unwrap()
+        .render(&data, &Term::piped())
+        .unwrap();
+        assert_eq!(out, "x^[[8mhidden open\n");
+    }
+
     /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
     /// template truncated, formatted or joined it. Styling survives `truncate`, `printf` and
     /// `join`, and the server text mixed into it was defanged before the template saw it.
