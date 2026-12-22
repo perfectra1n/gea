@@ -895,6 +895,7 @@ impl Hosts {
             // One that does not read as TOML any more is no one's to merge with.
             Some(text) => toml::from_str::<toml::Table>(text).ok(),
         };
+        let merged = theirs.is_some();
         let text = match theirs {
             None => self.text_now()?,
             Some(theirs) => {
@@ -905,10 +906,22 @@ impl Hosts {
             }
         };
         write_atomic(&self.path, &text, Some(0o600))?;
-        self.read_text = Some(text);
-        self.base = ours;
         self.logged_in.clear();
         self.dirty = false;
+        if !merged {
+            self.read_text = Some(text);
+            self.base = ours;
+            return Ok(());
+        }
+        // What was written is the file as merged, which this run's view is not: read it again,
+        // still under the lock, so a later save in this run describes it, and keeps what the
+        // merge kept. The hosts adopted for this run alone stay.
+        let fresh = Self::load_at(&self.path)?;
+        let old = std::mem::replace(&mut self.data, fresh.data);
+        self.data.hosts.extend(old.hosts.into_iter().filter(|h| h.origin != Origin::File));
+        self.held = fresh.held;
+        self.base = fresh.base;
+        self.read_text = fresh.read_text;
         Ok(())
     }
 
@@ -2948,6 +2961,36 @@ kind = "pat"
         let path = dir.path().join(HOSTS_FILE);
         std::fs::write(&path, text).unwrap();
         Hosts::load_at(&path).unwrap()
+    }
+
+    /// Bug this prevents: a second save in one run (`auth login` saves twice) undoing what the
+    /// first one merged from another gea's save: the second saw the file as the first had
+    /// written it, and wrote back this run's view, without the other's change.
+    #[test]
+    fn a_second_save_keeps_what_the_first_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea saves a host meanwhile.
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.add_host("https://b.example").unwrap();
+        other.save().unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.instance_set(&a, InstanceKey::SshHost, "one", dir.path()).unwrap();
+        h.save().unwrap();
+        h.instance_set(&a, InstanceKey::Insecure, "true", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("b.example"), "{saved}");
+        assert!(
+            saved.contains("ssh_host = \"one\"") && saved.contains("insecure = true"),
+            "{saved}"
+        );
+        // And what it read again is what the file holds.
+        assert!(h.get(&HostKey::parse("b.example").unwrap()).is_some());
     }
 
     /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
