@@ -1313,8 +1313,10 @@ impl Client {
                         retry::Jitter::sample(),
                     );
                     match decision {
+                        // Under `once`, a failure that reached nothing is still tried again.
                         retry::Decision::Retry { after, reason }
-                            if bound::may_retry(started, after) && !self.inner.rate_limits_only =>
+                            if bound::may_retry(started, after)
+                                && (!self.inner.rate_limits_only || !may_have_been_sent(&e)) =>
                         {
                             let host =
                                 e.ctx.host.clone().unwrap_or_else(|| self.inner.host.clone());
@@ -3071,6 +3073,58 @@ mod tests {
         let e = c.once().empty(Request::delete("/x")).await.unwrap_err();
         assert!(!e.ctx.unsent, "{e:?}");
         assert!(may_have_been_sent(&e), "{e:?}");
+    }
+
+    /// A transport that answers each request with the next of `replies`: a failure of a
+    /// connection that never opened, or never was answered, then a `204`.
+    struct Failing {
+        replies: std::sync::Mutex<Vec<Result<transport::Response>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl transport::Transport for Failing {
+        fn execute(
+            &self,
+            _req: transport::HttpRequest,
+        ) -> futures::future::BoxFuture<'_, Result<transport::Response>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.replies.lock().unwrap().remove(0);
+            Box::pin(async move { next })
+        }
+    }
+
+    /// [`Client::once`] tries a request again after a failure that reached nothing (a connection
+    /// that never opened), as the policy allows; not after one that may have been carried out.
+    #[tokio::test]
+    async fn once_tries_again_after_a_failure_that_reached_nothing() {
+        let connect = || {
+            Error::new(ErrorKind::Connect {
+                host: "h".into(),
+                port: 443,
+                cause: "x".into(),
+                scheme: "https".into(),
+            })
+        };
+        let ok = || {
+            transport::Response::from_bytes(
+                http::StatusCode::NO_CONTENT,
+                http::HeaderMap::new(),
+                bytes::Bytes::new(),
+            )
+        };
+        for (first, calls) in [(connect().unsent(), 2), (connect(), 1)] {
+            let t = Arc::new(Failing {
+                replies: std::sync::Mutex::new(vec![Err(first), Ok(ok())]),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let c = Client::builder("https://git.example.org", Auth::token("t"))
+                .transport(t.clone())
+                .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+                .build()
+                .unwrap();
+            let _ = c.once().empty(Request::delete("/repos/o/r/milestones/7")).await;
+            assert_eq!(t.calls.load(Ordering::SeqCst), calls);
+        }
     }
 
     /// A client over `t` that retries with no wait between tries.
