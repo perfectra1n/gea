@@ -17,7 +17,10 @@ the pull request's head when someone pushes. It exits 8 if --timeout comes first
 It waits while no check has reported, because CI registers a moment after a push, so
 on a repository with no CI it waits until --timeout: run it without --watch there.
 When the checks pass it names the head commit they passed on: merge that commit, and
-nothing pushed after it, with `gea pr merge --match-head-commit SHA`.
+nothing pushed after it, with `gea pr merge --match-head-commit SHA`. A pull request
+closed or merged while checks are still to come ends the watch: the checks are shown as
+they stand, and it exits 1 saying the pull request was closed or merged, not that a check
+failed.
 
   gea pr checks
   gea pr checks 42
