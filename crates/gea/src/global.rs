@@ -181,6 +181,18 @@ impl FromStr for WorkDir {
 }
 
 impl GlobalOpts {
+    /// The login that selects the credential: `--login`, else `GEA_USER` (or `GITEA_USER`, or
+    /// `gt`'s spelling), as `--help` says. For where a credential is chosen; a command that acts
+    /// on logins themselves (`auth login`, `logout`, `switch`) reads `--login` alone.
+    pub fn login_selected(&self) -> Option<String> {
+        use gitea_core::config::Env;
+        self.login.clone().or_else(|| {
+            ["GEA_USER", "GITEA_USER"]
+                .into_iter()
+                .find_map(|name| crate::env::PROCESS.get(name).filter(|v| !v.trim().is_empty()))
+        })
+    }
+
     /// The globals a command line gea runs on the user's behalf (a `--select` follow-up) takes
     /// over from this one: everything that decides who it is and how it talks to the server, and
     /// nothing that shapes this run's own output.

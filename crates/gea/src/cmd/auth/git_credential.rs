@@ -309,7 +309,8 @@ fn lookup(
             None => Some(asked.to_owned()),
         }
     });
-    let wanted = match (named.as_deref(), globals.login.as_deref()) {
+    let selected = globals.login_selected();
+    let wanted = match (named.as_deref(), selected.as_deref()) {
         (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => return None,
         (git, flag) => git.or(flag),
     };
@@ -333,7 +334,7 @@ fn lookup(
         // answered with a token that belongs to no login.
         // Answered as `ENV_USERNAME`: only when git names no user, or that one.
         Err(_)
-            if globals.login.is_none()
+            if selected.is_none()
                 && wanted.is_none_or(|user| user.eq_ignore_ascii_case(ENV_USERNAME)) =>
         {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);

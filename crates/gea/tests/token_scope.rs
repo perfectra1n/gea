@@ -1707,3 +1707,29 @@ fn nothing_names_a_repository_on_a_guessed_instance() {
     assert!(asked(&other_seen) > before, "{:?}", heads(&other_seen));
     assert_eq!(asked(&active_seen), 0, "{:?}", heads(&active_seen));
 }
+
+/// Bug this prevents: `GEA_USER`, which `--help` says selects the login as `--login` does, read
+/// only where a repository is resolved, so the request went out with the active login's token.
+#[test]
+fn gea_user_selects_the_login_as_login_does() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let entry = format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{base}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+         [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n"
+    );
+    for var in ["GEA_USER", "GITEA_USER"] {
+        let dir = tmp();
+        write_hosts(dir.path(), Some(&name), std::slice::from_ref(&entry));
+        seen.lock().unwrap().clear();
+        let out =
+            cmd(dir.path()).env(var, "bob").args(["api", "user", "--no-retry"]).output().unwrap();
+        assert!(out.status.success(), "{var}: {}", String::from_utf8_lossy(&out.stderr));
+        let got = heads(&seen);
+        assert!(
+            got.iter().all(|h| h.contains("bob-token") && !h.contains("me-token")),
+            "{var}: {got:?}"
+        );
+    }
+}

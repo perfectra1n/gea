@@ -145,14 +145,15 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
     let key = common::resolve_host(globals, setup)?;
     // An instance known only from the environment has no login a web session is filed under.
-    if globals.login.is_none() && common::known_only_from_env(&setup.hosts, &key) {
+    let selected = globals.login_selected();
+    if selected.is_none() && common::known_only_from_env(&setup.hosts, &key) {
         return Err(usage(format!(
             "{key} is known only from the environment, with no login saved for it, so there is no \
              web session filed for it to read or write; log in to it with --with-password, or \
              set GEA_WEB_SESSION where the session is needed"
         )));
     }
-    let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+    let login = setup.hosts.resolve_login(&key, selected.as_deref())?;
     Ok((key, login))
 }
 

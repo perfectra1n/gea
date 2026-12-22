@@ -31,7 +31,8 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
     let key = common::resolve_host(globals, &mut setup)?;
     let typed = common::typed_host(globals, &key);
-    let token = if globals.login.is_none() && common::known_only_from_env(&setup.hosts, &key) {
+    let selected = globals.login_selected();
+    let token = if selected.is_none() && common::known_only_from_env(&setup.hosts, &key) {
         // An instance known only from the environment has no login to look up: its token is the
         // environment's, as every other command sends it.
         let store = gitea_core::config::secrets::EnvStore::new(common::env()).typed_host(typed);
@@ -47,7 +48,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
         }
         token
     } else {
-        let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
+        let login = setup.hosts.resolve_login(&key, selected.as_deref())?;
         let mut creds = setup.credentials(Some(&key)).typed_host(typed);
         let token = creds.token(&mut setup.hosts, &key, &login)?;
         for kind in creds.take_warnings() {
