@@ -710,6 +710,11 @@ impl Hosts {
         // kept in; asking for it for good is `config.toml`'s `credential_store` to do.
         for h in &mut data.hosts {
             h.credential_store = h.credential_store.filter(|s| *s != CredentialStore::Env);
+            // A password in an address would be printed wherever the address is (`auth status`,
+            // `browse`, `doctor`), and gea sends the credential it keeps for the host instead.
+            if crate::http::redact::userinfo(&h.url).is_some() {
+                h.url = crate::http::redact::without_credential_params(&h.url);
+            }
         }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
     }
@@ -2366,6 +2371,24 @@ mod tests {
     /// Bug this prevents: `credential_store = "env"`, which an earlier version recorded after one
     /// run whose token came from the environment, hiding the stored credentials for good. Such
     /// an entry is ignored when the file is read, and the environment is never recorded.
+    /// Bug this prevents: a `user:password@` in a saved address printed wherever gea prints
+    /// the address. It is dropped when the file is read.
+    #[test]
+    fn a_password_in_a_saved_address_is_dropped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        for (url, want) in [
+            ("https://me:s3cret@h.example", "https://h.example"),
+            ("https://me:s3cret@h.example:3000/gitea", "https://h.example:3000/gitea"),
+            ("https://s3cret@h.example/", "https://h.example/"),
+        ] {
+            std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
+                .unwrap();
+            let hosts = Hosts::load_at(&path).unwrap();
+            assert_eq!(hosts.hosts()[0].url, want, "{url}");
+        }
+    }
+
     #[test]
     fn the_environment_is_never_a_hosts_recorded_store() {
         let dir = tempfile::tempdir().unwrap();

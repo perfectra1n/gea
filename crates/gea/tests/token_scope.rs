@@ -169,3 +169,30 @@ fn a_secret_from_the_environment_is_written_nowhere() {
         );
     }
 }
+
+/// Bug this prevents: a `user:password@` in an address saved in `hosts.toml` printed by every
+/// command that names the address: `auth status`, `browse`, `doctor`.
+#[test]
+fn a_password_in_a_saved_address_is_never_printed() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("h.invalid"),
+        &[host_entry("h.invalid", "https://me:s3cret@127.0.0.1:9", "t")],
+    );
+    for args in [
+        &["auth", "status"][..],
+        &["browse", "-R", "o/r", "--no-browser"],
+        &["doctor"],
+        &["api", "user", "--no-retry"],
+        &["api", "user", "--no-retry", "--debug"],
+    ] {
+        let out = cmd(dir.path()).args(args).output().expect("runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains("s3cret"), "{args:?}: {said}");
+    }
+}
