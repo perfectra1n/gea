@@ -1986,8 +1986,9 @@ mod tests {
         assert!(reads_prose("defang_line(issue_title)", prose, repos));
     }
 
-    /// Whether `call` debug-quotes a local named after a server field: `{title:?}`, or `{:?}`
-    /// given a bare `title` or `name`. A parameter or a pattern binding has no field access to
+    /// Whether `call` debug-quotes a local named after a server field (`{title:?}`, or `{:?}`
+    /// or `{0:?}` given a bare `title` or `name`), or text already defanged, which debug quoting
+    /// escapes twice. A parameter or a pattern binding has no field access to
     /// follow, but its name says what it holds, and debug quoting is not a defang for display.
     fn debug_quotes_a_named_local(call: &str, fields: &[&str]) -> bool {
         let Some(open) = call.find('(') else { return false };
@@ -2011,6 +2012,9 @@ mod tests {
             let arg = if name.is_empty() {
                 next += 1;
                 positional.get(next - 1).copied()
+            } else if let Ok(i) = name.parse::<usize>() {
+                // `{0:?}`: the positional argument it names.
+                positional.get(i).copied()
             } else {
                 Some(name)
             };
@@ -2029,6 +2033,9 @@ mod tests {
         assert!(debug_quotes_a_named_local(r#"format!("remote {:?} is", name)"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("put it on {title}")"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("{:?}", e.kind())"#, fields));
+        // A positional placeholder is read as its argument.
+        assert!(debug_quotes_a_named_local(r#"format!("{0:?} and {0}", title)"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("{1:?} {0}", title, e.kind())"#, fields));
     }
 
     /// `line` without its `//` comment, ignoring a `//` inside a string literal.
