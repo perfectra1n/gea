@@ -1654,3 +1654,58 @@ fn local_leaves_write_to_output_what_they_would_print() {
         );
     }
 }
+
+/// An unencrypted ed25519 key file in `dir`, made from a fixed seed: one key every login in a
+/// test signs with.
+fn ed25519_key(dir: &Path) -> std::path::PathBuf {
+    let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]);
+    let key = ssh_key::PrivateKey::from(pair);
+    let text = key.to_openssh(ssh_key::LineEnding::LF).expect("an OpenSSH key");
+    let path = dir.join("id_ed25519");
+    std::fs::write(&path, text.as_bytes()).expect("write the key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    path
+}
+
+/// Bug this prevents: nobody told that a server a key logs in to can use its signatures on any
+/// other instance that has the key (Gitea compares neither the signed `Host` nor the digest),
+/// least of all when gea itself has such a login on another host.
+#[test]
+fn a_login_with_a_key_another_host_has_names_that_host() {
+    let dir = tmp();
+    let key = ed25519_key(dir.path());
+    let key = key.to_str().unwrap();
+    let (one, two) = (user_stub("me"), user_stub("me"));
+    let login = |host: &str| {
+        let out = cmd(dir.path())
+            .args(["auth", "login", "--host", host, "--ssh-key", key, "--insecure-storage"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        err
+    };
+    let first = login(&one);
+    assert!(first.contains("note: use a key that is only on"), "{first}");
+    let again = login(&one);
+    assert!(!again.contains("also signs for"), "its own login is no other: {again}");
+    // The fingerprint is public, and is what is compared: no other login's stored credential
+    // is read (a keyring would ask for it), so one gone from the store is still found.
+    let hosts = dir.path().join("hosts.toml");
+    let text = std::fs::read_to_string(&hosts).unwrap();
+    assert!(text.contains("ssh_key = \"SHA256:"), "{text}");
+    let unread: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("token ="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&hosts, unread).unwrap();
+    let second = login(&two);
+    let port = one.rsplit(':').next().unwrap();
+    assert!(second.contains("warning: this key also signs for"), "{second}");
+    assert!(second.contains(&format!(":{port}")), "names the other host: {second}");
+}

@@ -331,6 +331,11 @@ pub struct Login {
     /// and `auth status` reports the slot as empty rather than broken.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_secret")]
     pub web_session: Option<SecretString>,
+    /// For a login that signs with an SSH key, the key's `SHA256:` fingerprint: public, so kept
+    /// here, where `auth login` can see which other hosts sign with the same key without reading
+    /// their credentials. Advisory, as `kind` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_key: Option<String>,
     /// Keys this build does not know, written by a newer gea, kept so a save does not drop
     /// them. See [`HostEntry::unknown_keys`].
     #[serde(flatten)]
@@ -354,6 +359,7 @@ impl std::fmt::Debug for Login {
             .field("web_session", &self.web_session.as_ref().map(|_| "<redacted>"))
             .field("scopes", &self.scopes)
             .field("kind", &self.kind)
+            .field("ssh_key", &self.ssh_key)
             .finish()
     }
 }
@@ -1222,6 +1228,8 @@ impl Hosts {
                 }
                 if kind.is_some() {
                     l.kind = kind.map(str::to_owned);
+                    // Another credential: the key it signed with is no longer this login's.
+                    l.ssh_key = None;
                 }
             }
             None => {
@@ -3085,6 +3093,7 @@ kind = "pat"
             scopes: vec![],
             kind: None,
             web_session: Some("c00k1e".into()),
+            ssh_key: None,
             extra: toml::Table::new(),
         };
         let s = format!("{l:?}");

@@ -21,24 +21,35 @@
 //!   before routing (itself with `USE_SUB_URL_PATH`, or the reverse proxy it expects in front
 //!   otherwise). So the path signed is the decoded path with the instance's sub-path removed. A
 //!   proxy that rewrites the path some other way makes every signature fail.
-//! * `host` binds the signature to the instance: the verifier reads it from `r.Host`, the `Host`
-//!   header as it arrived. A proxy in front of Gitea must pass `Host` through unchanged (nginx's
-//!   default `proxy_set_header Host $proxy_host` does not: set it to `$host`).
+//! * `host` is the `Host` header as it arrived (`r.Host`), and nothing compares that with the
+//!   instance's own address: it does **not** bind the signature to one instance. A proxy in front
+//!   of Gitea must pass `Host` through unchanged (nginx's default
+//!   `proxy_set_header Host $proxy_host` does not: set it to `$host`).
 //! * `digest` is the SHA-512 of the body. Gitea signs over the header's *value* but never
-//!   compares it with the body, so it protects nothing on its own; it is sent as `gt` sends it.
-//!   A streamed body (an upload, a multipart form) is signed without one.
+//!   compares it with the body, so it protects nothing: whoever has the request can send another
+//!   body with it. It is sent as `gt` sends it. A streamed body (an upload, a multipart form) is
+//!   signed without one.
 //! * `(created)` and `(expires)` (ten seconds later) limit replay: the verifier refuses a
 //!   `created` more than ten seconds in the future and an `expires` more than ten seconds in the
 //!   past, so a captured signature works for at most about twenty seconds, for the same method,
-//!   path, query and host, with any body.
+//!   path and query, with any body.
 //!
 //! * `sudo` and `x-gitea-otp` are covered whenever they are sent, since they change who the
 //!   request acts as.
 //!
+//! # What a server can do with a signature it is sent
+//!
+//! Pass it on, with the `Host` it came with, to any other Gitea that has the same key on an
+//! account, and act there as that account for that one method, path and query, within those
+//! twenty seconds. So gea lets no server choose a path or query that is signed: a redirect is
+//! signed only when it asks for the same again (see the transport's module documentation), a page
+//! is asked for by number, never by the address a `Link` header gives, and no other address the
+//! server wrote (an attachment's) is signed. What is left is the requests the user makes
+//! themselves, which is why a login says to use a key that is on one instance only, and warns
+//! when another saved host signs with the same key.
+//!
 //! The signature is made per attempt, after the URL and body are final, so a retry carries a
-//! fresh `(created)`. A redirect's hop on the instance is signed afresh for itself, by the
-//! [`HopSigner`](crate::http::HopSigner) the client gives its transport, and a hop to another
-//! host goes unsigned: see the transport's module documentation.
+//! fresh `(created)`.
 //!
 //! SSH certificates (`x-ssh-certificate`, which needs `SSH_TRUSTED_USER_CA_KEYS` on the server)
 //! are not supported yet.

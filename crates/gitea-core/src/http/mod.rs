@@ -1382,7 +1382,9 @@ impl Client {
         let mut wire = HttpRequest { method: req.method.clone(), url, headers, body, timeout };
         // Signing comes last: it covers the final URL and, when buffered, the body.
         let sent = !self.inner.withholds_writes || crate::dry_run::is_read(&req.method);
-        if self.inner.creds.auth.is_signed() && sent {
+        // A URL given whole came from the server (a `Link`, an attachment's address), which is
+        // not to choose what the key signs: see `sign`'s module documentation.
+        if self.inner.creds.auth.is_signed() && sent && url_override.is_none() {
             sign_wire(&self.inner.creds, &self.inner.web_base, &mut wire)?;
         }
         Ok(wire)
@@ -2260,6 +2262,13 @@ impl<T: DeserializeOwned> PageWalk<T> {
             // It is resolved against the URL this page was requested at (RFC 8288), and one
             // that is not then under the API root is not followed. The walk goes on by page
             // number, which reaches the same items, rather than failing.
+            // A login that signs its requests never signs an address the server wrote: the
+            // walk goes on by the page number the `Link` names.
+            paginate::Next::Url(u) if self.client.inner.creds.auth.is_signed() => {
+                let counted = self.paginator.pages_seen + 1;
+                let named = page_of(&u).filter(|p| *p > self.paginator.pages_seen);
+                self.next = Some(paginate::Next::Page(named.unwrap_or(counted)));
+            }
             paginate::Next::Url(u) => {
                 let followed = url::Url::parse(&requested)
                     .ok()
@@ -2274,6 +2283,15 @@ impl<T: DeserializeOwned> PageWalk<T> {
         }
         Ok(())
     }
+}
+
+/// The page number in a `Link`: all of it that a signed request takes, since a server that chose
+/// the path and query of one could use the signature on another instance that has the key.
+fn page_of(link: &str) -> Option<u32> {
+    let (_, query) = link.split_once('?')?;
+    let query = query.split('#').next().unwrap_or_default();
+    let page = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "page")?.1;
+    page.parse().ok()
 }
 
 #[cfg(test)]
@@ -2614,6 +2632,41 @@ mod tests {
     fn created_of(call: &transport::RecordedCall) -> String {
         let sig = call.header("signature").unwrap_or_default().to_owned();
         sig.split(',').find(|p| p.starts_with("created=")).unwrap_or_default().to_owned()
+    }
+
+    /// Bug this prevents: a server choosing the path or query of a request the user's key signs,
+    /// with the address of the next page or of a file to download. It could use the signature on
+    /// another instance that has the key.
+    #[tokio::test]
+    async fn no_address_the_server_gave_is_ever_signed() {
+        use futures::TryStreamExt;
+        let next = "<https://git.example.org/api/v1/user/emails?x=y&page=2>; rel=\"next\"";
+        let t = Arc::new(
+            FakeTransport::new()
+                .on_fn(Method::GET, "/api/v1/user/repos", move |call| {
+                    if call.query_param("page") == Some("2") {
+                        return Canned::json(200, "[]");
+                    }
+                    Canned::json(200, "[1]").with_header("link", next)
+                })
+                .on(Method::GET, "/api/v1/user/emails", Canned::json(200, "[]"))
+                .on(Method::GET, "/api/v1/settings/api", Canned::json(200, "{}")),
+        );
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let req = Request::get("/user/repos").query("q", "mine");
+        let items: Vec<u32> = c.items::<u32>(req).try_collect().await.unwrap();
+        assert_eq!(items, [1]);
+        let last = t.calls().pop().unwrap();
+        assert_eq!(last.path, "/api/v1/user/repos");
+        assert!(last.header("signature").is_some());
+        assert_eq!(last.query_param("q"), Some("mine"));
+        assert_eq!((last.query_param("page"), last.query_param("x")), (Some("2"), None));
+
+        drop(c.web_bytes("https://git.example.org/api/v1/user/emails").await.unwrap());
+        assert_eq!(t.calls().pop().unwrap().header("signature"), None);
     }
 
     /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired

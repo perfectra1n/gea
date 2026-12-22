@@ -169,6 +169,8 @@ admin) and --token-name its name.
 signed with an SSH key already on your account (ed25519 from a file; ed25519 or
 RSA through ssh-agent). It carries the account's full rights, so --scope does
 not apply, and there is no token for `gea auth token` or git over HTTPS.
+Use a key that is only on this instance: a server you log in to this way can
+use a signature on any other instance that has the key.
 
   gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
   gea auth login --host git.example.org --ssh-agent-key SHA256:…

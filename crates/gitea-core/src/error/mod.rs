@@ -426,6 +426,10 @@ pub enum RedirectRefusal {
     NotHttp { scheme: String },
     /// A redirect from `https` down to plain `http`, off the instance: gea never follows one.
     Downgrade,
+    /// A signed request sent on the instance somewhere the server chose. A signature is good on
+    /// any instance that has the key, so only what gea asked for itself is signed. `renamed` is
+    /// the repository's new name, when that is all that differs.
+    Signed { renamed: Option<RepoSlug> },
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is

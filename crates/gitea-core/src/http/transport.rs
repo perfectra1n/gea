@@ -59,8 +59,12 @@
 //!   other redirect of a write is not followed: the response is that redirect, and
 //!   [`Course::stopped_write`] says why ([`WriteStop`]). A body is repeated only when it is
 //!   buffered: a streamed one (an upload, or stdin, which is gone) is never sent twice.
-//! - **Signatures.** A signed request's hop on the instance is signed afresh for itself by the
-//!   scope's [`HopSigner`], off the runtime's threads; a hop off the instance carries none.
+//! - **Signatures.** A signature ([`super::sign`]) is made only for what gea asked itself: a
+//!   signed request goes on to the same path and query, over `https` or with a slash more or
+//!   less at its end (a write only on a `307` or `308`, which keep its method and body), signed
+//!   afresh for itself by the scope's [`HopSigner`] off the runtime's
+//!   threads, and off the instance unsigned. Any other redirect of one on the instance is
+//!   refused ([`RedirectRefusal::Signed`]), naming a renamed repository's new name.
 //! - **What answered.** A hop sent without gea's credentials is [`Course::bare_hop`]: its answer
 //!   is that host's to an anonymous request, never the instance's API's, which the client
 //!   judges it by. A hop's failure names that host.
@@ -86,6 +90,7 @@ use crate::error::{
     Error, ErrorKind, Phase, RedirectRefusal, RequestCtx, Result, TlsProblem, WriteStop,
     local_failure, usage,
 };
+use crate::types::RepoSlug;
 
 /// A stream of response body chunks.
 ///
@@ -632,6 +637,7 @@ impl ReqwestTransport {
                 OutBody::Stream { .. } | OutBody::Multipart { .. } => None,
             };
             let (method, headers) = (hop.method.clone(), hop.headers.clone());
+            let sent_as = method.clone();
             if let Some(deadline) = deadline {
                 hop.timeout = Some(deadline.saturating_duration_since(Instant::now()));
             }
@@ -727,6 +733,13 @@ impl ReqwestTransport {
                     to: origin_of(&next),
                     source,
                 });
+                return Err(unread(refused, &course, &asked));
+            }
+            // A server that chose what the key signs could use the signature on another
+            // instance that has the key: only a read of the same path and query goes on signed.
+            if signed && !off_instance && !same_request(&sent_as, status, &current, &next) {
+                let renamed = renamed(scope, &current, &next);
+                let refused = redirect_refused(RedirectRefusal::Signed { renamed }, &next);
                 return Err(unread(refused, &course, &asked));
             }
             followed += 1;
@@ -1050,6 +1063,48 @@ fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
         && start.host_str() == next.host_str()
         && (next.port_or_known_default() == Some(443) || next.port() == start.port());
     origin_of(start) == origin_of(next) || upgrade
+}
+
+/// Whether `next`, where a request (`method`) to `current` on the instance is redirected with
+/// `status`, is that request again, so that signing it says nothing the server chose: the same
+/// path and query on the same host and port, over `https` instead of `http`, or with or without a slash at
+/// its end. A read goes on so after any redirect; a write only after a `307` or `308`, which
+/// keep its method and body (any other makes it a `GET` the server chose).
+fn same_request(
+    method: &Method,
+    status: StatusCode,
+    current: &reqwest::Url,
+    next: &reqwest::Url,
+) -> bool {
+    let as_itself = matches!(*method, Method::GET | Method::HEAD)
+        || matches!(status, StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT);
+    // Another port is another origin, and may be another instance: `http://h:3000` moving to
+    // `https://h` is not the instance moving to https.
+    as_itself
+        && current.host_str() == next.host_str()
+        && current.port_or_known_default() == next.port_or_known_default()
+        && current.query() == next.query()
+        && if origin_of(current) == origin_of(next) {
+            let bare = |url: &reqwest::Url| url.path().strip_suffix('/').map(str::to_owned);
+            bare(current).as_deref() == Some(next.path())
+                || bare(next).as_deref() == Some(current.path())
+        } else {
+            current.path() == next.path()
+        }
+}
+
+/// The repository's name in `next`, when it is `current` with another one: what Gitea answers
+/// for a renamed or transferred repository (`RedirectToRepo` in services/context/repo.go).
+fn renamed(scope: &InstanceScope, current: &reqwest::Url, next: &reqwest::Url) -> Option<RepoSlug> {
+    let repos = format!("{}/api/v1/repos/", scope.base().path().trim_end_matches('/'));
+    let split = |url: &reqwest::Url| {
+        let mut parts = url.path().strip_prefix(repos.as_str())?.splitn(3, '/');
+        let (owner, name) = (parts.next()?, parts.next()?);
+        let rest = format!("/{}?{}", parts.next().unwrap_or_default(), url.query().unwrap_or(""));
+        Some((format!("{owner}/{name}"), rest))
+    };
+    let ((from, rest), (to, same)) = (split(current)?, split(next)?);
+    (from != to && rest == same).then(|| to.parse().ok())?
 }
 
 /// `scheme://host:port`, with the port made explicit so `https://h` and `https://h:443` agree.
@@ -2262,21 +2317,164 @@ mod tests {
                 Ok(())
             }
         }
-        for (location, signature) in [
-            ("/api/v1/moved", Some("for GET /api/v1/moved")),
-            ("http://localhost:{port}/asset", None),
-        ] {
+        for (location, signature) in
+            [("/start/", Some("for GET /start/")), ("http://localhost:{port}/asset", None)]
+        {
             let (port, seen) = recording_server(301, location);
             let mut req = get(&format!("http://127.0.0.1:{port}/start"));
             req.headers.insert("signature", "for GET /start".parse().expect("value"));
             req.headers.insert("digest", "SHA-512=abc".parse().expect("value"));
             let scope = scope(port, "").with_signer(std::sync::Arc::new(Stamp));
-            let (resp, seen) = send_in(scope, req, &seen).await;
+            let t =
+                ReqwestTransport::for_instance("gitea-core/test", &Connection::default(), scope)
+                    .expect("transport");
+            let resp = t.execute(req).await;
+            let seen = seen.lock().expect("log").clone();
 
-            assert_eq!(resp.status, 200, "{location}");
-            let hop = seen.last().expect("followed");
+            // `/start/` is answered with itself again: no longer the same request with a slash
+            // more or less, so not signed again.
+            assert_eq!(resp.is_ok(), signature.is_none(), "{location}: {resp:?}");
+            let hop = &seen[1];
             assert_eq!(hop.header("signature"), signature, "{location}");
             assert_eq!(hop.header("digest"), None, "{location}: the first request's digest");
+            assert_eq!(seen.len(), 2, "{location}");
+        }
+    }
+
+    /// `req`, carrying a signature, sent through a transport for the instance on `port` that
+    /// signs a hop afresh; what it answered, and every request the server read.
+    async fn send_signed(
+        mut req: HttpRequest,
+        port: u16,
+        seen: &std::sync::Mutex<Vec<Seen>>,
+    ) -> (Result<Response>, Vec<Seen>) {
+        struct Stamp;
+        impl HopSigner for Stamp {
+            fn sign(&self, req: &mut HttpRequest) -> Result<()> {
+                req.headers.insert("signature", "afresh".parse().expect("value"));
+                Ok(())
+            }
+        }
+        req.headers.insert("signature", "first".parse().expect("value"));
+        let scope = scope(port, "").with_signer(std::sync::Arc::new(Stamp));
+        let t = ReqwestTransport::for_instance("gitea-core/test", &Connection::default(), scope)
+            .expect("transport");
+        let resp = t.execute(req).await;
+        (resp, seen.lock().expect("log").clone())
+    }
+
+    /// Bug this prevents: a server choosing, with a redirect, what the user's key signs. Gitea
+    /// compares neither the signed `Host` with its own address nor the digest with the body, so
+    /// a server a signed request is sent to can pass the signature on to another Gitea that has
+    /// the same key, and with a redirect it would choose the path and method signed as well.
+    #[tokio::test]
+    async fn a_signed_request_is_never_signed_again_for_what_the_server_chose() {
+        let json = || OutBody::Bytes {
+            mime: "application/json".to_owned(),
+            data: Bytes::from_static(b"{}"),
+        };
+        for (method, status, location) in [
+            (Method::GET, 307, "/api/v1/user/emails"),
+            (Method::GET, 302, "/api/v1/start"),
+            (Method::GET, 302, "/start?page=3"),
+            (Method::GET, 301, "/attachments/next"),
+            (Method::POST, 307, "/api/v1/next"),
+            (Method::POST, 308, "/api/v1/start/"),
+            (Method::DELETE, 307, "/api/v1/start"),
+        ] {
+            let (port, seen) = recording_server(status, location);
+            let mut req = get(&format!("http://127.0.0.1:{port}/start"));
+            req.method = method.clone();
+            if method == Method::POST {
+                req.body = json();
+            }
+            let (resp, seen) = send_signed(req, port, &seen).await;
+            let e = resp.expect_err(location);
+            let ErrorKind::RedirectRefused { reason, location: to } = e.kind() else {
+                panic!("{method} {location}: {e:?}")
+            };
+            assert_eq!(reason, &RedirectRefusal::Signed { renamed: None }, "{location}");
+            assert!(to.ends_with(location), "{to}");
+            assert_eq!(seen.len(), 1, "{method} {location}: followed to {:?}", seen.last());
+        }
+        // A write the server says is done, with its result elsewhere: done, the result unread.
+        let (port, seen) = recording_server(303, "/api/v1/next");
+        let mut req = get(&format!("http://127.0.0.1:{port}/start"));
+        (req.method, req.body) = (Method::POST, json());
+        let (resp, seen) = send_signed(req, port, &seen).await;
+        let e = resp.expect_err("not followed");
+        assert!(matches!(e.kind(), ErrorKind::RedirectedWrite { .. }), "{e:?}");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    /// Bug this prevents: a signed write redirected to itself again (over https, or with a
+    /// slash more or less) refused although the server chose nothing new. A `307` keeps the
+    /// method and the body, and the hop is signed for itself.
+    #[tokio::test]
+    async fn a_signed_write_follows_a_307_to_the_same_request() {
+        let (port, seen) = recording_server(307, "/api/v1/start/");
+        let mut req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+        req.method = Method::POST;
+        req.body =
+            OutBody::Bytes { mime: "application/json".to_owned(), data: Bytes::from_static(b"{}") };
+        let (resp, seen) = send_signed(req, port, &seen).await;
+        // The server answers `/start/` with itself again, which is no longer the same request
+        // with a slash more or less.
+        assert!(resp.is_err(), "{resp:?}");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].line, "POST /api/v1/start/");
+        assert_eq!(seen[1].header("signature"), Some("afresh"));
+        assert_eq!(seen[1].body, "{}");
+    }
+
+    /// The redirects that ask for the same thing again are still followed, and signed for where
+    /// they lead; a renamed repository is told by its new name.
+    #[test]
+    fn a_signed_read_follows_a_slash_and_an_upgrade_to_https() {
+        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
+        let (get, head, post, put) = (Method::GET, Method::HEAD, Method::POST, Method::PUT);
+        for (method, status, from, to, same) in [
+            (&get, 301, "http://h:3000/api/v1/a?x=1", "https://h:3000/api/v1/a?x=1", true),
+            // The default ports are two: gea reaches `https://h` as another origin anyway.
+            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/a?x=1", false),
+            (&head, 302, "https://h/api/v1/a", "https://h/api/v1/a/", true),
+            (&get, 301, "https://h/api/v1/a/", "https://h/api/v1/a", true),
+            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/b?x=1", false),
+            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/a?x=2", false),
+            (&get, 301, "https://h/api/v1/a", "https://h/api/v1/a//", false),
+            (&get, 301, "https://h/api/v1/a", "https://h/api/v1/a", false),
+            (&get, 301, "http://h/api/v1/a", "https://other/api/v1/a", false),
+            // Another port is another origin, perhaps another instance: no upgrade.
+            (&get, 301, "http://h:3000/api/v1/a", "https://h/api/v1/a", false),
+            (&post, 307, "http://h:3000/api/v1/a", "https://h:443/api/v1/a", false),
+            (&get, 301, "http://h:3000/api/v1/a", "https://h:3000/api/v1/a", true),
+            // A write goes on only as itself, method and body: a `307` or `308`.
+            (&post, 307, "http://h:3000/api/v1/a?x=1", "https://h:3000/api/v1/a?x=1", true),
+            (&put, 308, "https://h/api/v1/a", "https://h/api/v1/a/", true),
+            (&post, 301, "https://h/api/v1/a", "https://h/api/v1/a/", false),
+            (&post, 302, "http://h/api/v1/a", "https://h/api/v1/a", false),
+            (&post, 303, "https://h/api/v1/a", "https://h/api/v1/a/", false),
+            (&post, 307, "https://h/api/v1/a", "https://h/api/v1/b", false),
+        ] {
+            let status = StatusCode::from_u16(status).expect("a status");
+            let found = same_request(method, status, &u(from), &u(to));
+            assert_eq!(found, same, "{method} {status} {from} {to}");
+        }
+        let scope = InstanceScope::new(u("https://h/f"));
+        let new = |from: &str, to: &str| {
+            let at = |p: &str| u(&format!("https://h/f/api/v1{p}"));
+            renamed(&scope, &at(from), &at(to)).map(|slug| slug.to_string())
+        };
+        assert_eq!(new("/repos/o/r", "/repos/o/new").as_deref(), Some("o/new"));
+        assert_eq!(new("/repos/o/r?a=1", "/repos/p/new?a=1").as_deref(), Some("p/new"));
+        assert_eq!(new("/repos/o/r/pulls/3?a=1", "/repos/p/r/pulls/3?a=1").as_deref(), Some("p/r"));
+        for (from, to) in [
+            ("/repos/o/r/pulls/3", "/repos/o/new/issues/3"),
+            ("/repos/o/r?a=1", "/repos/o/new"),
+            ("/repos/o/r", "/repos/o/r/keys"),
+            ("/users/o", "/users/p"),
+        ] {
+            assert_eq!(new(from, to), None, "{from} {to}");
         }
     }
 
