@@ -674,7 +674,21 @@ fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)>
         }
         Err(e) => return Err(e),
     };
-    blocking(&opened.0)?;
+    settled(opened, blocking)
+}
+
+/// `opened` once `block` has made its descriptor wait again, or the error, with the file this
+/// run made removed: nothing it created is left behind by a failure after the open.
+fn settled(
+    opened: (std::fs::File, Option<PathBuf>),
+    block: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<(std::fs::File, Option<PathBuf>)> {
+    if let Err(e) = block(&opened.0) {
+        if let Some(made) = &opened.1 {
+            let _ = std::fs::remove_file(made);
+        }
+        return Err(e);
+    }
     Ok(opened)
 }
 
@@ -1246,6 +1260,22 @@ mod tests {
         let e = create_through(&link).map(drop).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(dir.path().join("target")).unwrap(), "theirs");
+    }
+
+    /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
+    /// block again failed after the open.
+    #[test]
+    fn a_failure_after_the_open_removes_the_file_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made");
+        let file = std::fs::File::create(&made).unwrap();
+        let failing = |_: &std::fs::File| -> io::Result<()> { Err(io::Error::other("fcntl")) };
+        assert!(settled((file, Some(made.clone())), failing).is_err());
+        assert!(!made.exists());
+        let had = dir.path().join("had");
+        let file = std::fs::File::create(&had).unwrap();
+        assert!(settled((file, None), failing).is_err());
+        assert!(had.exists());
     }
 
     /// Bug this prevents: whether this run made the file decided by a look before the open, so
