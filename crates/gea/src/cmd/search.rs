@@ -436,55 +436,51 @@ impl Filters {
         (!self.milestones.is_empty()).then(|| self.milestones.join(","))
     }
 
-    /// `found`, the answer to an instance-wide search, once each name is known to be one Gitea
-    /// filtered by.
+    /// Refuse a name Gitea would ignore in an instance-wide search.
     ///
     /// Gitea drops a label or milestone name no repository on the instance has
     /// (`SearchIssues`, routers/api/v1/repo/issue.go), and with none left it lists every issue
-    /// as if each matched. A name that something found carries is one it has. Any other is
-    /// asked about alone: a search for it that finds something without it was not filtered,
-    /// and the name is refused.
-    ///
-    /// What is left out of `found` is what carries none of the names: a result of the search
-    /// index that is out of date, since a filtered search finds nothing else.
-    async fn kept(&self, api: &Api, mut found: Vec<Issue>) -> Result<Vec<Issue>> {
-        // Exactly, as Gitea looks names up (`GetLabelIDsByNames`, `GetMilestoneIDsByNames`:
-        // `IN`, which ignores case on MySQL alone). Ignoring case here would take an issue with
-        // `bug` for one `-l Bug` found, when on PostgreSQL `Bug` was dropped and every issue
-        // listed.
-        let label = |i: &Issue, name: &str| i.labels.iter().any(|l| l.name == name);
-        let milestone =
-            |i: &Issue, name: &str| i.milestone.as_ref().is_some_and(|m| m.title == name);
+    /// as if each matched. So each is asked about alone first: a search for it that finds
+    /// something without it was not filtered, and the name is refused. Names are compared
+    /// exactly, as Gitea looks them up (`GetLabelIDsByNames`, `GetMilestoneIDsByNames`: `IN`,
+    /// which ignores case on MySQL alone).
+    async fn check(&self, api: &Api) -> Result<()> {
         for name in &self.labels {
-            if !found.iter().any(|i| label(i, name)) {
-                let q =
-                    query::IssueSearchIssuesQuery { labels: Some(name.clone()), ..unfiltered() };
-                let near = |i: &Issue| -> Option<String> {
-                    let l = i.labels.iter().find(|l| same_name_ci(&l.name, name))?;
-                    Some(l.name.clone())
-                };
-                ignored(api, &q, "label", name, |i| label(i, name), near).await?;
-            }
+            let q = query::IssueSearchIssuesQuery { labels: Some(name.clone()), ..unfiltered() };
+            let near = |i: &Issue| -> Option<String> {
+                let l = i.labels.iter().find(|l| same_name_ci(&l.name, name))?;
+                Some(l.name.clone())
+            };
+            ignored(api, &q, "label", name, |i| has_label(i, name), near).await?;
         }
         for name in &self.milestones {
-            if !found.iter().any(|i| milestone(i, name)) {
-                let q = query::IssueSearchIssuesQuery {
-                    milestones: Some(name.clone()),
-                    ..unfiltered()
-                };
-                let near = |i: &Issue| -> Option<String> {
-                    let m = i.milestone.as_ref().filter(|m| same_name_ci(&m.title, name))?;
-                    Some(m.title.clone())
-                };
-                ignored(api, &q, "milestone", name, |i| milestone(i, name), near).await?;
-            }
+            let q =
+                query::IssueSearchIssuesQuery { milestones: Some(name.clone()), ..unfiltered() };
+            let near = |i: &Issue| -> Option<String> {
+                let m = i.milestone.as_ref().filter(|m| same_name_ci(&m.title, name))?;
+                Some(m.title.clone())
+            };
+            ignored(api, &q, "milestone", name, |i| has_milestone(i, name), near).await?;
         }
-        found.retain(|i| {
-            (self.labels.is_empty() || self.labels.iter().any(|n| label(i, n)))
-                && (self.milestones.is_empty() || self.milestones.iter().any(|n| milestone(i, n)))
-        });
-        Ok(found)
+        Ok(())
     }
+
+    /// Whether `issue` carries one of the names, as a filtered search's result must: one that
+    /// does not is a result of a search index that is out of date, and is left out before the
+    /// window is counted.
+    fn carries(&self, issue: &Issue) -> bool {
+        (self.labels.is_empty() || self.labels.iter().any(|n| has_label(issue, n)))
+            && (self.milestones.is_empty()
+                || self.milestones.iter().any(|n| has_milestone(issue, n)))
+    }
+}
+
+fn has_label(issue: &Issue, name: &str) -> bool {
+    issue.labels.iter().any(|l| l.name == name)
+}
+
+fn has_milestone(issue: &Issue, name: &str) -> bool {
+    issue.milestone.as_ref().is_some_and(|m| m.title == name)
 }
 
 /// A search of every issue and pull request, open or closed, for one result.
@@ -565,8 +561,12 @@ async fn issues(
                 );
             }
             let q = instance_query(args, &filters, review, kind, owner, author);
-            let found = window.drain(api.issue().search_issues(&q)).await?;
-            filters.kept(api, found).await?
+            filters.check(api).await?;
+            let found = api.issue().search_issues(&q);
+            let passes = futures::TryStreamExt::try_filter(found, |i| {
+                std::future::ready(filters.carries(i))
+            });
+            window.drain(passes).await?
         }
         Where::Repo(slug) => {
             filters.labels = resolve::listed_label_names(api, slug, &filters.labels).await?;
@@ -1403,6 +1403,40 @@ mod tests {
         let e = result.expect_err("no such label");
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("typo"), "{e}");
+    }
+
+    /// Bug this prevents: `-L 2` cut before the results of an out-of-date search index were
+    /// left out, so fewer were listed than there are. The window is filled from what passes.
+    #[test]
+    fn the_limit_counts_what_passes_the_filter() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", |c| {
+            // Without words the database answers, which is never out of date.
+            if c.query_param("q").is_none() {
+                return Canned::json(
+                    200,
+                    serde_json::json!([issue_json(4, &["a"], None)]).to_string(),
+                );
+            }
+            let page: Vec<_> = match c.query_param("page").unwrap_or("1") {
+                // #5 is a stale result of the index: it no longer carries `a`.
+                "1" => vec![issue_json(4, &["a"], None), issue_json(5, &["b"], None)],
+                "2" => vec![issue_json(6, &["a"], None)],
+                _ => Vec::new(),
+            };
+            Canned::json(200, serde_json::Value::from(page).to_string())
+        });
+        let argv = ["search", "issues", "heavy", "-l", "a", "-L", "2", "--json", "number"];
+        let (result, out) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        result.unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        let numbers: Vec<i64> = rows.iter().map(|r| r["number"].as_i64().unwrap()).collect();
+        assert_eq!(numbers, [4, 6]);
     }
 
     /// The names that are there filter as Gitea does, spelled as the repository spells them.
