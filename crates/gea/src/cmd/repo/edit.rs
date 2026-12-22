@@ -883,8 +883,7 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: `gea repo rename other/thing` being read as a rename *to* `other/thing`,
-    /// which Gitea would reject with a validation error nobody could interpret.
+    /// A repository's JSON, with `more` over a minimal one.
     fn a_repo(more: serde_json::Value) -> serde_json::Value {
         let mut repo = serde_json::json!({"id": 1, "name": "r", "full_name": "o/r"});
         repo.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -980,6 +979,8 @@ mod tests {
         assert_eq!(said(true, 2, "private", false), "");
     }
 
+    /// Bug this prevents: `gea repo rename other/thing` being read as a rename *to* `other/thing`,
+    /// which Gitea would reject with a validation error nobody could interpret.
     #[test]
     fn a_new_name_with_a_slash_is_refused_with_the_right_advice() {
         let args = RenameArgs { first: "other/thing".to_owned(), second: None };
