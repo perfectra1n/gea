@@ -149,11 +149,7 @@ pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
     // `-z`: each path as it is, NUL-ended, where a plain `--porcelain` quotes one with anything
     // unusual in it (`"\303\274.txt"`). No renames among unmerged entries, so no second path.
     let status = git.run(&["status", "--porcelain", "-z", "--untracked-files=no"])?.stdout;
-    let files: Vec<&str> = status
-        .split('\0')
-        .filter(|l| matches!(l.get(..2), Some("DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")))
-        .filter_map(|l| l.get(3..))
-        .collect();
+    let files = unmerged_paths(&status);
     if files.is_empty() {
         return Ok(());
     }
@@ -179,6 +175,27 @@ pub fn refuse_mid_operation(git: &dyn GitCtx, doing: &str, instead: Option<&str>
         op.noun(),
         op.way_out()
     )))
+}
+
+/// The unmerged paths in `status --porcelain -z`'s output: either side `U`, or both added or
+/// deleted. A rename's or a copy's record (`R`, `C`) is followed by a field of its own, the path
+/// it came from, which is skipped rather than read as a record.
+fn unmerged_paths(status: &str) -> Vec<&str> {
+    let mut fields = status.split('\0');
+    let mut paths = Vec::new();
+    while let Some(record) = fields.next() {
+        let code = record.get(..2).unwrap_or_default();
+        if code.contains(['R', 'C']) {
+            fields.next();
+            continue;
+        }
+        if matches!(code, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
+            && let Some(path) = record.get(3..)
+        {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 /// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, nor
@@ -279,6 +296,15 @@ fn refused_as(paths: &[String], does: &str, which: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: a rename's second field (the path it came from) read as a record of
+    /// its own, so a renamed-from path that looked like a conflict (`UU x`) was named as one.
+    #[test]
+    fn a_renames_source_path_is_not_a_record() {
+        assert_eq!(super::unmerged_paths("R  new\0UU x\0UU real\0"), ["real"]);
+        assert_eq!(super::unmerged_paths("C  copy\0AA y\0 M f\0AA both\0"), ["both"]);
+        assert!(super::unmerged_paths("").is_empty());
+    }
+
     use super::*;
 
     /// Bug this prevents: a ref force-pushed between `ls-remote` and the fetch, so the id gea
