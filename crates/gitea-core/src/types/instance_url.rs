@@ -710,8 +710,6 @@ mod tests {
         assert!(shown.contains("https://") && !shown.contains(":pw"), "{shown}");
     }
 
-    /// The sure test, which a selector refuses on, against the broad one, which only masks: a
-    /// one-word host before OWNER/NAME may be a fork's branch (`alice:deps@scope/pkg/v2`).
     /// Bug this prevents: `bob:hotfix@localhost`, a branch as much as anything, refused as an
     /// address with a password. `localhost` is a host only with a path after it, as a dotted
     /// host or an IP address is; with a `:PORT` it is one either way.
@@ -726,6 +724,8 @@ mod tests {
         }
     }
 
+    /// The sure test, which a selector refuses on, against the broad one, which only masks: a
+    /// one-word host before OWNER/NAME may be a fork's branch (`alice:deps@scope/pkg/v2`).
     #[test]
     fn a_sure_credential_is_narrower_than_a_carried_one() {
         for sure in [
