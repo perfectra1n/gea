@@ -147,11 +147,41 @@ impl fmt::Display for IssueRef {
 /// off, so neither exists), the ref goes as typed, with a warning.
 pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<String> {
     let name = r.as_str();
-    if matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let hex = name.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex && matches!(name.len(), 40 | 64) {
+        return Ok(name.to_owned());
+    }
+    // Another kind of ref (`refs/pull/3/head`, `refs/notes/…`): Gitea stores it, and nothing
+    // here can look it up.
+    if name.starts_with("refs/")
+        && !name.starts_with("refs/heads/")
+        && !name.starts_with("refs/tags/")
+    {
         return Ok(name.to_owned());
     }
     match looked_up(api, slug, name).await {
         Ok(Some(full)) => Ok(full),
+        // An abbreviated commit id, which Gitea links too: looked up as a commit.
+        Ok(None) if hex && name.len() >= 7 => {
+            match api
+                .repo()
+                .get_single_commit(&slug.owner, &slug.name, name, &Default::default())
+                .await
+            {
+                Ok(_) => Ok(name.to_owned()),
+                Err(e) if e.answered_not_found() => Err(support::usage(format!(
+                    "{slug} has no branch, tag or commit {}; --ref names one",
+                    crate::output::table::defang_quoted(name)
+                ))),
+                Err(e) => {
+                    support::warn(&format!(
+                        "--ref {} could not be checked as a commit ({e}); it is sent as typed",
+                        crate::output::table::defang_quoted(name)
+                    ));
+                    Ok(name.to_owned())
+                }
+            }
+        }
         Ok(None) => {
             // Neither exists: told apart from a repository whose code is switched off.
             let has_code =

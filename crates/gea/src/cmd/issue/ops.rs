@@ -2296,6 +2296,45 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `--ref refs/pull/3/head` refused as no branch or tag, and `--ref
+    /// abc1234`, an abbreviated commit Gitea links too, refused likewise. Another kind of ref goes
+    /// as it is; abbreviated hex is looked up as a commit.
+    #[test]
+    fn another_kind_of_ref_or_a_short_commit_is_taken() {
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        for (name, commit, sent) in [
+            ("refs/pull/3/head", None, Some("refs/pull/3/head")),
+            ("abc1234", Some(Canned::json(200, r#"{"sha":"abc1234def"}"#)), Some("abc1234")),
+            ("abc1234", Some(missing()), None),
+        ] {
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/branches/{name}"), missing());
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{name}"), missing());
+            let fake = match commit {
+                Some(c) => {
+                    testing::on(fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{name}"), c)
+                }
+                None => fake,
+            };
+            let fake = Arc::new(fake);
+            let argv = ["issue", "edit", "1", "--ref", name, "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            match sent {
+                Some(sent) => {
+                    result.unwrap();
+                    let body = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+                    assert_eq!(body, serde_json::json!({"ref": sent}), "{name}");
+                }
+                None => {
+                    let e = result.unwrap_err();
+                    assert!(e.to_string().contains("no branch, tag or commit"), "{e}");
+                }
+            }
+        }
+    }
+
     /// `--remove-deadline` clears the date through the deadline route, and patches nothing.
     #[test]
     fn edit_remove_deadline_sends_unset_due_date_only() {
