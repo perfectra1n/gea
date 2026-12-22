@@ -310,7 +310,12 @@ pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
                 "no column called {} on {}. It has: {}",
                 crate::output::table::defang_quoted_prose(name),
                 crate::output::table::defang_quoted_prose(&board.title),
-                known.join(", ")
+                // The server's titles, defanged as prose.
+                known
+                    .iter()
+                    .map(|t| crate::output::table::defang_prose_line(t))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
             Miss::Ambiguous { hits } => usage(format!(
                 "{} columns on {} are called {}; rename one",
@@ -823,6 +828,18 @@ mod tests {
         assert_eq!(unreadable.len(), 1, "{unreadable:?}");
         assert!(unreadable[0].contains("forbidden"), "{unreadable:?}");
         assert_eq!(boards.unread().len(), 2);
+    }
+
+    /// **Security.** Bug this prevents: a column that matched nothing answered with the
+    /// board's column titles as the server sent them, so a title holding an escape sequence
+    /// drove the terminal from the error. The titles are listed defanged, as prose.
+    #[test]
+    fn a_missing_column_lists_the_titles_defanged() {
+        let mut columns = board();
+        columns[0].title = "Back\u{1b}]0;x\u{7}log".to_owned();
+        let b = Board { id: ProjectId::new(1), title: "B".into(), card_type: None, columns };
+        let e = column_of(&b, "Nope").unwrap_err().to_string();
+        assert!(e.contains("Back^[]0;x^Glog") && !e.contains('\u{1b}'), "{e:?}");
     }
 
     fn board() -> Vec<Column> {

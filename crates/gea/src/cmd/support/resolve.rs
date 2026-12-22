@@ -552,7 +552,12 @@ pub async fn milestone_id(
                             if known.is_empty() {
                                 "none at all".to_owned()
                             } else {
-                                known.join(", ")
+                                // The server's titles, defanged as prose.
+                                known
+                                    .iter()
+                                    .map(|t| crate::output::table::defang_prose_line(t))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             }
                         )),
                         // Naming the ids is the way out here: `-m` with one of them picks it.
@@ -1511,6 +1516,23 @@ mod tests {
         assert_eq!(err.to_string(), r#"o/r has no milestone titled "3.0"; it has: 1.0, 1.0, 2.0"#);
         let err = milestone_id(&api, &slug, "3.0", IdFallback::Accept).await.unwrap_err();
         assert_eq!(err.to_string(), "o/r has no milestone called \"3.0\".\nit has: 1.0, 1.0, 2.0");
+    }
+
+    /// **Security.** Bug this prevents: a milestone title that matched nothing answered with
+    /// the repository's titles as the server sent them, so one holding an escape sequence
+    /// drove the terminal from the error. The titles are listed defanged, as prose.
+    #[tokio::test]
+    async fn a_missing_milestone_lists_the_titles_defanged() {
+        use crate::cmd::support::testing;
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/milestones", |c| {
+                testing::paged(c, r#"[{"id":7,"title":"1.0\u001b]0;x\u0007"}]"#)
+            });
+        let api = testing::api(std::sync::Arc::new(fake));
+        let slug = RepoSlug::new("o", "r");
+        let err = milestone_id(&api, &slug, "3.0", IdFallback::Accept).await.unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("1.0^[]0;x^G") && !said.contains('\u{1b}'), "{said:?}");
     }
 
     // -------------------------------------------------------------------------------- teams
