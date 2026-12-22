@@ -290,7 +290,9 @@ fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
         }
         let from = floor.max(emitted);
         floor = at + 1;
-        let start = pending.or_else(|| credential_start(&s[from..at]).map(|i| from + i));
+        // Right after another `@`, what follows is that address's host.
+        let after_at = s[..from].ends_with('@');
+        let start = pending.or_else(|| credential_start(&s[from..at], after_at).map(|i| from + i));
         let Some(start) = start else { continue };
         let scheme_relative = s[..start].ends_with("//");
         // A trailer or header in front of an address (`Signed-off-by:alice@example.com`) is
@@ -321,7 +323,7 @@ const SCHEME_LIKE: &[&str] =
 /// Where in `before`, the text from the last whitespace up to an `@`, a credential starts:
 /// after a scheme-relative `//`, or at a `user:password` whose user is not [`SCHEME_LIKE`].
 /// `None` when what stands there is no credential: a plain login (`git`), or nothing.
-fn credential_start(before: &str) -> Option<usize> {
+fn credential_start(before: &str, after_at: bool) -> Option<usize> {
     // A leading bracket or quote, and a `key=` in front of the address, are not part of it.
     let lead = before.len() - before.trim_start_matches(['(', '[', '<', '"', '\'', '`']).len();
     let mut start = lead;
@@ -336,7 +338,7 @@ fn credential_start(before: &str) -> Option<usize> {
     // whole.
     if let Some(slash) = before[start..].rfind('/')
         && before[start + slash + 1..].contains(':')
-        && names_a_host(&before[start..start + slash])
+        && names_a_host(&before[start..start + slash], after_at && start == lead)
     {
         start += slash + 1;
     }
@@ -356,17 +358,19 @@ fn credential_start(before: &str) -> Option<usize> {
 }
 
 /// Whether `prefix`, what is before a `/` within a word, starts with an address's host: after
-/// any `user:password@`, a dotted name or a name with a numeric port, as [`host_with_path`]
-/// takes one.
-fn names_a_host(prefix: &str) -> bool {
+/// any `user:password@`, a dotted name, or a name with a numeric port after a userinfo (in
+/// `prefix`, or just before it: `after_at`). A name
+/// and a port with nothing before them reads as a user and a password as well (`ada:2024`), and
+/// is no address.
+fn names_a_host(prefix: &str, after_at: bool) -> bool {
     let first = prefix.split('/').next().unwrap_or_default();
-    let host = first.rsplit_once('@').map_or(first, |(_, h)| h);
+    let (userinfo, host) = first.rsplit_once('@').map_or((after_at, first), |(_, h)| (true, h));
     let (name, port) = host.split_once(':').unwrap_or((host, ""));
     let named = !name.is_empty()
         && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    named
-        && (port.is_empty() && name.contains('.')
-            || !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    let dotted = port.is_empty() && name.contains('.');
+    let ported = userinfo && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    named && (dotted || ported)
 }
 
 /// What a user name in front of a password never holds, so the user starts after it.
@@ -1523,6 +1527,13 @@ mod tests {
             ("ada:a/b/c@forge.test:o/r.git", "<redacted>@forge.test:o/r.git"),
             // A `:` after the `/` too: what is before the `/` is no address, so still one word.
             ("push ada:s3/cr:3t@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            // A password of digits before the `/` reads as a port too: the word is still one.
+            ("push ada:2024/pa:ss@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            // After an address with a port, a credential starts after its path.
+            (
+                "u:p@gitea:3000/x/v:q@forge.test/y",
+                "<redacted>@gitea:3000/x/<redacted>@forge.test/y",
+            ),
             // After an address, a credential starts after its path.
             ("h.test/x/u:p@forge.test/o/r", "h.test/x/<redacted>@forge.test/o/r"),
             // A password holding a quote and a `:` is masked whole.
