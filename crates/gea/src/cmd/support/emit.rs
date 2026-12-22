@@ -546,7 +546,17 @@ impl Emit {
     /// filter and ended with a newline. Every credential printer goes through here, so they
     /// write the same bytes; whether it is a terminal is where the text really goes
     /// ([`Emit::term`], drawn for the destination).
+    ///
+    /// An empty credential is refused: it is the server's mistake, and writing nothing would
+    /// leave `--output`'s file holding the previous one while the command reported success.
     pub fn credential(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Err(gitea_core::Error::new(gitea_core::ErrorKind::Decode {
+                pointer: String::new(),
+                expected: "a credential, but the server's answer held an empty one".to_owned(),
+                body_excerpt: String::new(),
+            }));
+        }
         if self.term.tty { self.text(&format!("{text}\n")) } else { self.screened(text) }
     }
 
@@ -1095,6 +1105,20 @@ mod tests {
         let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::tty(80));
         e.credential(token).unwrap();
         assert_eq!(buf.text(), "ab^[]0;x^Gcd\n");
+    }
+
+    /// Bug this prevents: a server answering with an empty token and gea reporting success
+    /// while `--output`'s file still held the previous credential (an empty write never
+    /// emptied it) or a script got an empty string. An empty credential is the server's
+    /// mistake, and an error.
+    #[test]
+    fn an_empty_credential_is_refused() {
+        let g = GlobalOpts::default();
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
+        let err = e.credential("").unwrap_err();
+        let gitea_core::ErrorKind::Decode { expected, .. } = err.kind() else { panic!("{err:?}") };
+        assert!(expected.contains("empty"), "{expected}");
+        assert_eq!(buf.text(), "");
     }
 
     /// Bug this prevents: a tab in a detail view's value becoming `^I` in the TSV a script
