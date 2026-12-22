@@ -59,7 +59,7 @@ use crate::cmd::support::{Interval, Tick, Ticker, Timeout};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::project::{FieldKind, FieldSpec};
-use crate::output::table::{defang_line, defang_prose_line};
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// Where Gitea looks for workflow files, in the order it prefers them.
@@ -372,16 +372,15 @@ async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, Cel
         .workflow_runs
         .iter()
         .map(|r| {
-            fact_prose(
-                &format!("run {}", r.id),
-                format!(
-                    "{} {} · {} · {}",
-                    run::outcome(&r.status, &r.conclusion),
-                    defang_line(&r.display_title),
-                    r.head_branch,
-                    support::render::ago(r.started_at.as_ref(), Blank::Dash)
-                ),
-            )
+            // raw on purpose: `fact_prose` defangs the whole line as the table shows it
+            let line = format!(
+                "{} {} · {} · {}",
+                run::outcome(&r.status, &r.conclusion),
+                r.display_title,
+                r.head_branch,
+                support::render::ago(r.started_at.as_ref(), Blank::Dash)
+            );
+            fact_prose(&format!("run {}", r.id), line)
         })
         .collect()
 }
@@ -639,9 +638,10 @@ const INPUT_FLAG: support::interact::Needed<'static> =
 impl Asker for Terminal {
     fn text(&self, input: &yaml::Input) -> Result<String> {
         // `prompt_inputs` asks only for inputs with no default, so there is none to pre-fill.
-        let help = Some(defang_prose_line(&input.description)).filter(|d| !d.is_empty());
+        // The prompt shows its help as prose; the name is a name, defanged here as one.
+        let help = Some(input.description.as_str()).filter(|d| !d.is_empty());
         let name = defang_line(&input.name);
-        support::interact::ask_with_help(INPUT_FLAG, &name, None, help.as_deref())
+        support::interact::ask_with_help(INPUT_FLAG, &name, None, help)
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
@@ -1424,6 +1424,31 @@ mod tests {
         assert!(out.contains("run 42") && out.contains("success Fix · main"), "{out}");
         let runs = t::calls(&fake, "GET", "/api/v1/repos/o/r/actions/workflows/ci.yml/runs");
         assert_eq!(runs[0].query_param("limit"), Some("5"));
+    }
+
+    /// Bug this prevents: a run's title shown through the name filter inside a prose fact, so
+    /// an RLM in a Hebrew title came out as `\u{200f}`. The fact is built from the raw values
+    /// and defanged once, as prose, by the table.
+    #[test]
+    fn a_run_title_in_view_is_prose() {
+        use crate::cmd::support::testing as t;
+        let fake = dispatchable("active", "success");
+        let fake = Arc::new(t::on(
+            Arc::try_unwrap(fake).unwrap_or_else(|_| unreachable!()),
+            "GET",
+            "/api/v1/repos/o/r/actions/workflows/ci.yml/runs",
+            Canned::json(
+                200,
+                r#"{"total_count":1,"workflow_runs":[{"id":42,"status":"completed","conclusion":"success","display_title":"\u05e9\u200f 1 2","head_branch":"main"}]}"#,
+            ),
+        ));
+        let (result, out) = t::run_captured(
+            &["workflow", "view", "ci.yml", "-R", "o/r"],
+            Arc::clone(&fake),
+            t::checkout,
+        );
+        result.unwrap();
+        assert!(out.contains("\u{5e9}\u{200f} 1 2"), "{out}");
     }
 
     /// Two workflows, `ci.yml` named "CI" and `release.yml` and `nightly.yml` both named
