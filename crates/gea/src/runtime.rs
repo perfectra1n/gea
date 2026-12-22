@@ -1101,6 +1101,11 @@ pub fn locate(
         // repository asks [`Runtime::repo`], which re-runs resolution and renders the full
         // "here is what I tried" list. Raising it here would replace that report with a
         // host complaint on commands that never asked.
+        //
+        // A checkout that names its instance over https while `hosts.toml` saves it over plain
+        // http is the exception: falling back to the saved host would reach that very instance
+        // in the clear, so the refusal stands.
+        Err(e) if Hosts::is_plain_http_refusal(&e) => Err(e),
         Err(_) => {
             let (host, source) = saved_host(hosts, env)?;
             Ok(Selection { host, source, repo: None })

@@ -1440,6 +1440,12 @@ impl Hosts {
         Self::over_its_scheme(url.trim(), self.find(url)?)
     }
 
+    /// Whether `e` is the refusal of a host named over https that is saved over plain http
+    /// ([`Hosts::resolve`]): one a command must pass on, never take for "no repository here".
+    pub fn is_plain_http_refusal(e: &Error) -> bool {
+        matches!(e.kind(), ErrorKind::Usage(m) if m.contains(PLAIN_HTTP_REFUSAL))
+    }
+
     /// A usage error when `named`, a URL that selected the saved host `key` (a remote's, a
     /// repository argument's), is written with `https://` and `key` is saved over plain http:
     /// as [`Hosts::resolve`] refuses such a host typed on its own.
@@ -1456,9 +1462,9 @@ impl Hosts {
         match found {
             Some(h) if has_scheme(named, "https") && has_scheme(&h.url, "http") => {
                 Err(usage(format!(
-                    "{} names {} over https, but hosts.toml saves it as {}, over plain http, \
-                     where its token would travel in the clear. To use it over https, log in \
-                     to it so: {}; to use it over http as saved, name it {}",
+                    "{} names {} over https, but hosts.toml saves it as {}, {PLAIN_HTTP_REFUSAL}. \
+                     To use it over https, log in to it so: {}; to use it over http as saved, \
+                     name it {}",
                     crate::http::redact::typed(named),
                     h.name,
                     h.url,
@@ -1553,6 +1559,10 @@ impl Hosts {
         Error::new(ErrorKind::UnknownHost { given: shown, login_as, known: self.known() })
     }
 }
+
+/// What every refusal of a host named over https and saved over http says, by which
+/// [`Hosts::is_plain_http_refusal`] knows one.
+const PLAIN_HTTP_REFUSAL: &str = "over plain http, where its token would travel in the clear";
 
 /// `url` over https: an `http://` in front of it replaced, its port and path kept. A port is
 /// kept as written, so `http://h:3000` becomes `https://h:3000`.

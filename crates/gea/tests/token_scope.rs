@@ -812,3 +812,24 @@ fn a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it() {
         assert!(!said.contains("without the repository's path"), "{args:?}: {said}");
     }
 }
+
+/// Bug this prevents: a checkout whose remote names its instance over https, when `hosts.toml`
+/// saves it over plain http, refused only for commands that need the repository: `api user`
+/// fell back to the saved host and reached that same instance in the clear.
+#[test]
+fn an_https_checkout_never_falls_back_to_its_instance_over_http() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "the-token")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("https://{name}/o/r.git"));
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["api", "user", "--no-retry"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("over plain http"), "{said}");
+    assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
+}
