@@ -409,9 +409,30 @@ pub fn header_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
     if name.eq_ignore_ascii_case("signature") {
         return Cow::Borrowed(MASK);
     }
+    // A cookie has no scheme word either: its value runs from the `=` after its name. Each
+    // cookie's name is kept, and a `Set-Cookie`'s attributes after the first `;`, which say
+    // where and how long it applies and are no secret.
+    if name.eq_ignore_ascii_case("set-cookie") {
+        let (cookie, attrs) = value.split_once(';').map_or((value, None), |(c, a)| (c, Some(a)));
+        let masked = cookie_masked(cookie);
+        return Cow::Owned(attrs.map_or_else(|| masked.clone(), |a| format!("{masked};{a}")));
+    }
+    if name.eq_ignore_ascii_case("cookie") {
+        return Cow::Owned(value.split(';').map(cookie_masked).collect::<Vec<_>>().join(";"));
+    }
     match value.split_once(' ') {
         Some((scheme, _)) if !scheme.is_empty() => Cow::Owned(format!("{scheme} {MASK}")),
         _ => Cow::Borrowed(MASK),
+    }
+}
+
+/// One `name=value` cookie with its value masked, the space in front of it kept; a cookie with
+/// no `=` is masked whole.
+fn cookie_masked(cookie: &str) -> String {
+    let lead = &cookie[..cookie.len() - cookie.trim_start().len()];
+    match cookie.trim_start().split_once('=') {
+        Some((name, _)) => format!("{lead}{name}={MASK}"),
+        None => format!("{lead}{MASK}"),
     }
 }
 
@@ -1189,6 +1210,23 @@ mod tests {
         assert_eq!(header_value("AUTHORIZATION", "Basic Zm9vOmJhcg=="), "Basic <redacted>");
         assert_eq!(header_value("X-Gitea-OTP", "123456"), MASK);
         assert_eq!(header_value("SUDO", "root"), MASK);
+    }
+
+    /// Bug this prevents: a cookie masked as though its first word were an auth scheme, so a
+    /// `Set-Cookie` printed by `-i` kept its session (`i_like_gitea=SECRET; <redacted>`).
+    #[test]
+    fn a_cookie_keeps_its_name_and_attributes_and_loses_its_value() {
+        assert_eq!(
+            header_value("Set-Cookie", "i_like_gitea=s3cret; Path=/; HttpOnly"),
+            "i_like_gitea=<redacted>; Path=/; HttpOnly"
+        );
+        assert_eq!(
+            header_value("set-cookie", "gitea_incredible=s3cret"),
+            "gitea_incredible=<redacted>"
+        );
+        assert_eq!(header_value("Set-Cookie", "s3cret"), MASK);
+        assert_eq!(header_value("Cookie", "a=s3cret; b=s3cret2"), "a=<redacted>; b=<redacted>");
+        assert_eq!(header_value("cookie", "s3cret two"), MASK);
     }
 
     #[test]

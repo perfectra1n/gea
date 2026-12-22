@@ -430,7 +430,14 @@ fn write_response(
     if args.include {
         writeln!(out, "HTTP/1.1 {}", resp.status)?;
         for (name, value) in &resp.headers {
-            writeln!(out, "{name}: {}", value.to_str().unwrap_or("<binary>"))?;
+            // A sign-in answer sets a session cookie, a bearer credential like a token: masked,
+            // as `gea api -i` masks it.
+            let value = value.to_str().unwrap_or("<binary>");
+            writeln!(
+                out,
+                "{name}: {}",
+                gitea_core::http::redact::header_value(name.as_str(), value)
+            )?;
         }
         writeln!(out)?;
     }

@@ -79,6 +79,14 @@ fn recording_host_answering(status: &'static str, extra: &'static str) -> (Strin
     (base, seen)
 }
 
+/// One `[[hosts]]` entry for `url`, saved as `name`, with login `me` holding `token`.
+fn host_entry(name: &str, url: &str, token: &str) -> String {
+    format!(
+        "[[hosts]]\nname = \"{name}\"\nurl = \"{url}\"\nactive_login = \"me\"\n\n\
+         [[hosts.logins]]\nuser = \"me\"\ntoken = \"{token}\"\n\n"
+    )
+}
+
 /// `hosts.toml` (mode 0600) in `dir`, holding `entries`, with `active` as the active host.
 fn write_hosts(dir: &std::path::Path, active: Option<&str>, entries: &[String]) {
     let path = dir.join("hosts.toml");
@@ -89,6 +97,30 @@ fn write_hosts(dir: &std::path::Path, active: Option<&str>, entries: &[String]) 
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Bug this prevents: `gea web -i` printing a `Set-Cookie` it was answered with as it came, a
+/// fresh session cookie among them, and `gea api -i` masking only what followed its first word.
+#[test]
+fn include_masks_a_session_cookie() {
+    let (base, _) = recording_host_answering(
+        "200 OK",
+        "Set-Cookie: i_like_gitea=the-session-secret; Path=/; HttpOnly\r\n\
+         Set-Cookie: gitea_incredible=the-remember-secret; Path=/\r\n",
+    );
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"r","remember_expires_at":"2099-01-01T00:00:00Z","session":"s"}"#;
+    for args in [&["web", "-i", "o/r/projects"][..], &["api", "-i", "user", "--no-retry"]] {
+        let out =
+            cmd(dir.path()).env("GEA_WEB_SESSION", session).args(args).output().expect("runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let said = format!("{args:?}: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("set-cookie: i_like_gitea=<redacted>; Path=/; HttpOnly"), "{said}");
+        assert!(!stdout.contains("the-session-secret"), "{said}");
+        assert!(!stdout.contains("the-remember-secret"), "{said}");
     }
 }
 
