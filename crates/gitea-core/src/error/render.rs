@@ -812,6 +812,17 @@ fn request_line(ctx: &RequestCtx) -> Option<String> {
     })
 }
 
+/// The `endpoint:` line of a missing route, masked as the `request:` line is, or empty (and so
+/// left out) when it is that line but for its query: repeating it makes the reader look for a
+/// difference that is not there.
+fn endpoint_line(ctx: &RequestCtx, method: &str, path: &str) -> String {
+    let route =
+        |p: &str| crate::http::redact::url(p.split('?').next().unwrap_or_default()).into_owned();
+    let same = ctx.method.as_deref() == Some(method)
+        && ctx.path.as_deref().is_some_and(|sent| route(sent) == route(path));
+    if same { String::new() } else { format!("{method} {}", crate::http::redact::url(path)) }
+}
+
 /// Where the credential came from. This is the difference between "your token was rejected" and
 /// "the token in your keyring under `gea:git.example.org` was rejected" — the second tells the
 /// user which of their three credentials to go fix.
@@ -2524,13 +2535,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 Resource::Team => "teams",
                 _ => "users",
             };
-            // Only when it is not already the `request:` line above, as for a missing route.
-            let endpoint = format!("{method} {path}");
-            let endpoint = match request_line(ctx) {
-                Some(r) if r == endpoint => String::new(),
-                _ => endpoint,
-            };
-            a.fact("endpoint", endpoint)
+            a.fact("endpoint", endpoint_line(ctx, method, path))
                 .fact(
                     "instance",
                     instance.clone().unwrap_or_else(|| "unknown (/version did not answer)".to_owned()),
@@ -2546,15 +2551,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         }
 
         RouteNotFound { method, path, instance } => a
-            // Only when it is not already the `request:` line above; repeating it verbatim makes
-            // the reader look for a difference that is not there.
-            .fact(
-                "endpoint",
-                match request_line(ctx) {
-                    Some(r) if r == format!("{method} {path}") => String::new(),
-                    _ => format!("{method} {path}"),
-                },
-            )
+            .fact("endpoint", endpoint_line(ctx, method, path))
             .fact(
                 "instance",
                 instance.clone().unwrap_or_else(|| "unknown (/version did not answer)".to_owned()),
@@ -5325,6 +5322,41 @@ mod tests {
         );
         assert_eq!(out.matches("GET /api/v1/users/alice/heatmap").count(), 1, "{out}");
         assert!(!out.contains("endpoint:"), "{out}");
+    }
+
+    /// Bug this prevents: the endpoint repeated under the request line because the request
+    /// line carried the query the endpoint does not, or a percent-encoded value masked in one
+    /// and not the other. They are compared without the query and masked alike.
+    #[test]
+    fn an_endpoint_that_is_the_request_but_for_its_query_is_not_repeated() {
+        let mut c = ctx();
+        c.method = Some("GET".into());
+        c.path = Some("/api/v1/users/alice/heatmap?limit=5".into());
+        c.status = Some(404);
+        let path = "/api/v1/users/alice/heatmap";
+        for kind in [
+            ErrorKind::HolderOrRouteNotFound {
+                kind: Resource::User,
+                id: "alice".into(),
+                method: "GET".into(),
+                path: path.into(),
+                instance: None,
+            },
+            ErrorKind::RouteNotFound { method: "GET".into(), path: path.into(), instance: None },
+        ] {
+            let out = snap(kind, c.clone());
+            assert!(!out.contains("endpoint:"), "{out}");
+        }
+        // A different route is still named.
+        let out = snap(
+            ErrorKind::RouteNotFound {
+                method: "GET".into(),
+                path: "/api/v1/users/alice".into(),
+                instance: None,
+            },
+            c,
+        );
+        assert!(out.contains("endpoint: GET /api/v1/users/alice\n"), "{out}");
     }
 
     #[test]
