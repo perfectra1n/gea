@@ -5,18 +5,33 @@
 //! ([`crate::error::render`]), and names in prose. So a name shows the same way in a table, a
 //! sentence and a command.
 
-/// Whether `c` must not reach a terminal as it is: a control character (C0, DEL, C1), a bidi
-/// embedding, override or isolate (U+202A–U+202E, U+2066–U+2069), which reorders the text
-/// around it, or a line or paragraph separator (U+2028, U+2029), which a script's line splitting
-/// may honour. A reversed name in a command or a confirmation reads as something other than
-/// what it is.
+/// Whether `c` must not reach a terminal as it is:
 ///
-/// The joiners and marks print: ZWJ and ZWNJ (U+200C, U+200D) build emoji sequences and are
-/// part of how Persian, Hindi and other scripts are spelled; LRM, RLM and ALM (U+200E, U+200F,
-/// U+061C), the word joiner and the zero-width space only steer direction and line breaking.
-/// None of them moves the characters around it.
+/// - a control character (C0, DEL, C1);
+/// - a bidi embedding, override or isolate (U+202A–U+202E, U+2066–U+2069), which reorders the
+///   text around it;
+/// - a direction mark (LRM U+200E, RLM U+200F, ALM U+061C), which can reorder neutral
+///   characters such as digits beside it (`1`, RLM, `2` can display as `21`);
+/// - an invisible character (the zero-width space U+200B, the word joiner and invisible
+///   operators U+2060–U+2065, the BOM U+FEFF), which makes a name look like another
+///   (`main` followed by U+200B reads as `main`);
+/// - a line or paragraph separator (U+2028, U+2029), which a script's line splitting may honour.
+///
+/// A reversed or disguised name in a command or a confirmation reads as something other than
+/// what it is. Only ZWNJ and ZWJ (U+200C, U+200D) print: they join the letters on either side,
+/// build emoji sequences and are part of how Persian, Hindi and other scripts are spelled, and
+/// they move nothing.
 pub fn unprintable(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 /// Append `c`, an [`unprintable`] character, as text: C0 and DEL in caret notation (`ESC` as
@@ -68,21 +83,32 @@ mod tests {
         assert_eq!(escape_unprintable("plain"), "plain");
     }
 
-    /// Bug this prevents: text in a script that needs the joiners and marks shown as escapes.
-    /// The family emoji is three people held together by ZWJ; Persian writes "می‌خواهم" with a
-    /// ZWNJ inside the word; LRM, RLM, ALM and the word joiner only steer how text breaks and
-    /// which way it runs. None of them reorders what is around it, so all of them print. The
-    /// overrides and isolates do reorder it, and the line separators split it.
+    /// Bug this prevents: text in a script that needs the joiners shown as escapes. The family
+    /// emoji is three people held together by ZWJ; Persian writes "می‌خواهم" with a ZWNJ inside
+    /// the word. Both join the letters on either side and move nothing.
     #[test]
-    fn joiners_and_marks_print_and_overrides_do_not() {
+    fn the_joiners_print() {
         let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
         let persian = "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}";
-        for text in [family, persian, "a\u{200e}b\u{200f}c\u{61c}d\u{2060}e"] {
+        for text in [family, persian] {
             assert_eq!(escape_unprintable(text), text);
         }
-        for c in
-            ['\u{202a}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{2028}', '\u{2029}']
-        {
+    }
+
+    /// **Security.** Bug this prevents: an invisible mark changing what a printed name or
+    /// number reads as. An RLM between digits reorders them in a right-to-left context
+    /// (`1\u{200f}2` can display as `21`), and `main\u{200B}` looks exactly like `main` in a
+    /// command a user pastes. The marks, the zero-width space, the word joiner and the
+    /// invisible operators, and the BOM are escaped, as are the overrides and isolates.
+    #[test]
+    fn invisible_marks_and_lookalikes_are_escaped() {
+        assert_eq!(escape_unprintable("1\u{200f}2"), "1\\u{200f}2");
+        assert_eq!(escape_unprintable("main\u{200B}"), "main\\u{200b}");
+        for c in [
+            '\u{61c}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{2060}', '\u{2063}', '\u{2065}',
+            '\u{feff}', '\u{202a}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{2028}',
+            '\u{2029}',
+        ] {
             assert!(unprintable(c), "{c:?}");
         }
     }
