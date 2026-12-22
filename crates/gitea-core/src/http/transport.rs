@@ -535,7 +535,7 @@ impl ReqwestTransport {
             .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none());
         let inner = conn
-            .configure(builder)
+            .configure(builder, scope.as_ref().map(InstanceScope::base))?
             .build()
             .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
         Ok(Self {

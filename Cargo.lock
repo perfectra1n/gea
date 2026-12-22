@@ -1584,6 +1584,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "http",
+ "hyper-util",
  "insta",
  "jiff",
  "keyring",

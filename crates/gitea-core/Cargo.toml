@@ -21,6 +21,10 @@ serde_path_to_error.workspace = true
 toml.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
+# The proxy reqwest would pick for a URL (its `system-proxy` matcher), so that one the host's own
+# TLS settings would reach is refused: see `Connection::through_proxy`. Already in the tree through
+# reqwest, at this version and with these features.
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 # `sync` for the `capabilities` single-flight gate, `rt` to sign off the runtime's thread.
 # Named explicitly rather than relied on through feature unification: a transitive feature is
 # not a contract.
