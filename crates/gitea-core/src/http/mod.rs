@@ -1605,6 +1605,8 @@ impl Client {
             instance: self.cached_caps().and_then(|c| c.instance_label()),
             repo_probe: RepoProbe::NotAttempted,
             uploading: None,
+            // The routes the client registered.
+            routes: None,
         }
         // The authoritative scope, when the caller had one: generated code passes the value
         // codegen derived, layer 2 passes `OpMeta::scope`. `with_op_scope` treats `None` and a

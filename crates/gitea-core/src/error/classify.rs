@@ -170,6 +170,10 @@ pub struct ClassifyCtx {
     pub repo_probe: RepoProbe,
     /// What was being uploaded, for a `413`.
     pub uploading: Option<String>,
+    /// The route table to name a missing thing by; `None` is the one the client registered
+    /// ([`register_routes`]). A test passes its own, so what it classifies never depends on
+    /// what else in the process registered first.
+    pub routes: Option<&'static RouteTable>,
 }
 
 impl ClassifyCtx {
@@ -474,7 +478,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
                     instance: ctx.instance.clone(),
                 }
             } else {
-                let (kind, id) = named_resource(&path);
+                let (kind, id) = named_resource(routes_of(ctx), &path);
                 ErrorKind::StateConflict {
                     resource: (!id.is_empty()).then(|| format!("{kind} {id}")),
                     // A 405 never states the state; the message does, in prose.
@@ -540,9 +544,9 @@ fn validation_message(sb: &ServerBody, msg: &str) -> Option<String> {
 ///
 /// The same walk [`classify_404`] uses to name a missing object, reused to name the object an
 /// operation was refused on. Returns an empty id when the path names no identifiable thing.
-fn named_resource(path: &str) -> (Resource, String) {
+fn named_resource(routes: Option<&RouteTable>, path: &str) -> (Resource, String) {
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    let (kind, id, _) = name_path(&segs, "GET");
+    let (kind, id, _) = name_path(routes, &segs, "GET");
     (kind, id)
 }
 
@@ -653,7 +657,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
             // would be wrong in the other direction, since both the repository and the endpoint
             // demonstrably exist.
             RepoProbe::Exists => {
-                let (kind, id, _) = name_path(&segs, &ctx.method);
+                let (kind, id, _) = name_path(routes_of(ctx), &segs, &ctx.method);
                 ErrorKind::ResourceNotFound {
                     kind,
                     id,
@@ -688,7 +692,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     }
 
     // The root is a collection itself (`/users/{username}`, `/orgs/{org}`), so it is walked too.
-    let (kind, id, org) = name_path(&segs, &ctx.method);
+    let (kind, id, org) = name_path(routes_of(ctx), &segs, &ctx.method);
     if id.is_empty() {
         // A known root with no identifier in it — `/notifications`, say. Nothing was named, so
         // nothing can be missing; the endpoint must be. (The repository branch above cannot use
@@ -877,9 +881,12 @@ fn kind_of(seg: &str) -> Option<(Resource, IdShape)> {
 /// `/issues/5/comments/91` is a missing comment, not a missing issue. The segment after a
 /// collection is its identifier, whatever it says (`/branches/notes` is the branch `notes`),
 /// unless the pair is a nesting of the specification's ([`NESTED`]). A tail that ends on a
-/// collection names the thing that holds it, when one is named — `POST /issues/5/comments`
-/// 404s because issue 5 does — and otherwise an empty identifier, for the caller to read as
-/// "the path named nothing" (`POST /pulls`).
+/// collection, for a read (`holder`), names the thing that holds it, when one is named:
+/// `GET /issues/5/comments` 404s because issue 5 does. For a write it names the collection with
+/// an empty identifier, which the caller reads as "referenced resource not found": a
+/// `POST /issues/5/comments` may 404 for what its body names. With nothing named at all
+/// (`POST /pulls`) the identifier is empty too; with no collection this module knows, the last
+/// segment is named.
 ///
 /// An [`IdShape::Path`] collection takes the **whole** remaining tail as its identifier, because
 /// its spec parameter is path-like and terminal — see [`IdShape`]. Taking one segment there
@@ -915,22 +922,45 @@ fn resource_of(tail: &[&str], holder: bool) -> (Resource, String) {
     if best.0 == Resource::Asset && !tail.contains(&"releases") {
         best.0 = Resource::Attachment;
     }
+    // No collection this module knows: name the last segment, which is usually the thing.
+    if best == (UNNAMED, String::new())
+        && let Some(last) = tail.last()
+    {
+        best.1 = (*last).to_owned();
+    }
     best
 }
 
 // ------------------------------------------------------------------ the specification's routes
 
-/// The route templates of the specification the client was generated from, registered by the
-/// client ([`register_routes`]). With them, a path is named exactly: which segments are
-/// parameters, and which parameter each is, is read off the template it matches, and no word
-/// of a value is ever taken for a word of the route.
-static ROUTES: std::sync::OnceLock<Vec<Template>> = std::sync::OnceLock::new();
+/// The route templates of a specification (`/repos/{owner}/{repo}/wiki/page/{pageName}`).
+/// With them, a path is named exactly: which segments are parameters, and which parameter each
+/// is, is read off the template it matches, and no word of a value is ever taken for a word of
+/// the route.
+#[derive(Debug, Default)]
+pub struct RouteTable {
+    templates: Vec<Template>,
+}
 
-/// Register the specification's route templates (`/repos/{owner}/{repo}/wiki/page/{pageName}`),
-/// which the classifier then names a missing thing by. The first registration wins; without
-/// one, paths are named by their words.
+impl RouteTable {
+    pub fn new(templates: impl IntoIterator<Item = &'static str>) -> Self {
+        Self { templates: templates.into_iter().map(Template::parse).collect() }
+    }
+}
+
+/// The table the client registers ([`register_routes`]): what [`classify`] uses when its
+/// [`ClassifyCtx::routes`] names none.
+static ROUTES: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+
+/// Register the specification's route templates, which the classifier then names a missing
+/// thing by. The first registration wins; without one, paths are named by their words.
 pub fn register_routes(templates: impl IntoIterator<Item = &'static str>) {
-    let _ = ROUTES.get_or_init(|| templates.into_iter().map(Template::parse).collect());
+    let _ = ROUTES.get_or_init(|| RouteTable::new(templates));
+}
+
+/// The routes `ctx` names, else the registered ones.
+fn routes_of(ctx: &ClassifyCtx) -> Option<&'static RouteTable> {
+    ctx.routes.or_else(|| ROUTES.get())
 }
 
 /// The path parameters whose values are paths themselves, sent unencoded
@@ -1076,8 +1106,12 @@ const PARAM_KINDS: &[(&str, Resource)] = &[
 /// The thing named is the last run of adjacent parameters: `/issues/{index}/comments` is the
 /// issue, `/packages/{owner}/{type}/{name}/{version}` the package version. Its kind is the
 /// literal's before that run, or the first parameter's own.
-fn spec_named(segs: &[&str], method: &str) -> Option<(Resource, String, Option<String>)> {
-    let (template, params) = best_match(ROUTES.get()?.iter(), segs)?;
+fn spec_named(
+    routes: Option<&RouteTable>,
+    segs: &[&str],
+    method: &str,
+) -> Option<(Resource, String, Option<String>)> {
+    let (template, params) = best_match(routes?.templates.iter(), segs)?;
     let root = template.literal(0);
     let repo_names = usize::from(root == Some("repos")) * 2;
     let params = params.get(repo_names.min(params.len())..).unwrap_or_default();
@@ -1161,8 +1195,12 @@ fn spec_named(segs: &[&str], method: &str) -> Option<(Resource, String, Option<S
 
 /// [`spec_named`], else [`resource_of`] over the path's words: the repository's own segments
 /// left out of a repository path, a root such as `users` walked like any collection.
-fn name_path(segs: &[&str], method: &str) -> (Resource, String, Option<String>) {
-    if let Some(named) = spec_named(segs, method) {
+fn name_path(
+    routes: Option<&RouteTable>,
+    segs: &[&str],
+    method: &str,
+) -> (Resource, String, Option<String>) {
+    if let Some(named) = spec_named(routes, segs, method) {
         return named;
     }
     let repo = segs.first() == Some(&"repos") && segs.len() >= 3;
@@ -1307,6 +1345,7 @@ mod tests {
 
     fn ctx() -> ClassifyCtx {
         ClassifyCtx {
+            routes: Some(spec_table()),
             host: "git.example.org".into(),
             method: "GET".into(),
             path: "/api/v1/repos/perf3ct/gea/pulls/4212".into(),
@@ -1768,19 +1807,21 @@ mod tests {
             resource_of_get(&["contents", "src/main.rs"]),
             (Resource::File, "src/main.rs".to_owned())
         );
-        // Ending on a collection names what holds it: `POST /issues/5/comments` 404s because
-        // issue 5 does not exist. A top-level collection still names nothing.
+        // A read ending on a collection names what holds it: `GET /issues/5/comments` 404s
+        // because issue 5 does not exist. A top-level collection still names nothing.
         assert_eq!(
             resource_of_get(&["issues", "5", "comments"]),
             (Resource::Issue, "5".to_owned())
         );
         assert_eq!(resource_of_get(&["pulls"]), (Resource::PullRequest, String::new()));
+        // Nothing the walk knows: the last segment, which is usually the thing.
+        assert_eq!(resource_of_get(&["frobnicate", "x"]), (UNNAMED, "x".to_owned()));
     }
 
     /// The vendored specification's route templates, registered as the client registers them.
     fn spec_routes() -> &'static [&'static str] {
         static SPEC: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-        let routes = SPEC.get_or_init(|| {
+        SPEC.get_or_init(|| {
             let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/gitea-v28.4.0.json");
             let text = std::fs::read_to_string(path).expect("the vendored specification");
             let spec: serde_json::Value = serde_json::from_str(&text).expect("JSON");
@@ -1790,9 +1831,13 @@ mod tests {
                 .keys()
                 .map(|k| &*Box::leak(k.clone().into_boxed_str()))
                 .collect()
-        });
-        register_routes(routes.iter().copied());
-        routes
+        })
+    }
+
+    /// The vendored specification's routes as a table, for a [`ClassifyCtx`] to carry.
+    fn spec_table() -> &'static RouteTable {
+        static TABLE: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| RouteTable::new(spec_routes().iter().copied()))
     }
 
     /// The thing a 404 on `path` names, with the specification's routes registered.
@@ -1833,6 +1878,24 @@ mod tests {
             (Resource::Review, String::new())
         );
         assert_eq!(resource_of(&["pulls", "5", "reviews"], true).1, "5");
+    }
+
+    /// Bug this prevents: what a test classifies depending on which test registered routes
+    /// first. The table is the context's: the same path names one thing with the
+    /// specification's routes and another by its words alone, whatever the process holds.
+    #[test]
+    fn the_route_table_is_the_contexts_not_the_processs() {
+        static NONE: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+        let mut c = ctx();
+        c.path = "/api/v1/repos/o/r/hooks/git/pre-receive".into();
+        c.repo_probe = RepoProbe::Exists;
+        let name = |c: &ClassifyCtx| match classify(404, &json(), b"{}", c) {
+            ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(name(&c), (Resource::Other("git hook"), "pre-receive".to_owned()));
+        c.routes = Some(NONE.get_or_init(RouteTable::default));
+        assert_eq!(name(&c).0, Resource::Webhook, "by the words alone");
     }
 
     /// The route a path matches is the router's: the template whose literal comes first, left
