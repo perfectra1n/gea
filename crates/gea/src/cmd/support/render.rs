@@ -168,10 +168,11 @@ pub fn chip(term: &Term, name: &str, color: &str) -> String {
 /// verbatim, because mangling text nobody asked to be reformatted is worse than leaving a `*`
 /// on screen. When output is not a terminal the text is not reformatted at all.
 ///
-/// Either way it is [defanged](crate::output::table::defang_block), as a diff is in a pipe: a
-/// body is any user's text, a pipe so often ends on a terminal (`| less -R`), and its lines
-/// survive but its escape sequences and other controls do not. `--json` is how to read the
-/// body exactly as the server holds it.
+/// Either way it is [defanged](crate::output::table::defang_block): a body is any user's text,
+/// a pipe so often ends on a terminal (`| less -R`), and its lines survive but its escape
+/// sequences and other controls do not, a lone carriage return included (unlike a diff in a
+/// pipe, a view's output goes through the output filter, which shows one). `--json` is how to
+/// read the body exactly as the server holds it.
 pub fn markdown(term: &Term, text: &str) -> String {
     let text = crate::output::table::defang_block(text);
     if !term.tty {
@@ -301,6 +302,9 @@ mod tests {
         let src = "# Title\n\n- one\n- two\n\n```rust\nfn main() {}\n```\n";
         assert_eq!(markdown(&Term::piped(), src), src);
         assert_eq!(markdown(&Term::piped(), "a\x1b[8mhidden\n"), "a^[[8mhidden\n");
+        // Unlike a diff's, a lone carriage return is shown in a pipe: a view's output is
+        // filtered on its way out, a pipe included, and the filter would show it anyway.
+        assert_eq!(markdown(&Term::piped(), "a\rb\n"), "a^Mb\n");
         let rendered = markdown(&Term::tty(80), src);
         assert!(rendered.contains("Title"), "{rendered}");
         assert!(rendered.contains("• one"), "{rendered}");

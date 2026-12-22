@@ -242,14 +242,16 @@ fn tags(repo: &Repository) -> Vec<String> {
 /// they run **only on a terminal**. Piped, the text is not reformatted: not a two-space-indented
 /// copy of it with the fences filed off.
 ///
-/// Either way the README is [defanged](crate::output::table::defang_block), as a diff is in a
-/// pipe, since a pipe so often ends on a terminal: its lines survive, its escape sequences and
-/// other controls do not.
+/// Either way the README is defanged, since a pipe so often ends on a terminal: its lines
+/// survive, its escape sequences and other controls do not. In a pipe it is defanged as a diff
+/// is there ([`crate::output::table::defang_block_for_pipe`]), keeping a carriage return, and
+/// `repo view` writes its text verbatim into a pipe, so the README's lines are its own.
 fn markdown(text: &str, term: &Term) -> String {
-    let text = defang_block(text);
     if !term.tty {
-        return text;
+        // As a diff in a pipe: a carriage return is kept, the rest of the controls are not.
+        return crate::output::table::defang_block_for_pipe(text);
     }
+    let text = defang_block(text);
     // A terminal draws a leading byte-order mark as nothing, or as a box.
     let text = crate::output::table::without_bom(&text).to_owned();
     let bold = style_by_name("bold").unwrap_or_default();
@@ -380,7 +382,10 @@ mod tests {
         let readme = format!("# Title{h}\n\nfirst line\nsecond{h}\n");
         for term in [testing::plain_tty(), Term::piped()] {
             let out = render(&hostile, Some(&readme), &term);
-            testing::assert_inert(&out);
+            // In a pipe the README keeps a carriage return, as a diff does there; everything
+            // else that could act on a terminal is shown.
+            let acting = if term.tty { out.clone() } else { out.replace('\r', "") };
+            testing::assert_inert(&acting);
         }
         let out = render(&hostile, Some(&readme), &testing::plain_tty());
         assert!(out.contains("first line\n"), "{out}");
@@ -403,6 +408,14 @@ mod tests {
             ..Repository::default()
         }));
         assert_eq!(tags(&r), ["private", "archived", "fork of orig/proj"]);
+    }
+
+    /// Bug this prevents: a README with a lone carriage return changed to `^M` in a pipe, so
+    /// `gea repo view --readme > README.md` was not the file; a pipe keeps it, as a diff's does.
+    #[test]
+    fn a_piped_readme_keeps_a_carriage_return() {
+        assert_eq!(markdown("a\rb\n", &Term::piped()), "a\rb\n");
+        assert!(markdown("a\rb\n", &Term::tty(80)).contains("a^Mb"));
     }
 
     /// Bug this prevents: a README saved with a byte-order mark shown on a terminal with a
