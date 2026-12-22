@@ -112,9 +112,11 @@ fn credentials(raw: &str, how: Sureness) -> bool {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let after = &rest[authority.len()..];
         let path = after.strip_prefix('/').map_or("", |p| p.split(['?', '#']).next().unwrap_or(p));
-        // `localhost` (any case) is a host whatever follows it: a branch named so is still
-        // named in the OWNER/REPO:BRANCH form, where `--head` takes it.
-        if real_host(authority, !after.is_empty()) || authority.eq_ignore_ascii_case("localhost") {
+        // A dotted name is surely a host only before a `/` (or with a `:PORT`): git allows a `#`
+        // in a branch's name. `localhost` (any case) is a host whatever follows it: a branch
+        // named so is still named in the OWNER/REPO:BRANCH form, where `--head` takes it.
+        let slash = after.starts_with('/');
+        if real_host(authority, slash) || authority.eq_ignore_ascii_case("localhost") {
             return true;
         }
         // Or, carried, a one-word host (`gitea`) before an OWNER/NAME path, which is how a
@@ -720,16 +722,16 @@ mod tests {
             assert!(!echoed(address).contains(":pw@"), "{address}");
             assert!(!masked(address).contains(":pw@"), "{address}");
         }
-        // The host ends at a `?` or `#` as at a `/`, and `localhost` is any case.
-        for address in [
-            "ada:pw@LOCALHOST",
-            "ada:pw@Localhost/o/r",
-            "ada:pw@localhost#x",
-            "ada:pw@forge.test?ref=main",
-            "ada:pw@forge.test#readme",
-        ] {
+        // `localhost` is any case, and a host whatever follows it.
+        for address in ["ada:pw@LOCALHOST", "ada:pw@Localhost/o/r", "ada:pw@localhost#x"] {
             assert!(surely_carries_credentials(address), "{address}");
         }
+        // A dotted name is surely a host only before a `/` or a `:PORT`: git allows `#` (and a
+        // name may hold `?`) where a branch is meant.
+        for name in ["ada:pw@forge.test?ref=main", "ada:pw@forge.test#readme"] {
+            assert!(!surely_carries_credentials(name), "{name}");
+        }
+        assert!(surely_carries_credentials("ada:pw@forge.test:3000#readme"));
     }
 
     /// The sure test, which a selector refuses on, against the broad one, which only masks: a
