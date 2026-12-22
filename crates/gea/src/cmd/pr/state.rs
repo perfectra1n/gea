@@ -1067,7 +1067,8 @@ async fn edit(
     }
     // A clear is judged by the pull request read after it, and only once it went through.
     let milestone = sent_milestone.filter(|id| *id != 0 || (cleared && read_again));
-    let sent = sent_fields(args, sent_assignees.as_deref(), milestone);
+    let before = found.pr.milestone.as_ref().map_or(0, |m| m.id.get());
+    let sent = sent_fields(args, sent_assignees.as_deref(), (milestone, Some(before)));
     sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
     let changed = !patched_nothing || steps.did_any();
     Ok((updated, notes, steps, changed))
@@ -1083,7 +1084,7 @@ fn pr_milestone_flag(id: i64) -> &'static str {
 fn sent_fields<'a>(
     args: &EditArgs,
     assignees: Option<&'a [String]>,
-    milestone: Option<i64>,
+    (milestone, before): (Option<i64>, Option<i64>),
 ) -> shared::Asked<'a> {
     let flags = crate::cmd::issue::ops::assignee_flags(
         !args.add_assignee.is_empty(),
@@ -1092,6 +1093,7 @@ fn sent_fields<'a>(
     shared::Asked {
         assignees: assignees.map(|sent| (sent, flags)),
         milestone: milestone.map(|id| (id, pr_milestone_flag(id))),
+        milestone_before: before,
         labels: None,
     }
 }
@@ -2020,6 +2022,46 @@ mod tests {
         let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
         assert_eq!(what, "pull request #7 was updated");
         assert_eq!(failed[0].0, "change the labels");
+    }
+
+    /// Bug this prevents: `pr edit -m 1.0` answered with the pull request in a third milestone,
+    /// put there by somebody else at the same moment, reported as needing write access. It is
+    /// said as what it is, naming where the pull request is now.
+    #[test]
+    fn a_milestone_somebody_else_chose_is_named() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7","milestone":{"id":4,"title":"2.0"}}"#;
+        let moved = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7","milestone":{"id":9,"title":"3.0"}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, pr),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/milestones",
+            testing::one_page(r#"[{"id":5,"title":"1.0","state":"open"}]"#),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "PATCH",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(201, moved),
+        ));
+        let argv = ["pr", "edit", "7", "-m", "1.0", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "change the milestone");
+        assert!(failed[0].1.reason.contains(r#"now in milestone "3.0""#), "{failed:?}");
     }
 
     /// Bug this prevents: `pr edit -m 1.0` by the pull request's author without write access

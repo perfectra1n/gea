@@ -698,8 +698,11 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()>
         let outcome = match wanted {
             None => Outcome::already(issue),
             Some(milestone) => {
+                let before = issue.milestone.as_ref().map_or(0, |m| m.id.get());
                 let patch = IssuePatch { milestone: Some(milestone), ..IssuePatch::default() };
-                Outcome::changed(shared::patch_issue(api, &slug, issue.number, &patch).await?)
+                let answered = shared::patch_issue(api, &slug, issue.number, &patch).await?;
+                settled(&answered, milestone, before)?;
+                Outcome::changed(answered)
             }
         };
         emit.one_text(&outcome, |_| {
@@ -737,6 +740,34 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()>
 }
 
 // ------------------------------------------------------------------------------- helpers
+
+/// Whether `answered`, the issue as the milestone change of it was answered, is in milestone
+/// `wanted` (`0`: none), having been in `before`. Gitea answers a change by an issue's author
+/// who may not write to the repository with a success, the milestone left where it was; and in
+/// a third milestone the issue is where somebody else put it at the same time. Either is an
+/// error naming it.
+fn settled(answered: &Issue, wanted: i64, before: i64) -> Result<()> {
+    let now = answered.milestone.as_ref().map_or(0, |m| m.id.get());
+    if now == wanted {
+        return Ok(());
+    }
+    let number = answered.number;
+    let message = if now == before {
+        "the server left its milestone as it was: changing it needs write access to the \
+         repository"
+            .to_owned()
+    } else {
+        let there = answered.milestone.as_ref().map_or("no milestone".to_owned(), |m| {
+            format!("milestone {}", crate::output::table::defang_quoted_prose(&m.title))
+        });
+        format!("it is now in {there}: somebody else changed its milestone at the same time")
+    };
+    Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+        resource: Some(format!("issue #{number}")),
+        state: Some("not moved".to_owned()),
+        server_message: message,
+    }))
+}
 
 fn emit(cx: &mut Cx, milestone: &Milestone, verb: &str) -> Result<()> {
     emit_said(
@@ -1311,7 +1342,18 @@ mod output_contract {
             let fake = t::on(fake, "GET", ISSUES, t::one_page("[]"));
             let mut fake = fake;
             for n in 1..=3 {
-                fake = t::on(fake, "PATCH", &format!("{ISSUES}/{n}"), issue(n, ""));
+                // As Gitea answers: the issue in the milestone the patch asked for.
+                fake = t::on_fn(fake, "PATCH", &format!("{ISSUES}/{n}"), move |call| {
+                    let sent: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
+                    let milestone = match sent["milestone"].as_i64() {
+                        Some(7) => r#","milestone":{"id":7,"title":"1.0"}"#,
+                        _ => "",
+                    };
+                    Canned::json(
+                        200,
+                        format!(r#"{{"number":{n},"title":"t{n}","state":"open"{milestone}}}"#),
+                    )
+                });
             }
             fake
         }
@@ -1595,6 +1637,45 @@ mod output_contract {
                     let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
                     assert_eq!(listed, serde_json::json!([{"number": 1}]));
                 }
+            }
+        }
+
+        /// Bug this prevents: `milestone issue add 1.0 2` reported as done when the issue's
+        /// milestone did not change (an author without write access), or when somebody else put
+        /// it in a third one at the same time. The answer is checked, and either is an error
+        /// naming it.
+        #[test]
+        fn a_milestone_change_the_answer_does_not_show_is_an_error() {
+            for (answer, said) in [
+                (r#""milestone":null"#, "needs write access"),
+                (r#""milestone":{"id":9,"title":"3.0"}"#, r#"now in milestone "3.0""#),
+            ] {
+                let fake = t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/repos/o/r/milestones",
+                    t::one_page(r#"[{"id":7,"title":"1.0","state":"open"}]"#),
+                );
+                let fake = t::on(
+                    fake,
+                    "GET",
+                    &format!("{ISSUES}/2"),
+                    Canned::json(200, r#"{"number":2,"title":"t2","state":"open"}"#),
+                );
+                let fake = Arc::new(t::on(
+                    fake,
+                    "PATCH",
+                    &format!("{ISSUES}/2"),
+                    Canned::json(
+                        200,
+                        format!(r#"{{"number":2,"title":"t2","state":"open",{answer}}}"#),
+                    ),
+                ));
+                let argv = ["milestone", "issue", "add", "1.0", "2", "-R", "o/r"];
+                let e = t::run_argv(&argv, fake, t::checkout).unwrap_err();
+                let shown =
+                    gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+                assert!(shown.contains(said), "{said}: {shown}");
             }
         }
 

@@ -510,6 +510,9 @@ pub struct Asked<'a> {
     pub assignees: Option<(&'a [String], &'static str)>,
     /// The milestone id sent (`0` for none), and its flags.
     pub milestone: Option<(i64, &'static str)>,
+    /// The milestone id it was in before (`0` for none), when known: an answer in a third one
+    /// is somebody else's change, not one ignored.
+    pub milestone_before: Option<i64>,
     /// The label ids sent, and their flags.
     pub labels: Option<(&'a [i64], &'static str)>,
 }
@@ -541,6 +544,7 @@ impl Asked<'_> {
         }
         if let Some((sent, flag)) = self.milestone
             && milestone.map_or(0, |m| m.id.get()) != sent
+            && self.moved_by_another(milestone).is_none()
         {
             flags.push(flag);
         }
@@ -554,6 +558,20 @@ impl Asked<'_> {
         flags
     }
 
+    /// The answer in a milestone that is neither the one asked for nor the one it was in: so
+    /// somebody else changed its milestone at the same time, said naming where it is now.
+    fn moved_by_another(&self, now: Option<&Milestone>) -> Option<String> {
+        let (sent, _) = self.milestone?;
+        let before = self.milestone_before?;
+        let now_id = now.map_or(0, |m| m.id.get());
+        (now_id != sent && now_id != before).then(|| {
+            let now = now.map_or("no milestone".to_owned(), |m| {
+                format!("milestone {}", crate::output::table::defang_quoted_prose(&m.title))
+            });
+            format!("it is now in {now}: somebody else changed its milestone at the same time")
+        })
+    }
+
     /// Record in `steps` the flags the answer shows were ignored, if any.
     pub fn check(
         &self,
@@ -562,6 +580,9 @@ impl Asked<'_> {
         milestone: Option<&Milestone>,
         labels: &[Label],
     ) {
+        if let Some(moved) = self.moved_by_another(milestone) {
+            steps.ignored("change the milestone".to_owned(), &moved);
+        }
         let flags = self.ignored(assignees, milestone, labels);
         if flags.is_empty() {
             return;

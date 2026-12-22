@@ -256,6 +256,8 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             .filter(|a| !a.is_empty())
             .map(|a| (a, "-a/--assignee")),
         milestone: body.milestone.map(|id| (id, "-m/--milestone")),
+        // A new issue was in none.
+        milestone_before: Some(0),
         labels: body.labels.as_deref().map(|l| (l, "-l/--label")),
     };
     asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
@@ -961,18 +963,8 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     let mut patch = IssuePatch::default();
     edit_text(cx, a, &mut current, &mut patch).await?;
 
-    if let Some(title) = &a.milestone {
-        patch.milestone = Some(
-            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
-                .await?
-                .get(),
-        );
-    }
-    if a.remove_milestone {
-        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the
-        // whole reason this body is a sparse patch.
-        patch.milestone = Some(0);
-    }
+    let (milestone, before_milestone) = edited_milestone(cx, a, &mut current).await?;
+    patch.milestone = milestone;
 
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
@@ -1015,6 +1007,7 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
             (sent, assignee_flags(!a.add_assignee.is_empty(), !a.remove_assignee.is_empty()))
         }),
         milestone: patch.milestone.map(|id| (id, milestone_flag(id))),
+        milestone_before: before_milestone,
         labels: None,
     };
     asked.check(&mut steps, &issue.assignees, issue.milestone.as_ref(), &issue.labels);
@@ -1047,6 +1040,30 @@ pub(crate) fn assignee_flags(add: bool, remove: bool) -> &'static str {
 /// The milestone flag that sent milestone `id`, to name in [`shared::Asked`].
 pub(crate) fn milestone_flag(id: i64) -> &'static str {
     if id == 0 { "--remove-milestone" } else { "-m/--milestone" }
+}
+
+/// The milestone an edit sends, if any (`0`: none), and the one the issue was in before it,
+/// read when the milestone changes: an answer in a third one is somebody else's change.
+async fn edited_milestone(
+    cx: &Cx,
+    a: &EditArgs,
+    current: &mut Current,
+) -> Result<(Option<i64>, Option<i64>)> {
+    if a.milestone.is_none() && !a.remove_milestone {
+        return Ok((None, None));
+    }
+    let before = current.get(cx).await?.milestone.as_ref().map_or(0, |m| m.id.get());
+    let sent = match &a.milestone {
+        Some(title) => {
+            support::resolve::milestone_id(&cx.api, cx.repo()?, title, IdFallback::Refuse)
+                .await?
+                .get()
+        }
+        // 0 is Gitea's "no milestone". It is only ever sent when asked for, which is the whole
+        // reason this body is a sparse patch.
+        None => 0,
+    };
+    Ok((Some(sent), Some(before)))
 }
 
 /// Refuse an `edit` that names nothing to change, or one value on both sides of a set, and
