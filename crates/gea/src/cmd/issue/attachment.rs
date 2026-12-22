@@ -747,8 +747,9 @@ impl AttachArg {
             let extension = go_extension(name);
             if by_extension_only && !allowed.contains(&extension) {
                 return Err(support::usage(format!(
-                    "this instance does not take {name:?} as an attachment; it takes {}",
-                    allowed.join(", ")
+                    "this instance does not take {} as an attachment; it takes {}",
+                    crate::output::table::defang_quoted(name),
+                    crate::output::table::defang_line(&allowed.join(", "))
                 )));
             }
         }

@@ -509,11 +509,12 @@ pub async fn milestone_exactly(api: &Api, slug: &RepoSlug, title: &str) -> Resul
     let near: Vec<String> = all
         .iter()
         .filter(|m| same_name_ci(title, &m.title))
-        .map(|m| format!("{:?}", crate::output::table::defang_prose_line(&m.title)))
+        .map(|m| crate::output::table::defang_quoted_prose(&m.title))
         .collect();
     if matches!(miss, Miss::None { .. }) && !near.is_empty() {
         return Err(usage(format!(
-            "{slug} has no milestone titled exactly {title:?}; did you mean {}?",
+            "{slug} has no milestone titled exactly {}; did you mean {}?",
+            crate::output::table::defang_quoted_prose(title),
             near.join(" or ")
         )));
     }

@@ -353,8 +353,13 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         state: a.state.map(|s| gitea_model::StateType::from(s.as_str())),
     };
     let mut milestone = cx.api.issue().create_milestone(cx.owner()?, cx.name()?, &body).await?;
-    let mut steps =
-        FollowUps::new(format!("milestone {:?} was created", milestone.title), cx.carried.clone());
+    let mut steps = FollowUps::new(
+        format!(
+            "milestone {} was created",
+            crate::output::table::defang_quoted_prose(&milestone.title)
+        ),
+        cx.carried.clone(),
+    );
     if let Some(due) = due {
         let retry = steps
             .gea_with("milestone edit", &[&milestone.title])
@@ -501,8 +506,9 @@ async fn delete_once(cx: &Cx, existing: &Milestone) -> Result<()> {
             support::note(
                 &cx.term,
                 &format!(
-                    "the answer to the delete was lost ({e}), but milestone {:?} (id {}) is gone",
-                    existing.title, existing.id
+                    "the answer to the delete was lost ({e}), but milestone {} (id {}) is gone",
+                    crate::output::table::defang_quoted_prose(&existing.title),
+                    existing.id
                 ),
             );
             Ok(())
@@ -510,7 +516,11 @@ async fn delete_once(cx: &Cx, existing: &Milestone) -> Result<()> {
         Ok(_) => {
             support::note(
                 &cx.term,
-                &format!("milestone {:?} (id {}) is still there", existing.title, existing.id),
+                &format!(
+                    "milestone {} (id {}) is still there",
+                    crate::output::table::defang_quoted_prose(&existing.title),
+                    existing.id
+                ),
             );
             Err(e)
         }
@@ -518,9 +528,10 @@ async fn delete_once(cx: &Cx, existing: &Milestone) -> Result<()> {
             support::note(
                 &cx.term,
                 &format!(
-                    "whether milestone {:?} (id {}) was deleted could not be read back ({read}); \
+                    "whether milestone {} (id {}) was deleted could not be read back ({read}); \
                      check with `gea milestone list -s all` before deleting it again",
-                    existing.title, existing.id
+                    crate::output::table::defang_quoted_prose(&existing.title),
+                    existing.id
                 ),
             );
             Err(e)

@@ -158,12 +158,14 @@ pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<Str
                 api.repo().get(&slug.owner, &slug.name).await.map_or(true, |r| r.has_code);
             if has_code {
                 return Err(support::usage(format!(
-                    "{slug} has no branch or tag {name:?}; --ref names a branch or a tag"
+                    "{slug} has no branch or tag {}; --ref names a branch or a tag",
+                    crate::output::table::defang_quoted(name)
                 )));
             }
             support::warn(&format!(
-                "{slug} has its code switched off, so --ref {name:?} could not be checked; it is \
-                 sent as typed"
+                "{slug} has its code switched off, so --ref {} could not be checked; it is sent \
+                 as typed",
+                crate::output::table::defang_quoted(name)
             ));
             Ok(name.to_owned())
         }
@@ -175,7 +177,8 @@ pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<Str
             ) =>
         {
             support::warn(&format!(
-                "--ref {name:?} could not be checked ({e}); it is sent as typed"
+                "--ref {} could not be checked ({e}); it is sent as typed",
+                crate::output::table::defang_quoted(name)
             ));
             Ok(name.to_owned())
         }
@@ -210,10 +213,14 @@ async fn looked_up(api: &Api, slug: &RepoSlug, name: &str) -> Result<Option<Stri
     match (is_branch(name.to_owned()).await?, is_tag(name.to_owned()).await?) {
         (true, false) => Ok(Some(format!("refs/heads/{name}"))),
         (false, true) => Ok(Some(format!("refs/tags/{name}"))),
-        (true, true) => Err(support::usage(format!(
-            "{name:?} is a branch and a tag of {slug}; pass --ref refs/heads/{name} or --ref \
-             refs/tags/{name}"
-        ))),
+        (true, true) => {
+            let name = crate::output::table::defang_line(name);
+            // raw on purpose: `name` is defanged on the line above.
+            Err(support::usage(format!(
+                "{name:?} is a branch and a tag of {slug}; pass --ref refs/heads/{name} or --ref \
+                 refs/tags/{name}"
+            )))
+        }
         (false, false) => Ok(None),
     }
 }
