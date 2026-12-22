@@ -28,15 +28,7 @@ use gitea_client::meta::OPS;
 use gitea_client::meta_types::lookup;
 
 fn main() -> ExitCode {
-    // Before anything else, gea may be the askpass a git it ran was told to ask (see
-    // `refusing_askpass`): it answers no, with nothing on stdout.
-    if refusing_askpass() {
-        return ExitCode::from(1);
-    }
     reset_sigpipe();
-    if let Ok(me) = std::env::current_exe() {
-        gea::runtime::refuse_prompts_through(me);
-    }
     let argv: Vec<OsString> = std::env::args_os().collect();
     // A TAB in a shell running `gea completion`'s script: one `var_os` when it is not, and
     // before alias expansion, so nothing else is on that path. See `cmd::completion::engine`.
@@ -71,25 +63,6 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
-
-/// Whether this gea was started as the askpass gea points git and ssh at while prompting is
-/// refused (`gitea_core::context::git::REFUSING_ASKPASS` set), and must answer no.
-///
-/// The marker alone is not enough: git hands its whole environment to the credential helper
-/// (`gea auth git-credential`) and to hooks, so a gea run either way carries it too, and must run
-/// as itself. An askpass is called with one argument, the question (`Password for '…': `,
-/// `Enter passphrase for key '…': `), which always holds a space; no gea command line is one word
-/// with a space in it.
-fn refusing_askpass() -> bool {
-    if std::env::var_os(gitea_core::context::git::REFUSING_ASKPASS).is_none() {
-        return false;
-    }
-    let mut args = std::env::args_os().skip(1);
-    match (args.next(), args.next()) {
-        (Some(question), None) => question.to_string_lossy().contains(char::is_whitespace),
-        _ => false,
-    }
-}
 
 /// Take `GEA_COMPLETE` out of the environment once the shell it names has been read, as clap's
 /// own engine does, so no program completion runs (git) and no `gea` it might start answers as a

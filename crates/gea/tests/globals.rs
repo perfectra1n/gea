@@ -587,28 +587,42 @@ fn no_input_has_ssh_ask_an_askpass_that_answers_no() {
     }
 }
 
-/// gea called as the refusing askpass answers nothing and fails at once: no prompt, no output an
-/// asking program could take for an answer. Only that call shape is refused: a gea run under git
-/// with the marker inherited (the credential helper, a hook) runs as itself.
+/// The askpass a git that may not prompt is given is `false`: a program that answers no, found
+/// on PATH as git and ssh look one up, or, where there is none, one that cannot be run, which
+/// both read as no answer too. Never gea itself, which a hook or the credential helper, run with
+/// the same environment, could be mistaken for.
+#[cfg(unix)]
 #[test]
-fn gea_as_the_refusing_askpass_answers_nothing() {
+fn the_refusing_askpass_is_false() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = asks_for_a_password();
     let dir = tmp();
-    for prompt in ["Password for 'https://h.example': ", "Enter passphrase for key '/k': "] {
-        cmd(dir.path())
-            .env("GEA_ASKPASS_REFUSE", "1")
-            .arg(prompt)
-            .timeout(std::time::Duration::from_secs(10))
-            .assert()
-            .code(1)
-            .stdout("");
-    }
-    cmd(dir.path()).env("GEA_ASKPASS_REFUSE", "1").arg("--version").assert().success();
-    cmd(dir.path())
-        .env("GEA_ASKPASS_REFUSE", "1")
-        .args(["auth", "git-credential", "get"])
-        .write_stdin("protocol=https\nhost=h.example\n\n")
-        .assert()
-        .success();
+    let log = dir.path().join("env");
+    let ssh = dir.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\necho \"$GIT_ASKPASS|$SSH_ASKPASS|$SSH_ASKPASS_REQUIRE\" > '{}'\nexit 255\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let _ = cmd(dir.path())
+        .env("GEA_HOST", &host)
+        .env("GEA_TOKEN", "t")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_SSH_COMMAND", &ssh)
+        .arg("--no-input")
+        .arg("--cwd")
+        .arg(work.path())
+        .args(["repo", "clone", "o/r", "--ssh"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("runs");
+    assert_eq!(std::fs::read_to_string(&log).unwrap_or_default().trim(), "false|false|force");
 }
 
 /// Bug this prevents: an environment token for `https://h` adopting a `--host http://h` it is not
@@ -1165,7 +1179,9 @@ fn the_credential_helper_matches_the_scheme_and_the_port() {
     let hosts = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
                  active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
                  [[hosts]]\nname = \"plain.example:3000\"\nurl = \"http://plain.example:3000\"\n\
-                 active_login = \"pl\"\n\n[[hosts.logins]]\nuser = \"pl\"\ntoken = \"pl-token\"\n";
+                 active_login = \"pl\"\n\n[[hosts.logins]]\nuser = \"pl\"\ntoken = \"pl-token\"\n\n\
+                 [[hosts]]\nname = \"plainroot.example\"\nurl = \"http://plainroot.example\"\n\
+                 active_login = \"pr\"\n\n[[hosts.logins]]\nuser = \"pr\"\ntoken = \"pr-token\"\n";
     let path = dir.path().join("hosts.toml");
     std::fs::write(&path, hosts).unwrap();
     #[cfg(unix)]

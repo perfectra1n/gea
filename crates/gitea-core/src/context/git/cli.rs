@@ -22,10 +22,6 @@ pub struct GitCli {
     /// Asked as each git process starts: whether the person at the keyboard may be asked for
     /// something. `None` leaves git to prompt as it would. See [`GitCli::prompting_when`].
     may_prompt: Option<fn() -> bool>,
-    /// The program every askpass names while prompting is refused, which answers no: gea's own
-    /// executable, set by the binary. `None` leaves no askpass at all. See
-    /// [`GitCli::prompting_when`].
-    refusing_askpass: Option<PathBuf>,
 }
 
 /// The configuration a git process that may not prompt runs with, beside its environment (see
@@ -35,10 +31,14 @@ pub struct GitCli {
 /// them, not to ask.
 const NO_PROMPT_ARGS: [&str; 4] = ["-c", "core.askPass=", "-c", "credential.interactive=false"];
 
-/// Set for the program [`GitCli::prompting_when`] makes every askpass when prompting is refused:
-/// what it must answer is no. gea is that program (see the binary's `main`), and answers no, with
-/// nothing on stdout and exit 1, when called with this set and a prompt as its one argument.
-pub const REFUSING_ASKPASS: &str = "GEA_ASKPASS_REFUSE";
+/// The askpass a git that may not prompt is given, for git and for ssh: `false`, which answers no.
+///
+/// Looked up on `PATH` as both look an askpass up (git through its own command lookup, OpenSSH
+/// with `execlp`). Where there is a `false`, it exits 1 having printed nothing; where there is
+/// none (a Windows `PATH` without Git's `usr/bin`), the askpass cannot be started, which both
+/// read as no answer as well. Either way nothing is asked. Not gea itself: the credential helper
+/// and hooks git runs share its environment, and a gea run that way must never be taken for it.
+const REFUSING_ASKPASS: &str = "false";
 
 impl GitCli {
     pub fn new() -> Self {
@@ -53,10 +53,9 @@ impl GitCli {
     /// Ask `may_prompt` as each git process starts, and when it says no, run git so that nothing
     /// it runs can prompt: git itself (`GIT_TERMINAL_PROMPT=0`, `credential.interactive=false`),
     /// Git Credential Manager (`GCM_INTERACTIVE=never`), and ssh, which asks for a passphrase, a
-    /// password or a host key on its own. Every askpass (`GIT_ASKPASS`, `SSH_ASKPASS`) names
-    /// `refusing_askpass`, which answers no, and `SSH_ASKPASS_REQUIRE=force` has ssh use it even
-    /// on a terminal, so it fails at once instead of waiting on the keyboard. With no
-    /// `refusing_askpass` there is no askpass, and ssh is told to use none.
+    /// password or a host key on its own. Every askpass (`GIT_ASKPASS`, `SSH_ASKPASS`) is
+    /// `false`, which answers no, and `SSH_ASKPASS_REQUIRE=force` has ssh use it even
+    /// on a terminal, so it fails at once instead of waiting on the keyboard.
     ///
     /// The limit: an OpenSSH older than 8.4 ignores `SSH_ASKPASS_REQUIRE`, and with a terminal
     /// can still ask on it.
@@ -64,13 +63,8 @@ impl GitCli {
     /// git runs in gea's own session and process group either way, so Ctrl-C, a hang-up and the
     /// Windows console reach it as they would without gea. Asked late rather than read once, so
     /// a setting learned after this context was made (a host's `prompt = "disabled"`) holds too.
-    pub fn prompting_when(
-        mut self,
-        may_prompt: fn() -> bool,
-        refusing_askpass: Option<PathBuf>,
-    ) -> Self {
+    pub fn prompting_when(mut self, may_prompt: fn() -> bool) -> Self {
         self.may_prompt = Some(may_prompt);
-        self.refusing_askpass = refusing_askpass;
         self
     }
 
@@ -186,19 +180,9 @@ impl GitCli {
             cmd.args(NO_PROMPT_ARGS)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GCM_INTERACTIVE", "never");
-            match &self.refusing_askpass {
-                Some(no) => {
-                    cmd.env("GIT_ASKPASS", no)
-                        .env("SSH_ASKPASS", no)
-                        .env("SSH_ASKPASS_REQUIRE", "force")
-                        .env(REFUSING_ASKPASS, "1");
-                }
-                None => {
-                    cmd.env("GIT_ASKPASS", "")
-                        .env_remove("SSH_ASKPASS")
-                        .env("SSH_ASKPASS_REQUIRE", "never");
-                }
-            }
+            cmd.env("GIT_ASKPASS", REFUSING_ASKPASS)
+                .env("SSH_ASKPASS", REFUSING_ASKPASS)
+                .env("SSH_ASKPASS_REQUIRE", "force");
         }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -492,9 +476,8 @@ mod tests {
 
     /// Bug this prevents: `gea repo clone --no-input` hanging, because git, or the ssh it runs,
     /// asks for a password on the terminal whatever gea was told. A context whose gate says no
-    /// points every askpass at one that answers no, and has ssh use it even on a terminal; without
-    /// such a program it leaves no askpass at all. One whose gate says yes, or that has none, is
-    /// git's own, an inherited askpass included.
+    /// points every askpass at one that answers no, and has ssh use it even on a terminal. One
+    /// whose gate says yes, or that has none, is git's own, an inherited askpass included.
     #[test]
     fn a_git_that_may_not_prompt_has_only_an_askpass_that_answers_no() {
         let argv = [OsString::from("fetch"), OsString::from("origin")];
@@ -513,7 +496,7 @@ mod tests {
             env
         };
         let set = |k: &str, v: &str| (k.to_owned(), Some(v.to_owned()));
-        let refusing = GitCli::new().prompting_when(|| false, Some(PathBuf::from("/bin/gea")));
+        let refusing = GitCli::new().prompting_when(|| false);
         assert_eq!(
             args_of(&refusing),
             ["-c", "core.askPass=", "-c", "credential.interactive=false", "fetch", "origin"]
@@ -522,25 +505,13 @@ mod tests {
             env_of(&refusing),
             [
                 set("GCM_INTERACTIVE", "never"),
-                set("GEA_ASKPASS_REFUSE", "1"),
-                set("GIT_ASKPASS", "/bin/gea"),
+                set("GIT_ASKPASS", "false"),
                 set("GIT_TERMINAL_PROMPT", "0"),
-                set("SSH_ASKPASS", "/bin/gea"),
+                set("SSH_ASKPASS", "false"),
                 set("SSH_ASKPASS_REQUIRE", "force"),
             ]
         );
-        let bare = GitCli::new().prompting_when(|| false, None);
-        assert_eq!(
-            env_of(&bare),
-            [
-                set("GCM_INTERACTIVE", "never"),
-                set("GIT_ASKPASS", ""),
-                set("GIT_TERMINAL_PROMPT", "0"),
-                ("SSH_ASKPASS".to_owned(), None),
-                set("SSH_ASKPASS_REQUIRE", "never"),
-            ]
-        );
-        for git in [GitCli::new(), GitCli::new().prompting_when(|| true, Some("/bin/gea".into()))] {
+        for git in [GitCli::new(), GitCli::new().prompting_when(|| true)] {
             assert_eq!(args_of(&git), ["fetch", "origin"]);
             assert!(env_of(&git).is_empty());
         }
