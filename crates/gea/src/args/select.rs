@@ -61,8 +61,14 @@ impl FromStr for PrSelector {
     /// names no pull request (an issue's URL, a repository's, `USER:PASS@HOST/…`), named masked.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Only the echo is masked; a branch is looked up as typed.
-        let typed = gitea_core::types::echoed(s);
+        let mut typed = gitea_core::types::echoed(s);
+        // A URL quoted in the punctuation it was pasted with (`<https://…/pulls/42>`) is the URL
+        // inside, and is kept without the punctuation.
+        let inside = gitea_core::types::unwrapped(s);
         let named = if let Some(url) = Self::parse_url(s) {
+            PrRef::Url(url)
+        } else if let Some(url) = Self::parse_url(inside).filter(|_| inside != s.trim()) {
+            typed = gitea_core::types::echoed(inside);
             PrRef::Url(url)
         } else if gitea_core::types::written_as_address(s)
             || gitea_core::types::surely_carries_credentials(gitea_core::types::unwrapped(s))
@@ -115,6 +121,25 @@ mod tests {
         let sel = s.parse::<PrSelector>().expect("a selector");
         assert_eq!(sel.as_str(), s, "the selector keeps its text as typed");
         sel.named
+    }
+
+    /// Bug this prevents: a pull request URL quoted in the punctuation it was pasted with
+    /// (`<https://…/pulls/42>`) refused with advice to pass exactly that URL. It is the URL
+    /// inside, kept without the punctuation (and its password masked).
+    #[test]
+    fn a_wrapped_pull_request_url_is_the_url_inside() {
+        for (raw, kept) in [
+            ("<https://forge.test/o/r/pulls/42>", "https://forge.test/o/r/pulls/42"),
+            ("(//forge.test/o/r/pulls/42),", "//forge.test/o/r/pulls/42"),
+            (
+                "\"https://u:s3cret@forge.test/o/r/pulls/42\"",
+                "https://<redacted>@forge.test/o/r/pulls/42",
+            ),
+        ] {
+            let sel = raw.parse::<PrSelector>().unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert!(matches!(sel.named, PrRef::Url(_)), "{raw}: {sel:?}");
+            assert_eq!(sel.as_str(), kept, "{raw}");
+        }
     }
 
     /// Bug this prevents: `pr view 0`, `-3` or a number too large looked up as a branch of that

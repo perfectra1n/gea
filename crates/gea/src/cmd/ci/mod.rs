@@ -323,7 +323,7 @@ pub(crate) fn repo_flag(
     globals: &GlobalOpts,
     follow_up: FollowUp,
 ) -> Option<RepoRef> {
-    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
+    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_address);
     let named = globals.repo.is_some() || globals.host.is_some();
     let carried = match follow_up {
         FollowUp::Ci => named && !is_url,

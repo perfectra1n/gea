@@ -285,6 +285,13 @@ fn a_carried_repo_always_names_its_host() {
             &flagged,
             &*format!("gea ci logs {url} --host other.example:3000"),
         ),
+        // The URL as pasted, in angle brackets: still a URL, printed as the URL inside.
+        (
+            "other.example:3000",
+            Some("<https://other.example:3000/o/r/pulls/7>"),
+            &flagged,
+            &*format!("gea ci logs {url} --host other.example:3000"),
+        ),
         // `--host` inside a checkout of another host: without it, the hint reaches the checkout's.
         ("other.example:3000", None, &hosted, "gea ci logs --host other.example:3000 -R o/r"),
         (

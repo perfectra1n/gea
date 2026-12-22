@@ -104,14 +104,18 @@ impl FromStr for Target {
         // them: a number that is none, or an address naming no pull request, is refused there.
         // A pull request's path without its host (`/o/r/pulls/42`) too, as `gea pr` takes it.
         // A URL that is no pull request's (a commit's, a run's) is none of the forms gea ci takes.
-        if gitea_core::types::written_as_address(s) && PrSelector::parse_url(s).is_none() {
+        // A URL quoted in the punctuation it was pasted with is read as the URL inside.
+        let pr_url = PrSelector::parse_url(s)
+            .or_else(|| PrSelector::parse_url(gitea_core::types::unwrapped(s)))
+            .is_some();
+        if gitea_core::types::written_as_address(s) && !pr_url {
             return Err(Refusal::new(format!(
                 "{} is not a target gea ci takes: pass a pull request (its number or URL), a \
                  branch, or a commit SHA",
                 gitea_core::types::masked(s)
             )));
         }
-        if written_as_number(s) || PrSelector::parse_url(s).is_some() {
+        if written_as_number(s) || pr_url {
             return s.parse::<PrSelector>().map(Target::Pr);
         }
         if AbbrevSha::looks_like(s)
@@ -426,6 +430,16 @@ pub(crate) fn sort_for_display(runs: &mut [&ActionWorkflowRun]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a pull request URL quoted in the punctuation it was pasted with
+    /// refused with advice to pass exactly that URL. It is the pull request inside.
+    #[test]
+    fn a_wrapped_pull_request_url_is_a_pull_request() {
+        for raw in ["<https://forge.test/o/r/pulls/42>", "(//forge.test/o/r/pulls/42)"] {
+            let target = raw.parse::<Target>().unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert!(matches!(target, Target::Pr(_)), "{raw}: {target:?}");
+        }
+    }
 
     /// Bug this prevents: `gea ci USER:PASS@HOST/o/r` read as a branch and quoted back with
     /// its password, where browse and workflow arguments refuse it.
