@@ -1482,18 +1482,27 @@ pub mod testing {
         static WARNINGS: RefCell<Vec<Error>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// How many seam runtimes this thread has built, and the threads it handed its seam to
-    /// ([`snapshot`]): for a test that a code path built none. The test's own count, as the seam
-    /// is its own, so it holds under `cargo test`, where every test shares one process and
-    /// builds runtimes at the same time, as much as under nextest, where each has its own.
-    pub fn runtimes_built() -> usize {
-        BUILT.with(|built| built.borrow().load(std::sync::atomic::Ordering::SeqCst))
+    /// How many seam runtimes have been built with `transport`, on any thread: for a test that a
+    /// code path built none. Keyed by the test's own transport, so it is the test's count under
+    /// `cargo test`, where every test shares one process and builds runtimes at the same time,
+    /// whichever thread built one and however it came by the seam.
+    pub fn runtimes_built_on<T: ?Sized>(transport: &Arc<T>) -> usize {
+        let key = Arc::as_ptr(transport).cast::<()>() as usize;
+        let built = BUILT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        built.iter().find(|(k, _)| *k == key).map_or(0, |(_, n)| *n)
     }
 
-    type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+    /// Runtimes built, by the address of the transport they were built with.
+    static BUILT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
-    thread_local! {
-        static BUILT: RefCell<Counter> = RefCell::new(Counter::default());
+    /// Count a runtime built with `transport`.
+    fn count_built(transport: &Arc<dyn Transport>) {
+        let key = Arc::as_ptr(transport).cast::<()>() as usize;
+        let mut built = BUILT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match built.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => *n += 1,
+            None => built.push((key, 1)),
+        }
     }
 
     /// Have the next runtime this thread builds keep `warning`, as a runtime that only looks
@@ -1541,7 +1550,6 @@ pub mod testing {
             seam: installed(),
             settings: SETTINGS.with(|c| c.borrow().clone()),
             credential: CREDENTIAL.with(|c| c.borrow().as_ref().map(copy_credential)),
-            built: BUILT.with(|built| built.borrow().clone()),
         }
     }
 
@@ -1550,7 +1558,6 @@ pub mod testing {
         seam: Option<Seam>,
         settings: Vec<(&'static str, String)>,
         credential: Option<CredentialState>,
-        built: Counter,
     }
 
     impl Snapshot {
@@ -1561,7 +1568,6 @@ pub mod testing {
             }
             SETTINGS.with(|c| *c.borrow_mut() = self.settings);
             CREDENTIAL.with(|c| *c.borrow_mut() = self.credential);
-            BUILT.with(|built| *built.borrow_mut() = self.built);
         }
     }
 
@@ -1679,7 +1685,7 @@ pub mod testing {
     }
 
     pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
-        BUILT.with(|built| built.borrow().fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        count_built(&seam.transport);
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;
