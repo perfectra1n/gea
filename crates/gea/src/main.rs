@@ -55,10 +55,10 @@ fn main() -> ExitCode {
 #[cfg(unix)]
 fn reset_sigpipe() {
     // `signal(2)` on a constant signal number with `SIG_DFL` has no preconditions to violate;
-    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request` and
-    // `detach_from_terminal` below, this is the binary's only `unsafe`: `lib.rs` carries
-    // `forbid(unsafe_code)` and is a separate crate root, so nothing else can follow this
-    // precedent by accident.
+    // it is `unsafe` only because it is `extern "C"`. With `forget_completion_request`,
+    // `detach_from_terminal` and `end_children_on_interrupt` below, this is the binary's only
+    // `unsafe`: `lib.rs` carries `forbid(unsafe_code)` and is a separate crate root, so nothing
+    // else can follow this precedent by accident.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -73,30 +73,74 @@ fn reset_sigpipe() {}
 /// under `--no-input`. See `gitea_core::context::git::detach_children_with`.
 ///
 /// A session of its own also takes the child out of the terminal's process group, so Ctrl-C no
-/// longer reaches it: gea has no `SIGINT` handler (see `cmd::support::poll`) and simply dies. On
-/// Linux the child is therefore told to take `SIGTERM` when gea goes (`PR_SET_PDEATHSIG`), which
-/// git handles as an interruption, removing a half-made clone. Other Unix systems have no such
-/// call, and there a git interrupted by Ctrl-C runs on until it finishes or fails by itself.
+/// longer reaches it. Two things end it with gea instead. On every Unix, the first such child
+/// installs [`end_children_on_interrupt`], which sends `SIGTERM` to the git processes gea is
+/// running before gea dies of the `SIGINT` or `SIGTERM` it caught. On Linux the child is also
+/// told to take `SIGTERM` when gea goes for any reason (`PR_SET_PDEATHSIG`), a `SIGKILL`
+/// included. git handles `SIGTERM` as an interruption, removing a half-made clone.
 ///
 /// The death signal is tied to the thread that spawns the child; every git here is waited for by
 /// the thread that started it, so that thread outlives the child.
+/// From the first git started with no terminal on: on `SIGINT` or `SIGTERM`, send `SIGTERM` to
+/// every git gea is running ([`gitea_core::context::git::detached_children`]), then die of the
+/// signal as gea would have with no handler, so the exit status a shell sees is unchanged.
+#[cfg(unix)]
+fn end_children_on_interrupt() {
+    extern "C" fn handler(signal: libc::c_int) {
+        for child in gitea_core::context::git::detached_children() {
+            let pid = child.load(std::sync::atomic::Ordering::SeqCst);
+            if pid > 0 {
+                // SAFETY: `kill(2)` is async-signal-safe and takes plain integers.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        // SAFETY: `signal(2)` and `raise(3)` are async-signal-safe: restore the default action
+        // and take it.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+    // SAFETY: installing a handler that only reads atomics and makes async-signal-safe calls.
+    unsafe {
+        let handler = handler as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+/// Debug builds only: set, a detached git is not given the death signal (see
+/// [`detach_from_terminal`]).
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "android")))]
+const NO_PDEATHSIG: &str = "GEA_TEST_NO_PDEATHSIG";
+
 #[cfg(unix)]
 fn detach_from_terminal(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    HANDLER.call_once(end_children_on_interrupt);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // Debug builds only: leave the death signal off, so a test can show that the signal handler
+    // every Unix gets ends the child on its own, as it must where there is no such call.
+    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "android")))]
+    let death_signal = std::env::var_os(NO_PDEATHSIG).is_none();
+    #[cfg(all(not(debug_assertions), any(target_os = "linux", target_os = "android")))]
+    let death_signal = true;
     // SAFETY: the closure runs in the child between `fork` and `exec`, where only
     // async-signal-safe functions may be called. It calls `setsid(2)`, `prctl(2)` and
     // `getppid(2)`, all of which are, and allocates nothing: an error is built from an errno.
-    // With `reset_sigpipe` and `forget_completion_request` this is the binary's `unsafe`;
-    // `lib.rs` forbids it.
+    // With `reset_sigpipe`, `forget_completion_request` and `end_children_on_interrupt` this
+    // is the binary's `unsafe`; `lib.rs` forbids it.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
+            if death_signal {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }

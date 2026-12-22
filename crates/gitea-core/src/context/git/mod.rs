@@ -71,7 +71,7 @@ impl GitVersion {
         Some(Self(major, minor))
     }
 }
-pub use cli::{GitCli, detach_children_with};
+pub use cli::{GitCli, detach_children_with, detached_children};
 pub use fake::{FakeGit, GitAction};
 pub use spec::{Checkout, CloneSpec, CommitMessage, FetchSpec, GitIo, GitOutput, PushSpec};
 pub use trust::{GitTls, InstanceRoot, Learned, RootRefusal, TrustedRoots};

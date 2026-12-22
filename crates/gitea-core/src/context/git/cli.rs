@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::trust::TrustedRoots;
 use crate::error::{Error, ErrorKind, Result, usage};
@@ -54,18 +55,77 @@ pub fn detach_children_with(detach: fn(&mut Command)) {
 }
 
 /// Start `cmd` with no terminal to prompt on: [`DETACH`]'s on Unix; on Windows, with no console
-/// (`CREATE_NO_WINDOW`), so OpenSSH for Windows has no console to read a passphrase from.
+/// at all (`DETACHED_PROCESS`), so OpenSSH for Windows has no console to read a passphrase from.
+///
+/// Not `CREATE_NO_WINDOW`: that gives the child a console of its own, merely without a window,
+/// which a console program still reads from. A child with no console still writes to the stdout
+/// and stderr handles it inherits, since standard handles are passed apart from the console, so a
+/// clone's progress still reaches the user.
 fn detach(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(DETACHED_PROCESS);
     }
     #[cfg(not(windows))]
     if let Some(detach) = DETACH.get() {
         detach(cmd);
     }
+}
+
+/// How many git processes [`detached_children`] can name at once: far more than gea runs at a
+/// time. One started when every slot is taken is simply not named.
+const SLOTS: usize = 64;
+
+/// The ids of the git processes running now, one per slot, 0 for a free slot.
+static CHILDREN: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+
+/// The git processes gea is running now, by process id (0 is a free slot), for a signal handler
+/// to end before gea exits: one started with no terminal ([`detach_children_with`]) is out of the
+/// terminal's process group, so the terminal's Ctrl-C does not reach it. Plain atomics, so a
+/// handler may read them.
+pub fn detached_children() -> &'static [AtomicI32] {
+    &CHILDREN
+}
+
+/// A running child named in [`CHILDREN`] until this is dropped.
+struct Named(Option<usize>);
+
+impl Named {
+    fn new(child: &std::process::Child) -> Self {
+        let Ok(pid) = i32::try_from(child.id()) else { return Self(None) };
+        let slot = CHILDREN
+            .iter()
+            .position(|s| s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        Self(slot)
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            CHILDREN[slot].store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// [`Command::output`], with the child named in [`detached_children`] while it runs.
+fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let named = Named::new(&child);
+    let out = child.wait_with_output();
+    drop(named);
+    out
+}
+
+/// [`Command::status`], with the child named in [`detached_children`] while it runs.
+fn status(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = cmd.spawn()?;
+    let named = Named::new(&child);
+    let status = child.wait();
+    drop(named);
+    status
 }
 
 impl GitCli {
@@ -187,7 +247,7 @@ impl GitCli {
     /// be explained, or announced, as a network command itself.
     fn stdout_of(&self, args: &[&str]) -> Option<String> {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let out = self.command(&argv).env("LC_ALL", "C").output().ok()?;
+        let out = output(self.command(&argv).env("LC_ALL", "C")).ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         (out.status.success() && !text.is_empty()).then_some(text)
     }
@@ -288,7 +348,7 @@ impl GitCtx for GitCli {
                 // simply does not exist. Inherited output goes straight to the user, so it
                 // stays in the user's own language; see the other arm.
                 cmd.env("LC_ALL", "C");
-                let out = cmd.output().map_err(spawn_error)?;
+                let out = output(&mut cmd).map_err(spawn_error)?;
                 Ok(self.with_redirect_hint(
                     argv,
                     GitIo::Capture,
@@ -305,10 +365,7 @@ impl GitCtx for GitCli {
                 // Deliberately *not* `LC_ALL=C`: this is `clone` and `fetch`, whose progress
                 // meter the user reads. Forcing the C locale would un-translate it for
                 // everyone who set a locale, to no benefit — nothing parses it.
-                let status = cmd
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .status()
+                let status = status(cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit()))
                     .map_err(spawn_error)?;
                 Ok(self.with_redirect_hint(
                     argv,

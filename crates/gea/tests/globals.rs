@@ -606,6 +606,15 @@ fn no_input_leaves_the_programs_git_runs_no_terminal_to_prompt_on() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_git_with_no_terminal_dies_with_an_interrupted_gea() {
+    // Linux's death signal, then the signal handler every Unix has, alone (the debug build's
+    // switch turns the death signal off).
+    for no_pdeathsig in [false, true] {
+        a_git_with_no_terminal_dies_with(no_pdeathsig);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn a_git_with_no_terminal_dies_with(no_pdeathsig: bool) {
     use std::os::unix::fs::PermissionsExt;
     let host = asks_for_a_password();
     let dir = tmp();
@@ -620,7 +629,11 @@ fn a_git_with_no_terminal_dies_with_an_interrupted_gea() {
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
-    let mut gea = std::process::Command::new(assert_cmd::cargo::cargo_bin("gea"))
+    let mut gea = std::process::Command::new(assert_cmd::cargo::cargo_bin("gea"));
+    if no_pdeathsig {
+        gea.env("GEA_TEST_NO_PDEATHSIG", "1");
+    }
+    let mut gea = gea
         .env("GEA_CONFIG_DIR", dir.path())
         .env("GEA_CREDENTIAL_STORE", "env")
         .env("GEA_HOST", &host)
@@ -657,7 +670,7 @@ fn a_git_with_no_terminal_dies_with_an_interrupted_gea() {
     let survived = alive(&git);
     // The stand-in ignores its closed pipes, as a real ssh would not; end it by its own pid.
     let _ = std::process::Command::new("kill").arg(&stub).status();
-    assert!(!survived, "git {git} outlived the gea that started it");
+    assert!(!survived, "no_pdeathsig={no_pdeathsig}: git {git} outlived the gea that started it");
 }
 
 /// Bug this prevents: `GEA_WEB_SESSION` held back from a host typed with `--host`, though the
