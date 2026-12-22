@@ -163,6 +163,29 @@ fn a_pending_draft_is_kept_until_it_is_submitted_on_purpose() {
     let done = review(&repo, index, id);
     assert_eq!(done["state"], "APPROVED", "{done}");
     assert_eq!(done["body"], "first pass", "submit kept the draft's body: {done}");
+
+    // A token that cannot read the user (`GET /user` needs read:user) still reviews: Gitea lists
+    // a pending review only to its author, so every one it sees is its own.
+    let narrow = inst
+        .scoped_user("wsnouser", &["write:repository"])
+        .unwrap_or_else(|e| panic!("could not mint a write:repository-only account: {e}"));
+    let (code, body) = repo.api(
+        "PUT",
+        &format!("collaborators/{}", narrow.name),
+        Some(r#"{"permission":"write"}"#),
+    );
+    assert!((200..300).contains(&code), "could not add {}: HTTP {code}: {body}", narrow.name);
+    let narrow_gea = |words: &[&str]| {
+        let mut argv = words.to_vec();
+        argv.extend(["-R", &slug]);
+        inst.gea_as(&narrow.token, argv)
+    };
+    narrow_gea(&["pr", "review", &n, "--pending", "-b", "narrow draft"])
+        .assert_ok("a pending review with a write:repository-only token");
+    narrow_gea(&["pr", "review", &n, "-c", "-b", "x"])
+        .assert_code(2, "a verdict over that draft, found without reading the user");
+    narrow_gea(&["pr", "review", "submit", &n, "-c"])
+        .assert_ok("submitting it with a write:repository-only token");
 }
 
 /// An approval from somebody else is dismissed and restored (its state stays APPROVED, only
