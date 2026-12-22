@@ -127,70 +127,51 @@ fn credentials(raw: &str, how: Sureness) -> bool {
 }
 
 /// Whether `raw`, read without the punctuation around it, is written as a URL, or holds a URL
-/// with a userinfo anywhere (`x=https://a:b@h/o`): what an argument parser refuses rather than
-/// keep as a name and send.
+/// with a userinfo anywhere (`x=https://a:b@h/o`), or one that cannot be read
+/// ([`url_readings`]): what an argument parser refuses rather than keep as a name and send.
 pub fn written_as_address(raw: &str) -> bool {
-    if written_as_url(unwrapped(raw)) {
-        return true;
-    }
-    url_userinfos(raw).next().is_some()
+    written_as_url(unwrapped(raw)) || url_readings(raw).iter().any(|r| *r != UrlReading::Plain)
 }
 
-/// The userinfo of every URL in `raw`: after each `://`, up to the next whitespace, the text
-/// before an `@`. Read as follows, since a password may hold a `/`, `?` or `#`, which a URL
-/// parser would take for the authority's end:
-///
-/// 1. An `@` before the authority's first `/`, `?` or `#` ends the userinfo there, as a URL
-///    parser reads one (`https://ada:s3cret@forge.test/…`).
-/// 2. Else, an authority that is a dotted host or `localhost`, a `:`, a port of digits and then
-///    a `/` (`https://npm.example:4873/@acme.io/…`, a scoped package in a path) is a
-///    `HOST:PORT`, and holds no userinfo whatever `@` follows.
-/// 3. Else, a `user:` in front of the first `/`, `?` or `#` starts a userinfo that ends at the
-///    first `@` a host follows: a real one, `localhost`, or a one-word host before an
-///    OWNER/NAME path, as [`carries_credentials`] reads one (`https://ada:pa/ss@forge.test/…`,
-///    `https://ada:2024#Winter@forge.test/…`, `https://ada:1234/x@forge.test/…`: a user with no
-///    `.` in it before digits is a password's, not a port's).
-///
-/// Neither 2 nor 3 reads a bracketed IPv6 authority (`https://[::1]:4873/…`), whose `:`s are
-/// its own, nor a host before an empty port (`https://forge.test:/…`). An `@` in a path
-/// (`https://h/o/r/@x`) is no userinfo.
-pub fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
-    raw.match_indices("://").filter_map(|(i, _)| {
-        let rest = &raw[i + 3..];
-        let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
-        let authority = word.split(['/', '?', '#']).next().unwrap_or_default();
-        // 1. A URL parser's reading.
-        if let Some((userinfo, _)) = authority.rsplit_once('@') {
-            return Some(userinfo);
+/// How one `scheme://…` URL in some text reads, as a browser or a server reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlReading {
+    /// A URL with no userinfo.
+    Plain,
+    /// A URL with a userinfo: `git_login` when it is `git`'s login alone (`git@host`), which
+    /// hides nothing; else a password, or a user name, which no shape tells from a token.
+    Userinfo { git_login: bool },
+    /// Text that starts like a URL and that no URL parser reads (a password holding a `/`, `?`
+    /// or `#`, `https://ada:pa/ss@host/…`, is one): nothing can say safely what it holds.
+    Unreadable,
+}
+
+/// Every `scheme://…` URL in `raw`, read as the WHATWG URL standard reads it (the `url`
+/// crate, what a browser or a server would make of it), for a refusal to rest on rather than a
+/// reading of its own. A URL is the text from its scheme up to the next whitespace, without
+/// the punctuation wrapping it (`<https://…>`, `(https://…),`); one inside another's query
+/// (`?u=https://a:b@h/…`) is read as well.
+pub fn url_readings(raw: &str) -> Vec<UrlReading> {
+    let mut readings = Vec::new();
+    for word in raw.split_whitespace() {
+        for (i, _) in word.match_indices("://") {
+            // The scheme: RFC 3986's letters, digits, `+`, `-` and `.`, starting with a letter.
+            let start = word[..i]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                .map_or(0, |p| p + 1);
+            let start =
+                start + word[start..i].find(|c: char| c.is_ascii_alphabetic()).unwrap_or(i - start);
+            let token = word[start..].trim_end_matches(|c: char| WRAPPING.contains(&c));
+            readings.push(match url::Url::parse(token) {
+                Ok(u) if u.username().is_empty() && u.password().is_none() => UrlReading::Plain,
+                Ok(u) => UrlReading::Userinfo {
+                    git_login: u.username() == "git" && u.password().is_none(),
+                },
+                Err(_) => UrlReading::Unreadable,
+            });
         }
-        // A bracketed IPv6 address's `:`s are its own, and an empty port (`forge.test:/`) is no
-        // password: neither is a `user:`.
-        if authority.starts_with('[') {
-            return None;
-        }
-        let (user, port) = authority.split_once(':')?;
-        if user.is_empty() || port.is_empty() {
-            return None;
-        }
-        // 2. A `HOST:PORT` then a `/`.
-        let slash_follows =
-            word[authority.len()..].starts_with('/') || authority.len() == word.len();
-        let host = user.contains('.') || user.eq_ignore_ascii_case("localhost");
-        if host && digits(port) && slash_follows {
-            return None;
-        }
-        // 3. A password read past its `/`, `?` and `#`, to an `@` a host follows.
-        word.match_indices('@').map(|(at, _)| at).find_map(|at| {
-            let rest = &word[at + 1..];
-            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            let path = rest[host.len()..].split(['?', '#']).next().unwrap_or_default();
-            let one_word = !host.is_empty()
-                && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                && path.split('/').filter(|s| !s.is_empty()).count() >= 2;
-            let localhost = host.eq_ignore_ascii_case("localhost");
-            (real_host(host, true) || localhost || one_word).then_some(&word[..at])
-        })
-    })
+    }
+    readings
 }
 
 /// `raw` without the whitespace and punctuation wrapping it (a `:` before an `@` kept, an empty
@@ -764,53 +745,58 @@ mod tests {
         }
         assert!(!written_as_address("Mirror to https://github.com/acme/x"));
         assert!(written_as_address("https://forge.test/o/r"));
-        // A password holding a `/`, `?` or `#` still ends at the `@` a real host follows.
+        // A password holding a `/`, `?` or `#` makes a URL no parser reads, which is refused.
         for slashed in ["x=https://a:p/ss@h.example/o", "x=https://a:p?ss@h.example/o"] {
             assert!(written_as_address(slashed), "{slashed}");
         }
-        // So it does where `localhost`, or a one-word host before an OWNER/NAME path, follows.
-        for slashed in [
-            "x=https://ada:pa/ss@localhost",
-            "x=https://ada:pa/ss@localhost/o",
-            "x=https://ada:pa/ss@gitea/o/r",
-        ] {
-            assert!(written_as_address(slashed), "{slashed}");
-            assert!(url_userinfos(slashed).any(|u| u.contains(':')), "{slashed}");
-        }
         // An `@` in a path is no userinfo, a dotted name after it (a scoped package) included.
         assert!(!written_as_address("Mirror to https://h.example:3000/o/@x"));
-        for scoped in [
-            "Publish to https://npm.example:4873/@acme.io/widgets",
-            "see https://npm.example:4873/@acme.io",
-        ] {
-            assert!(!written_as_address(scoped), "{scoped}");
-            assert!(url_userinfos(scoped).next().is_none(), "{scoped}");
-        }
+        assert!(!written_as_address("Publish to https://npm.example:4873/@acme.io/widgets"));
     }
 
-    /// Bug this prevents: a password that is digits up to a `#` or a `/`
-    /// (`https://ada:2024#Winter@forge.test/…`, `https://ada:1234/x@forge.test/…`) read as a
-    /// `HOST:PORT`, so its URL was not seen to carry one. Only a dotted host or `localhost`
-    /// with a port, then a `/`, is a `HOST:PORT` whatever `@` follows (a scoped package).
+    /// A URL in a value is read as a browser or a server reads it (WHATWG, the `url` crate):
+    /// a userinfo is what that reading finds, and a URL it cannot read is unreadable, which a
+    /// refusal treats as unsafe. Every shape the hand-rolled readings disagreed on, by name.
     #[test]
-    fn a_password_of_digits_is_no_port() {
-        for (url, userinfo) in [
-            ("x=https://ada:2024#Winter@forge.test/o/r", Some("ada:2024#Winter")),
-            ("x=https://ada:1234/x@forge.test/o/r", Some("ada:1234/x")),
-            ("x=https://ada:pa/ss@forge.test/o/r", Some("ada:pa/ss")),
-            ("x=https://ada:s3cret@forge.test/o/r", Some("ada:s3cret")),
-            ("Publish to https://npm.example:4873/@acme.io/widgets", None),
-            ("Publish to https://localhost:4873/@acme.io/widgets", None),
-            ("Mirror to https://h.example:3000/o/@x", None),
-            ("Mirror to https://forge.test/o/r/@types/node", None),
-            // A bracketed IPv6 address has its `:`s inside, and an empty port is no password.
-            ("Publish to https://[::1]:4873/@acme.io/widgets", None),
-            ("Publish to https://[::1]/@acme.io/widgets", None),
-            ("Mirror to https://forge.test:/o/@acme.io", None),
-            ("Mirror to https://gitea:/o/@acme.io/w", None),
+    fn a_url_in_text_is_read_as_a_browser_reads_it() {
+        use UrlReading::{Plain, Unreadable, Userinfo};
+        let git = Userinfo { git_login: true };
+        let other = Userinfo { git_login: false };
+        for (text, want) in [
+            // A userinfo, a password's or a user's alone.
+            ("x=https://ada:s3cret@forge.test/o/r", vec![other]),
+            ("Mirror to https://alice@forge.test/x", vec![other]),
+            ("Mirror to https://ghp_t0ken@github.com/x", vec![other]),
+            ("Mirror to https://git@github.com/acme/x", vec![git]),
+            ("Mirror to https://git:pw@github.com/acme/x", vec![other]),
+            ("<https://ada:s3cret@forge.test/o/r>", vec![other]),
+            // A password holding a `/`, `?` or `#` makes a URL no parser reads: unreadable.
+            ("x=https://ada:pa/ss@forge.test/o/r", vec![Unreadable]),
+            ("x=https://ada:s3?cret@forge.test/o/r", vec![Unreadable]),
+            ("x=https://ada:s3#cret@forge.test/o/r", vec![Unreadable]),
+            ("x=https://ada:pa/ss@localhost", vec![Unreadable]),
+            ("x=https://ada:pa/ss@gitea/o/r", vec![Unreadable]),
+            // A port, then an `@` further on: a host, a port and a path, as a server reads it.
+            ("x=https://ada:2024#Winter@forge.test/o/r", vec![Plain]),
+            ("x=https://ada:1234/x@forge.test/o/r", vec![Plain]),
+            ("x=https://ada.lovelace:2024/x@forge.test/o/r", vec![Plain]),
+            ("Publish to https://npm.example:4873/@acme.io/widgets", vec![Plain]),
+            ("Publish to https://localhost:4873/@acme.io/widgets", vec![Plain]),
+            ("Publish to https://gitea:3000/o/@acme.io/w", vec![Plain]),
+            ("Notify https://jenkins:8080/job/x?to=ops@acme.io", vec![Plain]),
+            ("Mirror to https://h.example:3000/o/@x", vec![Plain]),
+            ("Mirror to https://forge.test/o/r/@types/node", vec![Plain]),
+            ("Publish to https://[::1]:4873/@acme.io/widgets", vec![Plain]),
+            ("Publish to https://[::1]/@acme.io/widgets", vec![Plain]),
+            ("Mirror to https://forge.test:/o/@acme.io", vec![Plain]),
+            ("Mirror to https://github.com/acme/x", vec![Plain]),
+            // A URL inside another's query is read too.
+            ("https://h.example/go?u=https://a:b@x.example/y", vec![Plain, other]),
+            ("CI: lint", vec![]),
         ] {
-            assert_eq!(url_userinfos(url).next(), userinfo, "{url}");
-            assert_eq!(written_as_address(url), userinfo.is_some(), "{url}");
+            assert_eq!(url_readings(text), want, "{text}");
+            let address = written_as_url(unwrapped(text)) || want.iter().any(|r| *r != Plain);
+            assert_eq!(written_as_address(text), address, "{text}");
         }
     }
 

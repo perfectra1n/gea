@@ -1104,17 +1104,28 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 
 /// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`, which may hold
 /// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL, `git`'s login in it
-/// included (`Mirror to https://git@github.com/acme/x`). Refused here when written as a URL,
-/// punctuation around it aside, which would be matched by its last segment; when it holds a URL
-/// with any other userinfo (a password, a token, or a user name, which no shape tells from a
-/// token); or when a file (which is sent as typed when it cannot be read) holds a URL with any
-/// userinfo, or surely a password ([`gitea_core::types::carries_credentials`]). The refusal
-/// names the file name, which always works. A display name that looks like an address is
-/// compared with the repository's names first, in [`resolve_file`], and refused there only
-/// when none is it.
+/// included (`Mirror to https://git@github.com/acme/x`). Each URL in it is read as a browser
+/// or a server reads it ([`gitea_core::types::url_readings`]). Refused here when written as a
+/// URL, punctuation around it aside, which would be matched by its last segment; when it holds
+/// a URL with any other userinfo (a password, a token, or a user name, which no shape tells
+/// from a token), or one that cannot be read at all; or when a file (which is sent as typed
+/// when it cannot be read) holds a URL with any userinfo, or surely a password
+/// ([`gitea_core::types::carries_credentials`]). The refusal names the file name, which always
+/// works. A display name that looks like an address is compared with the repository's names
+/// first, in [`resolve_file`], and refused there only when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
+    use gitea_core::types::UrlReading;
+    let readings = gitea_core::types::url_readings(raw);
+    // A URL no parser reads cannot be said to hold no credential.
+    if readings.contains(&UrlReading::Unreadable) {
+        return Err(crate::args::Refusal::new(format!(
+            "{} holds an address that can't be read safely; name the workflow by its file name \
+             (ci.yml), which always works, or by its path",
+            gitea_core::types::masked(raw)
+        )));
+    }
     if gitea_core::types::written_as_url(gitea_core::types::unwrapped(raw))
-        || gitea_core::types::url_userinfos(raw).any(|userinfo| userinfo != "git")
+        || readings.contains(&UrlReading::Userinfo { git_login: false })
         || (looks_like_file(raw)
             && (gitea_core::types::written_as_address(raw)
                 || gitea_core::types::carries_credentials(raw)))
@@ -1677,10 +1688,6 @@ mod tests {
             // Wrapped in punctuation, a URL all the same; and a URL with a password anywhere.
             "<https://forge.test/o/r/ci.yml>",
             "Mirror to https://ada:s3cret@forge.test/acme/x",
-            // A password holding a `/`, `?` or `#` is a password all the same.
-            "Mirror to https://ada:s3/cret@forge.test/acme/x",
-            "Mirror to https://ada:s3?cret@forge.test/acme/x",
-            "Mirror to https://ada:s3#cret@forge.test/acme/x",
             // Any userinfo but `git`'s, a token or a user name alike: no shape tells them apart.
             "Mirror to https://ghp_s3cretTokenValue0123@github.com/acme/x",
             "Mirror to https://0123456789abcdef0123s3cret0123456789abcd@forge.test/acme/x",
@@ -1705,8 +1712,26 @@ mod tests {
             "CI: lint",
             "x:y.yaml",
             "Publish: @acme/widgets",
+            // A host, a port and a path, as a server reads them: no userinfo in any.
+            "Publish to https://npm.example:4873/@acme.io/widgets",
+            "Publish to https://gitea:3000/o/@acme.io/w",
+            "Notify https://jenkins:8080/job/x?to=ops@acme.io",
+            "Mirror to https://ada.lovelace:2024/x@forge.test/o/r",
+            "Publish to https://[::1]:4873/@acme.io/widgets",
+            "Mirror to https://forge.test:/o/@acme.io",
         ] {
             assert_eq!(workflow_arg(ok).unwrap(), ok);
+        }
+        // A URL no parser reads (a password holding a `/`, `?` or `#`) cannot be read safely,
+        // and is refused, masked, pointing at the file name.
+        for unreadable in [
+            "Mirror to https://ada:s3/cret@forge.test/acme/x",
+            "Mirror to https://ada:s3?cret@forge.test/acme/x",
+            "Mirror to https://ada:s3#cret@forge.test/acme/x",
+        ] {
+            let e = workflow_arg(unreadable).unwrap_err().to_string();
+            assert!(e.contains("can't be read safely") && e.contains("file name"), "{e}");
+            assert!(!e.contains("cret@"), "{e}");
         }
         let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
         for argv in [
