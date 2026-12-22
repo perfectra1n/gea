@@ -365,22 +365,23 @@ const DIGESTS: &[&str] =
 /// `name:tag@sha256:…` are none. A dotted host may also end the address (`…@git.example.org`
 /// at the end of a line) when `may_end`: not after a trailer's or header's word.
 fn host_with_path(after: &str, scheme_relative: bool, may_end: bool) -> bool {
-    // Read no further than the next `@` or space: what follows another `@` is that one's.
+    // The host ends at the first character a host name cannot hold: a path, a port, another
+    // `@` (what follows it is that one's), a space, or closing punctuation.
     let host_len = after
-        .find(|c: char| matches!(c, '/' | ':' | '?' | '#' | '@') || c.is_whitespace())
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']')))
         .unwrap_or(after.len());
     let host = &after[..host_len];
-    let is_name = !host.is_empty()
-        && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']'));
-    if !is_name || DIGESTS.iter().any(|d| d.eq_ignore_ascii_case(host)) {
+    if host.is_empty() || DIGESTS.iter().any(|d| d.eq_ignore_ascii_case(host)) {
         return false;
     }
     let path = &after[host_len..];
     let goes_on = |rest: &str| rest.chars().next().is_some_and(|c| !c.is_whitespace());
-    // A dotted host that ends the address (the text, a space, a query, a fragment): `user:pw@
-    // git.example.org` is a credential in front of a host as much as one with a path is.
-    let ends =
-        path.is_empty() || path.starts_with(['?', '#']) || path.starts_with(char::is_whitespace);
+    // A dotted host that ends the address (the text, a space, a query, a fragment, closing
+    // punctuation): `(user:pw@git.example.org)` is a credential in front of a host as much as
+    // one with a path is.
+    let ends = path.is_empty()
+        || path.starts_with(['?', '#', ')', ',', ';', '\'', '"', '>', '!'])
+        || path.starts_with(char::is_whitespace);
     if host.contains('.') && ends && may_end {
         return true;
     }
@@ -1316,6 +1317,14 @@ mod tests {
             ("ada:s3cret@forge.test", "<redacted>@forge.test"),
             ("log in as ada:s3cret@forge.test now", "log in as <redacted>@forge.test now"),
             ("ada:s3cret@forge.test?x=1", "<redacted>@forge.test?x=1"),
+            // Closing punctuation after a dotted host ends the address, as the text's end does.
+            ("(ada:s3cret@forge.test)", "(<redacted>@forge.test)"),
+            ("'ada:s3cret@forge.test'", "'<redacted>@forge.test'"),
+            ("\"ada:s3cret@forge.test\"", "\"<redacted>@forge.test\""),
+            ("ada:s3cret@forge.test, then", "<redacted>@forge.test, then"),
+            ("ada:s3cret@forge.test; then", "<redacted>@forge.test; then"),
+            ("<ada:s3cret@forge.test>", "<<redacted>@forge.test>"),
+            ("ada:s3cret@forge.test!", "<redacted>@forge.test!"),
             // A password with an `@` in it: the userinfo runs to the last `@` before the host.
             ("push ada:p@ss@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
             ("//user:p@ss@forge.test/x", "//<redacted>@forge.test/x"),
