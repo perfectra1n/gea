@@ -84,8 +84,17 @@ pub struct Api {
     client: Client,
 }
 
+/// Hand the specification's route templates to the error classifier, so a 404 names its missing
+/// thing from the route it matched, exactly, rather than from the words of its path. Once per
+/// process; later calls do nothing. [`Api::new`] calls it; a caller that sends through a bare
+/// [`Client`] calls it too.
+pub fn register_routes() {
+    gitea_core::error::classify::register_routes(meta::OPS.iter().map(|op| op.path));
+}
+
 impl Api {
     pub fn new(client: Client) -> Self {
+        register_routes();
         Self { client }
     }
 

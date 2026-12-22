@@ -1412,6 +1412,8 @@ pub fn upkeep_client_builder(
     creds: impl Into<HttpCredentials>,
     conn: &Connection,
 ) -> ClientBuilder {
+    // Every client of gea's starts here, so its 404s are named by the specification's routes.
+    gitea_client::register_routes();
     let roots = known_roots();
     Client::builder(url, creds)
         .user_agent(user_agent())
