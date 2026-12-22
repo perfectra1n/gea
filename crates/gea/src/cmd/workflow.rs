@@ -990,7 +990,8 @@ pub(crate) async fn resolve_file(
     let not_found = || {
         Error::new(ErrorKind::ResourceNotFound {
             kind: Resource::Workflow,
-            id: given.to_owned(),
+            // As typed, masked: a display name may be anything, an address included.
+            id: gitea_core::types::masked(given),
             slug: Some(slug.clone()),
             org: None,
             // Discovered locally: there was no server reply to quote.
@@ -1007,8 +1008,9 @@ pub(crate) async fn resolve_file(
         Ok((_, entry)) => Ok((*entry).clone()),
         Err(Miss::None { .. }) => Err(not_found()),
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
-            "{} workflows in {slug} are named {given:?} ({}); pass the file name instead",
+            "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
             hits.len(),
+            gitea_core::types::masked(given),
             hits.iter()
                 .map(|(name, e)| format!("{} ({})", defang_line(name), defang_line(&e.name)))
                 .collect::<Vec<_>>()
@@ -1081,13 +1083,19 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
     }
 }
 
-/// A workflow as typed: its file, its path or its `name:`, never an address. An address would
-/// be matched by its last segment, or named in a not-found with its password in it.
+/// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`. Never a URL,
+/// which would be matched by its last segment; and a file, which ends `.yml` or `.yaml`, has no
+/// `:` in its name or path. A display name may hold anything, and is shown masked.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    if crate::args::refname::is_address(raw) {
+    if gitea_core::types::written_as_url(raw) {
         return Err(crate::args::Refusal::new(format!(
             "{} is an address, not a workflow; name its file (ci.yml), its path or its name:",
             gitea_core::types::masked(raw)
+        )));
+    }
+    if is_workflow_file(raw) && raw.contains(':') {
+        return Err(crate::args::Refusal::new(format!(
+            "{raw:?} is not a workflow file: a workflow's file name and path have no `:`"
         )));
     }
     Ok(raw.to_owned())
@@ -1599,6 +1607,11 @@ mod tests {
         assert_eq!(best_effort("Deploy", Err(err)).unwrap_err().exit_code(), 5);
         let gone = resolve_file(&api, &slug, "gone.yml", None).await;
         assert!(best_effort("gone.yml", gone).unwrap().is_none(), "a file is sent as typed");
+        // A display name that is an address is named masked in the not-found.
+        let err = resolve_file(&api, &slug, "ada:p@ss@forge.test/o/r", None).await.unwrap_err();
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("p@ss"), "{shown}");
     }
 
     /// Bug this prevents: an address given as a workflow matched by its last segment (so
@@ -1606,14 +1619,16 @@ mod tests {
     /// in the not-found that answered it. Every workflow argument refuses an address, masked.
     #[test]
     fn an_address_is_no_workflow_and_its_password_is_not_shown() {
-        for raw in ["ada:s3cret@forge.test/o/r/ci.yml", "ada:p@ss@forge.test/o/r"] {
+        // A file has no `:` in it; a display name may hold anything, and is shown masked.
+        for raw in ["ada:s3cret@forge.test/o/r/ci.yml", "x:y.yaml"] {
             let e = workflow_arg(raw).unwrap_err().to_string();
-            assert!(
-                e.contains("not a workflow") && !e.contains("s3cret") && !e.contains("p@ss"),
-                "{e}"
-            );
+            assert!(e.contains("not a workflow file") && !e.contains("s3cret"), "{e}");
         }
-        assert_eq!(workflow_arg("deploy@prod.yml").unwrap(), "deploy@prod.yml");
+        for ok in
+            ["deploy@prod.yml", ".gitea/workflows/ci.yml", "CI: lint", "ada:p@ss@forge.test/o/r"]
+        {
+            assert_eq!(workflow_arg(ok).unwrap(), ok);
+        }
         let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
         for argv in [
             &["workflow", "view", url][..],

@@ -37,14 +37,7 @@ impl FromStr for RefName {
     type Err = Refusal;
 
     fn from_str(raw: &str) -> Result<Self, Refusal> {
-        // An address is no name, and sent as one it carries whatever password it holds to the
-        // server. Named masked, as every address gea shows is.
-        if is_address(raw) {
-            return Err(Refusal::new(format!(
-                "{} is an address, not a branch or tag name; give the name itself",
-                gitea_core::types::masked(raw)
-            )));
-        }
+        // git's rules alone: they refuse `:`, so no address is a name. A refusal is masked.
         match why_not(raw) {
             None => Ok(Self(raw.to_owned())),
             Some(why) => {
@@ -54,36 +47,40 @@ impl FromStr for RefName {
     }
 }
 
-/// Whether `raw` is an address of any shape gea knows: with a scheme, scheme-relative, or
-/// `USER:PASS@HOST/…`.
-pub fn is_address(raw: &str) -> bool {
-    gitea_core::types::written_as_url(raw) || gitea_core::types::written_with_credentials(raw)
-}
-
 /// A branch for `--base`: a [`RefName`], kept as the text the request sends.
 pub fn branch(raw: &str) -> Result<String, Refusal> {
     raw.parse::<RefName>().map(|name| name.0)
 }
 
-/// A branch for `--head`: a [`RefName`], or `owner:branch` for a fork's, kept as the text the
-/// request sends.
+/// A branch for `--head`: BRANCH, or OWNER:BRANCH or OWNER/REPO:BRANCH for a fork's, kept as
+/// the text the request sends.
 ///
-/// The owner is a user or organization name, as Gitea spells one (ASCII letters, digits, `-`,
-/// `_` and `.`): `git@host:owner/name`, an scp address, has an `@` there and is refused, named
-/// masked, rather than sent with whatever it carries.
+/// Split as Gitea splits it (`parseHead`): at the first `:`, the part before it an owner or an
+/// owner/repo, each a name as Gitea spells one (ASCII letters, digits, `-`, `_` and `.`), and the
+/// branch after it held to git's rules ([`RefName`]). An scp address (`git@host:o/r`) has no
+/// owner there. Only a value written as a URL is refused for being one; any other is taken as
+/// those rules read it and shown masked.
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
-    let Some((owner, name)) = raw.split_once(':') else { return branch(raw) };
-    if is_address(raw) {
-        return branch(raw);
-    }
-    let named = !owner.is_empty()
-        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if !named {
+    if gitea_core::types::written_as_url(raw) {
         return Err(Refusal::new(format!(
-            "{} is not a branch: --head takes BRANCH, or OWNER:BRANCH for a fork's, and {:?} is \
-             no owner",
-            gitea_core::types::masked(raw),
-            gitea_core::types::masked(owner)
+            "{} is an address, not a branch; --head takes BRANCH, OWNER:BRANCH or \
+             OWNER/REPO:BRANCH",
+            gitea_core::types::masked(raw)
+        )));
+    }
+    let Some((owner, name)) = raw.split_once(':') else { return branch(raw) };
+    let name_ok = |n: &str| {
+        !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let owner_ok = match owner.split_once('/') {
+        Some((who, repo)) => name_ok(who) && name_ok(repo),
+        None => name_ok(owner),
+    };
+    if !owner_ok {
+        return Err(Refusal::new(format!(
+            "{raw:?} is not a branch: --head takes BRANCH, OWNER:BRANCH or OWNER/REPO:BRANCH, \
+             and {owner:?} is no owner"
         )));
     }
     name.parse::<RefName>().map(|_| raw.to_owned())
@@ -133,20 +130,40 @@ pub(super) fn not_in_a_ref(c: char) -> bool {
 mod tests {
     use super::*;
 
-    /// Bug this prevents: `USER:PASS@HOST/…` with no scheme taken for a branch (by `--base`,
-    /// or as `--head`'s OWNER:BRANCH) and sent, password and all.
+    /// The exact rules, and only them. `--base` is a ref name as git checks one, and git refuses
+    /// `:`, so a `user:pass@…` value is no branch for that reason. `--head` is BRANCH, or
+    /// OWNER:BRANCH or OWNER/REPO:BRANCH split at the first `:` as Gitea splits it, the branch
+    /// held to the same rules: `ada:s3cret@forge.test/o/r` is the owner `ada` and a branch git
+    /// takes, so it is accepted as written, and only ever shown masked.
     #[test]
-    fn a_credentialed_address_is_no_branch() {
-        for raw in ["ada:s3cret@forge.test/o/r", "ada:p@ss@forge.test/o/r", "u:s3cret@h.io:22/x"] {
-            for refused in [branch(raw), head_branch(raw)] {
-                let e = refused.expect_err(raw).to_string();
-                assert!(!e.contains("s3cret") && !e.contains("p@ss"), "{e}");
-            }
-        }
+    fn ref_names_follow_git_and_head_splits_as_gitea_does() {
+        let e = branch("ada:s3cret@forge.test/o/r").unwrap_err().to_string();
+        assert!(e.contains("not a valid branch or tag name") && !e.contains("s3cret"), "{e}");
         assert_eq!(branch("fix@v2").unwrap(), "fix@v2");
-        assert_eq!(head_branch("ada:fix@v2").unwrap(), "ada:fix@v2");
-        assert_eq!(head_branch("a:b").unwrap(), "a:b");
-        assert_eq!(head_branch("x@y").unwrap(), "x@y");
+        for ok in [
+            "ada:bump-node@v20.x",
+            "ada/widget-fork:feature",
+            "a:b",
+            "x@y",
+            "feature/x",
+            "ada:s3cret@forge.test/o/r",
+        ] {
+            assert_eq!(head_branch(ok).unwrap(), ok);
+        }
+        for bad in [
+            "https://ada:s3cret@forge.test/o/r",
+            "//ada:s3cret@forge.test/o/r",
+            "git@forge.test:o/r.git",
+            "a/b/c:x",
+            "a/:x",
+            ":x",
+            "a:",
+            "a:b:c",
+            "a b:x",
+        ] {
+            let e = head_branch(bad).expect_err(bad).to_string();
+            assert!(!e.contains("s3cret"), "{bad}: {e}");
+        }
     }
 
     #[test]

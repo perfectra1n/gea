@@ -968,7 +968,10 @@ mod tests {
             };
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
             let said = e.to_string();
-            assert!(said.contains("not a branch"), "{argv:?}: {said}");
+            assert!(
+                said.contains("not a branch") || said.contains("not a valid branch"),
+                "{argv:?}: {said}"
+            );
             assert!(!said.contains("s3cret"), "{argv:?}: {said}");
         }
         let ok = |argv: &[&str]| {
@@ -979,7 +982,8 @@ mod tests {
         assert!(ok(&["pr", "create", "--head", "ada:feature/x", "--base", "main"]));
         assert!(ok(&["pr", "create", "--head", "ada-b.c_d:x"]));
         // An scp address and a userinfo are no OWNER:BRANCH, and an owner is a name.
-        for head in ["git@forge.test:o/r.git", "a/b:x", "a b:x", ":x", "é:x"] {
+        assert!(ok(&["pr", "create", "--head", "ada/widget-fork:feature"]));
+        for head in ["git@forge.test:o/r.git", "a/b/c:x", "a b:x", ":x", "é:x"] {
             assert!(!ok(&["pr", "create", "--head", head]), "{head:?} was accepted");
         }
         assert!(ok(&["pr", "edit", "3", "--base", "release/1.2"]));

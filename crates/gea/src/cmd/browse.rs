@@ -211,7 +211,7 @@ impl FromStr for Target {
         }
         // An address is already a page: read as a path in the repository, it would be printed
         // inside another one, password and all. Named masked.
-        if crate::args::refname::is_address(s) {
+        if gitea_core::types::written_as_url(s) {
             return Err(Refusal::new(format!(
                 "{} is an address, not a page of this repository; open it as it is, or name a \
                  number, a commit id or a path",
@@ -235,6 +235,13 @@ impl FromStr for Target {
             return Ok(Self::Commit(sha));
         }
         let (path, line) = split_line(s);
+        // A path in a repository has no `:` but a :LINE on its end.
+        if path.contains(':') {
+            return Err(Refusal::new(format!(
+                "{s:?} is not a number, a commit id or a path: a path has no `:` but a :LINE on \
+                 its end"
+            )));
+        }
         Ok(Self::Path { path: path.to_owned(), line })
     }
 }
@@ -565,10 +572,17 @@ mod tests {
             "ada:p@ss@forge.test/o/r",
         ] {
             let e = url.parse::<Target>().unwrap_err().to_string();
-            assert!(e.contains("not a page"), "{e}");
+            assert!(e.contains("not a page") || e.contains("a path has no `:`"), "{e}");
             assert!(!e.contains("s3cret") && !e.contains("p@ss"), "{e}");
         }
         assert!(matches!("docs/a@b.md".parse::<Target>(), Ok(Target::Path { .. })));
+        // A path has no `:` but a :LINE on the end.
+        assert!(matches!(
+            "src/main.rs:120".parse::<Target>(),
+            Ok(Target::Path { line: Some(120), .. })
+        ));
+        let e = "a:b/c.rs".parse::<Target>().unwrap_err().to_string();
+        assert!(e.contains(":LINE"), "{e}");
     }
 
     #[test]
