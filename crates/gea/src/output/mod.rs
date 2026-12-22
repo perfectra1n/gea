@@ -549,7 +549,9 @@ fn create_file_settled(
     block: impl FnOnce(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<std::fs::File> {
     let mut options = opening();
-    options.write(true).create(true).truncate(true);
+    // Not truncated on open: an existing file is emptied only once its descriptor is settled,
+    // so a failure before then leaves what it held.
+    options.write(true).create(true).truncate(false);
     // Only to know what to remove if the open's last step fails: the open itself decides the
     // rest from its descriptor.
     let existed = std::fs::symlink_metadata(path).is_ok();
@@ -571,6 +573,9 @@ fn create_file_settled(
     };
     let made = (!existed).then(|| path.to_path_buf());
     let (file, _) = settled((file, made), block)?;
+    if file.metadata()?.is_file() {
+        file.set_len(0)?;
+    }
     crate::session::note_opened(path);
     Ok(file)
 }
@@ -1558,10 +1563,14 @@ mod tests {
         let fresh = dir.path().join("fresh");
         assert!(create_file_settled(&fresh, failing).is_err());
         assert!(!fresh.exists());
+        // One that was there keeps what it held: it is emptied only once the open succeeded.
         let had = dir.path().join("had");
-        std::fs::write(&had, "x").unwrap();
+        std::fs::write(&had, "an earlier run's output").unwrap();
         assert!(create_file_settled(&had, failing).is_err());
-        assert!(had.exists());
+        assert_eq!(std::fs::read_to_string(&had).unwrap(), "an earlier run's output");
+        let file = create_file_settled(&had, |_| Ok(())).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&had).unwrap(), "", "emptied once opened");
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
