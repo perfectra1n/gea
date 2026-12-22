@@ -84,7 +84,10 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     }
     // Nor, here alone, `USER:PASS@HOST/OWNER/NAME` read broadly: it is ambiguous with a fork's
     // branch, so it is refused with the OWNER/REPO:BRANCH form, which no address has (a user
-    // name holds no `/`) and which is therefore taken.
+    // name holds no `/`) and which is therefore taken. Gitea's API takes that form for a pull
+    // request's head: `CreatePullRequest` reads `base..head` through `parseCompareInfo`, whose
+    // `parseHead` (routers/common/compare.go) splits `owner/repo:branch`, as of v28.4.0, the
+    // version the client is generated from.
     let owner_repo = raw.split_once(':').is_some_and(|(owner, _)| owner.contains('/'));
     if !owner_repo && gitea_core::types::credentials_before_a_repository(raw) {
         return Err(Refusal::new(format!(
