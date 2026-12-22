@@ -1040,3 +1040,22 @@ fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
     let said = run(&["doctor"]);
     assert!(!said.contains("no credential helper is set"), "{said}");
 }
+
+/// Bug this prevents: `config get` and `config unset` naming a host over https moving its
+/// entry, saved over http, to https: only `config set` writes a setting and may move it.
+#[test]
+fn reading_or_removing_a_setting_never_moves_a_host_to_https() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "t")]);
+    let https = format!("https://{name}");
+    for args in [
+        &["config", "get", "ssh_host", "--host", https.as_str()][..],
+        &["config", "unset", "ssh_host", "--host", https.as_str()],
+    ] {
+        let _ = cmd(dir.path()).args(args).output().expect("runs");
+        let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+        assert!(saved.contains(&format!("url = \"{base}\"")), "{args:?}: {saved}");
+    }
+}

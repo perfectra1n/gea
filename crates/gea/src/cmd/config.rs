@@ -247,14 +247,17 @@ impl Loaded {
 
     /// The configured host an instance setting `key` belongs to, with the saved hosts:
     /// `--host` is required, and must name a host `hosts.toml` has.
-    fn instance(&mut self, key: InstanceKey) -> Result<(&mut Hosts, HostKey)> {
+    ///
+    /// Only a write (`upgrade`) moves a host saved over http to https when `--host` names it
+    /// over https: reading or removing a setting changes nothing else.
+    fn instance(&mut self, key: InstanceKey, upgrade: bool) -> Result<(&mut Hosts, HostKey)> {
         match &mut self.host {
             Some((hosts, section)) => {
                 // A saved host's section is under its saved name; anything else is refused,
                 // listing the saved hosts.
                 let host = hosts.lookup(section.as_str())?;
                 if let Some(typed) = self.typed.as_deref().filter(|t| {
-                    t.trim().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                    upgrade && t.trim().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
                 }) {
                     // The entry `section` names, which this moves to https if it was http.
                     hosts.add_host(typed)?;
@@ -284,7 +287,7 @@ fn get(globals: &GlobalOpts, args: &GetArgs) -> Result<()> {
     let found = match args.key {
         Key::Pref(k) => pref_value(&loaded.config, loaded.section().map(HostKey::as_str), k),
         Key::Instance(k) => {
-            let (hosts, host) = loaded.instance(k)?;
+            let (hosts, host) = loaded.instance(k, false)?;
             instance_value(hosts, &host, k)
         }
     };
@@ -389,7 +392,7 @@ fn set(globals: &GlobalOpts, args: &SetArgs) -> Result<()> {
             }
         }
         Key::Instance(k) => {
-            let (hosts, host) = loaded.instance(k)?;
+            let (hosts, host) = loaded.instance(k, true)?;
             // Files the user names resolve against the shell's directory, not `--cwd`.
             let cwd = std::env::current_dir()?;
             let cleared = hosts.instance_set(&host, k, &args.value, &cwd)?;
@@ -429,7 +432,7 @@ fn unset(globals: &GlobalOpts, args: &UnsetArgs) -> Result<()> {
             if removed { vec![k.as_str()] } else { Vec::new() }
         }
         Key::Instance(k) => {
-            let (hosts, host) = loaded.instance(k)?;
+            let (hosts, host) = loaded.instance(k, false)?;
             let removed = hosts.instance_unset(&host, k)?;
             hosts.save_if_dirty()?;
             removed.iter().map(|k| k.as_str()).collect()
