@@ -248,16 +248,14 @@ const READ: &[&str] = &[
 const PROXIES: &[&str] =
     &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 
-/// The variables that are set (names only; a proxy's address without its credentials), and the
+/// The variables that are set (names only; a proxy's address masked), and the
 /// combinations that will not do what they look like.
 pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
     let mut set: Vec<String> = READ.iter().filter_map(|k| env.lookup(k)).map(|v| v.name).collect();
     set.dedup();
     let proxies: Vec<String> = PROXIES
         .iter()
-        .filter_map(|k| {
-            env.get(k).map(|v| format!("{k}={}", gitea_core::http::redact::without_credentials(&v)))
-        })
+        .filter_map(|k| env.get(k).map(|v| format!("{k}={}", gitea_core::http::redact::typed(&v))))
         .collect();
     let mut detail = match set.as_slice() {
         [] => "none of the variables gea reads are set".to_owned(),
@@ -282,7 +280,8 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
         let saved = hosts.is_some_and(|h| matches!(h.resolve(&found.value), Ok(Some(_))));
         let token = gitea_core::config::secrets::TOKEN_VARS.iter().any(|v| env.get(v).is_some());
         if !saved && !token {
-            let fix = render::command_with("auth login", &[], Some(&found.value), None);
+            let host = gitea_core::http::redact::typed(&found.value);
+            let fix = render::command_with("auth login", &[], Some(&host), None);
             problems.push((
                 format!(
                     "${} names a host hosts.toml does not save, and no token is set",

@@ -1074,6 +1074,41 @@ fn auth_status_resolves_its_host_as_every_command_does() {
     assert!(stderr.contains("$GITEA_TOKEN is for https://ci.example"), "{stderr}");
 }
 
+/// Bug this prevents: a host or URL someone typed echoed in a hint or a warning with a secret in
+/// its query in clear, because the echo used the pasteable printer, which leaves out only exact
+/// credential names. Everything that quotes a typed host back masks it the broad way.
+#[test]
+fn a_typed_host_is_echoed_masked() {
+    let secret = "Qz8hostSecret";
+    let typed = format!("https://h.example/?new_password={secret}");
+    let dir = tmp();
+    let runs: Vec<Vec<(&str, String)>> = vec![
+        vec![],
+        vec![
+            ("GITEA_ACTIONS", "true".into()),
+            ("GITEA_SERVER_URL", typed.clone()),
+            ("GITEA_TOKEN", "t".into()),
+        ],
+    ];
+    for env in &runs {
+        let mut c = cmd(dir.path());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.args(["api", "user", "--host", &typed]).output().expect("runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains(secret), "{env:?}: {said}");
+    }
+    let out = cmd(dir.path()).env("GEA_HOST", &typed).args(["doctor"]).output().expect("runs");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!said.contains(secret), "doctor: {said}");
+}
+
 /// Bug this prevents: an endpoint written as a URL with backslashes (`https:\\u:pw@h\x`) passing
 /// the "is a URL" check, which looked for `//`, and its credentials printed. The path is read with
 /// `\` as `/` before that check, as a URL parser reads it.

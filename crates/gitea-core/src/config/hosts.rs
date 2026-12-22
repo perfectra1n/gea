@@ -1419,7 +1419,8 @@ impl Hosts {
     /// Refused as not configured, naming the host without any credentials typed into it: the
     /// message and its `auth login --host` remedy are printed, and pasted.
     fn unknown_host(&self, given: &str) -> Error {
-        let given = crate::http::redact::without_credentials(given);
+        // Masked the broad way: this is an echo of what was typed, not an address to paste.
+        let given = crate::http::redact::typed(given);
         Error::new(ErrorKind::UnknownHost { given, known: self.known() })
     }
 }

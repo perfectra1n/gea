@@ -718,7 +718,7 @@ impl<'a> EnvStore<'a> {
         }
         held(format!(
             "${found} is for {} (${by} names it), so gea did not send it to {host}",
-            crate::http::redact::without_credentials(&url)
+            crate::http::redact::typed(&url)
         ))
     }
 
