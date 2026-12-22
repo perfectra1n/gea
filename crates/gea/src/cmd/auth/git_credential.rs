@@ -311,7 +311,22 @@ fn lookup(
     });
     let selected = globals.login_for(env, &setup.hosts, &key);
     let wanted = match (named.as_deref(), selected.as_deref()) {
-        (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => return None,
+        // Said in either mode: a conflict the user set up, which git, asking for a password next,
+        // would leave unexplained.
+        (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => {
+            let by = if globals.login.is_some() { "--login" } else { "GEA_USER" };
+            say(
+                format!(
+                    "git asks for {}'s credential on {key}, but {} selects {}; gea answers nothing \
+                     rather than push as another user",
+                    crate::output::table::defang_line(git),
+                    by,
+                    crate::output::table::defang_line(flag),
+                ),
+                Remedy::None,
+            );
+            return None;
+        }
         (git, flag) => git.or(flag),
     };
     let login = match setup.hosts.resolve_login(&key, wanted) {

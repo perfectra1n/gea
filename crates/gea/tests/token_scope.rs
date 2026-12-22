@@ -1800,3 +1800,24 @@ fn gea_user_on_a_host_with_no_saved_login_uses_the_jobs_token() {
         .expect("runs");
     assert!(String::from_utf8_lossy(&out.stdout).contains("password=job-token\n"));
 }
+
+/// Bug this prevents: git asking for one user's credential while `--login` or `GEA_USER` selects
+/// another answered with nothing and no word why, so git asked for a password with no hint of
+/// the conflict. It is said, where git shows a helper's stderr.
+#[test]
+fn the_credential_helper_says_when_git_names_another_user_than_the_one_selected() {
+    let dir = tmp();
+    let entry = "[[hosts]]\nname = \"127.0.0.1:9\"\nurl = \"http://127.0.0.1:9\"\n\
+                 active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
+                 [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
+    write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
+    let out = cmd(dir.path())
+        .env("GEA_USER", "me")
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=bob\n\n")
+        .output()
+        .expect("runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("bob") && why.contains("me"), "{why}");
+}
