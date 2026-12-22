@@ -403,7 +403,11 @@ async fn dispatch(
     // on the ref it will run on, not as the default branch has it.
     let git_ref = match &args.git_ref {
         Some(r) => r.clone(),
-        None => support::resolve::current_or_default_branch(rt.git(), api, &slug).await?,
+        // The checkout's branch says something only about the checkout's repository.
+        None if crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), here)? => {
+            support::resolve::current_or_default_branch(rt.git(), api, &slug).await?
+        }
+        None => support::resolve::default_branch(api, &slug).await?,
     };
 
     // The file name, not a path and not an id: that is what the endpoint takes.

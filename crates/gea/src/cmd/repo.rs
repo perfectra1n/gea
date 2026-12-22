@@ -244,11 +244,10 @@ pub(crate) fn remote_in(
     // A one-host key set: we only care whether the *path* names this repository, and which host
     // the command is about was already settled by resolution.
     let keys = [host];
-    let wanted = slug.to_string();
     let names_it = |url: &str| {
         matches!(
             remote_url::resolve(url, &keys),
-            remote_url::Resolution::Matched { slug: found, .. } if found.to_string() == wanted
+            remote_url::Resolution::Matched { slug: found, .. } if found.same_repo(slug)
         )
     };
     let matching: Vec<String> = git
@@ -267,6 +266,36 @@ pub(crate) fn remote_in(
     Ok(matching.into_iter().next())
 }
 
+/// Whether the checkout `git` is in is one of `repo`, so that its branches and commits are that
+/// repository's: it was resolved from the remotes (by scoring, or `set-default`'s `base`), or
+/// some remote points at it, as `upstream` does in the checkout of a fork.
+///
+/// A repository saved with `gea repo set-default owner/name` for a remote whose URL names a
+/// host gea does not know (an SSH alias) is the remote's when their `owner/name` agree: that is
+/// what `set-default` writes when it cannot read the URL.
+pub(crate) fn is_checkout_of(
+    git: &dyn GitCtx,
+    host: gitea_core::context::remote_url::RemoteTarget<'_>,
+    repo: &gitea_core::context::RepoContext,
+) -> Result<bool> {
+    use gitea_core::context::{RESOLVED_BASE, RepoSource, remote_url};
+    let resolved_here = match &repo.source {
+        RepoSource::Remote { .. } => true,
+        RepoSource::GitConfig { value, .. } => value == RESOLVED_BASE,
+        RepoSource::Flag | RepoSource::Env { .. } | RepoSource::Url => false,
+    };
+    if resolved_here || remote_in(git, host, &repo.slug)?.is_some() {
+        return Ok(true);
+    }
+    let RepoSource::GitConfig { remote: pinned, .. } = &repo.source else { return Ok(false) };
+    let remotes = git.remotes()?;
+    let urls = remotes.iter().filter(|r| r.name == *pinned).flat_map(|r| r.urls());
+    Ok(urls.filter_map(remote_url::parse).any(|url| {
+        url.is_ssh_like()
+            && url.path.parse::<RepoSlug>().is_ok_and(|there| there.same_repo(&repo.slug))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +308,62 @@ mod tests {
         key: &gitea_core::config::HostKey,
     ) -> gitea_core::context::remote_url::RemoteTarget<'_> {
         gitea_core::context::remote_url::RemoteTarget { key, ssh_host: None }
+    }
+
+    /// Bug this prevents: `gea repo set-default p/q` in a checkout of o/r making the branch and
+    /// the commits here p/q's, and `-R x/y` making them x/y's.
+    #[test]
+    fn a_checkout_is_of_what_its_remotes_name_not_of_what_was_saved_for_them() {
+        use gitea_core::context::{FakeGit, RepoContext, RepoSource};
+        let pinned = |value: &str| RepoSource::GitConfig {
+            remote: "origin".to_owned(),
+            value: value.to_owned(),
+        };
+        let remote = || RepoSource::Remote { remote: "origin".to_owned(), score: 1 };
+        for (url, source, expected) in [
+            ("https://git.example.com/o/r.git", pinned("base"), true),
+            ("https://git.example.com/o/r.git", remote(), true),
+            ("https://git.example.com/O/R.git", RepoSource::Flag, true),
+            ("https://git.example.com/me/r.git", RepoSource::Flag, false),
+            ("https://git.example.com/me/r.git", pinned("o/r"), false),
+            ("https://git.example.com/o/r.git", pinned("o/r"), true),
+            // An SSH alias, which `set-default` cannot read, so it saves the name.
+            ("git@work-forge:o/r.git", pinned("o/r"), true),
+            ("git@work-forge:me/r.git", pinned("o/r"), false),
+            ("https://github.com/o/r.git", pinned("o/r"), false),
+            ("git@github.com:o/r.git", RepoSource::Flag, false),
+        ] {
+            let git = FakeGit::repo().with_branch("feat").with_remote("origin", url);
+            let repo = RepoContext {
+                host: host(),
+                login: None,
+                slug: RepoSlug::new("o", "r"),
+                source: source.clone(),
+            };
+            let got = is_checkout_of(&git, target(&host()), &repo).unwrap();
+            assert_eq!(got, expected, "{url} {source:?}");
+        }
+    }
+
+    /// Bug this prevents: `gea pr merge -R x/y` in a checkout of o/r on `feature` merging x/y's
+    /// pull request for its own `feature`; `pr view`, `pr create` and `ci` took the branch the
+    /// same way.
+    #[test]
+    fn a_branch_checked_out_elsewhere_selects_nothing_in_the_repository_named() {
+        use crate::cmd::support::testing;
+        for argv in [
+            &["pr", "merge", "-R", "x/y"][..],
+            &["pr", "view", "-R", "x/y"],
+            &["pr", "create", "-R", "x/y", "--title", "t", "--body", "b"],
+            &["ci", "-R", "x/y"],
+            &["api", "repos/{owner}/{repo}/branches/{branch}", "-R", "x/y"],
+        ] {
+            let fake = std::sync::Arc::new(testing::transport());
+            let e = testing::run_argv(argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("not a checkout of x/y"), "{argv:?}: {e}");
+            assert!(testing::requests(&fake).is_empty(), "{argv:?}");
+        }
     }
 
     /// Bug this prevents (gea#2, fjo#30): two remotes on the same URL, and the alphabetically

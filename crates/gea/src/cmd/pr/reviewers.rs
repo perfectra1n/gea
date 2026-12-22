@@ -167,8 +167,10 @@ mod tests {
     }
 
     fn create(fake: &Arc<gitea_core::http::FakeTransport>, extra: &[&str]) -> Result<()> {
-        let mut argv =
-            vec!["pr", "create", "-R", "acme/r", "--title", "t", "-b", "b", "-B", "main"];
+        let mut argv = vec![
+            "pr", "create", "-R", "acme/r", "--title", "t", "-b", "b", "-B", "main", "-H",
+            "feature",
+        ];
         argv.extend_from_slice(extra);
         testing::run_argv(&argv, fake.clone(), testing::checkout)
     }
@@ -289,7 +291,19 @@ mod tests {
     #[test]
     fn a_bad_team_is_refused_before_the_editor_opens() {
         let fake = org_repo();
-        let argv = ["pr", "create", "-R", "acme/r", "-e", "-B", "main", "-r", "other/core"];
+        let argv = [
+            "pr",
+            "create",
+            "-R",
+            "acme/r",
+            "-e",
+            "-B",
+            "main",
+            "-H",
+            "feature",
+            "-r",
+            "other/core",
+        ];
         let err = testing::run_argv(&argv, fake.clone(), testing::checkout).expect_err("refused");
         assert!(err.to_string().contains("review pull requests in acme/r"), "{err}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/acme/r/pulls").is_empty());

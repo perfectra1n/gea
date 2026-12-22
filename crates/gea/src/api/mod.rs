@@ -543,10 +543,15 @@ fn substitute(endpoint: &str, rt: &Runtime, globals: &GlobalOpts) -> Result<Stri
         let value = match name {
             "owner" => rt.repo(globals)?.slug.owner.clone(),
             "repo" => rt.repo(globals)?.slug.name.clone(),
-            "branch" => support::resolve::current_branch(
-                rt.git(),
-                "the branch in the path instead of {branch}",
-            )?,
+            "branch" => {
+                let instead = "the branch in the path instead of {branch}";
+                // A path that spells its repository out does not ask which one this is.
+                if endpoint.contains("{owner}") || endpoint.contains("{repo}") {
+                    support::resolve::current_branch_of(rt, rt.repo(globals)?, instead)?
+                } else {
+                    support::resolve::current_branch(rt.git(), instead)?
+                }
+            }
             other => {
                 return Err(usage(format!(
                     "{{{other}}} is not a placeholder gea substitutes; \

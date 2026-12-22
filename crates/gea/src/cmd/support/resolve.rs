@@ -635,6 +635,36 @@ pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
     })
 }
 
+/// The branch checked out in `rt`'s checkout, for a command about `repo`: refused when this is
+/// not a checkout of `repo`, whose branch of the same name is another one. `instead` is as for
+/// [`current_branch`].
+pub fn current_branch_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+    instead: &str,
+) -> Result<String> {
+    let branch = current_branch(rt.git(), instead)?;
+    in_checkout_of(rt, repo, instead)?;
+    Ok(branch)
+}
+
+/// Refuses to go by what is checked out in `rt`'s checkout when it is not one of `repo`:
+/// `-R x/y` inside a checkout of `o/r` on `feat` means x/y, whose `feat` is another branch.
+pub fn in_checkout_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+    instead: &str,
+) -> Result<()> {
+    if crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), repo)? {
+        return Ok(());
+    }
+    Err(usage(format!(
+        "this is not a checkout of {}, so what is checked out here does not say what to act on \
+         there; pass {instead}",
+        repo.slug
+    )))
+}
+
 /// Whether `slug` has `branch`: asked of the server, which alone knows whether a local branch
 /// was pushed there (and not deleted since).
 ///
