@@ -339,8 +339,12 @@ impl Host {
         }
     }
 
+    /// Delete attachment `id` here. An attachment's id is never reused, so a retry that finds it
+    /// gone, after the first attempt's answer was lost, is the delete done
+    /// ([`gitea_core::http::Client::deleting`]), not a failure.
     pub async fn delete(self, api: &Api, slug: &RepoSlug, id: AttachmentId) -> Result<()> {
         let (o, r) = (&slug.owner, &slug.name);
+        let api = Api::new(api.client().deleting());
         match self {
             Self::Issue(n) => api.issue().delete_issue_attachment(o, r, n.get(), id.get()).await,
             Self::Comment { comment, .. } => {
@@ -752,6 +756,34 @@ mod tests {
     use crate::cmd::support::testing as t;
 
     const ISSUE: &str = "/api/v1/repos/o/r/issues/4/assets";
+
+    /// Bug this prevents: a delete whose answer was lost to a `502`, retried, and reported as a
+    /// failure because the retry found the attachment already gone.
+    #[tokio::test]
+    async fn a_retried_delete_that_finds_it_gone_is_done() {
+        use gitea_core::http::{Auth, Client, RetryPolicy};
+        let path = format!("{ISSUE}/3");
+        let gone = r#"{"errors":null,"message":"The target couldn't be found.","url":"x"}"#;
+        let fake = Arc::new(FakeTransport::new().on_sequence(
+            t::method("DELETE"),
+            &path,
+            vec![Canned::new(502), Canned::json(404, gone)],
+        ));
+        let client = Client::builder(t::BASE, Auth::token("t"))
+            .transport(fake.clone())
+            .retry(RetryPolicy {
+                base: std::time::Duration::ZERO,
+                jitter: 0.0,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .unwrap();
+        let api = gitea_client::Api::new(client);
+        let slug = gitea_core::types::RepoSlug::new("o", "r");
+        let host = super::Host::Issue(gitea_core::types::ids::IssueIndex::new(4));
+        host.delete(&api, &slug, gitea_core::types::ids::AttachmentId::new(3)).await.unwrap();
+        assert_eq!(t::calls(&fake, "DELETE", &path).len(), 2);
+    }
     const COMMENT: &str = "/api/v1/repos/o/r/issues/comments/55/assets";
 
     /// Issue 4 with `a.txt` (3) and two `dup.txt` (5, 6); comment 55 on issue 4 with `c.txt`

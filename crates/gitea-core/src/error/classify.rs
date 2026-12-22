@@ -631,7 +631,7 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
 ///   `request owner `…` does not exist`.
 /// - No body: a block check's "not blocked" (`GET /user/blocks/{name}`,
 ///   `GET /orgs/{org}/blocks/{name}`), and any answer to `HEAD`, which has no body.
-fn is_giteas_own_404(method: &str, body: &[u8], path: &str) -> bool {
+pub(crate) fn is_giteas_own_404(method: &str, body: &[u8], path: &str) -> bool {
     let body = body.trim_ascii();
     if body.is_empty() {
         if method.eq_ignore_ascii_case("HEAD") {

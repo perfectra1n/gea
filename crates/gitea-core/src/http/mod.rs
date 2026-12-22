@@ -445,6 +445,9 @@ struct Inner {
     /// Whether the clocks' being close to the edge of what Gitea takes of a signature was said:
     /// once per client.
     clock_warned: AtomicBool,
+    /// Whether a `DELETE` whose retry Gitea answered with its own `404` is done: see
+    /// [`Client::deleting`].
+    gone_is_deleted: bool,
 }
 
 /// What [`Client::dispatch_as`] hands back: the last response, and where it came from when
@@ -853,6 +856,22 @@ impl Client {
     /// after an answer that was lost. Send such a request through this client, and settle a lost
     /// answer by reading back.
     pub fn once(&self) -> Client {
+        self.derived(RetryPolicy::none(), self.inner.gone_is_deleted)
+    }
+
+    /// The same client, for a `DELETE` of one thing by an id that is never reused (an
+    /// attachment's): a `404` that Gitea itself answered to a *retry* — the first attempt's
+    /// answer lost to a `5xx` or a dropped connection — is the thing already deleted, by that
+    /// first attempt, and the request succeeds. Without it the command reports a failure for a
+    /// delete that was done. A `404` to the first attempt is still the error it is, and so is
+    /// one that does not read as Gitea's JSON (a proxy's page).
+    pub fn deleting(&self) -> Client {
+        self.derived(self.inner.retry, true)
+    }
+
+    /// This client with its own retry policy and [`Client::deleting`] switch; everything else
+    /// is shared or copied.
+    fn derived(&self, retry: RetryPolicy, gone_is_deleted: bool) -> Client {
         Client {
             inner: Arc::new(Inner {
                 api_base: self.inner.api_base.clone(),
@@ -862,7 +881,7 @@ impl Client {
                 login: self.inner.login.clone(),
                 creds: self.inner.creds.clone(),
                 transport: Arc::clone(&self.inner.transport),
-                retry: RetryPolicy::none(),
+                retry,
                 token_source: self.inner.token_source.clone(),
                 probe_404: self.inner.probe_404,
                 connection: self.inner.connection.clone(),
@@ -873,6 +892,7 @@ impl Client {
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(self.inner.upgrade_warned.load(Ordering::Relaxed)),
                 clock_warned: AtomicBool::new(self.inner.clock_warned.load(Ordering::Relaxed)),
+                gone_is_deleted,
             }),
         }
     }
@@ -914,6 +934,7 @@ impl Client {
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(false),
                 clock_warned: AtomicBool::new(false),
+                gone_is_deleted: false,
             }),
         }
     }
@@ -1212,6 +1233,9 @@ impl Client {
         // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
         // time, retries included, from here.
         let started = tokio::time::Instant::now();
+        // Whether an earlier attempt's answer was lost (a `5xx`, a transport failure), so it may
+        // have been carried out: not a `429`, which provably was not.
+        let mut lost = false;
         loop {
             let http = self.prepare_off_thread(req, url, started).await?;
             let replayable = http.body.is_replayable();
@@ -1233,6 +1257,10 @@ impl Client {
                     // A write the server confirmed is not sent again, whatever the read of its
                     // result answered.
                     if resp.course.confirmed.is_some() {
+                        return Ok((resp, signed_at));
+                    }
+                    let mut resp = resp;
+                    if lost && self.already_deleted(&method, &mut resp).await {
                         return Ok((resp, signed_at));
                     }
                     let status = resp.status.as_u16();
@@ -1257,6 +1285,7 @@ impl Client {
                                 None => self.inner.host.clone(),
                             };
                             self.wait(&host, attempt, after, reason).await;
+                            lost |= !matches!(reason, retry::RetryReason::RateLimited);
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
@@ -1279,6 +1308,7 @@ impl Client {
                             let host =
                                 e.ctx.host.clone().unwrap_or_else(|| self.inner.host.clone());
                             self.wait(&host, attempt, after, reason).await;
+                            lost = true;
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
@@ -1417,6 +1447,31 @@ impl Client {
             sink(&Error::new(ErrorKind::Warning { problem, fix }));
         }
         Ok(())
+    }
+
+    /// Under [`Client::deleting`], whether `resp`, the answer to a retried `DELETE` whose earlier
+    /// answer was lost, is Gitea's own `404`: the thing deleted by that earlier attempt. If so,
+    /// `resp` becomes the `204` the earlier attempt would have answered. A `404` from a host a
+    /// redirect led to, or one that is not Gitea's JSON (a proxy's page), is left as it is.
+    async fn already_deleted(&self, method: &Method, resp: &mut Response) -> bool {
+        if !self.inner.gone_is_deleted
+            || *method != Method::DELETE
+            || resp.status != http::StatusCode::NOT_FOUND
+            || resp.course.bare_hop.is_some()
+            || !resp.content_type().is_some_and(|t| t.starts_with("application/json"))
+        {
+            return false;
+        }
+        let body = std::mem::replace(&mut resp.body, transport::empty_stream());
+        let bytes = collect(body).await.unwrap_or_default();
+        // Gitea's own 404, by what only Gitea puts in one: a gateway's JSON 404 is not.
+        let gitea = crate::error::classify::is_giteas_own_404("DELETE", &bytes, "");
+        if gitea {
+            resp.status = http::StatusCode::NO_CONTENT;
+        } else {
+            resp.body = transport::once_stream(bytes);
+        }
+        gitea
     }
 
     /// `e`, a transport failure of `req`, with what the client knows of it. A failure the
@@ -2064,6 +2119,7 @@ impl ClientBuilder {
                 on_warning: self.on_warning,
                 upgrade_warned: AtomicBool::new(false),
                 clock_warned: AtomicBool::new(false),
+                gone_is_deleted: false,
             }),
         })
     }
@@ -2905,6 +2961,52 @@ mod tests {
         let e = c.once().empty(Request::delete("/repos/o/r/milestones/7")).await.unwrap_err();
         assert!(matches!(*e.kind, ErrorKind::ServerError { .. }), "{e:?}");
         assert_eq!(t.call_count(), 1);
+    }
+
+    /// A client over `t` that retries with no wait between tries.
+    fn retrying(t: Arc<FakeTransport>) -> Client {
+        Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t)
+            .retry(RetryPolicy { base: Duration::ZERO, jitter: 0.0, ..RetryPolicy::default() })
+            .build()
+            .unwrap()
+    }
+
+    const GONE: &str = r#"{"message":"The target couldn't be found.","url":"https://git.example.org/api/swagger"}"#;
+
+    /// Bug this prevents: an attachment delete whose answer was lost to a `502`, retried, and
+    /// reported as a failure because the retry found it already deleted.
+    #[tokio::test]
+    async fn a_retried_delete_that_finds_it_gone_is_done_under_deleting() {
+        let path = "/api/v1/repos/o/r/issues/1/assets/9";
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::DELETE,
+            path,
+            vec![Canned::new(502), Canned::json(404, GONE)],
+        ));
+        let c = retrying(t.clone());
+        c.deleting().empty(Request::delete("/repos/o/r/issues/1/assets/9")).await.unwrap();
+        assert_eq!(t.call_count(), 2);
+    }
+
+    /// The `404` is the error it is: to a first attempt, without [`Client::deleting`], after a
+    /// `429` (which provably did nothing), and when it is not Gitea's JSON.
+    #[tokio::test]
+    async fn a_404_stays_an_error_unless_it_answers_a_retry_after_a_lost_answer() {
+        let path = "/api/v1/repos/o/r/issues/1/assets/9";
+        let cases: [(Vec<Canned>, bool); 4] = [
+            (vec![Canned::json(404, GONE)], true),
+            (vec![Canned::new(502), Canned::json(404, GONE)], false),
+            (vec![Canned::new(429), Canned::json(404, GONE)], true),
+            (vec![Canned::new(502), Canned::html(404, "<h1>Not Found</h1>")], true),
+        ];
+        for (replies, deleting) in cases {
+            let t = Arc::new(FakeTransport::new().on_sequence(Method::DELETE, path, replies));
+            let c = retrying(t);
+            let c = if deleting { c.deleting() } else { c };
+            let e = c.empty(Request::delete("/repos/o/r/issues/1/assets/9")).await.unwrap_err();
+            assert!(e.not_found().is_some(), "{e:?}");
+        }
     }
 
     fn signed() -> Auth {
