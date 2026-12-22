@@ -81,6 +81,9 @@ Options:
   -e, --editor
           Open the editor; the whole buffer is the body
 
+      --yes
+          Skip the confirmation
+
   -h, --help
           Print help (see a summary with '-h')
 

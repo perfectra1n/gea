@@ -16,7 +16,8 @@
 //! (`SubmitReview`, 28.4). A draft started in the browser or with `--pending` would go out
 //! unfinished, so a verdict is refused while one exists, naming it and `gea pr review submit`.
 //! A `--pending` review is added to the draft, keeping its body unless a new one is given: Gitea
-//! replaces the body with the one sent.
+//! replaces the body with the one sent. The draft keeps its commit too, and new comments on a head
+//! that has moved since are confirmed first (`--yes`); a `--pending` that adds nothing is refused.
 //!
 //! # Inline comments
 //!
@@ -54,7 +55,7 @@ use gitea_model::{CreatePullReviewComment, CreatePullReviewOptions, PullReview, 
 
 use super::super::{common, threads};
 use super::{Verdict, comments_file, diff_review, needs_body};
-use crate::args::{PrSelector, Refusal};
+use crate::args::{PrSelector, Refusal, YesArg};
 use crate::cmd::support::interact::{self, Needed};
 use crate::cmd::support::value_file::{self, FileArg, Shape};
 use crate::cmd::support::{self, BodyOpts, Emit, Ext, Interact, resolve, usage};
@@ -103,6 +104,9 @@ pub struct Args {
 
     #[command(flatten)]
     pub body: BodyOpts,
+
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 /// Which version of the file a comment is on.
@@ -263,10 +267,13 @@ async fn send(
     // With no commit named, the head read before any editor opened: Gitea files a review sent
     // without one against the head as it is on arrival, so a push while the review was being
     // written would have it approve code nobody saw. Pinned, Gitea marks it stale instead.
-    let commit_id = match (&args.commit, pinned) {
-        (Some(short), _) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
-        (None, Some(pinned)) => Some(pinned),
-        (None, None) => base_head(api, found).await?,
+    let named = match &args.commit {
+        Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
+        None => None,
+    };
+    let head = match pinned {
+        Some(pinned) => Some(pinned),
+        None => base_head(api, found).await?,
     };
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
@@ -284,6 +291,23 @@ async fn send(
             )));
         }
     }
+
+    // Added to a draft, the draft keeps its commit: Gitea moves the whole draft to the commit
+    // sent, which would hide from `submit` that it was written on an older head.
+    if let Some(draft) = &draft {
+        if comments.is_empty() && body == draft.body {
+            return Err(usage(format!(
+                "nothing to add to pending review {} on #{}: no inline comment, and the body is \
+                 the draft's own; nothing was sent",
+                draft.id, found.pr.number
+            )));
+        }
+        if !comments.is_empty() && named.is_none() {
+            confirm_moved_draft(draft, head.as_deref().unwrap_or_default(), found, args.yes)?;
+        }
+    }
+    let kept = draft.as_ref().map(|d| d.commit_id.clone()).filter(|c| !c.is_empty());
+    let commit_id = named.or(kept).or(head);
 
     let options = CreatePullReviewOptions {
         body: Some(body),
@@ -316,6 +340,33 @@ pub(crate) async fn base_head(api: &Api, found: &common::Found) -> Result<Option
     let pulled = crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await?;
     let branch = || found.pr.head.as_ref().map(|h| h.sha.clone());
     Ok(pulled.or_else(branch).filter(|sha| !sha.is_empty()))
+}
+
+/// Confirm new inline comments on a draft written on another commit than `head`: Gitea places
+/// them on `head`'s lines (28.4's `createCodeComment` diffs against the pull ref), while the
+/// draft, and so `submit`'s check, stays on the commit it was written on.
+fn confirm_moved_draft(
+    draft: &PullReview,
+    head: &str,
+    found: &common::Found,
+    yes: YesArg,
+) -> Result<()> {
+    let was = draft.commit_id.as_str();
+    if was.is_empty() || head.is_empty() || was == head {
+        return Ok(());
+    }
+    let short = |sha: &str| sha.chars().take(7).collect::<String>();
+    let question = format!(
+        "Pending review {} was written on {}, but #{}'s head is now {}: the new comments are \
+         placed on {}'s lines, and the draft stays on {}. Add them anyway?",
+        draft.id,
+        short(was),
+        found.pr.number,
+        short(head),
+        short(head),
+        short(was)
+    );
+    interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
 
 /// What a pending review sent as `id` says: started, or added to the draft that was there.
@@ -860,21 +911,62 @@ mod tests {
 
         let fake = fake_with(mine);
         testing::run_argv(
-            &["pr", "review", "42", "-R", "o/r", "--pending", "--no-input"],
-            fake.clone(),
-            testing::checkout,
-        )
-        .unwrap();
-        assert_eq!(sent(&fake)["body"], "half-written", "the draft has words already");
-
-        let fake = fake_with(mine);
-        testing::run_argv(
             &["pr", "review", "42", "-R", "o/r", "--pending", "-b", "rewritten"],
             fake.clone(),
             testing::checkout,
         )
         .unwrap();
         assert_eq!(sent(&fake)["body"], "rewritten");
+    }
+
+    /// Bug this prevents: adding to a draft sent the head as `commit_id`, and Gitea moves the
+    /// whole draft to the commit sent, so `submit`'s check of a draft against an older head was
+    /// defeated by any later `--pending`. The draft keeps its own commit; new comments on a head
+    /// that moved since (Gitea places them on its lines) are confirmed first.
+    #[test]
+    fn adding_to_a_draft_keeps_its_commit_and_confirms_comments_on_a_moved_head() {
+        let old =
+            r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"0ld","user":{"login":"me"}}]"#;
+        let line = ["pr", "review", "42", "-R", "o/r", "--pending", "--line", "README.md:1=x"];
+        let fake = fake_with(old);
+        let mut argv = line.to_vec();
+        argv.push("--no-input");
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = e.to_string();
+        assert!(said.contains("0ld") && said.contains("abc") && said.contains("--yes"), "{said}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+
+        argv.push("--yes");
+        let fake = fake_with(old);
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "0ld");
+
+        // A new body alone places nothing on a line: no question, and the commit is kept.
+        let fake = fake_with(old);
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "--pending", "-b", "new", "--no-input"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "0ld");
+    }
+
+    /// Bug this prevents: a `--pending` with no comment and no new body sent the draft back as it
+    /// was, a write that did nothing but move its commit. Refused as having nothing to add.
+    #[test]
+    fn a_pending_review_that_adds_nothing_to_the_draft_is_refused() {
+        let mine = r#"[{"id":7,"state":"PENDING","body":"half-written","comments_count":2,"user":{"login":"me"}}]"#;
+        for extra in [&[][..], &["-b", "half-written"][..]] {
+            let fake = fake_with(mine);
+            let mut argv = vec!["pr", "review", "42", "-R", "o/r", "--pending", "--no-input"];
+            argv.extend_from_slice(extra);
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{extra:?}: {e}");
+            assert!(e.to_string().contains("nothing to add"), "{e}");
+            assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        }
     }
 
     /// The note says the review was added to the draft, not started, when there was one.
