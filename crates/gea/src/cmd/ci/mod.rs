@@ -360,11 +360,22 @@ pub(crate) async fn no_runs(
     if let Some(w) = workflow {
         crate::cmd::workflow::must_exist(api, &resolved.slug, w, &resolved.sha).await?;
     }
+    note_no_runs(rt, api, resolved, runs, workflow).await;
+    Ok(())
+}
+
+/// [`no_runs`]'s note alone, for a caller that checked the workflow before printing anything.
+async fn note_no_runs(
+    rt: &Runtime,
+    api: &Api,
+    resolved: &Resolved,
+    runs: &[ActionWorkflowRun],
+    workflow: Option<&str>,
+) {
     support::warn(&no_runs_message(resolved, runs, workflow));
     if runs.is_empty() {
         warn_if_actions_disabled(rt, api, &resolved.slug).await;
     }
-    Ok(())
 }
 
 fn no_runs_message(
@@ -437,6 +448,12 @@ pub(crate) async fn report(
     shown: &Shown<'_>,
 ) -> Result<()> {
     let Shown { resolved, runs, selected, workflow } = *shown;
+    // Before anything is printed: a workflow that is not there is refused, not shown as empty.
+    if selected.is_empty()
+        && let Some(w) = workflow
+    {
+        crate::cmd::workflow::must_exist(api, &resolved.slug, w, &resolved.sha).await?;
+    }
     let machine = emit.machine();
     // The waiting diagnosis costs requests and only the human view prints it.
     let mut views = view::gather(api, &resolved.slug, selected, !machine).await?;
@@ -449,7 +466,7 @@ pub(crate) async fn report(
         emit.text(&view::render(resolved, &views, &drawn, next.as_deref()))?;
     }
     if selected.is_empty() {
-        no_runs(rt, api, resolved, runs, workflow).await?;
+        note_no_runs(rt, api, resolved, runs, workflow).await;
     }
     view::verdict(resolved, &views, repo_flag(resolved, globals, FollowUp::Ci))
 }

@@ -1018,16 +1018,49 @@ pub(crate) async fn resolve_file(
 /// Refuse a `--workflow` that names no file: not at `sha`, the commit the runs were looked up
 /// for, and not on the default branch, whose files run for `pull_request_target`. A commit with
 /// no run of a workflow that is not there says nothing about the commit, and must not pass.
+///
+/// Lenient, because it only stands between a typo and a pass: refused only when the workflow
+/// directories were listed and the file is in none of them. A listing refused (a 403, a token
+/// without `read:repository`), one that failed on the way, or no workflow directory on either
+/// ref leaves the answer unknown, and nothing is refused. A display name (`name:` in the
+/// file) is never refused: matching one means reading every file.
 pub(crate) async fn must_exist(
     api: &Api,
     slug: &RepoSlug,
     given: &str,
     sha: &gitea_core::types::CommitSha,
 ) -> Result<()> {
-    match resolve_file(api, slug, given, Some(sha.as_str())).await {
-        Err(e) if e.is_not_found() => resolve_file(api, slug, given, None).await.map(drop),
-        found => found.map(drop),
+    if !looks_like_file(given) {
+        return Ok(());
     }
+    let given = given.trim_start_matches("./");
+    let wanted = file_name(given);
+    let mut listed = false;
+    for git_ref in [Some(sha.as_str()), None] {
+        for dir in WORKFLOW_DIRS {
+            match list_dir(api, slug, dir, git_ref).await {
+                Ok(entries) => {
+                    listed = true;
+                    if entries.iter().any(|e| e.path == given || e.name == wanted) {
+                        return Ok(());
+                    }
+                }
+                // The directory is not on this ref.
+                Err(e) if e.answered_not_found() => {}
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+    if !listed {
+        return Ok(());
+    }
+    Err(Error::new(ErrorKind::ResourceNotFound {
+        kind: Resource::Workflow,
+        id: given.to_owned(),
+        slug: Some(slug.clone()),
+        org: None,
+        server_message: None,
+    }))
 }
 
 /// A workflow file for a command that can act on the name as typed when it cannot be read (no

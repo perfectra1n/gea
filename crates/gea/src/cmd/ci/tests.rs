@@ -1531,3 +1531,32 @@ fn a_workflow_that_is_not_there_is_never_a_pass() {
         assert_eq!(got, code, "{verb} {given}: {result:?}");
     }
 }
+
+/// Bug this prevents: a workflow refused as missing when gea could not tell, and a refusal
+/// printed after the empty status view. Only directories that were listed without it refuse
+/// the file; a listing refused (403) or failed leaves it unknown, and the refusal comes before
+/// anything is printed.
+#[test]
+fn a_workflow_is_refused_only_when_it_is_known_not_to_be_there() {
+    let contents = "/api/v1/repos/o/r/contents/.gitea/workflows";
+    let runs = || Canned::json(200, runs_body(&[run(1, "ci.yml", "completed", "success")]));
+    // Not listable: unknown, so the commit's status stands.
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = on(fake, "GET", RUNS, runs());
+    let fake = on(fake, "GET", contents, Canned::json(403, r#"{"message":"forbidden"}"#));
+    let argv = ["ci", "status", SHA, "--workflow", "nope.yml", "-R", "o/r"];
+    testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect("unknown is no refusal");
+    // No workflow directory on either ref: unknown too.
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = on(fake, "GET", RUNS, runs());
+    testing::run_argv(&argv, Arc::new(fake), testing::checkout).expect("unknown is no refusal");
+    // Listed without it: refused, with nothing printed first.
+    let fake = FakeTransport::new().fallback(Canned::json(404, "{}"));
+    let fake = on(fake, "GET", RUNS, runs());
+    let files = r#"[{"name":"ci.yml","path":".gitea/workflows/ci.yml","type":"file"}]"#;
+    let fake = on(fake, "GET", contents, Canned::json(200, files));
+    let argv = ["ci", "status", SHA, "--workflow", "nope.yml", "--json", "id", "-R", "o/r"];
+    let (result, out) = testing::run_captured(&argv, Arc::new(fake), testing::checkout);
+    assert_eq!(result.unwrap_err().exit_code(), 5);
+    assert_eq!(out, "", "nothing printed before the refusal");
+}
