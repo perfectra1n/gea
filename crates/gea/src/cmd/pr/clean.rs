@@ -146,6 +146,9 @@ async fn tidy(
         }
     }
 
+    // The record `pr checkout --detach` kept of its head goes with its local branch.
+    let _ = git.try_run(&["update-ref", "-d", &format!("refs/gea/pr/{n}")]);
+
     let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
     if let Some(refused) = refusal(&done, host) {
         // It changed since the first look, while the local steps above ran; those stand.
@@ -436,6 +439,17 @@ mod tests {
         let fake = server();
         clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
         assert!(!deleted(&git, "mine"));
+    }
+
+    /// `pr clean` forgets the record `pr checkout --detach` kept of the pull request's head
+    /// (`refs/gea/pr/<n>`), with its branches.
+    #[tokio::test]
+    async fn clean_forgets_a_detached_checkouts_record() {
+        let git = merged_checkout();
+        let fake = server();
+        clean(&git, &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        let lines = git.command_lines();
+        assert!(lines.iter().any(|l| l == "update-ref -d refs/gea/pr/7"), "{lines:?}");
     }
 
     /// Bug this prevents: `topic-b`, cut from `topic`'s tip and the head of its own open pull

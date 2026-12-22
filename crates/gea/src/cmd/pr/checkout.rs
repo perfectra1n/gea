@@ -41,6 +41,10 @@ Check out a pull request locally.
 Supports forks and AGit pull requests by fetching refs/pull/<number>/head from
 the base repository. Use -f to force checkout; --force is a separate global option.
 
+--detach records the commit it checked out as refs/gea/pr/<number>, so moving off it
+later is not taken for leaving commits behind; the record goes when another checkout
+moves off it, or with `gea pr clean <number>`.
+
   gea pr checkout 42
   gea pr checkout 42 -b review/42
   gea pr checkout 42 --detach
@@ -120,6 +124,7 @@ fn checkout(
         }
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         say_left_behind(git, &left);
+        prune_detached(git, Some(index));
         return post(rt, git, args);
     }
 
@@ -139,6 +144,7 @@ fn checkout(
     place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
     say_left_behind(git, &left);
+    prune_detached(git, None);
     post(rt, git, args)
 }
 
@@ -161,6 +167,19 @@ const HELD_ELSEWHERE: [&str; 4] = ["--branches", "--tags", "--remotes", "--glob=
 /// [`DETACHED`]: moving off it later is not leaving commits behind.
 fn record_detached(git: &dyn GitCtx, index: i64, head: &str) -> Result<()> {
     git.run(&["update-ref", &format!("{DETACHED}/{index}"), head]).map(|_| ())
+}
+
+/// Forget the [`DETACHED`] records this work tree has moved off: all of them but `keep`'s, the
+/// pull request just checked out detached. Best-effort: one left over only keeps a commit the
+/// server has.
+fn prune_detached(git: &dyn GitCtx, keep: Option<i64>) {
+    let Ok(listed) = git.stdout_of(&["for-each-ref", "--format=%(refname)", DETACHED]) else {
+        return;
+    };
+    let kept = keep.map(|n| format!("{DETACHED}/{n}"));
+    for refname in listed.lines().filter(|r| Some(*r) != kept.as_deref()) {
+        let _ = git.try_run(&["update-ref", "-d", refname]);
+    }
 }
 
 /// On a detached HEAD, the commits it has that no branch, tag or remote-tracking branch holds,
@@ -814,6 +833,13 @@ mod tests {
         sh(&["commit", "-q", "--allow-empty", "-m", "mine"]);
         let left = detached_commits(&git).unwrap();
         assert_eq!(left.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["mine"]);
+        // Bug this prevents: every `--detach` leaving a `refs/gea/pr/<n>` behind for good. Moving
+        // on drops those it no longer stands on: all but the one just checked out.
+        record_detached(&git, 6, &head).unwrap();
+        prune_detached(&git, Some(6));
+        assert_eq!(sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]), "refs/gea/pr/6");
+        prune_detached(&git, None);
+        assert_eq!(sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]), "");
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its

@@ -442,6 +442,11 @@ impl GitCtx for FakeGit {
             {
                 return Ok(self.refused("checkout"));
             }
+            // No `pr checkout --detach` records (`refs/gea/pr/*`), and forgetting one succeeds.
+            ["for-each-ref", _, "refs/gea/pr"] => return Ok(GitOutput::success()),
+            ["update-ref", "-d", refname] if refname.starts_with("refs/gea/") => {
+                return Ok(GitOutput::success());
+            }
             ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=") => {
                 let lines: Vec<String> = self
                     .branches
