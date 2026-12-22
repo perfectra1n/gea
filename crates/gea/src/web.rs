@@ -178,9 +178,24 @@ async fn execute(
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
-    let resp = request(rt, m, &path, body).await?;
+    let sent = request(rt, m, &path, body).await;
+    let resp = emptied_on_error(rt.term(), globals, sent)?;
     write_outcome(rt.term(), globals, args, &triad, &resp)?;
     classify(&resp, &path)
+}
+
+/// `result`, with `--output`'s file emptied when it is an error: once the request has been
+/// tried, a failure must not leave an earlier run's response there for a script to read as this
+/// one's.
+fn emptied_on_error<T>(
+    term: &crate::output::Term,
+    globals: &GlobalOpts,
+    result: Result<T>,
+) -> Result<T> {
+    if result.is_err() {
+        let _ = crate::cmd::support::Emit::plain(globals).bind(term).nothing();
+    }
+    result
 }
 
 /// One authenticated web request, with the whole session lifecycle around it.
@@ -390,8 +405,12 @@ fn write_response(
     }
 
     if looks_json {
-        let value: serde_json::Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| usage(format!("the response is not valid JSON: {e}")))?;
+        let value: serde_json::Value = emptied_on_error(
+            term,
+            globals,
+            serde_json::from_slice(&resp.body)
+                .map_err(|e| usage(format!("the response is not valid JSON: {e}"))),
+        )?;
         triad.render(value, emit.term(), &mut out)?;
         // What `--json`, `--jq` or `--template` made is a document, written exactly as every
         // command writes its machine output; only the bare response is a view to filter.
@@ -487,6 +506,34 @@ mod tests {
         let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
         let term = crate::output::Term::piped();
         write_outcome(&term, &globals, &args(&["o/r/projects"]), &triad, &resp).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: a request that failed on the way (the connection refused) or a JSON
+    /// answer that would not parse leaving an earlier run's response in `--output`'s file, for
+    /// a script to read as this one's. Every error after the request is tried empties it.
+    #[test]
+    fn every_error_after_the_request_empties_the_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let term = crate::output::Term::piped();
+
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let failed: Result<()> = Err(usage("connection refused"));
+        assert!(emptied_on_error(&term, &globals, failed).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        std::fs::write(&path, "an earlier run's response\n").unwrap();
+        let mut resp = WebResponse {
+            status: "200".parse().unwrap(),
+            headers: Default::default(),
+            body: bytes::Bytes::from_static(b"{not json"),
+        };
+        resp.headers.insert("content-type", "application/json".parse().unwrap());
+        let triad = crate::cmd::support::machine::Triad::untabled(&globals).unwrap();
+        let written = write_response(&term, &globals, &args(&["o/r/projects"]), &triad, &resp);
+        assert!(written.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
