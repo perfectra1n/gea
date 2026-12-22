@@ -119,7 +119,9 @@ pub fn credentials_before_a_repository(raw: &str) -> bool {
 /// holding one, or a path holding one after the host, is still found. A guess for masking only:
 /// hiding a name that was not a credential costs nothing, and no command is refused by it.
 fn credentials_end(word: &str) -> Option<usize> {
-    word.match_indices('@').map(|(i, _)| i).filter(|&i| word[..i].contains(':')).rfind(|&i| {
+    // A userinfo holds no whitespace: `Publish: @acme/widgets` is a name.
+    let userinfo = |i: usize| word[..i].contains(':') && !word[..i].contains(char::is_whitespace);
+    word.match_indices('@').map(|(i, _)| i).filter(|&i| userinfo(i)).rfind(|&i| {
         let after = &word[i + 1..];
         let (authority, path) = after.split_once('/').map_or((after, false), |(a, _)| (a, true));
         host(authority, path)
@@ -476,6 +478,9 @@ mod tests {
             assert!(!shown.contains("pa'ss") && !shown.contains("t0ken"), "{text}: {shown}");
         }
         assert!(!masked(":!t0ken@forge.test/o/r").contains("t0ken"));
+        // A userinfo holds no whitespace: a name with a space before its `@` is a name.
+        assert_eq!(masked("Publish: @acme/widgets"), "Publish: @acme/widgets");
+        assert_eq!(masked("CI: deploy@eu/prod"), "CI: deploy@eu/prod");
         // A URL is left to the URL masking, which keeps its scheme (and reads an `@` anywhere
         // in it as possibly ending a userinfo, so it hides what is before one, by design);
         // this masking no longer reads the scheme as a user and drops it.

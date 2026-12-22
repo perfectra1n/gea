@@ -991,7 +991,7 @@ pub(crate) async fn resolve_file(
         Error::new(ErrorKind::ResourceNotFound {
             kind: Resource::Workflow,
             // As typed, masked: a display name may be anything, an address included.
-            id: gitea_core::types::masked(given),
+            id: gitea_core::types::echoed(given),
             slug: Some(slug.clone()),
             org: None,
             // Discovered locally: there was no server reply to quote.
@@ -1010,7 +1010,7 @@ pub(crate) async fn resolve_file(
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
             "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
             hits.len(),
-            gitea_core::types::masked(given),
+            gitea_core::types::echoed(given),
             hits.iter()
                 .map(|(name, e)| format!("{} ({})", defang_line(name), defang_line(&e.name)))
                 .collect::<Vec<_>>()
@@ -1604,6 +1604,11 @@ mod tests {
         assert_eq!(best_effort("Deploy", Err(err)).unwrap_err().exit_code(), 5);
         let gone = resolve_file(&api, &slug, "gone.yml", None).await;
         assert!(best_effort("gone.yml", gone).unwrap().is_none(), "a file is sent as typed");
+        // A workflow's name is named as typed in the not-found, a `: @` in it included.
+        let err = resolve_file(&api, &slug, "Publish: @acme/widgets", None).await.unwrap_err();
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(shown.contains("Publish: @acme/widgets"), "{shown}");
         // A display name that is an address is named masked in the not-found.
         let err = resolve_file(&api, &slug, "ada:p@ss@forge.test/o/r", None).await.unwrap_err();
         let shown =
