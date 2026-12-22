@@ -152,6 +152,10 @@ struct Draft {
     /// Whether the labels came from a draft `--recover` read, not from `-l`.
     #[serde(skip)]
     recovered: bool,
+    /// The draft's format: [`DRAFT_FORMAT`] for one this gea writes, `0` for one an older gea
+    /// wrote, which kept a template's labels among `-l`'s.
+    #[serde(default)]
+    format: u32,
     #[serde(default)]
     assignees: Vec<UserArg>,
     #[serde(default)]
@@ -176,6 +180,9 @@ struct Draft {
     #[serde(default)]
     attachments: Vec<std::path::PathBuf>,
 }
+
+/// The format of a draft this gea writes: since 1, a template's labels are kept apart.
+const DRAFT_FORMAT: u32 = 1;
 
 impl Draft {
     /// The draft `--recover` names, read before anything else so its boards and dependencies
@@ -356,6 +363,7 @@ async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Dr
         Some(saved) => recovered(a, saved),
         None => Draft {
             labels: a.label.clone(),
+            format: DRAFT_FORMAT,
             assignees: a.assignee.clone(),
             milestone: a.milestone.clone(),
             deadline: a.deadline.deadline,
@@ -461,9 +469,9 @@ async fn create_option(
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
-    // A draft that keeps no template's labels apart (an older gea's) holds them among `-l`'s:
-    // taken leniently, the first of each exclusive scope kept.
-    let lenient = draft.recovered && draft.template_labels.is_empty();
+    // A draft an older gea wrote (no format) holds a template's labels among `-l`'s: taken
+    // leniently, the first of each exclusive scope kept.
+    let lenient = draft.recovered && draft.format < DRAFT_FORMAT;
     let resolve_labels = support::resolve::labels_to_write(
         &cx.api,
         cx.repo()?,
@@ -2986,6 +2994,30 @@ mod tests {
         let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
         testing::run_captured(&argv, recovered.clone(), testing::checkout).0.unwrap();
         assert_eq!(testing::body(&recovered, "POST", ISSUES)["labels"], serde_json::json!([1, 3]));
+    }
+
+    /// A draft this gea wrote keeps a template's labels apart, so two of its `-l` labels that
+    /// exclude each other are refused as on the command line; only a draft with no format, an
+    /// older gea's, is read leniently.
+    #[test]
+    fn a_current_drafts_labels_are_held_to_the_rule() {
+        let labels = r#"[{"id":1,"name":"prio/high","exclusive":true},
+            {"id":2,"name":"prio/low","exclusive":true}]"#;
+        let fake = Arc::new(testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(labels),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        let current = r#"{"title":"t","body":"","labels":["prio/high","prio/low"],"format":1}"#;
+        std::fs::write(&path, current).unwrap();
+        let path = path.display().to_string();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("exclude each other"));
+        assert!(testing::calls(&fake, "POST", ISSUES).is_empty());
     }
 
     /// Issues 1 and 7 with the dependency routes of 1 answering; 8 is missing.
