@@ -275,8 +275,43 @@ pub fn error_json(e: &Error) -> serde_json::Value {
 /// clap's own refusal as plain text, any address it quotes from the command line masked: an
 /// unexpected argument or subcommand is quoted back as typed, password and all.
 fn clap_text(e: &clap::Error) -> String {
-    let text = e.render().to_string();
-    gitea_core::http::redact::urls_in_text(&text).into_owned()
+    mask_addresses(&e.render().to_string())
+}
+
+/// `text` with every address in it masked: a `scheme://` one, a scheme-relative `//host/…` one,
+/// and a `user:password@host` with no scheme, each token as gea masks what was typed
+/// ([`gitea_core::http::redact::typed`]). Anything else, `a:b` and `x@y` included, is left as it is.
+fn mask_addresses(text: &str) -> String {
+    use gitea_core::http::redact;
+    let text = redact::urls_in_text(text);
+    let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    for c in text.chars() {
+        if separator(c) {
+            out.push_str(&mask_token(&std::mem::take(&mut token)));
+            out.push(c);
+        } else {
+            token.push(c);
+        }
+    }
+    out.push_str(&mask_token(&token));
+    out
+}
+
+/// One token of [`mask_addresses`].
+fn mask_token(token: &str) -> String {
+    use gitea_core::http::redact;
+    if gitea_core::types::written_as_url(token) {
+        return redact::typed(token);
+    }
+    // `user:password@host…` with no scheme: what is before the `@` is a credential.
+    match token.split_once('@') {
+        Some((userinfo, host)) if userinfo.contains(':') && !host.is_empty() => {
+            format!("<redacted>@{host}")
+        }
+        _ => token.to_owned(),
+    }
 }
 
 /// The same shape for clap's own refusals, which are always usage errors.
@@ -463,6 +498,22 @@ mod tests {
         assert!(text.contains("forge.test"), "{text}");
         let json = clap_json(&e).to_string();
         assert!(!json.contains("s3cret"), "{json}");
+        // Scheme-relative, and a userinfo with no scheme at all, the same.
+        for typed in ["//ada:s3cret@forge.test/o/r/actions/runs/7", "ada:s3cret@forge.test/o/r"] {
+            let words: Vec<std::ffi::OsString> =
+                ["gea", "ci", "view", typed].into_iter().map(Into::into).collect();
+            let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{typed}: not clap's own refusal");
+            };
+            let text = clap_text(&e);
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(text.contains("forge.test"), "{text}");
+        }
+        // Text that only looks a little like an address is left alone.
+        assert_eq!(
+            mask_addresses("error: unexpected 'a:b' and 'x@y'"),
+            "error: unexpected 'a:b' and 'x@y'"
+        );
     }
 
     /// Bug this prevents: a warning whose kind is told by its headline alone losing the
