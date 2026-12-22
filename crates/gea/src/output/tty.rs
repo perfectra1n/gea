@@ -477,7 +477,9 @@ mod tests {
         // buffer and stalls; the thread ends when the last terminal side closes.
         let mut master = std::fs::File::from(master);
         let drain = std::thread::spawn(move || {
-            let _ = std::io::copy(&mut master, &mut std::io::sink());
+            let mut said = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut master, &mut said);
+            String::from_utf8_lossy(&said).into_owned()
         });
         let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
         command.args(["--exact", NAME, "--test-threads=1", "--quiet"]).env(CHILD, "1");
@@ -511,7 +513,9 @@ mod tests {
         assert!(status.success(), "a gate saw the terminal: {status}");
         // The child's terminal sides are closed with it, so the master reads end of file (or
         // EIO, as Linux answers a pty with no other side) and the thread is done.
-        let _ = drain.join();
+        let said = drain.join().unwrap_or_default();
+        // The child ran this test, not none: an `--exact` name that matched nothing would pass.
+        assert!(said.contains("1 passed"), "the child ran no test: {said}");
     }
 
     /// Bug this prevents: treating `GEA_FORCE_TTY=100` as merely "force" and then padding
