@@ -196,19 +196,35 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     # The words up to the cursor, read from the parsed line and never run: the word under the
-    # cursor cut at it, as typed, and last; an empty one after a space.
+    # cursor last, as typed up to the cursor; an empty one after a space.
+    $quotes = [char[]]@([char]39, [char]34)
     $words = [System.Collections.Generic.List[string]]::new()
     $current = $false
     foreach ($element in $commandAst.CommandElements) {
         $extent = $element.Extent
         if ($extent.StartOffset -gt $cursorPosition) { break }
+        $constant = $element -is [System.Management.Automation.Language.StringConstantExpressionAst]
         if ($extent.EndOffset -ge $cursorPosition) {
-            $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset)
-            $words.Add($text.TrimStart([char[]]@([char]39, [char]34)))
+            # A string with a variable in it PowerShell replaces whole, variable and all, and what
+            # the variable holds is not gea's to look up: nothing is offered there.
+            if ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return }
+            if ($constant -and $extent.EndOffset -eq $cursorPosition) {
+                # The cursor at its end: its value, quotes and escapes read as PowerShell reads
+                # them (`'b.test'`, `--repo='o`, `'it''s'`).
+                $text = $element.Value
+            } else {
+                $text = $extent.Text.Substring(0, $cursorPosition - $extent.StartOffset).TrimStart($quotes)
+                # `--repo='o`: the quote opened after `=` is not part of the value.
+                $eq = $text.LastIndexOf('=')
+                if ($eq -ge 0 -and $eq + 1 -lt $text.Length -and $quotes -contains $text[$eq + 1]) {
+                    $text = $text.Remove($eq + 1, 1)
+                }
+            }
+            $words.Add($text)
             $current = $true
             break
         }
-        if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+        if ($constant -or
             $element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
             $words.Add($element.Value)
         } else {
@@ -218,21 +234,30 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     if (-not $current) { $words.Add('') }
 
     # Passed in one variable, joined by U+001F, not as arguments: PowerShell 5.1 (and 7 with
-    # Legacy argument passing) drops an empty argument to a native command.
-    $before = $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS, $global:LASTEXITCODE
-    $results = @()
+    # Legacy argument passing) drops an empty argument to a native command. Running gea sets
+    # $LASTEXITCODE, which is put back as it was, or removed if there was none (read so that
+    # strict mode does not throw on one that is not there).
+    $hadCode = Test-Path Variable:global:LASTEXITCODE
+    $code = if ($hadCode) { (Get-Variable -Scope Global -Name LASTEXITCODE).Value }
+    $before = $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS
     try {
         $env:GEA_COMPLETE = 'powershell'
         $env:_GEA_COMP_WORDS = $words -join [char]31
         $results = @(& gea -- gea 2>$null)
+        foreach ($line in $results) {
+            $value, $help = "$line" -split "`t", 2
+            if (-not $value) { continue }
+            if (-not $help) { $help = $value }
+            [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $help)
+        }
     } catch {
     } finally {
-        $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS, $global:LASTEXITCODE = $before
-    }
-    foreach ($line in $results) {
-        $value, $help = $line -split "`t", 2
-        if (-not $help) { $help = $value }
-        [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $help)
+        $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before
+        if ($hadCode) {
+            Set-Variable -Scope Global -Name LASTEXITCODE -Value $code
+        } else {
+            Remove-Variable -Scope Global -Name LASTEXITCODE -ErrorAction Ignore
+        }
     }
 }
 "#;
@@ -532,9 +557,8 @@ mod tests {
         assert!(!ps.contains("Invoke-Expression") && !ps.contains("iex "), "{ps}");
         assert!(ps.contains("CommandElements"), "{ps}");
         let finally = ps.find("finally").expect("a finally");
-        let restore = ps
-            .rfind("$env:GEA_COMPLETE, $env:_GEA_COMP_WORDS, $global:LASTEXITCODE = $before")
-            .expect("the restore");
+        let restore =
+            ps.rfind("$env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before").expect("the restore");
         assert!(restore > finally, "{ps}");
         assert!(!ps.contains("Extent.Text\n"), "the whole line is never taken: {ps}");
         for shell in <Shell as ValueEnum>::value_variants() {

@@ -41,8 +41,20 @@ url = "https://a.test"
 [[hosts]]
 name = "b.test"
 url = "https://b.test"
+
+[[hosts]]
+name = "127.0.0.1:18080"
+url = "http://127.0.0.1:18080"
+active_login = "me"
+
+[[hosts.logins]]
+user = "me"
+token = "a-test-token"
 '@ | Set-Content -Path (Join-Path $config 'hosts.toml')
+chmod 600 (Join-Path $config 'hosts.toml')
 @'
+credential_store = "file"
+
 [aliases]
 shipit = "pr merge --squash"
 '@ | Set-Content -Path (Join-Path $config 'config.toml')
@@ -74,6 +86,21 @@ Remove-Item Env:\GEA_COMPLETE
 & sh -c 'exit 3'
 $null = Complete 'gea iss'
 Check 'the last exit code is what it was before the TAB' ($LASTEXITCODE -eq 3) "$LASTEXITCODE"
+
+# A session that has run no native command has no $LASTEXITCODE, and under strict mode reading
+# one that is not there throws: completion still completes, and leaves none behind.
+$strict = @'
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+gea completion powershell | Out-String | Invoke-Expression
+Remove-Variable LASTEXITCODE -Scope Global -ErrorAction Ignore
+$r = TabExpansion2 -inputScript 'gea iss' -cursorColumn 7
+"found=" + (@($r.CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' ')
+"left=" + (Test-Path Variable:global:LASTEXITCODE)
+'@
+$out = @(pwsh -NoProfile -NonInteractive -Command $strict 2>&1 | ForEach-Object { "$_" })
+Check 'completion completes under strict mode with no last exit code' (@($out | Where-Object { $_ -match '^found=.*\bissue\b' }).Count -eq 1) "$out"
+Check 'completion leaves no last exit code where there was none' (@($out | Where-Object { $_ -eq 'left=False' }).Count -eq 1) "$out"
 
 # (b) Nothing on the line runs. clap's script rebuilt the line and ran it through
 # Invoke-Expression, so a redirect truncated the file and a subexpression ran.
@@ -129,6 +156,80 @@ foreach ($mode in 'Legacy', 'Standard') {
     Check "the cursor at the start of a word completes it ($mode)" (($start -contains 'issue') -and ($start -contains 'pr') -and -not ($start -contains 'list')) "$start"
 }
 $global:PSNativeCommandArgumentPassing = 'Standard'
+
+# A whole quoted value under the cursor is read as its value, and a quote opened after `=` is
+# not part of what was typed.
+$whole = Complete "gea issue list --host 'b.test'"
+Check 'a whole quoted value completes as its value' ($whole -contains 'b.test') "$whole"
+$eq = Complete "gea issue list --host='b"
+Check 'a quote opened after = is not part of the value' ($eq -contains '--host=b.test') "$eq"
+
+# A string with a variable in it PowerShell replaces whole, losing the variable: nothing is
+# offered for it.
+$var = Complete 'gea issue list --json "$x,ti'
+Check 'nothing is offered inside a string with a variable' (@($var | Where-Object { $_ -match 'title' }).Count -eq 0) "$var"
+
+# Values gea looks up, from a stand-in instance on the loopback address (the container has no
+# other network): repositories and labels, typed in each of the ways PowerShell quotes a word.
+$server = Start-ThreadJob -ScriptBlock {
+    $listener = [System.Net.HttpListener]::new()
+    $listener.Prefixes.Add('http://127.0.0.1:18080/')
+    $listener.Start()
+    while ($listener.IsListening) {
+        $context = $listener.GetContext()
+        $path = $context.Request.Url.AbsolutePath
+        $body = switch -Wildcard ($path) {
+            '*/version' { '{"version":"1.24.0"}' }
+            '*/users/o' { '{"id":1,"login":"o"}' }
+            '*/repos/search' {
+                '{"ok":true,"data":[{"full_name":"o/r","name":"r","description":""},' +
+                '{"full_name":"o/it''s","name":"it''s","description":""}]}'
+            }
+            '*/labels' { '[{"id":1,"name":"a go","description":""},{"id":2,"name":"bug","description":""}]' }
+            default { '[]' }
+        }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+        $context.Response.ContentType = 'application/json'
+        $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+        $context.Response.Close()
+        if ($path -eq '/stop') { $listener.Stop() }
+    }
+}
+Start-Sleep -Milliseconds 500
+$on = '--host 127.0.0.1:18080'
+$repoCases = @(
+    @("gea issue list $on --repo='o/", 'o/r'),
+    @("gea issue list $on --repo=`"o/", 'o/r'),
+    @("gea issue list $on --repo='o/r'", 'o/r'),
+    @("gea issue list $on -R 'o/r'", 'o/r'),
+    @("gea issue list $on -R 'o/", 'o/r'),
+    @("gea issue list $on -R 'o/it''s'", 'o/it''s')
+)
+foreach ($case in $repoCases) {
+    $line, $want = $case
+    $got = Complete $line
+    $hit = @($got | Where-Object { $_.Replace("''", "'").Trim("'", '"') -like "*$want" }).Count -gt 0
+    Check "a repository completes: $line" $hit "$got"
+}
+$labelCases = @(
+    "gea issue edit 1 $on -R o/r --add-label='a go",
+    "gea issue edit 1 $on -R o/r --add-label 'a go'"
+)
+foreach ($line in $labelCases) {
+    $got = Complete $line
+    $hit = @($got | Where-Object { $_ -match 'a go' }).Count -gt 0
+    Check "a label with a space completes: $line" $hit "$got"
+}
+# The listener waits in GetContext, which Stop-Job cannot interrupt: a last request ends it.
+try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:18080/stop' -TimeoutSec 5 } catch { }
+$null = Wait-Job $server -Timeout 10
+Remove-Job $server -Force -ErrorAction Ignore
+
+# An empty line in gea's answer is no candidate, and the rest are still offered.
+function global:gea { ''; "fake`thelp" }
+$fake = Complete 'gea x'
+Remove-Item Function:\gea
+Check 'an empty answer line is skipped, not an error' ($fake -contains 'fake') "$fake"
 
 Check 'nothing was left set after all of it' (($null -eq $env:GEA_COMPLETE) -and ($null -eq $env:_GEA_COMP_WORDS))
 
