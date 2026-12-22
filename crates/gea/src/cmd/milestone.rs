@@ -562,22 +562,29 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
     //
     // A title with a comma cannot go in that filter, which is a comma-separated list of titles
     // (and of ids, for a piece no title has): `1.0, beta` would be the milestones `1.0` and
-    // ` beta`. Its id would do, unless another milestone is titled like it, since a title is
-    // tried first. So such a milestone's issues are read unfiltered and picked by its id here.
-    let by_title = !milestone.title.contains(',');
+    // ` beta`. Its id does, unless another milestone is titled like that id, since a title is
+    // tried first: then its issues are read unfiltered and picked by its id here.
+    let id = milestone.id;
+    let filter = if !milestone.title.contains(',') {
+        Some(milestone.title.clone())
+    } else {
+        let all = support::resolve::milestones(&cx.api, cx.repo()?).await?;
+        let digits = id.to_string();
+        all.iter().all(|m| m.title != digits).then_some(digits)
+    };
+    let scan = filter.is_none();
     let mut query =
         gitea_client::query::IssueListIssuesQuery::default().with_state(a.state.as_query());
-    if by_title {
-        query = query.with_milestones(&milestone.title);
+    if let Some(filter) = &filter {
+        query = query.with_milestones(filter);
     }
     if let Some(kind) = a.kind.as_query() {
         query = query.with_type(kind);
     }
     issue_ops::note_pulls(a.kind, &cx.term);
     let window = support::Window::new(a.limit, globals);
-    let id = milestone.id;
     let listed = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).try_filter(|issue| {
-        futures::future::ready(by_title || issue.milestone.as_ref().is_some_and(|m| m.id == id))
+        futures::future::ready(!scan || issue.milestone.as_ref().is_some_and(|m| m.id == id))
     });
     let found: Vec<Issue> = window.drain(listed).await?;
 
@@ -1549,29 +1556,35 @@ mod output_contract {
         }
 
         /// Bug this prevents: `milestone issues 'a, b'` listing the issues of milestones `a` and
-        /// ` b`, or none: the filter is a comma-separated list. Such a milestone's issues are read
-        /// without the filter and picked by its id.
+        /// ` b`, or none: the filter is a comma-separated list. Such a milestone is asked for by
+        /// its id; when another milestone is titled like that id, which a title would win, its
+        /// issues are read without the filter and picked by its id.
         #[test]
-        fn issues_of_a_title_with_a_comma_are_picked_by_its_id() {
-            let fake = t::on(
-                t::transport(),
-                "GET",
-                "/api/v1/repos/o/r/milestones",
-                t::one_page(
-                    r#"[{"id":7,"title":"a, b","state":"open"},{"id":8,"title":"a","state":"open"}]"#,
-                ),
-            );
+        fn issues_of_a_title_with_a_comma_are_found_by_its_id() {
             let issues = r#"[{"number":1,"title":"in","state":"open","milestone":{"id":7,"title":"a, b"}},
-                {"number":2,"title":"other","state":"open","milestone":{"id":8,"title":"a"}},
+                {"number":2,"title":"other","state":"open","milestone":{"id":8,"title":"7"}},
                 {"number":3,"title":"none","state":"open"}]"#;
-            let fake = Arc::new(t::on(fake, "GET", ISSUES, t::one_page(issues)));
-            let argv = ["milestone", "issues", "a, b", "-R", "o/r", "--json", "number"];
-            let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
-            result.unwrap();
-            let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
-            assert_eq!(listed, serde_json::json!([{"number": 1}]));
-            let asked = t::calls(&fake, "GET", ISSUES);
-            assert!(asked.iter().all(|c| c.query_param("milestones").is_none()), "{asked:?}");
+            for (others, filter) in [(r#""a""#, Some("7")), (r#""7""#, None)] {
+                let listed = format!(
+                    r#"[{{"id":7,"title":"a, b","state":"open"}},{{"id":8,"title":{others},"state":"open"}}]"#
+                );
+                let fake = t::on(
+                    t::transport(),
+                    "GET",
+                    "/api/v1/repos/o/r/milestones",
+                    t::one_page(&listed),
+                );
+                let fake = Arc::new(t::on(fake, "GET", ISSUES, t::one_page(issues)));
+                let argv = ["milestone", "issues", "a, b", "-R", "o/r", "--json", "number"];
+                let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+                result.unwrap();
+                let asked = t::calls(&fake, "GET", ISSUES);
+                assert!(asked.iter().all(|c| c.query_param("milestones") == filter), "{asked:?}");
+                if filter.is_none() {
+                    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    assert_eq!(listed, serde_json::json!([{"number": 1}]));
+                }
+            }
         }
 
         /// The detail view: progress as a share of everything in the milestone, the due date,
