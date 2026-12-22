@@ -148,9 +148,11 @@ impl fmt::Display for IssueRef {
 pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<String> {
     let name = r.as_str();
     let hex = name.bytes().all(|b| b.is_ascii_hexdigit());
-    // A whole commit id is no branch or tag name anyone writes: looked up as a commit alone.
-    if hex && matches!(name.len(), 40 | 64) {
-        return as_commit(api, slug, name).await;
+    // A whole commit id is looked up as a commit first; one there is not may still be a branch
+    // or a tag of that name, looked up below.
+    let whole = hex && matches!(name.len(), 40 | 64);
+    if whole && let Some(found) = commit(api, slug, name).await {
+        return Ok(found);
     }
     // Another kind of ref (`refs/pull/3/head`, `refs/notes/…`): Gitea stores it, and nothing
     // here can look it up.
@@ -163,7 +165,15 @@ pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<Str
     match looked_up(api, slug, name).await {
         Ok(Some(full)) => Ok(full),
         // An abbreviated commit id, which Gitea links too: looked up as a commit.
-        Ok(None) if hex && name.len() >= 7 => as_commit(api, slug, name).await,
+        Ok(None) if whole => {
+            unchecked_if_no_code(api, slug, name, "has no branch, tag or commit", "one").await
+        }
+        Ok(None) if hex && name.len() >= 7 => match commit(api, slug, name).await {
+            Some(found) => Ok(found),
+            None => {
+                unchecked_if_no_code(api, slug, name, "has no branch, tag or commit", "one").await
+            }
+        },
         Ok(None) => {
             unchecked_if_no_code(api, slug, name, "has no branch or tag", "a branch or a tag").await
         }
@@ -184,22 +194,20 @@ pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<Str
     }
 }
 
-/// `name`, hex, as a commit of `slug`: sent as typed when there is one, which Gitea links. One
-/// there is not is refused, unless the repository's code is switched off; one that cannot be
-/// looked up (a `403`) is sent as typed, with a warning.
-async fn as_commit(api: &Api, slug: &RepoSlug, name: &str) -> Result<String> {
+/// `name`, hex, as a commit of `slug`: `Some(name)` when there is one (Gitea links it), or
+/// when it cannot be looked up (a `403`; sent as typed, with a warning); `None` when there is
+/// none.
+async fn commit(api: &Api, slug: &RepoSlug, name: &str) -> Option<String> {
     let query = Default::default();
     match api.repo().get_single_commit(&slug.owner, &slug.name, name, &query).await {
-        Ok(_) => Ok(name.to_owned()),
-        Err(e) if e.answered_not_found() => {
-            unchecked_if_no_code(api, slug, name, "has no branch, tag or commit", "one").await
-        }
+        Ok(_) => Some(name.to_owned()),
+        Err(e) if e.answered_not_found() => None,
         Err(e) => {
             support::warn(&format!(
                 "--ref {} could not be checked as a commit ({e}); it is sent as typed",
                 crate::output::table::defang_quoted(name)
             ));
-            Ok(name.to_owned())
+            Some(name.to_owned())
         }
     }
 }

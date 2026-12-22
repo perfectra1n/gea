@@ -2364,7 +2364,12 @@ mod tests {
             (Canned::json(200, format!(r#"{{"sha":"{sha}"}}"#)), true),
             (Canned::json(404, r#"{"message":"not found"}"#), false),
         ] {
+            let missing = || Canned::json(404, r#"{"message":"not found"}"#);
             let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/branches/{sha}"), missing());
+            let fake =
+                testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{sha}"), missing());
             let fake = Arc::new(testing::on(
                 fake,
                 "GET",
@@ -2403,6 +2408,29 @@ mod tests {
         let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
         assert!(result.unwrap_err().to_string().contains("no branch or tag"));
         assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/issues/1").is_empty());
+    }
+
+    /// A whole-hex `--ref` that is no commit may still be a branch of that name: looked up as
+    /// one before it is refused.
+    #[test]
+    fn a_whole_hex_ref_that_is_no_commit_may_be_a_branch() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake =
+            testing::on(fake, "GET", &format!("/api/v1/repos/o/r/git/commits/{sha}"), missing());
+        let fake = testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/branches/{sha}"),
+            Canned::json(200, format!(r#"{{"name":"{sha}"}}"#)),
+        );
+        let fake =
+            Arc::new(testing::on(fake, "GET", &format!("/api/v1/repos/o/r/tags/{sha}"), missing()));
+        let argv = ["issue", "edit", "1", "--ref", sha, "-R", "o/r"];
+        testing::run_captured(&argv, fake.clone(), testing::checkout).0.unwrap();
+        let body = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+        assert_eq!(body, serde_json::json!({"ref": format!("refs/heads/{sha}")}));
     }
 
     /// `--remove-deadline` clears the date through the deadline route, and patches nothing.
