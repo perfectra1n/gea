@@ -25,7 +25,7 @@
 pub mod auth;
 pub mod base64;
 mod bound;
-mod confine;
+pub(crate) mod confine;
 pub mod connection;
 pub mod encode;
 pub mod multipart;
@@ -2454,7 +2454,7 @@ async fn moved(client: reqwest::ClientBuilder, base: &url::Url) -> Option<String
     let to = asked.join(location).ok()?;
     let moved = to.scheme() == "https"
         && to.host_str() == asked.host_str()
-        && to.port() == asked.port()
+        && confine::same_port_upgraded(&asked, &to)
         && to.path() == asked.path();
     if !moved {
         return None;

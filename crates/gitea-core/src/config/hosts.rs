@@ -485,8 +485,8 @@ impl HostEntry {
     /// Whether a request over `protocol` to `authority` (git's credential `protocol=` and
     /// `host=`) goes where this instance is saved as being: the same scheme, `http` or `https`
     /// only, and the same effective port (443 is https's when none is written, 80 http's), or the
-    /// safe upgrade, https to an instance saved as http (on its saved port, or 443 when it saved
-    /// none). The host itself is matched by [`Hosts::match_prefix`]. So a token saved for
+    /// safe upgrade, https to an instance saved as http (on the port it saved, or 443 when it
+    /// saved none, as the transport follows a redirect there). The host itself is matched by [`Hosts::match_prefix`]. So a token saved for
     /// `https://h` is never handed to `http://h` or to `https://h:80`, and one goes over plain
     /// http only to an instance saved as `http://`.
     pub fn serves_origin(&self, protocol: &str, authority: &str) -> bool {
@@ -586,14 +586,15 @@ fn same_origin(a: &str, b: &str) -> bool {
 }
 
 /// Whether `asked`, an https URL, reaches the http instance `saved` by the safe upgrade: the same
-/// host over https, on the port `saved` writes, or on 443 when it writes none.
+/// host over https, on the port as the transport follows a redirect there
+/// ([`crate::http::confine::same_port_upgraded`]): both defaults, or the same port written out.
 fn upgraded(saved: &str, asked: &str) -> bool {
     match (url::Url::parse(saved), url::Url::parse(asked)) {
         (Ok(saved), Ok(asked)) => {
             saved.scheme().eq_ignore_ascii_case("http")
                 && asked.scheme().eq_ignore_ascii_case("https")
                 && saved.host_str() == asked.host_str()
-                && asked.port_or_known_default() == Some(saved.port().unwrap_or(443))
+                && crate::http::confine::same_port_upgraded(&saved, &asked)
         }
         _ => false,
     }

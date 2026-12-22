@@ -446,7 +446,7 @@ impl InstanceScope {
         if self.base().scheme() != "http" || url.scheme() != "https" {
             return false;
         }
-        if !same_port_upgraded(self.base(), url) {
+        if !super::confine::same_port_upgraded(self.base(), url) {
             return false;
         }
         // Read as `http` on the base's own port, so the host and path are judged as for it.
@@ -1107,7 +1107,7 @@ fn same_request(
     // `https://h` is not the instance moving to https.
     as_itself
         && current.host_str() == next.host_str()
-        && same_port_upgraded(current, next)
+        && super::confine::same_port_upgraded(current, next)
         && current.query() == next.query()
         && if origin_of(current) == origin_of(next) {
             let bare = |url: &reqwest::Url| url.path().strip_suffix('/').map(str::to_owned);
@@ -1116,18 +1116,6 @@ fn same_request(
         } else {
             current.path() == next.path()
         }
-}
-
-/// Whether `to` is on the same port as `from` for a move between schemes: both the schemes'
-/// defaults (`http://h` and `https://h`, 80 and 443), or the same port written out
-/// (`http://h:3000` and `https://h:3000`). A port written out against a default
-/// (`http://h:3000` and `https://h`) is another origin, perhaps another instance. Within one
-/// scheme it is plainly the same port. (`Url::port` is `None` for a scheme's default.)
-fn same_port_upgraded(from: &reqwest::Url, to: &reqwest::Url) -> bool {
-    if from.scheme() == to.scheme() {
-        return from.port_or_known_default() == to.port_or_known_default();
-    }
-    from.port() == to.port()
 }
 
 /// Whether `url`, on the instance of `scope`, is an address that carries its own authorisation,
@@ -2891,5 +2879,28 @@ mod tests {
         assert_eq!(split_port("git.example.org"), ("git.example.org".to_owned(), 0));
         assert_eq!(split_port("[::1]:3000"), ("[::1]".to_owned(), 3000));
         assert_eq!(split_port("host:junk"), ("host:junk".to_owned(), 0));
+    }
+
+    /// Bug this prevents: the transport and the credential helper judging an http instance's
+    /// move to https by two rules, so a redirect a request followed was refused the token git
+    /// asked for, or the other way round; and a move from https down to http taken as the
+    /// same request.
+    #[test]
+    fn one_rule_judges_a_move_to_https() {
+        for (from, to, same) in [
+            ("http://h", "https://h", true),
+            ("http://h:3000", "https://h:3000", true),
+            ("http://h:443", "https://h", false),
+            ("http://h:3000", "https://h", false),
+            ("http://h", "https://h:80", false),
+            ("https://h", "http://h", false),
+            ("https://h:3000", "http://h:3000", false),
+            ("https://h", "https://h:443", true),
+            ("http://h", "http://h:3000", false),
+        ] {
+            let url = |s: &str| reqwest::Url::parse(s).expect("a URL");
+            let (a, b) = (url(from), url(to));
+            assert_eq!(crate::http::confine::same_port_upgraded(&a, &b), same, "{from} -> {to}");
+        }
     }
 }
