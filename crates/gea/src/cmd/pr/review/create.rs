@@ -286,9 +286,21 @@ async fn send(
         None => None,
     };
     let from_editor = pinned.clone();
-    let head = match pinned {
-        Some(pinned) => Some(pinned),
-        None => base_head(api, found).await?,
+    let (head, refused) = match pinned {
+        Some(pinned) => (Some(pinned), false),
+        None => match pull_ref(api, found).await? {
+            PullRef::At(sha) => (Some(sha), false),
+            PullRef::Missing => (None, false),
+            PullRef::Refused => (None, true),
+        },
+    };
+    // What a draft's commit is compared with: none when the pull ref cannot be read.
+    let seen = if refused { String::new() } else { head_or_reported(head.as_deref(), found) };
+    let seen = || {
+        if refused {
+            note_unchecked(found);
+        }
+        seen.as_str()
     };
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
@@ -329,22 +341,19 @@ async fn send(
                 Some(named) => {
                     confirm_moved_commit(draft, named, found, args.yes)?;
                     if !comments.is_empty() {
-                        let seen = head_or_reported(head.as_deref(), found);
-                        confirm_moved_draft((Some(draft.id), named), &seen, found, args.yes)?;
+                        confirm_moved_draft((Some(draft.id), named), seen(), found, args.yes)?;
                     }
                 }
                 None if !comments.is_empty() => {
-                    let seen = head_or_reported(head.as_deref(), found);
                     let pinned = (Some(draft.id), draft.commit_id.as_str());
-                    confirm_moved_draft(pinned, &seen, found, args.yes)?;
+                    confirm_moved_draft(pinned, seen(), found, args.yes)?;
                 }
                 None => {}
             }
         } else if let Some(named) = named.as_deref().filter(|_| !comments.is_empty()) {
             // No draft, but a review pinned to a commit other than the head still has its
             // comments placed on the head's lines.
-            let seen = head_or_reported(head.as_deref(), found);
-            confirm_moved_draft((None, named), &seen, found, args.yes)?;
+            confirm_moved_draft((None, named), seen(), found, args.yes)?;
         }
         // Read again once every question is answered (an editor, a prompt, a confirmation): a
         // draft changed meanwhile, in the browser or by another run, would be overwritten with
@@ -505,27 +514,44 @@ fn confirm_moved_commit(
     interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
 
-/// The pull request's head as its base repository has it: `refs/pull/N/head`, the commit Gitea
-/// files a review against and judges it stale by (`GetGitHeadRefName` in 28.4's `SubmitReview`).
-/// `None` when the ref is not there: a fork's `head.sha` is its branch, which can be ahead of
-/// it, so a review is then sent with no commit, and Gitea takes its own ref.
-pub(crate) async fn base_head(api: &Api, found: &common::Found) -> Result<Option<String>> {
-    let pulled = match crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await
-    {
-        Ok(pulled) => pulled,
-        // A reviewer with access to pull requests but not to code may not read refs: as if
-        // there were none.
+/// What the base repository's `refs/pull/N/head` says: the commit Gitea files a review against
+/// and judges it stale by (`GetGitHeadRefName` in 28.4's `SubmitReview`).
+enum PullRef {
+    At(String),
+    /// The ref is not there.
+    Missing,
+    /// The token may not read it: a reviewer with access to pull requests but not to code.
+    Refused,
+}
+
+/// [`PullRef`] for `found`.
+async fn pull_ref(api: &Api, found: &common::Found) -> Result<PullRef> {
+    match crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await {
+        Ok(Some(sha)) if !sha.is_empty() => Ok(PullRef::At(sha)),
+        Ok(_) => Ok(PullRef::Missing),
         Err(e)
             if matches!(
                 e.kind(),
                 ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
             ) =>
         {
-            None
+            Ok(PullRef::Refused)
         }
-        Err(e) => return Err(e),
-    };
-    Ok(pulled.filter(|sha| !sha.is_empty()))
+        Err(e) => Err(e),
+    }
+}
+
+/// Say, once a run, that whether #N's head moved is not checked: its pull ref could not be read,
+/// and the head the pull request reports (a fork's branch) is no stand-in for it.
+fn note_unchecked(found: &common::Found) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let n = found.pr.number;
+        support::aside(&format!(
+            "refs/pull/{n}/head could not be read (no access to the repository's code), so \
+             whether #{n}'s head moved is not checked"
+        ));
+    }
 }
 
 /// `head`, or, when the base repository's ref could not be read, the head `found` reports: what
@@ -536,11 +562,18 @@ fn head_or_reported(head: Option<&str>, found: &common::Found) -> String {
         .unwrap_or_default()
 }
 
-/// [`base_head`] read afresh: with no `refs/pull/N/head`, the pull request is read again rather
-/// than taken from `found`, which was read before whatever has happened since.
+/// The head to compare a commit with, read afresh: the pull ref; with none, the pull request
+/// read again rather than taken from `found`, which was read before whatever has happened since;
+/// `None` (no comparison, said once) when the ref cannot be read.
 pub(crate) async fn base_head_now(api: &Api, found: &common::Found) -> Result<Option<String>> {
-    if let Some(sha) = base_head(api, found).await? {
-        return Ok(Some(sha));
+    match pull_ref(api, found).await? {
+        PullRef::At(sha) => return Ok(Some(sha)),
+        // Nothing to compare with: the reported head is a fork's branch, not the ref.
+        PullRef::Refused => {
+            note_unchecked(found);
+            return Ok(None);
+        }
+        PullRef::Missing => {}
     }
     let (o, n) = (&found.slug.owner, &found.slug.name);
     let pr = api.repo().get_pull_request(o, n, found.index()).await?;
@@ -830,17 +863,30 @@ async fn comments_on_diff(
     keep: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
-    let commit = base_head(api, found).await?;
-    let was = head_or_reported(commit.as_deref(), found);
+    let reported = found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty());
+    // Pinned to the pull ref, or, with none readable, the head the pull request reports: a
+    // diff-based review is never sent unpinned. Checked for a move against the pull ref, or the
+    // reported head when the ref is not there; not at all when it may not be read (a fork's
+    // branch is no stand-in for it).
+    let (commit, was) = match pull_ref(api, found).await? {
+        PullRef::At(sha) => (Some(sha.clone()), sha),
+        PullRef::Missing => (reported.clone(), reported.clone().unwrap_or_default()),
+        PullRef::Refused => {
+            note_unchecked(found);
+            (reported.clone(), String::new())
+        }
+    };
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
         api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
     // The review is pinned to `commit`, so the diff has to be that commit's: a push between
     // reading the head and the download would show the new head's lines and file the comments
     // on the old one's. Read the head again, and refuse if it moved.
-    let now = base_head_now(api, found).await?.unwrap_or_default();
-    let now = now.as_str();
-    let was = was.as_str();
+    let now = match was.is_empty() {
+        true => String::new(),
+        false => base_head_now(api, found).await?.unwrap_or_default(),
+    };
+    let (now, was) = (now.as_str(), was.as_str());
     if !was.is_empty() && !now.is_empty() && now != was {
         let short = |sha: &str| sha.chars().take(7).collect::<String>();
         return Err(usage(crate::output::table::defang_line(&format!(
@@ -859,12 +905,7 @@ async fn comments_on_diff(
     let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
     let edited = editor.edit(&seed, Ext::Diff)?;
     match diff_review::parse(&diff, &seed, &edited) {
-        // Pinned to the head the diff was checked against: the pull ref, or, with none readable,
-        // the head the pull request reports. A diff-based review is never sent unpinned.
-        Ok(comments) => {
-            let commit = commit.or_else(|| Some(was.to_owned()).filter(|sha| !sha.is_empty()));
-            Ok(Edited { comments, text: edited, commit })
-        }
+        Ok(comments) => Ok(Edited { comments, text: edited, commit }),
         Err(refused) => {
             let kept = match keep(&edited) {
                 Some(path) => format!("; your comments are saved in {}", path.display()),
@@ -2232,6 +2273,45 @@ mod tests {
         let edited =
             comments_on_diff(&diff_api_moving("", ""), &at, &editor, |_| None).await.unwrap();
         assert_eq!(edited.commit.as_deref(), Some(sha.as_str()));
+    }
+
+    /// Bug this prevents: with `refs/pull/42/head` refused (403), the moved-head check compared
+    /// the pull request's `head.sha`, a fork's branch, which can move on its own; a review was
+    /// refused over a move the base repository never saw. The check is skipped, with a note.
+    #[test]
+    fn with_a_refused_pull_ref_the_moved_head_check_is_skipped() {
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: "a".repeat(40), ..Default::default() });
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42.diff",
+            Canned::text(200, DIFF),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/git/refs/pull/42/head",
+            Canned::json(
+                403,
+                r#"{"message":"token does not have at least one of required scope(s): [read:repository]"}"#,
+            ),
+        );
+        let moved =
+            format!(r#"{{"number":42,"head":{{"ref":"feature","sha":"{}"}}}}"#, "b".repeat(40));
+        let f = testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42", Canned::json(200, moved));
+        let f =
+            testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42/reviews", testing::one_page("[]"));
+        let api = testing::api(Arc::new(f));
+        let editor = Interact::for_test(NIT_EDITOR);
+        let mut result = None;
+        let said = testing::asides(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            result = Some(rt.block_on(comments_on_diff(&api, &at, &editor, |_| None)));
+        });
+        let edited = result.expect("ran").expect("not refused");
+        assert_eq!(edited.commit.as_deref(), Some("a".repeat(40).as_str()));
+        assert!(said.iter().any(|s| s.contains("not checked")), "{said:?}");
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
