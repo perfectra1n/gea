@@ -238,6 +238,22 @@ pub fn note(term: &Term, message: &str) {
     }
 }
 
+/// A line for the person at the terminal that stderr reaches, whatever stdout is: **stderr,
+/// when it is a terminal.** For what a credential printer says beside the credential, which is
+/// on stdout and often captured (`TOKEN=$(gea user token create ci)`): gating it on stdout, as
+/// [`note`] does, would hide it in exactly that case.
+///
+/// [Made inert](crate::output::table::inert), as a note is.
+pub fn aside(message: &str) {
+    #[cfg(test)]
+    if testing::aside(message) {
+        return;
+    }
+    if crate::output::tty::stream_is_terminal(crate::output::Stream::Stderr) {
+        let _ = writeln!(std::io::stderr(), "{}", crate::output::table::inert(message));
+    }
+}
+
 /// Something the caller needs even when nobody is watching. **stderr, always.**
 ///
 /// The difference from [`note`] is who the message is for. A note is advisory — a hint a human

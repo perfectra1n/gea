@@ -647,28 +647,29 @@ async fn token_create(
     emit.open_now()?;
     let created = mint::mint(&basic, &username, &args.name, &scopes).await?;
 
-    // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
-    support::note(rt.term(), "save this token now; Gitea will not show it again");
+    announce(&created, emit.machine());
+    print_created(emit, &created)
+}
+
+/// What is said beside the token, on stderr whenever that is a terminal ([`support::aside`]),
+/// so `TOKEN=$(gea user token create ci)` still tells the person it is the only chance to see
+/// it: that, a missing scope, and (unless `machine`, whose record carries them) the token's
+/// name, id and scopes.
+fn announce(created: &AccessToken, machine: bool) {
+    support::aside("save this token now; Gitea will not show it again");
     if created.scopes.is_empty() {
-        support::note(
-            rt.term(),
+        support::aside(
             "note: no --scope was specified. Token access is limited, and scopes cannot be changed later.",
         );
     }
-    if !emit.machine() {
-        support::note(
-            rt.term(),
-            &format!(
-                "created token {} (id {}) with scopes {}",
-                crate::output::table::defang_line(&created.name),
-                created.id,
-                crate::output::table::defang_line(&support::render::dash(
-                    &created.scopes.join(", ")
-                )),
-            ),
-        );
+    if !machine {
+        support::aside(&format!(
+            "created token {} (id {}) with scopes {}",
+            crate::output::table::defang_line(&created.name),
+            created.id,
+            crate::output::table::defang_line(&support::render::dash(&created.scopes.join(", "))),
+        ));
     }
-    print_created(emit, &created)
 }
 
 /// The created token as the command's output: with `--json`, `--jq` or `--template` the whole
@@ -979,6 +980,18 @@ mod tests {
             |e| print_created(e, &created),
         );
         assert_eq!(out, "0123456789abcdef\n");
+    }
+
+    /// Bug this prevents: `TOKEN=$(gea user token create ci)` showing nothing on the terminal,
+    /// not even that this is the only time the token can be seen, because the notes were gated
+    /// on stdout being a terminal. They go to stderr whenever stderr is one, whatever stdout is.
+    #[test]
+    fn the_token_notes_do_not_depend_on_stdout() {
+        let created = AccessToken { id: 3, name: "ci".into(), ..Default::default() };
+        let said = crate::cmd::support::testing::asides(|| announce(&created, false));
+        assert!(said.iter().any(|l| l.contains("save this token now")), "{said:?}");
+        assert!(said.iter().any(|l| l.contains("created token ci (id 3)")), "{said:?}");
+        assert!(said.iter().any(|l| l.contains("no --scope")), "{said:?}");
     }
 
     #[test]

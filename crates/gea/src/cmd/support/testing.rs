@@ -461,3 +461,25 @@ pub fn leaf_values(matches: &clap::ArgMatches, path: &[&str], id: &str) -> Vec<S
         .map(|raw| raw.map(|v| v.to_string_lossy().into_owned()).collect())
         .unwrap_or_default()
 }
+
+thread_local! {
+    static ASIDES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What [`super::aside`] said while `run` ran on this thread, as if stderr were a terminal.
+pub fn asides(run: impl FnOnce()) -> Vec<String> {
+    ASIDES.with(|a| *a.borrow_mut() = Some(Vec::new()));
+    run();
+    ASIDES.with(|a| a.borrow_mut().take().unwrap_or_default())
+}
+
+/// Record `message` when a test is collecting asides; whether it did.
+pub(super) fn aside(message: &str) -> bool {
+    ASIDES.with(|a| match a.borrow_mut().as_mut() {
+        Some(said) => {
+            said.push(crate::output::table::inert(message).into_owned());
+            true
+        }
+        None => false,
+    })
+}
