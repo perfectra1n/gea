@@ -879,7 +879,10 @@ async fn edit(
     // Inserted in the order the serial version inserted them, so the patch body is
     // byte-identical.
     let sent_milestone = resolved.0?;
-    if let Some(id) = sent_milestone {
+    // A clear (`-m ""`, milestone 0) is not in the patch: Gitea's `EditPullRequest` skips a
+    // milestone of 0 for everybody. The issue route clears it.
+    let clear_milestone = sent_milestone == Some(0);
+    if let Some(id) = sent_milestone.filter(|id| *id != 0) {
         body.insert("milestone".to_owned(), Value::from(id));
     }
     // Not in the patch: see `shared::write_label_change`.
@@ -895,6 +898,7 @@ async fn edit(
     if body.is_empty()
         && labels_change.is_none()
         && due.is_none()
+        && !clear_milestone
         && args.projects.is_empty()
         && links.is_empty()
         && reviewers.is_empty()
@@ -905,7 +909,7 @@ async fn edit(
     }
 
     let index = found.index();
-    let writes = Writes { labels: labels_change.as_ref(), due, body };
+    let writes = Writes { labels: labels_change.as_ref(), due, clear_milestone, body };
     let (mut updated, what) = write(rt, &api, &found, writes).await?;
     let mut steps = FollowUps::new(what, follow_ups::carried(rt, globals, &found.slug));
     let sent = sent_fields(args, sent_assignees.as_deref(), sent_milestone);
@@ -946,6 +950,8 @@ async fn edit(
 struct Writes<'a> {
     labels: Option<&'a support::resolve::LabelChange>,
     due: Option<meta::DueDate>,
+    /// Take the pull request out of its milestone, through the issue route.
+    clear_milestone: bool,
     body: Map<String, Value>,
 }
 
@@ -965,17 +971,28 @@ async fn write(
     if let Some(due) = writes.due {
         meta::set_due(api, slug, this, due).await?;
     }
+    if writes.clear_milestone {
+        // `PATCH /issues/{n}` on the pull request's number, which takes a milestone of 0 as
+        // none; the pull request route skips it.
+        let clear = shared::IssuePatch { milestone: Some(0), ..shared::IssuePatch::default() };
+        shared::patch_issue(api, slug, this, &clear).await?;
+    }
     if !writes.body.is_empty() {
         let patched = patch(rt, slug, index, Value::Object(writes.body)).await?;
         return Ok((patched, format!("pull request #{this} was updated")));
     }
-    if relabelled || writes.due.is_some() {
-        // Neither the label nor the deadline route answers with the pull request: it is read
-        // to show it.
+    if relabelled || writes.due.is_some() || writes.clear_milestone {
+        // None of the label, deadline and issue routes answers with the pull request: it is
+        // read to show it.
         let read = api.repo().get_pull_request(&slug.owner, &slug.name, index).await?;
         return Ok((read, format!("pull request #{this} was updated")));
     }
     Ok((found.pr.clone(), format!("pull request #{this} was found")))
+}
+
+/// The flag that sent milestone `id` on `pr edit`, whose clear is an empty `-m`.
+fn pr_milestone_flag(id: i64) -> &'static str {
+    if id == 0 { "-m \"\"" } else { "-m/--milestone" }
 }
 
 /// What `pr edit`'s `PATCH` sent of the fields Gitea skips, with a success, for an author who
@@ -991,11 +1008,7 @@ fn sent_fields<'a>(
     );
     shared::Asked {
         assignees: assignees.map(|sent| (sent, flags)),
-        // Not a clear (`0`): Gitea's `EditPullRequest` skips one for everybody, so its milestone
-        // still there says nothing about access.
-        milestone: milestone
-            .filter(|id| *id != 0)
-            .map(|id| (id, crate::cmd::issue::ops::milestone_flag(id))),
+        milestone: milestone.map(|id| (id, pr_milestone_flag(id))),
         labels: None,
     }
 }
@@ -1776,6 +1789,54 @@ mod tests {
             testing::body(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7"),
             serde_json::json!({"milestone": 4})
         );
+    }
+
+    /// Bug this prevents: `pr edit -m ""` doing nothing, because Gitea's pull request route
+    /// skips a milestone of 0 for everybody. The clear goes through the issue route on the pull
+    /// request's number, which takes 0 as none; a pull request still in its milestone afterwards
+    /// fails the command naming the flag.
+    #[test]
+    fn an_empty_milestone_clears_it_through_the_issue_route() {
+        use std::sync::Arc;
+
+        use gitea_core::ErrorKind;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let in_one = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7","milestone":{"id":4,"title":"1.0"}}"#;
+        let out = r#"{"number":7,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = |after: &'static str| {
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            let fake = testing::on_fn(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/pulls/7",
+                move |_| {
+                    let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Canned::json(200, if n == 0 { in_one } else { after })
+                },
+            );
+            Arc::new(testing::on(
+                fake,
+                "PATCH",
+                "/api/v1/repos/o/r/issues/7",
+                Canned::json(201, r#"{"number":7,"title":"t","state":"open"}"#),
+            ))
+        };
+        let argv = ["pr", "edit", "7", "-m", "", "-R", "o/r"];
+        let cleared = fake(out);
+        testing::run_argv(&argv, cleared.clone(), testing::checkout).unwrap();
+        assert_eq!(
+            testing::body(&cleared, "PATCH", "/api/v1/repos/o/r/issues/7"),
+            serde_json::json!({"milestone": 0})
+        );
+        assert!(testing::calls(&cleared, "PATCH", "/api/v1/repos/o/r/pulls/7").is_empty());
+
+        let kept = fake(in_one);
+        let e = testing::run_argv(&argv, kept, testing::checkout).unwrap_err();
+        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(failed[0].0, r#"apply -m """#);
     }
 
     /// Bug this prevents: `pr edit --deadline` sent in the `PATCH` at 23:59:59 UTC+13, overdue
