@@ -655,7 +655,7 @@ pub fn in_checkout_of(
     repo: &gitea_core::context::RepoContext,
     instead: &str,
 ) -> Result<()> {
-    if crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), repo)? {
+    if crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &rt.remote_targets(), repo)? {
         return Ok(());
     }
     Err(usage(format!(

@@ -271,11 +271,13 @@ pub(crate) fn remote_in(
 /// very checkout (the fork whose `origin` is `me/r`, pinned to the upstream `o/r`, is the usual
 /// case), or some remote points at it, as `upstream` does in a fork's checkout.
 ///
-/// A remote whose URL names a host gea does not know (an SSH alias, `git@work-forge:o/r.git`)
-/// points at `repo` when its `owner/name` is `repo`'s: no URL parser can say more of it.
+/// An SSH remote whose host is none of the `saved` ones (an alias, `git@work-forge:o/r.git`)
+/// points at `repo` when its `owner/name` is `repo`'s: no URL parser can say more of it. One on
+/// a saved host is that host's, and is `repo` only when that host is `repo`'s (`host`).
 pub(crate) fn is_checkout_of(
     git: &dyn GitCtx,
     host: gitea_core::context::remote_url::RemoteTarget<'_>,
+    saved: &[gitea_core::context::remote_url::RemoteTarget<'_>],
     repo: &gitea_core::context::RepoContext,
 ) -> Result<bool> {
     use gitea_core::context::{RepoSource, remote_url};
@@ -287,9 +289,12 @@ pub(crate) fn is_checkout_of(
     }
     let remotes = git.remotes()?;
     let urls = remotes.iter().flat_map(|r| r.urls());
-    Ok(urls.filter_map(remote_url::parse).any(|url| {
-        url.is_ssh_like()
-            && url.path.parse::<RepoSlug>().is_ok_and(|there| there.same_repo(&repo.slug))
+    Ok(urls.map(|url| remote_url::resolve(url, saved)).any(|found| match found {
+        remote_url::Resolution::UnknownHost { url } => {
+            url.is_ssh_like()
+                && url.path.parse::<RepoSlug>().is_ok_and(|there| there.same_repo(&repo.slug))
+        }
+        _ => false,
     }))
 }
 
@@ -311,6 +316,7 @@ mod tests {
     /// the commits here p/q's, and `-R x/y` making them x/y's.
     #[test]
     fn a_checkout_is_of_what_its_remotes_name_not_of_what_was_saved_for_them() {
+        let elsewhere = gitea_core::config::HostKey::parse("b.example").unwrap();
         use gitea_core::context::{FakeGit, RepoContext, RepoSource};
         let pinned = |value: &str| RepoSource::GitConfig {
             remote: "origin".to_owned(),
@@ -334,6 +340,10 @@ mod tests {
             ("git@work-forge:o/r.git", RepoSource::Flag, true),
             ("git@work-forge:me/r.git", RepoSource::Flag, false),
             ("git@github.com:o/r.git", RepoSource::Env { var: "GEA_REPO".into() }, true),
+            // An SSH remote on another saved host is that host's repository, whatever its name:
+            // `-R o/r --host git.example.com` in a checkout of `b.example`'s `o/r`.
+            ("git@b.example:o/r.git", RepoSource::Flag, false),
+            ("ssh://git@b.example/o/r.git", RepoSource::Env { var: "GEA_REPO".into() }, false),
         ] {
             let git = FakeGit::repo().with_branch("feat").with_remote("origin", url);
             let repo = RepoContext {
@@ -342,7 +352,9 @@ mod tests {
                 slug: RepoSlug::new("o", "r"),
                 source: source.clone(),
             };
-            let got = is_checkout_of(&git, target(&host()), &repo).unwrap();
+            let here = host();
+            let saved = [target(&here), target(&elsewhere)];
+            let got = is_checkout_of(&git, target(&here), &saved, &repo).unwrap();
             assert_eq!(got, expected, "{url} {source:?}");
         }
     }
