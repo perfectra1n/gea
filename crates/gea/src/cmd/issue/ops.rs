@@ -2499,7 +2499,7 @@ mod tests {
         };
         assert_eq!(what, "issue #1 was updated");
         assert_eq!(done, &["set the due date"]);
-        assert_eq!(failed[0].0, "change the labels");
+        assert_eq!(failed[0].0, "add the labels");
         assert!(retry.iter().any(|r| r.to_string().contains("--add-label bug")), "{retry:?}");
     }
 
@@ -2541,6 +2541,45 @@ mod tests {
         let e = result.unwrap_err();
         let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
         assert_eq!(what, "issue #1 was updated");
+    }
+
+    /// Bug this prevents: `--add-label bug --remove-label ci` whose `POST` went through and
+    /// whose `DELETE` failed reported as one failed step, the issue shown as found and not read
+    /// again, though `bug` was on it. The add and the removals are steps of their own.
+    #[test]
+    fn a_label_added_before_a_removal_failed_counts_as_written() {
+        let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":4,"name":"ci"}]}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(200, one),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            testing::one_page(r#"[{"id":3,"name":"bug"},{"id":4,"name":"ci"}]"#),
+        );
+        let fake =
+            testing::on(fake, "POST", "/api/v1/repos/o/r/issues/1/labels", Canned::json(200, "[]"));
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/issues/1/labels/4",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--add-label", "bug", "--remove-label", "ci", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &["add the labels"]);
+        assert_eq!(failed[0].0, "remove the labels");
+        assert!(out.contains("Updated issue #1"), "{out}");
     }
 
     /// Bug this prevents: "Updated issue #1" printed over an edit whose only change, a label,

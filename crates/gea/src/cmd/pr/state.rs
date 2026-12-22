@@ -18,7 +18,7 @@
 //! 2. `--add-label`/`--remove-label` rather than `--label`, because the API replaces the whole set.
 //!    An edit with replace-semantics silently discards labels somebody else added between your read
 //!    and your write. The labels are not in the `PATCH` at all: they go through the issue label
-//!    routes, as `issue edit`'s do (`shared::write_label_change`), because a whole set keeps one
+//!    routes, as `issue edit`'s do (`shared::side_writes`), because a whole set keeps one
 //!    label per exclusive scope by name order rather than the one added.
 
 use clap::Args as ClapArgs;
@@ -1076,7 +1076,7 @@ async fn edit(
     if let Some(id) = sent_milestone.filter(|id| *id != 0) {
         body.insert("milestone".to_owned(), Value::from(id));
     }
-    // Not in the patch: see `shared::write_label_change`.
+    // Not in the patch: see `shared::side_writes`.
     let (labels_change, notes) = resolved.1?.unzip();
     let mut notes = notes.unwrap_or_default();
     let sent_assignees = resolved.2?;
@@ -2157,7 +2157,7 @@ mod tests {
         let e = testing::run_argv(&argv, patched, testing::checkout).unwrap_err();
         let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
         assert_eq!(what, "pull request #7 was updated");
-        assert_eq!(failed[0].0, "change the labels");
+        assert_eq!(failed[0].0, "add the labels");
     }
 
     /// Bug this prevents: `pr edit --add-label bug` with a token that has `write:repository` but

@@ -637,21 +637,39 @@ pub async fn side_writes(
 ) -> Result<(bool, bool)> {
     let mut wrote = false;
     let mut cleared = false;
-    if let Some((change, add, remove)) = w.labels
-        && (!change.add.is_empty() || !change.remove.is_empty())
-    {
-        let mut retry = steps.gea(format_args!("{group} edit {n}"));
-        for name in add {
-            retry = retry.flag_value("--add-label", name);
+    // The added labels (`POST …/labels`) and the removed ones (a `DELETE` each), each a step: a
+    // `POST` that went through is written, whatever a `DELETE` after it answers. Never the whole
+    // set, as `PUT …/labels` or a pull request's `PATCH` with `labels` would send it: Gitea
+    // replaces a whole set keeping one label per exclusive scope, the last in name order, so
+    // `--add-label prio/high` over `prio/low` would keep `prio/low`; a label added alone takes
+    // the others of its scope off.
+    if let Some((change, add, remove)) = w.labels {
+        let scoped =
+            |e| needs_issue_scope(e, &format!("{group} edit"), "--add-label/--remove-label");
+        if !change.add.is_empty() {
+            let mut retry = steps.gea(format_args!("{group} edit {n}"));
+            for name in add {
+                retry = retry.flag_value("--add-label", name);
+            }
+            let result = add_labels(api, slug, n, &change.add).await.map(|_| ()).map_err(scoped);
+            wrote |= steps.record("add the labels".to_owned(), retry, result)?;
         }
-        for name in remove {
-            retry = retry.flag_value("--remove-label", name);
+        if !change.remove.is_empty() {
+            let mut retry = steps.gea(format_args!("{group} edit {n}"));
+            for name in remove {
+                retry = retry.flag_value("--remove-label", name);
+            }
+            let mut result = Ok(());
+            let issues = api.issue();
+            for id in &change.remove {
+                let removed = issues.remove_label(&slug.owner, &slug.name, n.get(), id.get());
+                if let Err(e) = removed.await {
+                    result = Err(scoped(e));
+                    break;
+                }
+            }
+            wrote |= steps.record("remove the labels".to_owned(), retry, result)?;
         }
-        let result = write_label_change(api, slug, n, change).await.map(|_| ());
-        let result = result.map_err(|e| {
-            needs_issue_scope(e, &format!("{group} edit"), "--add-label/--remove-label")
-        });
-        wrote |= steps.record("change the labels".to_owned(), retry, result)?;
     }
     if let Some(due) = w.due {
         let (what, retry) = match due {
@@ -683,30 +701,6 @@ pub async fn side_writes(
         wrote |= cleared;
     }
     Ok((wrote, cleared))
-}
-
-/// Write `change`, an `--add-label`/`--remove-label` edit, to issue or pull request `index`
-/// through the label endpoints: `POST …/labels` for the added labels, then a `DELETE` for each
-/// removed one. Answers whether anything was written.
-///
-/// Never the whole set, as `PUT …/labels` or a pull request's `PATCH` with `labels` would send
-/// it: Gitea replaces a whole set by keeping one label per exclusive scope, the *last* of them
-/// in name order, so `--add-label prio/high` on a pull request carrying `prio/low` would keep
-/// `prio/low`. Adding a label alone takes the other labels of its scope off, which is what
-/// adding a scoped label means. `gea issue edit` and `gea pr edit` both go through here.
-pub async fn write_label_change(
-    api: &Api,
-    slug: &RepoSlug,
-    index: IssueIndex,
-    change: &support::resolve::LabelChange,
-) -> Result<bool> {
-    if !change.add.is_empty() {
-        add_labels(api, slug, index, &change.add).await?;
-    }
-    for id in &change.remove {
-        api.issue().remove_label(&slug.owner, &slug.name, index.get(), id.get()).await?;
-    }
-    Ok(!change.add.is_empty() || !change.remove.is_empty())
 }
 
 /// `POST /repos/{owner}/{repo}/issues/{index}/labels` with label **ids**.
