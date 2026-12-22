@@ -56,7 +56,7 @@ Choose --public or --private, or answer the visibility prompt.
 pub struct Args {
     /// `owner/name`, or a bare name in your own account; a URL names its repository on this
     /// instance
-    #[arg(value_name = "OWNER/NAME")]
+    #[arg(value_name = "OWNER/NAME", value_parser = repo_name_arg)]
     pub name: Option<RepoArg>,
 
     /// Anyone can read it
@@ -584,14 +584,22 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args, who: &mut Me) -> Result<
 /// account, which is held to Gitea's rules for a repository's name rather than read for an
 /// address (`widget@2` is a name Gitea refuses, not credentials without a URL).
 fn bare_name(typed: &str) -> Result<RepoArg> {
-    if !typed.contains('/') && !crate::args::url::gitea_repo_name(typed.trim()) {
-        return Err(usage(format!(
+    repo_name_arg(typed).map_err(gitea_core::Error::from)
+}
+
+/// The repository argument: a bare name (no `/`, no URL) held to Gitea's rules for a
+/// repository's name, so `widget@2` hears which characters a name may hold rather than that
+/// credentials need a URL; anything else read as a repository argument is.
+fn repo_name_arg(typed: &str) -> std::result::Result<RepoArg, crate::args::Refusal> {
+    let bare = !typed.contains('/') && !gitea_core::types::written_as_url(typed);
+    // A clone URL's `.git` is dropped from a bare name, as the repository argument drops it.
+    if bare && !crate::args::url::gitea_repo_name(typed.trim().trim_end_matches(".git")) {
+        return Err(crate::args::Refusal::new(format!(
             "{typed:?} is not a name Gitea takes for a repository: ASCII letters, digits, `-`, \
-             `_` and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom; \
-             pass the name as the argument"
+             `_` and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom"
         )));
     }
-    typed.parse::<RepoArg>().map_err(gitea_core::Error::from)
+    typed.parse::<RepoArg>()
 }
 
 /// The repository `typed` names on `host`: `owner/name`, a URL of one on this instance (whose
@@ -1384,7 +1392,15 @@ mod tests {
         let e = bare_name("widget@2").unwrap_err().to_string();
         assert!(e.contains("letters, digits") && !e.contains("credentials"), "{e}");
         assert_eq!(bare_name("widget-2").unwrap().name(), "widget-2");
+        assert_eq!(bare_name("widget.git").unwrap().name(), "widget");
         assert_eq!(bare_name("acme/widget").unwrap().owner(), Some("acme"));
+        // The argument too.
+        let words: Vec<std::ffi::OsString> =
+            ["gea", "repo", "create", "widget@2"].into_iter().map(Into::into).collect();
+        let Err(crate::exit::Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+            panic!("widget@2 was not refused as gea's usage error");
+        };
+        assert!(e.to_string().contains("letters, digits"), "{e}");
     }
 
     #[test]
