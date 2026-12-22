@@ -833,3 +833,44 @@ fn an_https_checkout_never_falls_back_to_its_instance_over_http() {
     assert!(!out.status.success() && said.contains("over plain http"), "{said}");
     assert!(heads(&seen).is_empty(), "{:?}", heads(&seen));
 }
+
+/// Bug this prevents: `setup-git --local` for an instance under a prefix writing the root
+/// instance's `useHttpPath` into this checkout's configuration, though the root's helper is set
+/// in the global one. Only the prefixed instance's own path is written, in setup-git's scope.
+#[test]
+fn setting_up_an_instance_below_the_root_writes_nothing_of_the_roots() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let entries = [
+        host_entry(&name, &base, "root-token"),
+        host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+    ];
+    write_hosts(dir.path(), Some(&name), &entries);
+    let home = dir.path();
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/sub/o/r.git"));
+    let git_get = |scope: &str, key: &str| {
+        let out = std::process::Command::new("git")
+            .args(["config", scope, "--get", key])
+            .current_dir(&clone)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("HOME", home)
+        .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git", "--host", &format!("{name}/sub"), "--local"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(git_get("--local", &format!("credential.{base}/sub.useHttpPath")), "true");
+    assert_eq!(git_get("--local", &format!("credential.{base}.useHttpPath")), "");
+    assert_eq!(git_get("--global", &format!("credential.{base}.useHttpPath")), "");
+}

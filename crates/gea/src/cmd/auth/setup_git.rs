@@ -255,7 +255,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let entry = hosts
                 .get(key)
                 .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
-            let paths = needing_the_path(hosts.hosts(), entry);
+            let paths = needing_the_path(entry);
             let (steps, left) =
                 stale_only(plan(entry, &helper, mode, &paths), |k| read_all(k, &scope));
             let notes: Vec<String> = insecure_note(entry)
@@ -390,28 +390,15 @@ fn local_checkout() -> Result<PathBuf> {
 }
 
 /// The addresses git must send a repository's path for when it asks about `entry`
-/// (`credential.<url>.useHttpPath`), so the helper can tell `entry` from another saved instance
-/// on the same host and port.
+/// (`credential.<url>.useHttpPath`): a subpath install's own, always, since anything else may
+/// sit behind the same proxy, and git sends the path to a helper only when asked to.
 ///
-/// A subpath install needs it always: anything else may sit behind the same proxy. The
-/// instance at the root needs it once another saved instance shares its address, whichever was
-/// set up first, as without the path the helper cannot say which of the two git means and
-/// answers neither; setting up one below it sets the root's too.
-fn needing_the_path(saved: &[HostEntry], entry: &HostEntry) -> Vec<String> {
-    let authority = |h: &HostEntry| h.name.as_read().authority().to_owned();
-    let is_root = |h: &HostEntry| h.name.as_read().subpath().is_empty();
-    let sharing: Vec<&HostEntry> =
-        saved.iter().filter(|h| authority(h) == authority(entry)).collect();
-    let mut urls = Vec::new();
-    if !is_root(entry) || sharing.len() > 1 {
-        urls.push(entry.url.trim_end_matches('/').to_owned());
-    }
-    if !is_root(entry)
-        && let Some(root) = sharing.iter().find(|h| is_root(h))
-    {
-        urls.push(root.url.trim_end_matches('/').to_owned());
-    }
-    urls
+/// The instance at the root of an address needs none: the helper takes a request with no path
+/// for the instance at the root (see `git_credential`), so no other instance's configuration
+/// is ever written, in whatever scope its own helper is set.
+fn needing_the_path(entry: &HostEntry) -> Vec<String> {
+    let under_a_prefix = !entry.name.as_read().subpath().is_empty();
+    under_a_prefix.then(|| entry.url.trim_end_matches('/').to_owned()).into_iter().collect()
 }
 
 /// An address of a saved instance git calls gea for whose path git does not send, although
@@ -443,14 +430,7 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
         if gea_helper_path(value.trim()).is_none() {
             continue;
         }
-        // The root's requests are answered without a path (the helper takes a request with
-        // none for the instance at the root); one under a prefix needs it.
-        let under_a_prefix = |url: &String| {
-            hosts.hosts().iter().any(|h| {
-                h.url.trim_end_matches('/') == url && !h.name.as_read().subpath().is_empty()
-            })
-        };
-        for url in needing_the_path(hosts.hosts(), entry).into_iter().filter(under_a_prefix) {
+        for url in needing_the_path(entry) {
             let sent =
                 read(&["config", "--type=bool", "--get-urlmatch", "credential.useHttpPath", &url])
                     .is_some_and(|v| v == "true");
@@ -809,21 +789,22 @@ mod tests {
 
     /// The plan for `e` as the only saved host.
     fn plan_alone(e: &HostEntry, mode: HelperMode) -> Vec<Step> {
-        plan(e, H, mode, &needing_the_path(std::slice::from_ref(e), e))
+        plan(e, H, mode, &needing_the_path(e))
     }
 
-    /// Bug this prevents: of two instances behind one address, git asking without the path for
-    /// the one at the root, and the helper then unable to say which it meant. Once another
-    /// shares its address, the root's path is sent too, whichever was set up first.
+    /// Bug this prevents: setting up an instance under a prefix writing the root instance's
+    /// `useHttpPath` in setup-git's own scope, whatever scope the root's helper is set in. Only
+    /// an instance under a prefix needs the path: the helper takes a request without one for
+    /// the instance at the root.
     #[test]
     fn instances_sharing_an_address_have_git_send_the_path() {
         let saved =
             ["https://h.example", "https://h.example/gitea", "https://o.example"].map(entry);
         let [root, sub, other] = &saved;
-        assert_eq!(needing_the_path(&saved, root), ["https://h.example"]);
-        assert_eq!(needing_the_path(&saved, sub), ["https://h.example/gitea", "https://h.example"]);
-        assert!(needing_the_path(&saved, other).is_empty());
-        assert!(needing_the_path(std::slice::from_ref(root), root).is_empty());
+        // The root's is never written, in no scope: a request with no path is the root's.
+        assert!(needing_the_path(root).is_empty());
+        assert_eq!(needing_the_path(sub), ["https://h.example/gitea"]);
+        assert!(needing_the_path(other).is_empty());
     }
 
     fn argvs(steps: &[Step], scope: &ConfigScope) -> Vec<String> {
