@@ -8,12 +8,13 @@ use gitea_core::types::ids::IssueIndex;
 
 /// A pull request as the user named it: a number, a URL, or a branch.
 ///
-/// Every `gea pr` positional takes one, and `gea ci` takes one inside its own target. Parsing
-/// fails only for a value written as a number that is none: a value that is neither a number nor
-/// a pull request URL is a branch name, and
-/// whether that branch has a pull request is the server's question. The text is kept as typed,
-/// because the commands that echo a selector back (a hint, a "these disagree" refusal) must echo
-/// what the user wrote, except for a URL's credentials, which are masked before it is kept.
+/// Every `gea pr` positional takes one, and `gea ci` takes one inside its own target. A value
+/// that is neither a number nor a pull request URL is a branch name, and whether that branch has
+/// a pull request is the server's question. Parsing refuses two things: a value written as a
+/// number that is none (`0`, `-3`, too large), and an address that names no pull request or
+/// surely carries credentials (an issue's URL, `USER:PASS@HOST/…`). The text echoed back (a
+/// hint, a "these disagree" refusal) is the value as typed through the broad display masking
+/// ([`gitea_core::types::masked`]); a branch is looked up as typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrSelector {
     typed: String,
