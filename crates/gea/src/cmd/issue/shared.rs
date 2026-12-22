@@ -54,14 +54,13 @@ use std::io::Write as _;
 use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::http::Request;
+use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
 };
-use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
-use super::meta::DueDate;
 use crate::args::OpenClosed;
 use crate::cmd::support;
 use crate::cmd::support::emit::Emit;
@@ -197,9 +196,6 @@ pub struct IssuePatch {
     pub assignees: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone: Option<i64>,
-    /// A date or a clear, never both; see [`DueDate`].
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub due: Option<DueDate>,
     /// The branch or tag the issue refers to; `""` clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
@@ -220,8 +216,10 @@ pub struct MilestonePatch {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<OpenClosed>,
+    /// The day as [`crate::args::DueDay::api_form`] writes it, which Gitea moves to the end of
+    /// that day in its own zone.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_on: Option<Timestamp>,
+    pub due_on: Option<String>,
 }
 
 impl MilestonePatch {

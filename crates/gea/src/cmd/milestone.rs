@@ -18,11 +18,12 @@ use gitea_model::{Issue, Milestone};
 
 use gitea_core::types::ids::IssueIndex;
 
-use crate::args::{Deadline, IssueKind, OpenClosed, StateFilter, YesArg};
+use crate::args::{DueDay, IssueKind, OpenClosed, StateFilter, YesArg};
 use crate::cmd::issue::ops as issue_ops;
 use crate::cmd::issue::shared::{self, Cx, IssuePatch, MilestonePatch, Outcome};
 use crate::cmd::support;
 use crate::cmd::support::emit::{Emit, FieldTable, Prepared};
+use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::render::Blank;
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::value_file::{self, FileArg, Shape};
@@ -131,9 +132,9 @@ pub struct CreateArgs {
     #[arg(value_name = "TITLE")]
     pub title: String,
 
-    /// Due date: YYYY-MM-DD, or a full RFC 3339 timestamp
+    /// Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
     #[arg(short = 'd', long, value_name = "DATE")]
-    pub deadline: Option<Deadline>,
+    pub deadline: Option<DueDay>,
 
     /// What the milestone is for
     #[arg(long, value_name = "TEXT", conflicts_with = "description_file")]
@@ -166,9 +167,9 @@ pub struct EditArgs {
     #[arg(long = "title", value_name = "TITLE")]
     pub new_title: Option<String>,
 
-    /// New due date: YYYY-MM-DD, or a full RFC 3339 timestamp
+    /// New due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
     #[arg(short = 'd', long, value_name = "DATE")]
-    pub deadline: Option<Deadline>,
+    pub deadline: Option<DueDay>,
 
     /// New description
     #[arg(long, value_name = "TEXT")]
@@ -315,13 +316,15 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         )));
     }
     let description = create_description(cx, a, existing.as_ref())?;
-    let due = a.deadline.map(|Deadline(due)| due);
+    let due = a.deadline;
     if let Some(existing) = existing {
         // Only what differs from the milestone as it is: a value it already has is no change.
         let patch = MilestonePatch {
             description: description.filter(|d| *d != existing.description),
             state: a.state.filter(|s| existing.state != gitea_model::StateType::from(s.as_str())),
-            due_on: due.filter(|d| existing.due_on.as_ref() != Some(d)),
+            due_on: due
+                .filter(|d| existing.due_on.is_none_or(|at| !d.is_at(at)))
+                .map(DueDay::api_form),
             ..MilestonePatch::default()
         };
         if patch.is_empty() {
@@ -338,11 +341,31 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     let body = gitea_model::CreateMilestoneOption {
         title: Some(title.to_owned()),
         description,
-        due_on: due,
+        // On the day almost everywhere until the `PATCH` below moves it to the day's end in the
+        // server's zone, which a create does not: it keeps the instant sent.
+        due_on: due.map(DueDay::instant),
         state: a.state.map(|s| gitea_model::StateType::from(s.as_str())),
     };
-    let milestone = cx.api.issue().create_milestone(cx.owner()?, cx.name()?, &body).await?;
-    emit(cx, &milestone, "Created")
+    let mut milestone = cx.api.issue().create_milestone(cx.owner()?, cx.name()?, &body).await?;
+    let mut steps =
+        FollowUps::new(format!("milestone {:?} was created", milestone.title), cx.carried.clone());
+    if let Some(due) = due {
+        let retry = steps
+            .gea_with("milestone edit", &[&milestone.title])
+            .flag_value("-d", &due.to_string());
+        let patch = MilestonePatch { due_on: Some(due.api_form()), ..MilestonePatch::default() };
+        match shared::patch_milestone(cx, milestone.id, &patch).await {
+            Ok(patched) => {
+                milestone = patched;
+                steps.record("set the due date".to_owned(), retry, Ok(()))?;
+            }
+            Err(e) => {
+                steps.record("set the due date".to_owned(), retry, Err(e))?;
+            }
+        }
+    }
+    emit(cx, &milestone, "Created")?;
+    steps.finish()
 }
 
 /// The description `create` sends: `--description` or `-F`, then the editor seeded with it, or
@@ -385,8 +408,8 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         state,
         ..MilestonePatch::default()
     };
-    if let Some(Deadline(due)) = a.deadline {
-        patch.due_on = Some(due);
+    if let Some(due) = a.deadline {
+        patch.due_on = Some(due.api_form());
     }
     if patch.is_empty() {
         return Err(support::usage(
@@ -1367,6 +1390,50 @@ mod output_contract {
             assert_eq!(
                 t::body(&fake, "POST", "/api/v1/repos/o/r/milestones"),
                 serde_json::json!({"title": "2.0", "state": "closed", "description": "the plan\n"})
+            );
+        }
+
+        /// Bug this prevents: `create -d 2026-12-31` stored as midnight UTC, which Gitea keeps as
+        /// sent, so the milestone was overdue for the whole of its last day. The create is
+        /// followed by a `PATCH` of the day, which Gitea moves to the end of that day in its own
+        /// zone; an edit sends the day the same way.
+        #[test]
+        fn a_due_date_is_moved_to_the_end_of_its_day_by_a_patch() {
+            let created =
+                r#"{"id":9,"title":"2.0","state":"open","due_on":"2026-12-31T10:59:59Z"}"#;
+            let fake =
+                t::on(fake(), "POST", "/api/v1/repos/o/r/milestones", Canned::json(201, created));
+            let fake = t::on(
+                fake,
+                "PATCH",
+                "/api/v1/repos/o/r/milestones/9",
+                Canned::json(200, r#"{"id":9,"title":"2.0","state":"open"}"#),
+            );
+            let fake = Arc::new(t::on(
+                fake,
+                "PATCH",
+                "/api/v1/repos/o/r/milestones/7",
+                Canned::json(200, r#"{"id":7,"title":"1.0","state":"open"}"#),
+            ));
+            let argv =
+                ["milestone", "create", "2.0", "-d", "2026-12-31T22:00:00-05:00", "-R", "o/r"];
+            let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap();
+            assert_eq!(
+                t::body(&fake, "PATCH", "/api/v1/repos/o/r/milestones/9"),
+                serde_json::json!({"due_on": "2026-12-31T00:00:00Z"}),
+                "the day as written, not its UTC date"
+            );
+            let (result, _) = t::run_captured(
+                &["milestone", "edit", "1.0", "-d", "2027-01-15", "-R", "o/r"],
+                fake.clone(),
+                t::checkout,
+            );
+            result.unwrap();
+            let edits = t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7");
+            assert_eq!(
+                edits.last().map(|c| c.body_str()).as_deref(),
+                Some(r#"{"due_on":"2027-01-15T00:00:00Z"}"#)
             );
         }
 

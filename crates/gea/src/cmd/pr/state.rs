@@ -808,15 +808,12 @@ async fn edit(
     if let Some(names) = resolved.2? {
         body.insert("assignees".to_owned(), Value::from(names));
     }
-    // The same `due_date` / `unset_due_date` an issue edit sends: one serialisation.
-    if let Some(Value::Object(due)) =
-        args.deadline.change().map(|due| support::to_value(&due)).transpose()?
-    {
-        body.extend(due);
-    }
+    // Not in the patch, as an issue edit's is not: see `meta::set_due`.
+    let due = args.deadline.change();
 
     if body.is_empty()
         && labels_change.is_none()
+        && due.is_none()
         && args.projects.is_empty()
         && links.is_empty()
         && reviewers.is_empty()
@@ -831,11 +828,15 @@ async fn edit(
         Some(change) => shared::write_label_change(&api, &found.slug, this, change).await?,
         None => false,
     };
+    if let Some(due) = due {
+        meta::set_due(&api, &found.slug, this, due).await?;
+    }
     let (mut updated, what) = if !body.is_empty() {
         let patched = patch(rt, &found.slug, index, Value::Object(body)).await?;
         (patched, format!("pull request #{this} was updated"))
-    } else if relabelled {
-        // The label routes answer with the labels alone: the pull request is read to show it.
+    } else if relabelled || due.is_some() {
+        // Neither the label nor the deadline route answers with the pull request: it is read
+        // to show it.
         let read = api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await?;
         (read, format!("pull request #{this} was updated"))
     } else {
@@ -1546,9 +1547,11 @@ mod tests {
         assert_eq!(testing::calls(&fake, "DELETE", route).len(), 1);
     }
 
-    /// `pr edit` sends the same due-date fields `issue edit` does.
+    /// Bug this prevents: `pr edit --deadline` sent in the `PATCH` at 23:59:59 UTC+13, overdue
+    /// thirteen hours early on a server at UTC. It goes through the deadline route an issue
+    /// edit uses, which keeps it on its day in the server's zone, and the `PATCH` is not sent.
     #[test]
-    fn pr_edit_sends_the_same_due_date_fields() {
+    fn pr_edit_sets_the_due_date_through_the_deadline_route() {
         use std::sync::Arc;
 
         use gitea_core::http::transport::Canned;
@@ -1562,27 +1565,29 @@ mod tests {
             "/api/v1/repos/o/r/pulls/7",
             Canned::json(200, pr),
         );
+        let deadline = "/api/v1/repos/o/r/issues/7/deadline";
         let fake = Arc::new(testing::on(
             fake,
-            "PATCH",
-            "/api/v1/repos/o/r/pulls/7",
-            Canned::json(200, pr),
+            "POST",
+            deadline,
+            Canned::json(201, r#"{"due_date":null}"#),
         ));
         for (flag, want) in [
             (
                 &["--deadline", "2026-12-31"][..],
-                serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"}),
+                serde_json::json!({"due_date": "2026-12-31T00:00:00Z"}),
             ),
-            (&["--remove-deadline"][..], serde_json::json!({"unset_due_date": true})),
+            (&["--remove-deadline"][..], serde_json::json!({"due_date": null})),
         ] {
             let mut argv = vec!["pr", "edit", "7", "-R", "o/r"];
             argv.extend_from_slice(flag);
             testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
-            let calls = testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7");
+            let calls = testing::calls(&fake, "POST", deadline);
             let sent: serde_json::Value =
-                serde_json::from_str(&calls.last().expect("a patch").body_str()).unwrap();
+                serde_json::from_str(&calls.last().expect("a deadline").body_str()).unwrap();
             assert_eq!(sent, want);
         }
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/pulls/7").is_empty());
     }
 
     /// Bug this prevents: `pr edit <URL of another repository's pull request>` printing a retry

@@ -120,18 +120,18 @@ impl FromStr for CalendarDay {
     }
 }
 
-/// An issue's or pull request's due date: a calendar day, written as `YYYY-MM-DD` or as an RFC
-/// 3339 timestamp whose date, as written, is the day (`2026-12-31T22:00:00-05:00` is the 31st,
-/// though it is the 1st in UTC). Its time of day is not kept: Gitea shows a due date as a day.
+/// A due date: a calendar day, written as `YYYY-MM-DD` or as an RFC 3339 timestamp whose date,
+/// as written, is the day (`2026-12-31T22:00:00-05:00` is the 31st, though it is the 1st in UTC).
+/// Its time of day is not kept: Gitea shows a due date as a day.
 ///
-/// Gitea stores a created due date as the instant sent, but moves an edited one to 23:59:59 of
-/// its day in the offset it was written in, and shows either in the server's own zone. So a
-/// create sends [`DueDay::instant`], 23:59:59 at UTC+13 (10:59:59 UTC), which is on the day in
-/// every zone from UTC-10 to UTC+13 (only zones east of UTC+13, UTC+13:45 and UTC+14, see the
-/// next day, and UTC-11 and -12 the previous one), and an edit sends the same instant written at UTC+13
-/// ([`DueDay::edit_form`]), which Gitea leaves where it is. `create --deadline D` and `edit
-/// --deadline D` then read back the same, and the server shows D whatever its zone. Milestones
-/// keep the instant itself ([`Deadline`]).
+/// Gitea keeps a due date at 23:59:59 of its day in the server's own time zone, which no client
+/// can know, and only its deadline routes put it there: `POST /issues/{n}/deadline`, and a
+/// milestone's `PATCH` (`ParseAPIDeadlineToEndOfDay`, `ApplyAPIDeadlineTimestamp`), each of which
+/// takes the date of what it is sent. So an issue's or pull request's due date is set through
+/// the deadline route, as Gitea's own page sets it, and a new milestone's is sent again in a
+/// `PATCH` once the milestone exists, in [`DueDay::api_form`]. A create stores the instant it
+/// is sent as it is, so `--deadline 2026-12-31` sent as one instant would be overdue hours early
+/// or late depending on the server's zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DueDay {
     day: jiff::civil::Date,
@@ -157,12 +157,14 @@ impl FromStr for DueDay {
 }
 
 impl DueDay {
-    /// The offset a due date is written at: UTC+13, so the instant below is on the day from New
+    /// The offset [`DueDay::instant`] is written at: UTC+13, so it is on the day from New
     /// Zealand's summer and Tonga to UTC-10; only zones east of UTC+13 (UTC+13:45, UTC+14) see
     /// the next day.
     const AT: i8 = 13;
 
-    /// The instant a due date on this day is: 23:59:59 at UTC+13, 10:59:59 UTC.
+    /// An instant on this day almost everywhere, 23:59:59 at UTC+13 (10:59:59 UTC): what a
+    /// milestone's create carries, which keeps the instant it is sent, until the `PATCH` after it
+    /// moves it to the end of the day in the server's zone.
     pub fn instant(self) -> Timestamp {
         // Fails only at the ends of what a timestamp holds; the instant given is the fallback.
         self.day
@@ -171,10 +173,42 @@ impl DueDay {
             .map_or(self.at, |end| Timestamp::from_jiff(end.timestamp()))
     }
 
-    /// [`DueDay::instant`] as an edit sends it: written at UTC+13, so the day Gitea reads from it,
-    /// and the end of that day it moves it to, are this day and this instant.
-    pub fn edit_form(self) -> String {
-        format!("{}T23:59:59+{:02}:00", self.day, Self::AT)
+    /// The day as Gitea's deadline routes take it: midnight UTC of the day, an RFC 3339 instant
+    /// every version reads, whose date (in the offset written, UTC) is the day. Gitea moves it to
+    /// 23:59:59 of that date in its own zone.
+    pub fn api_form(self) -> String {
+        format!("{}T00:00:00Z", self.day)
+    }
+
+    /// Whether `at`, a due date Gitea stored, is on this day: 23:59:59 of it in some zone from
+    /// UTC-12 to UTC+14, which is where Gitea keeps a due date in its own zone. A stored instant
+    /// that is no day's end (one a create stored as sent) is on no day, so it is sent again.
+    pub fn is_at(self, at: Timestamp) -> bool {
+        let at = at.as_jiff();
+        // Every offset in use is a whole number of quarter hours.
+        (-12 * 4..=14 * 4).any(|quarters: i32| {
+            let Ok(offset) = jiff::tz::Offset::from_seconds(quarters * 15 * 60) else {
+                return false;
+            };
+            let local = at.to_zoned(TimeZone::fixed(offset)).datetime();
+            local.date() == self.day && local.time() == jiff::civil::time(23, 59, 59, 0)
+        })
+    }
+}
+
+impl serde::Serialize for DueDay {
+    /// The day, `2026-12-31`, as `--deadline` takes it back.
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DueDay {
+    /// What `--deadline` reads: the day, or a timestamp whose date as written is the day (which
+    /// is what a draft saved by an older gea holds).
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        text.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -363,9 +397,27 @@ mod tests {
         let chatham_summer = jiff::tz::Offset::from_seconds(13 * 3600 + 45 * 60).unwrap();
         assert_eq!(at.to_zoned(TimeZone::fixed(chatham_summer)).date().to_string(), "2027-01-01");
         assert_eq!(day_in(-11), "2026-12-30");
-        assert_eq!(due.edit_form(), "2026-12-31T23:59:59+13:00");
-        let edited: jiff::Timestamp = due.edit_form().parse().unwrap();
-        assert_eq!(edited, at, "an edit lands where a create does");
+    }
+
+    /// Bug this prevents: a due date sent as 23:59:59 at UTC+13, which a server at UTC stores
+    /// as 10:59:59 and shows as overdue thirteen hours before the day ends. The deadline routes
+    /// are sent midnight UTC of the day, whose date Gitea moves to the end of in its own zone; a
+    /// stored due date is on the day when it is that day's end in some zone.
+    #[test]
+    fn a_due_day_goes_to_the_deadline_routes_as_its_date() {
+        let due = "2026-12-31T22:00:00-05:00".parse::<DueDay>().unwrap();
+        assert_eq!(due.api_form(), "2026-12-31T00:00:00Z");
+        let ts = |s: &str| Timestamp::from_jiff(s.parse().unwrap());
+        assert!(due.is_at(ts("2026-12-31T23:59:59Z")));
+        assert!(due.is_at(ts("2027-01-01T04:59:59Z")), "the end of the 31st at UTC-5");
+        assert!(due.is_at(ts("2026-12-31T14:59:59Z")), "the end of the 31st at UTC+9");
+        assert!(due.is_at(due.instant()), "what an older gea stored");
+        assert!(!due.is_at(ts("2026-12-31T00:00:00Z")), "a create's instant is no day's end");
+        assert!(!due.is_at(ts("2026-12-30T23:59:59Z")));
+        let json = serde_json::to_string(&due).unwrap();
+        assert_eq!(json, r#""2026-12-31""#);
+        let back: DueDay = serde_json::from_str(r#""2026-12-31T10:59:59Z""#).unwrap();
+        assert_eq!(back.to_string(), "2026-12-31", "a draft an older gea saved");
     }
 
     fn bound(input: &str) -> Result<String, Refusal> {

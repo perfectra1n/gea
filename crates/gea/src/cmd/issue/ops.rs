@@ -148,9 +148,10 @@ struct Draft {
     assignees: Vec<UserArg>,
     #[serde(default)]
     milestone: Option<String>,
-    /// The due date to send, already the instant a create sends for its day.
+    /// The due date to set once the issue exists. A draft an older gea saved holds an instant,
+    /// read back as its day.
     #[serde(default)]
-    deadline: Option<gitea_core::types::Timestamp>,
+    deadline: Option<crate::args::DueDay>,
     #[serde(default)]
     issue_ref: Option<IssueRef>,
     /// The project boards to put it on, by id: a title may be renamed, or taken by another
@@ -245,6 +246,20 @@ async fn create(rt: &Runtime, cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // with the commands that finish the job, after the issue itself is shown.
     let mut steps =
         FollowUps::new(format!("issue #{} was created", issue.number), cx.carried.clone());
+    let mut issue = issue;
+    if let Some(due) = draft.deadline {
+        let n = issue.number;
+        let retry = steps.gea(format_args!("issue edit {n} --deadline {due}"));
+        match meta::set_due(&cx.api, cx.repo()?, n, meta::DueDate::Set(due)).await {
+            Ok(stored) => {
+                issue.due_date = stored;
+                steps.record("set the due date".to_owned(), retry, Ok(()))?;
+            }
+            Err(e) => {
+                steps.record("set the due date".to_owned(), retry, Err(e))?;
+            }
+        }
+    }
     let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
     meta::after_create(&mut steps, at, &issue, meta::Extras { boards: &boards, links: &links })
         .await?;
@@ -294,7 +309,7 @@ async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Dr
             labels: a.label.clone(),
             assignees: a.assignee.clone(),
             milestone: a.milestone.clone(),
-            deadline: a.deadline.due(),
+            deadline: a.deadline.deadline,
             issue_ref: a.issue_ref.clone(),
             ..Draft::default()
         },
@@ -339,7 +354,7 @@ fn recovered(a: &CreateArgs, saved: Draft) -> Draft {
         labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
-        deadline: a.deadline.due().or(saved.deadline),
+        deadline: a.deadline.deadline.or(saved.deadline),
         issue_ref: a.issue_ref.clone().or(saved.issue_ref),
         // The boards and dependencies are settled before composing; see `create`.
         ..saved
@@ -413,7 +428,9 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssu
         assignees: Some(assignees),
         labels: Some(label_ids.into_iter().map(LabelId::get).collect()),
         milestone: milestone.map(|m| m.get()),
-        due_date: draft.deadline,
+        // Set once the issue exists, through the route that keeps it on its day: see
+        // `meta::set_due`.
+        due_date: None,
         r#ref: draft.issue_ref.as_ref().map(|r| r.as_str().to_owned()),
         ..gitea_model::CreateIssueOption::default()
     })
@@ -941,19 +958,24 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
-    patch.due = a.deadline.change();
     patch.r#ref = a.issue_ref.change();
 
     let (notes, relabelled) = edit_labels(cx, a, &mut current).await?;
 
     let n = a.target.number;
+    // Not in the patch: see `meta::set_due`.
+    let due = a.deadline.change();
+    if let Some(due) = due {
+        meta::set_due(&cx.api, cx.repo()?, n, due).await?;
+    }
     let mut issue = if patch.is_empty() {
         shared::get_issue(&cx.api, cx.repo()?, n).await?
     } else {
         shared::patch_issue(&cx.api, cx.repo()?, n, &patch).await?
     };
-    // A label change is a write too, so an edit of only labels and boards is "updated".
-    let what = match (patch.is_empty(), relabelled) {
+    // A label or due date change is a write too, so an edit of only those and boards is
+    // "updated".
+    let what = match (patch.is_empty(), relabelled || due.is_some()) {
         (true, false) => format!("issue #{n} was found"),
         (false, _) | (true, true) => format!("issue #{n} was updated"),
     };
@@ -2033,10 +2055,21 @@ mod tests {
         let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1"}"#;
         let fake = testing::on(testing::transport(), "POST", ISSUES, Canned::json(201, one));
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", Canned::json(200, one));
+        let fake = testing::on(
+            fake,
+            "POST",
+            DEADLINE,
+            Canned::json(201, r#"{"due_date":"2026-12-31T23:59:59Z"}"#),
+        );
         Arc::new(testing::on(fake, "PATCH", "/api/v1/repos/o/r/issues/1", Canned::json(200, one)))
     }
 
-    /// The deadline is the end of its UTC day, and the ref goes as typed.
+    const DEADLINE: &str = "/api/v1/repos/o/r/issues/1/deadline";
+
+    /// Bug this prevents: a due date sent in the create as 23:59:59 at UTC+13, which Gitea keeps
+    /// as sent, so a server at UTC showed the issue overdue at 11:00 on its day. The date is set
+    /// once the issue exists, through the deadline route, which moves it to the end of the day
+    /// in the server's own zone. The ref goes as typed.
     #[test]
     fn create_sends_deadline_and_ref() {
         let fake = writable();
@@ -2060,11 +2093,13 @@ mod tests {
         );
         result.unwrap();
         let sent = testing::body(&fake, "POST", ISSUES);
-        assert_eq!(sent["due_date"], "2026-12-31T10:59:59Z", "on the 31st everywhere: {sent}");
+        assert!(sent.get("due_date").is_none(), "{sent}");
         assert_eq!(sent["ref"], "main", "{sent}");
+        let due = testing::body(&fake, "POST", DEADLINE);
+        assert_eq!(due, serde_json::json!({"due_date": "2026-12-31T00:00:00Z"}));
     }
 
-    /// `--remove-deadline` sends the clear alone, never a date beside it.
+    /// `--remove-deadline` clears the date through the deadline route, and patches nothing.
     #[test]
     fn edit_remove_deadline_sends_unset_due_date_only() {
         let fake = writable();
@@ -2074,10 +2109,8 @@ mod tests {
             testing::checkout,
         );
         result.unwrap();
-        assert_eq!(
-            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
-            serde_json::json!({"unset_due_date": true})
-        );
+        assert_eq!(testing::body(&fake, "POST", DEADLINE), serde_json::json!({"due_date": null}));
+        assert!(testing::calls(&fake, "PATCH", "/api/v1/repos/o/r/issues/1").is_empty());
     }
 
     /// A deadline alone, or a ref alone, is something to change.
@@ -2091,8 +2124,8 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(
-            testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1"),
-            serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"})
+            testing::body(&fake, "POST", DEADLINE),
+            serde_json::json!({"due_date": "2026-12-31T00:00:00Z"})
         );
         let (result, _) = testing::run_captured(
             &["issue", "edit", "1", "--remove-ref", "-R", "o/r"],

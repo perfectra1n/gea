@@ -15,8 +15,7 @@ use gitea_core::error::{NotFound, Result};
 use gitea_core::types::ids::{IssueIndex, ProjectId};
 use gitea_core::types::{RepoSlug, Timestamp};
 use gitea_model::Issue;
-use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use super::shared::{self, Change, Direction};
 use crate::args::{DueDay, Refusal};
@@ -28,25 +27,46 @@ use crate::output::Term;
 
 // ------------------------------------------------------------------------------- due date
 
-/// A due-date change: a date, or a clear. Never both: Gitea reads `unset_due_date` first, so a
-/// body carrying both would clear a date the user asked to set.
+/// A due-date change: a date, or a clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DueDate {
     Set(DueDay),
     Clear,
 }
 
-impl Serialize for DueDate {
-    /// `{"due_date": ".."}` or `{"unset_due_date": true}`, to be flattened into a patch body.
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut map = s.serialize_map(Some(1))?;
+impl DueDate {
+    /// The `POST /issues/{n}/deadline` body: the day's [`DueDay::api_form`], or `null` to clear.
+    fn body(self) -> serde_json::Value {
         match self {
-            // Written at the offset Gitea keeps an edited due date on its day from.
-            Self::Set(day) => map.serialize_entry("due_date", &day.edit_form())?,
-            Self::Clear => map.serialize_entry("unset_due_date", &true)?,
+            Self::Set(day) => serde_json::json!({ "due_date": day.api_form() }),
+            Self::Clear => serde_json::json!({ "due_date": null }),
         }
-        map.end()
     }
+}
+
+/// Set or clear the due date of issue or pull request `index`, through
+/// `POST /repos/{owner}/{repo}/issues/{index}/deadline`, and answer the due date as stored.
+///
+/// Not in the issue's or pull request's `PATCH`, nor its create: those keep the instant sent
+/// (or its day in the offset it was written at), and no instant is the end of a day in every
+/// zone, so a server at UTC showed a due date overdue thirteen hours early. This route moves the
+/// day to 23:59:59 in the server's own zone, as Gitea's own page does. It needs write access to
+/// the issues or pull requests, and says so with a 403 rather than ignoring the date.
+pub async fn set_due(
+    api: &Api,
+    slug: &RepoSlug,
+    index: IssueIndex,
+    due: DueDate,
+) -> Result<Option<Timestamp>> {
+    let path = format!(
+        "/repos/{}/{}/issues/{}/deadline",
+        gitea_core::http::encode::seg(&slug.owner)?,
+        gitea_core::http::encode::seg(&slug.name)?,
+        index
+    );
+    let req = gitea_core::http::Request::post(path).json_body(&due.body())?.scope("write:issue");
+    let stored: gitea_model::IssueDeadline = api.client().json(req).await?;
+    Ok(stored.due_date)
 }
 
 /// `--deadline` on `create`.
@@ -55,13 +75,6 @@ pub struct DeadlineArg {
     /// Due date: YYYY-MM-DD, or an RFC 3339 timestamp whose date is taken as written
     #[arg(long, value_name = "DATE")]
     pub deadline: Option<DueDay>,
-}
-
-impl DeadlineArg {
-    /// The due date a create sends: the instant on its day everywhere ([`DueDay::instant`]).
-    pub fn due(&self) -> Option<Timestamp> {
-        self.deadline.map(DueDay::instant)
-    }
 }
 
 /// `--deadline` and `--remove-deadline` on `edit`.
@@ -765,18 +778,16 @@ async fn record_links(
 mod tests {
     use super::*;
 
-    /// Bug this prevents: a body with both fields, which Gitea reads as a clear.
+    /// The deadline route is sent the day at midnight UTC, whose date Gitea moves to the end
+    /// of in its own zone, or `null` to clear it.
     #[test]
-    fn due_date_and_unset_are_never_sent_together() {
+    fn the_deadline_route_takes_the_day_or_null() {
         let day = "2026-12-31".parse::<DueDay>().unwrap();
         assert_eq!(
-            serde_json::to_value(DueDate::Set(day)).unwrap(),
-            serde_json::json!({"due_date": "2026-12-31T23:59:59+13:00"})
+            DueDate::Set(day).body(),
+            serde_json::json!({"due_date": "2026-12-31T00:00:00Z"})
         );
-        assert_eq!(
-            serde_json::to_value(DueDate::Clear).unwrap(),
-            serde_json::json!({"unset_due_date": true})
-        );
+        assert_eq!(DueDate::Clear.body(), serde_json::json!({"due_date": null}));
     }
 
     #[test]

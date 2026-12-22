@@ -1820,12 +1820,13 @@ fn branch_with_a_commit(repo: &TestRepo<'_>, branch: &str) {
     assert!((200..300).contains(&code), "committing to {branch} failed: HTTP {code}: {body}");
 }
 
-/// `pr create --deadline` and `pr edit --deadline` / `--remove-deadline` send the fields an issue
-/// does, and they land on the pull request.
+/// `pr create --deadline` and `pr edit --deadline` / `--remove-deadline` go through the deadline
+/// route an issue's does, and land on the pull request at the end of the day in the server's
+/// zone (UTC in the container).
 #[test]
 fn a_pull_request_takes_and_clears_a_deadline() {
     let inst = instance_or_skip!();
-    cover!(porcelain: ["pr create", "pr edit"], hits: ["repoCreatePullRequest", "repoEditPullRequest"]);
+    cover!(porcelain: ["pr create", "pr edit"], hits: ["repoCreatePullRequest", "issueEditIssueDeadline"]);
     let repo = TestRepo::create_initialized(inst, "prdeadline");
     let slug = repo.slug();
     branch_with_a_commit(&repo, "due");
@@ -1853,14 +1854,15 @@ fn a_pull_request_takes_and_clears_a_deadline() {
         .as_i64()
         .expect("a number");
     let due = |p: &serde_json::Value| p["due_date"].as_str().map(str::to_owned);
-    assert!(
-        due(&pull(&repo, n)).is_some_and(|d| d.starts_with("2026-12-31")),
+    assert_eq!(
+        due(&pull(&repo, n)).as_deref(),
+        Some("2026-12-31T23:59:59Z"),
         "the deadline did not land: {}",
         pull(&repo, n)
     );
     inst.gea(["pr", "edit", &n.to_string(), "--deadline", "2027-01-15", "-R", &slug])
         .assert_ok("gea pr edit --deadline");
-    assert!(due(&pull(&repo, n)).is_some_and(|d| d.starts_with("2027-01-15")));
+    assert_eq!(due(&pull(&repo, n)).as_deref(), Some("2027-01-15T23:59:59Z"));
     inst.gea(["pr", "edit", &n.to_string(), "--remove-deadline", "-R", &slug])
         .assert_ok("gea pr edit --remove-deadline");
     assert_eq!(due(&pull(&repo, n)), None, "{}", pull(&repo, n));
