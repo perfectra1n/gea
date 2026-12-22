@@ -436,6 +436,11 @@ mod tests {
             assert!(!e.contains("s3cret"), "{e}");
         }
         assert!(matches!("alice:deps@v2/bump".parse::<Target>(), Ok(Target::Branch(_))));
+        // Bare digits too long for a number are left to the commit and branch lookups.
+        assert!(matches!(
+            "20261222093000123456".parse::<Target>(),
+            Ok(Target::Branch(_) | Target::Commit(_))
+        ));
         // Written as a number that is none, or as an address naming no pull request: refused,
         // as `gea pr` refuses them.
         for raw in ["-3", "+3", "0", "#0", "https://ada:s3cret@forge.test/o/r", "//h/o/r/tree/main"]

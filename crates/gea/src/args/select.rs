@@ -83,12 +83,19 @@ impl FromStr for PrSelector {
     }
 }
 
-/// All ASCII digits, bare or after one `#`, `-` or `+`: a number, whether or not a usable one,
-/// refused with the number's own reason when it is not (`+3` is not how a number is written).
+/// Written as a number, to be read as one or refused with the number's own reason: all ASCII
+/// digits after one `#`, `-` or `+` (`+3` is not how a number is written), or bare digits that
+/// fit a number (`0` among them). Bare digits too long for a number are a branch's name (a
+/// timestamp), and are looked up as one.
 pub(crate) fn written_as_number(s: &str) -> bool {
     let t = s.trim();
-    let digits = t.strip_prefix(['#', '-', '+']).unwrap_or(t);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    let all_digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+    match t.strip_prefix(['#', '-', '+']) {
+        Some(digits) => all_digits(digits),
+        // Bare digits are a number when they fit one (zero included, to be refused); too long
+        // for one (a timestamp), they are a name.
+        None => all_digits(t) && t.parse::<i64>().is_ok(),
+    }
 }
 
 impl fmt::Display for PrSelector {
@@ -113,7 +120,7 @@ mod tests {
     /// name, which no one meant, rather than refused as the number it was written as.
     #[test]
     fn a_number_that_is_none_is_refused_not_taken_for_a_branch() {
-        for s in ["0", "#0", "-3", "99999999999999999999", "#99999999999999999999"] {
+        for s in ["0", "#0", "-3", "#99999999999999999999"] {
             assert!(s.parse::<PrSelector>().is_err(), "{s:?} was accepted");
         }
         let e = "0".parse::<PrSelector>().unwrap_err().to_string();
@@ -121,6 +128,8 @@ mod tests {
         assert_eq!(named("##3"), PrRef::Branch("##3".to_owned()));
         // Bare digits, `#N`, `-N` and `+N` read as numbers.
         assert!("+3".parse::<PrSelector>().is_err(), "+3 is written as a number");
+        // Bare digits too long for a number are a branch's name, a timestamp say.
+        assert_eq!(named("20261222093000123456"), PrRef::Branch("20261222093000123456".to_owned()));
         assert_eq!(named("fix-3"), PrRef::Branch("fix-3".to_owned()));
     }
 
