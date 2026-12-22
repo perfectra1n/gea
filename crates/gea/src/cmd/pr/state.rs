@@ -1066,10 +1066,6 @@ async fn edit(
     };
     let (wrote, cleared) =
         shared::side_writes(&api, &found.slug, this, "pr", &side, &mut steps).await?;
-    // A label or due date written is an update too.
-    if wrote && patched_nothing {
-        steps.retitle(format!("pull request #{this} was updated"));
-    }
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
@@ -1090,6 +1086,10 @@ async fn edit(
                 extras.skip(&mut steps, "pr", this);
             }
         }
+    }
+    // A step that went through (a label, a due date, a review request, a board) is an update.
+    if patched_nothing && steps.did_any() {
+        steps.retitle(format!("pull request #{this} was updated"));
     }
     let mut read_again = false;
     if wrote || !extras.is_empty() || !reviewers.is_empty() {

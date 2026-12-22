@@ -1039,10 +1039,6 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     };
     let (wrote, _) =
         shared::side_writes(&cx.api, cx.repo()?, n, "issue", &side, &mut steps).await?;
-    // A label or due date written is an update too.
-    if wrote && patch.is_empty() {
-        steps.retitle(format!("issue #{n} was updated"));
-    }
     let asked = shared::Asked {
         assignees: patch.assignees.as_deref().map(|sent| {
             (sent, assignee_flags(!a.add_assignee.is_empty(), !a.remove_assignee.is_empty()))
@@ -1056,6 +1052,10 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     if !extras.is_empty() {
         let at = meta::Steps { api: &cx.api, slug: cx.repo()?, term: &cx.term, group: "issue" };
         meta::after_edit(&mut steps, at, &issue, extras).await?;
+    }
+    // A step that went through (a label, a due date, a board, a dependency) is an update too.
+    if patch.is_empty() && steps.did_any() {
+        steps.retitle(format!("issue #{n} was updated"));
     }
     if wrote || !extras.is_empty() {
         // None of these is in the patch's answer; the issue is read again to show them. A failed
@@ -2439,6 +2439,46 @@ mod tests {
         assert_eq!(done, &["set the due date"]);
         assert_eq!(failed[0].0, "change the labels");
         assert!(retry.iter().any(|r| r.to_string().contains("--add-label bug")), "{retry:?}");
+    }
+
+    /// Bug this prevents: an edit whose label was refused but whose dependency was recorded
+    /// headed "issue #1 was found": the heading follows any step that went through.
+    #[test]
+    fn a_dependency_recorded_beside_a_refused_label_says_updated() {
+        let issue = |n: i64| {
+            Canned::json(
+                200,
+                format!(r#"{{"number":{n},"title":"t{n}","state":"open","labels":[]}}"#),
+            )
+        };
+        let fake = testing::on(testing::transport(), "GET", "/api/v1/repos/o/r/issues/9", issue(9));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", issue(1));
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
+            testing::paged(c, r#"[{"id":2,"name":"bug"}]"#)
+        });
+        let fake = testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/labels",
+            Canned::json(403, r#"{"message":"no"}"#),
+        );
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/dependencies", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/issues/1/blocks", |c| {
+            testing::paged(c, "[]")
+        });
+        let fake = Arc::new(testing::on(
+            fake,
+            "POST",
+            "/api/v1/repos/o/r/issues/1/blocks",
+            Canned::json(201, r#"{"number":9}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--add-label", "bug", "--add-blocks", "9"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "issue #1 was updated");
     }
 
     /// Bug this prevents: "Updated issue #1" printed over an edit whose only change, a label,
