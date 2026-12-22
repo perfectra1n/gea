@@ -12,9 +12,10 @@
 //! `ClientBuilder::tls_certs_merge` (`add_root_certificate` is deprecated), parsed with
 //! `Certificate::from_pem_bundle`; the client identity is `Identity::from_pem` (one buffer holding
 //! the certificate chain and an unencrypted PKCS#8, PKCS#1 or SEC1 key) given to
-//! `ClientBuilder::identity`; certificate checks off is `tls_danger_accept_invalid_certs`; the
-//! stall timeout is `ClientBuilder::read_timeout`, which bounds each read rather than the whole
-//! request; redirects are `ClientBuilder::redirect(redirect::Policy)`.
+//! `ClientBuilder::identity`; certificate checks off is `tls_danger_accept_invalid_certs`;
+//! redirects are `ClientBuilder::redirect(redirect::Policy)`. The stall timeout is none of these:
+//! the transport keeps it ([`ReqwestTransport`](super::transport::ReqwestTransport)), because
+//! `ClientBuilder::read_timeout` runs while a body is being sent and cuts off a moving upload.
 
 use std::fmt;
 use std::path::Path;
@@ -268,12 +269,16 @@ impl Connection {
         self.identity.is_some()
     }
 
-    /// The stall timeout, if any.
+    /// The stall timeout, if any: how long a request may go with nothing moving in either
+    /// direction (`http_timeout`).
     pub fn read_timeout(&self) -> Option<Duration> {
         self.read_timeout
     }
 
-    /// Apply the TLS settings and the stall timeout to a reqwest builder.
+    /// Apply the TLS settings to a reqwest builder. Not the stall timeout, which the transport
+    /// keeps ([`ReqwestTransport`](super::transport::ReqwestTransport)): reqwest's
+    /// `read_timeout` is one timer that sending a body does not reset, so it cut off an upload
+    /// that kept moving.
     ///
     /// The one way a client is built from a connection, so each is refused an `https://` proxy
     /// the host's own TLS settings would reach ([`Connection::through_proxy`]). `target` is the
@@ -302,9 +307,6 @@ impl Connection {
         }
         if self.tls.accepts_invalid_certs() {
             b = b.tls_danger_accept_invalid_certs(true);
-        }
-        if let Some(t) = self.read_timeout {
-            b = b.read_timeout(t);
         }
         Ok(b)
     }

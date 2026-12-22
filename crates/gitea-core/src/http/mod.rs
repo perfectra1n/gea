@@ -34,6 +34,7 @@ pub mod redact;
 pub mod retry;
 pub mod root_path;
 pub mod sign;
+pub(crate) mod stall;
 pub mod transport;
 
 use std::borrow::Cow;

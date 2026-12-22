@@ -1584,6 +1584,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "http",
+ "http-body",
  "hyper-util",
  "insta",
  "jiff",
@@ -1603,6 +1604,8 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
+ "tower-layer",
+ "tower-service",
  "url",
  "zeroize",
 ]

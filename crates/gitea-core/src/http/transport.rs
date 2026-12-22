@@ -84,7 +84,7 @@ use http::{HeaderMap, HeaderName, Method, StatusCode};
 
 use super::connection::{Connection, TlsPolicy};
 use super::multipart::{self, Part, Progress};
-use super::{Source, redact};
+use super::{Source, redact, stall};
 use crate::config::hosts;
 use crate::error::{
     Error, ErrorKind, Phase, RedirectRefusal, RequestCtx, Result, TlsProblem, WriteStop,
@@ -470,6 +470,8 @@ pub struct ReqwestTransport {
     /// back to the instance carries again (an access proxy's id and secret), as the request set
     /// them.
     configured: Vec<HeaderName>,
+    /// How long a request may go without moving, in either direction: see [`super::stall`].
+    stall: Option<Duration>,
 }
 
 /// Where a hop goes, which decides what TLS identity goes with it.
@@ -529,7 +531,7 @@ impl ReqwestTransport {
     }
 
     fn build(user_agent: &str, conn: &Connection, scope: Option<InstanceScope>) -> Result<Self> {
-        let builder = reqwest::Client::builder()
+        let builder = stall::watch_connects(reqwest::Client::builder())
             .user_agent(user_agent)
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(30))
@@ -540,10 +542,11 @@ impl ReqwestTransport {
             .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
         Ok(Self {
             inner,
-            elsewhere: elsewhere(user_agent, conn)?,
+            elsewhere: elsewhere(user_agent)?,
             redirects: Redirects::Followed(conn.tls().clone(), scope),
             has_identity: conn.has_identity(),
             configured: conn.header_names().cloned().collect(),
+            stall: conn.read_timeout(),
         })
     }
 
@@ -556,7 +559,16 @@ impl ReqwestTransport {
             redirects: Redirects::ByClient,
             has_identity: false,
             configured: Vec::new(),
+            stall: None,
         }
+    }
+
+    /// Give up on a request once nothing of it has moved, in either direction, for `limit`
+    /// ([`Connection::read_timeout`]): see [`super::stall`].
+    #[must_use]
+    pub(crate) fn stalling(mut self, limit: Option<Duration>) -> Self {
+        self.stall = limit;
+        self
     }
 
     /// Send `req` once, as it is, with the TLS identity `reach` calls for.
@@ -586,10 +598,18 @@ impl ReqwestTransport {
                 rb.multipart(multipart::build_form(&parts, &progress).await?)
             }
         };
-        rb.send().await.map_err(|e| match reach {
+        let failed = |e: reqwest::Error| match reach {
             Reach::Instance => classify_reqwest(&e, &host, &scheme, self.has_identity),
             Reach::Elsewhere => classify_elsewhere(&e, &host, &scheme),
-        })
+        };
+        let request = rb.build().map_err(failed)?;
+        match self.stall {
+            Some(limit) => stall::execute(client, request, limit)
+                .await
+                .map_err(|phase| stall::stalled(&host, limit, phase))?,
+            None => client.execute(request).await,
+        }
+        .map_err(failed)
     }
 
     /// Send `req`, following redirects the way the module documentation describes.
@@ -790,18 +810,16 @@ impl ReqwestTransport {
     }
 }
 
-/// The client for [`Reach::Elsewhere`]: what `conn` says of the instance stays with it. Only its
-/// stall timeout carries over; certificate checks stay on, as with them off a redirect off the
-/// instance is refused before it gets here.
-fn elsewhere(user_agent: &str, conn: &Connection) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
+/// The client for [`Reach::Elsewhere`]: what the connection says of the instance stays with it.
+/// Only its stall timeout carries over, which the transport keeps for both clients ([`stall`]);
+/// certificate checks stay on, as with them off a redirect off the instance is refused before it
+/// gets here.
+fn elsewhere(user_agent: &str) -> Result<reqwest::Client> {
+    let b = stall::watch_connects(reqwest::Client::builder())
         .user_agent(user_agent)
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(t) = conn.read_timeout() {
-        b = b.read_timeout(t);
-    }
     b.build().map_err(|e| local_failure("could not initialise the HTTP client", e))
 }
 
@@ -1138,16 +1156,23 @@ fn into_response(
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            match &self.redirects {
-                Redirects::Followed(tls, scope) => self.follow(req, tls, scope.as_ref()).await,
+            let asked_of = host_of(&req.url);
+            let mut resp = match &self.redirects {
+                Redirects::Followed(tls, scope) => self.follow(req, tls, scope.as_ref()).await?,
                 Redirects::ByClient => {
                     let sent = reqwest::Url::parse(&req.url).ok();
                     let resp = self.send(req, Reach::Instance).await?;
                     let redirected_to =
                         sent.filter(|sent| sent != resp.url()).map(|_| resp.url().to_string());
-                    Ok(into_response(resp, redirected_to, Course::default()))
+                    into_response(resp, redirected_to, Course::default())
                 }
+            };
+            if let Some(limit) = self.stall {
+                let host = resp.redirected_to.as_deref().map_or(asked_of, host_of);
+                let body = std::mem::replace(&mut resp.body, futures::stream::empty().boxed());
+                resp.body = stall::body(body, host, limit);
             }
+            Ok(resp)
         })
     }
 

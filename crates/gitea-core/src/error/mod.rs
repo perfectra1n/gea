@@ -437,6 +437,8 @@ pub enum RedirectRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Connect,
+    /// Sending the request's body: the connection stopped taking it.
+    Send,
     Headers,
     Body,
 }

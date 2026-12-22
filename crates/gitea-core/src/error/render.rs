@@ -898,6 +898,7 @@ fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> Command {
 fn phase_label(phase: Phase) -> &'static str {
     match phase {
         Phase::Connect => "opening the connection",
+        Phase::Send => "sending the request",
         Phase::Headers => "waiting for a response",
         Phase::Body => "reading the response body",
     }
@@ -1630,6 +1631,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             // phase says exactly that and nothing more.
             .todo(Line::note(match phase {
                 Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
+                Phase::Send => "part of the request was sent. Check the result before retrying a write.",
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
             })),

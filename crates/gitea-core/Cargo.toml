@@ -25,13 +25,21 @@ reqwest.workspace = true
 # TLS settings would reach is refused: see `Connection::through_proxy`. Already in the tree through
 # reqwest, at this version and with these features.
 hyper-util = { version = "0.1.20", default-features = false, features = ["client-proxy", "client-proxy-system"] }
-# `sync` for the `capabilities` single-flight gate, `rt` to sign off the runtime's thread.
+# `sync` for the `capabilities` single-flight gate, `rt` to sign off the runtime's thread, `time`
+# for the stall timeout.
 # Named explicitly rather than relied on through feature unification: a transitive feature is
 # not a contract.
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util.workspace = true
 futures.workspace = true
 http.workspace = true
+# The `Body` trait, which reqwest's own body is, to watch an upload move (`http::stall`); already
+# in the tree through reqwest.
+http-body = "1"
+# The connector's `Layer` and `Service` traits, to tell the stall clock when a connection is being
+# opened (`http::stall::watch_connects`); already in the tree through reqwest.
+tower-layer = "0.3"
+tower-service = "0.3"
 url.workspace = true
 jiff.workspace = true
 secrecy.workspace = true
