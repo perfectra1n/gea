@@ -1261,21 +1261,24 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     }
     // Every commit to pick must be on the branch: one whose pick was given up (`git cherry-pick
     // --skip`, a sequence aborted part-way) would leave the pull request half the change.
-    if let Some(picks) = get(KEY_PICKS) {
-        let picks: Vec<String> = picks.split_whitespace().map(str::to_owned).collect();
-        let skipped: Vec<String> = get(KEY_SKIPPED)
-            .map(|s| s.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default();
-        let given_up = settle_picks(git, &branch, &onto, &picks, &skipped, args.skip_missing)?;
-        if !given_up.is_empty() {
-            support::note(
-                rt.term(),
-                &defang_line(&format!(
-                    "pushing {branch} without {}, skipped on purpose (--skip-missing)",
-                    given_up.join(", ")
-                )),
-            );
+    let skipped: Vec<String> = get(KEY_SKIPPED)
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let given_up = match get(KEY_PICKS) {
+        Some(picks) => {
+            let picks: Vec<String> = picks.split_whitespace().map(str::to_owned).collect();
+            settle_picks(git, &branch, &onto, &picks, &skipped, args.skip_missing)?
         }
+        None => Vec::new(),
+    };
+    if !given_up.is_empty() {
+        support::note(
+            rt.term(),
+            &defang_line(&format!(
+                "pushing {branch} without {}, skipped on purpose (--skip-missing)",
+                given_up.join(", ")
+            )),
+        );
     }
     let found = match get(KEY_REPO) {
         Some(repo) => recorded(rt, globals, api, &repo, get(KEY_HOST), number).await?,
@@ -1293,6 +1296,11 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
     let title = requested_milestone(args.milestone.as_deref(), get(KEY_MILESTONE));
     let milestone = milestone(api, &found.slug, title.as_deref(), &found.pr).await?;
     let at = Opening { api, slug: &found.slug, git, remote: &remote, pr: &found.pr, milestone };
+    // Asked, and the push under way: the picks `--skip-missing` lets it go without are recorded
+    // skipped now, and never in a dry run, which pushes nothing.
+    if !given_up.is_empty() && crate::session::dry_run().is_none() {
+        record_user_skipped(git, &branch, &skipped, &given_up)?;
+    }
     let opened = match finish(&at, &to, &branch).await {
         Ok(opened) => opened,
         // Kept, not undone: the branch may hold conflicts resolved by hand, which a fresh run
@@ -1342,8 +1350,8 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
 
 /// Settle the commits of `picks` missing from `branch` ([`missing_picks`]) before `--continue`
 /// pushes it: refused, with the two ways out (keep each as an empty commit with its `-x` line, or
-/// `--skip-missing`); or, with `skip_missing`, recorded as skipped by the user, and answered so the
-/// caller names them.
+/// `--skip-missing`); or, with `skip_missing`, answered, for the caller to name them, and to record
+/// them ([`record_user_skipped`]) once the push is under way.
 fn settle_picks(
     git: &dyn GitCtx,
     branch: &str,
@@ -1357,8 +1365,6 @@ fn settle_picks(
         return Ok(missing);
     }
     if skip_missing {
-        let all: Vec<&str> = skipped.iter().chain(&missing).map(String::as_str).collect();
-        git.config_set_local(&format!("branch.{branch}.{KEY_SKIPPED}"), &all.join(" "))?;
         return Ok(missing);
     }
     let mut keep = vec!["cherry-pick", "-x", "--allow-empty", "--keep-redundant-commits"];
@@ -1374,6 +1380,18 @@ fn settle_picks(
         support::git_hint(&keep),
         if missing.len() == 1 { "it" } else { "them" },
     ))))
+}
+
+/// Record `given_up`, picks `--skip-missing` let the push go without, as skipped beside `skipped`
+/// (those already recorded): once the push is under way, never before the prompt or in a dry run.
+fn record_user_skipped(
+    git: &dyn GitCtx,
+    branch: &str,
+    skipped: &[String],
+    given_up: &[String],
+) -> Result<()> {
+    let all: Vec<&str> = skipped.iter().chain(given_up).map(String::as_str).collect();
+    git.config_set_local(&format!("branch.{branch}.{KEY_SKIPPED}"), &all.join(" "))
 }
 
 /// The commits of `picks` that `branch` (started at `onto`) does not have: neither picked onto it
@@ -2385,11 +2403,12 @@ mod tests {
         assert!(said.contains("--skip-missing"), "{said}");
         let skipped = settle_picks(&git, "b", "onto", &picks, &[], true).expect("skipped");
         assert_eq!(skipped, picks);
-        let recorded = git.config_snapshot();
-        assert_eq!(
-            recorded.get(&format!("branch.b.{KEY_SKIPPED}")).map(String::as_str),
-            Some("aaaa")
-        );
+        // Bug this prevents: the picks recorded skipped before the prompt (answered no) or in a
+        // dry run, which pushes nothing. Settling records nothing; the push records them.
+        let key = format!("branch.b.{KEY_SKIPPED}");
+        assert!(!git.config_snapshot().contains_key(&key), "nothing recorded yet");
+        record_user_skipped(&git, "b", &["zzzz".to_owned()], &skipped).unwrap();
+        assert_eq!(git.config_snapshot().get(&key).map(String::as_str), Some("zzzz aaaa"));
     }
 
     /// Bug this prevents: a conflict stopped with `--keep` undone (worktree removed, branch
