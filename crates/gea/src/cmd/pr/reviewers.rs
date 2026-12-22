@@ -35,7 +35,7 @@ pub enum Ask {
 /// Ask (or stop asking) the reviewers in `body`, resolved before anything was written, to review
 /// pull request `index`: a step in `steps`, so a failure is reported with what was done before it
 /// and the `gea api` call that redoes it (no porcelain verb asks for a review). `None` asks
-/// nobody and records nothing.
+/// nobody and records nothing. `Ok(true)` when a request was sent and succeeded.
 pub async fn step(
     api: &Api,
     slug: &RepoSlug,
@@ -43,8 +43,8 @@ pub async fn step(
     ask: Ask,
     body: Option<&PullReviewRequestOptions>,
     steps: &mut FollowUps,
-) -> Result<()> {
-    let Some(body) = body else { return Ok(()) };
+) -> Result<bool> {
+    let Some(body) = body else { return Ok(false) };
     let (o, r, n) = (&slug.owner, &slug.name, index.get());
     let sent = match ask {
         Ask::Request => api.repo().create_pull_review_requests(o, r, n, body).await.map(drop),
@@ -70,8 +70,39 @@ pub async fn step(
         Ask::Request => format!("ask {} to review", who.join(", ")),
         Ask::Withdraw => format!("withdraw the review request of {}", who.join(", ")),
     };
-    steps.record(what, retry, sent)?;
-    Ok(())
+    steps.record(what, retry, sent)
+}
+
+/// What a withdrawal of `withdrawn`'s review requests on #`number` did not do, by `before` and
+/// `after`, the users the pull request listed as requested reviewers around it.
+///
+/// Gitea's `RemoveReviewRequest` (28.4) does nothing, and answers 204, for someone whose latest
+/// review is not a request: who has already reviewed, or was never asked. And it lists everyone
+/// who reviewed among the requested reviewers, so one still listed after the withdrawal had
+/// already reviewed, and one listed neither before nor after was not asked.
+pub fn nothing_withdrawn(
+    withdrawn: &[String],
+    before: &[String],
+    after: &[String],
+    number: IssueIndex,
+) -> Vec<String> {
+    let has = |list: &[String], login: &str| list.iter().any(|l| l.eq_ignore_ascii_case(login));
+    withdrawn
+        .iter()
+        .filter_map(|login| {
+            if has(after, login) {
+                Some(format!(
+                    "{login} had already reviewed #{number}; there was no request to withdraw"
+                ))
+            } else if !has(before, login) {
+                Some(format!(
+                    "{login} was not asked to review #{number}; there was no request to withdraw"
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The request body for `who`: logins (one `GET /user` for any number of `@me`) and team names,
