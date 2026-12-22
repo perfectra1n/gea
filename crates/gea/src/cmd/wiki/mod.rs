@@ -334,7 +334,8 @@ async fn view(
         rt.term(),
         rt.config().pager(Some(rt.host().as_str())).as_deref(),
     );
-    pager.finish(|out| out.write_all(body.as_bytes()))?;
+    // Past the output facade, so made inert here: `less -R` obeys what reaches it.
+    pager.finish(|out| out.write_all(crate::output::table::inert(&body).as_bytes()))?;
     Ok(())
 }
 
@@ -361,12 +362,15 @@ pub(crate) fn render_page(
     with_title: bool,
     here: &RepoContext,
 ) -> String {
+    // Defanged before rendering, so the markdown pass sees no control to carry through and
+    // the only escape sequences in the result are the styling it adds.
+    let content = crate::output::table::defang_block(content);
     let mut body = String::new();
     if with_title {
-        body.push_str(&markdown::title(title, term));
+        body.push_str(&markdown::title(&defang_line(title), term));
         body.push('\n');
     }
-    body.push_str(&markdown::render(content, term));
+    body.push_str(&markdown::render(&content, term));
     if commit_count > 0 {
         body.push_str(&format!(
             "\n{commit_count} revision{} — `{}`\n",
@@ -908,6 +912,21 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
         let pages = gitea_core::http::paginate::MAX_PAGES;
         assert_eq!(fake.call_count(), usize::try_from(pages).unwrap());
+    }
+
+    /// **Security.** Bug this prevents: a wiki page reaching the terminal (through the pager,
+    /// which runs `less -R`) with the escape sequences its author committed, so a page could
+    /// retitle the window, hide text or fake a link. The title and the page are defanged before
+    /// they are rendered; the page keeps its lines.
+    #[test]
+    fn a_page_is_defanged_before_it_is_rendered() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        let here = crate::cmd::support::testing::here("o", "r");
+        let content = format!("# Heading{h}\n\nfirst line\nsecond{h}\n\n```\ncode{h}\n```\n");
+        let term = crate::cmd::support::testing::plain_tty();
+        let out = render_page(&term, &format!("Home{h}"), &content, 3, true, &here);
+        crate::cmd::support::testing::assert_inert(&out);
+        assert!(out.contains("first line\n"), "{out}");
     }
 
     #[test]
