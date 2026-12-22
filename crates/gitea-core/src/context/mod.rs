@@ -463,8 +463,24 @@ pub fn resolve_repo(
                     Resolution::UnknownHost { url } => {
                         seen_host.get_or_insert(url);
                     }
-                    Resolution::Ambiguous { url, hosts: on } => {
-                        return Err(ambiguous_remote(&remote.name, &url, &on));
+                    // `--host` says which of the instances it is on; else none is chosen.
+                    Resolution::Ambiguous { url: seen, hosts: on } => {
+                        let Some(Resolution::Matched { host, slug }) =
+                            settled_by(hosts, named_host.as_ref(), &on, url)
+                        else {
+                            return Err(ambiguous_remote(&remote.name, &seen, &on));
+                        };
+                        hosts.over_https_only(url, host)?;
+                        return finish(
+                            hosts,
+                            host.clone(),
+                            login_pref.as_deref(),
+                            slug,
+                            RepoSource::GitConfig {
+                                remote: remote.name.clone(),
+                                value: value.to_owned(),
+                            },
+                        );
                     }
                     Resolution::NotARepoPath { .. } | Resolution::Unparseable => continue,
                 }
@@ -530,6 +546,9 @@ pub fn resolve_repo(
     let keys = hosts.remote_targets();
     let mut matched: Vec<(u8, &Remote, &HostKey, RepoSlug, &str)> = Vec::new();
     let mut unknown: Option<(&str, RemoteUrl)> = None;
+    // Remotes on a hostname several instances share, with their score: refused only when one
+    // would be the remote chosen, below.
+    let mut ambiguous: Vec<(u8, &str, RemoteUrl, Vec<&HostKey>)> = Vec::new();
 
     for remote in &ordered {
         for url in remote.urls() {
@@ -546,15 +565,34 @@ pub fn resolve_repo(
                     }
                 }
                 // A remote on a hostname several instances share says nothing of which: never
-                // the first of them, whose writes would land on the other.
-                Resolution::Ambiguous { url, hosts: on } => {
-                    return Err(ambiguous_remote(&remote.name, &url, &on));
+                // the first of them, whose writes would land on the other. `--host` says which.
+                Resolution::Ambiguous { url: seen, hosts: on } => {
+                    match settled_by(hosts, named_host.as_ref(), &on, url) {
+                        Some(Resolution::Matched { host, slug }) => {
+                            matched.push((remote_score(&remote.name), remote, host, slug, url));
+                            break;
+                        }
+                        _ => ambiguous.push((remote_score(&remote.name), &remote.name, seen, on)),
+                    }
                 }
                 // Skip rather than fail: a local-path remote, or a `file://` mirror, is not
                 // an error, it is just not a forge.
                 Resolution::NotARepoPath { .. } | Resolution::Unparseable => {}
             }
         }
+    }
+
+    // An ambiguous remote that would be chosen (no other remote names a repository, or none
+    // outranks it) is refused, naming the instances; one outranked is passed over. With
+    // `--host`, only the remotes on that instance are candidates, and it settled the others.
+    let outranking = matched.iter().map(|(s, ..)| *s).max();
+    if host_pref.is_none()
+        && let Some((_, remote, url, on)) = ambiguous
+            .iter()
+            .filter(|(s, ..)| outranking.is_none_or(|top| *s >= top))
+            .max_by_key(|(s, ..)| *s)
+    {
+        return Err(ambiguous_remote(remote, url, on));
     }
 
     if matched.is_empty() {
@@ -637,6 +675,20 @@ fn remote_host_unknown(hosts: &Hosts, remote: &str, url: &RemoteUrl) -> Error {
         host: url.authority(),
         ssh_alias_for,
     })
+}
+
+/// `url`, a remote [`Resolution::Ambiguous`] among the saved instances `on`, resolved on
+/// `named` (`--host`, or the environment's host) when that is one of them; `None` when nothing
+/// names one of them.
+fn settled_by<'a>(
+    hosts: &'a Hosts,
+    named: Option<&HostKey>,
+    on: &[&HostKey],
+    url: &str,
+) -> Option<Resolution<'a>> {
+    let named = named.filter(|n| on.contains(n))?;
+    let target = hosts.remote_target(named)?;
+    Some(remote_url::resolve(url, &[target]))
 }
 
 /// The refusal for `remote`, an SSH remote whose `url` is on a hostname the saved instances
@@ -790,6 +842,31 @@ mod tests {
         opts: ResolveOptions<'_>,
     ) -> Result<RepoContext> {
         resolve_repo(&opts, hosts, git, env)
+    }
+
+    /// Bug this prevents: an SSH remote on a hostname two saved instances share refusing the
+    /// whole resolution though another remote, the one that would be chosen, names its
+    /// repository plainly; and `--host`, which says which instance, not settling it.
+    #[test]
+    fn an_ambiguous_remote_refuses_only_when_it_would_be_chosen() {
+        let hosts = hosts_with(&["https://h.example:3000", "https://h.example:4000"]);
+        // `upstream`, plain, outranks `origin`, ambiguous.
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@h.example:me/r.git")
+            .with_remote("upstream", "https://h.example:3000/o/r.git");
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string().as_str()), ("h.example:3000", "o/r"));
+        // `origin`, ambiguous, outranks `mirror`: it would be chosen, and is refused.
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@h.example:me/r.git")
+            .with_remote("mirror", "https://h.example:3000/o/r.git");
+        let e = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("several instances"), "{e}");
+        // `--host` says which instance the ambiguous one is on.
+        let git = FakeGit::repo().with_remote("origin", "git@h.example:me/r.git");
+        let opts = ResolveOptions { host: Some("h.example:4000"), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!((ctx.host.as_str(), ctx.slug.to_string().as_str()), ("h.example:4000", "me/r"));
     }
 
     #[test]
