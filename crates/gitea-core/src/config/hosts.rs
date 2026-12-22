@@ -789,28 +789,33 @@ impl Hosts {
         }
         // One `ssh_host` set for several instances: an SSH remote through it resolves to none of
         // them (it is ambiguous), and keeping it on one says which.
-        let mut said: Vec<&SshHost> = Vec::new();
+        // Aliases overlap as `SshHost::overlaps` says: a port-less one overlaps every port.
+        let mut said: Vec<String> = Vec::new();
         for alias in data.hosts.iter().filter_map(|h| h.settings.ssh_host.as_ref()) {
-            if said.contains(&alias) {
-                continue;
-            }
-            let on: Vec<String> = data
+            let on: Vec<(String, &SshHost)> = data
                 .hosts
                 .iter()
-                .filter(|h| h.settings.ssh_host.as_ref() == Some(alias))
-                .map(|h| h.name.to_string())
+                .filter_map(|h| {
+                    let theirs = h.settings.ssh_host.as_ref()?;
+                    theirs.overlaps(alias).then(|| (h.name.to_string(), theirs))
+                })
                 .collect();
-            if on.len() > 1 {
-                warnings.push(ErrorKind::Warning {
-                    problem: format!(
-                        "hosts.toml sets ssh_host {alias} for {}; an SSH remote through it names \
-                         none of them",
-                        on.join(", ")
-                    ),
-                    fix: WarningFix::KeepOnOne { key: InstanceKey::SshHost, hosts: on },
-                });
+            if on.len() < 2 || on.iter().all(|(name, _)| said.contains(name)) {
+                continue;
             }
-            said.push(alias);
+            let shown: Vec<String> = on.iter().map(|(name, a)| format!("{name} ({a})")).collect();
+            warnings.push(ErrorKind::Warning {
+                problem: format!(
+                    "hosts.toml sets overlapping ssh_host aliases for {}; an SSH remote through \
+                     them names none of them",
+                    shown.join(", ")
+                ),
+                fix: WarningFix::KeepOnOne {
+                    key: InstanceKey::SshHost,
+                    hosts: on.iter().map(|(name, _)| name.clone()).collect(),
+                },
+            });
+            said.extend(on.into_iter().map(|(name, _)| name));
         }
         // Held under the host's name as it is used now (credentials taken out of it above).
         let held = held
@@ -1385,15 +1390,15 @@ impl Hosts {
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
             InstanceKey::SshHost => {
                 let alias: SshHost = value.parse()?;
-                // One alias names one instance: an SSH remote through it could be either.
-                if let Some(other) = self
-                    .hosts()
-                    .iter()
-                    .find(|h| &h.name != key && h.settings.ssh_host.as_ref() == Some(&alias))
-                {
+                // One alias names one instance: an SSH remote through it could be either. A
+                // port-less alias overlaps every alias of its host ([`SshHost::overlaps`]).
+                if let Some((other, theirs)) = self.hosts().iter().find_map(|h| {
+                    let theirs = h.settings.ssh_host.as_ref()?;
+                    (&h.name != key && theirs.overlaps(&alias)).then_some((h, theirs))
+                }) {
                     return Err(usage(format!(
-                        "ssh_host {alias} is already set for {}, and an SSH remote through it \
-                         would name either; unset it there first ({})",
+                        "ssh_host {alias} overlaps {theirs}, set for {}, and an SSH remote \
+                         through it would name either; unset it there first ({})",
                         other.name,
                         crate::error::render::command(
                             "config unset ssh_host",
@@ -3078,12 +3083,16 @@ kind = "pat"
         assert!(h.get(&b).unwrap().settings.ssh_host.is_none());
         // Setting it again on the one it is set for is no duplicate.
         h.instance_set(&a, InstanceKey::SshHost, "work-forge", dir.path()).unwrap();
-        // Another port of the same host is another alias.
+        // A port-less alias matches a remote on any port of its host, so one with a port
+        // overlaps it; two ports of one host do not overlap.
+        let e = h.instance_set(&b, InstanceKey::SshHost, "work-forge:2222", dir.path());
+        assert!(e.unwrap_err().to_string().contains("a.example"));
+        h.instance_set(&a, InstanceKey::SshHost, "work-forge:22", dir.path()).unwrap();
         h.instance_set(&b, InstanceKey::SshHost, "work-forge:2222", dir.path()).unwrap();
 
         let text = "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n\
                     ssh_host = \"work-forge\"\n\n[[hosts]]\nname = \"b.example\"\n\
-                    url = \"https://b.example\"\nssh_host = \"work-forge\"\n";
+                    url = \"https://b.example\"\nssh_host = \"work-forge:2222\"\n";
         let loaded = load_text(&dir, text);
         let said: Vec<String> = loaded.warnings().iter().map(|w| format!("{w:?}")).collect();
         assert!(

@@ -328,6 +328,18 @@ pub struct SshHost {
 }
 
 impl SshHost {
+    /// Whether an SSH remote could be through both `self` and `other`: the same host, on ports
+    /// that can be the same. An alias without a port matches a remote on any port of its host
+    /// (see `remote_url`), so it overlaps every alias of that host; two that name ports overlap
+    /// only on the same port.
+    pub fn overlaps(&self, other: &SshHost) -> bool {
+        self.host == other.host
+            && match (self.port, other.port) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
     /// The hostname or alias, lowercased. Bracketed for an IPv6 literal.
     pub fn host(&self) -> &str {
         &self.host
