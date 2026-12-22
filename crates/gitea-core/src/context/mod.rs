@@ -463,6 +463,9 @@ pub fn resolve_repo(
                     Resolution::UnknownHost { url } => {
                         seen_host.get_or_insert(url);
                     }
+                    Resolution::Ambiguous { url, hosts: on } => {
+                        return Err(ambiguous_remote(&remote.name, &url, &on));
+                    }
                     Resolution::NotARepoPath { .. } | Resolution::Unparseable => continue,
                 }
             }
@@ -541,6 +544,11 @@ pub fn resolve_repo(
                     if unknown.is_none() {
                         unknown = Some((&remote.name, url));
                     }
+                }
+                // A remote on a hostname several instances share says nothing of which: never
+                // the first of them, whose writes would land on the other.
+                Resolution::Ambiguous { url, hosts: on } => {
+                    return Err(ambiguous_remote(&remote.name, &url, &on));
                 }
                 // Skip rather than fail: a local-path remote, or a `file://` mirror, is not
                 // an error, it is just not a forge.
@@ -629,6 +637,21 @@ fn remote_host_unknown(hosts: &Hosts, remote: &str, url: &RemoteUrl) -> Error {
         host: url.authority(),
         ssh_alias_for,
     })
+}
+
+/// The refusal for `remote`, an SSH remote whose `url` is on a hostname the saved instances
+/// `on` share ([`Resolution::Ambiguous`]), naming them and the ways to say which.
+fn ambiguous_remote(remote: &str, url: &RemoteUrl, on: &[&HostKey]) -> Error {
+    let names: Vec<String> = on.iter().map(|k| k.to_string()).collect();
+    usage(format!(
+        "remote {remote} ({}) is on {}, where gea knows several instances ({}), and an SSH \
+         remote does not say which. Name the one it is on: write the remote through an SSH \
+         alias and set it with `gea config set ssh_host <alias> --host <instance>`, or pin the \
+         repository with `gea repo set-default <instance>/<owner>/<name>`",
+        url.authority(),
+        url.host,
+        names.join(", ")
+    ))
 }
 
 /// The host a remote's URL named, which an explicit `--host`/env preference must agree with.

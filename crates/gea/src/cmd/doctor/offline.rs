@@ -526,7 +526,11 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
                     crate::output::table::defang_quoted(&remote.name)
                 ));
             }
-            Resolution::UnknownHost { url } => unknown.push((remote.name.clone(), url.authority())),
+            // On a hostname several saved instances share, the remote reaches none of them
+            // until an `ssh_host` says which: the same fix as for a host gea does not know.
+            Resolution::UnknownHost { url } | Resolution::Ambiguous { url, .. } => {
+                unknown.push((remote.name.clone(), url.authority()));
+            }
             Resolution::Unparseable => {}
         }
     }
