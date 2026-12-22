@@ -53,10 +53,14 @@ struct State {
     connecting: bool,
 }
 
-/// How long a connection being opened pauses the clock at most: the transports'
-/// `connect_timeout`. Past it the request went out over another connection (one from the pool
-/// won the race, and the new one goes on in the background), and the clock runs.
-const CONNECT_LIMIT: Duration = Duration::from_secs(10);
+/// The transports' `connect_timeout`: how long opening a connection (TCP and TLS) may take.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a connection being opened pauses the clock at most: past the transports'
+/// `connect_timeout`, so a connect that never ends fails as itself first. Past it, a connect
+/// still going is the request's failure to get a connection ([`Phase::Connect`]); one that
+/// lost the race to a pooled connection stopped pausing the clock when it was left behind.
+const CONNECT_LIMIT: Duration = CONNECT_TIMEOUT.saturating_add(Duration::from_secs(2));
 
 impl Clock {
     /// Something moved: a piece of the body was taken, which also means a connection is up.
@@ -112,11 +116,15 @@ impl Clock {
     }
 
     /// The phase a request sent at `started` stalled in, once nothing has moved for `limit`;
-    /// one never written within the connect limit stalled getting a connection.
+    /// one never written, or whose connect is still going, past the connect limit stalled
+    /// getting a connection, and nothing of it was sent.
     fn overdue(&self, started: Instant, limit: Duration) -> Option<Phase> {
         let now = self.get();
         if Self::waiting(&now, started) {
             return None;
+        }
+        if now.connecting {
+            return Some(Phase::Connect);
         }
         match now.since {
             None => Some(Phase::Connect),
@@ -150,23 +158,7 @@ pub(super) async fn execute(
     limit: Duration,
 ) -> Result<reqwest::Result<reqwest::Response>, Phase> {
     let clock = Clock::fresh();
-    let left = request
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-    match request.body_mut() {
-        // A small body in memory is sent in one step, and stays one reqwest can send again over an
-        // HTTP/2 stream the server refused: so it is not watched, and its clock runs from now.
-        Some(body) if body.as_bytes().is_some_and(|b| b.len() <= PIECE) => clock.start(),
-        Some(body) => {
-            clock.sending();
-            let inner = std::mem::take(body);
-            *body = reqwest::Body::wrap(Watched::of(Some(inner), left, &clock));
-        }
-        // No body: an empty one, watched to learn when the request is written (hyper asks
-        // whether it has ended then), as a bodiless request is sent as before.
-        None => *request.body_mut() = Some(reqwest::Body::wrap(Watched::of(None, None, &clock))),
-    }
+    watch(&mut request, &clock);
     let started = Instant::now();
     // Polled in this task, so the connector sees the clock ([`watch_connects`]).
     let answer = WATCHING.scope(clock.clone(), client.execute(request));
@@ -181,6 +173,27 @@ pub(super) async fn execute(
                 }
             }
         }
+    }
+}
+
+/// `request`'s body, wrapped to tell `clock` as the connection takes it, when it is watched.
+fn watch(request: &mut reqwest::Request, clock: &Clock) {
+    let left = request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    match request.body_mut() {
+        // A small body in memory is sent in one step, and stays one reqwest can send again over an
+        // HTTP/2 stream the server refused: so it is not watched, and its clock runs from now.
+        Some(body) if body.as_bytes().is_some_and(|b| b.len() <= PIECE) => clock.start(),
+        Some(body) => {
+            clock.sending();
+            let inner = std::mem::take(body);
+            *body = reqwest::Body::wrap(Watched::of(Some(inner), left, clock));
+        }
+        // No body: an empty one, watched to learn when the request is written (hyper asks
+        // whether it has ended then), as a bodiless request is sent as before.
+        None => *request.body_mut() = Some(reqwest::Body::wrap(Watched::of(None, None, clock))),
     }
 }
 
@@ -429,6 +442,22 @@ mod tests {
             Ok(Err(e)) => assert!(e.is_connect() || e.is_timeout(), "{e:?}"),
             other => panic!("the connect's own failure, not a stall: {other:?}"),
         }
+    }
+
+    /// Bug this prevents: an unreachable host reported as a request sent and not answered (and a
+    /// write as maybe done), as the clock ran on once the connect limit, which was no longer than
+    /// `connect_timeout`, passed while the connect was still going. A connect still going is
+    /// always the connect's failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_still_going_is_never_a_request_sent() {
+        assert!(CONNECT_LIMIT > CONNECT_TIMEOUT, "the connect fails first, as itself");
+        let limit = Duration::from_secs(3);
+        let clock = Clock::fresh();
+        clock.start();
+        let started = Instant::now();
+        clock.connecting(true);
+        tokio::time::advance(CONNECT_LIMIT + limit).await;
+        assert_eq!(clock.overdue(started, limit), Some(Phase::Connect));
     }
 
     /// Bug this prevents: the time a request waits before it is written (an HTTP/2

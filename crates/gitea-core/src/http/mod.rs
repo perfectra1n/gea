@@ -2494,7 +2494,7 @@ pub async fn https_address(
     };
     let builder = reqwest::Client::builder()
         .user_agent(user_agent)
-        .connect_timeout(std::time::Duration::from_secs(10))
+        .connect_timeout(stall::CONNECT_TIMEOUT)
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
     // Checked for the instance itself, and its https address, as every client of it is: a

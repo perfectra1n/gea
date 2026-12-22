@@ -534,7 +534,7 @@ impl ReqwestTransport {
     fn build(user_agent: &str, conn: &Connection, scope: Option<InstanceScope>) -> Result<Self> {
         let builder = stall::watch_connects(reqwest::Client::builder())
             .user_agent(user_agent)
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(stall::CONNECT_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none());
         let inner = conn
@@ -824,7 +824,7 @@ impl ReqwestTransport {
 fn elsewhere(user_agent: &str) -> Result<reqwest::Client> {
     let b = stall::watch_connects(reqwest::Client::builder())
         .user_agent(user_agent)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(stall::CONNECT_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
     b.build().map_err(|e| local_failure("could not initialise the HTTP client", e))
