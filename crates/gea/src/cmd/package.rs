@@ -1436,10 +1436,24 @@ async fn owner_for(
         return o.resolve(api).await;
     }
     let (lead, select) = (purpose.lead(), purpose.select());
-    if let Ok(ctx) = rt.repo(globals) {
-        let owner = ctx.slug.owner.clone();
-        support::note(rt.term(), &format!("{lead} {owner} (owner of {}). {select}", ctx.slug));
-        return Ok(owner);
+    match rt.repo(globals) {
+        Ok(ctx) => {
+            let owner = ctx.slug.owner.clone();
+            support::note(rt.term(), &format!("{lead} {owner} (owner of {}). {select}", ctx.slug));
+            return Ok(owner);
+        }
+        // No repository here (outside a checkout, or one on no instance gea knows): the
+        // account's own packages, as the help says.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotAGitRepo
+                    | ErrorKind::RepoNotResolved { .. }
+                    | ErrorKind::RemoteHostUnknown { .. }
+            ) => {}
+        // A repository here that could not be settled (on either of two instances, a login
+        // that is not saved, two remotes alike) is no reason to act on another owner's.
+        Err(e) => return Err(e),
     }
     let me = api
         .user()
@@ -2159,6 +2173,32 @@ mod whole_package {
         let fake = Arc::new(fake);
         let (result, _) = t::run_captured(argv, fake.clone(), FakeGit::not_a_repo);
         (result, fake)
+    }
+
+    /// Bug this prevents: `package delete` with no `--owner` in a checkout whose repository could
+    /// not be settled (its remote may be on either of two saved instances) taking the account's
+    /// own packages for the owner's and deleting those. Only outside a checkout of a repository
+    /// is the owner the account; any other failure to settle one is the command's.
+    #[test]
+    fn an_unsettled_checkout_is_no_reason_to_act_on_the_accounts_own_packages() {
+        let tied = || FakeGit::repo().with_remote("origin", "git@forge.test:o/r.git");
+        let me =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = Arc::new(t::on(me, "GET", "/api/v1/packages/me", t::one_page(VERSIONS)));
+        crate::runtime::testing::tie();
+        let (result, _) = t::run_captured(
+            &["package", "delete", "tool", "--all", "--type", "generic", "--yes"],
+            fake.clone(),
+            tied,
+        );
+        let e = result.expect_err("refused");
+        assert!(matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
+        let asked: Vec<String> =
+            fake.calls().iter().map(|c| format!("{} {}", c.method, c.path)).collect();
+        assert!(
+            !asked.iter().any(|c| c.contains("/packages/me") || c.starts_with("DELETE")),
+            "{asked:?}"
+        );
     }
 
     /// Bug this prevents: `versions` needing `--type` when the name is in only one registry.
