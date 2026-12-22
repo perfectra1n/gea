@@ -63,6 +63,8 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// What `commits_only_in` finds for a revision, as `<id> <subject>` lines.
+    only_in: BTreeMap<String, Vec<String>>,
     branches: RefCell<Vec<LocalBranch>>,
     /// Untracked or ignored files `checkout` and `merge --ff-only` refuse to overwrite.
     in_the_way: Vec<String>,
@@ -274,6 +276,14 @@ impl FakeGit {
         GitOutput::failure(1, format!("{said}Aborting"))
     }
 
+    /// The commits reachable from `rev` that nothing excluded holds, as `<id> <subject>` lines:
+    /// what [`GitCtx::commits_only_in`] finds for it, whatever it excludes.
+    #[must_use]
+    pub fn with_commits_only_in(mut self, rev: &str, lines: &[&str]) -> Self {
+        self.only_in.insert(rev.to_owned(), lines.iter().map(|l| (*l).to_owned()).collect());
+        self
+    }
+
     /// Make `git merge --ff-only` refuse, as it does on a diverged branch.
     #[must_use]
     pub fn with_diverged_branch(mut self) -> Self {
@@ -439,6 +449,10 @@ impl GitCtx for FakeGit {
                 } else {
                     GitOutput::failure(1, "fatal: Not possible to fast-forward, aborting.")
                 });
+            }
+            ["log", "--format=%H %s", rev, "--not", ..] => {
+                let only = self.only_in.get(*rev).cloned().unwrap_or_default();
+                return Ok(GitOutput::success().with_stdout(only.join("\n")));
             }
             ["log", "--reverse", "--no-merges", pretty, range, "--"] => {
                 let commits = self.log.get(*range).cloned().unwrap_or_default();

@@ -877,6 +877,75 @@ mod tests {
         assert_eq!(work(), before, "switched with the work kept");
     }
 
+    /// Every operation git can leave stopped half-way in a work tree is found, from the state it
+    /// keeps in that work tree's git directory, and a work tree with none has none.
+    #[test]
+    fn an_operation_stopped_half_way_is_found() {
+        use crate::context::git::InProgress;
+        let repo = || {
+            let repo = two_to_pick();
+            let root = repo.path();
+            std::fs::write(root.join("one"), "mine\n").unwrap();
+            git_ok(root, &["add", "one"]);
+            git_ok(root, &["commit", "-q", "-m", "mine"]);
+            repo
+        };
+        let stopped = |args: &[&str]| {
+            let repo = repo();
+            let out = find_repository_from_dir(
+                std::process::Command::new("git").current_dir(repo.path()),
+            )
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+            assert!(!out.status.success(), "{args:?} stopped on the conflict");
+            let found = GitCli::in_dir(repo.path()).operation_in_progress().unwrap();
+            (repo, found)
+        };
+        assert_eq!(GitCli::in_dir(repo().path()).operation_in_progress().unwrap(), None);
+        assert_eq!(stopped(&["merge", "src"]).1, Some(InProgress::Merge));
+        assert_eq!(stopped(&["cherry-pick", "src~1"]).1, Some(InProgress::CherryPick));
+        assert_eq!(stopped(&["rebase", "src"]).1, Some(InProgress::Rebase));
+        let reverted = two_to_pick();
+        for text in ["b\n", "c\n"] {
+            std::fs::write(reverted.path().join("a"), text).unwrap();
+            git_ok(reverted.path(), &["commit", "-q", "-am", text.trim()]);
+        }
+        let out = find_repository_from_dir(
+            std::process::Command::new("git").current_dir(reverted.path()),
+        )
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "revert", "HEAD~1"])
+        .output()
+        .unwrap();
+        assert!(!out.status.success(), "the revert stopped");
+        let git = GitCli::in_dir(reverted.path());
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Revert));
+        let bisect = repo();
+        git_ok(bisect.path(), &["bisect", "start"]);
+        let git = GitCli::in_dir(bisect.path());
+        assert_eq!(git.operation_in_progress().unwrap(), Some(InProgress::Bisect));
+    }
+
+    /// The commits only `rev` holds: what moving off a detached HEAD leaves behind, and nothing
+    /// a branch, a tag or a remote-tracking branch still has.
+    #[test]
+    fn the_commits_only_a_revision_holds_are_listed_newest_first() {
+        let repo = two_to_pick();
+        let root = repo.path();
+        git_ok(root, &["checkout", "-q", "--detach", "src"]);
+        git_ok(root, &["commit", "-q", "--allow-empty", "-m", "loose one"]);
+        git_ok(root, &["commit", "-q", "--allow-empty", "-m", "loose two"]);
+        let git = GitCli::in_dir(root);
+        let every = ["--branches", "--tags", "--remotes"];
+        let only = git.commits_only_in("HEAD", &every).unwrap();
+        let subjects: Vec<&str> = only.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(subjects, ["loose two", "loose one"]);
+        assert!(only.iter().all(|(id, _)| super::super::refname::is_object_id(id)));
+        git_ok(root, &["branch", "kept"]);
+        assert!(git.commits_only_in("HEAD", &every).unwrap().is_empty());
+    }
+
     /// A ref moved only from where it was read: `update_ref` refuses one that has moved since
     /// (or, with no old id, one that exists), and `ref_id` reads where one is.
     #[test]

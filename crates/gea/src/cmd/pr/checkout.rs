@@ -100,6 +100,14 @@ fn checkout(
     let pull_ref = format!("refs/pull/{index}/head");
     // What a refusal advises running again, reaching this pull request from anywhere.
     let again = retry(args, index, rt.host(), slug).to_string();
+    // Every way but `--worktree` moves this work tree's HEAD.
+    let left = match &args.worktree {
+        Some(_) => Vec::new(),
+        None => {
+            refuse_mid_operation(git, index)?;
+            detached_commits(git)?
+        }
+    };
 
     if args.detach {
         // No local ref at all: fetch the pull request's head and detach onto its commit, named by
@@ -108,6 +116,7 @@ fn checkout(
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
         support::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
+        say_left_behind(git, &left)?;
         return post(rt, git, args);
     }
 
@@ -126,7 +135,62 @@ fn checkout(
     update_branch(git, remote, pr, &branch, args.force, &again)?;
     place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
+    say_left_behind(git, &left)?;
     post(rt, git, args)
+}
+
+/// Refuse to move this work tree's HEAD while git has an operation stopped half-way in it: a
+/// switch under a rebase, a merge, a cherry-pick, a revert or a bisect breaks it without a word.
+fn refuse_mid_operation(git: &dyn GitCtx, index: i64) -> Result<()> {
+    let Some(op) = git.operation_in_progress()? else { return Ok(()) };
+    Err(usage(format!(
+        "this work tree is in the middle of {}, which checking out #{index} here would break; \
+         finish it or give it up first ({}), or check out #{index} into a new worktree with \
+         `--worktree PATH`",
+        op.noun(),
+        op.way_out()
+    )))
+}
+
+/// On a detached HEAD, the commits it has that no branch, tag or remote-tracking branch holds,
+/// newest first: what a checkout that moves HEAD would leave behind.
+fn detached_commits(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
+    if git.current_branch()?.is_some() {
+        return Ok(Vec::new());
+    }
+    git.commits_only_in("HEAD", &["--branches", "--tags", "--remotes"])
+}
+
+/// Name the commits [`detached_commits`] found that the checkout really left behind (HEAD may
+/// now be on them), and how to keep them: git's own warning about them is never shown, since
+/// gea captures what git says.
+fn say_left_behind(git: &dyn GitCtx, before: &[(String, String)]) -> Result<()> {
+    let Some((tip, _)) = before.first() else { return Ok(()) };
+    let left = git.commits_only_in(tip, &["HEAD", "--branches", "--tags", "--remotes"])?;
+    if let Some(warning) = left_behind(&left) {
+        support::warn(&crate::output::table::defang_prose_line(&warning));
+    }
+    Ok(())
+}
+
+/// The warning for commits a checkout left behind on the detached HEAD it moved from, newest
+/// first, naming each and the command that keeps them; `None` when there are none.
+fn left_behind(left: &[(String, String)]) -> Option<String> {
+    let (tip, _) = left.first()?;
+    let listed: Vec<String> = left
+        .iter()
+        .take(10)
+        .map(|(id, subject)| format!("{} {subject}", &id[..id.len().min(12)]))
+        .collect();
+    let more = left.len().saturating_sub(listed.len());
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    Some(format!(
+        "the detached HEAD this checkout left had {} commit(s) that no branch holds: {}{more}; \
+         keep them with `{}`",
+        left.len(),
+        listed.join("; "),
+        support::git_hint(&["branch", "NAME", tip])
+    ))
 }
 
 /// Check out `branch` ([`switch_to`]), then give it its upstream and record ([`track`]): only
@@ -657,6 +721,68 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
         assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "my edit\n");
         assert_eq!(git.current_branch().unwrap().as_deref(), Some("main"));
+    }
+
+    /// Bug this prevents: `pr checkout` in a work tree stopped half-way through a merge (or a
+    /// rebase, cherry-pick, revert or bisect) switching branches under it, which breaks it
+    /// without a word. Refused, naming it, how to finish it, and `--worktree`.
+    #[test]
+    fn a_checkout_in_the_middle_of_a_merge_is_refused() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(sh(&["init", "-q", "-b", "main"]));
+        std::fs::write(root.join("f"), "a\n").unwrap();
+        assert!(sh(&["add", "f"]) && sh(&["commit", "-q", "-m", "a"]));
+        assert!(sh(&["checkout", "-q", "-b", "other"]));
+        std::fs::write(root.join("f"), "other\n").unwrap();
+        assert!(sh(&["commit", "-q", "-am", "other"]));
+        assert!(sh(&["checkout", "-q", "main"]));
+        std::fs::write(root.join("f"), "main\n").unwrap();
+        assert!(sh(&["commit", "-q", "-am", "main"]));
+        let git = GitCli::in_dir(root);
+        refuse_mid_operation(&git, 42).expect("nothing stopped yet");
+        assert!(!sh(&["merge", "other"]), "stopped on the conflict");
+        let e = refuse_mid_operation(&git, 42).expect_err("in the middle of a merge");
+        assert_eq!(e.exit_code(), 2);
+        let said = e.to_string();
+        assert!(said.contains("in the middle of a merge"), "{said}");
+        assert!(said.contains("git merge --abort") && said.contains("--worktree PATH"), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its
+    /// own, which no branch holds, leaving them behind without a word (gea captures git's
+    /// warning). Each is named, and how to keep them; commits a branch still holds are not.
+    #[test]
+    fn commits_a_detached_head_leaves_behind_are_named() {
+        use gitea_core::context::git::FakeGit;
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let lines = [format!("{a} second"), format!("{b} first")];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let git = FakeGit::repo().with_commits_only_in("HEAD", &lines);
+        let before = detached_commits(&git).unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(detached_commits(&git.with_branch("main")).unwrap().is_empty(), "on a branch");
+        let said = left_behind(&before).expect("two left");
+        assert!(said.contains("2 commit(s) that no branch holds"), "{said}");
+        assert!(said.contains("aaaaaaaaaaaa second; bbbbbbbbbbbb first"), "{said}");
+        assert!(said.contains(&format!("git branch NAME {a}")), "{said}");
+        crate::cmd::support::testing::assert_pasteable(&said);
+        assert_eq!(left_behind(&[]), None);
     }
 
     /// Bug this prevents: naming a local branch after an AGit pull request's internal ref, which is

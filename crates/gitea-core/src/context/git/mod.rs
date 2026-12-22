@@ -566,6 +566,37 @@ pub trait GitCtx {
         Ok(dir.ok && Path::new(dir.stdout.trim_end()).join("sequencer").is_dir())
     }
 
+    /// The operation stopped half-way in this work tree, if any: a rebase, `git am`, a merge, a
+    /// cherry-pick, a revert or a bisect, each found by the state it keeps in the work tree's own
+    /// git directory. Switching branches under one breaks it without a word: a rebase goes on
+    /// rebasing onto the wrong branch, a merge commits with the wrong parents.
+    fn operation_in_progress(&self) -> Result<Option<InProgress>> {
+        let dir = self.try_run(&["rev-parse", "--absolute-git-dir"])?;
+        if !dir.ok {
+            return Ok(None);
+        }
+        let dir = Path::new(dir.stdout.trim_end());
+        Ok(InProgress::ALL.into_iter().find(|op| op.marks().iter().any(|m| dir.join(m).exists())))
+    }
+
+    /// The commits reachable from `rev` and from none of `exclude` (`--branches`, `--remotes`,
+    /// a ref or a commit), newest first, as `(id, subject)`: what moving away from `rev` would
+    /// leave behind, or what a branch has that nothing else holds.
+    fn commits_only_in(&self, rev: &str, exclude: &[&str]) -> Result<Vec<(String, String)>> {
+        refname::refuse_option("a revision", rev)?;
+        let mut args = vec!["log", "--format=%H %s", rev, "--not"];
+        args.extend(exclude);
+        args.push("--");
+        let out = self.stdout_of(&args)?;
+        Ok(out
+            .lines()
+            .filter_map(|l| {
+                let (id, subject) = l.split_once(' ').unwrap_or((l, ""));
+                (!id.is_empty()).then(|| (id.to_owned(), subject.to_owned()))
+            })
+            .collect())
+    }
+
     /// `git worktree add [--detach] <path> <rev>`.
     fn worktree_add(&self, path: &Path, rev: &str, detach: bool) -> Result<()> {
         refname::refuse_option("a revision for a worktree", rev)?;
@@ -600,6 +631,61 @@ pub trait GitCtx {
             return Err(failed(argv, &out));
         }
         Ok(out)
+    }
+}
+
+/// An operation git stopped half-way in a work tree: [`GitCtx::operation_in_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InProgress {
+    Rebase,
+    /// `git am`, or a rebase with the apply backend: both keep `rebase-apply`.
+    Apply,
+    Merge,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+impl InProgress {
+    const ALL: [Self; 6] =
+        [Self::Rebase, Self::Apply, Self::Merge, Self::CherryPick, Self::Revert, Self::Bisect];
+
+    /// The files (or directories) in the work tree's git directory that mark it.
+    fn marks(self) -> &'static [&'static str] {
+        match self {
+            Self::Rebase => &["rebase-merge"],
+            Self::Apply => &["rebase-apply"],
+            Self::Merge => &["MERGE_HEAD"],
+            // A sequence stopped before a commit began leaves only `sequencer`.
+            Self::CherryPick => &["CHERRY_PICK_HEAD", "sequencer"],
+            Self::Revert => &["REVERT_HEAD"],
+            Self::Bisect => &["BISECT_LOG"],
+        }
+    }
+
+    /// What it is, as a noun: `a rebase`.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Rebase => "a rebase",
+            Self::Apply => "a rebase or `git am`",
+            Self::Merge => "a merge",
+            Self::CherryPick => "a cherry-pick",
+            Self::Revert => "a revert",
+            Self::Bisect => "a bisect",
+        }
+    }
+
+    /// How to finish it or give it up, as git commands.
+    pub fn way_out(self) -> &'static str {
+        match self {
+            Self::Rebase => "`git rebase --continue` or `git rebase --abort`",
+            Self::Apply => "`git rebase --continue`/`git am --continue`, or `--abort`",
+            Self::Merge => "commit the merge, or `git merge --abort`",
+            Self::CherryPick => "`git cherry-pick --continue` or `git cherry-pick --abort`",
+            Self::Revert => "`git revert --continue` or `git revert --abort`",
+            Self::Bisect => "`git bisect reset`",
+        }
     }
 }
 
