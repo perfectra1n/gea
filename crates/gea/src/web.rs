@@ -186,13 +186,17 @@ async fn execute(
 
 /// `result`, with `--output`'s file emptied when it is an error: once the request has been
 /// tried, a failure must not leave an earlier run's response there for a script to read as this
-/// one's.
+/// one's. A dry run never touches the file, so neither a withheld write nor any other error in
+/// one empties it.
 fn emptied_on_error<T>(
     term: &crate::output::Term,
     globals: &GlobalOpts,
     result: Result<T>,
 ) -> Result<T> {
-    if result.is_err() {
+    if let Err(e) = &result
+        && !gitea_core::dry_run::withheld(e)
+        && crate::session::dry_run().is_none()
+    {
         let _ = crate::cmd::support::Emit::plain(globals).bind(term).nothing();
     }
     result
@@ -535,6 +539,27 @@ mod tests {
         let written = write_response(&term, &globals, &args(&["o/r/projects"]), &triad, &resp);
         assert!(written.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// Bug this prevents: `gea web POST … --dry-run --output f` emptying `f`, an earlier
+    /// run's answer, though a dry run touches nothing: the withheld write came back as an
+    /// error, and every error emptied the file. A dry run, and a withheld write, leave it.
+    #[test]
+    fn a_dry_run_leaves_the_output_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.json");
+        std::fs::write(&path, "kept\n").unwrap();
+        let globals = GlobalOpts { output: Some(path.clone()), ..GlobalOpts::default() };
+        let term = crate::output::Term::piped();
+        let withheld = gitea_core::Error::new(gitea_core::error::ErrorKind::DryRunWithheld {
+            what: "POST /o/r/projects".to_owned(),
+        });
+        assert!(emptied_on_error::<()>(&term, &globals, Err(withheld)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
+        crate::session::begin(&GlobalOpts { dry_run: true, ..globals.clone() });
+        assert!(emptied_on_error::<()>(&term, &globals, Err(usage("refused"))).is_err());
+        crate::session::begin(&GlobalOpts::default());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
     }
 
     fn args(target: &[&str]) -> WebArgs {
