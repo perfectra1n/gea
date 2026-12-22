@@ -1568,3 +1568,20 @@ fn setting_up_an_instance_below_the_root_reads_its_own_path_back() {
     assert!(!said.contains("git will now authenticate"), "{said}");
     assert!(why.contains(&format!("{base}/sub")), "{why}");
 }
+
+/// Bug this prevents: the refusal of a host named over https, saved over http, telling the user
+/// to log in to `https://` and the saved name, which need not be the saved address (a path the
+/// name leaves out): the login it named was to another instance. It names the saved address,
+/// over https, without credentials.
+#[test]
+fn the_https_remedy_names_the_saved_address() {
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry("127.0.0.1:9", "http://127.0.0.1:9/gitea", "t")]);
+    let out = cmd(dir.path())
+        .args(["api", "user", "--no-retry", "--host", "https://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("auth login --host https://127.0.0.1:9/gitea"), "{said}");
+}

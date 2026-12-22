@@ -1798,9 +1798,15 @@ impl Hosts {
                     crate::http::redact::typed(named),
                     h.name,
                     crate::http::redact::url(&h.url),
+                    // The saved address over https, credentials left out: the name need not
+                    // say all of it (a path it leaves out).
                     crate::error::render::command(
                         "auth login",
-                        Some(&format!("https://{}", h.name)),
+                        Some(&to_https(&match without_userinfo(&h.url) {
+                            Some(Ok(clean)) => clean,
+                            Some(Err(())) => crate::http::redact::url(&h.url).into_owned(),
+                            None => h.url.clone(),
+                        })),
                         None
                     ),
                     crate::http::redact::url(&h.url),
