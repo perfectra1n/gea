@@ -423,7 +423,7 @@ impl Runners<'_> {
                         defang_line(typed),
                         runner.id,
                         defang_line(&runner.name),
-                        named.join(", "),
+                        defang_line(&named.join(", ")),
                         self.scope
                     ))),
                     // The scope's listing answered, so a 404 here is the runner, even where the

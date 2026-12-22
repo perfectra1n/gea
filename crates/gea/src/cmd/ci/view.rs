@@ -19,6 +19,7 @@ use crate::cmd::run::{
 use crate::cmd::support;
 use crate::output::Term;
 use crate::output::color::{display_width, paint};
+use crate::output::table::defang_line;
 
 /// One selected run, with what the view prints under it.
 #[derive(Debug, Clone)]
@@ -260,9 +261,11 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
         .zip(&names)
         .map(|(v, name)| {
             let r = v.run;
+            // Defanged here: these columns are drawn by hand, not by `Table::row`.
+            let name = defang_line(name);
             [
-                outcome(&r.status, &r.conclusion).to_owned(),
-                if v.superseded { format!("{name} (superseded)") } else { name.clone() },
+                defang_line(outcome(&r.status, &r.conclusion)),
+                if v.superseded { format!("{name} (superseded)") } else { name },
                 format!("run {}", r.id),
                 format!("#{}", r.run_number),
                 duration(r.started_at.as_ref(), r.completed_at.as_ref()),
@@ -273,7 +276,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
     let widths = [width(0), width(1), width(2), width(3)];
     let job_width = views
         .iter()
-        .flat_map(|v| v.failed_jobs.iter().map(|j| display_width(&j.name)))
+        .flat_map(|v| v.failed_jobs.iter().map(|j| display_width(&defang_line(&j.name))))
         .max()
         .unwrap_or(0);
 
@@ -293,7 +296,7 @@ fn render_runs(views: &[RunView<'_>], term: &Term) -> String {
         out.push('\n');
         for job in &v.failed_jobs {
             let (sym, style) = mark(Verdict::Failed);
-            let name = cell(term, anstyle::Style::new(), &job.name, job_width);
+            let name = cell(term, anstyle::Style::new(), &defang_line(&job.name), job_width);
             out.push_str(&format!("    {} {name}  job {}\n", paint(term, style, sym), job.id));
         }
         for why in &v.waiting {

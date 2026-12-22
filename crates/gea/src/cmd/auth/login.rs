@@ -327,6 +327,7 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     }
     let name =
         args.token_name.clone().unwrap_or_else(|| TokenName::generated(jiff::Timestamp::now()));
+    // raw on purpose: the account is the one the user is signing in as; the command defangs it
     let missing = format!(
         "no password to create a token with: pipe one in (printf '%s' \"$PASS\" | {}), or run \
          this on a terminal",
@@ -348,6 +349,7 @@ fn mint_and_store(globals: &GlobalOpts, args: &Args, setup: Setup, target: &Targ
     };
     store_token(globals, args, setup, target, verified).map_err(|e| {
         // The token exists on the server whatever happened here; say how to remove it.
+        // raw on purpose: the token name and account are the user's; the command defangs them
         e.with_hint(format!(
             "a token named {name} now exists on {user}'s account; remove it with: {}",
             command_with("user token delete", &[name.as_str()], Some(key.as_str()), None)
@@ -530,6 +532,7 @@ fn store_token(
             // raw on purpose: the token's name is one gea chose or the user typed
             out.line(&format!("Created token {} (scopes {shown})", minted.name))?;
         }
+        // raw on purpose: where gea stored the credential, a store gea chose
         out.line(&format!("Token stored in {}", common::stored_in(&source)))
     })
 }

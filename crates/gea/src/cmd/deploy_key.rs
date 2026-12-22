@@ -143,7 +143,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let key = api.repo().create_key(&slug.owner, &slug.name, &pending.option).await?;
                 emit.done(&format!(
                     "added {} deploy key {} ({})",
-                    access(&key),
+                    defang_line(access(&key)),
                     key.id,
                     defang_line(&key.title)
                 ));

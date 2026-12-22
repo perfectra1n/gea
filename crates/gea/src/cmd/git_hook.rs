@@ -220,7 +220,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     "{} is now {} ({})",
                     defang_line(&hook.name),
                     active(&hook),
-                    summary(&hook)
+                    defang_line(&summary(&hook))
                 ));
                 emit.one(&hook, |t| detail(t, &hook))
             }

@@ -269,6 +269,7 @@ async fn send(
         return emit.json(&review);
     }
     let note = match event {
+        // raw on purpose: numbers and a printed command, which `command` defangs
         ReviewStateType::Pending => format!(
             "Started pending review {} on #{}; finish it with `{}`",
             review.id,

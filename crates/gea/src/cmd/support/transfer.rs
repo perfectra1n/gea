@@ -472,7 +472,7 @@ fn ambiguous(holder: &Holder<'_>, name: &str, hits: Vec<&Attachment>) -> gitea_c
          called",
         defang_line(holder.name),
         holder.noun.one,
-        called.join(" and ")
+        defang_line(&called.join(" and "))
     ))
 }
 

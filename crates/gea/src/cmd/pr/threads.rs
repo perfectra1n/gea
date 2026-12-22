@@ -624,7 +624,7 @@ pub(crate) fn render(threads: &[Thread], term: &Term) -> String {
             } else {
                 format!(" • {when} • comment {}\n", comment.id)
             };
-            out.push_str(&format!("  {}", paint(term, bold, who)));
+            out.push_str(&format!("  {}", paint(term, bold, &defang_line(who))));
             out.push_str(&paint(term, dim, &meta));
             for line in sanitize(&comment.body, false).lines() {
                 out.push_str(&format!("    {line}\n"));

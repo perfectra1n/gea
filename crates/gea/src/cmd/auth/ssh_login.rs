@@ -149,6 +149,7 @@ pub(super) fn run(
             target.key,
             defang_line(&me.login)
         ))?;
+        // raw on purpose: where gea stored the credential, a store gea chose
         out.line(&format!("Recorded in {}", common::stored_in(&source)))
     })
 }

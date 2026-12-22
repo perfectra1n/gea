@@ -888,7 +888,9 @@ mod tests {
             "email",
             "location",
         ];
-        const SINKS: &[&str] = &["format!(", "writeln!(", "write!(", "push_str("];
+        // `paint` and `cell` draw their text past the table's defanging, as `push_str` does.
+        const SINKS: &[&str] =
+            &["format!(", "writeln!(", "write!(", "push_str(", "paint(", "cell("];
         // `encode::seg` percent-encodes a path segment, so a value in it is not shown raw.
         const SAFE: &[&str] = &[
             "defang",
@@ -936,10 +938,16 @@ mod tests {
                         }
                         let call = call_text(&code[at..], sink.len());
                         let shown = shown_raw(call, sink.len());
+                        // Locals bound earlier in the same function from a server field and not
+                        // defanged where they were bound (`let name = author.name.clone();`): a
+                        // sink showing one is showing the field.
+                        let tainted =
+                            tainted_locals(&code[fn_start(&code[..at])..at], FIELDS, SAFE);
                         // Judged argument by argument: one defanged value beside a raw one
                         // does not make the raw one safe.
                         let names_field = shown.iter().any(|arg| {
-                            FIELDS.iter().any(|f| names(arg, f))
+                            (FIELDS.iter().any(|f| names(arg, f))
+                                || tainted.iter().any(|local| mentions(arg, local)))
                                 && !SAFE.iter().any(|s| arg.contains(s))
                         });
                         // A whole call defanged where it is used: `defang_line(&format!(..))`.
@@ -1015,7 +1023,7 @@ mod tests {
     /// an argument shown only that way is not raw; an inline `{name}` takes no argument.
     fn shown_raw(call: &str, open: usize) -> Vec<&str> {
         let args = split_args(&call[open..call.len().saturating_sub(1)]);
-        if call.starts_with("push_str(") {
+        if ["push_str(", "paint(", "cell("].iter().any(|s| call.starts_with(s)) {
             return args.into_iter().filter(|a| !a.contains("format!(")).collect();
         }
         // The first argument of `write!`/`writeln!` is the writer; the literal follows it.
@@ -1074,6 +1082,91 @@ mod tests {
         out
     }
 
+    /// The names of the locals in `code` bound (`let x = ...;`) from an expression that reads one
+    /// of `fields` without any of `safe` in it.
+    fn tainted_locals(code: &str, fields: &[&str], safe: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (at, _) in code.match_indices("let ") {
+            if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let rest = code[at + 4..].trim_start_matches("mut ");
+            let name: String =
+                rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let after = rest[name.len()..].trim_start();
+            if name.is_empty() || !(after.starts_with('=') || after.starts_with(':')) {
+                continue;
+            }
+            let Some(eq) = after.find('=') else { continue };
+            let rhs = &after[eq + 1..];
+            let rhs = &rhs[..statement_end(rhs)];
+            // A plain read only (`x.name.clone()`, `a.map(|u| u.login.clone()).unwrap_or_default()`):
+            // a block, a `match` or a long computation makes something else of the field.
+            // An awaited call is a whole response, whatever the request named.
+            let plain = rhs.len() < 160
+                && !rhs.contains('{')
+                && !rhs.contains("format!(")
+                && !rhs.contains(".await");
+            if plain
+                && fields.iter().any(|f| names(rhs, f))
+                && !safe.iter().any(|s| rhs.contains(s))
+            {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// Where the statement `text` starts ends: its first `;` outside brackets and strings.
+    fn statement_end(text: &str) -> usize {
+        let (mut depth, mut in_str, mut escaped) = (0i32, false, false);
+        for (i, b) in text.bytes().enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'(' | b'[' | b'{' if !in_str => depth += 1,
+                b')' | b']' | b'}' if !in_str => depth -= 1,
+                b';' if !in_str && depth <= 0 => return i,
+                _ => {}
+            }
+        }
+        text.len()
+    }
+
+    /// Where the function `code` ends inside starts: its last `fn ` keyword.
+    fn fn_start(code: &str) -> usize {
+        code.match_indices("fn ")
+            .filter(|(at, _)| !code[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+            .map(|(at, _)| at)
+            .last()
+            .unwrap_or(0)
+    }
+
+    /// Whether `arg` shows the local `name`: as a whole word (not `x.name`, not `name_len`), and
+    /// as itself or through a method (`name.as_str()`), not through one of its fields
+    /// (`page.commit_count` is another value).
+    fn mentions(arg: &str, name: &str) -> bool {
+        arg.match_indices(name).any(|(at, _)| {
+            let before = arg[..at].chars().next_back();
+            let rest = &arg[at + name.len()..];
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                || rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                return false;
+            }
+            match rest.strip_prefix('.') {
+                None => true,
+                Some(member) => {
+                    let id = member
+                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .unwrap_or(member.len());
+                    member[id..].starts_with('(')
+                }
+            }
+        })
+    }
+
     /// Whether `call` reads the field `.name` (not a method `.name(`, and not a longer name).
     fn names(call: &str, name: &str) -> bool {
         let needle = format!(".{name}");
@@ -1097,6 +1190,11 @@ mod tests {
         assert!(!names("format!(\"{}\", pr.title())", "title"));
         assert_eq!(call_text("format!(\"a ) b\", x) tail", 8), "format!(\"a ) b\", x)");
         assert_eq!(strip_comment(r#"let x = "a // b"; // note"#), r#"let x = "a // b"; "#);
+        let code = "let who = c.user.map(|u| u.login.clone()); let ok = defang_line(&u.login);";
+        assert_eq!(tainted_locals(code, &["login"], &["defang"]), ["who"]);
+        assert!(mentions("&who", "who") && mentions("who.as_str()", "who"));
+        assert!(!mentions("who.len", "who") && !mentions("x.who", "who"));
+        assert!(!mentions("whom", "who"));
     }
 
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write

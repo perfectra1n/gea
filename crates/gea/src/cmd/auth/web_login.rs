@@ -151,6 +151,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
 
         let mut out = Emit::plain(ctx.globals);
         out.line(&format!("Logged in to {} as {}", ctx.key, defang_line(&me.login)))?;
+        // raw on purpose: where gea stored the credential, a store gea chose
         out.line(&format!("OAuth session stored in {}", common::stored_in(&source)))
     })
 }

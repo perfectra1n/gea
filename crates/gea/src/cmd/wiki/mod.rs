@@ -386,9 +386,10 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
     let mut o = String::new();
     let commit = page.last_commit.as_ref();
     let author = commit.and_then(|c| c.author.as_ref());
-    let date = author.map(|a| a.date.clone()).unwrap_or_default();
-    let name = author.map(|a| a.name.clone()).unwrap_or_default();
-    let sha = commit.map(|c| c.sha.clone()).unwrap_or_default();
+    // Defanged as they are read, so both branches print them safely.
+    let date = defang_line(&author.map(|a| a.date.clone()).unwrap_or_default());
+    let name = defang_line(&author.map(|a| a.name.clone()).unwrap_or_default());
+    let sha = defang_line(&commit.map(|c| c.sha.clone()).unwrap_or_default());
     if term.tty {
         let _ = writeln!(o, "title      {}", defang_line(&page.title));
         let _ = writeln!(o, "repository {slug}");
@@ -912,6 +913,26 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::PaginationDidNotTerminate { .. }), "{err:?}");
         let pages = gitea_core::http::paginate::MAX_PAGES;
         assert_eq!(fake.call_count(), usize::try_from(pages).unwrap());
+    }
+
+    /// **Security.** Bug this prevents: `wiki view --meta` printing the last commit's author,
+    /// date and sha as the server sent them, on a terminal and in a pipe.
+    #[test]
+    fn the_metadata_view_defangs_the_last_commit() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        let page: WikiPage = serde_json::from_value(serde_json::json!({
+            "title": format!("Home{h}"),
+            "html_url": format!("https://git.example.org/o/r/wiki/Home{h}"),
+            "last_commit": {
+                "sha": format!("0123{h}"),
+                "author": {"name": format!("eve{h}"), "date": format!("2026{h}")},
+            },
+        }))
+        .expect("a page");
+        let slug = RepoSlug::new("o", "r");
+        for term in [crate::cmd::support::testing::plain_tty(), Term::piped()] {
+            crate::cmd::support::testing::assert_inert(&render_meta(&term, &slug, &page));
+        }
     }
 
     /// Bug this prevents: a link whose address is not ASCII (`/über`) losing its hyperlink on a

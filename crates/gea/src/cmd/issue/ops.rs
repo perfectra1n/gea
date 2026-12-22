@@ -447,7 +447,7 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
             Err(support::usage(format!(
                 "{} has no issue template called {name:?}; it has: {}",
                 cx.repo()?,
-                if names.is_empty() { "none".to_owned() } else { names.join(", ") }
+                if names.is_empty() { "none".to_owned() } else { defang_line(&names.join(", ")) }
             )))
         }
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(

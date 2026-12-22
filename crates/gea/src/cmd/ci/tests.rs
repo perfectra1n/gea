@@ -1456,3 +1456,17 @@ async fn several_refused_reruns_retry_the_rerun_for_the_same_target() {
     // The retry reruns whatever is still failed for the target, not only the runs named.
     assert!(!text.contains("only these"), "{text}");
 }
+
+/// **Security.** Bug this prevents: a workflow file, a run's status or a failed job's name
+/// reaching the terminal as the server sent them in `ci status`, which draws its own columns
+/// past the table that would have defanged them.
+#[test]
+fn status_defangs_what_the_server_sent() {
+    let h = testing::HOSTILE;
+    let runs = [run(1, &format!("ci{h}.yml"), &format!("completed{h}"), "failure")];
+    let mut view = RunView::bare(&runs[0]);
+    view.failed_jobs =
+        vec![serde_json::from_value(json!({"id": 7, "name": format!("build{h}")})).expect("a job")];
+    let out = view::render(&resolved(None), &[view], &testing::plain_tty(), None);
+    testing::assert_inert(&out);
+}

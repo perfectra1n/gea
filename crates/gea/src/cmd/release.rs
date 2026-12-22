@@ -1292,6 +1292,7 @@ async fn replace(
         Err(e) if matches!(e.kind(), ErrorKind::QuotaExceeded { .. }) => {
             let delete_by_id = |old: &&Attachment| format!("`{}`", delete_old(old));
             let file = path.display().to_string();
+            // raw on purpose: a printed command, which `hint_command` defangs
             let upload = format!(
                 "`{}`",
                 hint_command(cx, "release upload", &[tag, &file])?.flag_value("--name", name)
