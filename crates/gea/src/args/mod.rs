@@ -61,8 +61,53 @@ pub use vocab::{
 pub use when::{CalendarDay, Deadline, DueDay, EndBound, TimeBound, check_window};
 pub use yes::YesArg;
 
+/// Text around and inside an address, with multi-byte characters (curly quotes, arrows, `é`,
+/// an emoji) at every boundary, for the tests that no argument panics its parser.
+#[cfg(test)]
+pub(crate) fn unicode_samples() -> Vec<String> {
+    let marks = ["", "\u{201c}", "\u{201d}", "\u{2192}", "\u{e9}", "\u{1f600}", "\u{2019}"];
+    let shapes = [
+        "https://ada:s3cret@forge.test/o/r/pulls/1#issuecomment-2",
+        "x://y",
+        "://",
+        "a:b@c/d/e",
+        "https://h/o/r/@x",
+        "//ada:pw@h/o",
+        "o/r:branch",
+        "#3",
+        "ci.yml",
+    ];
+    let mut out = Vec::new();
+    for shape in shapes {
+        for (i, _) in shape.char_indices().chain([(shape.len(), ' ')]) {
+            for mark in marks {
+                out.push(format!("{}{mark}{}", &shape[..i], &shape[i..]));
+                out.push(format!("{mark}{shape}{mark}"));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: a multi-byte character just before a `://` in an argument
+    /// (`\u{201c}https://…`) panicking the parser that read it. Every parser that reads an
+    /// argument as a possible address takes every text without a panic.
+    #[test]
+    fn no_argument_text_panics_its_parser() {
+        for text in super::unicode_samples() {
+            let _ = text.parse::<super::PrSelector>();
+            let _ = text.parse::<crate::cmd::ci::target::Target>();
+            let _ = text.parse::<crate::cmd::browse::Target>();
+            let _ = super::refname::head_branch(&text);
+            let _ = super::refname::branch(&text);
+            let _ = crate::cmd::workflow::workflow_arg(&text);
+            let _ = crate::cmd::workflow::workflow_file_arg(&text);
+            let _ = crate::cmd::pr::threads::CommentRef::parse(&text);
+        }
+    }
+
     /// Whether the flag `--long` on the leaf at `path` accepts a value nobody has heard of.
     fn accepts_unknown(path: &[&str], long: &str) -> bool {
         let mut cmd = crate::cli::command();

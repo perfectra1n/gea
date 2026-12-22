@@ -156,9 +156,12 @@ pub fn url_readings(raw: &str) -> Vec<UrlReading> {
     for word in raw.split_whitespace() {
         for (i, _) in word.match_indices("://") {
             // The scheme: RFC 3986's letters, digits, `+`, `-` and `.`, starting with a letter.
+            // After the last character that is none of them, stepped past by its own length:
+            // it may be a curly quote or an arrow, several bytes long.
             let start = word[..i]
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-                .map_or(0, |p| p + 1);
+                .char_indices()
+                .rfind(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                .map_or(0, |(p, c)| p + c.len_utf8());
             let start =
                 start + word[start..i].find(|c: char| c.is_ascii_alphabetic()).unwrap_or(i - start);
             let token = word[start..].trim_end_matches(|c: char| WRAPPING.contains(&c));
@@ -797,6 +800,49 @@ mod tests {
             assert_eq!(url_readings(text), want, "{text}");
             let address = written_as_url(unwrapped(text)) || want.iter().any(|r| *r != Plain);
             assert_eq!(written_as_address(text), address, "{text}");
+        }
+    }
+
+    /// Text around and inside an address, with multi-byte characters at every boundary, for
+    /// the tests that no input panics.
+    pub(crate) fn unicode_samples() -> Vec<String> {
+        let marks = ["", "\u{201c}", "\u{201d}", "\u{2192}", "\u{e9}", "\u{1f600}", "\u{2019}"];
+        let shapes = [
+            "https://ada:s3cret@forge.test/o/r",
+            "x://y",
+            "://",
+            "a:b@c/d/e",
+            "https://h/o/r/@x",
+            "//ada:pw@h/o",
+            "o/r:branch",
+            "#3",
+        ];
+        let mut out = Vec::new();
+        for shape in shapes {
+            for (i, _) in shape.char_indices().chain([(shape.len(), ' ')]) {
+                for mark in marks {
+                    out.push(format!("{}{mark}{}", &shape[..i], &shape[i..]));
+                    out.push(format!("{mark}{shape}{mark}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Bug this prevents: a multi-byte character just before a `://` (`\u{201c}https://…`)
+    /// sliced mid-character, a panic. No text may panic any reading of an address.
+    #[test]
+    fn no_text_panics_a_reading_of_an_address() {
+        for text in unicode_samples() {
+            let _ = url_readings(&text);
+            let _ = written_as_address(&text);
+            let _ = written_as_url(&text);
+            let _ = unwrapped(&text);
+            let _ = carries_credentials(&text);
+            let _ = surely_carries_credentials(&text);
+            let _ = masked(&text);
+            let _ = masked_text(&text);
+            let _ = echoed(&text);
         }
     }
 

@@ -736,6 +736,14 @@ mod tests {
         }
     }
 
+    /// No endpoint, multi-byte characters anywhere in it, panics the URL refusal.
+    #[test]
+    fn no_endpoint_text_panics_the_url_refusal() {
+        for text in crate::args::unicode_samples() {
+            let _ = refuse_a_url(&text);
+        }
+    }
+
     /// Bug this prevents: `gea api https://user:pass@host/api/v1/user` sent as the path
     /// `/api/v1/https://user:pass@host/…` to the configured host, and the password printed back
     /// in the connection failure. A URL is refused before anything is sent, quoted masked.
