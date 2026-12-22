@@ -119,8 +119,9 @@ A merge commit among the pull request's commits that changed something of its ow
 Each backport is made in a worktree of its own, so this checkout's files and branch
 are never touched. A conflict undoes that backport and moves on to the next --to;
 the command then exits 1. With --keep it stops instead and names the worktree: resolve
-the conflicts there, git add them, git cherry-pick --continue, then run
-gea pr backport --continue.
+the conflicts there, git add them, git commit --cleanup=scissors (which keeps the
+message's own # lines), git cherry-pick --continue if commits are left to pick, then
+run gea pr backport --continue.
 
   gea pr backport 42 --to release/1.2
   gea pr backport 42 --to release/1.1 --to release/1.2 --yes
@@ -407,6 +408,19 @@ struct Kept {
     state: BackportState,
 }
 
+/// The commit that finishes a resolved pick, which [`pick_argv`] prepares: its scissors line cut,
+/// with git's notes below it, and nothing else; the message's own `#` lines kept.
+const COMMIT_RESOLVED: &str = "git commit --cleanup=scissors";
+
+/// `git cherry-pick` of `picks`, with `-x`, keeping empty ones, and with git's notes on a
+/// conflict ("Conflicts: …") below a scissors line: so [`COMMIT_RESOLVED`] keeps the message's
+/// own lines that start with `#`, which `git cherry-pick --continue` would strip as comments.
+fn pick_argv(picks: &[String]) -> Vec<&str> {
+    let mut argv = vec!["-c", "commit.cleanup=scissors", "cherry-pick", "-x", "--allow-empty"];
+    argv.extend(picks.iter().map(String::as_str));
+    argv
+}
+
 /// What a target whose backport branch is already an unfinished backport says, by its state: one
 /// still `picking` has its cherry-pick (its conflicts) to finish in its worktree before `finish`
 /// (`--continue --branch`) can push it; one `picked` only needs `finish`.
@@ -414,8 +428,9 @@ fn already_unfinished(branch: &str, state: BackportState, finish: &Command) -> S
     defang_line(&match state {
         BackportState::Picking => format!(
             "{branch} is already a backport whose cherry-pick is unfinished, with conflicts still \
-             to resolve; resolve them in its worktree, `git cherry-pick --continue`, then finish \
-             it with `{finish}`"
+             to resolve; resolve them in its worktree, `git add` them, `{COMMIT_RESOLVED}` (and \
+             `git cherry-pick --continue` if commits are left to pick), then finish it with \
+             `{finish}`"
         ),
         BackportState::Picked => format!(
             "{branch} is already a picked backport whose pull request is not open yet; finish it \
@@ -809,9 +824,7 @@ impl Job<'_> {
         if let Some(title) = self.milestone {
             self.git.config_set_local(&format!("branch.{branch}.{KEY_MILESTONE}"), title)?;
         }
-        let mut argv = vec!["cherry-pick", "-x", "--allow-empty"];
-        argv.extend(self.picks.iter().map(String::as_str));
-        let mut out = tree.try_run(&argv)?;
+        let mut out = tree.try_run(&pick_argv(self.picks))?;
         let mut skipped = 0;
         while !out.ok {
             if !picking(tree) {
@@ -1039,8 +1052,9 @@ fn conflict(to: &str, branch: &str, files: &[String], kept: Option<(&str, &Comma
         let resume = continue_on(resume, branch);
         format!(
             "cherry-picking to {to} conflicts{files}; {branch} is kept in the worktree {worktree}: \
-             resolve the conflicts there, `git add` them, `git cherry-pick --continue`, then \
-             `{resume}`"
+             resolve the conflicts there, `git add` them, `{COMMIT_RESOLVED}` (it keeps the \
+             message's own lines that start with #), `git cherry-pick --continue` if commits are \
+             left to pick, then `{resume}`"
         )
     } else {
         format!(
@@ -1217,7 +1231,8 @@ fn ready_to_push(
         if tree.cherry_pick_in_progress()? {
             return Err(usage(defang_line(&format!(
                 "the cherry-pick in {dir} is not finished; resolve the conflicts there, `git add` \
-                 them and run `git cherry-pick --continue`, then run this again"
+                 them, `{COMMIT_RESOLVED}` (and `git cherry-pick --continue` if commits are left \
+                 to pick), then run this again"
             ))));
         }
         // Nor is anything else stopped there: a rebase or a merge leaves the branch half made.
@@ -2000,6 +2015,47 @@ mod tests {
         assert!(
             ready_to_push(&git, "backport-42-release-1", "onto", Some(("/wt", &on_it))).unwrap()
         );
+    }
+
+    /// Bug this prevents: a conflicted backport finished as advised (`git cherry-pick
+    /// --continue`) losing the lines of the original message that start with `#`, which git
+    /// strips as comments when it opens the editor. The pick puts git's own notes below a
+    /// scissors line, and the advised commit (`--cleanup=scissors`) cuts only those.
+    #[test]
+    fn a_resolved_pick_keeps_the_messages_hash_lines() {
+        let (scratch, git) = real_clone();
+        let root = scratch.path();
+        let sh = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(root));
+            let out = c
+                .env("GIT_EDITOR", "true")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        // In the repository: a CI runner has no committer identity of its own.
+        sh(&["config", "user.name", "t"]);
+        sh(&["config", "user.email", "t@example.org"]);
+        sh(&["checkout", "-q", "-b", "fix"]);
+        std::fs::write(root.join("a"), "fixed\n").unwrap();
+        sh(&["commit", "-q", "-a", "--cleanup=verbatim", "-m", "fix it\n\n# 42 is why\nbody"]);
+        let fix = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "release", "main"]);
+        std::fs::write(root.join("a"), "release\n").unwrap();
+        sh(&["commit", "-q", "-am", "release change"]);
+        let picked = git.try_run(&pick_argv(std::slice::from_ref(&fix))).unwrap();
+        assert!(!picked.ok, "a conflict");
+        let said = conflict("release", "release", &["a".to_owned()], Some(("/wt", &RESUME)));
+        assert!(said.contains("`git commit --cleanup=scissors`"), "{said}");
+        std::fs::write(root.join("a"), "both\n").unwrap();
+        sh(&["add", "a"]);
+        sh(&["commit", "-q", "--cleanup=scissors"]);
+        let message = sh(&["log", "-1", "--format=%B"]);
+        assert!(message.contains("# 42 is why"), "{message}");
+        assert!(!message.contains("Conflicts"), "{message}");
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
