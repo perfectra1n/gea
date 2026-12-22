@@ -230,7 +230,10 @@ pub(crate) fn repair(file: &mut toml::Table, warnings: &mut Vec<ErrorKind>, held
                         ),
                         HeaderProblem::Name(why) => (
                             format!("cannot be sent: {why}"),
-                            WarningFix::NotConfigurable { header: header.clone() },
+                            WarningFix::NotConfigurable {
+                                header: header.clone(),
+                                host: name.clone(),
+                            },
                         ),
                     };
                     let why = format!("header {header} {why}");

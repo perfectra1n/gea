@@ -2290,12 +2290,18 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("set the certificate first, then its key, if you want them:"))
             .todo(Line::step(1, blank(command("config set client_cert FILE", Some(host), None))))
             .todo(Line::step(2, blank(command("config set client_key FILE", Some(host), None)))),
-        Warning { fix: WarningFix::NotConfigurable { header }, .. } => a.todo(Line::text(format!(
-            "nothing to set again: {header} cannot be configured; remove it from hosts.toml."
-        ))),
+        Warning { fix: WarningFix::NotConfigurable { header, host }, .. } => a
+            .todo(Line::text(format!("{header} cannot be configured; remove it:")))
+            .todo(Line::text("").and_cmd(command_with(
+                "config set headers",
+                &[&format!("{header}:")],
+                Some(host),
+                None,
+            ))),
         Warning { fix: WarningFix::SetOrDropHeader { var, header, host }, .. } => a
             .todo(Line::text(format!("export {var} before running gea, or stop sending the header:")))
-            // Replaces every header with this one, so it is advice to weigh, not a command to run.
+            // Removes that one header (`NAME:`); stopping it is a choice to weigh, not a command
+            // to run.
             .todo(Line::text("").and_blank(
                 command_with("config set headers", &[&format!("{header}:")], Some(host), None)
                     .to_string(),
@@ -4582,7 +4588,7 @@ mod tests {
                 hosts: vec!["a.example".into(), "b.example".into()],
             },
             SetCertFirst { host: "git.example.org".into() },
-            NotConfigurable { header: "authorization".into() },
+            NotConfigurable { header: "authorization".into(), host: "git.example.org".into() },
             SavedAs { host: "git.example.org".into() },
             SetOrDropHeader {
                 var: "PROXY_TOKEN".into(),
@@ -4827,13 +4833,9 @@ mod tests {
             // user's own command with --limit.
             // And several targets' failure when the command could not be named: its remedy is
             // the user's own command, whole or with only the failed targets, said in words.
-            // And a header dropped on load that cannot be configured: there is nothing to run,
-            // which is what its remedy says.
             let own_command = matches!(
                 kind,
-                ErrorKind::DryRunWithheld { .. }
-                    | ErrorKind::TargetsFailed { retry: None, .. }
-                    | ErrorKind::Warning { fix: WarningFix::NotConfigurable { .. }, .. }
+                ErrorKind::DryRunWithheld { .. } | ErrorKind::TargetsFailed { retry: None, .. }
             ) || (ctx.path.is_none()
                 && matches!(kind, ErrorKind::PaginationDidNotTerminate { .. }));
             if !own_command {
@@ -5015,9 +5017,12 @@ mod tests {
              2. gea config set client_key FILE --host git.example.org",
         );
         ends(
-            WarningFix::NotConfigurable { header: "authorization".into() },
-            "  nothing to set again: authorization cannot be configured; remove it from\n  \
-             hosts.toml.",
+            WarningFix::NotConfigurable {
+                header: "authorization".into(),
+                host: "git.example.org".into(),
+            },
+            "  authorization cannot be configured; remove it:\n  \
+             gea config set headers authorization: --host git.example.org",
         );
     }
 

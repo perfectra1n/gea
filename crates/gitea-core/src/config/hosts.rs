@@ -1074,6 +1074,17 @@ impl Hosts {
         self.held.len() != before
     }
 
+    /// Forget the held header `name` of `host` (in any case), set or removed. Whether there was
+    /// one.
+    fn release_held_header(&mut self, host: &HostKey, name: &str) -> bool {
+        let before = self.held.len();
+        self.held.retain(|h| {
+            !(&h.host == host
+                && matches!(h.path.as_slice(), [t, n] if t == "headers" && n.eq_ignore_ascii_case(name)))
+        });
+        self.held.len() != before
+    }
+
     // ---------------------------------------------------------------------------- hosts
 
     pub fn hosts(&self) -> &[HostEntry] {
@@ -1383,9 +1394,15 @@ impl Hosts {
                 settings.client_key = Some(path);
             }
             InstanceKey::Headers => {
-                if settings.headers.remove_stored(value).is_none() {
+                // `NAME:` removes a header gea could not read as well as a stored one; any other
+                // value replaces only the header of its own name.
+                let named = value.split_once(':').map_or(value, |(n, _)| n).trim();
+                let held = self.release_held_header(key, named);
+                let removal = value.trim_end().ends_with(':');
+                if settings.headers.remove_stored(value).is_none() && !(held && removal) {
                     settings.headers.set(value.parse::<HeaderSpec>()?);
                 }
+                self.dirty |= held;
             }
             InstanceKey::Insecure => settings.insecure = value.parse::<Insecure>()?,
             InstanceKey::SshHost => {
@@ -1413,7 +1430,11 @@ impl Hosts {
         if let Some(entry) = self.get_mut(key) {
             entry.settings = settings;
         }
-        self.release_held(key, k);
+        // A header replaces only the one held of its name (above); any other setting, the
+        // whole of what was held for it.
+        if k != InstanceKey::Headers {
+            self.release_held(key, k);
+        }
         for gone in &cleared {
             self.release_held(key, *gone);
         }
@@ -3460,6 +3481,33 @@ kind = "pat"
         assert!(saved.contains("insecure = \"yes\""), "{saved}");
     }
 
+    /// Bug this prevents: setting one header deleting every other header gea could not read,
+    /// and no command removing one: only the one set is replaced, and `NAME:` removes it.
+    #[test]
+    fn an_unreadable_header_goes_only_when_it_is_set_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\nx-ok = \"1\"\nx-bad = 2\n\
+             authorization = \"x\"\n",
+        );
+        let mut h = load_text(&dir, &text);
+        let key = HostKey::parse("git.example.org").unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "x-new: 1", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        for kept in ["x-bad = 2", "authorization = \"x\"", "x-new", "x-ok"] {
+            assert!(saved.contains(kept), "{kept} lost:\n{saved}");
+        }
+        let mut h = load_text(&dir, &saved);
+        h.instance_set(&key, InstanceKey::Headers, "Authorization:", dir.path()).unwrap();
+        h.instance_set(&key, InstanceKey::Headers, "x-bad: 3", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(!saved.contains("authorization"), "{saved}");
+        assert!(saved.contains("x-bad = \"3\""), "{saved}");
+    }
+
     /// Bug this prevents: one hand-edited setting (`insecure = "yes"`, a number for a path)
     /// making hosts.toml unloadable, so no command runs, `gea config unset` included.
     #[test]
@@ -3560,9 +3608,9 @@ kind = "pat"
                     ErrorKind::Warning { fix: WarningFix::SetCertFirst { .. }, .. } => {
                         Some("cert first".to_owned())
                     }
-                    ErrorKind::Warning { fix: WarningFix::NotConfigurable { header }, .. } => {
-                        Some(format!("not configurable {header}"))
-                    }
+                    ErrorKind::Warning {
+                        fix: WarningFix::NotConfigurable { header, .. }, ..
+                    } => Some(format!("not configurable {header}")),
                     _ => None,
                 })
                 .collect()

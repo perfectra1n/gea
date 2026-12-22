@@ -629,9 +629,10 @@ pub enum WarningFix {
     /// A `client_key` with no `client_cert` was dropped on load: a key is set after its
     /// certificate, so the way back is `client_cert` first, then `client_key`, for `host`.
     SetCertFirst { host: String },
-    /// A header no request may carry (gea sets it itself, or it is no header name) was dropped
-    /// on load. There is nothing to set again: it cannot be configured.
-    NotConfigurable { header: String },
+    /// A header no request may carry (gea sets it itself, or it is no header name) is ignored,
+    /// and kept in the file: there is nothing to set again, and `config set headers 'NAME:'`
+    /// for `host` removes it.
+    NotConfigurable { header: String, host: String },
     /// A token in the environment variable `var` was held back from `host`, which it is not for:
     /// naming `host` as the environment's instance (`GEA_HOST`) pairs the two.
     NameTheInstance { var: String, host: String },
