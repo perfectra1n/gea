@@ -21,12 +21,12 @@
 //! repository with 300 issues prints 50 issues and exits 0. No one notices until a script that
 //! was supposed to close stale issues quietly stops after the first fifty.
 //!
-//! The fix is rule (c) below: a short page ends the walk only when the server has **shown** that
-//! it honours the page size sent. If page 1 came back with exactly the `limit` asked for, that is
-//! this endpoint's page size, and only a page with fewer can be the last one. If it came back
-//! shorter, the server pages some other way: it clamped the size, it ignores `limit` and uses
-//! its own (a wiki page's revisions), or it filters a page after cutting it. Then no short page
-//! proves anything, and the walk reads on to `x-total-count` or to an empty page.
+//! The fix is that a short page never ends a walk by its length (rule c below). The server
+//! says where the collection ends (a `Link` with no `next`, or `x-total-count`), or an empty
+//! page does. A server may clamp the size, ignore `limit` and use its own (a wiki page's
+//! revisions), or filter a page after cutting it, and each returns short pages that are not
+//! the last. Without either signal the walk costs one request more, the empty page that
+//! confirms the end, and loses nothing.
 //!
 //! # The algorithm
 //!
@@ -36,8 +36,7 @@
 //! terminate when ANY of:
 //!   a. a Link header WAS present but has no rel="next"                (authoritative)
 //!   b. returned == 0                                                  (always safe)
-//!   c. no Link header, no x-total-count, page 1 held exactly the limit sent,
-//!      AND returned < that limit
+//!   c. (none: a short page alone never ends the walk; (b) confirms it)
 //!   d. total_count known AND cumulative >= total_count
 //!   e. cumulative >= the user's --limit N
 //! follow Link rel="next" verbatim when present; else increment `page`
@@ -208,8 +207,8 @@ pub enum StopReason {
     LinkExhausted,
     /// Rule (b): the page was empty.
     EmptyPage,
-    /// Rule (c): no `Link` header and no `x-total-count`, and this page was shorter than the page
-    /// size the first page showed the server honours.
+    /// No longer produced: a short page alone never ends a walk, and the empty page after it
+    /// does ([`StopReason::EmptyPage`]). Kept so a caller matching on it still compiles.
     ShortPageWithoutLink,
     /// Rule (d): `x-total-count` says we have them all.
     TotalReached,
@@ -290,7 +289,7 @@ pub struct Paginator {
     /// per-page `limit` query parameter, which is [`effective_limit`].
     pub user_limit: Option<usize>,
     pub cumulative: usize,
-    /// Set from page 1 and never updated. This is the value rule (c) compares against.
+    /// Set from page 1 and never updated. Reported for `--debug`; no termination rule reads it.
     pub first_page_size: Option<usize>,
     pub total_count: Option<u64>,
     /// Pages **consumed**, not the page to request next.
@@ -301,8 +300,8 @@ pub struct Paginator {
     /// and an intent counter left at 1 would re-request a page already yielded. Duplicated items
     /// with a successful exit code is the same class of bug as losing them.
     pub pages_seen: u32,
-    /// The per-page `limit` sent with every page ([`effective_limit`]), when one was. Rule (c)
-    /// trusts a short page only once page 1 showed the server honoured it.
+    /// The per-page `limit` sent with every page ([`effective_limit`]), when one was. Recorded
+    /// for `--debug`; a short page never ends the walk, whatever size was sent.
     pub page_size: Option<usize>,
 }
 
@@ -338,9 +337,6 @@ impl Paginator {
     ///
     /// [`ItemStream`]: crate::http::ItemStream
     pub fn advance(&mut self, info: &PageInfo) -> Result<Next> {
-        // Capture the first-page size *before* this page is recorded, so rule (c) cannot
-        // compare page 1 against itself and stop immediately on a one-page collection.
-        let observed_first = self.first_page_size;
         self.pages_seen += 1;
         self.cumulative += info.returned;
         if self.first_page_size.is_none() {
@@ -368,18 +364,10 @@ impl Paginator {
         if self.total_count.is_some_and(|t| self.cumulative as u64 >= t) {
             return Ok(Next::Stop(StopReason::TotalReached));
         }
-        // (c) No Link header and no total: a short page ends the walk only once page 1 showed
-        //     the server honours the size sent. A clamped size, a route that ignores `limit`,
-        //     or one that filters a page after cutting it all return short pages that are not
-        //     the last, and the walk reads on to an empty page instead. A known total is
-        //     better evidence than any page's length, so (d) alone decides while it is unmet.
-        let honoured = self.page_size.filter(|&size| observed_first == Some(size));
-        if !info.links.present
-            && self.total_count.is_none()
-            && honoured.is_some_and(|size| info.returned < size)
-        {
-            return Ok(Next::Stop(StopReason::ShortPageWithoutLink));
-        }
+        // (c) A short page alone never ends the walk. A clamped size, a route that ignores
+        //     `limit`, or one that filters a page after cutting it all return short pages that
+        //     are not the last, even after a full one; with no `Link` and no total, the empty
+        //     page after it, (b), is what confirms the end, for one request more.
 
         // (f) Every rule above needed the server to say something. It said nothing, again, for
         //     MAX_PAGES pages running. Checked LAST so that a walk whose final page happens to
@@ -520,16 +508,16 @@ mod tests {
     }
 
     #[test]
-    fn rule_c_ends_on_a_page_shorter_than_the_honoured_page_size() {
+    /// Bug this prevents: a short page taken as the last one with nothing but its length to say
+    /// so. Without a `Link` or a total, even a page size the server honoured does not prove a
+    /// short page the last (an endpoint that filters a page after cutting it returns one before
+    /// the end), so only an empty page ends the walk: one request more, and nothing lost.
+    fn rule_c_a_short_page_is_confirmed_by_an_empty_one() {
         let mut p = Paginator::new(None).with_page_size(Some(50));
         assert_eq!(p.advance(&info(50, None, None)).unwrap(), Next::Page(2));
-        // A second full page keeps going...
         assert_eq!(p.advance(&info(50, None, None)).unwrap(), Next::Page(3));
-        // ...and a genuinely short one ends it.
-        assert_eq!(
-            p.advance(&info(17, None, None)).unwrap(),
-            Next::Stop(StopReason::ShortPageWithoutLink)
-        );
+        assert_eq!(p.advance(&info(17, None, None)).unwrap(), Next::Page(4));
+        assert_eq!(p.advance(&info(0, None, None)).unwrap(), Next::Stop(StopReason::EmptyPage));
         assert_eq!(p.cumulative, 117);
     }
 
@@ -666,11 +654,8 @@ mod tests {
             p.advance(&info(50, None, None)).unwrap();
         }
         assert_eq!(p.pages_seen, MAX_PAGES - 1);
-        // The final page is short: rule (c) owns this, not rule (f).
-        assert_eq!(
-            p.advance(&info(17, None, None)).unwrap(),
-            Next::Stop(StopReason::ShortPageWithoutLink)
-        );
+        // The final page is the empty one: rule (b) owns this, not rule (f).
+        assert_eq!(p.advance(&info(0, None, None)).unwrap(), Next::Stop(StopReason::EmptyPage));
     }
 
     /// A `Link`-driven runaway is caught too. A server can emit `rel="next"` on every page for

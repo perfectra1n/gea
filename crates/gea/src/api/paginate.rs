@@ -144,18 +144,21 @@ mod tests {
         assert_eq!(flatten(out.pages).as_array().map(Vec::len), Some(120));
     }
 
-    /// Bug this prevents: `gea api --paginate 'repos/o/r/issues?limit=10'` asking for an empty
-    /// page after a short one, or failing where the server answers that page with an error. The
-    /// `limit` the user put in the path is the page size sent, so page 1 coming back with 10
-    /// shows it is honoured, and a short page after it is the last.
+    /// `gea api --paginate 'repos/o/r/issues?limit=10'`: the `limit` in the path is the page size
+    /// each request carries, and a short page is confirmed as the last by the empty one after
+    /// it, as on any walk without a `Link` or a total.
     #[tokio::test]
-    async fn a_limit_in_the_path_is_the_page_size_the_walk_trusts() {
+    async fn a_limit_in_the_path_walks_to_the_empty_page() {
         let t = Arc::new(
             FakeTransport::new()
                 .on_sequence(
                     method("GET"),
                     "/api/v1/repos/o/r/issues",
-                    vec![Canned::json(200, page_of(10, 0)), Canned::json(200, page_of(4, 10))],
+                    vec![
+                        Canned::json(200, page_of(10, 0)),
+                        Canned::json(200, page_of(4, 10)),
+                        Canned::json(200, "[]"),
+                    ],
                 )
                 .fallback(Canned::json(404, r#"{"message":"no"}"#)),
         );
@@ -166,7 +169,9 @@ mod tests {
         let req = Request::get("/repos/o/r/issues").query("limit", "10");
         let out = walk(&client, &req, None).await.unwrap();
         assert_eq!(out.items, 14);
-        assert_eq!(out.stopped, StopReason::ShortPageWithoutLink);
+        assert_eq!(out.stopped, StopReason::EmptyPage);
+        let sent = t.calls_to(&method("GET"), "/api/v1/repos/o/r/issues");
+        assert!(sent.iter().all(|c| c.query.contains("limit=10")), "{sent:?}");
     }
 
     #[tokio::test]
