@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(parts("h.example/me/gea"), (some("h.example"), some("me"), "gea".to_owned()));
         assert_eq!(
             parts("https://h.example/me/gea.git"),
-            (some("h.example"), some("me"), "gea".to_owned())
+            (some("https://h.example"), some("me"), "gea".to_owned())
         );
     }
 

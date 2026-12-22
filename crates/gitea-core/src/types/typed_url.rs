@@ -43,6 +43,8 @@ pub const AMBIGUOUS_USERINFO: &str =
 /// A host or a URL as typed, read. Holds no credentials: the userinfo is checked and dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedUrl<'a> {
+    /// The scheme as written, when one was.
+    scheme: Option<&'a str>,
     host: String,
     port: Option<u16>,
     credentials: bool,
@@ -122,6 +124,7 @@ impl<'a> TypedUrl<'a> {
         let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
         let typed_authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
         Ok(Self {
+            scheme,
             host: host.to_owned(),
             port: url.port(),
             credentials,
@@ -140,6 +143,11 @@ impl<'a> TypedUrl<'a> {
             return Err(AMBIGUOUS_USERINFO);
         }
         Ok(parsed)
+    }
+
+    /// The scheme as written (`https`, `HTTP`, `ssh`), or `None` for a value written without one.
+    pub fn scheme(&self) -> Option<&'a str> {
+        self.scheme
     }
 
     /// The host, lowercased, IDNA-mapped, bracketed when it is an IPv6 literal (`[::1]`).

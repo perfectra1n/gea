@@ -1138,7 +1138,7 @@ fn saved_host(hosts: &mut Hosts, env: &dyn Env) -> Result<(HostKey, HostSource)>
 /// passed on, not taken for "no host".
 fn fallback_host(hosts: &mut Hosts, env: &dyn Env) -> Result<Option<(HostKey, &'static str)>> {
     let Some((var, url)) = crate::env::fallback_host_from(env) else { return Ok(None) };
-    if let Some(saved) = hosts.resolve(&url)? {
+    if let Some(saved) = hosts.find_url(&url)? {
         return Ok(Some((saved.name.clone(), var)));
     }
     Ok(hosts.adopt_env_host(Some(&url), env)?.map(|host| (host, var)))

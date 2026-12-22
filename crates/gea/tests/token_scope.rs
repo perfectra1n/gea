@@ -11,7 +11,8 @@ use assert_cmd::Command;
 /// or a token removed.
 fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
-    c.env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
+    // Outside any git checkout, so no test reads the repository this one runs in.
+    c.current_dir(dir).env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
     for var in [
         "GEA_CREDENTIAL_STORE",
         "GEA_HOST",
@@ -43,6 +44,11 @@ fn tmp() -> tempfile::TempDir {
 }
 
 type Heads = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A loopback server answering every request with `{}`, keeping each request's head.
+fn recording_host() -> (String, Heads) {
+    recording_host_answering("200 OK", "")
+}
 
 /// A loopback server answering every request with `status` (`302 Found`), the header lines
 /// `extra` (each ending in `\r\n`) and `{}`, and keeping each request's head (its request line
@@ -97,6 +103,45 @@ fn write_hosts(dir: &std::path::Path, active: Option<&str>, entries: &[String]) 
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn heads(seen: &Heads) -> Vec<String> {
+    seen.lock().unwrap().clone()
+}
+
+/// Bug this prevents: a host named with `https://` used over plain http because `hosts.toml`
+/// saved it as http, so the token went in the clear to whatever answered there. A host named
+/// over https is reached over https or refused.
+#[test]
+fn a_host_named_over_https_is_never_reached_over_http() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), None, &[host_entry(&name, &base, "the-token")]);
+    let https = format!("https://{name}");
+    let repo = format!("{https}/o/r");
+    let api = ["api", "repos/{owner}/{repo}", "--no-retry"];
+    let mut runs = vec![
+        cmd(dir.path()).args(api).args(["--host", &https, "-R", "o/r"]).output(),
+        cmd(dir.path()).args(api).args(["-R", &repo]).output(),
+        cmd(dir.path()).env("GEA_REPO", &repo).args(api).output(),
+    ];
+    for var in ["GEA_HOST", "GITEA_HOST"] {
+        runs.push(cmd(dir.path()).env(var, &https).args(api).args(["-R", "o/r"]).output());
+    }
+    for out in runs {
+        let out = out.expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains("over plain http"), "{said}");
+        let got = heads(&seen);
+        assert!(got.is_empty(), "sent in the clear: {got:?}\n{said}");
+    }
+    // Named as saved, or with nothing to say which scheme, it is used as saved.
+    for host in [base.as_str(), name.as_str()] {
+        let out = cmd(dir.path()).args(api).args(["--host", host, "-R", "o/r"]).output();
+        assert!(out.expect("runs").status.success(), "{host}");
     }
 }
 

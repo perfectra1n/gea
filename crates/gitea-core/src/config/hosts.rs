@@ -1389,14 +1389,64 @@ impl Hosts {
     /// as a host, and either of two names saved for the one instance, which is how one of them
     /// is logged out. Every per-host thing is then kept under the entry's
     /// [`name`](HostEntry::name), as saved.
+    ///
+    /// A host typed with `https://` that is saved over plain `http` is refused rather than
+    /// found: reaching it as saved would send its token in the clear to a user who asked for
+    /// TLS. (Typed with `http://`, an `https` entry is found: that only adds TLS.)
     pub fn resolve(&self, input: &str) -> Result<Option<&HostEntry>> {
         let exact = input.trim();
-        if let Some(h) = self.data.hosts.iter().find(|h| h.name.as_str() == exact) {
-            return Ok(Some(h));
-        }
-        match self.shown_as(exact) {
-            Some(h) => Ok(Some(h)),
-            None => self.find(input),
+        // A saved name carries no scheme unless it was saved with one; one written in front of
+        // it (`-R https://name/o/r`) still names that entry as saved.
+        let bare = ["https://", "http://"]
+            .iter()
+            .find_map(|scheme| {
+                exact.get(..scheme.len()).filter(|s| s.eq_ignore_ascii_case(scheme))?;
+                exact.get(scheme.len()..)
+            })
+            .unwrap_or(exact);
+        let saved = |name: &str| self.data.hosts.iter().find(|h| h.name.as_str() == name);
+        let found = match saved(exact).or_else(|| saved(bare)) {
+            Some(h) => Some(h),
+            None => match self.shown_as(exact) {
+                Some(h) => Some(h),
+                None => self.find(input)?,
+            },
+        };
+        Self::over_its_scheme(exact, found)
+    }
+
+    /// The saved host a URL from the environment or a server names (`$GITEA_INSTANCE_URL`), by
+    /// [`Hosts::find`]: never an exact saved name, since the URL names an instance, not an entry.
+    /// Refused, as [`Hosts::resolve`] refuses it, when written with `https://` and saved over
+    /// plain http.
+    pub fn find_url(&self, url: &str) -> Result<Option<&HostEntry>> {
+        Self::over_its_scheme(url.trim(), self.find(url)?)
+    }
+
+    /// `found`, the entry `named` selected, unless `named` asks for https and `found` is saved
+    /// over plain http, where its token would travel in the clear.
+    fn over_its_scheme<'a>(
+        named: &str,
+        found: Option<&'a HostEntry>,
+    ) -> Result<Option<&'a HostEntry>> {
+        match found {
+            Some(h) if has_scheme(named, "https") && has_scheme(&h.url, "http") => {
+                Err(usage(format!(
+                    "{} names {} over https, but hosts.toml saves it as {}, over plain http, \
+                     where its token would travel in the clear. To use it over https, log in \
+                     to it so: {}; to use it over http as saved, name it {}",
+                    crate::http::redact::typed(named),
+                    h.name,
+                    h.url,
+                    crate::error::render::command(
+                        "auth login",
+                        Some(&format!("https://{}", h.name)),
+                        None
+                    ),
+                    h.url,
+                )))
+            }
+            found => Ok(found),
         }
     }
 
@@ -1478,6 +1528,11 @@ impl Hosts {
         let login_as = login_spelling(given).unwrap_or_else(|| shown.clone());
         Error::new(ErrorKind::UnknownHost { given: shown, login_as, known: self.known() })
     }
+}
+
+/// Whether `value` is written with `scheme://`, in any case.
+fn has_scheme(value: &str, scheme: &str) -> bool {
+    value.trim().split_once("://").is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
 }
 
 /// How `gea auth login --host` must name the host `given` reads as, for a remedy to paste: without

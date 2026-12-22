@@ -111,10 +111,12 @@ pub const CREDENTIALS_NEED_A_URL: &str = "an `@` is in no owner, name or host; o
 /// inside a clone (host comes from context) and outside one (host comes from config).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
-    /// `host[:port][/subpath]` as typed, without the scheme or any credentials, and unread (not
+    /// `[scheme://]host[:port][/subpath]` as typed, without any credentials, and unread (not
     /// case-folded, not IDNA-mapped): a host is looked up as typed, so exactly a saved name
     /// selects that entry, as `--host` does. A subpath install's prefix, everything between the
-    /// authority and `owner/name`, is part of it: it is which instance the value names.
+    /// authority and `owner/name`, is part of it: it is which instance the value names. An
+    /// `http` or `https` scheme is kept, as it is in `--host`: a value written with `https://`
+    /// is never reached over plain http.
     pub host: Option<String>,
     pub slug: RepoSlug,
 }
@@ -172,7 +174,15 @@ impl FromStr for RepoRef {
                         .chain(prefix.iter().copied().filter(|s| !s.is_empty()))
                         .collect::<Vec<_>>()
                         .join("/"),
-                ),
+                )
+                .map(|host| match site.scheme() {
+                    Some(s)
+                        if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") =>
+                    {
+                        format!("{}://{host}", s.to_ascii_lowercase())
+                    }
+                    _ => host,
+                }),
             }),
             _ => Err(err("expected owner/name or host/owner/name")),
         }
@@ -220,7 +230,7 @@ mod tests {
     #[test]
     fn full_url_with_git_suffix() {
         let r: RepoRef = "https://git.example.org/perf3ct/gea.git".parse().unwrap();
-        assert_eq!(r.host.as_deref(), Some("git.example.org"));
+        assert_eq!(r.host.as_deref(), Some("https://git.example.org"));
         assert_eq!(r.slug.name, "gea");
     }
 
@@ -229,7 +239,7 @@ mod tests {
         // Gitea may be mounted under a path prefix; the prefix is part of the host, which names
         // the instance, and not of the slug.
         let r: RepoRef = "https://Example.org:3000/Gitea/perf3ct/gea".parse().unwrap();
-        assert_eq!(r.host.as_deref(), Some("Example.org:3000/Gitea"));
+        assert_eq!(r.host.as_deref(), Some("https://Example.org:3000/Gitea"));
         assert_eq!(r.slug.to_string(), "perf3ct/gea");
         let r: RepoRef = "example.org/a/b/perf3ct/gea.git/".parse().unwrap();
         assert_eq!(r.host.as_deref(), Some("example.org/a/b"));
@@ -262,7 +272,7 @@ mod tests {
     #[test]
     fn credentials_are_dropped() {
         let r: RepoRef = "https://user:secret@git.example.org/o/r".parse().unwrap();
-        assert_eq!(r.host.as_deref(), Some("git.example.org"));
+        assert_eq!(r.host.as_deref(), Some("https://git.example.org"));
         assert!(!r.to_string().contains("secret"));
     }
 
@@ -276,9 +286,10 @@ mod tests {
     #[test]
     fn a_password_with_any_special_character_is_never_kept() {
         for (typed, host) in [
-            ("https://u:P@ssW0rdQ@git.example.org/o/r", "git.example.org"),
+            ("https://u:P@ssW0rdQ@git.example.org/o/r", "https://git.example.org"),
             ("//u:Kx3v:Lm8Ty@git.example.org/o/r", "git.example.org"),
-            ("https://TOKEN@git.example.org/sub/o/r.git", "git.example.org/sub"),
+            ("https://TOKEN@git.example.org/sub/o/r.git", "https://git.example.org/sub"),
+            ("HTTP://git.example.org:80/o/r", "http://git.example.org:80"),
         ] {
             let r: RepoRef = typed.parse().unwrap_or_else(|e| panic!("{typed}: {e}"));
             assert_eq!(r.host.as_deref(), Some(host), "{typed}");
