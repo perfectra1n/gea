@@ -993,6 +993,11 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     let (add_boards, remove_boards) = a.projects.find(&cx.api, cx.repo()?).await?;
     let links = a.depends.links();
     meta::check_links(&cx.api, cx.repo()?, &links).await?;
+    // The ref too, before an editor opens: a typo is refused before any text is edited.
+    let issue_ref = match &a.issue_ref.set {
+        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
+        None => a.issue_ref.change(),
+    };
 
     // Read up front when a flag will need it, so a missing issue is reported before stdin or
     // an editor is consumed; the flags below then take the copy already read.
@@ -1010,10 +1015,7 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
-    patch.r#ref = match &a.issue_ref.set {
-        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
-        None => a.issue_ref.change(),
-    };
+    patch.r#ref = issue_ref;
 
     // Settled now, written after the `PATCH`: every name is resolved before anything is written.
     let (labels, notes) = plan_labels(cx, a, &mut current).await?;
@@ -2550,6 +2552,23 @@ mod tests {
         result.unwrap();
         let sent = testing::body(&fake, "POST", ISSUES);
         assert_eq!(sent["labels"], serde_json::json!([1, 3]), "prio/low gave way to prio/high");
+    }
+
+    /// Bug this prevents: `issue edit -e --ref nope` opening the editor, and the text edited
+    /// there lost to the refusal of the ref afterwards. The ref is looked up first.
+    #[test]
+    fn an_edits_bad_ref_is_refused_before_the_editor_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened");
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/nope", missing());
+        let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/nope", missing()));
+        crate::runtime::testing::configure("editor", &format!("touch {} &&", marker.display()));
+        let argv = ["issue", "edit", "1", "-e", "--ref", "nope", "-R", "o/r"];
+        let (result, _) = testing::run_captured(&argv, fake, testing::checkout);
+        assert!(result.unwrap_err().to_string().contains("no branch or tag"));
+        assert!(!marker.exists(), "the editor opened before the ref was checked");
     }
 
     /// Bug this prevents: `issue create -e --ref nope` opening the editor, and the prose typed
