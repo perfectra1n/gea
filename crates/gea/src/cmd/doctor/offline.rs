@@ -86,7 +86,8 @@ fn unresolved_remote(
     let options = crate::runtime::resolve_options(globals);
     match gitea_core::context::resolve_repo(&options, hosts, git, env) {
         Err(e) => match e.kind() {
-            ErrorKind::RemoteHostUnknown { remote, .. } => Some(remote.clone()),
+            ErrorKind::RemoteHostUnknown { remote, .. }
+            | ErrorKind::RemoteOnSeveralHosts { remote, .. } => Some(remote.clone()),
             _ => None,
         },
         Ok(_) => None,

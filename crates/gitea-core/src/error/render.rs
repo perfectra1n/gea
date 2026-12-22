@@ -608,6 +608,9 @@ pub fn headline(kind: &ErrorKind) -> String {
         RemoteHostUnknown { remote, host, .. } => {
             format!("remote {remote} uses unconfigured host {host}")
         }
+        RemoteOnSeveralHosts { remote, endpoint, .. } => {
+            format!("remote {remote} ({endpoint}) could be on more than one saved instance")
+        }
 
         // Two different claims, and only one of them is ever supported by evidence. `probed`
         // means `GET /repos/{owner}/{repo}` was run and 404'd, so the repository is genuinely
@@ -2525,6 +2528,15 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(2, command("auth login", Some(host), None)))
             .todo(Line::step(3, "gea repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note("~/.ssh/config is not read; ssh_host names an alias for gea.")),
+        RemoteOnSeveralHosts { remote, endpoint, hosts } => a
+            .fact("remote", remote)
+            .fact("instances", hosts.join(", "))
+            .todo(Line::text(format!(
+                "say which instance {endpoint} is: an SSH remote names neither a port nor a path."
+            )))
+            .todo(Line::step(1, "gea repo set-default HOST/OWNER/NAME").and_text("  (pin it for this checkout)"))
+            .todo(Line::step(2, command("config set ssh_host ALIAS", Some("HOST"), None)).and_text("  (write the remote through an SSH alias for it)"))
+            .todo(Line::step(3, "--host HOST").and_text("  (choose for one command)")),
         RemoteHostUnknown { remote, host, ssh_alias_for: None } => a
             .fact("remote", remote)
             .fact("host", host)
@@ -3767,6 +3779,7 @@ mod tests {
             RepoNotResolved { .. } => "RepoNotResolved",
             AmbiguousRemote { .. } => "AmbiguousRemote",
             RemoteHostUnknown { .. } => "RemoteHostUnknown",
+            RemoteOnSeveralHosts { .. } => "RemoteOnSeveralHosts",
             RepoNotFound { .. } => "RepoNotFound",
             ResourceNotFound { .. } => "ResourceNotFound",
             RouteNotFound { .. } => "RouteNotFound",
@@ -4141,6 +4154,11 @@ mod tests {
                 remote: "origin".into(),
                 host: "work-forge".into(),
                 ssh_alias_for: Some("git.example.org".into()),
+            },
+            RemoteOnSeveralHosts {
+                remote: "origin".into(),
+                endpoint: "git.example.org".into(),
+                hosts: vec!["git.example.org:3000".into(), "git.example.org:4000".into()],
             },
             RepoNotFound {
                 slug: "perf3ct/gea".into(),

@@ -220,6 +220,7 @@ impl std::error::Error for Error {
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
             | RemoteHostUnknown { .. }
+            | RemoteOnSeveralHosts { .. }
             | RepoNotFound { .. }
             | ResourceNotFound { .. }
             | RouteNotFound { .. }
@@ -1252,6 +1253,14 @@ pub enum ErrorKind {
         /// `host` is then likely an `~/.ssh/config` alias for it, which `ssh_host` can name.
         ssh_alias_for: Option<String>,
     },
+    /// An SSH remote, `remote` at `endpoint`, on a hostname the saved instances `hosts` share:
+    /// it names neither a port nor a path prefix, so it is on none of them until something says
+    /// which. Nothing that names a repository goes to one of them on a guess.
+    RemoteOnSeveralHosts {
+        remote: String,
+        endpoint: String,
+        hosts: Vec<String>,
+    },
 
     // ------------------------------------------------------------ API semantics
     /// A repository-scoped 404 that the disambiguation probe did not resolve to an inner object.
@@ -1932,7 +1941,8 @@ impl ErrorKind {
             NotAGitRepo
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
-            | RemoteHostUnknown { .. } => 1,
+            | RemoteHostUnknown { .. }
+            | RemoteOnSeveralHosts { .. } => 1,
             // Something local went wrong: a reply that would not decode, the filesystem.
             Decode { .. } | Io(_) => 1,
             // An upgrade refusal, or a failure after the download, left the binary as it was.
@@ -2040,6 +2050,7 @@ impl ErrorKind {
             | RepoNotResolved { .. }
             | AmbiguousRemote { .. }
             | RemoteHostUnknown { .. }
+            | RemoteOnSeveralHosts { .. }
             | Usage(_)
             | UnknownJsonField { .. }
             | JqCompile { .. }

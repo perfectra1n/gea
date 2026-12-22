@@ -143,11 +143,21 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
         }
     }
 
+    // In the order resolution reads them: the first remote that names an instance does. One on a
+    // hostname several saved instances share, before any that names one plainly, says only that
+    // it is one of them, and guessing which (the active one) would act on another's repository:
+    // refused, as resolution refuses it.
     for remote in &remotes {
         for url in remote.urls() {
-            if let Resolution::Matched { host, .. } = remote_url::resolve(url, &keys) {
-                hosts.over_https_only(url, host)?;
-                return hosts.lookup_seen(host.as_str()).map(Some);
+            match remote_url::resolve(url, &keys) {
+                Resolution::Matched { host, .. } => {
+                    hosts.over_https_only(url, host)?;
+                    return hosts.lookup_seen(host.as_str()).map(Some);
+                }
+                Resolution::Ambiguous { url, hosts: on } => {
+                    return Err(ambiguous_remote(&remote.name, &url, &on));
+                }
+                _ => {}
             }
         }
     }
@@ -694,16 +704,11 @@ fn settled_by<'a>(
 /// The refusal for `remote`, an SSH remote whose `url` is on a hostname the saved instances
 /// `on` share ([`Resolution::Ambiguous`]), naming them and the ways to say which.
 fn ambiguous_remote(remote: &str, url: &RemoteUrl, on: &[&HostKey]) -> Error {
-    let names: Vec<String> = on.iter().map(|k| k.to_string()).collect();
-    usage(format!(
-        "remote {remote} ({}) is on {}, where gea knows several instances ({}), and an SSH \
-         remote does not say which. Name the one it is on: write the remote through an SSH \
-         alias and set it with `gea config set ssh_host <alias> --host <instance>`, or pin the \
-         repository with `gea repo set-default <instance>/<owner>/<name>`",
-        url.authority(),
-        url.host,
-        names.join(", ")
-    ))
+    Error::new(ErrorKind::RemoteOnSeveralHosts {
+        remote: remote.to_owned(),
+        endpoint: url.authority(),
+        hosts: on.iter().map(|k| k.to_string()).collect(),
+    })
 }
 
 /// The host a remote's URL named, which an explicit `--host`/env preference must agree with.
@@ -861,12 +866,41 @@ mod tests {
             .with_remote("origin", "git@h.example:me/r.git")
             .with_remote("mirror", "https://h.example:3000/o/r.git");
         let e = resolve(&git, &hosts, &MapEnv::new(), ResolveOptions::default()).unwrap_err();
-        assert!(e.to_string().contains("several instances"), "{e}");
+        assert!(matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
         // `--host` says which instance the ambiguous one is on.
         let git = FakeGit::repo().with_remote("origin", "git@h.example:me/r.git");
         let opts = ResolveOptions { host: Some("h.example:4000"), ..Default::default() };
         let ctx = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap();
         assert_eq!((ctx.host.as_str(), ctx.slug.to_string().as_str()), ("h.example:4000", "me/r"));
+    }
+
+    /// Bug this prevents: `-R o/r`, a repository named without its host, in a checkout whose
+    /// remote may be on either of two saved instances, looked up on the active one, a guess:
+    /// `repo delete o/r` deleted that one's. It is refused as the remote is; `--host` settles
+    /// it, and so does a host named in the repository.
+    #[test]
+    fn a_repository_named_without_its_host_is_not_guessed_onto_one() {
+        let mut hosts = hosts_with(&["https://h.example:3000", "https://h.example:4000"]);
+        hosts.set_active(&HostKey::parse("h.example:3000").unwrap()).unwrap();
+        let git = FakeGit::repo().with_remote("origin", "git@h.example:o/r.git");
+        let r: RepoRef = "o/r".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&r), ..Default::default() };
+        let e = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
+        let opts =
+            ResolveOptions { repo: Some(&r), host: Some("h.example:4000"), ..Default::default() };
+        let ctx = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "h.example:4000");
+        let named: RepoRef = "h.example:4000/o/r".parse().unwrap();
+        let opts = ResolveOptions { repo: Some(&named), ..Default::default() };
+        assert_eq!(
+            resolve(&git, &hosts, &MapEnv::new(), opts).unwrap().host.as_str(),
+            "h.example:4000"
+        );
+        // Outside a checkout, the active host is no guess: nothing here says otherwise.
+        let opts = ResolveOptions { repo: Some(&r), ..Default::default() };
+        let ctx = resolve(&FakeGit::not_a_repo(), &hosts, &MapEnv::new(), opts).unwrap();
+        assert_eq!(ctx.host.as_str(), "h.example:3000");
     }
 
     #[test]
