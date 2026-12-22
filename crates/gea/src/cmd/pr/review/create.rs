@@ -215,12 +215,10 @@ pub async fn run(
         return send(rt, globals, args, (&api, &found, me), checked, emit).await;
     }
     let event = checked.event;
-    // A verdict given with the flags is refused over a pending draft before the editor opens,
-    // so nobody writes comments only to have them refused. (Asked for later, the verdict may be
-    // "pending", which adds to the draft; the choice is checked once made.)
-    if let Some(event) = &event
-        && *event != ReviewStateType::Pending
-    {
+    // A verdict given with the flags is refused over a pending draft, and `--pending` over two
+    // of mine, before the editor opens, so nobody writes comments only to have them refused.
+    // (Asked for later, the verdict is checked once made.)
+    if let Some(event) = &event {
         drafted(&api, &found, rt.host(), event, me, (args, 0)).await?;
     }
     let edited = edit_on_diff(rt, &api, &found).await?;
@@ -1523,6 +1521,20 @@ mod tests {
         let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
         let hint = e.ctx.hint.clone().unwrap_or_default();
         assert!(hint.contains("add --pending") && !hint.contains("in place of"), "{hint}");
+    }
+
+    /// Bug this prevents: `--in-editor --pending` with two drafts of mine opened the editor, and
+    /// only refused once the comments were written. Refused before the diff is read.
+    #[test]
+    fn an_editor_pending_review_over_two_drafts_is_refused_before_the_editor() {
+        let two = r#"[{"id":7,"state":"PENDING","user":{"login":"me"}},{"id":9,"state":"PENDING","user":{"login":"me"}}]"#;
+        let fake = fake_with(two);
+        crate::runtime::testing::configure("editor", "false");
+        let argv = ["pr", "review", "42", "-R", "o/r", "--in-editor", "--pending"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("7, 9"), "{e}");
+        assert!(testing::calls(&fake, "GET", "/api/v1/repos/o/r/pulls/42.diff").is_empty());
     }
 
     /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
