@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::config::HostKey;
-use gitea_core::context::git::refname::branch_name_problem;
+use gitea_core::context::git::refname::{branch_name_problem, is_object_id};
 use gitea_core::context::git::{GitCtx, PushSpec};
 use gitea_core::error::render::{self, Command};
 use gitea_core::error::{StepFailure, TargetsPhase};
@@ -220,20 +220,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let pr = &found.pr;
     let n = pr.number.get();
-    if !pr.merged || pr.merge_commit_sha.is_empty() {
-        return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
-    }
-    // Both reach git as revisions, so each must be a commit's id and nothing else: a word that
-    // is not one plain run of letters and digits (an option's `-`, a range's `..`, a ref's `/`)
-    // is not the server's to name.
-    for (what, id) in [("merge commit", &pr.merge_commit_sha), ("merge base", &pr.merge_base)] {
-        if !id.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(usage(defang_line(&format!(
-                "the server reported {id:?} as #{n}'s {what}, which is not a commit id; backport \
-                 it by hand with `git cherry-pick -x`"
-            ))));
-        }
-    }
+    merged_ids(pr)?;
     let base = base_branch(pr)?;
     let remote = remote_of(rt, &found)?;
     fetch_tip(git, &remote, &format!("refs/heads/{base}"))?;
@@ -575,6 +562,27 @@ fn unfinished(err: &Error, branch: &str, resume: &Command) -> StepFailure {
 /// with the others.
 fn conflicted(said: String) -> StepFailure {
     StepFailure { reason: said, request: None, hint: None, exit: 1 }
+}
+
+/// Refuse `pr` unless it is merged, with a merge commit and a merge base the server named as
+/// full object ids (the merge base may be missing: it is then found here). Both reach git as
+/// revisions, so anything else (`--all`, `HEAD~3`, a branch's name) is not the server's to name.
+fn merged_ids(pr: &PullRequest) -> Result<()> {
+    let n = pr.number;
+    if !pr.merged || pr.merge_commit_sha.is_empty() {
+        return Err(usage(format!("#{n} is not merged, so there is nothing to backport yet")));
+    }
+    for (what, id, may_be_missing) in
+        [("merge commit", &pr.merge_commit_sha, false), ("merge base", &pr.merge_base, true)]
+    {
+        if !(is_object_id(id) || may_be_missing && id.is_empty()) {
+            return Err(usage(defang_line(&format!(
+                "the server reported {id:?} as #{n}'s {what}, which is not a commit id; backport \
+                 it by hand with `git cherry-pick -x`"
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// The branch `pr` was merged into. The server leaves it out only for a damaged pull request,
@@ -1589,6 +1597,29 @@ mod tests {
             .with_response(out("M c1 main")) // M = git merge main, the head itself
             .with_response(out("commit c1\nal 1 one")); // what the pull request brought
         assert_eq!(landed_commits(&git, "M", "B", "M").unwrap(), ["c1"]);
+    }
+
+    /// Bug this prevents: a backport handing git a merge commit or merge base the server named
+    /// as something other than a commit id (`--all`, `HEAD~3`, `main`), which git reads as a
+    /// revision, or as an option. Each must be a full object id; only the merge base may be
+    /// missing.
+    #[test]
+    fn the_merge_commit_and_base_must_be_object_ids() {
+        let id = "a".repeat(40);
+        let pr = |merge: &str, base: &str| PullRequest {
+            number: 7.into(),
+            merged: true,
+            merge_commit_sha: merge.to_owned(),
+            merge_base: base.to_owned(),
+            ..Default::default()
+        };
+        assert!(merged_ids(&pr(&id, &id)).is_ok());
+        assert!(merged_ids(&pr(&id, "")).is_ok(), "no merge base: found locally");
+        for (merge, base) in [("--all", ""), ("m1", ""), (id.as_str(), "main"), ("", "")] {
+            let e = merged_ids(&pr(merge, base)).expect_err(merge);
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(!e.to_string().contains("  "), "one sentence: {e}");
+        }
     }
 
     /// Bug this prevents: a refusal of a base branch git would not take carrying a run of
@@ -2705,7 +2736,7 @@ mod tests {
         );
     }
 
-    const MERGED: &str = r#"{"number":42,"title":"Fix it","body":"why","state":"closed","merged":true,"merge_commit_sha":"m1","merge_base":"b1","html_url":"https://forge.test/o/r/pulls/42","labels":[{"id":7,"name":"bug"}],"head":{"ref":"fix","sha":"h1"},"base":{"ref":"main","sha":"b"}}"#;
+    const MERGED: &str = r#"{"number":42,"title":"Fix it","body":"why","state":"closed","merged":true,"merge_commit_sha":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","merge_base":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1","html_url":"https://forge.test/o/r/pulls/42","labels":[{"id":7,"name":"bug"}],"head":{"ref":"fix","sha":"h1"},"base":{"ref":"main","sha":"b"}}"#;
 
     fn server() -> Arc<gitea_core::http::FakeTransport> {
         let fake = testing::on(
