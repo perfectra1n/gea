@@ -194,7 +194,12 @@ pub async fn run_submit(
         // confirmation): a draft changed meanwhile, in the browser, would be submitted with
         // what was read before.
         let now = match args.review {
-            Some(id) => Some(get(&api, &found, id).await?),
+            // Gone (deleted or submitted meanwhile) is a change like any other.
+            Some(id) => match get(&api, &found, id).await {
+                Ok(now) => Some(now),
+                Err(e) if e.is_not_found() || e.answered_not_found() => None,
+                Err(e) => return Err(e),
+            },
             None => my_drafts(&api, &found, &login).await?.into_iter().find(|r| r.id == review.id),
         };
         let shape = |r: &PullReview| {
@@ -275,9 +280,11 @@ fn submitted_body(
     let read = args.body.read(rt, kept, Ext::Markdown)?;
     let (body, typed) = match read {
         Some(text) if text.trim().is_empty() && guard && flagged => {
+            // Leaving -b out keeps the draft's body only when the draft is known to be mine.
+            let keep = if mine { ", or leave -b/-F out to keep the draft's" } else { "" };
             return Err(usage(format!(
                 "the review body is empty, and it would replace pending review {}'s; give one \
-                 with words, or leave -b/-F out to keep the draft's",
+                 with words{keep}",
                 review.id
             )));
         }
@@ -326,10 +333,16 @@ fn confirm_unknown_draft(
     yes: YesArg,
 ) -> Result<()> {
     let short: String = head.chars().take(7).collect();
+    // With no head to name (no pull ref, none reported), the question names none.
+    let (on, against) = if short.is_empty() {
+        (String::new(), "the head as it is then".to_owned())
+    } else {
+        (format!(" ({short})"), short.clone())
+    };
     let question = format!(
         "Who you are could not be read (GET /user needs read:user), so whether pending review {} \
-         was written on #{}'s head ({short}) cannot be checked; Gitea files the verdict against \
-         {short}. Submit it anyway?",
+         was written on #{}'s head{on} cannot be checked; Gitea files the verdict against \
+         {against}. Submit it anyway?",
         review.id, found.pr.number
     );
     interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
@@ -982,6 +995,60 @@ mod tests {
         let said = format!("{e} {}", e.ctx.hint.clone().unwrap_or_default());
         assert!(said.contains("never saw"), "{said}");
         assert!(said.contains("commit compare 0ld0ld0...abc"), "{said}");
+    }
+
+    /// Bug this prevents: without a login, `-b ''` refused with advice to leave `-b` out to keep
+    /// the draft's body, which is not kept then (the draft may be someone else's).
+    #[test]
+    fn with_no_login_an_empty_body_refusal_does_not_offer_the_drafts() {
+        let one =
+            r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"body":"b"}]"#;
+        let f = fake_as(one, no_read_user());
+        let e = run(&["pr", "review", "submit", "42", "-c", "-b", ""], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(!e.to_string().contains("leave"), "{e}");
+    }
+
+    /// Bug this prevents: a named draft deleted (or submitted) while the body was being written
+    /// came back from the re-read as a bare not-found. It is the same "changed or went" refusal.
+    #[test]
+    fn a_named_draft_that_went_meanwhile_is_the_changed_refusal() {
+        let draft = r#"{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1}"#;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42",
+            Canned::json(200, PR),
+        );
+        let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let f =
+            testing::on_fn(f, "GET", "/api/v1/repos/o/r/pulls/42/reviews/9", move |_| match reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            {
+                0 => Canned::json(200, draft),
+                _ => Canned::json(404, r#"{"message":"not found"}"#),
+            });
+        let f = Arc::new(f);
+        let e = run(&["pr", "review", "submit", "42", "--review", "9", "-c", "-b", "x"], &f)
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("changed"), "{e}");
+    }
+
+    /// Bug this prevents: with no head to name (no pull ref, and none reported), the question
+    /// said "head ()".
+    #[test]
+    fn with_no_head_the_question_names_no_commit() {
+        let one = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1}]"#;
+        let bare = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42"}"#;
+        let pr = move |_: &gitea_core::http::transport::RecordedCall| Canned::json(200, bare);
+        let f =
+            fake_parts((one, one), no_read_user(), pr, Canned::json(404, r#"{"message":"no"}"#));
+        let e =
+            run(&["pr", "review", "submit", "42", "-a", "-b", "ok", "--no-input"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(!e.to_string().contains("()"), "{e}");
     }
 
     /// Bug this prevents: comparing the draft with the fork's `head.sha`, which can be ahead of
