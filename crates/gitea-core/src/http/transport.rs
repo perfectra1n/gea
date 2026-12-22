@@ -1127,11 +1127,14 @@ fn classify_elsewhere(e: &reqwest::Error, host: &str, scheme: &str) -> Error {
         shown.set_query(None);
         shown.set_fragment(None);
         let full = url.as_str();
+        // The cause was masked already ([`masked_chain`]), which keeps a query it does not
+        // read as a credential, such as a signature: both forms are replaced.
+        let masked = super::redact::url(full);
         if let ErrorKind::Connect { cause, .. }
         | ErrorKind::Tls { cause, .. }
         | ErrorKind::Proxy { cause, .. } = &mut *err.kind
         {
-            *cause = cause.replace(full, shown.as_str());
+            *cause = cause.replace(full, shown.as_str()).replace(masked.as_ref(), shown.as_str());
         }
     }
     match *err.kind {
@@ -2054,6 +2057,21 @@ mod tests {
         let resp = t.execute(req).await.expect("followed");
         let last = seen.lock().expect("log").last().cloned().expect("a request reached it");
         (resp, last)
+    }
+
+    /// Bug this prevents: a presigned URL's signature printed in a failed hop's cause: the cause
+    /// was masked first, so the URL it held was no longer the one the query was cut from.
+    #[tokio::test]
+    async fn a_failed_hop_elsewhere_never_prints_its_query() {
+        let client = reqwest::Client::builder().build().unwrap();
+        let url = "http://127.0.0.1:1/bucket/a.tgz?X-Amz-Credential=AKIAEXAMPLE%2F2026&\
+                   X-Amz-Date=1&X-Amz-Signature=deadbeefcafe";
+        let e = client.get(url).send().await.expect_err("nothing listens on port 1");
+        let err = classify_elsewhere(&e, "127.0.0.1:1", "http");
+        let shown =
+            crate::error::render::render(&err, crate::error::render::Color::from_tty(false));
+        assert!(!shown.contains("deadbeefcafe") && !shown.contains("X-Amz"), "{shown}");
+        assert!(shown.contains("127.0.0.1"), "{shown}");
     }
 
     /// Bug this prevents: a redirect to another host (an S3 or CDN release download) carrying
