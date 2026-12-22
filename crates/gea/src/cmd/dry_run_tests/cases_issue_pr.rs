@@ -11,6 +11,8 @@ const CLOSED_ISSUE_5: &str =
 const LOCKED_ISSUE: &str = r#"{"number":4,"title":"t","state":"open","is_locked":true,"html_url":"https://forge.test/o/r/issues/4"}"#;
 const CLOSED_ISSUE: &str =
     r#"{"number":4,"title":"t","state":"closed","html_url":"https://forge.test/o/r/issues/4"}"#;
+/// `refs/pull/5/head` in the base repository, at the head #5 reports.
+const PULL_REF: &str = r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#;
 const PR: &str = r#"{"number":5,"title":"WIP: t","state":"open","merged":false,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"},"clone_url":"https://forge.test/o/r.git"}}}"#;
 const CLOSED_PR: &str = r#"{"number":5,"title":"t","state":"closed","merged":false,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
 const PR_ISSUE: &str = r#"{"number":5,"title":"t","state":"open","pull_request":{}}"#;
@@ -287,7 +289,12 @@ pub const CASES: &[Case] = &[
     },
     Case {
         argv: &["pr", "review", "5", "-R", "o/r", "--approve"],
-        reads: &[("/api/v1/repos/o/r/pulls/5", PR)],
+        reads: &[
+            ("/api/v1/repos/o/r/pulls/5", PR),
+            ("/api/v1/user", r#"{"login":"o"}"#),
+            ("/api/v1/repos/o/r/pulls/5/reviews", "[]"),
+            ("/api/v1/repos/o/r/git/refs/pull/5/head", PULL_REF),
+        ],
         git: checkout,
     },
     Case {

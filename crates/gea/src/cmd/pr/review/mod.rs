@@ -35,6 +35,8 @@ Review a pull request, or work with its reviews.
 Given no verb, reviews it. Choose one of --approve, --comment, or --request-changes, or
 --pending to start a review you submit later. Comments, change requests and pending
 reviews require a body or at least one inline comment. Supply a body with -b, -F, or the interactive prompt.
+While you have a pending review on the pull request, a verdict is refused: Gitea would publish
+the draft with it. Finish the draft with `gea pr review submit`.
 
 Add inline comments with --line PATH:LINE=TEXT, or --old-line for a removed line, from a
 JSON file with --comments-file, or by writing them on the diff with --in-editor. With
@@ -200,6 +202,12 @@ pub(crate) fn needed_words(
     }
 }
 
+/// Whether a body read through `body` was typed during this run, and so is kept if the review
+/// is then refused: in an editor, or piped on stdin with `-F -`, which cannot be read again.
+pub(crate) fn typed(body: &crate::cmd::support::BodyOpts) -> bool {
+    body.editor || body.body_file.as_deref() == Some("-")
+}
+
 /// Whether `-b` or `-F` was given, which an editor session does not override.
 pub(crate) fn flagged(body: &crate::cmd::support::BodyOpts) -> bool {
     body.body.is_some() || body.body_file.is_some()
@@ -236,6 +244,21 @@ mod tests {
         assert!(needs_body(&ReviewStateType::Comment));
         assert!(needs_body(&ReviewStateType::RequestChanges));
         assert!(needs_body(&ReviewStateType::Pending));
+    }
+
+    /// Bug this prevents: a body piped on stdin (`-F -`) lost to a refusal after it was read, as
+    /// it cannot be read again. It counts as typed here, and is kept, as an editor's is.
+    #[test]
+    fn a_body_from_stdin_counts_as_typed() {
+        let opts = |file: Option<&str>, editor: bool| crate::cmd::support::BodyOpts {
+            body: None,
+            body_file: file.map(str::to_owned),
+            editor,
+        };
+        assert!(typed(&opts(Some("-"), false)));
+        assert!(typed(&opts(None, true)));
+        assert!(!typed(&opts(Some("notes.md"), false)));
+        assert!(!typed(&opts(None, false)));
     }
 
     /// The bare form still reviews, a verb is a verb, and `--` makes a verb-named branch the

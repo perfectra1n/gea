@@ -722,6 +722,8 @@ async fn edit(
     let (asked, withdrawn) = (logins(&ask), logins(&unask));
     SetEdit::new(&asked, &withdrawn).validate("reviewer", Compare::IgnoreCase)?;
     let this = found.pr.number;
+    // Who has a request to withdraw, as Gitea decides it, read before anything is written.
+    let reviews_before = super::reviewers::reviews_for(rt, &api, &found, &withdrawn).await;
     args.depends.validate(this)?;
     let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
     let links = args.depends.links();
@@ -815,7 +817,10 @@ async fn edit(
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
-    super::reviewers::step(&api, slug, this, Ask::Withdraw, unask, &mut steps).await?;
+    if super::reviewers::step(&api, slug, this, Ask::Withdraw, unask, &mut steps).await? {
+        let nothing = |reviews| super::reviewers::nothing_withdrawn(&withdrawn, reviews, this);
+        notes.extend(reviews_before.as_deref().map(nothing).unwrap_or_default());
+    }
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
         // The card routes take the pull request's *issue* id, not `PullRequest.id`.
@@ -1274,6 +1279,109 @@ mod tests {
             run(&["edit", "7", "--remove-label", "dup", "-m", "1.0"], fake).expect("edited");
         assert_eq!(updated.number.get(), 7);
         assert_eq!(notes, [r#"label "dup" is not attached; nothing to remove"#]);
+    }
+
+    /// Bug this prevents — read from Gitea 28.4's `RemoveReviewRequest`: withdrawing the review
+    /// request of someone whose latest approval, change request or request is not a request (who
+    /// has already reviewed) or who has none (never asked) does nothing and answers 204, and
+    /// `pr edit --remove-reviewer` said nothing of it. Decided as Gitea decides, from the reviews
+    /// before the withdrawal: a comment is not a review there, so a request followed by a comment
+    /// is still withdrawn.
+    #[test]
+    fn a_withdrawal_that_withdrew_nothing_says_why() {
+        use std::sync::Arc;
+
+        use clap::Parser;
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+        use crate::runtime::testing as seam;
+
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            edit: EditArgs,
+        }
+        let pr = r#"{"number":7,"html_url":"https://forge.test/o/r/pulls/7"}"#;
+        // bob was asked and then approved; cy was asked and then commented; dee only commented.
+        let reviews = r#"[
+            {"id":1,"state":"REQUEST_REVIEW","user":{"login":"bob"}},
+            {"id":2,"state":"REQUEST_REVIEW","user":{"login":"cy"}},
+            {"id":3,"state":"COMMENT","user":{"login":"dee"}},
+            {"id":4,"state":"COMMENT","user":{"login":"cy"}},
+            {"id":5,"state":"APPROVED","user":{"login":"Bob"}}
+        ]"#;
+        let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/7/reviews",
+            testing::one_page(reviews),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/pulls/7/requested_reviewers",
+            testing::empty(),
+        ));
+        seam::install(seam::Seam { transport: fake, git: testing::checkout });
+        let globals = GlobalOpts::default();
+        let argv = [
+            "edit",
+            "7",
+            "--remove-reviewer",
+            "bob",
+            "--remove-reviewer",
+            "cy",
+            "--remove-reviewer",
+            "dee",
+        ];
+        let line = Line::try_parse_from(argv).expect("parses");
+        let sets = EditSets::check(&line.edit).expect("no contradiction");
+        let tokio =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        let result = tokio.block_on(async {
+            let rt = Runtime::new(&globals)?;
+            edit(&rt, &globals, &line.edit, sets).await
+        });
+        seam::clear();
+        assert_eq!(
+            result.expect("edited").1,
+            [
+                "bob had already reviewed #7; there was no request to withdraw",
+                "dee was not asked to review #7; there was no request to withdraw",
+            ]
+        );
+    }
+
+    /// Bug this prevents: `--remove-reviewer` failing outright when the reviews, read only to
+    /// say whether anything was withdrawn, could not be listed. The withdrawal goes ahead; the
+    /// note is left out.
+    #[test]
+    fn a_withdrawal_goes_ahead_when_the_reviews_cannot_be_read() {
+        use std::sync::Arc;
+
+        use gitea_core::http::FakeTransport;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let pr = r#"{"number":7,"html_url":"https://forge.test/o/r/pulls/7"}"#;
+        let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/7/reviews",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let route = "/api/v1/repos/o/r/pulls/7/requested_reviewers";
+        let fake = Arc::new(testing::on(fake, "DELETE", route, testing::empty()));
+        let argv = ["pr", "edit", "7", "-R", "o/r", "--remove-reviewer", "bob"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(testing::calls(&fake, "DELETE", route).len(), 1);
     }
 
     /// `pr edit` sends the same due-date fields `issue edit` does.

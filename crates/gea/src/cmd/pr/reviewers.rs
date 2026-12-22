@@ -12,7 +12,7 @@ use gitea_core::Result;
 use gitea_core::error::render::command_with;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
-use gitea_model::PullReviewRequestOptions;
+use gitea_model::{PullReview, PullReviewRequestOptions};
 
 use crate::args::{Principal, resolve_users};
 use crate::cmd::protection::{TeamUse, check_teams_for};
@@ -35,7 +35,7 @@ pub enum Ask {
 /// Ask (or stop asking) the reviewers in `body`, resolved before anything was written, to review
 /// pull request `index`: a step in `steps`, so a failure is reported with what was done before it
 /// and the `gea api` call that redoes it (no porcelain verb asks for a review). `None` asks
-/// nobody and records nothing.
+/// nobody and records nothing. `Ok(true)` when a request was sent and succeeded.
 pub async fn step(
     api: &Api,
     slug: &RepoSlug,
@@ -43,8 +43,8 @@ pub async fn step(
     ask: Ask,
     body: Option<&PullReviewRequestOptions>,
     steps: &mut FollowUps,
-) -> Result<()> {
-    let Some(body) = body else { return Ok(()) };
+) -> Result<bool> {
+    let Some(body) = body else { return Ok(false) };
     let (o, r, n) = (&slug.owner, &slug.name, index.get());
     let sent = match ask {
         Ask::Request => api.repo().create_pull_review_requests(o, r, n, body).await.map(drop),
@@ -70,8 +70,68 @@ pub async fn step(
         Ask::Request => format!("ask {} to review", who.join(", ")),
         Ask::Withdraw => format!("withdraw the review request of {}", who.join(", ")),
     };
-    steps.record(what, retry, sent)?;
-    Ok(())
+    steps.record(what, retry, sent)
+}
+
+/// The reviews of `found`, which [`nothing_withdrawn`] reads, when there are `withdrawn`
+/// requests to judge; none, and no request, otherwise.
+///
+/// Read only for that note: when they cannot be, `None` (said under `--debug`), and the
+/// withdrawal goes ahead without it.
+pub async fn reviews_for(
+    rt: &crate::runtime::Runtime,
+    api: &Api,
+    found: &super::common::Found,
+    withdrawn: &[String],
+) -> Option<Vec<PullReview>> {
+    if withdrawn.is_empty() {
+        return Some(Vec::new());
+    }
+    let query = gitea_client::query::RepoListPullReviewsQuery::default();
+    let (o, r) = (&found.slug.owner, &found.slug.name);
+    let reviews = api.repo().list_pull_reviews(o, r, found.index(), &query);
+    futures::TryStreamExt::try_collect(reviews)
+        .await
+        .map_err(|e| {
+            let n = found.pr.number;
+            rt.trace(&format!("reviews of #{n} not read, so no note on withdrawals: {e}"));
+        })
+        .ok()
+}
+
+/// What a withdrawal of `withdrawn`'s review requests on #`number` did not do, by `reviews`, the
+/// pull request's reviews read before it.
+///
+/// Gitea's `RemoveReviewRequest` (28.4) withdraws only when a reviewer's latest approval, change
+/// request or review request (`GetReviewByIssueIDAndUserID`; a comment does not count) is a
+/// request. Otherwise it does nothing and answers 204: the reviewer had already reviewed, or, with
+/// none of the three, was never asked.
+pub fn nothing_withdrawn(
+    withdrawn: &[String],
+    reviews: &[PullReview],
+    number: IssueIndex,
+) -> Vec<String> {
+    use gitea_model::ReviewStateType as S;
+    withdrawn
+        .iter()
+        .filter_map(|login| {
+            let latest = reviews
+                .iter()
+                .filter(|r| r.team.is_none())
+                .filter(|r| r.user.as_ref().is_some_and(|u| u.login.eq_ignore_ascii_case(login)))
+                .filter(|r| matches!(r.state, S::Approved | S::RequestChanges | S::RequestReview))
+                .max_by_key(|r| r.id.get());
+            match latest.map(|r| &r.state) {
+                Some(S::RequestReview) => None,
+                Some(_) => Some(format!(
+                    "{login} had already reviewed #{number}; there was no request to withdraw"
+                )),
+                None => Some(format!(
+                    "{login} was not asked to review #{number}; there was no request to withdraw"
+                )),
+            }
+        })
+        .collect()
 }
 
 /// The request body for `who`: logins (one `GET /user` for any number of `@me`) and team names,
@@ -158,6 +218,12 @@ mod tests {
             testing::one_page(r#"[{"id":7,"name":"core"}]"#),
         );
         let fake = testing::on(fake, "GET", "/api/v1/repos/acme/r/pulls/5", Canned::json(200, PR));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/acme/r/pulls/5/reviews",
+            testing::one_page(r#"[{"id":1,"state":"REQUEST_REVIEW","user":{"login":"bob"}}]"#),
+        );
         let fake = testing::on(fake, "POST", "/api/v1/repos/acme/r/pulls", Canned::json(201, PR));
         let fake = testing::on(fake, "POST", REQUESTS, requests);
         let fake = testing::on(fake, "GET", "/api/v1/user", me);
