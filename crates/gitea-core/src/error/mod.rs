@@ -1444,6 +1444,9 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The runs that failed, one entry per workflow.
         failed: Vec<FailedRun>,
+        /// What to say beside each advice command about it, never in it: that a command naming
+        /// a commit for a branch does not follow pushes to it.
+        note: Option<String>,
     },
     /// `gea doctor` found at least one check that failed. The report, with each check's fix, is
     /// already on stdout; this carries the exit code (1, as for failed status checks) and says
@@ -1471,6 +1474,9 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The workflow files whose runs are still queued or in progress.
         pending: Vec<String>,
+        /// What to say beside each advice command about it, never in it: that a command naming
+        /// a commit for a branch does not follow pushes to it.
+        note: Option<String>,
     },
     /// Gitea Actions produced no run at all for one commit, and `gea ci watch` gave up waiting
     /// for one to appear.
@@ -1494,6 +1500,9 @@ pub enum ErrorKind {
         sha: CommitSha,
         /// The workflow file the user restricted to with `--workflow`, if any.
         workflow: Option<String>,
+        /// What to say beside each advice command about it, never in it: that a command naming
+        /// a commit for a branch does not follow pushes to it.
+        note: Option<String>,
     },
     /// A wait gave up at its deadline: what it waited on has not finished, and nothing has
     /// failed.
@@ -2299,9 +2308,15 @@ mod tests {
             target: Some("42".into()),
             sha: ("f36d1a7".repeat(5) + "ab0de").parse().expect("a whole commit id"),
             failed: vec![FailedRun::new(6442, "ci.yml", "failure", vec![], None)],
+            note: None,
         };
-        let pending =
-            ErrorKind::CiPending { repo: None, target: None, sha: full_sha(), pending: vec![] };
+        let pending = ErrorKind::CiPending {
+            repo: None,
+            target: None,
+            sha: full_sha(),
+            pending: vec![],
+            note: None,
+        };
         assert_eq!(failed.exit_code(), 1);
         assert_eq!(pending.exit_code(), 8);
         assert!(!failed.is_transient() && !pending.is_transient());
@@ -2316,6 +2331,7 @@ mod tests {
             target: Some("main".into()),
             sha: full_sha(),
             workflow: None,
+            note: None,
         };
         assert_eq!(none.exit_code(), 8);
         assert!(!none.is_transient());

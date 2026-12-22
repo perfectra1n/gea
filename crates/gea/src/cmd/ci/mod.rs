@@ -343,6 +343,7 @@ pub(crate) fn no_runs_error(
         target: resolved.selector.clone(),
         sha: resolved.sha.clone(),
         workflow: workflow.map(str::to_owned),
+        note: resolved.note.clone(),
     })
 }
 
@@ -550,6 +551,7 @@ impl Reruns {
                     target: resolved.selector.clone(),
                     sha: resolved.sha.clone(),
                     failed: self.unreadable,
+                    note: resolved.note.clone(),
                 }))
             }
             (0, None) => Ok(self.reran),
