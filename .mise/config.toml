@@ -1021,6 +1021,13 @@ done
 ls -la "$out"
 '''
 
+[tasks.powershell-completion-check]
+description = "Drive gea's PowerShell completion through TabExpansion2 in a real pwsh (needs Docker)"
+# Not part of `mise run ci`, which needs no Docker: ci.yaml's integration job runs it beside
+# coverage-check. PowerShell's is the one registration script gea writes itself, and a wrong one
+# runs what is on the user's line when they press TAB. See scripts/powershell-completion.ps1.
+run = "sh scripts/test-powershell-completion.sh"
+
 [tasks.installer-check]
 description = "Run install.sh against real releases (needs the network)"
 # Not part of `mise run ci`: it downloads release archives. dist-check.yaml runs it
