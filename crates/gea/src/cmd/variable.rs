@@ -39,13 +39,16 @@ pub struct Args {
 pub enum Cmd {
     /// List variables and their values
     ///
-    /// The table is for reading: a value's tabs, newlines and control characters are shown
-    /// escaped. `--json name,data` gives the exact bytes, and so does `gea variable get`.
+    /// The table is for reading, not for copying a value. On a terminal a value's tabs, line
+    /// breaks and other control characters are shown escaped (a tab as `^I`). In a pipe a tab or
+    /// line break becomes a space, so each variable stays one row, and other control characters
+    /// are escaped. For the exact bytes, use `--json name,data` or `gea variable get` in a pipe.
     List(ListArgs),
     /// Print one variable's value
     ///
-    /// Into a pipe or a file this is the value's exact bytes, with no newline added. On a
-    /// terminal it shows the name and the value, the value's control characters escaped.
+    /// In a pipe or with `--output`, this prints the value's exact bytes, with no newline
+    /// added. On a terminal it shows two rows, the name and the value, with the value's control
+    /// characters shown escaped (a tab as `^I`). `--json data` gives the value as JSON.
     Get(GetArgs),
     /// Show one variable: its value and its description
     View(GetArgs),
@@ -634,6 +637,21 @@ mod output_contract {
             t::run_captured(&["variable", "get", "HOSTILE"], Arc::clone(&fake), t::checkout);
         result.unwrap();
         assert!(shown.contains("a^Ib^[]0;x^G"), "{shown:?}");
+    }
+
+    /// What `variable list`'s help says of a value in a pipe: a tab or line break is a space,
+    /// so the row stays one line, and any other control character is escaped.
+    #[test]
+    fn list_in_a_pipe_is_as_its_help_says() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/variables",
+            t::one_page(&serde_json::json!([{"name": "V", "data": "a\tb\nc\u{1b}"}]).to_string()),
+        );
+        let (result, piped) = t::run_captured(&["variable", "list"], Arc::new(fake), t::checkout);
+        result.unwrap();
+        assert_eq!(piped, "V\ta b c^[\n");
     }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
