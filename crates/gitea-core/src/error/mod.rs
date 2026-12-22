@@ -50,7 +50,16 @@ impl Error {
         let hint = ctx.hint.or_else(|| self.ctx.hint.take());
         let instance = ctx.instance.or_else(|| self.ctx.instance.take());
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, ..ctx });
+        let unsent = ctx.unsent || self.ctx.unsent;
+        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, unsent, ..ctx });
+        self
+    }
+
+    /// Mark that the request never left: its connection did not open. What decides whether a
+    /// write that failed may have been done ([`RequestCtx::unsent`]).
+    #[must_use]
+    pub fn unsent(mut self) -> Self {
+        self.ctx.unsent = true;
         self
     }
 
@@ -345,6 +354,9 @@ pub struct RequestCtx {
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `gea api` command for it.
     pub route: Route,
+    /// The request never left: its connection did not open ([`Error::unsent`]). A failure
+    /// without it may have come after the request reached the server.
+    pub unsent: bool,
 }
 
 /// The root a request is sent under.

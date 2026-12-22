@@ -1316,12 +1316,14 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str, has_identity: 
 
     if e.is_connect() || e.is_request() {
         let (h, port) = split_port(host);
-        return Error::new(ErrorKind::Connect {
+        let failed = Error::new(ErrorKind::Connect {
             host: h,
             port,
             cause: chain,
             scheme: scheme.to_owned(),
         });
+        // Only a connection that did not open is known to have carried nothing.
+        return if e.is_connect() { failed.unsent() } else { failed };
     }
 
     Error::new(ErrorKind::Connect {

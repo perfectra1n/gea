@@ -1682,6 +1682,7 @@ impl Client {
             withheld_body: None,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
+            unsent: false,
         }
     }
 

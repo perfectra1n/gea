@@ -3578,6 +3578,7 @@ mod tests {
             hint: None,
             withheld_body: None,
             route: crate::error::Route::Api,
+            unsent: false,
         }
     }
 

@@ -241,13 +241,13 @@ fn may_have_been_sent(e: &Error) -> bool {
     use gitea_core::error::Phase;
     match e.kind() {
         ErrorKind::Timeout { phase, .. } => *phase != Phase::Connect,
+        // A connection lost once the request had gone out, not one that never opened.
+        ErrorKind::Connect { .. } => !e.ctx.unsent,
         ErrorKind::ServerError { .. }
         | ErrorKind::UnexpectedStatus { .. }
         | ErrorKind::RedirectedWrite { .. }
         | ErrorKind::Decode { .. }
         | ErrorKind::Io(_) => true,
-        // `basic_json`'s own: the answer came and did not decode.
-        ErrorKind::Usage(message) => message.contains("did not decode"),
         _ => false,
     }
 }
@@ -271,8 +271,14 @@ async fn basic_json<T: serde::de::DeserializeOwned>(
     let resp = client.raw(req.clone()).await?;
     // `is_success` is the API's own 2xx: a redirect target's, or a redirected write's, is not.
     if resp.is_success() {
+        // Not quoted: the reply to a token request holds the token.
         return serde_json::from_slice(&resp.body).map_err(|e| {
-            support::usage(format!("the server's reply to {what} did not decode: {e}"))
+            Error::new(ErrorKind::Decode {
+                pointer: "/".to_owned(),
+                expected: format!("the server's reply to {what}: {e}"),
+                body_excerpt: "(not shown: it can hold a credential)".to_owned(),
+            })
+            .with_ctx(client.request_ctx(&req))
         });
     }
     // The classifier reads Gitea's refusals of the password (a security key enrolled, codes
@@ -555,6 +561,47 @@ mod tests {
                 assert!(said.contains("https://forge.test/user/settings/applications"), "{said}");
             }
         }
+    }
+
+    /// Bug this prevents: a connection that broke after the request went out (a reset while
+    /// waiting for the answer) taken for one that never opened, so a token that may have been
+    /// made went unnamed; and an answer that did not decode told apart by its message's words.
+    #[tokio::test]
+    async fn a_connection_lost_after_sending_may_have_made_the_token() {
+        use gitea_core::http::transport::{HttpRequest, Response, Transport};
+        struct Lost(bool);
+        impl Transport for Lost {
+            fn execute(&self, _: HttpRequest) -> futures::future::BoxFuture<'_, Result<Response>> {
+                let unsent = self.0;
+                Box::pin(async move {
+                    let e = Error::new(ErrorKind::Connect {
+                        host: "forge.test".into(),
+                        port: 443,
+                        cause: "connection reset".into(),
+                        scheme: "https".into(),
+                    });
+                    Err(if unsent { e.unsent() } else { e })
+                })
+            }
+        }
+        for (unsent, named) in [(false, true), (true, false)] {
+            let c =
+                Client::builder("https://forge.test", Credentials::new(Auth::basic("ada", "pw")))
+                    .transport(Arc::new(Lost(unsent)))
+                    .retry(RetryPolicy::none())
+                    .build()
+                    .unwrap();
+            let e = mint(&c, "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+            let said = format!("{e}\n{}", e.ctx.hint.clone().unwrap_or_default());
+            assert_eq!(said.contains("a token named n may have been made"), named, "{said}");
+        }
+        let t = Arc::new(FakeTransport::new().on(
+            gitea_core::http::Method::POST,
+            PATH,
+            Canned::json(201, r#"{"id":3,"name":"n","sha1":"#),
+        ));
+        let e = mint(&client(t, None), "ada", &"n".parse().unwrap(), &[]).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Decode { .. }), "{:?}", e.kind());
     }
 
     #[tokio::test]
