@@ -501,7 +501,8 @@ fn classify(
     method: &Method,
     client: &WebClient,
 ) -> Result<Option<String>> {
-    if resp.status.is_success() {
+    // Not Modified is no redirect: the page is as the client already has it.
+    if resp.status.is_success() || resp.status.as_u16() == 304 {
         return Ok(None);
     }
     // gea follows no redirect on a web route. After a write, a `302` or `303` back onto the
@@ -509,7 +510,7 @@ fn classify(
     // pointed said and not followed, since following it would send the session there. Any other
     // redirect is no success: Gitea redirects a renamed repository to its new name, and an
     // account that must change its password to that page.
-    if resp.status.is_redirection() {
+    if matches!(resp.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
         let location = resp.location().unwrap_or_default();
         let shown = gitea_core::http::redact::url(location);
         let write = !gitea_core::dry_run::is_read(method);
@@ -773,6 +774,9 @@ mod tests {
         let (get, post) = (Method::GET, Method::POST);
         let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, &client);
         assert_eq!(ok(200, None, &get).unwrap(), None);
+        // Not Modified is no redirect: the page is as the client has it.
+        assert_eq!(ok(304, None, &get).unwrap(), None);
+        assert_eq!(ok(304, None, &post).unwrap(), None);
         for (status, location) in
             [(303, "/gitea/o/r/projects/3"), (302, "https://h.example/gitea/o/r")]
         {
