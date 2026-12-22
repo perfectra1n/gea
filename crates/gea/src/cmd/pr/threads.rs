@@ -418,9 +418,9 @@ impl CommentRef {
         if written_as_url(raw) {
             let (pr_url, fragment) = raw.split_once('#').unwrap_or((raw, ""));
             let id = fragment.strip_prefix("issuecomment-").and_then(|n| n.parse().ok());
-            let Ok(pr) = pr_url.parse::<PrSelector>();
-            return match (id, pr.named()) {
-                (Some(id), PrRef::Url { .. }) => Ok(Self { id, pr_url: Some(pr) }),
+            let pr = pr_url.parse::<PrSelector>().ok();
+            return match (id, pr.as_ref().map(PrSelector::named)) {
+                (Some(id), Some(PrRef::Url { .. })) => Ok(Self { id, pr_url: pr }),
                 _ => Err(support::usage(format!(
                     "{:?} is not a review comment URL; expected one ending in \
                      /pulls/<n>#issuecomment-<id>",
@@ -468,10 +468,7 @@ pub(crate) fn targets(
     globals: &GlobalOpts,
 ) -> Result<Named> {
     let mut refs = flagged.iter().map(|c| CommentRef::parse(c)).collect::<Result<Vec<_>>>()?;
-    let mut selector = positional.map(|raw| {
-        let Ok(selector) = raw.parse::<PrSelector>();
-        selector
-    });
+    let mut selector = positional.map(str::parse::<PrSelector>).transpose().map_err(Error::from)?;
     if let Some(raw) = positional.filter(|p| written_as_url(p) && p.contains("#issuecomment-")) {
         let named = CommentRef::parse(raw)?;
         selector.clone_from(&named.pr_url);

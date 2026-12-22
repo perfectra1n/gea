@@ -1,6 +1,5 @@
 //! How a pull request is named on the command line.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
 
@@ -11,7 +10,8 @@ use gitea_core::types::{InstanceUrl, written_as_url};
 /// A pull request as the user named it: a number, a URL, or a branch.
 ///
 /// Every `gea pr` positional takes one, and `gea ci` takes one inside its own target. Parsing
-/// never fails: a value that is neither a number nor a pull request URL is a branch name, and
+/// fails only for a value written as a number that is none: a value that is neither a number nor
+/// a pull request URL is a branch name, and
 /// whether that branch has a pull request is the server's question. The text is kept as typed,
 /// because the commands that echo a selector back (a hint, a "these disagree" refusal) must echo
 /// what the user wrote, except for a URL's credentials, which are masked before it is kept.
@@ -53,9 +53,11 @@ impl PrSelector {
 }
 
 impl FromStr for PrSelector {
-    type Err = Infallible;
+    type Err = super::Refusal;
 
-    /// A URL first, then a number (`#` allowed), and anything else is a branch.
+    /// A URL first, then a number (`#` allowed), and anything else is a branch, except a value
+    /// that is written as a number and is not one (`0`, `-3`, `+3`, too large): that is refused
+    /// with the number's own reason, rather than looked up as a branch nobody meant.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // A value with a scheme or a leading `//` is a URL, never a branch (git refuses `:` and
         // `//` in a branch name), so its credentials are masked wherever it is kept.
@@ -64,11 +66,21 @@ impl FromStr for PrSelector {
             PrRef::Url(url)
         } else if let Ok(index) = s.parse::<IssueIndex>() {
             PrRef::Number(index)
+        } else if written_as_number(s) {
+            let e = s.parse::<IssueIndex>().err().map(|e| e.to_string()).unwrap_or_default();
+            return Err(super::Refusal::new(format!("{e}; a pull request is numbered from 1")));
         } else {
             PrRef::Branch(typed.clone())
         };
         Ok(Self { typed, named })
     }
+}
+
+/// All ASCII digits after an optional single `#` or sign: a number, whether or not a usable one.
+fn written_as_number(s: &str) -> bool {
+    let t = s.trim();
+    let digits = t.strip_prefix(['#', '+', '-']).unwrap_or(t);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl fmt::Display for PrSelector {
@@ -84,9 +96,22 @@ mod tests {
     use gitea_core::types::RepoSlug;
 
     fn named(s: &str) -> PrRef {
-        let Ok(sel) = s.parse::<PrSelector>();
+        let sel = s.parse::<PrSelector>().expect("a selector");
         assert_eq!(sel.as_str(), s, "the selector keeps its text as typed");
         sel.named
+    }
+
+    /// Bug this prevents: `pr view 0`, `-3` or a number too large looked up as a branch of that
+    /// name, which no one meant, rather than refused as the number it was written as.
+    #[test]
+    fn a_number_that_is_none_is_refused_not_taken_for_a_branch() {
+        for s in ["0", "#0", "-3", "+3", "99999999999999999999", "#99999999999999999999"] {
+            assert!(s.parse::<PrSelector>().is_err(), "{s:?} was accepted");
+        }
+        let e = "0".parse::<PrSelector>().unwrap_err().to_string();
+        assert!(e.contains("numbered from 1"), "{e}");
+        assert_eq!(named("##3"), PrRef::Branch("##3".to_owned()));
+        assert_eq!(named("fix-3"), PrRef::Branch("fix-3".to_owned()));
     }
 
     #[test]

@@ -103,8 +103,7 @@ impl FromStr for Target {
         if (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
             || PrSelector::parse_url(s).is_some()
         {
-            let Ok(selector) = s.parse::<PrSelector>();
-            return Ok(Target::Pr(selector));
+            return s.parse::<PrSelector>().map(Target::Pr);
         }
         if AbbrevSha::looks_like(s)
             && let Ok(sha) = s.parse::<AbbrevSha>()
@@ -447,10 +446,7 @@ mod tests {
 
     #[test]
     fn every_target_form_is_classified() {
-        let pr = |s: &str| {
-            let Ok(sel) = s.parse::<PrSelector>();
-            Target::Pr(sel)
-        };
+        let pr = |s: &str| Target::Pr(s.parse::<PrSelector>().expect("a selector"));
         let cases: &[(&str, Target)] = &[
             ("42", pr("42")),
             ("#42", pr("#42")),
