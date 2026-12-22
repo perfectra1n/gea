@@ -30,9 +30,10 @@
 //!   host and port of its base, and a path at or under the base's at a `/` boundary, so on a
 //!   subpath install (`example.org/gitea`) another application on the same host
 //!   (`example.org/other-app`) is off it. An `https` upgrade of an `http` instance stays on it
-//!   only when nothing but the scheme changed: the same host, and the same port once each
-//!   scheme's default is filled in (`http://h:3000` to `https://h:3000`). `http://h` to
-//!   `https://h` moves from port 80 to 443, which may be another service, and leaves it. A
+//!   only when nothing but the scheme changed: the same host, and either both ports the
+//!   schemes' defaults (`http://h` to `https://h`) or the same port written out
+//!   (`http://h:3000` to `https://h:3000`). `http://h:3000` to `https://h` is another origin,
+//!   perhaps another instance, and leaves it. A
 //!   transport built without an [`InstanceScope`] takes the origin each request starts on as
 //!   its instance. Stripped, for the rest of the chain once off it: every header but the
 //!   content-negotiation and transport ones in `PORTABLE_HEADERS` — so the token,
@@ -445,13 +446,13 @@ impl InstanceScope {
         if self.base().scheme() != "http" || url.scheme() != "https" {
             return false;
         }
-        let port = url.port_or_known_default();
-        if port != self.base().port_or_known_default() {
+        if !same_port_upgraded(self.base(), url) {
             return false;
         }
+        // Read as `http` on the base's own port, so the host and path are judged as for it.
         let mut plain = url.clone();
         plain.set_scheme("http").is_ok()
-            && plain.set_port(port).is_ok()
+            && plain.set_port(self.base().port()).is_ok()
             && super::confine::is_within(&plain, self.base())
     }
 }
@@ -1100,7 +1101,7 @@ fn same_request(
     // `https://h` is not the instance moving to https.
     as_itself
         && current.host_str() == next.host_str()
-        && current.port_or_known_default() == next.port_or_known_default()
+        && same_port_upgraded(current, next)
         && current.query() == next.query()
         && if origin_of(current) == origin_of(next) {
             let bare = |url: &reqwest::Url| url.path().strip_suffix('/').map(str::to_owned);
@@ -1109,6 +1110,15 @@ fn same_request(
         } else {
             current.path() == next.path()
         }
+}
+
+/// Whether `to` is on the same port as `from` for a move between schemes: both the schemes'
+/// defaults (`http://h` and `https://h`, 80 and 443), or the same port written out
+/// (`http://h:3000` and `https://h:3000`). A port written out against a default
+/// (`http://h:3000` and `https://h`) is another origin, perhaps another instance. Within one
+/// scheme it is plainly the same port. (`Url::port` is `None` for a scheme's default.)
+fn same_port_upgraded(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    from.port() == to.port()
 }
 
 /// The repository's name in `next`, when it is `current` with another one: what Gitea answers
@@ -1979,20 +1989,23 @@ mod tests {
         assert!(!may_follow(&u("https://git.example.org/a"), &u("https://cdn.example.net/x")));
     }
 
-    /// Bug this prevents: an instance on `http://h:3000` that upgrades to `https://h:3000` losing
-    /// the credential on the way, so every request after the upgrade failed as anonymous. An
-    /// upgrade stays on the instance when only the scheme changed: the same host, and the same
-    /// port once each scheme's default is filled in. `http://h` to `https://h` moves from 80 to
-    /// 443, another service as far as gea can tell, and is off it.
+    /// Bug this prevents: an instance on `http://h:3000` that upgrades to `https://h:3000`, or on
+    /// `http://h` that upgrades to `https://h`, losing the credential on the way, so every request
+    /// after the upgrade failed as anonymous (and a signed one was refused). An upgrade stays on
+    /// the instance when only the scheme changed: the same host, and either both ports the
+    /// schemes' defaults or the same port written out. `http://h:3000` to `https://h` is another
+    /// origin, perhaps another instance, and is off it.
     #[test]
     fn an_https_upgrade_on_the_same_host_and_port_stays_on_the_instance() {
         let u = |s: &str| reqwest::Url::parse(s).expect("a url");
         let on = |base: &str, url: &str| InstanceScope::new(u(base)).holds(&u(url));
         assert!(on("http://h:3000", "https://h:3000/x"));
         assert!(on("http://h:3000/gitea", "https://h:3000/gitea/x"));
-        assert!(on("http://h:443", "https://h/x"));
-        assert!(on("http://h", "https://h:80/x"));
-        assert!(!on("http://h", "https://h/x"), "80 to 443 is a port change");
+        assert!(on("http://h", "https://h/x"), "80 to 443, both the defaults");
+        assert!(on("http://h/gitea", "https://h/gitea/x"));
+        assert!(!on("http://h/gitea", "https://h/other-app/x"));
+        assert!(!on("http://h:443", "https://h/x"), "a port written out is not the default");
+        assert!(!on("http://h", "https://h:80/x"));
         assert!(!on("http://h:3000", "https://h/x"));
         assert!(!on("http://h:3000/gitea", "https://h:3000/other-app"));
         assert!(!on("http://h:3000", "https://other:3000/x"));
@@ -2000,6 +2013,8 @@ mod tests {
         let origin = InstanceScope::of_origin(&u("http://h:3000/api/v1/user?sudo=bob"));
         assert!(origin.holds(&u("https://h:3000/elsewhere")));
         assert!(!origin.holds(&u("https://h/elsewhere")));
+        let origin = InstanceScope::of_origin(&u("http://h/api/v1/user"));
+        assert!(origin.holds(&u("https://h/elsewhere")));
     }
 
     /// Bug this prevents: `--insecure-skip-tls-verify` following a redirect to another host with
@@ -2460,8 +2475,9 @@ mod tests {
         let (get, head, post, put) = (Method::GET, Method::HEAD, Method::POST, Method::PUT);
         for (method, status, from, to, same) in [
             (&get, 301, "http://h:3000/api/v1/a?x=1", "https://h:3000/api/v1/a?x=1", true),
-            // The default ports are two: gea reaches `https://h` as another origin anyway.
-            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/a?x=1", false),
+            // Both the schemes' default ports: the canonical upgrade.
+            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/a?x=1", true),
+            (&post, 308, "http://h/api/v1/a", "https://h/api/v1/a", true),
             (&head, 302, "https://h/api/v1/a", "https://h/api/v1/a/", true),
             (&get, 301, "https://h/api/v1/a/", "https://h/api/v1/a", true),
             (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/b?x=1", false),

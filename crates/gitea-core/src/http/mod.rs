@@ -1315,8 +1315,8 @@ impl Client {
     /// Warn, once per client, when a request that carried a credential to `sent`, an `http://`
     /// URL, was answered from `https://` on the same host. The credential crossed plain http
     /// before the redirect. And when the upgrade left the instance, as the transport judges it
-    /// ([`InstanceScope`]: another port once each scheme's default is filled in, such as 80 to
-    /// 443, or a path outside the base), the redirected request went without the credential and
+    /// ([`InstanceScope`]: another port, such as `:3000` to the default 443, or a path outside
+    /// the base), the redirected request went without the credential and
     /// was answered as if none had been sent; within it, it kept the credential. Saving the
     /// instance as `https://` sends every request there directly.
     fn note_upgrade(&self, sent: &str, resp: &Response) {
@@ -3267,7 +3267,7 @@ mod tests {
     /// Bug this prevents: an instance saved as `http://` that redirects to `https://` costing a
     /// request its credential without a word. The token went over plain http before the
     /// redirect, and the redirected request went without it when the upgrade left the instance:
-    /// a port change (80 to 443) or a path outside its base. The warning says which, once per
+    /// a port change (`:3000` to the default) or a path outside its base. The warning says which, once per
     /// client, with the fix, and never for an anonymous request.
     #[tokio::test]
     async fn an_authenticated_request_upgraded_to_https_warns_once() {
@@ -3301,7 +3301,8 @@ mod tests {
             "{}",
             seen[0]
         );
-        assert!(seen[0].contains("went without it"), "{}", seen[0]);
+        // Both default ports: the instance moved to https, and the credential went along.
+        assert!(!seen[0].contains("went without it"), "{}", seen[0]);
         assert!(
             seen[0].lines().any(|l| l.trim() == "gea auth login --host https://git.example.org"),
             "{}",
