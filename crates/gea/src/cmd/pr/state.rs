@@ -577,7 +577,22 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
                 if lineage.is_empty() {
                     is_fork = read.fork || read.parent.is_some();
                 }
-                next = read.parent.and_then(|p| p.full_name.parse::<RepoSlug>().ok());
+                next = match read.parent {
+                    Some(parent) => match parent.full_name.parse::<RepoSlug>() {
+                        Ok(parent) => Some(parent),
+                        // A parent that cannot be named cannot be read: kept, as one unread.
+                        Err(_) => {
+                            let what = format!("the parent of {repo} could not be named");
+                            let e = usage(format!(
+                                "its parent {} is not owner/name",
+                                crate::output::table::defang_quoted(&parent.full_name)
+                            ));
+                            out.unread_parent.get_or_insert((what, e));
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 lineage.push((repo, read.forks_count));
             }
             // A parent this token cannot see: nothing of it, or above it, can be read.
@@ -1593,6 +1608,16 @@ mod tests {
         assert_eq!(why, None);
         assert!(elsewhere.note.is_some_and(|n| n.contains("the 40 forks of o/r")));
         assert_eq!(elsewhere.debug_note, None);
+    }
+
+    /// A parent whose name cannot be read as owner/name cannot be looked into: the branch is
+    /// kept, as for a parent that could not be read, not deleted as for one with no parent.
+    #[test]
+    fn a_parent_that_cannot_be_named_keeps_the_branch() {
+        let fork =
+            r#"{"full_name":"o/r","fork":true,"forks_count":0,"parent":{"full_name":"no-slash"}}"#;
+        let why = kept_b9(closable_fake(Some("abc"), None, fork)).expect("kept");
+        assert!(why.contains("could not be named"), "{why}");
     }
 
     /// Bug this prevents: a branch kept for ever because the token cannot read the parent of the
