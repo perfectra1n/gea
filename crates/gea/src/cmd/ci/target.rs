@@ -486,6 +486,10 @@ mod tests {
         let branch = "alice:deps@v2/bump";
         let e = resolve_branch(&api, &slug, branch, Some(branch.to_owned())).await.unwrap_err();
         assert!(shown(&e).contains(branch), "{}", shown(&e));
+        // A URL in punctuation is a URL still.
+        let branch = "<https://ada:s3cret@forge.test/o/r>";
+        let e = resolve_branch(&api, &slug, branch, Some(branch.to_owned())).await.unwrap_err();
+        assert!(!shown(&e).contains("s3cret"), "{}", shown(&e));
     }
 
     /// Bug this prevents: an address with a second `@` further on

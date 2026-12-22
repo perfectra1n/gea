@@ -583,6 +583,11 @@ mod tests {
                 gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
             assert!(!shown.contains("s3cret"), "{shown}");
             // A name that cannot be told from a branch is shown as typed.
+            let e =
+                super::no_pull_request_for(&slug, "(https://ada:s3cret@forge.test/o/r)", capped);
+            let shown =
+                gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+            assert!(!shown.contains("s3cret"), "{shown}");
             let e = super::no_pull_request_for(&slug, "alice:deps@v2/bump", capped);
             let shown =
                 gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);

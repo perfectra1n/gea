@@ -256,11 +256,15 @@ fn masked_chunk(chunk: &str) -> String {
 /// typed, so a branch display masking would hide (`alice:deps@v2/bump`) can be pasted back.
 pub fn echoed(raw: &str) -> String {
     by_word(raw, |word| {
-        if written_as_url(word) || carries_credentials(word) {
-            masked_word(word)
-        } else {
-            word.to_owned()
+        // A URL anywhere in the word, punctuation around it or `x=` before it.
+        if word.contains("://") {
+            return redact::urls_in_text(word).into_owned();
         }
+        // The credentials test reads the word without the punctuation wrapping it.
+        let wrapping = |c: char| WRAPPING.contains(&c);
+        let start = credentials_start(word);
+        let core = word[start..].trim_end_matches(wrapping);
+        if carries_credentials(core) { masked_word(word) } else { word.to_owned() }
     })
 }
 
@@ -549,6 +553,15 @@ mod tests {
             assert!(!shown.contains("s3cret") && shown.starts_with("Deploy "), "{shown}");
         }
         assert_eq!(echoed("Publish: @acme/widgets"), "Publish: @acme/widgets");
+        // A URL wrapped in punctuation, or behind `x=`, is masked when echoed too.
+        for wrapped in [
+            "<https://ada:s3cret@forge.test/o/r>",
+            "(https://ada:s3cret@forge.test/o/r)",
+            "x=https://ada:s3cret@forge.test/o/r",
+            "(ada:s3cret@forge.test/o/r)",
+        ] {
+            assert!(!echoed(wrapped).contains("s3cret"), "{wrapped}: {}", echoed(wrapped));
+        }
         assert_eq!(masked("CI: deploy@eu/prod"), "CI: deploy@eu/prod");
         // A URL is left to the URL masking, which keeps its scheme (and reads an `@` anywhere
         // in it as possibly ending a userinfo, so it hides what is before one, by design);
