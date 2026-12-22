@@ -330,11 +330,13 @@ fn credential_start(before: &str) -> Option<usize> {
         return (!after.is_empty() && !after.contains('/')).then_some(start + 2);
     }
     rest.find(':')?;
-    // Within a word, the address before this one ends at its path's last `/`, when a
-    // `user:password` follows it; with none after the last `/`, the `/` is the password's
-    // (`ada:s3/cr3t`), and the word is read whole.
+    // Within a word, the address before this one ends at its path's last `/`, when what is
+    // before the `/` is an address (a host, dotted or with a port) and a `user:password`
+    // follows it. Otherwise the `/` is the password's (`ada:s3/cr:3t`), and the word is read
+    // whole.
     if let Some(slash) = before[start..].rfind('/')
         && before[start + slash + 1..].contains(':')
+        && names_a_host(&before[start..start + slash])
     {
         start += slash + 1;
     }
@@ -351,6 +353,20 @@ fn credential_start(before: &str) -> Option<usize> {
     // `scheme://`: a URL's, which the first pass masked already, not a user and a password.
     let a_scheme = password.starts_with("//");
     (!password.is_empty() && !scheme_like && !a_scheme).then_some(start + from)
+}
+
+/// Whether `prefix`, what is before a `/` within a word, starts with an address's host: after
+/// any `user:password@`, a dotted name or a name with a numeric port, as [`host_with_path`]
+/// takes one.
+fn names_a_host(prefix: &str) -> bool {
+    let first = prefix.split('/').next().unwrap_or_default();
+    let host = first.rsplit_once('@').map_or(first, |(_, h)| h);
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    let named = !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    named
+        && (port.is_empty() && name.contains('.')
+            || !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What a user name in front of a password never holds, so the user starts after it.
@@ -1505,6 +1521,10 @@ mod tests {
             // A password holding a `/`, with no address before it in the word.
             ("push ada:s3/cr3t@forge.test/o/r", "push <redacted>@forge.test/o/r"),
             ("ada:a/b/c@forge.test:o/r.git", "<redacted>@forge.test:o/r.git"),
+            // A `:` after the `/` too: what is before the `/` is no address, so still one word.
+            ("push ada:s3/cr:3t@forge.test/o/r", "push <redacted>@forge.test/o/r"),
+            // After an address, a credential starts after its path.
+            ("h.test/x/u:p@forge.test/o/r", "h.test/x/<redacted>@forge.test/o/r"),
             // A password holding a quote and a `:` is masked whole.
             ("ada:p\"a:ss@forge.test/x", "<redacted>@forge.test/x"),
             // A password with an `@` in it: the userinfo runs to the last `@` before the host.
