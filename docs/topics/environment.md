@@ -106,13 +106,17 @@ instance the environment names, when it names one, and is never sent to another:
   instance, and the token goes nowhere else: a job on a runner whose hosts.toml saves a
   different instance cannot hand that instance its token. The one exception is your own
   token: with GEA_TOKEN (not GITEA_TOKEN, which a CI platform may set for you), an
-  instance you type with --host gets it, since you paired the two yourself.
+  instance you type on the command line, with --host or in -R host/owner/name, gets it,
+  since you paired the two yourself.
 - When the environment names no instance, the token is for whichever one the command uses.
 
 A token held back is never dropped silently: gea warns, naming the variable, the instance
 it is for and the variable that named it, and how to pair it with the host you meant. The
 host itself then gets its own saved credential, or none; an unsaved --host is reported as
-not configured.
+not configured. An instance known only from the environment (a job's GITEA_SERVER_URL)
+has no login: `gea auth token` prints its environment token, `gea auth status` reports it
+beside the saved instances, and `gea auth export --web` says there is no session filed
+for it.
 
 The git credential helper `gea auth setup-git` installs is stricter, since git runs it for
 any host it is configured for: it answers with an environment token only for the instance

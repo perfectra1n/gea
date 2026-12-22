@@ -60,7 +60,7 @@ fn run_with(
         return Ok(());
     }
     let Ok(mut setup) = Setup::load() else { return Ok(()) };
-    let mut say = |line: String| crate::cmd::support::warn(&line);
+    let mut say = |line: String, _: Remedy| crate::cmd::support::warn(&line);
     let Some((login, Some(token))) = lookup(globals, &mut setup, &request, Mode::Answer, &mut say)
     else {
         return Ok(());
@@ -122,6 +122,32 @@ fn read_request(input: &mut dyn BufRead) -> Result<Request> {
     Ok(out)
 }
 
+/// What would make [`lookup`] answer, for a reason it gives: what `auth setup-git` suggests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Remedy {
+    /// An environment token was held back from this instance: name it for the token
+    /// (`GEA_HOST`).
+    NameTheInstance,
+    /// No token to give: log in to the instance.
+    LogIn,
+    /// The reason carries its own way out, or there is none to suggest.
+    None,
+}
+
+impl Remedy {
+    /// A held-back environment token's warning asks for [`Remedy::NameTheInstance`]; anything else
+    /// for nothing in particular.
+    fn of(kind: &ErrorKind) -> Self {
+        match kind {
+            ErrorKind::Warning {
+                fix: gitea_core::error::WarningFix::NameTheInstance { .. },
+                ..
+            } => Self::NameTheInstance,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Whether [`lookup`] is answering git, or only saying whether it would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -148,7 +174,7 @@ pub(crate) fn would_answer(
     protocol: &str,
     host: &str,
     path: &str,
-) -> (bool, Vec<String>) {
+) -> (bool, Vec<(String, Remedy)>) {
     // This crate's tests run commands against a seam with no credential store behind it.
     #[cfg(test)]
     if crate::runtime::testing::active() {
@@ -160,13 +186,17 @@ pub(crate) fn would_answer(
         ("path".to_owned(), path.to_owned()),
     ];
     let mut said = Vec::new();
-    let found = lookup(globals, setup, &request, Mode::Dry, &mut |line| said.push(line));
+    let found =
+        lookup(globals, setup, &request, Mode::Dry, &mut |line, remedy| said.push((line, remedy)));
     let answers = match found {
         // Kept in a store out of reach for now: the helper may well reach it.
         Some((_, None)) => true,
         Some((_, Some(credential))) if credential.secret().is_some() => true,
         Some((login, Some(_))) => {
-            said.push(format!("{login} signs requests with an SSH key, and has no token for git"));
+            said.push((
+                format!("{login} signs requests with an SSH key, and has no token for git"),
+                Remedy::None,
+            ));
             false
         }
         None => false,
@@ -204,7 +234,7 @@ fn lookup(
     setup: &mut Setup,
     request: &Request,
     mode: Mode,
-    say: &mut dyn FnMut(String),
+    say: &mut dyn FnMut(String, Remedy),
 ) -> Option<(String, Option<common::Credential>)> {
     let host = request.get("host")?;
     let path = request.get("path").unwrap_or("");
@@ -215,7 +245,7 @@ fn lookup(
     if let Some((_, named)) = env_instance(env) {
         let _ = setup.hosts.adopt_env_host(Some(&named), env);
         for kind in setup.hosts.take_warnings() {
-            say(one_line(&kind));
+            say(one_line(&kind), Remedy::of(&kind));
         }
     }
 
@@ -225,7 +255,7 @@ fn lookup(
     let key = match setup.hosts.match_prefix(host, path) {
         Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
         Err(e) => {
-            say(one_line(e.kind()));
+            say(one_line(e.kind()), Remedy::None);
             return None;
         }
     };
@@ -240,26 +270,35 @@ fn lookup(
 
     let login = match setup.hosts.resolve_login(&key, globals.login.as_deref()) {
         Ok(login) => login,
-        // An instance with no saved login, that the environment names: the environment's token
-        // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved, or a choice
-        // between saved logins, is not answered with a token that belongs to no login.
         // Several logins, none of them active: the choice is the user's, and nothing is answered.
         Err(_)
             if globals.login.is_none()
                 && setup.hosts.get(&key).is_some_and(|e| e.logins.len() > 1) =>
         {
             if mode == Mode::Dry {
-                say(format!(
-                    "{key} has several logins and none is active: {}",
-                    gitea_core::error::render::command("auth switch", Some(key.as_str()), None)
-                ));
+                say(
+                    format!(
+                        "{key} has several logins and none is active: {}",
+                        gitea_core::error::render::command("auth switch", Some(key.as_str()), None)
+                    ),
+                    Remedy::None,
+                );
             }
             return None;
         }
+        // An instance with no saved login, that the environment names: the environment's token
+        // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved is not
+        // answered with a token that belongs to no login.
         Err(_) if globals.login.is_none() => {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
+            if !answers && why.is_empty() && mode == Mode::Dry {
+                say(
+                    format!("{key} has no login, and no environment token is for it"),
+                    Remedy::LogIn,
+                );
+            }
             for kind in why {
-                say(one_line(&kind));
+                say(one_line(&kind), Remedy::of(&kind));
             }
             if !answers {
                 return None;
@@ -269,7 +308,7 @@ fn lookup(
         }
         Err(e) => {
             if mode == Mode::Dry {
-                say(gitea_core::error::render::headline(e.kind()));
+                say(gitea_core::error::render::headline(e.kind()), Remedy::None);
             }
             return None;
         }
@@ -285,21 +324,24 @@ fn lookup(
         if matches!(kind, ErrorKind::KeyringUnavailable { .. }) {
             out_of_reach = true;
         } else {
-            say(one_line(&kind));
+            say(one_line(&kind), Remedy::of(&kind));
         }
     }
     let token = match token {
         Ok(Some(token)) => token,
         Ok(None) | Err(_) if mode == Mode::Dry && out_of_reach => return Some((login, None)),
         Ok(None) if mode == Mode::Dry => {
-            say(format!("{login} has no token stored for {key}"));
+            say(format!("{login} has no token stored for {key}"), Remedy::LogIn);
             return None;
         }
         Err(e) if mode == Mode::Dry => {
-            say(format!(
-                "{login}'s token could not be read: {}",
-                gitea_core::error::render::headline(e.kind())
-            ));
+            say(
+                format!(
+                    "{login}'s token could not be read: {}",
+                    gitea_core::error::render::headline(e.kind())
+                ),
+                Remedy::LogIn,
+            );
             return None;
         }
         _ => return None,
@@ -332,7 +374,7 @@ fn lookup(
                     }
                 });
                 for kind in warnings.into_iter().map(ErrorKind::from).chain(insecure) {
-                    say(one_line(&kind));
+                    say(one_line(&kind), Remedy::None);
                 }
                 conn
             });

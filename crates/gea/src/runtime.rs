@@ -378,8 +378,9 @@ impl Runtime {
             None => hosts.resolve_login(&host, None).ok(),
         };
 
-        // The host typed with `--host`, which the user's own environment token follows.
-        let typed = globals.host.is_some().then(|| host.clone());
+        // The host typed on the command line, with `--host` or in `-R host/owner/name`, which the
+        // user's own environment token follows.
+        let typed = typed_host(globals, &selection.source).then(|| host.clone());
         let mut creds = gitea_core::config::Credentials::new(env)
             .with_preference(config.credential_store(Some(host.as_str())))
             .record_store(crate::session::withholding_log().is_none())
@@ -740,6 +741,19 @@ impl Runtime {
             exit::warn(&Error::new(kind), exit::color());
         }
         Ok(())
+    }
+}
+
+/// Whether the user typed the host on the command line: with `--host`, or in `-R
+/// host/owner/name`, which selected it. Either pairs it with the user's own environment token
+/// (see `EnvStore::typed_host`).
+fn typed_host(globals: &GlobalOpts, source: &HostSource) -> bool {
+    match source {
+        HostSource::Flag => true,
+        HostSource::Repo(RepoSource::Flag) => {
+            globals.repo.as_ref().is_some_and(|r| r.host.is_some())
+        }
+        _ => globals.host.is_some(),
     }
 }
 

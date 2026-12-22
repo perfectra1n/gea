@@ -449,11 +449,15 @@ fn logout_removes_the_token_from_disk_and_says_the_environment_still_has_one() {
         after.len()
     );
 
-    // And the host is gone, so nothing can still report an account there.
+    // And the saved host is gone. The one account still reported is the environment's: the
+    // harness exports GEA_HOST and GEA_TOKEN, which logout said it cannot clear, and auth status
+    // reports an instance the environment names with a token, as every command would use it.
+    // Nothing is reported from a store.
     let status = inst.gea_env(Path::new("."), &cfg.env(), ["auth", "status"]);
     assert!(
-        !status.ok(),
-        "auth status should not report a logged-in account after logout:\n{}",
+        status.stdout.contains("Token kept in: $GEA_TOKEN")
+            && status.stdout.matches("Logged in to").count() == 1,
+        "auth status after logout should report the environment's token alone:\n{}",
         status.stdout
     );
     no_token_anywhere(&status, &inst.token, "gea auth status after logout");

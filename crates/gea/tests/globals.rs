@@ -804,6 +804,83 @@ fn the_helper_falls_back_to_a_bound_environment_token_for_an_empty_login() {
     assert_eq!(get(&[("GEA_TOKEN", "bare")]), "");
 }
 
+/// Bug this prevents: the user's own `GEA_TOKEN` held back from a host typed in `-R
+/// host/owner/name`, though it follows the same host typed with `--host`: both name the instance
+/// on the command line.
+#[test]
+fn the_users_token_follows_a_host_typed_in_repo() {
+    const TOKEN: &str = "the-users-own-token";
+    let (other, seen) = recording_host();
+    let dir = tmp();
+    saved_active_host(dir.path(), &other, "");
+    let name = other.trim_start_matches("http://");
+    let _ = cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GEA_TOKEN", TOKEN)
+        .args(["api", "repos/{owner}/{repo}", "--no-retry", "-R", &format!("{name}/o/r")])
+        .output()
+        .expect("runs");
+    assert!(seen.lock().unwrap().iter().any(|h| h.contains(TOKEN)), "{:?}", seen.lock().unwrap());
+}
+
+/// Bug this prevents: every setup-git refusal suggesting `GEA_HOST`, which helps only when an
+/// environment token was held back. Each reason gets its own remedy.
+#[test]
+fn setup_git_gives_the_remedy_for_its_reason() {
+    let dir = tmp();
+    saved_active_host(
+        dir.path(),
+        "http://127.0.0.1:9",
+        "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n",
+    );
+    let out = cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git", "--host", "http://127.0.0.1:9"])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("auth login") && !stderr.contains("GEA_HOST"), "{stderr}");
+}
+
+/// Bug this prevents: `gea auth token` and `gea auth status` saying "not logged in" to an
+/// instance known only from the environment (a job's `GITEA_SERVER_URL` and `GITEA_TOKEN`),
+/// which every other command uses with that token; and `auth export --web` failing on one
+/// without saying why.
+#[test]
+fn an_instance_known_only_from_the_environment_answers_auth_token_and_status() {
+    let dir = tmp();
+    let job = |c: &mut Command| {
+        c.env("GITEA_ACTIONS", "true")
+            .env("GITEA_SERVER_URL", "http://127.0.0.1:9")
+            .env("GITEA_TOKEN", "the-jobs-token");
+    };
+    let mut token = cmd(dir.path());
+    job(&mut token);
+    token.args(["auth", "token"]).assert().success().stdout(contains("the-jobs-token"));
+    let mut status = cmd(dir.path());
+    job(&mut status);
+    let out =
+        status.args(["auth", "status", "--json", "host,token_source"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("127.0.0.1:9") && said.contains("GITEA_TOKEN"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut export = cmd(dir.path());
+    job(&mut export);
+    export
+        .args(["auth", "export", "--web"])
+        .assert()
+        .failure()
+        .stderr(contains("known only from the environment"));
+}
+
 /// Bug this prevents: an environment token for `https://h` adopting a `--host http://h` it is not
 /// for, because the scheme was checked only against saved entries, and the candidate was not yet
 /// one.

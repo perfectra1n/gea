@@ -616,7 +616,8 @@ pub struct EnvStore<'a> {
     /// Serve only the instance the environment names: with none named, no host at all. See
     /// [`EnvStore::bound_only`].
     bound_only: bool,
-    /// The host the user typed with `--host`, if they did. See [`EnvStore::typed_host`].
+    /// The host the user typed on the command line (`--host`, or `-R host/owner/name`), if they
+    /// did. See [`EnvStore::typed_host`].
     typed_host: Option<HostKey>,
     /// Why a token was held back, and what [`EnvStore::serves`] could not decide quietly, for the
     /// caller to say: a token the environment holds is never dropped in silence.
@@ -636,10 +637,10 @@ impl<'a> EnvStore<'a> {
         Self { bound_only: true, ..Self::new(env) }
     }
 
-    /// The host the user typed with `--host`, so that their own token (`GEA_TOKEN`,
-    /// `GEA_WEB_SESSION`) follows it although a last-resort variable (`GITEA_INSTANCE_URL`,
-    /// Actions' `GITEA_SERVER_URL`) names another instance: typing `--host` with a token one
-    /// exported is a pairing the user made. Not `GITEA_TOKEN`, which a CI platform may set: it
+    /// The host the user typed on the command line (`--host`, or `-R host/owner/name`), so that
+    /// their own token (`GEA_TOKEN`, `GEA_WEB_SESSION`) follows it although a last-resort
+    /// variable (`GITEA_INSTANCE_URL`, Actions' `GITEA_SERVER_URL`) names another instance:
+    /// typing a host with a token one exported is a pairing the user made. Not `GITEA_TOKEN`, which a CI platform may set: it
     /// stays with the instance the environment names. Nor past `GEA_HOST`/`GITEA_HOST`, which pair
     /// a host with the environment's token explicitly.
     #[must_use]
@@ -842,7 +843,7 @@ pub struct Credentials<'a> {
     env_bound_only: bool,
     /// Record in `hosts.toml` which store answered. See [`Credentials::record_store`].
     record_store: bool,
-    /// The host typed with `--host`, for the environment store ([`EnvStore::typed_host`]).
+    /// The host typed on the command line, for the environment store ([`EnvStore::typed_host`]).
     typed_host: Option<HostKey>,
     warnings: Vec<ErrorKind>,
 }
@@ -909,7 +910,7 @@ impl<'a> Credentials<'a> {
         self
     }
 
-    /// The host the user typed with `--host`, if they did ([`EnvStore::typed_host`]).
+    /// The host the user typed on the command line, if they did ([`EnvStore::typed_host`]).
     #[must_use]
     pub fn typed_host(mut self, host: Option<HostKey>) -> Self {
         self.typed_host = host;

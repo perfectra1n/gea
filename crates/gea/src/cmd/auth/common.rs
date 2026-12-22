@@ -82,6 +82,14 @@ pub fn resolve_host(globals: &crate::global::GlobalOpts, setup: &mut Setup) -> R
     key
 }
 
+/// Whether `key` is an instance known only from the environment (a job's `GITEA_SERVER_URL`,
+/// adopted for its token), with no login saved for it: what it has is the environment's token.
+pub fn known_only_from_env(hosts: &Hosts, key: &HostKey) -> bool {
+    hosts
+        .get(key)
+        .is_some_and(|e| e.origin == gitea_core::config::Origin::Env && e.logins.is_empty())
+}
+
 /// The host typed with `--host`, when it is `key`: the host the user's own environment token
 /// follows (see `EnvStore::typed_host`).
 pub fn typed_host(globals: &crate::global::GlobalOpts, key: &HostKey) -> Option<HostKey> {

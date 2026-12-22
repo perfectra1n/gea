@@ -322,17 +322,34 @@ fn refuse_unless_answered(globals: &GlobalOpts, setup: &mut Setup, key: &HostKey
     if answers {
         return Ok(());
     }
+    use super::git_credential::Remedy;
     let why = said
         .iter()
-        .map(|line| line.trim_start_matches("warning: ").to_owned())
+        .map(|(line, _)| line.trim_start_matches("warning: ").to_owned())
         .collect::<Vec<_>>()
         .join("; ");
     let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
     let host = gitea_core::dry_run::shell_word(&host);
+    // The way out for each reason given: an environment token held back is paired with the host
+    // through GEA_HOST, a missing token is a login; a reason that carries its own command (or has
+    // none) adds nothing. With no reason at all, there is nothing to answer with: log in.
+    let wants = |r: Remedy| said.iter().any(|(_, remedy)| *remedy == r);
+    let mut remedies = Vec::new();
+    if wants(Remedy::LogIn) || said.is_empty() {
+        remedies.push(format!("log in to it (gea auth login --host {host})"));
+    }
+    if wants(Remedy::NameTheInstance) {
+        remedies.push(format!(
+            "name it as the instance the environment token is for (export GEA_HOST={host})"
+        ));
+    }
+    let then = if remedies.is_empty() {
+        String::new()
+    } else {
+        format!(". To configure it, {}, then run this again", remedies.join(", or "))
+    };
     Err(support::usage(format!(
-        "the git credential helper would give git no token for {key}{why}. Log in to it \
-         (gea auth login --host {host}), or name it as the instance an environment token is for, \
-         then run this again: export GEA_HOST={host}"
+        "the git credential helper would give git no token for {key}{why}{then}"
     )))
 }
 
