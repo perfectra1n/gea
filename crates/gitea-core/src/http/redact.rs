@@ -342,14 +342,31 @@ fn credential_start(before: &str) -> Option<usize> {
     (!user.is_empty() && !password.is_empty() && !scheme_like).then_some(start)
 }
 
-/// Mail headers that name an address, written `To:bob@example.com`.
-const HEADERS: &[&str] = &["to", "from", "cc", "bcc", "sender", "author", "committer"];
+/// The commit trailers and mail headers that name an address, written without their space
+/// (`Signed-off-by:alice@example.com`, `To:bob@example.com`).
+const HEADERS: &[&str] = &[
+    "signed-off-by",
+    "co-authored-by",
+    "reviewed-by",
+    "acked-by",
+    "tested-by",
+    "reported-by",
+    "suggested-by",
+    "helped-by",
+    "cc",
+    "reply-to",
+    "to",
+    "from",
+    "bcc",
+    "sender",
+    "author",
+    "committer",
+];
 
-/// Whether `user`, what stands before the `:` of a `user:password@`, reads as a commit trailer
-/// or mail header naming an address (`Signed-off-by`, `Co-authored-by`, `Reply-To`, `To`,
-/// `From`): every trailer has a `-`, which a user name in front of a password seldom has.
+/// Whether `user`, what stands before the `:` of a `user:password@`, is one of [`HEADERS`], in
+/// any case. Only those: a hyphenated user (`deploy-bot`) is a user like any other.
 fn is_header_word(user: &str) -> bool {
-    user.contains('-') || HEADERS.iter().any(|h| h.eq_ignore_ascii_case(user))
+    HEADERS.iter().any(|h| h.eq_ignore_ascii_case(user))
 }
 
 /// Digest algorithms, which an image reference writes after an `@` (`nginx:1.25@sha256:…`):
@@ -1325,6 +1342,9 @@ mod tests {
             ("ada:s3cret@forge.test; then", "<redacted>@forge.test; then"),
             ("<ada:s3cret@forge.test>", "<<redacted>@forge.test>"),
             ("ada:s3cret@forge.test!", "<redacted>@forge.test!"),
+            // A hyphenated user is a user, not a trailer, unless it is a trailer's name.
+            ("deploy-bot:ghp_abc@git.example.org", "<redacted>@git.example.org"),
+            ("as my-user:pw@host.tld now", "as <redacted>@host.tld now"),
             // A password with an `@` in it: the userinfo runs to the last `@` before the host.
             ("push ada:p@ss@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
             ("//user:p@ss@forge.test/x", "//<redacted>@forge.test/x"),
@@ -1356,6 +1376,8 @@ mod tests {
             // no host follows it: no credential.
             "Signed-off-by:alice@example.com",
             "Co-authored-by:bob@example.org and more",
+            "Reviewed-by:carol@example.org",
+            "reply-to:dave@example.org",
             "To:bob@example.com",
             "From:alice@example.com?",
         ] {
