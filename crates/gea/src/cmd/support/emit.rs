@@ -518,6 +518,14 @@ impl Emit {
         self.plain_text(false, render)
     }
 
+    /// A credential (a token, an exported session): written exactly into a pipe or a file,
+    /// which a program reads byte for byte, and through the human-view filter on a terminal,
+    /// which a person reads and which would act on an escape sequence in it. Every credential
+    /// printer goes through here.
+    pub fn credential(&mut self, text: &str) -> Result<()> {
+        if self.term.tty { self.text(text) } else { self.screened(text) }
+    }
+
     /// [`Emit::render_screened`] for a string.
     pub fn screened(&mut self, body: &str) -> Result<()> {
         self.render_screened(|out| out.write_all(body.as_bytes()))
@@ -1030,6 +1038,21 @@ mod tests {
         })
         .unwrap();
         assert!(buf.text().starts_with("Showing 2 entries\n"), "{}", buf.text());
+    }
+
+    /// **Security.** Bug this prevents: a credential the server sent written raw to a terminal,
+    /// where an escape sequence in it would act. A credential is written exactly into a pipe or
+    /// a file, which a program reads, and filtered on a terminal, which a person reads.
+    #[test]
+    fn a_credential_is_exact_in_a_pipe_and_filtered_on_a_terminal() {
+        let g = GlobalOpts::default();
+        let token = "ab\x1b]0;x\x07cd\n";
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
+        e.credential(token).unwrap();
+        assert_eq!(buf.text(), token);
+        let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::tty(80));
+        e.credential(token).unwrap();
+        assert_eq!(buf.text(), "ab^[]0;x^Gcd\n");
     }
 
     /// Bug this prevents: a tab in a detail view's value becoming `^I` in the TSV a script
