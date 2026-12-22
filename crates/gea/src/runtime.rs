@@ -35,7 +35,7 @@
 //! break the tool in its most common environment.
 
 use std::cell::OnceCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gitea_core::config::StoredSigner;
@@ -959,7 +959,19 @@ fn checkout_git(dir: Option<&crate::session::ResolvedPath>) -> GitCli {
         Some(dir) => GitCli::in_dir(dir.as_path()),
         None => GitCli::default(),
     };
-    cli.prompting_when(git_may_prompt)
+    cli.prompting_when(git_may_prompt, REFUSING_ASKPASS.get().cloned())
+}
+
+/// The program a git that may not prompt is told to ask instead: gea's own executable, which
+/// answers no. Set once by the binary ([`refuse_prompts_through`]); unset, as in this crate's
+/// tests, such a git is given no askpass at all.
+static REFUSING_ASKPASS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Name `program`, gea's own executable, as the askpass every git that may not prompt is told to
+/// ask: called with `gitea_core::context::git::REFUSING_ASKPASS` set, it answers no (see the
+/// binary's `main`). See [`GitCli::prompting_when`].
+pub fn refuse_prompts_through(program: PathBuf) {
+    let _ = REFUSING_ASKPASS.set(program);
 }
 
 /// Whether a git process may ask the person at the keyboard: unless prompting is refused outright

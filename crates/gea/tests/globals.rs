@@ -537,140 +537,78 @@ fn a_piped_gea_leaves_git_its_askpass_program() {
     );
 }
 
-/// Bug this prevents: `--no-input` stopping git's own prompts but not those of the programs git
-/// runs, which open `/dev/tty` themselves: ssh asking for a passphrase or a host key, a credential
-/// helper with a prompt of its own. When prompting is refused, git runs with no controlling
-/// terminal, so such a program fails at once instead of waiting on the keyboard.
-///
-/// Run on a pseudo-terminal (`script`), with a stand-in ssh that only reports whether it could
-/// open `/dev/tty`: without `--no-input` it can, which proves the terminal is there to lose.
-#[cfg(target_os = "linux")]
+/// Bug this prevents: `--no-input` stopping git's own prompts but not ssh's, which asks for a
+/// passphrase, a password or a host key itself. When prompting is refused, every program git runs
+/// is pointed at an askpass that answers no (gea itself), and ssh is told to use it even on a
+/// terminal (`SSH_ASKPASS_REQUIRE=force`), so it fails at once. The stand-in ssh does what
+/// OpenSSH 8.4 and later do with those variables.
+#[cfg(unix)]
 #[test]
-fn no_input_leaves_the_programs_git_runs_no_terminal_to_prompt_on() {
+fn no_input_has_ssh_ask_an_askpass_that_answers_no() {
     use std::os::unix::fs::PermissionsExt;
-    if std::process::Command::new("script").arg("--version").output().is_err() {
-        eprintln!("skipped: util-linux `script` is not installed");
-        return;
-    }
     let host = asks_for_a_password();
     let dir = tmp();
-    let log = dir.path().join("tty");
+    let log = dir.path().join("asked");
     let ssh = dir.path().join("ssh");
     std::fs::write(
         &ssh,
         format!(
-            "#!/bin/sh\nif (exec 3<>/dev/tty) 2>/dev/null; then echo tty; else echo none; fi >> '{}'\nexit 1\n",
-            log.display()
+            "#!/bin/sh\nif [ \"$SSH_ASKPASS_REQUIRE\" = force ] && [ -n \"$SSH_ASKPASS\" ]; then\n  \
+             out=$(\"$SSH_ASKPASS\" \"Enter passphrase for key 'k': \"); echo \"rc=$? out=[$out]\" >> '{log}'\n\
+             else echo 'no askpass' >> '{log}'; fi\nexit 255\n",
+            log = log.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let gea = assert_cmd::cargo::cargo_bin("gea");
-    for (flag, want) in [("", "tty"), ("--no-input", "none")] {
+    for (flag, want) in [(&["--no-input"][..], "rc=1 out=[]"), (&[], "no askpass")] {
         let _ = std::fs::remove_file(&log);
         let work = tempfile::tempdir().unwrap();
-        let line = format!(
-            "'{}' {flag} --cwd '{}' repo clone o/r --ssh < /dev/null",
-            gea.display(),
-            work.path().display()
-        );
         let started = std::time::Instant::now();
-        let out = std::process::Command::new("script")
-            .args(["-q", "-e", "-c", &line, "/dev/null"])
-            .env("GEA_CONFIG_DIR", dir.path())
-            .env("GEA_CREDENTIAL_STORE", "env")
+        let _ = cmd(dir.path())
             .env("GEA_HOST", &host)
             .env("GEA_TOKEN", "t")
             .env("HOME", dir.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_SSH_COMMAND", &ssh)
+            .env_remove("SSH_ASKPASS")
+            .env_remove("SSH_ASKPASS_REQUIRE")
             .env_remove("GEA_PROMPT_DISABLED")
-            .stdin(std::process::Stdio::null())
+            .args(flag)
+            .arg("--cwd")
+            .arg(work.path())
+            .args(["repo", "clone", "o/r", "--ssh"])
+            .timeout(std::time::Duration::from_secs(60))
             .output()
-            .expect("script runs");
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{flag}: it waited");
+            .expect("runs");
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
         let said = std::fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(
-            said.trim(),
-            want,
-            "{flag:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_eq!(said.trim(), want, "{flag:?}");
     }
 }
 
-/// Bug this prevents: Ctrl-C leaving a git that runs with no terminal to carry on alone. Taken
-/// out of the terminal's process group, git no longer gets the terminal's `SIGINT`; gea has no
-/// handler and dies, and git must go with it. On Linux it is sent `SIGTERM` when gea goes.
-#[cfg(target_os = "linux")]
+/// gea called as the refusing askpass answers nothing and fails at once: no prompt, no output an
+/// asking program could take for an answer. Only that call shape is refused: a gea run under git
+/// with the marker inherited (the credential helper, a hook) runs as itself.
 #[test]
-fn a_git_with_no_terminal_dies_with_an_interrupted_gea() {
-    // Linux's death signal, then the signal handler every Unix has, alone (the debug build's
-    // switch turns the death signal off).
-    for no_pdeathsig in [false, true] {
-        a_git_with_no_terminal_dies_with(no_pdeathsig);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn a_git_with_no_terminal_dies_with(no_pdeathsig: bool) {
-    use std::os::unix::fs::PermissionsExt;
-    let host = asks_for_a_password();
+fn gea_as_the_refusing_askpass_answers_nothing() {
     let dir = tmp();
-    let pids = dir.path().join("pids");
-    let ssh = dir.path().join("ssh");
-    // Records its parent, the git that ran it, and waits, as an ssh at a prompt would.
-    std::fs::write(
-        &ssh,
-        format!("#!/bin/sh\necho \"$PPID $$\" > '{}'\nexec sleep 30\n", pids.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let work = dir.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    let mut gea = std::process::Command::new(assert_cmd::cargo::cargo_bin("gea"));
-    if no_pdeathsig {
-        gea.env("GEA_TEST_NO_PDEATHSIG", "1");
+    for prompt in ["Password for 'https://h.example': ", "Enter passphrase for key '/k': "] {
+        cmd(dir.path())
+            .env("GEA_ASKPASS_REFUSE", "1")
+            .arg(prompt)
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(1)
+            .stdout("");
     }
-    let mut gea = gea
-        .env("GEA_CONFIG_DIR", dir.path())
-        .env("GEA_CREDENTIAL_STORE", "env")
-        .env("GEA_HOST", &host)
-        .env("GEA_TOKEN", "t")
-        .env("HOME", dir.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_SSH_COMMAND", &ssh)
-        .args(["--no-input", "--cwd"])
-        .arg(&work)
-        .args(["repo", "clone", "o/r", "--ssh"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("gea starts");
-    let alive = |pid: &str| std::path::Path::new(&format!("/proc/{pid}")).exists();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let (git, stub) = loop {
-        if let Some((git, stub)) = std::fs::read_to_string(&pids).ok().and_then(|s| {
-            let mut it = s.split_whitespace().map(str::to_owned);
-            Some((it.next()?, it.next()?))
-        }) {
-            break (git, stub);
-        }
-        assert!(std::time::Instant::now() < deadline, "git never ran ssh");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    std::process::Command::new("kill").args(["-INT", &gea.id().to_string()]).status().unwrap();
-    let _ = gea.wait();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while alive(&git) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let survived = alive(&git);
-    // The stand-in ignores its closed pipes, as a real ssh would not; end it by its own pid.
-    let _ = std::process::Command::new("kill").arg(&stub).status();
-    assert!(!survived, "no_pdeathsig={no_pdeathsig}: git {git} outlived the gea that started it");
+    cmd(dir.path()).env("GEA_ASKPASS_REFUSE", "1").arg("--version").assert().success();
+    cmd(dir.path())
+        .env("GEA_ASKPASS_REFUSE", "1")
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=https\nhost=h.example\n\n")
+        .assert()
+        .success();
 }
 
 /// Bug this prevents: `GEA_WEB_SESSION` held back from a host typed with `--host`, though the

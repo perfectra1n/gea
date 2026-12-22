@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::trust::TrustedRoots;
 use crate::error::{Error, ErrorKind, Result, usage};
@@ -23,110 +22,23 @@ pub struct GitCli {
     /// Asked as each git process starts: whether the person at the keyboard may be asked for
     /// something. `None` leaves git to prompt as it would. See [`GitCli::prompting_when`].
     may_prompt: Option<fn() -> bool>,
+    /// The program every askpass names while prompting is refused, which answers no: gea's own
+    /// executable, set by the binary. `None` leaves no askpass at all. See
+    /// [`GitCli::prompting_when`].
+    refusing_askpass: Option<PathBuf>,
 }
 
-/// What a git process that may not prompt runs under: no terminal prompt (`GIT_TERMINAL_PROMPT=0`)
-/// and no askpass program. git takes one from `GIT_ASKPASS`, then `core.askPass`, then
-/// `SSH_ASKPASS`, and an empty `GIT_ASKPASS` stops it looking further; `core.askPass` is emptied
-/// and `SSH_ASKPASS` removed as well, for the ssh git runs, which reads `SSH_ASKPASS` itself.
-///
-/// `credential.interactive=false` (git 2.46 and later; an older git ignores it) tells git and the
-/// helpers that honour it, Git Credential Manager among them, not to ask; `GCM_INTERACTIVE=never`
-/// says the same to a Git Credential Manager that reads only its own variable.
+/// The configuration a git process that may not prompt runs with, beside its environment (see
+/// [`GitCli::prompting_when`]): `core.askPass` emptied, so only the askpass gea names in
+/// `GIT_ASKPASS` is asked, and `credential.interactive=false` (git 2.46 and later; an older git
+/// ignores it), which tells git and the helpers that honour it, Git Credential Manager among
+/// them, not to ask.
 const NO_PROMPT_ARGS: [&str; 4] = ["-c", "core.askPass=", "-c", "credential.interactive=false"];
 
-/// How a git that may not prompt is cut off from the terminal: set once, by the binary that
-/// runs gea ([`detach_children_with`]), because on Unix it takes `unsafe` code (a `pre_exec`)
-/// that this crate does not allow itself.
-static DETACH: std::sync::OnceLock<fn(&mut Command)> = std::sync::OnceLock::new();
-
-/// Have every git that may not prompt run through `detach`, which must start it with no
-/// controlling terminal (on Unix, in a session of its own) and see that it does not outlive gea.
-/// The first call wins.
-///
-/// Why a terminal of its own matters: git is told not to prompt (`GIT_TERMINAL_PROMPT=0`, no
-/// askpass, `credential.interactive=false`), but the programs it runs need not listen. ssh asks
-/// for a passphrase or a host key on `/dev/tty`, and so may a credential helper. With no
-/// controlling terminal there is no `/dev/tty` to open, and each fails at once instead of waiting
-/// on a keyboard nobody is at. A faithful rewrite of each program's own non-interactive setting
-/// (ssh's `BatchMode`) would mean re-reading git's configuration as git does, includes and all.
-pub fn detach_children_with(detach: fn(&mut Command)) {
-    let _ = DETACH.set(detach);
-}
-
-/// Start `cmd` with no terminal to prompt on: [`DETACH`]'s on Unix; on Windows, with no console
-/// at all (`DETACHED_PROCESS`), so OpenSSH for Windows has no console to read a passphrase from.
-///
-/// Not `CREATE_NO_WINDOW`: that gives the child a console of its own, merely without a window,
-/// which a console program still reads from. A child with no console still writes to the stdout
-/// and stderr handles it inherits, since standard handles are passed apart from the console, so a
-/// clone's progress still reaches the user.
-fn detach(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(DETACHED_PROCESS);
-    }
-    #[cfg(not(windows))]
-    if let Some(detach) = DETACH.get() {
-        detach(cmd);
-    }
-}
-
-/// How many git processes [`detached_children`] can name at once: far more than gea runs at a
-/// time. One started when every slot is taken is simply not named.
-const SLOTS: usize = 64;
-
-/// The ids of the git processes running now, one per slot, 0 for a free slot.
-static CHILDREN: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
-
-/// The git processes gea is running now, by process id (0 is a free slot), for a signal handler
-/// to end before gea exits: one started with no terminal ([`detach_children_with`]) is out of the
-/// terminal's process group, so the terminal's Ctrl-C does not reach it. Plain atomics, so a
-/// handler may read them.
-pub fn detached_children() -> &'static [AtomicI32] {
-    &CHILDREN
-}
-
-/// A running child named in [`CHILDREN`] until this is dropped.
-struct Named(Option<usize>);
-
-impl Named {
-    fn new(child: &std::process::Child) -> Self {
-        let Ok(pid) = i32::try_from(child.id()) else { return Self(None) };
-        let slot = CHILDREN
-            .iter()
-            .position(|s| s.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok());
-        Self(slot)
-    }
-}
-
-impl Drop for Named {
-    fn drop(&mut self) {
-        if let Some(slot) = self.0 {
-            CHILDREN[slot].store(0, Ordering::SeqCst);
-        }
-    }
-}
-
-/// [`Command::output`], with the child named in [`detached_children`] while it runs.
-fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
-    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let named = Named::new(&child);
-    let out = child.wait_with_output();
-    drop(named);
-    out
-}
-
-/// [`Command::status`], with the child named in [`detached_children`] while it runs.
-fn status(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
-    let mut child = cmd.spawn()?;
-    let named = Named::new(&child);
-    let status = child.wait();
-    drop(named);
-    status
-}
+/// Set for the program [`GitCli::prompting_when`] makes every askpass when prompting is refused:
+/// what it must answer is no. gea is that program (see the binary's `main`), and answers no, with
+/// nothing on stdout and exit 1, when called with this set and a prompt as its one argument.
+pub const REFUSING_ASKPASS: &str = "GEA_ASKPASS_REFUSE";
 
 impl GitCli {
     pub fn new() -> Self {
@@ -138,15 +50,27 @@ impl GitCli {
         Self { cwd: Some(dir.into()), ..Self::default() }
     }
 
-    /// Ask `may_prompt` as each git process starts, and when it says no, run git so that it
-    /// cannot prompt either: `GIT_TERMINAL_PROMPT=0`, an empty `GIT_ASKPASS` and `core.askPass`,
-    /// no `SSH_ASKPASS` (and `SSH_ASKPASS_REQUIRE=never`), no `DISPLAY` or `WAYLAND_DISPLAY`,
-    /// `credential.interactive=false`, `GCM_INTERACTIVE=never`, and no controlling terminal for it or anything it runs ([`detach_children_with`]). git asks on `/dev/tty` whatever its stdin is, so without this a
-    /// command told not to prompt (`--no-input`) still hangs on a password git wants. Asked late
-    /// rather than read once, so a setting learned after this context was made (a host's
-    /// `prompt = "disabled"`) holds too.
-    pub fn prompting_when(mut self, may_prompt: fn() -> bool) -> Self {
+    /// Ask `may_prompt` as each git process starts, and when it says no, run git so that nothing
+    /// it runs can prompt: git itself (`GIT_TERMINAL_PROMPT=0`, `credential.interactive=false`),
+    /// Git Credential Manager (`GCM_INTERACTIVE=never`), and ssh, which asks for a passphrase, a
+    /// password or a host key on its own. Every askpass (`GIT_ASKPASS`, `SSH_ASKPASS`) names
+    /// `refusing_askpass`, which answers no, and `SSH_ASKPASS_REQUIRE=force` has ssh use it even
+    /// on a terminal, so it fails at once instead of waiting on the keyboard. With no
+    /// `refusing_askpass` there is no askpass, and ssh is told to use none.
+    ///
+    /// The limit: an OpenSSH older than 8.4 ignores `SSH_ASKPASS_REQUIRE`, and with a terminal
+    /// can still ask on it.
+    ///
+    /// git runs in gea's own session and process group either way, so Ctrl-C, a hang-up and the
+    /// Windows console reach it as they would without gea. Asked late rather than read once, so
+    /// a setting learned after this context was made (a host's `prompt = "disabled"`) holds too.
+    pub fn prompting_when(
+        mut self,
+        may_prompt: fn() -> bool,
+        refusing_askpass: Option<PathBuf>,
+    ) -> Self {
         self.may_prompt = Some(may_prompt);
+        self.refusing_askpass = refusing_askpass;
         self
     }
 
@@ -247,7 +171,7 @@ impl GitCli {
     /// be explained, or announced, as a network command itself.
     fn stdout_of(&self, args: &[&str]) -> Option<String> {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let out = output(self.command(&argv).env("LC_ALL", "C")).ok()?;
+        let out = self.command(&argv).env("LC_ALL", "C").output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         (out.status.success() && !text.is_empty()).then_some(text)
     }
@@ -261,17 +185,20 @@ impl GitCli {
         if self.may_prompt.is_some_and(|may| !may()) {
             cmd.args(NO_PROMPT_ARGS)
                 .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_ASKPASS", "")
-                .env("GCM_INTERACTIVE", "never")
-                .env_remove("SSH_ASKPASS")
-                // OpenSSH 8.4 and later: never run an askpass program, whatever is set.
-                .env("SSH_ASKPASS_REQUIRE", "never")
-                // An older ssh runs `SSH_ASKPASS` only with a display to show it on, and so may a
-                // graphical credential helper: with neither display, neither can ask. git and a
-                // helper that only reads a store need no display.
-                .env_remove("DISPLAY")
-                .env_remove("WAYLAND_DISPLAY");
-            detach(&mut cmd);
+                .env("GCM_INTERACTIVE", "never");
+            match &self.refusing_askpass {
+                Some(no) => {
+                    cmd.env("GIT_ASKPASS", no)
+                        .env("SSH_ASKPASS", no)
+                        .env("SSH_ASKPASS_REQUIRE", "force")
+                        .env(REFUSING_ASKPASS, "1");
+                }
+                None => {
+                    cmd.env("GIT_ASKPASS", "")
+                        .env_remove("SSH_ASKPASS")
+                        .env("SSH_ASKPASS_REQUIRE", "never");
+                }
+            }
         }
         cmd.args(argv)
             // Do not take index.lock for a read: it races with an editor's background
@@ -348,7 +275,7 @@ impl GitCtx for GitCli {
                 // simply does not exist. Inherited output goes straight to the user, so it
                 // stays in the user's own language; see the other arm.
                 cmd.env("LC_ALL", "C");
-                let out = output(&mut cmd).map_err(spawn_error)?;
+                let out = cmd.output().map_err(spawn_error)?;
                 Ok(self.with_redirect_hint(
                     argv,
                     GitIo::Capture,
@@ -365,7 +292,10 @@ impl GitCtx for GitCli {
                 // Deliberately *not* `LC_ALL=C`: this is `clone` and `fetch`, whose progress
                 // meter the user reads. Forcing the C locale would un-translate it for
                 // everyone who set a locale, to no benefit — nothing parses it.
-                let status = status(cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit()))
+                let status = cmd
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status()
                     .map_err(spawn_error)?;
                 Ok(self.with_redirect_hint(
                     argv,
@@ -560,47 +490,57 @@ mod tests {
         assert_eq!(target(&argv(&["fetch"])), None);
     }
 
-    /// Bug this prevents: `gea repo clone --no-input` hanging, because git asks for a password
-    /// on `/dev/tty` or through an askpass program whatever gea was told. A context whose gate
-    /// says no runs every git with neither; one whose gate says yes, or that has none, is git's
-    /// own.
+    /// Bug this prevents: `gea repo clone --no-input` hanging, because git, or the ssh it runs,
+    /// asks for a password on the terminal whatever gea was told. A context whose gate says no
+    /// points every askpass at one that answers no, and has ssh use it even on a terminal; without
+    /// such a program it leaves no askpass at all. One whose gate says yes, or that has none, is
+    /// git's own, an inherited askpass included.
     #[test]
-    fn a_git_that_may_not_prompt_has_no_terminal_prompt_and_no_askpass() {
+    fn a_git_that_may_not_prompt_has_only_an_askpass_that_answers_no() {
         let argv = [OsString::from("fetch"), OsString::from("origin")];
         let env_of = |git: &GitCli| -> Vec<(String, Option<String>)> {
-            git.command(&argv)
+            let mut env: Vec<_> = git
+                .command(&argv)
                 .get_envs()
                 .map(|(k, v)| {
                     (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
                 })
                 .filter(|(k, _)| {
-                    k.contains("ASKPASS")
-                        || k.ends_with("DISPLAY")
-                        || k == "GIT_TERMINAL_PROMPT"
-                        || k == "GCM_INTERACTIVE"
+                    k.contains("ASKPASS") || k == "GIT_TERMINAL_PROMPT" || k == "GCM_INTERACTIVE"
                 })
-                .collect()
+                .collect();
+            env.sort();
+            env
         };
-        let quiet = GitCli::new().prompting_when(|| false);
+        let set = |k: &str, v: &str| (k.to_owned(), Some(v.to_owned()));
+        let refusing = GitCli::new().prompting_when(|| false, Some(PathBuf::from("/bin/gea")));
         assert_eq!(
-            args_of(&quiet),
+            args_of(&refusing),
             ["-c", "core.askPass=", "-c", "credential.interactive=false", "fetch", "origin"]
         );
-        let mut env = env_of(&quiet);
-        env.sort();
         assert_eq!(
-            env,
+            env_of(&refusing),
             [
-                ("DISPLAY".to_owned(), None),
-                ("GCM_INTERACTIVE".to_owned(), Some("never".to_owned())),
-                ("GIT_ASKPASS".to_owned(), Some(String::new())),
-                ("GIT_TERMINAL_PROMPT".to_owned(), Some("0".to_owned())),
-                ("SSH_ASKPASS".to_owned(), None),
-                ("SSH_ASKPASS_REQUIRE".to_owned(), Some("never".to_owned())),
-                ("WAYLAND_DISPLAY".to_owned(), None),
+                set("GCM_INTERACTIVE", "never"),
+                set("GEA_ASKPASS_REFUSE", "1"),
+                set("GIT_ASKPASS", "/bin/gea"),
+                set("GIT_TERMINAL_PROMPT", "0"),
+                set("SSH_ASKPASS", "/bin/gea"),
+                set("SSH_ASKPASS_REQUIRE", "force"),
             ]
         );
-        for git in [GitCli::new(), GitCli::new().prompting_when(|| true)] {
+        let bare = GitCli::new().prompting_when(|| false, None);
+        assert_eq!(
+            env_of(&bare),
+            [
+                set("GCM_INTERACTIVE", "never"),
+                set("GIT_ASKPASS", ""),
+                set("GIT_TERMINAL_PROMPT", "0"),
+                ("SSH_ASKPASS".to_owned(), None),
+                set("SSH_ASKPASS_REQUIRE", "never"),
+            ]
+        );
+        for git in [GitCli::new(), GitCli::new().prompting_when(|| true, Some("/bin/gea".into()))] {
             assert_eq!(args_of(&git), ["fetch", "origin"]);
             assert!(env_of(&git).is_empty());
         }

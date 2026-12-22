@@ -84,6 +84,10 @@ Two kinds of variable are the exception, because for them empty is an answer:
     GEA_CONTAINER            switch, set by the container image: `gea upgrade` says to pull
     GEA_COMPLETE             set by the scripts `gea completion` prints, to ask gea for the
                              completions of a command line; not for setting by hand
+    GEA_ASKPASS_REFUSE       set by gea for the git it runs while prompting is refused, whose
+                             askpass (GIT_ASKPASS, SSH_ASKPASS) is then gea itself: asked a
+                             question, it answers no. Not for setting by hand. An OpenSSH older
+                             than 8.4 ignores SSH_ASKPASS_REQUIRE and can still ask on a terminal
     XDG_CONFIG_HOME          the configuration directory's parent, when GEA_CONFIG_DIR is unset
     XDG_DATA_HOME            where `gea upgrade` installs shell completions
     NO_COLOR                 no colour
