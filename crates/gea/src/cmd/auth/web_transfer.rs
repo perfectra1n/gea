@@ -53,7 +53,7 @@ pub fn export(globals: &GlobalOpts, args: &ExportArgs) -> Result<()> {
     let mut setup = Setup::load()?;
     let (key, login) = resolve(&mut setup, globals)?;
 
-    let mut creds = setup.credentials(Some(&key));
+    let mut creds = setup.credentials(Some(&key)).typed_host(common::typed_host(globals, &key));
     let found = creds.secret(&mut setup.hosts, &key, &login, Slot::Web)?;
     for kind in creds.take_warnings() {
         warn(&gitea_core::Error::new(kind));
@@ -141,8 +141,7 @@ fn require_web(web: bool, verb: &str) -> Result<()> {
 /// Host and login exactly as every other `auth` subcommand resolves them, so that
 /// `--host`/`--login` mean here what they mean in `gea auth token`.
 fn resolve(setup: &mut Setup, globals: &GlobalOpts) -> Result<(HostKey, String)> {
-    let key =
-        crate::runtime::resolve_host(globals.host.as_deref(), &mut setup.hosts, common::env())?;
+    let key = common::resolve_host(globals, setup)?;
     let login = setup.hosts.resolve_login(&key, globals.login.as_deref())?;
     Ok((key, login))
 }

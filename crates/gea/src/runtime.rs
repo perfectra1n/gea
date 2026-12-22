@@ -1063,6 +1063,9 @@ pub fn locate(
 /// set up", which says what to do, rather than a host nothing can authenticate to. Commands that
 /// read no checkout (`auth token`, `auth setup-git`, …) call this directly.
 pub fn resolve_host(flag: Option<&str>, hosts: &mut Hosts, env: &dyn Env) -> Result<HostKey> {
+    // As [`locate`] does first: a host named but not saved is adopted when the environment's
+    // token is for it, and otherwise is "not configured", with the reason left as a warning.
+    hosts.adopt_env_host(flag, env)?;
     match hosts.resolve_host(flag, env) {
         Err(e) if matches!(e.kind(), ErrorKind::NoHostConfigured) => {
             fallback_host(hosts, env)?.map(|(host, _)| host).ok_or(e)

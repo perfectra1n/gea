@@ -970,6 +970,42 @@ fn an_environment_token_is_held_back_aloud_and_an_explicit_host_is_honoured() {
     assert!(stderr.contains("$GITEA_TOKEN") && stderr.contains("ci.example"), "{stderr}");
 }
 
+/// Bug this prevents: `gea auth export --web --host H` holding back the user's own
+/// `GEA_WEB_SESSION` from the host they typed, and saying nothing when resolving the host held a
+/// token back. It reads the session as every command does, and says what resolution found.
+#[test]
+fn auth_export_follows_the_typed_host_and_says_what_resolution_held_back() {
+    let (other, _) = recording_host();
+    let dir = tmp();
+    saved_active_host(
+        dir.path(),
+        &other,
+        "active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n",
+    );
+    let session = r#"{"v":1,"kind":"web-session","user":"me","remember":"Rem3mberXyz","remember_expires_at":"2099-01-01T00:00:00Z"}"#;
+    let out = cmd(dir.path())
+        .env_remove("GEA_CREDENTIAL_STORE")
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GEA_WEB_SESSION", session)
+        .args(["auth", "export", "--web", "--host", other.as_str()])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Rem3mberXyz"));
+
+    let out = cmd(dir.path())
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GITEA_TOKEN", "t")
+        .args(["auth", "export", "--web", "--host", "unsaved.example"])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is not configured"), "{stderr}");
+    assert!(stderr.contains("$GITEA_TOKEN is for https://ci.example"), "{stderr}");
+}
+
 /// Bug this prevents: an endpoint written as a URL with backslashes (`https:\\u:pw@h\x`) passing
 /// the "is a URL" check, which looked for `//`, and its credentials printed. The path is read with
 /// `\` as `/` before that check, as a URL parser reads it.
