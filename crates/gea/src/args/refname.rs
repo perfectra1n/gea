@@ -64,8 +64,8 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// password is written ([`gitea_core::types::credentials_before_a_repository`]:
 /// `ada:s3cret@gitea/o/r`, `ada:pa/ss@forge.test/o/r`, `alice:deps@scope/pkg/v2`), unless
 /// written OWNER/REPO:BRANCH, which no address is. A value that cannot be told from a branch
-/// (`alice:deps@v2/bump`, `alice:update@package.json`) is taken as written, and only ever shown
-/// masked.
+/// (`alice:deps@v2/bump`, `alice:update@package.json`) is taken as written, and shown as typed
+/// ([`gitea_core::types::echoed`]).
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     if gitea_core::types::written_as_url(raw) {
         return Err(Refusal::new(format!(
