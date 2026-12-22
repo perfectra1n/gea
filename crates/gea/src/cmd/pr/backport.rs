@@ -646,7 +646,33 @@ fn remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
 /// The remote that pushes to the base repository, which the backport branches are pushed to: by
 /// its push URL, which `remote.<name>.pushurl` can point elsewhere than where it fetches from.
 fn push_remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
-    crate::cmd::repo::push_remote_for(rt, &found.slug)?.ok_or_else(|| no_remote(found))
+    push_remote_in(rt.git(), rt.remote_target(), found)
+}
+
+/// [`push_remote_of`] against an explicit git and host. With no remote pushing to the
+/// repository but one fetching from it, that one is named, where it pushes instead, and how to
+/// push here, rather than "no remote points at" it.
+fn push_remote_in(
+    git: &dyn GitCtx,
+    host: gitea_core::context::remote_url::RemoteTarget<'_>,
+    found: &common::Found,
+) -> Result<String> {
+    use crate::cmd::repo::{RemoteUse, remote_in};
+    if let Some(pushes) = remote_in(git, host, &found.slug, RemoteUse::Push)? {
+        return Ok(pushes);
+    }
+    let Some(fetches) = remote_in(git, host, &found.slug, RemoteUse::Fetch)? else {
+        return Err(no_remote(found));
+    };
+    let remote = git.remotes()?.into_iter().find(|r| r.name == fetches);
+    let elsewhere = remote.as_ref().map(|r| r.push_urls.join(", ")).unwrap_or_default();
+    let url = remote.and_then(|r| r.fetch).unwrap_or_else(|| "URL".to_owned());
+    Err(usage(defang_line(&format!(
+        "{fetches} fetches from {} but pushes to {elsewhere}, so no remote here pushes there; \
+         push it there with `{}`, or add a remote that does",
+        found.slug,
+        support::git_hint(&["remote", "set-url", "--push", &fetches, &url])
+    ))))
 }
 
 /// No remote in this clone points at the pull request's repository.
@@ -2218,6 +2244,32 @@ mod tests {
         sh(&["checkout", "-q", "back"]);
         sh(&["cherry-pick", &root_pick]); // no `-x` line: found by its change alone
         assert!(missing_picks(&git, "back", &onto, &[root_pick], &[]).unwrap().is_empty());
+    }
+
+    /// Bug this prevents: a clone whose remote fetches from the repository but pushes elsewhere
+    /// (`remote.<name>.pushurl` at a fork) told "no git remote points at" the repository, though
+    /// one plainly does. It names that remote, where it pushes, and how to push here.
+    #[test]
+    fn a_remote_that_only_fetches_from_the_repository_is_named() {
+        let host = HostKey::parse("forge.test").unwrap();
+        let target = gitea_core::context::remote_url::RemoteTarget { key: &host, ssh_host: None };
+        let found = common::Found { slug: RepoSlug::new("o", "r"), pr: PullRequest::default() };
+        let git = FakeGit::repo().with_split_remote(
+            "origin",
+            "https://forge.test/o/r.git",
+            "https://forge.test/me/fork.git",
+        );
+        let e = push_remote_in(&git, target, &found).expect_err("no push remote");
+        let said = e.to_string();
+        assert!(
+            said.contains("origin fetches from o/r but pushes to https://forge.test/me/fork.git"),
+            "{said}"
+        );
+        assert!(
+            said.contains("git remote set-url --push origin https://forge.test/o/r.git"),
+            "{said}"
+        );
+        testing::assert_pasteable(&said);
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
