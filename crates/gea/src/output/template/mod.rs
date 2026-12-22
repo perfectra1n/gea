@@ -56,8 +56,26 @@ impl Template {
     ///
     /// Table rows buffered by `tablerow` are flushed at the end even if the template never
     /// calls `tablerender`. See [`eval::render`].
+    ///
+    /// Every string in `data` is [defanged](crate::output::table::defang_block) first: a template
+    /// is a human view, and the server's text reaches it clean, so what `color`, `autocolor`
+    /// and `hyperlink` add is the only control in the output and is trusted as it is. Numbers,
+    /// booleans and the shape of the data are untouched, so truthiness and `printf` see what
+    /// they always saw. (`--json` and `--jq` never come here, and stay raw.)
     pub fn render(&self, data: &Value, term: &Term) -> Result<String, Error> {
-        eval::render(&self.nodes, data, term)
+        eval::render(&self.nodes, &defanged(data), term)
+    }
+}
+
+/// `value` with every string in it, at any depth, defanged as a block (its lines and tabs kept).
+fn defanged(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(crate::output::table::defang_block(s)),
+        Value::Array(items) => Value::Array(items.iter().map(defanged).collect()),
+        Value::Object(map) => {
+            Value::Object(map.iter().map(|(k, v)| (k.clone(), defanged(v))).collect())
+        }
+        other => other.clone(),
     }
 }
 
@@ -123,6 +141,22 @@ mod tests {
             .render(&data, &term)
             .unwrap();
         assert!(out.contains("\x1b[32m"), "{out:?}");
+    }
+
+    /// Bug this prevents: styled values carried as marker objects, which made an empty styled
+    /// value truthy (`{{if autocolor .missing}}` ran its body) and changed what `printf`
+    /// saw. Every server string is defanged before the template sees it, so values stay what
+    /// they are and styling is trusted as it comes.
+    #[test]
+    fn values_are_plain_and_already_defanged() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!({"title": "t\u{1b}]0;x\u{7}", "state": "open", "n": 1.7});
+        let render = |src: &str| Template::parse(src).unwrap().render(&data, &term);
+        assert_eq!(render("{{if autocolor .missing}}X{{end}}").unwrap(), "");
+        assert!(render("{{printf \"%d\" .n}}").is_err(), "%d on a float is still an error");
+        assert_eq!(render("{{printf \"%s\" .title}}").unwrap(), "t^[]0;x^G");
+        let row = render("{{tablerow .title (truncate 3 (autocolor .state))}}").unwrap();
+        assert!(row.contains("t^[]0;x^G") && row.contains("\x1b[32m"), "{row:?}");
     }
 
     #[test]

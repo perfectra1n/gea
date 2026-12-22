@@ -1,6 +1,6 @@
 //! The `--template` function library: `gh`'s helper set, and nothing more.
 
-use crate::output::table::{Cell, defang_line};
+use crate::output::table::Cell;
 use gitea_core::Error;
 use gitea_core::types::Timestamp;
 use jiff::tz::TimeZone;
@@ -25,33 +25,6 @@ pub const FUNCTIONS: &[&str] = &[
     "truncate",
 ];
 
-/// `text`, which a styling function made from defanged text, as a drawn value.
-fn drawn(_ctx: &mut Ctx, text: String) -> Value {
-    super::eval::drawn_value(text)
-}
-
-/// `args` for an operation whose result is drawn when any of them is: drawn ones as their
-/// text, and the rest (the server's) defanged, so the result holds no raw server text.
-fn mixed(args: &[Value]) -> (bool, Vec<Value>) {
-    let any = args.iter().any(|a| super::eval::as_drawn(a).is_some());
-    if !any {
-        return (false, args.to_vec());
-    }
-    let shown = args
-        .iter()
-        .map(|a| match super::eval::as_drawn(a) {
-            Some(text) => Value::String(text.to_owned()),
-            None => Value::String(defang_line(&to_text(a))),
-        })
-        .collect();
-    (true, shown)
-}
-
-/// `text` as drawn when `is_drawn`, plain otherwise.
-fn maybe_drawn(is_drawn: bool, text: String) -> Value {
-    if is_drawn { super::eval::drawn_value(text) } else { Value::String(text) }
-}
-
 pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Value, Error> {
     match name {
         // `tablerow` evaluates to the empty string so that it can be used in the middle of a
@@ -60,12 +33,12 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             arity(name, args, 1.., line)?;
             // What the template drew (`autocolor`, `color`, `hyperlink`) keeps its styling;
             // every other value is text, the server's, and is defanged by the row.
+            // Every value is clean already (see `Template::render`) and the styling is gea's,
+            // so each cell is shown as it is; a tab or a line break is a space, so a value
+            // cannot forge a column or a row.
             let cells: Vec<Cell> = args
                 .iter()
-                .map(|v| match super::eval::as_drawn(v) {
-                    Some(text) => Cell::drawn(text),
-                    None => Cell::Text(to_text(v)),
-                })
+                .map(|v| Cell::drawn(to_text(v).replace(['\t', '\n', '\r'], " ")))
                 .collect();
             ctx.table.row(cells);
             Ok(Value::String(String::new()))
@@ -86,8 +59,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "truncate" => {
             arity(name, args, 2..=2, line)?;
             let max = as_usize(&args[0], name, line)?;
-            let is_drawn = super::eval::as_drawn(&args[1]).is_some();
-            Ok(maybe_drawn(is_drawn, color::truncate_visible(&to_text(&args[1]), max)))
+            Ok(Value::String(color::truncate_visible(&to_text(&args[1]), max)))
         }
         "color" => {
             arity(name, args, 2..=2, line)?;
@@ -98,7 +70,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
                     format!("color {spec:?} is not one of: {}", color::STYLE_NAMES.join(", ")),
                 )
             })?;
-            Ok(drawn(ctx, color::paint(ctx.term, style, &defang_line(&to_text(&args[1])))))
+            Ok(Value::String(color::paint(ctx.term, style, &to_text(&args[1]))))
         }
         // Two arities. One argument is `gea`'s own form: look the value up in the state →
         // color map. Two arguments is `gh`'s form (`autocolor "green" .x`), accepted so a
@@ -106,14 +78,12 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "autocolor" => {
             arity(name, args, 1..=2, line)?;
             if args.len() == 1 {
-                Ok(drawn(ctx, color::autocolor(ctx.term, &defang_line(&to_text(&args[0])))))
+                Ok(Value::String(color::autocolor(ctx.term, &to_text(&args[0]))))
             } else {
                 let spec = to_text(&args[0]);
                 let text = to_text(&args[1]);
                 match color::style_by_name(&spec) {
-                    Some(style) => {
-                        Ok(drawn(ctx, color::paint(ctx.term, style, &defang_line(&text))))
-                    }
+                    Some(style) => Ok(Value::String(color::paint(ctx.term, style, &text))),
                     None => Ok(Value::String(text)),
                 }
             }
@@ -121,8 +91,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "join" => {
             arity(name, args, 2..=2, line)?;
             let sep = to_text(&args[0]);
-            let (is_drawn, parts) = mixed(&items(&args[1]));
-            Ok(maybe_drawn(is_drawn, parts.iter().map(to_text).collect::<Vec<_>>().join(&sep)))
+            Ok(Value::String(items(&args[1]).iter().map(to_text).collect::<Vec<_>>().join(&sep)))
         }
         "pluck" => {
             arity(name, args, 2..=2, line)?;
@@ -136,14 +105,13 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         }
         "printf" => {
             arity(name, args, 1.., line)?;
-            let (is_drawn, values) = mixed(&args[1..]);
-            printf(&to_text(&args[0]), &values, line).map(|text| maybe_drawn(is_drawn, text))
+            printf(&to_text(&args[0]), &args[1..], line).map(Value::String)
         }
         "hyperlink" => {
             arity(name, args, 1..=2, line)?;
             let url = to_text(&args[0]);
             let text = args.get(1).map_or_else(|| url.clone(), to_text);
-            Ok(drawn(ctx, color::hyperlink(ctx.term, &url, &defang_line(&text))))
+            Ok(Value::String(color::hyperlink(ctx.term, &url, &text)))
         }
         other => Err(template_err(
             line,
