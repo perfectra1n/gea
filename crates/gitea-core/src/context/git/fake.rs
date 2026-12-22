@@ -452,6 +452,14 @@ impl GitCtx for FakeGit {
             {
                 return Ok(self.refused("checkout"));
             }
+            // Where a push through a remote goes: its push URLs, as `with_*remote` set them.
+            ["remote", "get-url", "--push", "--all", name] => {
+                let remotes = self.remotes.borrow();
+                return Ok(match remotes.iter().find(|r| r.name == *name) {
+                    Some(r) => GitOutput::success().with_stdout(r.push_urls.join("\n")),
+                    None => GitOutput::failure(2, format!("error: No such remote '{name}'")),
+                });
+            }
             // No file git was told to look away from.
             ["ls-files", "-v", "-z"] => return Ok(GitOutput::success()),
             // No `pr checkout --detach` records (`refs/gea/pr/*`), and forgetting one succeeds.

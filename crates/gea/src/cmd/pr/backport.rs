@@ -665,6 +665,16 @@ fn push_remote_in(
     crate::cmd::repo::push_remote_or_explain(git, host, &found.slug, || no_remote(found))
 }
 
+/// The URLs a push through `remote` goes to (`git remote get-url --push --all`: every pushurl,
+/// else the URL, rewritten as git rewrites them); the remote's name when git cannot say.
+fn push_urls(git: &dyn GitCtx, remote: &str) -> Result<Vec<String>> {
+    gitea_core::context::git::refname::refuse_option("a remote", remote)?;
+    let out = git.try_run(&["remote", "get-url", "--push", "--all", remote])?;
+    let urls: Vec<String> =
+        out.stdout.lines().map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned).collect();
+    Ok(if out.ok && !urls.is_empty() { urls } else { vec![remote.to_owned()] })
+}
+
 /// No remote in this clone points at the pull request's repository.
 fn no_remote(found: &common::Found) -> Error {
     usage(format!(
@@ -787,13 +797,16 @@ impl Job<'_> {
         }
         // A branch of the name on the server is somebody else's (this clone has none to be the
         // backport's): found now, before the pick, not by the push after it.
-        if git.ls_remote_ref(self.push_to, &format!("refs/heads/{branch}"))?.is_some() {
-            return Err(usage(defang_line(&format!(
-                "{} already has a branch {branch}; choose another name with --branch <name>, or \
-                 delete it there with `{}` if it is not needed",
-                self.push_to,
-                support::git_hint(&["push", self.push_to, "--delete", branch])
-            ))));
+        // Asked of each URL the push goes to: `ls-remote <name>` would ask the fetch URL.
+        let refname = format!("refs/heads/{branch}");
+        for url in push_urls(git, self.push_to)? {
+            if git.ls_remote_ref(&url, &refname)?.is_some() {
+                return Err(usage(defang_line(&format!(
+                    "{url} already has a branch {branch}; choose another name with --branch \
+                     <name>, or delete it there with `{}` if it is not needed",
+                    support::git_hint(&["push", &url, "--delete", branch])
+                ))));
+            }
         }
         let worktree = worktree_path(git, branch)?;
         // At the target's commit, not its branch, which may be checked out elsewhere.
@@ -2158,17 +2171,24 @@ mod tests {
     #[test]
     fn the_server_branch_is_the_push_remotes() {
         let picks = vec!["c1".to_owned()];
+        // `ls-remote <name>` asks the remote's fetch URL: the push URL is asked, by URL.
+        let pushes = "https://push.test/o/r.git";
         let git = FakeGit::repo()
+            .with_split_remote("pushes", "https://fetch.test/o/r.git", pushes)
             .with_advertised("refs/heads/release/1", "onto")
             .with_rev("onto^{commit}")
             .with_advertised("refs/heads/backport-42-release-1", "theirs");
         let job = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
         let e = job.start().expect_err("the server has the branch");
         let said = e.to_string();
-        assert!(said.contains("pushes already has a branch"), "{said}");
-        assert!(said.contains("git push pushes --delete backport-42-release-1"), "{said}");
+        assert!(said.contains(&format!("{pushes} already has a branch")), "{said}");
+        assert!(
+            said.contains(&format!("git push {pushes} --delete backport-42-release-1")),
+            "{said}"
+        );
         let lines = git.command_lines().join("\n");
-        assert!(lines.contains("ls-remote pushes refs/heads/backport-42-release-1"), "{lines}");
+        let asked = format!("ls-remote {pushes} refs/heads/backport-42-release-1");
+        assert!(lines.contains(&asked), "{lines}");
         assert!(lines.contains("fetch upstream refs/heads/release/1"), "{lines}");
     }
 
