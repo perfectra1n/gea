@@ -79,13 +79,14 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     // branch, so it is refused with the OWNER/REPO:BRANCH form, which no address has (a user
     // name holds no `/`) and which is therefore taken. Gitea's API takes that form for a pull
     // request's head: `CreatePullRequest` reads `base..head` through `parseCompareInfo`, whose
-    // `parseHead` (routers/common/compare.go) splits `owner/repo:branch`, as of v28.4.0, the
-    // version the client is generated from.
+    // `parseHead` (routers/common/compare.go) splits `owner/repo:branch`, from Gitea 1.26 on
+    // (1.25's API split `owner:branch` only, and looked `owner/repo` up as an owner). The advice
+    // names that version, since gea cannot know the server's while it reads its arguments.
     let owner_repo = raw.split_once(':').is_some_and(|(owner, _)| owner.contains('/'));
     if !owner_repo && gitea_core::types::credentials_before_a_repository(raw) {
         return Err(Refusal::new(format!(
             "{} is ambiguous: it reads as an address with a password in it; if it is a fork's \
-             branch, name its repository too, as OWNER/REPO:BRANCH",
+             branch, name its repository too, as OWNER/REPO:BRANCH (Gitea 1.26 or newer)",
             gitea_core::types::masked(raw)
         )));
     }
@@ -236,6 +237,8 @@ mod tests {
         assert!(e.contains("alice:deps@v2/bump~"), "{e}");
         let e = head_branch("alice:deps@scope/pkg/v2").unwrap_err().to_string();
         assert!(e.contains("OWNER/REPO:BRANCH") && e.contains("ambiguous"), "{e}");
+        // The way out names the Gitea that takes it: before 1.26 the API split OWNER:BRANCH only.
+        assert!(e.contains("Gitea 1.26 or newer"), "{e}");
         assert_eq!(
             head_branch("alice/widgets:deps@scope/pkg/v2").unwrap(),
             "alice/widgets:deps@scope/pkg/v2"
