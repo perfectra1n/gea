@@ -178,7 +178,7 @@ pub(crate) async fn run_reply(
     named: Named,
     emit: &mut Emit,
 ) -> Result<()> {
-    let mut checked = named.on(rt.host())?;
+    let mut checked = named.on(rt.host(), rt.client().web_base())?;
     let Ok([target]) = <[CommentRef; 1]>::try_from(std::mem::take(&mut checked.refs)) else {
         return Err(support::usage("a reply answers one comment; pass --to once"));
     };
@@ -265,7 +265,7 @@ pub(crate) async fn run_resolve(
     named: Named,
     resolve: bool,
 ) -> Result<()> {
-    let checked = named.on(rt.host())?;
+    let checked = named.on(rt.host(), rt.client().web_base())?;
     checked.in_repo(rt, globals)?;
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, checked.selector.as_ref()).await?;
@@ -544,7 +544,8 @@ impl Named {
     /// The pull request selector for `common::find`, and the comments, once every URL among
     /// them is checked against `host` and they all name one pull request.
     ///
-    /// Every URL, the selector's and each comment's, must be on `host`: a comment URL on another
+    /// Every URL, the selector's and each comment's, must be on `host`, and none written with
+    /// `https://` when `web_base`, where the command reaches it, is plain http: a comment URL on another
     /// instance is refused as a pull request URL there is, rather than its id looked up on this
     /// one. Everything that names the pull request must agree. Two comment URLs on different
     /// pull requests, or a URL against a different number, are refused rather than letting one
@@ -553,8 +554,15 @@ impl Named {
     ///
     /// A number next to a comment URL is held to the URL's repository too, by
     /// [`Checked::in_repo`] before the number is looked up.
-    pub(crate) fn on(self, host: &HostKey) -> Result<Checked> {
+    pub(crate) fn on(self, host: &HostKey, web_base: &str) -> Result<Checked> {
         let Self { selector, refs } = self;
+        // Each URL written with `https://` is refused when the command reaches its instance at
+        // `web_base` over plain http, as a pull request URL is: the token would go in the clear.
+        for url in refs.iter().filter_map(|r| r.pr_url.as_ref()).chain(selector.as_ref()) {
+            if matches!(url.named(), PrRef::Url(_)) {
+                gitea_core::types::refuse_plain_http(url.as_str(), url.as_str(), web_base)?;
+            }
+        }
         let mut urls = Vec::new();
         for url in refs.iter().filter_map(|r| r.pr_url.as_ref()) {
             urls.push(url_of(url, host)?);
@@ -882,8 +890,27 @@ mod tests {
         flag: &str,
     ) -> Result<(Option<PrSelector>, Vec<CommentRef>)> {
         let checked = targets(positional, flagged, flag, &GlobalOpts::default())?
-            .on(&HostKey::parse("h").expect("a host"))?;
+            .on(&HostKey::parse("h").expect("a host"), "https://h")?;
         Ok((checked.selector, checked.refs))
+    }
+
+    /// Bug this prevents: a comment URL written with `https://` taken by a command that reaches
+    /// its instance over plain http, so the token went in the clear to someone who asked for
+    /// TLS. Every URL among them is refused so, the comments' as the pull request's.
+    #[test]
+    fn a_comment_url_over_https_is_refused_on_plain_http() {
+        let h = HostKey::parse("h").expect("a host");
+        for (positional, flagged) in [
+            (None, vec!["https://h/o/r/pulls/1#issuecomment-5".to_owned()]),
+            (Some("1"), vec!["https://h/o/r/pulls/1#issuecomment-5".to_owned()]),
+            (Some("https://h/o/r/pulls/1#issuecomment-5"), vec![]),
+        ] {
+            let named = targets(positional, &flagged, "--to", &GlobalOpts::default()).unwrap();
+            let e = named.on(&h, "http://h").unwrap_err();
+            assert!(e.to_string().contains("over plain http"), "{positional:?} {flagged:?}: {e}");
+            let named = targets(positional, &flagged, "--to", &GlobalOpts::default()).unwrap();
+            named.on(&h, "https://h").unwrap();
+        }
     }
 
     fn strings(words: &[&str]) -> Vec<String> {
@@ -981,7 +1008,7 @@ mod tests {
 
         let url = "https://h/them/proj/pulls/1#issuecomment-2";
         let checked = targets(Some("1"), &strings(&[url]), "--comment", &GlobalOpts::default())
-            .and_then(|n| n.on(&HostKey::parse("h").expect("a host")))
+            .and_then(|n| n.on(&HostKey::parse("h").expect("a host"), "https://h"))
             .expect("the numbers agree");
         let e = checked.in_slug(&RepoSlug::new("o", "r")).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
