@@ -649,8 +649,11 @@ fn encoded_userinfo_spans(value: &str) -> Vec<Range<usize>> {
         let stretch = part.trim_end_matches(['/', '?', '&', '#']);
         let (text, from) = decoded(stretch);
         let authority = if opened { Some(0) } else { text.find("://").map(|i| i + 3) };
+        // The authority ends at its first decoded `/`, `?` or `#`: an `@` past it is the path's
+        // (`https%3A%2F%2Fexample.com%2F%40scope`).
         if let Some(a) = authority
-            && let Some(at) = text[a..].rfind('@').map(|i| a + i)
+            && let Some(end) = Some(text[a..].find(['/', '?', '#']).map_or(text.len(), |i| a + i))
+            && let Some(at) = text[a..end].rfind('@').map(|i| a + i)
             && at > a
             && let (Some(first), Some(last)) = (from.get(a), from.get(at))
         {
@@ -1263,6 +1266,8 @@ mod tests {
                 "/x?next=https%3A%2F%2F<redacted>%40h&y=1",
             ),
             ("/repos/o/a%2Fb%40c", "/repos/o/a%2Fb%40c"),
+            // An `@` in the encoded URL's path is no userinfo.
+            ("/x/https%3A%2F%2Fexample.com%2F%40scope", "/x/https%3A%2F%2Fexample.com%2F%40scope"),
             ("/repos/o/%E6%97%A5%2F%2Fx", "/repos/o/%E6%97%A5%2F%2Fx"),
         ] {
             assert_eq!(url(value), want, "{value}");
