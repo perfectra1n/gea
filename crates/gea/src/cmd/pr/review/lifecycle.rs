@@ -139,7 +139,8 @@ pub async fn run_submit(
 ) -> Result<()> {
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
-    let me = whoami(&api, &found).await?;
+    let login = whoami(&api).await?;
+    let me = login.me();
     let review = match args.review {
         Some(id) => {
             let review = get(&api, &found, id).await?;
@@ -152,39 +153,61 @@ pub async fn run_submit(
             }
             // Gitea submits the caller's own draft whatever the id names, so another's (which
             // only an admin sees) would publish mine instead.
-            refuse_anothers(&review, me.as_deref(), &found)?;
+            match me {
+                Some(me) => refuse_anothers(&review, me, &found)?,
+                // Without a login, the one draft in view, named, is taken; with several in view,
+                // whose is whose cannot be told.
+                None => {
+                    let one = my_pending(&api, &found, rt.host(), &login).await?;
+                    if one.id != review.id {
+                        return Err(usage(format!(
+                            "review {id} is not the one pending review in view on #{}",
+                            found.pr.number
+                        )));
+                    }
+                }
+            }
             review
         }
-        None => my_pending(&api, &found, rt.host(), me.as_deref()).await?,
+        None => my_pending(&api, &found, rt.host(), &login).await?,
     };
     // Without my login the draft may be someone else's (an admin sees them all): nothing of it
     // is reused, neither its body nor its commit.
     let mine = me.is_some();
-    let body = submitted_body(rt, args, &event, &review, mine)?;
-    if matches!(event, ReviewStateType::Approved | ReviewStateType::RequestChanges) {
-        // Read once the body is written: a push while an editor or a prompt was open moves what
-        // Gitea would approve. The base repository's ref, which Gitea files the verdict against.
-        let head = super::create::base_head_now(&api, &found).await?;
-        let head = head.as_deref().unwrap_or_default();
-        if mine {
-            confirm_older_draft(&review, head, &event, &found, args.yes)?;
-        } else {
-            confirm_unknown_draft(&review, head, &found, args.yes)?;
+    let (body, typed) = submitted_body(rt, args, &event, &review, mine)?;
+    let kept_text = body.clone();
+    let finish = async {
+        if matches!(event, ReviewStateType::Approved | ReviewStateType::RequestChanges) {
+            // Read once the body is written: a push while an editor or a prompt was open moves
+            // what Gitea would approve. The base repository's ref, which Gitea files the verdict
+            // against (the pull request read again, when the ref cannot be).
+            let head = super::create::base_head_now(&api, &found).await?;
+            let head = head.as_deref().unwrap_or_default();
+            if mine {
+                confirm_older_draft(&review, head, &event, &found, args.yes)?;
+            } else {
+                confirm_unknown_draft(&review, head, &found, args.yes)?;
+            }
         }
-    }
-
-    let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
-    let submitted = api
-        .repo()
-        .submit_pull_review(
-            &found.slug.owner,
-            &found.slug.name,
-            found.index(),
-            review.id.get(),
-            &options,
-        )
-        .await
-        .map_err(|e| missing_review(e, &found, review.id))?;
+        let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
+        api.repo()
+            .submit_pull_review(
+                &found.slug.owner,
+                &found.slug.name,
+                found.index(),
+                review.id.get(),
+                &options,
+            )
+            .await
+            .map_err(|e| missing_review(e, &found, review.id))
+    };
+    // Whatever refuses it from here on, a body typed in an editor or a prompt is kept.
+    let submitted = finish.await.map_err(|e| match typed {
+        true => super::create::keep_draft_on(e, "your review body", || {
+            super::create::save_draft(rt, &found, &kept_text, "md")
+        }),
+        false => e,
+    })?;
     if emit.machine() {
         return emit.json(&submitted);
     }
@@ -195,32 +218,25 @@ pub async fn run_submit(
     Ok(())
 }
 
-/// Refuse a named pending review that is not mine: Gitea submits the caller's own draft whatever
-/// the id names, so another's (which only an admin sees) would publish mine instead. Without my
-/// login (`me`), whose it is cannot be told, and it is refused.
-fn refuse_anothers(review: &PullReview, me: Option<&str>, found: &common::Found) -> Result<()> {
+/// Refuse a named pending review that is not mine (`me`): Gitea submits the caller's own draft
+/// whatever the id names, so another's (which only an admin sees) would publish mine instead.
+fn refuse_anothers(review: &PullReview, me: &str, found: &common::Found) -> Result<()> {
+    if is_by(review, me) {
+        return Ok(());
+    }
     let whose = review
         .user
         .as_ref()
         .map_or("someone else".into(), |u| crate::output::table::defang_line(&u.login));
-    let (id, n) = (review.id, found.pr.number);
-    let refusal = match me {
-        Some(me) if is_by(review, me) => return Ok(()),
-        Some(me) => format!(
-            "review {id} on #{n} is {whose}'s pending review, not yours ({me}); Gitea submits \
-             only your own, so nothing was sent"
-        ),
-        None => format!(
-            "review {id} on #{n} is {whose}'s pending review, and who you are could not be read \
-             (GET /user needs a token with read:user), so it cannot be told to be yours; Gitea \
-             submits only your own, so nothing was sent. Use a token with read:user, or leave \
-             --review out"
-        ),
-    };
-    Err(usage(crate::output::table::defang_line(&refusal)))
+    Err(usage(crate::output::table::defang_line(&format!(
+        "review {} on #{} is {whose}'s pending review, not yours ({me}); Gitea submits only your \
+         own, so nothing was sent",
+        review.id, found.pr.number
+    ))))
 }
 
-/// The body to submit `review` with: given, or the draft's own when it is `mine`.
+/// The body to submit `review` with: given, or the draft's own when it is `mine`; and whether
+/// it was typed here (in an editor or at a prompt), to be kept if the submit then fails.
 ///
 /// Gitea sets the review's body to the one sent, always. With no body given, a draft that is
 /// mine keeps its own (`-e` opens on it), and one with a body has its words already. An empty
@@ -232,14 +248,14 @@ fn submitted_body(
     event: &ReviewStateType,
     review: &PullReview,
     mine: bool,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let kept = if mine { review.body.as_str() } else { "" };
     let guard = !mine || !kept.trim().is_empty();
     let wants_words =
         !mine || (needs_body(event) && review.comments_count == 0 && kept.trim().is_empty());
     let flagged = super::flagged(&args.body);
     let read = args.body.read(rt, kept, Ext::Markdown)?;
-    let body = match read {
+    let (body, typed) = match read {
         Some(text) if text.trim().is_empty() && guard && flagged => {
             return Err(usage(format!(
                 "the review body is empty, and it would replace pending review {}'s; give one \
@@ -256,10 +272,10 @@ fn submitted_body(
         Some(text) if text.trim().is_empty() && (guard || wants_words) => {
             return Err(Error::new(ErrorKind::Cancelled));
         }
-        Some(text) => text,
-        None if !wants_words => kept.to_owned(),
+        Some(text) => (text, args.body.editor),
+        None if !wants_words => (kept.to_owned(), false),
         None if support::can_prompt(rt) => {
-            interact::ask(Needed::Flag("--body"), "Review body", None)?
+            (interact::ask(Needed::Flag("--body"), "Review body", None)?, true)
         }
         None if !mine => {
             return Err(usage(format!(
@@ -280,7 +296,7 @@ fn submitted_body(
     if (wants_words || guard) && body.trim().is_empty() {
         return Err(Error::new(ErrorKind::Cancelled));
     }
-    Ok(body)
+    Ok((body, typed))
 }
 
 /// Confirm a verdict on a draft that may not be mine (no login): which commit it was written on
@@ -334,56 +350,90 @@ fn confirm_older_draft(
 }
 
 /// The authenticated user's pending review on this pull request (state `PENDING`, written by
-/// `me`; without a login, any pending review in view). None is a not-found naming how to start
-/// one; several are listed, never guessed.
+/// me; without a login, the one pending review in view). None is a not-found naming how to
+/// start one; several are listed, never guessed. Without a login several cannot be told apart
+/// at all, so then a token with read:user is asked for, not `--review`.
 pub(crate) async fn my_pending(
     api: &Api,
     found: &common::Found,
     host: &HostKey,
-    me: Option<&str>,
+    login: &Login,
 ) -> Result<PullReview> {
-    let mut mine = my_drafts(api, found, me).await?;
-    let who = me.unwrap_or("you");
-    match mine.len() {
+    let mut mine = my_drafts(api, found, login).await?;
+    let n = found.pr.number;
+    let start = found.command(host, &format!("pr review {n} --pending"));
+    match (mine.len(), login.me()) {
         // The id is one word, as a headline shows it plainly; the hint says whose and where.
-        0 => Err(support::not_found(Resource::Review, "pending", &found.slug).with_hint(format!(
-            "{who} has no pending review on #{}; start one with `{}`, or name a review with \
-             --review",
-            found.pr.number,
-            found.command(host, &format!("pr review {} --pending", found.pr.number))
-        ))),
-        1 => Ok(mine.remove(0)),
-        _ => {
+        (0, me) => {
+            let hint = match me {
+                Some(me) => format!(
+                    "{me} has no pending review on #{n}; start one with `{start}`, or name a \
+                     review with --review"
+                ),
+                None => format!("you have no pending review on #{n}; start one with `{start}`"),
+            };
+            Err(support::not_found(Resource::Review, "pending", &found.slug).with_hint(hint))
+        }
+        (1, _) => Ok(mine.remove(0)),
+        (k, me) => {
             let ids: Vec<String> = mine.iter().map(|r| r.id.to_string()).collect();
-            Err(usage(format!(
-                "{who} has {} pending reviews on #{} ({}); choose one with --review",
-                mine.len(),
-                found.pr.number,
-                ids.join(", ")
-            )))
+            let ids = ids.join(", ");
+            Err(usage(match me {
+                Some(me) => format!(
+                    "{me} has {k} pending reviews on #{n} ({ids}); choose one with --review"
+                ),
+                None => format!(
+                    "you have {k} pending reviews in view on #{n} ({ids}), and without reading \
+                     who you are they cannot be told apart, nor which is yours; use a token with \
+                     read:user (GET /user needs it)"
+                ),
+            }))
         }
     }
 }
 
-/// Who I am: my login, read once a run, or `None` when the token may not read it.
+/// Who I am, read once a run: my login, or, when the token may not read it, why not.
 ///
 /// `GET /user` needs the `read:user` scope, which reviewing does not, so a 403 (no scope) is not
-/// a failure: the caller goes on without a login, and a note says so once. Any other failure is.
-pub(crate) async fn whoami(api: &Api, found: &common::Found) -> Result<Option<String>> {
+/// a failure: the caller goes on without a login. Any other failure is.
+pub(crate) struct Login {
+    me: Option<String>,
+    /// Why there is no login, for the note said the first time a pending review is in view.
+    why: String,
+    noted: std::cell::Cell<bool>,
+}
+
+impl Login {
+    /// My login, `None` when it could not be read.
+    pub fn me(&self) -> Option<&str> {
+        self.me.as_deref()
+    }
+
+    /// Say, once a run, that without a login the pending reviews in view on #`n` may be anyone's.
+    /// Only when there is one to say it of.
+    fn note_unknown(&self, n: impl std::fmt::Display, in_view: &[PullReview]) {
+        if self.me.is_none() && !in_view.is_empty() && !self.noted.replace(true) {
+            support::aside(&format!(
+                "could not read who you are ({}); a pending review in view on #{n} may be yours \
+                 or, for an admin, anyone's, so none is reused",
+                self.why
+            ));
+        }
+    }
+}
+
+/// [`Login`]: `GET /user`, read once.
+pub(crate) async fn whoami(api: &Api) -> Result<Login> {
+    let noted = std::cell::Cell::new(false);
     match crate::args::user::me(api).await {
-        Ok(me) => Ok(Some(me)),
+        Ok(me) => Ok(Login { me: Some(me), why: String::new(), noted }),
         Err(e)
             if matches!(
                 e.kind(),
                 ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
             ) =>
         {
-            support::aside(&format!(
-                "could not read who you are ({e}); a pending review in view on #{} may be yours \
-                 or, for an admin, anyone's, so none is reused",
-                found.pr.number
-            ));
-            Ok(None)
+            Ok(Login { me: None, why: e.to_string(), noted })
         }
         Err(e) => Err(e),
     }
@@ -391,21 +441,24 @@ pub(crate) async fn whoami(api: &Api, found: &common::Found) -> Result<Option<St
 
 /// The pending reviews on this pull request that may be mine: the drafts Gitea's
 /// `GetCurrentReview` finds, which any review I write next is folded into. Those written by
-/// `me`; without a login, every one in view (Gitea 28.4's `ToPullReviewList` shows a pending
+/// me; without a login, every one in view (Gitea 28.4's `ToPullReviewList` shows a pending
 /// review only to its author and to admins, so they may be anyone's).
 pub(crate) async fn my_drafts(
     api: &Api,
     found: &common::Found,
-    me: Option<&str>,
+    login: &Login,
 ) -> Result<Vec<PullReview>> {
     let query = gitea_client::query::RepoListPullReviewsQuery::default();
     let (owner, name) = (&found.slug.owner, &found.slug.name);
     let reviews: Vec<PullReview> =
         api.repo().list_pull_reviews(owner, name, found.index(), &query).try_collect().await?;
-    Ok(reviews
+    let me = login.me();
+    let drafts: Vec<PullReview> = reviews
         .into_iter()
         .filter(|r| r.state == ReviewStateType::Pending && me.is_none_or(|me| is_by(r, me)))
-        .collect())
+        .collect();
+    login.note_unknown(found.pr.number, &drafts);
+    Ok(drafts)
 }
 
 /// Whether `review` was written by `login` (Gitea compares logins without case).
@@ -730,8 +783,8 @@ mod tests {
 
     /// Bug this prevents: `submit` reading `GET /user`, which needs `read:user`, so a token with
     /// only `write:repository` could not submit. Without a login a visible draft may be someone
-    /// else's (an admin sees them all), so nothing of it is reused: the body must be given, a
-    /// named review is refused, and a verdict on code asks first, its commit unknown.
+    /// else's (an admin sees them all), so nothing of it is reused: the body must be given, and a
+    /// verdict on code asks first, its commit unknown. The one draft in view may be named.
     #[test]
     fn a_token_that_cannot_read_the_user_submits_only_what_it_gives() {
         let one = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"body":"first pass","commit_id":"abc"}]"#;
@@ -753,12 +806,67 @@ mod tests {
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("--yes"), "{e}");
 
+        // Naming the one draft in view is no dead end.
         let f = fake_as(one, no_read_user());
-        let e = run(&["pr", "review", "submit", "42", "--review", "9", "-c", "-b", "x"], &f)
-            .unwrap_err();
-        assert_eq!(e.exit_code(), 2, "{e}");
-        assert!(e.to_string().contains("read:user"), "{e}");
-        assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+        run(&["pr", "review", "submit", "42", "--review", "9", "-c", "-b", "x"], &f).unwrap();
+        assert_eq!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").len(), 1);
+    }
+
+    /// Bug this prevents: without a login and two drafts in view, `submit` said to choose one
+    /// with `--review`, which was then refused: a dead end. It says a token with read:user is
+    /// needed to tell them apart, and never points at `--review`. "you have", not "you has".
+    #[test]
+    fn with_no_login_two_drafts_in_view_need_read_user_not_review() {
+        for argv in [
+            &["pr", "review", "submit", "42", "-c", "-b", "x"][..],
+            &["pr", "review", "submit", "42", "--review", "9", "-c", "-b", "x"][..],
+        ] {
+            let f = fake_as(MINE, no_read_user());
+            let e = run(argv, &f).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            let said = format!("{e} {}", e.ctx.hint.clone().unwrap_or_default());
+            assert!(said.contains("read:user") && !said.contains("--review"), "{said}");
+            assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+        }
+        let f = fake_as(MINE, no_read_user());
+        let e = run(&["pr", "review", "submit", "42", "-c", "-b", "x"], &f).unwrap_err();
+        assert!(e.to_string().contains("you have 2 pending reviews"), "{e}");
+        let f = fake_as("[]", no_read_user());
+        let e = run(&["pr", "review", "submit", "42", "-c", "-b", "x"], &f).unwrap_err();
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("you have no pending review") && !hint.contains("--review"),
+            "{hint}"
+        );
+    }
+
+    /// Bug this prevents: `submit -e`'s typed body lost when the submit then failed. It is saved
+    /// in a file the error names, as `pr review`'s is.
+    #[test]
+    fn a_body_typed_for_submit_is_kept_when_it_fails() {
+        let draft = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1}]"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/42",
+            Canned::json(200, PR),
+        );
+        let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let f = testing::on(f, "GET", BASE, testing::one_page(draft));
+        let f = testing::on(
+            f,
+            "POST",
+            "/api/v1/repos/o/r/pulls/42/reviews/9",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let f = Arc::new(f);
+        crate::runtime::testing::configure("editor", "printf 'typed words' >");
+        let e = run(&["pr", "review", "submit", "42", "-c", "-e"], &f).unwrap_err();
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        let path = hint.rsplit("saved in ").next().expect("a path").trim();
+        let kept = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{hint}: {e}"));
+        let _ = std::fs::remove_file(path);
+        assert_eq!(kept, "typed words", "{hint}");
     }
 
     /// Bug this prevents: any failure of `GET /user` (a server error, the network) read as "no

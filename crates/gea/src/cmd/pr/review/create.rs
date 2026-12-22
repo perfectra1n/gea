@@ -209,8 +209,8 @@ pub async fn run(
     let api = support::api(rt);
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     // Read once, so its notice (when it cannot be read) is said once.
-    let me = super::lifecycle::whoami(&api, &found).await?;
-    let me = me.as_deref();
+    let login = super::lifecycle::whoami(&api).await?;
+    let me = &login;
     if !args.in_editor {
         return send(rt, globals, args, (&api, &found, me), checked, emit).await;
     }
@@ -252,7 +252,11 @@ fn nothing_to_send(no_comments: bool, no_verdict: bool, body_given: bool) -> boo
 
 /// `err`, naming where `what` (text typed in an editor or a prompt) was saved. A dry run's
 /// withheld write lost nothing, and is returned as it is.
-fn keep_draft_on(mut err: Error, what: &str, keep: impl FnOnce() -> Option<PathBuf>) -> Error {
+pub(super) fn keep_draft_on(
+    mut err: Error,
+    what: &str,
+    keep: impl FnOnce() -> Option<PathBuf>,
+) -> Error {
     if gitea_core::dry_run::withheld(&err) {
         return err;
     }
@@ -266,12 +270,12 @@ fn keep_draft_on(mut err: Error, what: &str, keep: impl FnOnce() -> Option<PathB
 }
 
 /// Resolve the verdict, the commit (`--commit`, or the head an editor review was written on)
-/// and the body, and send the review. `me` is my login, `None` when it cannot be read.
+/// and the body, and send the review. `login` is who I am, read once a run.
 async fn send(
     rt: &Runtime,
     globals: &GlobalOpts,
     args: &Args,
-    (api, found, me): (&Api, &common::Found, Option<&str>),
+    (api, found, login): (&Api, &common::Found, &super::lifecycle::Login),
     Checked { event, comments, pinned }: Checked,
     emit: &mut Emit,
 ) -> Result<()> {
@@ -291,7 +295,8 @@ async fn send(
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
     // and again before sending: a draft started in the browser meanwhile is folded in as well.
     // A pending review is added to the draft, if there is one: Gitea's `GetCurrentReview` again.
-    let drafts = drafted(api, found, rt.host(), &event, me, (args, comments.len())).await?;
+    let drafts = drafted(api, found, rt.host(), &event, login, (args, comments.len())).await?;
+    let me = login.me();
     // A draft is reused (its body, its commit) only when it is known to be mine.
     let draft = me.and(drafts.first().cloned());
     let unknown = me.is_none() && !drafts.is_empty();
@@ -321,12 +326,8 @@ async fn send(
             match &named {
                 Some(named) => confirm_moved_commit(draft, named, found, args.yes)?,
                 None if !comments.is_empty() => {
-                    confirm_moved_draft(
-                        draft,
-                        head.as_deref().unwrap_or_default(),
-                        found,
-                        args.yes,
-                    )?;
+                    let seen = head_or_reported(head.as_deref(), found);
+                    confirm_moved_draft(draft, &seen, found, args.yes)?;
                 }
                 None => {}
             }
@@ -334,9 +335,11 @@ async fn send(
         // Read again once every question is answered (an editor, a prompt, a confirmation): a
         // draft changed meanwhile, in the browser or by another run, would be overwritten with
         // what was read before.
-        let now = drafted(api, found, rt.host(), &event, me, (args, comments.len())).await?;
-        let shape = |d: &[PullReview]| -> Vec<(ReviewId, String, i64)> {
-            d.iter().map(|d| (d.id, d.body.clone(), d.comments_count)).collect()
+        let now = drafted(api, found, rt.host(), &event, login, (args, comments.len())).await?;
+        let shape = |d: &[PullReview]| -> Vec<(ReviewId, String, i64, String)> {
+            d.iter()
+                .map(|d| (d.id, d.body.clone(), d.comments_count, d.commit_id.clone()))
+                .collect()
         };
         if shape(&now) != shape(&drafts) {
             return Err(usage(format!(
@@ -429,12 +432,19 @@ fn confirm_moved_commit(
 
 /// The pull request's head as its base repository has it: `refs/pull/N/head`, the commit Gitea
 /// files a review against and judges it stale by (`GetGitHeadRefName` in 28.4's `SubmitReview`).
-/// A fork's `head.sha` is its branch, which can be ahead of that. `head.sha` only when the ref is
-/// not there.
+/// `None` when the ref is not there: a fork's `head.sha` is its branch, which can be ahead of
+/// it, so a review is then sent with no commit, and Gitea takes its own ref.
 pub(crate) async fn base_head(api: &Api, found: &common::Found) -> Result<Option<String>> {
     let pulled = crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await?;
-    let branch = || found.pr.head.as_ref().map(|h| h.sha.clone());
-    Ok(pulled.or_else(branch).filter(|sha| !sha.is_empty()))
+    Ok(pulled.filter(|sha| !sha.is_empty()))
+}
+
+/// `head`, or, when the base repository's ref could not be read, the head `found` reports: what
+/// a draft's commit is compared with, never what a review is pinned to.
+fn head_or_reported(head: Option<&str>, found: &common::Found) -> String {
+    head.map(str::to_owned)
+        .or_else(|| found.pr.head.as_ref().map(|h| h.sha.clone()))
+        .unwrap_or_default()
 }
 
 /// [`base_head`] read afresh: with no `refs/pull/N/head`, the pull request is read again rather
@@ -500,10 +510,11 @@ async fn drafted(
     found: &common::Found,
     host: &HostKey,
     event: &ReviewStateType,
-    me: Option<&str>,
+    login: &super::lifecycle::Login,
     (args, comments): (&Args, usize),
 ) -> Result<Vec<PullReview>> {
-    let drafts = super::lifecycle::my_drafts(api, found, me).await?;
+    let drafts = super::lifecycle::my_drafts(api, found, login).await?;
+    let me = login.me();
     if *event != ReviewStateType::Pending {
         refuse_over(found, host, event, (&drafts, me.is_some()), args, comments)?;
         return Ok(drafts);
@@ -558,7 +569,8 @@ fn refuse_over(
         own.push(format!("{comments} inline comment{}", plural(k)));
     }
     if args.body.given() {
-        own.push("its body".to_owned());
+        // "this review's body"; "this review's 1 inline comment and its body".
+        own.push(if own.is_empty() { "body" } else { "its body" }.to_owned());
     }
     let words = if known {
         format!("pr review submit {n} --review {} {flag}", first.id)
@@ -591,7 +603,10 @@ fn refuse_over(
         )
     };
     if !own.is_empty() {
-        said.push_str(&format!(": this review's {} were not sent", own.join(" and ")));
+        // One comment, or the body alone, was; more than one thing, or comments, were.
+        let one = own.len() == 1 && comments <= 1;
+        let verb = if one { "was" } else { "were" };
+        said.push_str(&format!(": this review's {} {verb} not sent", own.join(" and ")));
     }
     let keep = if comments > 0 {
         format!(
@@ -719,6 +734,7 @@ async fn comments_on_diff(
 ) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
     let commit = base_head(api, found).await?;
+    let was = head_or_reported(commit.as_deref(), found);
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
         api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
@@ -727,10 +743,8 @@ async fn comments_on_diff(
     // on the old one's. Read the head again, and refuse if it moved.
     let now = base_head_now(api, found).await?.unwrap_or_default();
     let now = now.as_str();
-    if let Some(was) = commit.as_deref()
-        && !now.is_empty()
-        && now != was
-    {
+    let was = was.as_str();
+    if !was.is_empty() && !now.is_empty() && now != was {
         let short = |sha: &str| sha.chars().take(7).collect::<String>();
         return Err(usage(crate::output::table::defang_line(&format!(
             "#{}'s head moved from {} to {} while its diff was being read; run the review again \
@@ -774,7 +788,12 @@ struct Edited {
 /// be written, a private file in the temporary directory.
 ///
 /// Best effort: a failure to save is reported by not naming a path.
-fn save_draft(rt: &Runtime, found: &common::Found, text: &str, ext: &str) -> Option<PathBuf> {
+pub(super) fn save_draft(
+    rt: &Runtime,
+    found: &common::Found,
+    text: &str,
+    ext: &str,
+) -> Option<PathBuf> {
     keep_draft_in(&rt.config().dir().join("recover"), found, text, ext).or_else(|| {
         let prefix = draft_prefix(found);
         let target = support::fs::Target::Fresh { prefix: &prefix, ext };
@@ -982,12 +1001,31 @@ mod tests {
         fake_listing(reviews, reviews, me, head)
     }
 
+    /// [`fake_as`], `refs/pull/42/head` answered with `pull_ref`.
+    fn fake_ref(
+        reviews: &str,
+        me: Canned,
+        pull_ref: Canned,
+    ) -> Arc<gitea_core::http::FakeTransport> {
+        build_fake(reviews, reviews, me, pull_ref)
+    }
+
     /// [`fake_full`], whose reviews are `first` when first listed and `then` from then on.
     fn fake_listing(
         first: &str,
         then: &str,
         me: Canned,
         head: &str,
+    ) -> Arc<gitea_core::http::FakeTransport> {
+        build_fake(first, then, me, pull_ref(head))
+    }
+
+    /// [`fake_listing`], `refs/pull/42/head` answered with `head`.
+    fn build_fake(
+        first: &str,
+        then: &str,
+        me: Canned,
+        head: Canned,
     ) -> Arc<gitea_core::http::FakeTransport> {
         let lists = std::sync::atomic::AtomicUsize::new(0);
         let (first, then) = (first.to_owned(), then.to_owned());
@@ -997,8 +1035,7 @@ mod tests {
             "/api/v1/repos/o/r/pulls/42",
             Canned::json(200, PR),
         );
-        let fake =
-            testing::on(fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", pull_ref(head));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", head);
         let fake = testing::on(fake, "GET", "/api/v1/user", me);
         let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls/42/reviews", move |_| {
             let at_first = lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
@@ -1256,6 +1293,79 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("pending review 7"), "{e}");
+    }
+
+    /// Bug this prevents: with `refs/pull/42/head` unreadable, the review was pinned to the
+    /// pull request's `head.sha`, which for a fork is its branch and can be ahead of what the
+    /// base repository has. No commit is sent then; Gitea takes its own pull ref.
+    #[test]
+    fn with_no_pull_ref_no_commit_is_sent() {
+        let me = Canned::json(200, r#"{"login":"me"}"#);
+        let fake = fake_ref("[]", me, Canned::json(404, r#"{"message":"not found"}"#));
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert!(
+            sent(&fake).get("commit_id").is_none_or(serde_json::Value::is_null),
+            "{}",
+            sent(&fake)
+        );
+    }
+
+    /// Bug this prevents: a draft moved to another commit while this review was written was not
+    /// seen as changed (only its id, body and comment count were compared), so the commit read
+    /// before was sent back over it.
+    #[test]
+    fn a_draft_moved_to_another_commit_before_sending_is_refused() {
+        let was = r#"[{"id":7,"state":"PENDING","body":"a","comments_count":1,"commit_id":"abc","user":{"login":"me"}}]"#;
+        let now = r#"[{"id":7,"state":"PENDING","body":"a","comments_count":1,"commit_id":"n3w","user":{"login":"me"}}]"#;
+        let fake = fake_listing(was, now, Canned::json(200, r#"{"login":"me"}"#), "abc");
+        let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "--line", "README.md:1=x"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("changed"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: "its body were not sent". The verb follows the count.
+    #[test]
+    fn a_refused_verdict_says_was_or_were_by_count() {
+        for (extra, says) in [
+            (&["-b", "x"][..], "this review's body was not sent"),
+            (&["--line", "README.md:1=x"][..], "this review's 1 inline comment was not sent"),
+            (
+                &["--line", "README.md:1=x", "-b", "x"][..],
+                "this review's 1 inline comment and its body were not sent",
+            ),
+        ] {
+            let fake = fake_with(MY_DRAFT);
+            let mut argv = vec!["pr", "review", "42", "-R", "o/r", "-c"];
+            argv.extend_from_slice(extra);
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+            assert!(e.to_string().contains(says), "{extra:?}: {e}");
+        }
+    }
+
+    /// Bug this prevents: the "could not read who you are" note printed on every run of a token
+    /// without read:user, though it matters only when a pending review is in view.
+    #[test]
+    fn the_unknown_login_note_shows_only_with_a_draft_in_view() {
+        let said = testing::asides(|| {
+            let fake = fake_as("[]", no_read_user());
+            let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "b"];
+            testing::run_argv(&argv, fake, testing::checkout).unwrap();
+        });
+        assert!(said.iter().all(|s| !s.contains("who you are")), "{said:?}");
+        let said = testing::asides(|| {
+            let theirs = r#"[{"id":7,"state":"PENDING","user":{"login":"someone"}}]"#;
+            let fake = fake_as(theirs, no_read_user());
+            let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "b"];
+            testing::run_argv(&argv, fake, testing::checkout).unwrap();
+        });
+        assert_eq!(said.iter().filter(|s| s.contains("who you are")).count(), 1, "{said:?}");
     }
 
     /// Bug this prevents: reading `GET /user` once per draft lookup (twice a run, so its notice
