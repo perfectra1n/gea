@@ -21,6 +21,7 @@
 //! `gea` has to be able to tell "the user said no" from "the command broke", so the
 //! classification lives in exactly one function here.
 
+use crate::output::table::Cell;
 use std::io::{IsTerminal, Write as _};
 
 use gitea_core::config::{Config, Prompt};
@@ -755,23 +756,29 @@ pub fn confirm_typed(yes: YesArg, expected: &str, refusal: String) -> Result<()>
 /// The index and not the label, because callers pick from a list of structured things whose
 /// labels are for reading — matching the answer back by string comparison would break the moment
 /// two of them rendered the same way.
-pub fn select(needed: Needed<'_>, prompt: &str, options: &[String]) -> Result<usize> {
+///
+/// Each choice says what it holds, as a table cell does: a [`Cell::Name`] (a branch, a
+/// repository), a [`Cell::Prose`] (a title), or a [`Cell::Drawn`] label the caller built from
+/// text it defanged itself, drawn as it is.
+pub fn select(needed: Needed<'_>, prompt: &str, options: &[Cell]) -> Result<usize> {
     ensure_allowed(needed)?;
     let (prompt, shown) = (shown(prompt), shown_choices(options));
     prompted(needed, inquire::Select::new(&prompt, shown).raw_prompt()).map(|chosen| chosen.index)
 }
 
-/// Text a prompt draws, defanged: the picker writes to the terminal itself, past the output
-/// filter, and its question and choices are often what the server sent (a repository's name,
-/// a job's title).
+/// A prompt's own text (a question, a default, a help line, a confirmation), defanged as prose:
+/// the prompt writes to the terminal itself, past the output filter, and what it says often
+/// quotes the server (a job's title). A name in it is the caller's to defang as a name
+/// ([`crate::output::table::defang_line`]); what that leaves, prose leaves as it is.
 fn shown(text: &str) -> String {
-    crate::output::table::defang_line(text)
+    crate::output::table::defang_prose_line(text)
 }
 
-/// [`shown`] for a picker's choices. The picker answers with an index, so what is drawn can
-/// differ from the value it stands for.
-fn shown_choices(options: &[String]) -> Vec<String> {
-    options.iter().map(|o| shown(o)).collect()
+/// A picker's choices as they are drawn, each [as its kind is](Cell::shown). The picker answers
+/// with an index, so what is drawn can differ from the value it stands for.
+fn shown_choices(options: &[Cell]) -> Vec<String> {
+    let term = crate::output::Term::tty(80);
+    options.iter().map(|o| o.shown(&term)).collect()
 }
 
 /// One-of-many, as a picker on a terminal and a usage error naming `flag` otherwise.
@@ -796,7 +803,8 @@ pub fn choose(
                 )));
             }
             let question = shown(question);
-            let picker = inquire::Select::new(&question, shown_choices(&options));
+            let cells: Vec<Cell> = options.iter().map(|o| Cell::name(o.as_str())).collect();
+            let picker = inquire::Select::new(&question, shown_choices(&cells));
             let index = prompted(Needed::Flag(flag), picker.raw_prompt())?.index;
             Ok(options.into_iter().nth(index).unwrap_or_default())
         }
@@ -1027,6 +1035,25 @@ mod tests {
             "3 changes:\n  delete branch a^[]0;x^G of o/r\n  delete branch b of o/r\n  \
              delete branch c of o/r\nGo ahead with all 3?"
         );
+    }
+
+    /// Bug this prevents: a prompt's question escaping the RLM in a Hebrew title it quotes, and
+    /// a picker defanging as a name a label its caller had already shown as it meant to (a
+    /// description as prose). A question is prose; each choice says what it holds, as a table
+    /// cell does, and one the caller drew is drawn as it is.
+    #[test]
+    fn prompts_are_prose_and_choices_say_what_they_hold() {
+        use crate::output::table::Cell;
+        assert_eq!(shown("\u{5e9}\u{5dc}\u{200f} 1 2?"), "\u{5e9}\u{5dc}\u{200f} 1 2?");
+        assert_eq!(shown("a\x1b]0;x\x07"), "a^[]0;x^G");
+        let choices = shown_choices(&[
+            Cell::name("main\u{200b}"),
+            Cell::prose("Fix \u{200f}it"),
+            Cell::drawn("o/r  about \u{200f}"),
+        ]);
+        assert_eq!(choices, ["main\\u{200b}", "Fix \u{200f}it", "o/r  about \u{200f}"]);
+        let asked = confirmation(&Action::Fragment("delete \u{5e9}\u{200f}"));
+        assert!(asked.contains("\u{5e9}\u{200f}"), "{asked:?}");
     }
 
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the
@@ -1321,7 +1348,7 @@ mod tests {
             ("secret", secret(n, "q").map(drop)),
             ("secret_with_help", secret_with_help(n, "q", Some("h")).map(drop)),
             ("secret_confirmed", secret_confirmed(n, "q").map(drop)),
-            ("select", select(n, "q", &two).map(drop)),
+            ("select", select(n, "q", &[Cell::name("a"), Cell::name("b")]).map(drop)),
             ("choose", choose(true, "q", "--x", two.clone()).map(drop)),
             ("ask_yes_no", ask_yes_no(n, "q").map(drop)),
             ("confirm", confirm(YesArg::default(), Action::Question("q"))),

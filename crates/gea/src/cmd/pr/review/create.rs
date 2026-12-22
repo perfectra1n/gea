@@ -29,6 +29,7 @@
 //! will ever show it (measured on 28.1), so without the check a typo is a comment that silently
 //! never existed.
 
+use crate::output::table::Cell;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -331,8 +332,7 @@ async fn expand(
 
 /// The verdict for an editor review given none on the command line, asked for on a terminal.
 fn ask_verdict() -> Result<ReviewStateType> {
-    let options: Vec<String> =
-        ["Approve", "Comment", "Request changes", "Save as pending"].map(str::to_owned).to_vec();
+    let options = ["Approve", "Comment", "Request changes", "Save as pending"].map(Cell::prose);
     let chosen = interact::select(
         Needed::Flag("--approve, --comment, --request-changes or --pending"),
         "Submit the review as",

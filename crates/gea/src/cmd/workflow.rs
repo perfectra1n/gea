@@ -645,7 +645,7 @@ impl Asker for Terminal {
     }
 
     fn choice(&self, input: &yaml::Input) -> Result<String> {
-        let shown: Vec<String> = input.options.iter().map(|o| defang_line(o)).collect();
+        let shown: Vec<Cell> = input.options.iter().map(|o| Cell::name(o.as_str())).collect();
         let name = defang_line(&input.name);
         let chosen = support::interact::select(INPUT_FLAG, &name, &shown)?;
         input

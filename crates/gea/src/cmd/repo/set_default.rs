@@ -20,6 +20,7 @@
 //! work without one — which is why the resolver reads that value *verbatim* rather than looking at
 //! the URL again.
 
+use crate::output::table::Cell;
 use clap::Args as ClapArgs;
 use gitea_core::Result;
 use gitea_core::context::{
@@ -195,8 +196,8 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
         return Err(usage("this checkout has no Git remotes".to_owned()));
     }
 
-    let mut labels: Vec<String> = candidates.iter().map(Candidate::label).collect();
-    labels.push("none (disable automatic repository selection)".to_owned());
+    let mut labels: Vec<Cell> = candidates.iter().map(|c| Cell::name(c.label())).collect();
+    labels.push(Cell::prose("none (disable automatic repository selection)"));
 
     let chosen = support::interact::select(
         support::interact::Needed::Value("the repository to use (pass it as `owner/name`)"),

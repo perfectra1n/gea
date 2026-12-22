@@ -1199,7 +1199,8 @@ mod tests {
     /// means it `// name on purpose: <why>`.
     #[test]
     fn prose_is_not_shown_through_the_name_filter() {
-        const PROSE: &[&str] = &["title", "body", "description", "message", "subject", "full_name"];
+        const PROSE: &[&str] =
+            &["title", "display_title", "body", "description", "message", "subject", "full_name"];
         const SINKS: &[&str] = &["defang_line(", "Cell::name(", "fact_name(", "name_row("];
         // The receivers whose `full_name` is a repository's `owner/name`.
         const REPOS: &[&str] = &["repo", "r", "fork", "parent", "source", "updated"];

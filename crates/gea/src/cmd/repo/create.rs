@@ -9,6 +9,7 @@
 //! Everything else this command does is orchestration: one API call, then up to four `git`
 //! invocations for `--source`, `--push` and `--clone`.
 
+use crate::output::table::Cell;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -545,7 +546,7 @@ pub(crate) fn visibility(rt: &Runtime, public: bool, private: bool) -> Result<bo
             support::interact::why_not_asked_rt(rt)
         )));
     }
-    let labels: Vec<String> = VISIBILITY.iter().map(|s| (*s).to_owned()).collect();
+    let labels: Vec<Cell> = VISIBILITY.iter().map(|s| Cell::prose(*s)).collect();
     Ok(support::interact::select(
         support::interact::Needed::Flag("--public or --private"),
         "Visibility",
