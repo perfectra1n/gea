@@ -132,11 +132,40 @@ pub fn stream_is_terminal(stream: Stream) -> bool {
     is_terminal(stream)
 }
 
+/// Whether `stream` is a regular file (`> out.txt`), by its descriptor: where output is
+/// written as its exact bytes, whatever terminal it is drawn for.
+pub fn stream_is_a_file(stream: Stream) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = testing::FILE.with(std::cell::Cell::get) {
+        return answer;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let stat = match stream {
+            Stream::Stdout => rustix::fs::fstat(std::io::stdout().as_fd()),
+            Stream::Stderr => rustix::fs::fstat(std::io::stderr().as_fd()),
+        };
+        stat.is_ok_and(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_file())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        false
+    }
+}
+
 /// Test seams for the process's own streams.
 #[cfg(test)]
 pub mod testing {
     thread_local! {
         pub(super) static STREAMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        pub(super) static FILE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Have [`super::stream_is_a_file`] answer `answer` on this thread.
+    pub fn stdout_is_a_file(answer: bool) {
+        FILE.with(|f| f.set(Some(answer)));
     }
 
     /// Have [`super::stream_is_terminal`] answer `answer` on this thread, whatever the real

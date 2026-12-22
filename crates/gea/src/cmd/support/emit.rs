@@ -189,6 +189,19 @@ impl Dest {
         }
     }
 
+    /// Whether what is written here lands in a regular file (`> out.txt`, or `--output`
+    /// naming one), which gets the exact bytes whatever terminal it is drawn for; a test's
+    /// buffer is not one.
+    fn is_a_file(&self) -> bool {
+        let Self::Lazy { sink, .. } = self;
+        match sink {
+            Sink::Output(Some(path)) => std::fs::metadata(path).is_ok_and(|m| m.is_file()),
+            Sink::Output(None) => output::tty::stream_is_a_file(output::Stream::current()),
+            #[cfg(test)]
+            Sink::Buffer(_) | Sink::ClosedPipe => false,
+        }
+    }
+
     fn drawn_for(&self, console: &Term) -> Term {
         let Self::Lazy { sink, .. } = self;
         match sink {
@@ -595,23 +608,15 @@ impl Emit {
                 self.machine_flag
             )));
         }
-        // For a terminal, forced (`GEA_FORCE_TTY`, often to `less -R`) or not, text is filtered,
-        // so what a server planted cannot act on it. Bytes that are not text (an archive) are
-        // decoded for display only on a terminal they really reach; elsewhere they are written
-        // whole.
-        if guard && self.term.tty {
+        // The destination decides. A regular file gets the exact bytes, whatever terminal it is
+        // drawn for (an archive saved with `> f` under `GEA_FORCE_TTY`). Otherwise a terminal,
+        // forced (`| less -R`) or real, gets the text decoded and filtered, so nothing a server
+        // planted acts on it; a plain pipe gets the exact bytes.
+        if guard && self.term.tty && !self.dest.borrow().is_a_file() {
             let mut bytes = Vec::new();
             render(&mut bytes)?;
-            return match String::from_utf8(bytes) {
-                Ok(text) => self.write_human(output::table::without_bom(&text)),
-                Err(binary) if !self.dest.borrow().reaches_a_terminal(&self.term) => {
-                    self.write_bytes(binary.as_bytes())
-                }
-                Err(binary) => {
-                    let text = String::from_utf8_lossy(binary.as_bytes()).into_owned();
-                    self.write_human(output::table::without_bom(&text))
-                }
-            };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            return self.write_human(output::table::without_bom(&text));
         }
         let mut dest = self.dest.borrow_mut();
         let out = open(&mut dest)?;
@@ -1153,25 +1158,31 @@ mod tests {
         assert_eq!(printed.text(), "ab\tcd");
     }
 
-    /// Bug this prevents: `GEA_FORCE_TTY=1 gea web o/r/archive/main.zip > main.zip` writing
-    /// a broken archive, because a body for a forced terminal was decoded as UTF-8 even though
-    /// the bytes went into a file. A body that is not text is written as its bytes where they
-    /// really go is not a terminal; text is filtered for the terminal asked for, forced or
-    /// not, so `GEA_FORCE_TTY=1 gea wiki view | less -R` still gets no escape sequence a page
-    /// planted.
+    /// Bug this prevents: plain text decided by whether it is valid UTF-8, which is wrong both
+    /// ways: one invalid byte let a page's escapes through `GEA_FORCE_TTY=1 gea … | less -R`,
+    /// and a valid-UTF-8 binary (a plain `.tar`) was still filtered into a file. The
+    /// destination decides: a regular file gets the exact bytes; otherwise a terminal, forced
+    /// or real, gets them decoded and filtered; a plain pipe gets the exact bytes.
     #[test]
-    fn a_forced_terminal_filters_text_and_leaves_binary_whole() {
+    fn the_destination_decides_between_exact_bytes_and_filtered_text() {
         crate::output::tty::testing::streams_are_terminals(false);
-        let run = |body: &'static [u8]| {
+        let run = |term: Term, to_a_file: bool, body: &'static [u8]| {
+            crate::output::tty::testing::stdout_is_a_file(to_a_file);
             let printed = crate::output::capture::install();
-            let mut e = Emit::plain(&GlobalOpts::default()).bind(&Term::tty(80));
+            let mut e = Emit::plain(&GlobalOpts::default()).bind(&term);
             let written = e.render_text(|w| w.write_all(body));
             crate::output::capture::release();
             written.unwrap();
             printed.bytes()
         };
-        assert_eq!(run(b"PK\x03\x04\xff\x00"), b"PK\x03\x04\xff\x00");
-        assert_eq!(run(b"page \x1b]0;x\x07 text"), b"page ^[]0;x^G text");
+        // A forced terminal into a pipe (`| less -R`): an invalid byte does not stop the filter.
+        let piped = run(Term::tty(80), false, b"page \xff \x1b]0;x\x07 text");
+        assert_eq!(piped, "page \u{fffd} ^[]0;x^G text".as_bytes());
+        // A forced terminal into a file: a tar's NULs and its valid-UTF-8 bytes arrive whole.
+        let tar: &[u8] = b"ustar\x00\x00name\x1b[0m";
+        assert_eq!(run(Term::tty(80), true, tar), tar);
+        // A plain pipe: exact bytes.
+        assert_eq!(run(Term::piped(), false, b"a\xff\x1b[0m"), b"a\xff\x1b[0m");
     }
 
     /// Bug this prevents: a server answering with an empty token and gea reporting success
