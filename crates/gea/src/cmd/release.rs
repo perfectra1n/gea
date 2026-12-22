@@ -1054,8 +1054,8 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
 async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
     let release = shared::release_by_tag(cx, &a.target.tag).await?;
     let asset = asset_named(&release, cx.repo()?, &a.name)?;
-    // Against the asset's own name, not the one typed: a lookup ignores case, so `A.TGZ` finds
-    // `a.tgz`, and renaming it to `A.TGZ` is a change.
+    // The asset's own name, which the lookup matched exactly: renaming `a.tgz` to `A.tgz` is a
+    // change.
     if a.new_name.as_str() == asset.name {
         return Err(support::usage(format!(
             "the asset is already called {}",
@@ -1105,17 +1105,32 @@ const ASSET: resolve::Noun = resolve::Noun {
     prose: false,
 };
 
-/// The one asset of `release` (of `repo`) that `name` names, by the rule every lookup by name
-/// follows: ignoring case, as the upload and download checks compare names, an exact match
-/// winning. Several (Gitea accepts two assets of one name) are refused with the by-id commands,
-/// since a name cannot tell them apart.
+/// The one asset of `release` (of `repo`) called exactly `name`, case included, for the commands
+/// that delete or rename one: a release can hold `a.tgz` and `A.tgz`, and a deletion typed a
+/// second time must not find the other. A name that matches only ignoring case is refused with
+/// the asset it would have been. Several of one name (Gitea accepts two) are refused with the
+/// by-id commands, since a name cannot tell them apart.
 fn asset_named<'a>(release: &'a Release, repo: &RepoSlug, name: &str) -> Result<&'a Attachment> {
-    resolve::pick(&release.assets, name, |a| a.name.as_str(), Matching::IgnoreCase).map_err(
-        |miss| {
-            let collection = assets_route(repo, release);
-            miss.into_error(ASSET, name, &release.tag_name, &collection, |a| a.id.to_string())
-        },
-    )
+    let miss = match resolve::pick(&release.assets, name, |a| a.name.as_str(), Matching::Exact) {
+        Ok(hit) => return Ok(hit),
+        Err(miss) => miss,
+    };
+    let near: Vec<String> = release
+        .assets
+        .iter()
+        .filter(|a| same_asset_name(&a.name, name))
+        .map(|a| crate::output::table::defang_quoted(&a.name))
+        .collect();
+    if matches!(miss, resolve::Miss::None { .. }) && !near.is_empty() {
+        return Err(support::usage(format!(
+            "{} has no asset called exactly {}; did you mean {}?",
+            defang_line(&release.tag_name),
+            crate::output::table::defang_quoted(name),
+            near.join(" or ")
+        )));
+    }
+    let collection = assets_route(repo, release);
+    Err(miss.into_error(ASSET, name, &release.tag_name, &collection, |a| a.id.to_string()))
 }
 
 /// The API route `release`'s assets live at, for the commands that reach one by id.
@@ -3394,9 +3409,10 @@ mod tests {
     }
 
     /// Bug this prevents: `delete-asset v1 a.tgz` with two assets of that name (Gitea accepts
-    /// them) deleting the first and reporting success, and `delete-asset v1 A.TGZ` failing
-    /// although upload, download and `--clobber` all take it for the same name. A name matches
-    /// ignoring case, and twins are refused with the commands that reach each by id.
+    /// them) deleting the first and reporting success, and `delete-asset v1 A.TGZ` run a second
+    /// time deleting `a.tgz`. A name matches exactly; one that matches only ignoring case is
+    /// refused with the asset it would have been, and twins with the commands that reach each by
+    /// id.
     #[tokio::test]
     async fn an_asset_name_matches_ignoring_case_and_twins_are_refused() {
         let twins = r#"{"id": 3, "tag_name": "v1.0.0", "name": "First", "draft": false,
@@ -3437,6 +3453,10 @@ mod tests {
             names: Vec::from(["CHECKSUMS.TXT".to_owned()]),
             yes: YesArg { yes: true },
         };
+        let e = delete_asset(&mut cx, &args).await.unwrap_err();
+        assert!(e.to_string().contains(r#"did you mean "checksums.txt"?"#), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() == "GET"), "nothing is deleted");
+        let args = DeleteAssetArgs { names: Vec::from(["checksums.txt".to_owned()]), ..args };
         delete_asset(&mut cx, &args).await.unwrap();
         assert_eq!(
             fake.calls_to(&method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/3/assets/12")
@@ -3467,10 +3487,9 @@ mod tests {
         assert_eq!(text(&buf), "Renamed asset \"checksums.txt\" to \"SHA256SUMS\" on v1.0.0\n");
     }
 
-    /// Bug this prevents: `edit-asset v1 checksums.TXT --name checksums.TXT` refused as "already
-    /// called" because the name typed was compared, not the asset's own `checksums.txt`, so a
-    /// rename that only changes case could not be made; and the success line naming the asset
-    /// as typed rather than as it was called.
+    /// Bug this prevents: `edit-asset v1 checksums.txt --name checksums.TXT` refused as "already
+    /// called", so a rename that only changes case could not be made; and the success line
+    /// naming the asset other than as it was called. The asset is named exactly.
     #[tokio::test]
     async fn edit_asset_compares_with_the_assets_own_name() {
         let fake = Arc::new(by_tag().on(
@@ -3483,7 +3502,7 @@ mod tests {
         let mut cx = cx(fake.clone(), &buf, &globals, Term::piped());
         let args = EditAssetArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
-            name: "checksums.TXT".to_owned(),
+            name: "checksums.txt".to_owned(),
             new_name: "checksums.TXT".parse().unwrap(),
         };
         edit_asset(&mut cx, &args).await.unwrap();
@@ -3492,15 +3511,23 @@ mod tests {
         assert_eq!(patch[0].body_str(), r#"{"name":"checksums.TXT"}"#);
         assert_eq!(text(&buf), "Renamed asset \"checksums.txt\" to \"checksums.TXT\" on v1.0.0\n");
 
-        // The asset's own name again is still nothing to change, however it was typed.
+        // The asset's own name again is nothing to change.
         let args = EditAssetArgs {
             target: TagArgs { tag: "v1.0.0".to_owned() },
-            name: "CHECKSUMS.TXT".to_owned(),
+            name: "checksums.txt".to_owned(),
             new_name: "checksums.txt".parse().unwrap(),
         };
         let e = edit_asset(&mut cx, &args).await.unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("already called \"checksums.txt\""), "{e}");
+        // A name that matches only ignoring case renames nothing.
+        let args = EditAssetArgs {
+            target: TagArgs { tag: "v1.0.0".to_owned() },
+            name: "CHECKSUMS.TXT".to_owned(),
+            new_name: "sums.txt".parse().unwrap(),
+        };
+        let e = edit_asset(&mut cx, &args).await.unwrap_err();
+        assert!(e.to_string().contains("did you mean"), "{e}");
     }
 
     /// Bug this prevents: two assets of one name, which Gitea accepts and a download then
