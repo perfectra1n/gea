@@ -502,7 +502,8 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
         removing_on_error(gone.as_deref(), move || -> io::Result<Box<dyn Write>> {
             let meta = file.metadata()?;
             let kind = Kind::of(&meta);
-            match verdict(kind, owner(&meta), effective_uid(), || narrow(&file)) {
+            let origin = if made.is_some() { Origin::Made } else { Origin::Found };
+            match verdict(kind, origin, owner(&meta), effective_uid(), || narrow(&file)) {
                 Verdict::Write => {}
                 Verdict::WriteAndWarn(e) => {
                     let _ = writeln!(
@@ -557,6 +558,13 @@ impl Kind {
     }
 }
 
+/// Whether the file a credential is bound for was made by this run's open or was there before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Made,
+    Found,
+}
+
 /// What becomes of a file a credential is bound for.
 #[derive(Debug)]
 enum Verdict {
@@ -570,10 +578,12 @@ enum Verdict {
 }
 
 /// The verdict on a file of `kind` owned by `file_uid` for a process whose effective uid is
-/// `euid`. Every kind but a device is held to its owner, read from the owner rather than from
-/// whether `narrow` works; `narrow` runs only on the user's own regular file.
+/// `euid`. Every kind but a device that was there before (`origin`) is held to its owner, read
+/// from the owner rather than from whether `narrow` works; `narrow` runs only on the user's own
+/// regular file, or one this run made.
 fn verdict(
     kind: Kind,
+    origin: Origin,
     file_uid: u32,
     euid: u32,
     narrow: impl FnOnce() -> io::Result<()>,
@@ -581,7 +591,9 @@ fn verdict(
     if kind == Kind::Device {
         return Verdict::Write;
     }
-    if file_uid != euid {
+    // A file this run made is the user's, whatever owner the filesystem reports for it (CIFS,
+    // vfat with `uid=`, NFS with root squash report another).
+    if origin == Origin::Found && file_uid != euid {
         return Verdict::Refuse;
     }
     if kind != Kind::Regular {
@@ -1154,16 +1166,37 @@ mod tests {
     fn ownership_is_read_from_the_owner_not_from_chmod() {
         let failed = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
         let regular = Kind::Regular;
-        assert!(matches!(verdict(regular, 1000, 1000, || Ok(())), Verdict::Write));
-        assert!(matches!(verdict(regular, 1000, 1000, failed), Verdict::WriteAndWarn(_)));
-        assert!(matches!(verdict(regular, 0, 1000, || Ok(())), Verdict::Refuse));
-        assert!(matches!(verdict(regular, 0, 1000, failed), Verdict::Refuse));
+        assert!(matches!(verdict(regular, Origin::Found, 1000, 1000, || Ok(())), Verdict::Write));
+        assert!(matches!(
+            verdict(regular, Origin::Found, 1000, 1000, failed),
+            Verdict::WriteAndWarn(_)
+        ));
+        assert!(matches!(verdict(regular, Origin::Found, 0, 1000, || Ok(())), Verdict::Refuse));
+        assert!(matches!(verdict(regular, Origin::Found, 0, 1000, failed), Verdict::Refuse));
         // The effective uid is the owner of a file this process makes.
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let mine = dir.path().join("mine");
         std::fs::write(&mine, "").unwrap();
         assert_eq!(effective_uid(), std::fs::metadata(&mine).unwrap().uid());
+    }
+
+    /// Bug this prevents: `--output` on CIFS, a vfat mount with `uid=` or NFS with root
+    /// squash, where a file reports an owner other than whoever made it: gea made the file,
+    /// read the owner as someone else's, removed it and refused. A file this run created is
+    /// the user's by construction; only one that was there before is held to its owner.
+    #[test]
+    fn a_file_this_run_made_is_not_held_to_its_reported_owner() {
+        let failed = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(matches!(verdict(Kind::Regular, Origin::Made, 0, 1000, || Ok(())), Verdict::Write));
+        assert!(matches!(
+            verdict(Kind::Regular, Origin::Made, 0, 1000, failed),
+            Verdict::WriteAndWarn(_)
+        ));
+        assert!(matches!(
+            verdict(Kind::Regular, Origin::Found, 0, 1000, || Ok(())),
+            Verdict::Refuse
+        ));
     }
 
     /// **Security.** Bug this prevents: a credential written into a FIFO or a socket someone
@@ -1174,9 +1207,9 @@ mod tests {
     #[test]
     fn every_kind_of_file_but_a_device_is_held_to_its_owner() {
         let never = || -> io::Result<()> { panic!("only a regular file is narrowed") };
-        assert!(matches!(verdict(Kind::Other, 0, 1000, never), Verdict::Refuse));
-        assert!(matches!(verdict(Kind::Other, 1000, 1000, never), Verdict::Write));
-        assert!(matches!(verdict(Kind::Device, 0, 1000, never), Verdict::Write));
+        assert!(matches!(verdict(Kind::Other, Origin::Found, 0, 1000, never), Verdict::Refuse));
+        assert!(matches!(verdict(Kind::Other, Origin::Found, 1000, 1000, never), Verdict::Write));
+        assert!(matches!(verdict(Kind::Device, Origin::Found, 0, 1000, never), Verdict::Write));
     }
 
     /// Bug this prevents: `--output fifo` with nobody reading it hanging the command in `open`,
