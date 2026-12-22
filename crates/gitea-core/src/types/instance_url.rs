@@ -139,42 +139,14 @@ pub fn holds_a_url_password(raw: &str) -> bool {
     url_userinfos(raw).any(|userinfo| userinfo.contains(':'))
 }
 
-/// Whether a URL anywhere in `raw` has a token for its user (`https://TOKEN@…`), as tokens are
-/// often written with no password: a user that starts with a forge's token prefix (`ghp_`,
-/// `github_pat_`, `glpat-`, …), or a run of 20 or more letters, digits, `_` and `-` with a
-/// digit in it (Gitea's own tokens are 40 hex digits). A login (`git`, `alice`) is not one.
-pub fn holds_a_url_token(raw: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "gloas-",
-        "glrt-",
-        "gldt-",
-        "glptt-",
-        "xoxb-",
-        "xoxp-",
-    ];
-    url_userinfos(raw).filter(|userinfo| !userinfo.contains(':')).any(|user| {
-        let long = user.len() >= 20
-            && user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            && user.bytes().any(|b| b.is_ascii_digit());
-        long || PREFIXES.iter().any(|p| user.starts_with(p))
-    })
-}
-
 /// The userinfo of every URL in `raw`: after each `://`, up to the next whitespace, the text
 /// before an `@`. Ended at the authority's end (`/`, `?` or `#`) when an `@` comes before it,
 /// as a URL parser reads one; else, as [`credentials_before_a_repository`] reads a password
 /// with a `/` in it, at an `@` after a `user:` that a host follows (a real one, `localhost`, or
-/// a one-word host before an OWNER/NAME path: `https://ada:pa/ss@forge.test/…`), so a password's `/`, `?` or `#` does not end it; never
-/// after a `HOST:PORT`. An `@` in a path (`https://h/o/r/@x`, `https://h:4873/@acme.io`) is no
-/// userinfo.
-fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
+/// a one-word host before an OWNER/NAME path: `https://ada:pa/ss@forge.test/…`), so a
+/// password's `/`, `?` or `#` does not end it; never after a `HOST:PORT`. An `@` in a path
+/// (`https://h/o/r/@x`, `https://h:4873/@acme.io`) is no userinfo.
+pub fn url_userinfos(raw: &str) -> impl Iterator<Item = &str> {
     raw.match_indices("://").filter_map(|(i, _)| {
         let rest = &raw[i + 3..];
         let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
@@ -789,27 +761,6 @@ mod tests {
         ] {
             assert!(!written_as_address(scoped), "{scoped}");
             assert!(!holds_a_url_password(scoped), "{scoped}");
-        }
-    }
-
-    /// A URL's user alone is a credential when it is shaped like a token: a forge's token
-    /// prefix, or a long run of letters and digits. A login (`git`, `alice`) is not.
-    #[test]
-    fn a_token_for_a_user_is_found_in_a_url() {
-        for token in [
-            "Mirror to https://ghp_abcdefghij0123456789@github.com/x",
-            "see https://glpat-abcdefghij0123@gitlab.example/x",
-            "https://0123456789abcdef0123456789abcdef01234567@forge.test/o/r",
-        ] {
-            assert!(holds_a_url_token(token), "{token}");
-        }
-        for login in [
-            "Mirror to https://git@github.com/acme/x",
-            "https://alice@forge.test/o/r",
-            "https://forge.test/o/r",
-            "https://ada:s3cret@forge.test/o/r",
-        ] {
-            assert!(!holds_a_url_token(login), "{login}");
         }
     }
 

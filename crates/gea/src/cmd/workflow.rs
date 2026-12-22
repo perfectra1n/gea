@@ -1103,19 +1103,18 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 }
 
 /// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`, which may hold
-/// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL, a plain login in it
-/// included (`Mirror to https://git@github.com/acme/x`). Refused here only when written as a
-/// URL, punctuation around it aside, which would be matched by its last segment; when it holds
-/// a URL with a password, or with a token for its user
-/// ([`gitea_core::types::holds_a_url_token`]); or when a file (which is sent as typed when it
-/// cannot be read) holds a URL with any userinfo, or surely a password
-/// ([`gitea_core::types::carries_credentials`]). A display name that looks like an address is
+/// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL, `git`'s login in it
+/// included (`Mirror to https://git@github.com/acme/x`). Refused here when written as a URL,
+/// punctuation around it aside, which would be matched by its last segment; when it holds a URL
+/// with any other userinfo (a password, a token, or a user name, which no shape tells from a
+/// token); or when a file (which is sent as typed when it cannot be read) holds a URL with any
+/// userinfo, or surely a password ([`gitea_core::types::carries_credentials`]). The refusal
+/// names the file name, which always works. A display name that looks like an address is
 /// compared with the repository's names first, in [`resolve_file`], and refused there only
 /// when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
     if gitea_core::types::written_as_url(gitea_core::types::unwrapped(raw))
-        || gitea_core::types::holds_a_url_password(raw)
-        || gitea_core::types::holds_a_url_token(raw)
+        || gitea_core::types::url_userinfos(raw).any(|userinfo| userinfo != "git")
         || (looks_like_file(raw)
             && (gitea_core::types::written_as_address(raw)
                 || gitea_core::types::carries_credentials(raw)))
@@ -1139,7 +1138,8 @@ pub(crate) fn workflow_file_arg(raw: &str) -> std::result::Result<String, crate:
 /// The refusal of a workflow argument that is an address, which names the way that works.
 fn address_refused(raw: &str) -> crate::args::Refusal {
     crate::args::Refusal::new(format!(
-        "{} is an address, not a workflow; name its file name (ci.yml) or its path",
+        "{} is an address, not a workflow; name the workflow by its file name (ci.yml), which \
+         always works, or by its path",
         gitea_core::types::masked(raw)
     ))
 }
@@ -1681,15 +1681,19 @@ mod tests {
             "Mirror to https://ada:s3/cret@forge.test/acme/x",
             "Mirror to https://ada:s3?cret@forge.test/acme/x",
             "Mirror to https://ada:s3#cret@forge.test/acme/x",
-            // A user that is a token (`https://TOKEN@…`) is a credential with no password.
+            // Any userinfo but `git`'s, a token or a user name alike: no shape tells them apart.
             "Mirror to https://ghp_s3cretTokenValue0123@github.com/acme/x",
             "Mirror to https://0123456789abcdef0123s3cret0123456789abcd@forge.test/acme/x",
+            "Mirror to https://s3cret@github.com/acme/x",
+            "Mirror to https://alice@forge.test/acme/x",
             // A file is sent as typed when it cannot be read, so a user in a URL in it is too.
             "x=https://TOKEN@forge.test/o/r/ci.yml",
         ] {
             let e = workflow_arg(raw).unwrap_err().to_string();
             let shown = !e.contains("s3cret") && !e.contains("p@ss") && !e.contains("cret@");
             assert!(e.contains("not a workflow") && shown, "{e}");
+            // The way that always works is named.
+            assert!(e.contains("file name") && e.contains("always works"), "{e}");
         }
         for ok in [
             // A workflow's name may mention a URL; only a value that is one is refused.
