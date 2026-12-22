@@ -745,6 +745,9 @@ fn refuse_over(
     let hint = if known {
         let delete = found.command(host, &format!("pr review delete {n} --review {}", first.id));
         format!("{keep}finish the draft with `{submit}`, or discard it with `{delete}`")
+    } else if drafts.len() > 1 {
+        // `submit` would be refused too: without a login, several drafts cannot be told apart.
+        "use a token with read:user, to tell whose each draft is".to_owned()
     } else {
         format!(
             "{keep}finish your draft with `{submit}`, or use a token with read:user to tell whose \
@@ -1607,6 +1610,21 @@ mod tests {
         let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
         assert!(e.to_string().contains("changed"), "{e}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: without a login and two drafts in view, the refusal of a verdict
+    /// suggested `submit`, which is then refused for the same reason. Only read:user is offered.
+    #[test]
+    fn with_no_login_and_two_drafts_only_read_user_is_suggested() {
+        let fake = fake_as(MY_DRAFT, no_read_user());
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("read:user") && !hint.contains("review submit"), "{hint}");
     }
 
     /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
