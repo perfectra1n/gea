@@ -68,10 +68,11 @@ fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
     // A script changed by hand (a line added after gea's marker) is someone's own: left as it
     // is, and said.
     if crate::cmd::completion::edited(&installed) {
+        let kind = crate::cmd::completion::kind_of(&installed);
         return Err(format!(
             "it was changed after gea wrote it, so it was left as it is; to bring it up to date, \
-             write it again with `gea completion {} > FILE` and add your lines back",
-            file.shell
+             write it again with `gea {} > FILE` and add your lines back",
+            crate::cmd::completion::regenerate_args(file.shell, kind).join(" ")
         ));
     }
     let kind = crate::cmd::completion::kind_of(&installed);
@@ -207,6 +208,22 @@ mod tests {
         let results = refresh(&bin, &installed(&host(root), root));
         assert!(results[0].1.as_ref().is_err_and(|e| e.contains("changed")), "{results:?}");
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), edited);
+    }
+
+    /// Bug this prevents: an edited `--static` script told to be written again with plain
+    /// `gea completion fish`, which writes the dynamic kind.
+    #[test]
+    fn an_edited_static_script_is_told_to_use_static() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fish = root.join(".config/fish/completions/gea.fish");
+        std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
+        let edited = "complete -c gea\n# gea 0.0.1 static completion\ncomplete -c g -w gea\n";
+        std::fs::write(&fish, edited).unwrap();
+        let bin = fake_binary(root, r##"echo "# args: $*""##);
+        let results = refresh(&bin, &installed(&host(root), root));
+        let said = results[0].1.as_ref().expect_err("left");
+        assert!(said.contains("gea completion fish --static"), "{said}");
     }
 
     /// A script that cannot be read (not UTF-8 or UTF-16) is left as it is, and said: its kind

@@ -336,8 +336,10 @@ fn is_marker(line: &str) -> bool {
 /// dynamic script: that one upgrade moves a script to the dynamic kind, and
 /// `gea completion <shell> --static` puts the static one back.
 pub fn kind_of(script: &str) -> Kind {
-    let last = last_line(script).unwrap_or_default();
-    match last.split_whitespace().collect::<Vec<_>>().as_slice() {
+    // The marker wherever it is: lines the user added after it ([`edited`]) do not change what
+    // gea wrote.
+    let marker = script.lines().rev().map(str::trim).find(|l| is_marker(l)).unwrap_or_default();
+    match marker.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["#", "gea", _, "dynamic", "completion"] => Kind::Dynamic,
         _ => Kind::Static,
     }

@@ -606,9 +606,10 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
             // Someone's own lines are in it: said, with no command that writes over them.
             Some(t) if crate::cmd::completion::edited(t) => {
                 problems.push(format!(
-                    "{} was changed after gea wrote it; write it again with `gea completion \
-                     {shell}` and add your lines back to bring it up to date",
-                    path.display()
+                    "{} was changed after gea wrote it; write it again with `{}` and add your \
+                     lines back to bring it up to date",
+                    path.display(),
+                    regenerate(program, shell, Some(t)).join(" ")
                 ));
                 continue;
             }
@@ -939,6 +940,16 @@ mod tests {
         let c = completion(&[("fish".to_owned(), path, edited)], "gea");
         assert!(c.detail.contains("changed"), "{}", c.detail);
         assert!(c.fix.is_none(), "{:?}", c.fix);
+    }
+
+    /// Bug this prevents: an edited `--static` script told to be written again with plain
+    /// `gea completion zsh`, which writes the dynamic kind.
+    #[test]
+    fn an_edited_static_script_is_told_to_use_static() {
+        let path = PathBuf::from("/c/_gea");
+        let edited = Some("#compdef gea\n# gea 0.0.1 static completion\nmine\n".to_owned());
+        let c = completion(&[("zsh".to_owned(), path, edited)], "gea");
+        assert!(c.detail.contains("gea completion zsh --static"), "{}", c.detail);
     }
 
     /// Bug this prevents: a script this version wrote, with the user's own line added after it,
