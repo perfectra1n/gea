@@ -125,6 +125,8 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     } else {
         None
     };
+    // Closed or merged when first read, before the watch began: how its stop is worded.
+    let already = found.pr.merged || found.pr.state == StateType::Closed;
     // What a watch saw last before it stopped on a closed or merged pull request, and it.
     let stopped: std::cell::RefCell<Option<(Observed, PullRequest)>> = Default::default();
     // The pull request as the last poll read it: whether a merge is still there to advise.
@@ -146,7 +148,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             && (now.merged || now.state == StateType::Closed)
             && !status_checks::settled(&observed.status)
         {
-            let e = gone(&now);
+            let e = gone(&now, already);
             *stopped.borrow_mut() = Some((observed, now));
             return Err(e);
         }
@@ -168,7 +170,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
             let shown = status_checks::present(rt, emit, &last.status, at);
             return match shown {
                 Err(e) if e.exit_code() != status_checks::EXIT_PENDING => Err(e),
-                _ => Err(gone(&pr)),
+                _ => Err(gone(&pr, already)),
             };
         }
     };
@@ -273,17 +275,21 @@ async fn current(api: &Api, found: &common::Found) -> Result<PullRequest> {
     api.repo().get_pull_request(&slug.owner, &slug.name, found.index()).await
 }
 
-/// The end of a watch on `pr`, merged or closed while checks were still to come: exit 1, as a
-/// pull request that cannot be merged, said as that and never as a failed check.
-fn gone(pr: &PullRequest) -> Error {
+/// The end of a watch on `pr`, merged or closed with checks still to come: exit 1, as a pull
+/// request that cannot be merged, said as that and never as a failed check. `already` when it was
+/// so before the watch began (the first read found it closed), rather than closed while it ran.
+fn gone(pr: &PullRequest, already: bool) -> Error {
     let state = if pr.merged { "merged" } else { "closed" };
+    let when = if already {
+        format!("#{} is {state} and checks on it are still to come", pr.number)
+    } else {
+        format!("#{} was {state} while checks on it were still to come", pr.number)
+    };
     Error::new(ErrorKind::StateConflict {
         resource: Some(format!("pull request #{}", pr.number)),
         state: Some(state.to_owned()),
         server_message: format!(
-            "#{} was {state} while checks on it were still to come, so the watch stopped: no \
-             check failed, but there is nothing left to wait for",
-            pr.number
+            "{when}, so the watch stopped: no check failed, but there is nothing left to wait for"
         ),
     })
 }
@@ -561,7 +567,43 @@ mod tests {
             assert!(err.to_string().contains(said), "{err}");
             assert!(!matches!(err.kind(), ErrorKind::ChecksFailed { .. }), "{err:?}");
             assert!(out.contains("ci") && out.contains("pending"), "the checks shown: {out}");
+            // Closed or merged before the watch began: said as it is, never "while".
+            let shown =
+                gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+            let joined = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(joined.contains(&format!("#7 is {said} and checks on it")), "{joined}");
         }
+        // Open when the watch began, closed by a later poll: "was closed while".
+        let open = format!(
+            r#"{{"number":7,"state":"open","html_url":"https://forge.test/o/r/pulls/7",
+                "head":{{"ref":"feature","sha":"{SHA}"}},"base":{{"ref":"main"}}}}"#
+        );
+        let closed = open.replace(r#""state":"open""#, r#""state":"closed""#);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls/7", move |_| {
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Canned::json(200, if n < 2 { open.clone() } else { closed.clone() })
+            });
+        let fake = std::sync::Arc::new(testing::on(
+            fake,
+            "GET",
+            &format!("/api/v1/repos/o/r/commits/{SHA}/status"),
+            Canned::json(
+                200,
+                format!(r#"{{"sha":"{SHA}","statuses":[{{"context":"ci","status":"pending"}}]}}"#),
+            ),
+        ));
+        let (result, _) = testing::run_captured(
+            &["pr", "checks", "7", "-R", "o/r", "--watch", "-i", "1", "--timeout", "5"],
+            fake,
+            testing::checkout,
+        );
+        let err = result.expect_err("closed meanwhile");
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        let joined = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("#7 was closed while checks on it"), "{joined}");
     }
 
     /// Without `--watch`, a closed pull request's checks are shown as they are, with their own
