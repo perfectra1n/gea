@@ -495,6 +495,8 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
     let out: Box<dyn Write> = if inherited(path) {
         Box::new(std::fs::OpenOptions::new().append(true).open(path)?)
     } else {
+        // Whether this opening makes the file: one it made and never wrote is removed again.
+        let created = std::fs::symlink_metadata(path).is_err();
         let file = open_private(path)?;
         if file.metadata()?.is_file() {
             if let Err(e) = narrow(&file) {
@@ -507,7 +509,8 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
                     ),
                 ));
             }
-            Box::new(InPlace { file, emptied: false })
+            let made = created.then(|| path.to_path_buf());
+            Box::new(InPlace { file, emptied: false, made })
         } else {
             Box::new(file)
         }
@@ -550,10 +553,21 @@ fn narrow(_file: &std::fs::File) -> io::Result<()> {
 }
 
 /// A credential's regular file, emptied by its first real write and not before: a command that
-/// fails before it prints leaves the old content.
+/// fails before it prints leaves the old content, and a file this command made, then never
+/// wrote, is removed when it is dropped, so a refused request leaves nothing behind.
 struct InPlace {
     file: std::fs::File,
     emptied: bool,
+    /// The path, when this command created the file: removed on drop unless written.
+    made: Option<PathBuf>,
+}
+
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        if let Some(path) = self.made.take().filter(|_| !self.emptied) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl Write for InPlace {

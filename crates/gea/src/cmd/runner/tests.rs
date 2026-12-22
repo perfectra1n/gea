@@ -565,3 +565,17 @@ fn a_dry_run_does_not_open_a_credentials_destination() {
     assert_eq!(mode, 0o644, "a dry run narrowed the file");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "the old token\n");
 }
+
+/// Bug this prevents: a refused `gea runner token --output new.txt` leaving an empty
+/// `new.txt` behind, made before the request, so a script that checks for the file takes the
+/// empty one for a token. A file the command created and never wrote is removed again; an
+/// existing one is never removed.
+#[cfg(unix)]
+#[test]
+fn a_refused_request_removes_the_file_it_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.txt");
+    let refused = mint_into(&path, Canned::json(409, r#"{"message":"conflict"}"#));
+    assert!(refused.is_err());
+    assert!(!path.exists(), "an empty file was left behind");
+}
