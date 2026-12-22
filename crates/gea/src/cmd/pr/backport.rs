@@ -765,16 +765,11 @@ impl Job<'_> {
         }
         let worktree = worktree_path(git, branch)?;
         // At the target's commit, not its branch, which may be checked out elsewhere.
-        git.run(&[
-            "worktree",
-            "add",
-            "--quiet",
-            "-b",
-            branch,
-            "--end-of-options",
-            &worktree,
-            &onto,
-        ])?;
+        gitea_core::context::git::refname::refuse_option("a commit for a worktree", &onto)?;
+        let mut args = vec!["worktree", "add", "--quiet", "-b", branch];
+        args.extend(git.end_of_options());
+        args.extend([worktree.as_str(), onto.as_str()]);
+        git.run(&args)?;
         Ok(Started::At { onto, worktree })
     }
 

@@ -111,7 +111,9 @@ pub enum Forwarded {
 /// left behind, a failing hook) is neither: git's own failure is returned as it came.
 pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<Forwarded> {
     gitea_core::context::git::refname::refuse_option("a revision to fast-forward to", target)?;
-    let argv = ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", target];
+    let mut argv = vec!["merge", "--ff-only", "--no-overwrite-ignore"];
+    argv.extend(git.end_of_options());
+    argv.push(target);
     let out = git.try_run(&argv)?;
     if out.ok {
         refuse_conflicts_left(git, branch)?;

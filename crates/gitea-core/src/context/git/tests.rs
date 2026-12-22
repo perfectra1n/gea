@@ -559,3 +559,24 @@ fn a_path_from_git_is_joined_lexically() {
     assert_eq!(super::lexical_join(Path::new("/r"), "./.git/"), Path::new("/r/.git"));
     assert_eq!(super::lexical_join(Path::new("/r/wt"), "/main/.git"), Path::new("/main/.git"));
 }
+
+/// Bug this prevents: every branch, merge, merge-base and worktree command failing on git
+/// before 2.24, which rejects `--end-of-options` as an unknown option. It is passed only where
+/// git takes it; below that, the names are kept from git's options by refusing one that
+/// starts with `-` alone.
+#[test]
+fn end_of_options_is_passed_only_to_a_git_that_takes_it() {
+    let run = |git: &FakeGit| {
+        git.is_ancestor("a", "b").unwrap();
+        git.create_branch("x", Some("a"), false).unwrap();
+        git.delete_branch("x", true).unwrap();
+        git.merge_ff_only("a").unwrap();
+        git.worktree_add(std::path::Path::new("../wt"), "a", true).unwrap();
+        git.command_lines()
+    };
+    let current = run(&FakeGit::repo());
+    assert!(current.iter().all(|l| l.contains("--end-of-options")), "{current:?}");
+    let old = run(&FakeGit::repo().with_version("git version 2.20.1"));
+    assert!(old.iter().all(|l| !l.contains("--end-of-options")), "{old:?}");
+    assert!(FakeGit::repo().with_version("git version 2.20.1").is_ancestor("-x", "b").is_err());
+}

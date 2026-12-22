@@ -201,6 +201,17 @@ pub trait GitCtx {
         GitVersion::parse(&out.stdout)
     }
 
+    /// `--end-of-options`, where this git takes it (2.24 and later; an unknown version is taken
+    /// to be current): put before the names a command reads as revisions, so none is read as an
+    /// option. An older git rejects it as an unknown option; there the names are kept from git's
+    /// options by [`refname::refuse_option`] alone, which every caller applies first.
+    fn end_of_options(&self) -> Option<&'static str> {
+        match self.git_version() {
+            Some(v) if v < GitVersion(2, 24) => None,
+            _ => Some("--end-of-options"),
+        }
+    }
+
     // ------------------------------------------------------------------- generic escape hatch
 
     /// Run `git`, capturing both streams, treating a non-zero exit as data rather than failure.
@@ -249,7 +260,10 @@ pub trait GitCtx {
     /// Whether `ancestor` is reachable from `descendant` — "can this fast-forward".
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         refuse_options(&[("a revision", ancestor), ("a revision", descendant)])?;
-        self.succeeds(&["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant])
+        let mut args = vec!["merge-base", "--is-ancestor"];
+        args.extend(self.end_of_options());
+        args.extend([ancestor, descendant]);
+        self.succeeds(&args)
     }
 
     /// `git status --porcelain`, trimmed. Empty means a clean work tree.
@@ -462,7 +476,7 @@ pub trait GitCtx {
         if force {
             args.push("--force");
         }
-        args.push("--end-of-options");
+        args.extend(self.end_of_options());
         args.push(name);
         if let Some(start) = start_point {
             args.push(start);
@@ -476,13 +490,18 @@ pub trait GitCtx {
     /// failure — the caller decides whether losing the commits is acceptable.
     fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
         refname::refuse_option("a branch to delete", name)?;
-        self.succeeds(&["branch", if force { "-D" } else { "-d" }, "--end-of-options", name])
+        let mut args = vec!["branch", if force { "-D" } else { "-d" }];
+        args.extend(self.end_of_options());
+        args.push(name);
+        self.succeeds(&args)
     }
 
     /// `git merge --ff-only <target>`, reporting "it would not fast-forward" as `false`.
     fn merge_ff_only(&self, target: &str) -> Result<bool> {
         refname::refuse_option("a revision to fast-forward to", target)?;
-        let args = ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", target];
+        let mut args = vec!["merge", "--ff-only", "--no-overwrite-ignore"];
+        args.extend(self.end_of_options());
+        args.push(target);
         let out = self.try_run(&args)?;
         // Untracked or ignored files in the way, or that the move would remove, are not a
         // divergence: the caller says which.
@@ -631,7 +650,7 @@ pub trait GitCtx {
         if detach {
             argv.push("--detach".into());
         }
-        argv.push("--end-of-options".into());
+        argv.extend(self.end_of_options().map(OsString::from));
         argv.push(path.as_os_str().to_owned());
         argv.push(OsString::from(rev));
         self.checked(&argv, GitIo::Capture).map(|_| ())
