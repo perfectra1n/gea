@@ -495,10 +495,9 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
     let out: Box<dyn Write> = if inherited(path) {
         Box::new(std::fs::OpenOptions::new().append(true).open(path)?)
     } else {
-        // Whether this opening makes the file: one it made and never wrote is removed again,
+        // Whether this opening made the file: one it made and never wrote is removed again,
         // and so is one an error below leaves behind.
-        let created = std::fs::symlink_metadata(path).is_err();
-        let file = open_private(path)?;
+        let (file, created) = open_secret_file(path)?;
         let made = created.then(|| path.to_path_buf());
         let gone = made.clone();
         removing_on_error(gone.as_deref(), move || -> io::Result<Box<dyn Write>> {
@@ -600,17 +599,30 @@ fn inherited(path: &Path) -> bool {
         || ["/dev/stdout", "/dev/stderr"].iter().any(|p| path == Path::new(p))
 }
 
-/// `path` opened for writing: created only its owner can read if it is new, never truncated.
+/// `path` opened for writing, never truncated, and whether this open created it: an exclusive
+/// create first (only its owner can read the new file), then the file already there. The
+/// answer is what the open did, not a look beforehand that another process could overtake.
+fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, bool)> {
+    match private(std::fs::OpenOptions::new().write(true).create_new(true)).open(path) {
+        Ok(file) => Ok((file, true)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Ok((std::fs::OpenOptions::new().write(true).open(path)?, false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `options` creating a file only its owner can read.
 #[cfg(unix)]
-fn open_private(path: &Path) -> io::Result<std::fs::File> {
+fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)
+    options.mode(0o600)
 }
 
 /// Elsewhere the file's permissions are its directory's: there is no mode bit to set.
 #[cfg(not(unix))]
-fn open_private(path: &Path) -> io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)
+fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    options
 }
 
 /// Make `file` readable by its owner alone. It fails on a filesystem without Unix modes.
@@ -993,6 +1005,23 @@ mod tests {
         let mine = dir.path().join("mine");
         std::fs::write(&mine, "").unwrap();
         assert_eq!(effective_uid(), std::fs::metadata(&mine).unwrap().uid());
+    }
+
+    /// Bug this prevents: whether this run made the file decided by a look before the open, so
+    /// a file another process created in between counted as this run's, and was removed when
+    /// the command failed. The open itself says: an exclusive create first, then the existing
+    /// file.
+    #[test]
+    fn whether_the_file_is_new_is_what_the_open_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh");
+        let (_, made) = open_secret_file(&fresh).unwrap();
+        assert!(made && fresh.exists());
+        let old = dir.path().join("old");
+        std::fs::write(&old, "kept").unwrap();
+        let (_, made) = open_secret_file(&old).unwrap();
+        assert!(!made);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "kept");
     }
 
     /// Bug this prevents: a refused or failed `--output` leaving behind an empty file this run
