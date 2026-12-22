@@ -98,6 +98,9 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
         |found| found.pr.id,
     )
     .await?;
+    // What the other repositories were found to hold, by repository and branch: two pull
+    // requests from one branch walk its network once.
+    let mut walked = Walked::default();
     plan.run(async |found| {
         // Already closed: neither the comment, which would explain a close that is not happening
         // now, nor the `PATCH` is sent. Said, as `issue close` says it, and counted as done.
@@ -122,7 +125,7 @@ pub async fn run_close(rt: &Runtime, globals: &GlobalOpts, args: &CloseArgs) -> 
 
         if args.delete_branch {
             let since = if was_closed { Since::ClosedBefore } else { Since::JustClosed };
-            delete_head_branch(rt, &api, &found.slug, &found.pr, since).await?;
+            delete_head_branch(rt, &api, &found.slug, &found.pr, (since, &mut walked)).await?;
         }
         Ok(())
     })
@@ -292,7 +295,7 @@ async fn delete_head_branch(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
-    since: Since,
+    (since, walked): (Since, &mut Walked),
 ) -> Result<()> {
     if common::is_agit(pr) {
         support::note(rt.term(), "no head branch to delete: this pull request arrived over AGit");
@@ -309,7 +312,7 @@ async fn delete_head_branch(
         return Ok(());
     }
     let branch = &head.r#ref;
-    let (kept, elsewhere) = kept(api, slug, pr, branch, since).await;
+    let (kept, elsewhere) = kept(api, slug, pr, branch, (since, walked)).await;
     if let Some(elsewhere) = &elsewhere {
         elsewhere.tell(rt.is_debug(), |line| support::note(rt.term(), line));
     }
@@ -337,10 +340,15 @@ async fn kept(
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
-    since: Since,
+    (since, walked): (Since, &mut Walked),
 ) -> (Option<String>, Option<Elsewhere>) {
     if let Some(why) = kept_here(api, slug, pr, branch, since).await {
         return (Some(why), None);
+    }
+    // Walked already for another pull request from this branch: its answer, said once.
+    let key = format!("{}\0{branch}", slug.to_string().to_lowercase());
+    if let Some(why) = walked.0.get(&key) {
+        return (why.clone(), None);
     }
     // A pull request from this branch into another repository: Gitea closes every open one
     // whose head is this repository's branch, wherever its base is
@@ -356,8 +364,14 @@ async fn kept(
             .as_ref()
             .map(|(what, e)| format!("kept branch {branch}: {what} ({e})"))
     };
+    walked.0.insert(key, why.clone());
     (why, Some(elsewhere))
 }
+
+/// What `pr close -d` found of the other repositories for each repository and branch it has
+/// looked at in this run (why it keeps the branch, or `None`), so the walk is made once.
+#[derive(Debug, Default)]
+struct Walked(std::collections::BTreeMap<String, Option<String>>);
 
 /// Why `branch` is kept for what is in `slug` itself: its tip unreadable or moved past the pull
 /// request, or another open pull request here using it.
@@ -453,6 +467,8 @@ async fn kept_here(
 /// reads (a listing longer than this is not read through, and is said in a note instead).
 pub(super) const NETWORK_DEPTH: usize = 8;
 pub(super) const NETWORK_REPOS: usize = 30;
+/// How many repositories' open pull requests [`pulls_from`] reads at once.
+const PARALLEL_READS: usize = 4;
 
 /// The open pull requests in other repositories whose head is `branch` of `slug`, what keeps
 /// the branch without one being found, and the notes about what was not looked into.
@@ -529,8 +545,14 @@ pub(super) async fn refresh_parents(
 ) -> Elsewhere {
     let parents = known.parents.clone();
     known.from.retain(|(repo, _)| parents.iter().all(|p| !p.same_repo(repo)));
-    for parent in &parents {
-        match from_branch(api, slug, branch, parent).await {
+    use futures::StreamExt;
+    let read: Vec<(&RepoSlug, Result<_>)> = futures::stream::iter(&parents)
+        .map(|parent| async move { (parent, from_branch(api, slug, branch, parent).await) })
+        .buffered(PARALLEL_READS)
+        .collect()
+        .await;
+    for (parent, found) in read {
+        match found {
             Ok(found) => known.from.extend(found),
             Err(e) => {
                 let what = format!("the open pull requests of {parent} could not be read");
@@ -638,9 +660,20 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
             }
         }
     }
-    for place in places {
+    // Read a few at a time, each answer kept beside its place, and taken in the order asked.
+    let mut read: Vec<(usize, RepoSlug, Result<_>)> =
+        futures::stream::iter(places.into_iter().enumerate())
+            .map(|(i, place)| async move {
+                let found = from_branch(api, slug, branch, &place).await;
+                (i, place, found)
+            })
+            .buffer_unordered(PARALLEL_READS)
+            .collect()
+            .await;
+    read.sort_by_key(|(i, ..)| *i);
+    for (_, place, found) in read {
         let parent = parents.iter().any(|p| p.same_repo(&place));
-        match from_branch(api, slug, branch, &place).await {
+        match found {
             Ok(found) => out.from.extend(found),
             Err(e) if parent => {
                 let what = format!("the open pull requests of {place} could not be read");
@@ -1387,7 +1420,7 @@ mod tests {
         .unwrap();
         let slug = RepoSlug::new("o", "r");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(kept(&api, &slug, &pr, "b9", Since::JustClosed))
+        rt.block_on(kept(&api, &slug, &pr, "b9", (Since::JustClosed, &mut Walked::default())))
     }
 
     /// Bug this prevents: `pr close 9 -d` in a fork deleting a branch that an open pull request
@@ -1495,7 +1528,15 @@ mod tests {
             side("main")
         ))
         .unwrap();
-        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await.0;
+        let why = kept(
+            &api,
+            &RepoSlug::new("o", "old"),
+            &pr,
+            "b9",
+            (Since::JustClosed, &mut Walked::default()),
+        )
+        .await
+        .0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
     }
 
@@ -1528,7 +1569,15 @@ mod tests {
             r#"{"number":9,"state":"open","head":{"ref":"b9","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#,
         )
         .unwrap();
-        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await.0;
+        let why = kept(
+            &api,
+            &RepoSlug::new("o", "old"),
+            &pr,
+            "b9",
+            (Since::JustClosed, &mut Walked::default()),
+        )
+        .await
+        .0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
     }
 
@@ -1578,6 +1627,27 @@ mod tests {
         assert_eq!((why, elsewhere.note.clone()), (None, None));
         let debug = elsewhere.debug_note.expect("for --debug");
         assert!(debug.contains("the 500 forks of o/r"), "{debug}");
+    }
+
+    /// Two pull requests from one branch, closed with `-d` in one run, walk its network once:
+    /// the second takes the first's answer, and nothing is said twice.
+    #[test]
+    fn one_branch_walks_its_network_once_per_run() {
+        let fake = std::sync::Arc::new(network_with(none_open(), none_open(), two_forks()));
+        let api = crate::cmd::support::testing::api(fake.clone());
+        let pr: PullRequest = serde_json::from_str(
+            r#"{"number":9,"head":{"ref":"b9","sha":"abc","repo":{"full_name":"o/r"}}}"#,
+        )
+        .unwrap();
+        let slug = RepoSlug::new("o", "r");
+        let mut walked = Walked::default();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let first = rt.block_on(kept(&api, &slug, &pr, "b9", (Since::JustClosed, &mut walked)));
+        let second = rt.block_on(kept(&api, &slug, &pr, "b9", (Since::JustClosed, &mut walked)));
+        assert_eq!((first.0, second.0.clone()), (None, None));
+        assert!(second.1.is_none(), "nothing to say twice");
+        let forks = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/up/r/forks");
+        assert_eq!(forks.len(), 1);
     }
 
     /// A fork whose parent is out of sight is still a fork: forks of it too many to read are a
