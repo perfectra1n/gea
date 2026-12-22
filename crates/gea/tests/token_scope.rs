@@ -1491,6 +1491,10 @@ fn the_credential_helper_answers_only_for_the_user_git_names() {
     let said = get("username=bob\n");
     assert!(said.contains("username=bob\n") && said.contains("password=bob-token\n"), "{said}");
     assert_eq!(get("username=eve\n"), "", "answered for a user not saved");
+    // Gitea's logins are alike in any case: the saved login answers, under the name it is saved
+    // as.
+    let said = get("username=BOB\n");
+    assert!(said.contains("username=bob\n") && said.contains("password=bob-token\n"), "{said}");
 
     // An environment token, for an instance with no saved login: only without a user named,
     // or for the user it is answered as.

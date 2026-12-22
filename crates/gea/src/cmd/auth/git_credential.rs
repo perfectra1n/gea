@@ -295,9 +295,16 @@ fn lookup(
     // The user git names (`https://bob@host/…`, `credential.username`) is the only one answered
     // for: that login's token when it is saved for this host, nothing otherwise. Never another
     // user's, which would push as someone else.
-    let named = request.get("username").filter(|u| !u.is_empty());
-    let wanted = match (named, globals.login.as_deref()) {
-        (Some(git), Some(flag)) if git != flag => return None,
+    // Gitea's logins are alike in any case: git's name is read as the login saved so.
+    let named = request.get("username").filter(|u| !u.is_empty()).map(|asked| {
+        setup
+            .hosts
+            .get(&key)
+            .and_then(|e| e.logins.iter().find(|l| l.user.eq_ignore_ascii_case(asked)))
+            .map_or_else(|| asked.to_owned(), |l| l.user.clone())
+    });
+    let wanted = match (named.as_deref(), globals.login.as_deref()) {
+        (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => return None,
         (git, flag) => git.or(flag),
     };
     let login = match setup.hosts.resolve_login(&key, wanted) {
@@ -319,7 +326,10 @@ fn lookup(
         // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved is not
         // answered with a token that belongs to no login.
         // Answered as `ENV_USERNAME`: only when git names no user, or that one.
-        Err(_) if globals.login.is_none() && wanted.is_none_or(|user| user == ENV_USERNAME) => {
+        Err(_)
+            if globals.login.is_none()
+                && wanted.is_none_or(|user| user.eq_ignore_ascii_case(ENV_USERNAME)) =>
+        {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
             if !answers && why.is_empty() && mode == Mode::Dry {
                 say(
