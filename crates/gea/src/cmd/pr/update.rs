@@ -133,7 +133,9 @@ fn checkout_is_the_head(
     else {
         return false;
     };
-    let Ok(Some(head_remote)) = crate::cmd::repo::remote_in(git, host, &head_repo) else {
+    let Ok(Some(head_remote)) =
+        crate::cmd::repo::remote_in(git, host, &head_repo, crate::cmd::repo::RemoteUse::Fetch)
+    else {
         return false;
     };
     if common::head_in_repo(&found.slug, &found.pr) && current == head.r#ref {

@@ -239,15 +239,16 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     let head = fetch_tip(git, &remote, &format!("refs/pull/{n}/head"))?;
     let picks = landed_commits(git, &pr.merge_commit_sha, &pr.merge_base, &head)?;
     let targets: Vec<String> = args.to.iter().map(|t| t.as_str().to_owned()).collect();
+    let push_to = push_remote_of(rt, &found)?;
     support::confirm(
         args.yes,
         Action::Fragment(&format!(
-            "backport #{n} to {} and push the branches to {remote}",
+            "backport #{n} to {} and push the branches to {push_to}",
             targets.join(", ")
         )),
     )?;
     let milestone = milestone(&api, &found.slug, args.milestone.as_deref(), pr).await?;
-    let at = Opening { api: &api, slug: &found.slug, git, remote: &remote, pr, milestone };
+    let at = Opening { api: &api, slug: &found.slug, git, remote: &push_to, pr, milestone };
 
     // What finishes a kept backport, reaching this pull request's repository from anywhere,
     // with the milestone asked for (recorded on the branch too).
@@ -595,15 +596,24 @@ fn base_branch(pr: &PullRequest) -> Result<&str> {
     }
 }
 
-/// The base repository's remote in this clone, which the backports are fetched from and pushed to.
+/// The base repository's remote in this clone, which the backports' targets are fetched from.
 fn remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
-    crate::cmd::repo::remote_for(rt, &found.slug)?.ok_or_else(|| {
-        usage(format!(
-            "no git remote in this checkout points at {}; add one with `{}`",
-            found.slug,
-            defang_line(&common::add_remote(&found.pr))
-        ))
-    })
+    crate::cmd::repo::remote_for(rt, &found.slug)?.ok_or_else(|| no_remote(found))
+}
+
+/// The remote that pushes to the base repository, which the backport branches are pushed to: by
+/// its push URL, which `remote.<name>.pushurl` can point elsewhere than where it fetches from.
+fn push_remote_of(rt: &Runtime, found: &common::Found) -> Result<String> {
+    crate::cmd::repo::push_remote_for(rt, &found.slug)?.ok_or_else(|| no_remote(found))
+}
+
+/// No remote in this clone points at the pull request's repository.
+fn no_remote(found: &common::Found) -> Error {
+    usage(format!(
+        "no git remote in this checkout points at {}; add one with `{}`",
+        found.slug,
+        defang_line(&common::add_remote(&found.pr))
+    ))
 }
 
 /// `backport-<N>-<target>`, with the target's `/` as `-`.
@@ -1116,7 +1126,7 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             common::find(rt, globals, api, Some(&selector)).await?
         }
     };
-    let remote = remote_of(rt, &found)?;
+    let remote = push_remote_of(rt, &found)?;
     support::confirm(
         args.yes,
         Action::Fragment(&format!("push {branch} to {remote} and open its pull request")),

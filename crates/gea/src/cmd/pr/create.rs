@@ -276,7 +276,14 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     };
 
     let created = match head {
-        None => agit(rt, &api, args, &slug, &base, &draft, remote.as_deref()).await,
+        // Pushed: through the remote whose push URL names the repository, unless named.
+        None => {
+            let push_to = match &args.remote {
+                Some(named) => Some(named.clone()),
+                None => crate::cmd::repo::push_remote_for(rt, &slug)?,
+            };
+            agit(rt, &api, args, &slug, &base, &draft, push_to.as_deref()).await
+        }
         Some(head) => classic(&api, args, &slug, &base, head, &draft).await.map(|pr| (pr, None)),
     };
 

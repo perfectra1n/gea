@@ -226,12 +226,29 @@ pub async fn target(
 /// *repository the command is about* through git, and guessing `origin` is wrong in exactly the
 /// fork workflow those commands exist for.
 pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
-    remote_in(rt.git(), rt.remote_target(), slug)
+    remote_in(rt.git(), rt.remote_target(), slug, RemoteUse::Fetch)
+}
+
+/// The name of the git remote that pushes to `slug`, if this checkout has one: [`remote_for`]
+/// by push URL, for `pr create --agit` and `pr backport`'s push.
+pub fn push_remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
+    remote_in(rt.git(), rt.remote_target(), slug, RemoteUse::Push)
+}
+
+/// What a remote is wanted for, which decides the URL that has to name the repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteUse {
+    /// Fetching: the fetch URL (`remote.<name>.url`).
+    Fetch,
+    /// Pushing: the push URL (`remote.<name>.pushurl`, else the URL), as git pushes to it.
+    Push,
 }
 
 /// [`remote_for`] against an explicit git and host, so it can be tested without a runtime.
 ///
-/// A remote names the repository by its fetch URL, never its push URL.
+/// A remote names the repository by the URL git uses for `by`: its fetch URL to fetch, its push
+/// URL to push. One that only pushes here fetches from another repository, and the other way
+/// round.
 ///
 /// When several remotes name the repository, the current branch's upstream wins over the first
 /// one `git remote -v` lists. That order is alphabetical, and an `aaa` remote fetched once and
@@ -241,6 +258,7 @@ pub(crate) fn remote_in(
     git: &dyn GitCtx,
     host: gitea_core::context::remote_url::RemoteTarget<'_>,
     slug: &RepoSlug,
+    by: RemoteUse,
 ) -> Result<Option<String>> {
     use gitea_core::context::remote_url;
     // A one-host key set: we only care whether the *path* names this repository, and which host
@@ -255,10 +273,15 @@ pub(crate) fn remote_in(
     let matching: Vec<String> = git
         .remotes()?
         .into_iter()
-        // The fetch URL alone: every caller fetches through the remote it gets (a pull
-        // request's head, a base to sync from), and a remote that only pushes here
-        // (`remote.<name>.pushurl`) fetches from another repository.
-        .filter(|remote| remote.fetch.as_deref().is_some_and(names_it))
+        .filter(|remote| {
+            let url = match by {
+                RemoteUse::Fetch => remote.fetch.as_deref(),
+                // `git remote -v` shows the push URL as git pushes to it: the pushurl, else
+                // the URL.
+                RemoteUse::Push => remote.push.as_deref().or(remote.fetch.as_deref()),
+            };
+            url.is_some_and(names_it)
+        })
         .map(|remote| remote.name)
         .collect();
     if matching.len() > 1
@@ -296,7 +319,7 @@ pub(crate) fn is_checkout_of(
         RepoSource::GitConfig { value, .. } => value == gitea_core::context::RESOLVED_BASE,
         _ => false,
     };
-    if resolved_here || remote_in(git, host, &repo.slug)?.is_some() {
+    if resolved_here || remote_in(git, host, &repo.slug, RemoteUse::Fetch)?.is_some() {
         return Ok(true);
     }
     let remotes = git.remotes()?;
@@ -562,7 +585,10 @@ mod tests {
             .with_remote("origin", url)
             .with_branch("topic")
             .with_config("branch.topic.remote", "origin");
-        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap().as_deref(), Some("origin"));
+        assert_eq!(
+            remote_in(&git, target(&host()), &slug, RemoteUse::Fetch).unwrap().as_deref(),
+            Some("origin")
+        );
     }
 
     /// Bug this prevents: a remote that fetches from another repository and only pushes to this
@@ -577,13 +603,39 @@ mod tests {
             "https://git.example.com/someone/else.git",
             "https://git.example.com/me/proj.git",
         );
-        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap(), None);
+        assert_eq!(remote_in(&git, target(&host()), &slug, RemoteUse::Fetch).unwrap(), None);
         let git = git.with_split_remote(
             "upstream",
             "https://git.example.com/me/proj.git",
             "https://git.example.com/me/fork.git",
         );
-        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap().as_deref(), Some("upstream"));
+        assert_eq!(
+            remote_in(&git, target(&host()), &slug, RemoteUse::Fetch).unwrap().as_deref(),
+            Some("upstream")
+        );
+    }
+
+    /// Bug this prevents: a push through the remote whose *fetch* URL names the repository,
+    /// when its push URL (`remote.<name>.pushurl`) is another one, so `pr create --agit` and
+    /// `pr backport` pushed elsewhere; and a remote that pushes here but fetches from elsewhere
+    /// not found for a push at all. A push matches by push URL, a fetch by fetch URL.
+    #[test]
+    fn a_push_matches_a_remote_by_its_push_url() {
+        let slug: RepoSlug = "me/proj".parse().unwrap();
+        let git = gitea_core::context::git::FakeGit::repo()
+            .with_split_remote(
+                "fetches-here",
+                "https://git.example.com/me/proj.git",
+                "https://git.example.com/me/fork.git",
+            )
+            .with_split_remote(
+                "pushes-here",
+                "https://git.example.com/someone/else.git",
+                "https://git.example.com/me/proj.git",
+            );
+        let at = |by| remote_in(&git, target(&host()), &slug, by).unwrap();
+        assert_eq!(at(RemoteUse::Fetch).as_deref(), Some("fetches-here"));
+        assert_eq!(at(RemoteUse::Push).as_deref(), Some("pushes-here"));
     }
 
     /// An upstream that is some *other* repository — the fork a topic branch is pushed to —
@@ -596,7 +648,10 @@ mod tests {
             .with_remote("upstream", "https://git.example.com/me/proj.git")
             .with_branch("topic")
             .with_config("branch.topic.remote", "fork");
-        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap().as_deref(), Some("upstream"));
+        assert_eq!(
+            remote_in(&git, target(&host()), &slug, RemoteUse::Fetch).unwrap().as_deref(),
+            Some("upstream")
+        );
     }
 }
 

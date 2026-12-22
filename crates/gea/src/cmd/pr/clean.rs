@@ -157,7 +157,8 @@ async fn tidy(
     cleanup::note_remote_head(term, host, &done);
 
     if let Some(fork) = fork_slug(found)
-        && let Ok(Some(fork_remote)) = crate::cmd::repo::remote_in(git, target, &fork)
+        && let Ok(Some(fork_remote)) =
+            crate::cmd::repo::remote_in(git, target, &fork, crate::cmd::repo::RemoteUse::Fetch)
         && let Some(outcome) = cleanup::drop_unused_fork_remote(git, &fork_remote, remote)
     {
         let said = match outcome {
