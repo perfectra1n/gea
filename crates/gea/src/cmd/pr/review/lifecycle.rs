@@ -184,10 +184,28 @@ pub async fn run_submit(
             let head = super::create::base_head_now(&api, &found).await?;
             let head = head.as_deref().unwrap_or_default();
             if mine {
-                confirm_older_draft(&review, head, &event, &found, args.yes)?;
+                let may_ask = support::can_prompt(rt);
+                confirm_older_draft(&review, head, (&event, &found, rt.host()), args.yes, may_ask)?;
             } else {
                 confirm_unknown_draft(&review, head, &found, args.yes)?;
             }
+        }
+        // Read again once every question is answered (an editor, `-F -`, a prompt, a
+        // confirmation): a draft changed meanwhile, in the browser, would be submitted with
+        // what was read before.
+        let now = match args.review {
+            Some(id) => Some(get(&api, &found, id).await?),
+            None => my_drafts(&api, &found, &login).await?.into_iter().find(|r| r.id == review.id),
+        };
+        let shape = |r: &PullReview| {
+            (r.id, r.body.clone(), r.comments_count, r.commit_id.clone(), r.state.clone())
+        };
+        if now.as_ref().map(shape) != Some(shape(&review)) {
+            return Err(usage(format!(
+                "pending review {} on #{} changed (or went) while this was being written; nothing \
+                 was sent, so run it again",
+                review.id, found.pr.number
+            )));
         }
         let options = SubmitPullReviewOptions { body: Some(body), event: Some(event.clone()) };
         api.repo()
@@ -321,31 +339,42 @@ fn confirm_unknown_draft(
 ///
 /// Submitting cannot name a commit: Gitea 28.4's `SubmitPullReview` pins the review to the head
 /// as it is then, so the verdict would be on code the draft never saw, and never marked stale.
+/// Unable to ask (`may_ask`), the refusal names that risk and how to see what changed first,
+/// rather than only offering `--yes`, which gives the verdict on the new code unseen.
 fn confirm_older_draft(
     review: &PullReview,
     head: &str,
-    event: &ReviewStateType,
-    found: &common::Found,
+    (event, found, host): (&ReviewStateType, &common::Found, &HostKey),
     yes: YesArg,
+    may_ask: bool,
 ) -> Result<()> {
     let was = review.commit_id.as_str();
     if was.is_empty() || head.is_empty() || was == head {
         return Ok(());
     }
     let short = |sha: &str| sha.chars().take(7).collect::<String>();
+    let (was_s, now_s) = (short(was), short(head));
     let verdict = match event {
         ReviewStateType::Approved => "approve",
         _ => "request changes on",
     };
-    let question = format!(
-        "Pending review {} was written on {}, but #{}'s head is now {}, and Gitea would {verdict} \
-         {} as if the draft had seen it. Submit it anyway?",
-        review.id,
-        short(was),
-        found.pr.number,
-        short(head),
-        short(head)
+    let n = found.pr.number;
+    let risk = format!(
+        "pending review {} was written on {was_s}, but #{n}'s head is now {now_s}, and Gitea \
+         would {verdict} {now_s}, code the draft never saw",
+        review.id
     );
+    if !yes.given() && !crate::session::previews_writes() && !may_ask {
+        let compare = found.command(host, &format!("commit compare {was_s}...{now_s}"));
+        let pending = found.command(host, &format!("pr review {n} --pending"));
+        return Err(usage(crate::output::table::defang_line(&format!("{risk}; nothing was sent")))
+            .with_hint(format!(
+                "see what changed with `{compare}`, and add any comments on it with `{pending}` \
+             before submitting; --yes would {verdict} {now_s} as it is"
+            )));
+    }
+    let question = format!("{risk}. Submit it anyway?");
+    let question = question[..1].to_uppercase() + &question[1..];
     interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
 
@@ -601,13 +630,14 @@ mod tests {
     fn fake_full(reviews: &str, me: Canned, pr: &str) -> Arc<gitea_core::http::FakeTransport> {
         let pr = pr.to_owned();
         let pull_ref = r#"[{"ref":"refs/pull/42/head","object":{"sha":"abc"}}]"#;
-        fake_parts(reviews, me, move |_| Canned::json(200, pr.clone()), Canned::json(200, pull_ref))
+        let pr = move |_: &gitea_core::http::transport::RecordedCall| Canned::json(200, pr.clone());
+        fake_parts((reviews, reviews), me, pr, Canned::json(200, pull_ref))
     }
 
     /// [`fake_full`], #42 read through `pr` (which sees each request) and `refs/pull/42/head`
     /// answered with `pull_ref`.
     fn fake_parts(
-        reviews: &str,
+        (first, then): (&str, &str),
         me: Canned,
         pr: impl Fn(&gitea_core::http::transport::RecordedCall) -> Canned + Send + Sync + 'static,
         pull_ref: Canned,
@@ -615,7 +645,12 @@ mod tests {
         let f = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls/42", pr);
         let f = testing::on(f, "GET", "/api/v1/user", me);
         let f = testing::on(f, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", pull_ref);
-        let f = testing::on(f, "GET", BASE, testing::one_page(reviews));
+        let lists = std::sync::atomic::AtomicUsize::new(0);
+        let (first, then) = (first.to_owned(), then.to_owned());
+        let f = testing::on_fn(f, "GET", BASE, move |_| {
+            let at_first = lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            testing::one_page(if at_first { &first } else { &then })
+        });
         let done = r#"{"id":9,"state":"COMMENT"}"#;
         let f =
             testing::on(f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9", Canned::json(200, done));
@@ -738,7 +773,7 @@ mod tests {
             argv.extend_from_slice(verdict);
             let e = run(&argv, &f).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{verdict:?}: {e}");
-            let said = e.to_string();
+            let said = format!("{e} {}", e.ctx.hint.clone().unwrap_or_default());
             assert!(said.contains("0ld0ld0") && said.contains("abc"), "{said}");
             assert!(said.contains("--yes"), "{said}");
             assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
@@ -908,7 +943,7 @@ mod tests {
         };
         let draft = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"commit_id":"abc"}]"#;
         let f = fake_parts(
-            draft,
+            (draft, draft),
             Canned::json(200, r#"{"login":"me"}"#),
             pr,
             Canned::json(404, r#"{"message":"not found"}"#),
@@ -916,6 +951,37 @@ mod tests {
         let e = run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("m0ved"), "{e}");
+    }
+
+    /// Bug this prevents: `submit` read the draft once, before any editor or `-F -`, and sent its
+    /// body back over whatever was written in the browser meanwhile. It is read again right
+    /// before submitting, and a draft whose body, comments or commit changed is refused.
+    #[test]
+    fn a_draft_that_changed_before_submitting_is_refused() {
+        let was = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"body":"first pass","commit_id":"abc"}]"#;
+        let now = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"body":"edited in the browser","commit_id":"abc"}]"#;
+        let pr = |_: &gitea_core::http::transport::RecordedCall| Canned::json(200, PR);
+        let ok = r#"[{"ref":"refs/pull/42/head","object":{"sha":"abc"}}]"#;
+        let me = Canned::json(200, r#"{"login":"me"}"#);
+        let f = fake_parts((was, now), me, pr, Canned::json(200, ok));
+        let e = run(&["pr", "review", "submit", "42", "-c"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("changed"), "{e}");
+        assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+    }
+
+    /// Bug this prevents: refusing to approve a draft of an older head, unconfirmed, ended with
+    /// "pass --yes", whose approval goes to the new head, unseen. The refusal names that risk and
+    /// how to see what changed first.
+    #[test]
+    fn a_refused_approval_of_an_older_draft_says_how_to_see_the_new_code() {
+        let old = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"commit_id":"0ld0ld0"}]"#;
+        let f = fake(old);
+        let e = run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = format!("{e} {}", e.ctx.hint.clone().unwrap_or_default());
+        assert!(said.contains("never saw"), "{said}");
+        assert!(said.contains("commit compare 0ld0ld0...abc"), "{said}");
     }
 
     /// Bug this prevents: comparing the draft with the fork's `head.sha`, which can be ahead of
