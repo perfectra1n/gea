@@ -63,6 +63,9 @@ pub enum WebBody {
     Json(Vec<u8>),
 }
 
+/// Gitea's flash cookie: see [`WebResponse::flash_error`].
+const FLASH_COOKIE: &str = "gitea_flash";
+
 /// A response, fully buffered.
 ///
 /// Web pages are small and are parsed whole; there is no streaming case here, and buffering
@@ -87,8 +90,15 @@ impl WebResponse {
     /// The error a Gitea form left in its flash cookie (`gitea_flash`, `error=…` URL-encoded),
     /// which it sets on the redirect that answers a form it refused: a write's `303` back to
     /// the form is no success when it carries one.
+    ///
+    /// The name is Gitea's constant `CookieNameFlash` (`services/context/context_cookie.go`),
+    /// with no configurable prefix: `[session] COOKIE_NAME` names the session cookie only. Its
+    /// value is `url.QueryEscape(flash.Encode())` (`modules/web/middleware/cookie.go`,
+    /// `SetSiteCookie`; `services/context/context.go`), a query escaped once more, with the
+    /// message under `error` (`modules/web/middleware/flash.go`). Under a sub-path, Gitea first
+    /// sets an empty one for the legacy `path/` (`deleteLegacySiteCookie`): the last one wins.
     pub fn flash_error(&self) -> Option<String> {
-        let raw = self.set_cookie("gitea_flash")?;
+        let raw = self.set_cookie(FLASH_COOKIE)?;
         let mut value = raw.expose_secret().to_owned();
         // A cookie value may be escaped once more over the query it holds.
         if !value.contains('=') {
@@ -394,6 +404,28 @@ mod tests {
 
     fn client(base: &str, t: &Arc<FakeTransport>) -> WebClient {
         WebClient::with_transport(base, Arc::clone(t))
+    }
+
+    /// The flash cookie exactly as Gitea writes it under a sub-path install: an empty one for
+    /// the legacy `path/` first, then `url.QueryEscape(values.Encode())`, which escapes the
+    /// message's own `&` and `+` twice.
+    #[test]
+    fn the_flash_error_is_read_as_gitea_writes_it() {
+        let mut headers = HeaderMap::new();
+        for cookie in [
+            "gitea_flash=; Path=/gitea/; Max-Age=0; HttpOnly; SameSite=Lax",
+            "gitea_flash=error%3DName%2Bhas%2Ba%2B%2526%2Band%2Ba%2B%252B; Path=/gitea; \
+             HttpOnly; SameSite=Lax",
+        ] {
+            headers.append("set-cookie", cookie.parse().unwrap());
+        }
+        let resp = WebResponse { status: StatusCode::SEE_OTHER, headers, body: Default::default() };
+        assert_eq!(resp.flash_error().as_deref(), Some("Name has a & and a +"));
+        // Gitea clearing it: no error.
+        let mut headers = HeaderMap::new();
+        headers.append("set-cookie", "gitea_flash=; Path=/; Max-Age=0".parse().unwrap());
+        let resp = WebResponse { status: StatusCode::SEE_OTHER, headers, body: Default::default() };
+        assert_eq!(resp.flash_error(), None);
     }
 
     #[test]
