@@ -105,7 +105,12 @@ pub struct Args {
 
     /// Create from a template repository. Spelled `--from-template` because `--template` is the
     /// global Go-template flag
-    #[arg(long = "from-template", value_name = "OWNER/NAME", conflicts_with = "mirror_from")]
+    #[arg(
+        long = "from-template",
+        value_name = "OWNER/NAME",
+        conflicts_with = "mirror_from",
+        value_parser = repo_name_arg
+    )]
     pub from_template: Option<RepoArg>,
 
     /// Create as a pull mirror of this URL. Only possible at creation time — Gitea cannot
@@ -587,13 +592,21 @@ fn bare_name(typed: &str) -> Result<RepoArg> {
     repo_name_arg(typed).map_err(gitea_core::Error::from)
 }
 
-/// The repository argument: a bare name (no `/`, no URL) held to Gitea's rules for a
-/// repository's name, so `widget@2` hears which characters a name may hold rather than that
-/// credentials need a URL; anything else read as a repository argument is.
+/// A repository argument (the name, `--from-template`): the name of a bare NAME or an
+/// OWNER/NAME held to Gitea's rules for a repository's name, so `widget@2` hears which
+/// characters a name may hold rather than that credentials need a URL; a URL, or anything once
+/// it passes, read as a repository argument is.
 fn repo_name_arg(typed: &str) -> std::result::Result<RepoArg, crate::args::Refusal> {
-    let bare = !typed.contains('/') && !gitea_core::types::written_as_url(typed);
-    // A clone URL's `.git` is dropped from a bare name, as the repository argument drops it.
-    if bare && !crate::args::url::gitea_repo_name(typed.trim().trim_end_matches(".git")) {
+    // The name a bare NAME or an OWNER/NAME gives, not a URL's: held to Gitea's rules first, so
+    // `widget@2` and `acme/widget@2` hear what a name may hold.
+    let name = match typed.trim().split_once('/') {
+        _ if gitea_core::types::written_as_url(typed) => None,
+        None => Some(typed.trim()),
+        Some((_, name)) if !name.contains('/') => Some(name),
+        Some(_) => None,
+    };
+    // A clone URL's `.git` is dropped from a name, as the repository argument drops it.
+    if name.is_some_and(|n| !crate::args::url::gitea_repo_name(n.trim_end_matches(".git"))) {
         return Err(crate::args::Refusal::new(format!(
             "{typed:?} is not a name Gitea takes for a repository: ASCII letters, digits, `-`, \
              `_` and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom"
@@ -1401,6 +1414,18 @@ mod tests {
             panic!("widget@2 was not refused as gea's usage error");
         };
         assert!(e.to_string().contains("letters, digits"), "{e}");
+        // The name part of OWNER/NAME, and --from-template's, the same.
+        for argv in [
+            &["gea", "repo", "create", "acme/widget@2"][..],
+            &["gea", "repo", "create", "x", "--from-template", "acme/t@2"],
+        ] {
+            let words: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            let Err(crate::exit::Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{argv:?} was not refused as gea's usage error");
+            };
+            let said = e.to_string();
+            assert!(said.contains("letters, digits") && !said.contains("credentials"), "{said}");
+        }
     }
 
     #[test]
