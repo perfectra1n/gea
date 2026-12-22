@@ -123,7 +123,7 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             arity(name, args, 1..=2, line)?;
             let url = to_text(&args[0]);
             let text = args.get(1).map_or_else(|| url.clone(), to_text);
-            if !ctx.term.hyperlinks || url.is_empty() {
+            if !ctx.term.hyperlinks || !color::linkable(&url) {
                 return Ok(Value::String(text));
             }
             let (open, close) = color::hyperlink_sequences(&url);

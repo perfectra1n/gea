@@ -327,6 +327,7 @@ async fn view(
         page.commit_count,
         !args.sidebar && !args.footer,
         rt.repo(globals)?,
+        Some(page.html_url.as_str()).filter(|u| !u.is_empty()),
     );
 
     // A wiki page is the one thing in this wave long enough to want a pager.
@@ -362,6 +363,7 @@ pub(crate) fn render_page(
     commit_count: i64,
     with_title: bool,
     here: &RepoContext,
+    page_url: Option<&str>,
 ) -> String {
     // Defanged before rendering, so the markdown pass sees no control to carry through and
     // the only escape sequences in the result are the styling it adds.
@@ -371,7 +373,8 @@ pub(crate) fn render_page(
         body.push_str(&markdown::title(&defang_prose_line(title), term));
         body.push('\n');
     }
-    body.push_str(&markdown::render(&content, term));
+    // A relative link (another page, an anchor) is resolved against the page's own address.
+    body.push_str(&markdown::render_page_links(&content, term, page_url));
     if commit_count > 0 {
         body.push_str(&format!(
             "\n{commit_count} revision{} — `{}`\n",
@@ -845,7 +848,7 @@ mod tests {
         let here = crate::cmd::support::testing::here("o", "r");
         insta::assert_snapshot!(
             "wiki_view_human",
-            render_page(&testing::term(), "Home", markdown, 3, true, &here)
+            render_page(&testing::term(), "Home", markdown, 3, true, &here, None)
         );
     }
 
@@ -854,7 +857,7 @@ mod tests {
     #[test]
     fn the_history_pointer_names_this_wiki_on_this_instance() {
         let here = crate::cmd::support::testing::here("o", "r");
-        let page = render_page(&testing::term(), "Release Process", "x", 2, false, &here);
+        let page = render_page(&testing::term(), "Release Process", "x", 2, false, &here, None);
         assert!(
             page.contains("`gea wiki revisions 'Release Process' --host git.example.org -R o/r`"),
             "{page}"
@@ -995,8 +998,15 @@ mod tests {
     fn a_link_to_a_non_ascii_page_stays_a_link() {
         let here = crate::cmd::support::testing::here("o", "r");
         let term = Term { tty: true, width: 80, color: true, hyperlinks: true };
-        let page =
-            render_page(&term, "Home", "see [it](https://git.example.org/über)\n", 0, false, &here);
+        let page = render_page(
+            &term,
+            "Home",
+            "see [it](https://git.example.org/über)\n",
+            0,
+            false,
+            &here,
+            None,
+        );
         let shown = crate::output::table::inert(&page);
         assert!(shown.contains("\x1b]8;;https://git.example.org/%C3%BCber\x1b\\"), "{shown:?}");
         assert!(!shown.contains("^["), "{shown:?}");
@@ -1015,7 +1025,7 @@ mod tests {
         let here = crate::cmd::support::testing::here("o", "r");
         let content = format!("# Heading{h}\n\nfirst line\nsecond{h}\n\n```\ncode{h}\n```\n");
         let term = crate::cmd::support::testing::plain_tty();
-        let out = render_page(&term, &format!("Home{h}"), &content, 3, true, &here);
+        let out = render_page(&term, &format!("Home{h}"), &content, 3, true, &here, None);
         crate::cmd::support::testing::assert_inert(&out);
         assert!(out.contains("first line\n"), "{out}");
     }

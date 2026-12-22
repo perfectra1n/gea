@@ -140,11 +140,18 @@ pub fn autocolor(term: &Term, text: &str) -> String {
 /// already visible in another column, and appending it would break the column widths that
 /// were computed from the styled string.
 pub fn hyperlink(term: &Term, url: &str, text: &str) -> String {
-    if !term.hyperlinks || url.is_empty() {
+    if !term.hyperlinks || !linkable(url) {
         return text.to_string();
     }
     let (open, close) = hyperlink_sequences(url);
     format!("{open}{text}{close}")
+}
+
+/// Whether `url` can be drawn as a link: an absolute http(s) address, the only kind the output
+/// filter keeps (`crate::output::table::inert`). Anything else (`mailto:`, a relative path) is
+/// shown as its text.
+pub fn linkable(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 /// The OSC 8 sequences that open and close a hyperlink to `url`, its target percent-encoded to
@@ -320,6 +327,17 @@ pub fn truncate_visible(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::output::tty::MapEnv;
+
+    /// Bug this prevents: a link to a target that is not http(s) (`mailto:`, a relative path)
+    /// drawn as OSC 8, which the output filter then shows as `^[]8;;…` instead of a link. Only
+    /// an http(s) target is drawn; any other is plain text.
+    #[test]
+    fn only_an_http_target_is_drawn_as_a_link() {
+        let term = Term { hyperlinks: true, ..Term::tty(80) };
+        assert!(hyperlink(&term, "https://h/x", "t").starts_with("\x1b]8;;https://h/x"));
+        assert_eq!(hyperlink(&term, "mailto:a@b.c", "t"), "t");
+        assert_eq!(hyperlink(&term, "Setup", "t"), "t");
+    }
 
     /// Bug this prevents: an ESC followed by a multi-byte character (a stray escape in a
     /// server-supplied title) put the scan mid-character, and slicing there panicked.
