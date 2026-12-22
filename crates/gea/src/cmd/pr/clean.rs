@@ -807,8 +807,7 @@ mod tests {
     async fn a_head_branch_other_open_pull_requests_use_is_kept() {
         let open = r#"[{"number":8,"base":{"ref":"topic"}},{"number":9,"base":{"ref":"main"}},
             {"number":10,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"rel"}},
-            {"number":11,"head":{"ref":"topic","repo":{"full_name":"alice/r"}},"base":{"ref":"rel"}},
-            {"number":7,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+            {"number":11,"head":{"ref":"topic","repo":{"full_name":"alice/r"}},"base":{"ref":"rel"}}]"#;
         let fake = stacked_on(HEAD, open);
         let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
             .await
@@ -822,12 +821,31 @@ mod tests {
         );
         testing::assert_pasteable(&said);
         assert!(said.contains("merge or close the ones whose head it is"), "{said}");
-        for other in ["#9", "#11", "#7"] {
+        for other in ["#9", "#11"] {
             assert!(!said.contains(other), "{other} does not use it: {said}");
         }
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
         let asked = testing::calls(&fake, "GET", PULLS);
         assert_eq!(asked[0].query_param("state"), Some("open"));
+    }
+
+    /// Bug this prevents: `pr clean` deleting the head branch of a pull request reopened after it
+    /// was read as merged or closed, which made Gitea close it again. The open pull requests are
+    /// read again right before the delete; found among them, it keeps its branch, here and on
+    /// the server, and the refusal says it was reopened.
+    #[tokio::test]
+    async fn a_pull_request_reopened_meanwhile_keeps_its_branch() {
+        let open = r#"[{"number":7,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+        let git =
+            merged_checkout().with_rev("refs/heads/topic").with_ancestor("refs/heads/topic", HEAD);
+        let fake = stacked_on(HEAD, open);
+        let err =
+            clean(&git, &fake, &found("o/r", "closed"), Match::Name).await.expect_err("reopened");
+        assert_eq!(err.exit_code(), 1);
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("#7 (reopened since: its head again)"), "{said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty(), "nothing deleted");
+        assert!(!deleted(&git, "topic"), "{:?}", git.command_lines());
     }
 
     /// Bug this prevents: `pr clean` deleting the local branch, which is the open #10's too,

@@ -552,6 +552,9 @@ pub enum Use {
     Base,
     /// The branch is its head: only merging or closing it frees the branch.
     Head,
+    /// It is the pull request being cleaned up, reopened since it was read as closed or merged:
+    /// the branch is its head again.
+    Reopened,
 }
 
 impl std::fmt::Display for UsedBy {
@@ -563,6 +566,7 @@ impl std::fmt::Display for UsedBy {
         f.write_str(match self.how {
             Use::Base => " (based on it)",
             Use::Head => " (its head)",
+            Use::Reopened => " (reopened since: its head again)",
         })
     }
 }
@@ -662,25 +666,26 @@ async fn in_use_by(
     branch_used_by(api, slug, branch, Some(pr.number)).await
 }
 
-/// The open pull requests that use `branch` of `slug`, all but `except`: based on it, or with
-/// it as their head (in `slug`, or in its parent, for a fork's branch). Deleting it closes every
-/// one of them, which is what `pr clean`, `pr close -d` and `branch delete` keep it for.
+/// The open pull requests that use `branch` of `slug`: based on it, or with it as their head
+/// (in `slug`, or in its parent, for a fork's branch). Deleting it closes every one of them,
+/// which is what `pr clean` and `branch delete` keep it for.
+///
+/// `this` is the pull request whose head is being cleaned up, read as closed or merged: found
+/// open, it was reopened since, and its head is its again ([`Use::Reopened`]).
 pub async fn branch_used_by(
     api: &Api,
     slug: &RepoSlug,
     branch: &str,
-    except: Option<IssueIndex>,
+    this: Option<IssueIndex>,
 ) -> Result<Vec<UsedBy>> {
     let ours = || async {
         let mut used = Vec::new();
         for other in open_pull_requests(api, slug).await? {
-            if Some(other.number) == except {
-                continue;
-            }
             let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
             let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
                 && common::head_in_repo(slug, &other);
             let how = match (based, headed) {
+                _ if Some(other.number) == this => Use::Reopened,
                 (true, _) => Use::Base,
                 (false, true) => Use::Head,
                 (false, false) => continue,
@@ -778,7 +783,7 @@ pub fn in_use(branch: &str, host: &HostKey, slug: &RepoSlug, by: &[UsedBy], rule
         );
         steps.push(format!("retarget the ones based on it with `{retarget}`"));
     }
-    if by.iter().any(|u| u.how == Use::Head) {
+    if by.iter().any(|u| matches!(u.how, Use::Head | Use::Reopened)) {
         steps.push("merge or close the ones whose head it is".to_owned());
     }
     crate::output::table::defang_line(&format!(
