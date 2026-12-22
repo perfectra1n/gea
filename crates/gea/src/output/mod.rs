@@ -2066,7 +2066,19 @@ mod tests {
             return false;
         };
         let literal = args[literal_at];
-        let positional = &args[literal_at + 1..];
+        // Named arguments (`x = expr`) are looked up by name; the rest are positional.
+        let binding = |a: &str| {
+            let (name, value) = a.split_once('=')?;
+            let name = name.trim();
+            (!value.starts_with('=')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .then_some((name.to_owned(), value.to_owned()))
+        };
+        let rest_args = &args[literal_at + 1..];
+        let bound: Vec<(String, String)> = rest_args.iter().filter_map(|a| binding(a)).collect();
+        let positional: Vec<&str> =
+            rest_args.iter().copied().filter(|a| binding(a).is_none()).collect();
         let named = |word: &str| fields.contains(&word.trim().trim_start_matches('&'));
         let mut next = 0;
         let mut rest = literal;
@@ -2084,6 +2096,9 @@ mod tests {
             } else if let Ok(i) = name.parse::<usize>() {
                 // `{0:?}`: the positional argument it names.
                 positional.get(i).copied()
+            } else if let Some((_, value)) = bound.iter().find(|(n, _)| n == name) {
+                // `{x:?}` with `x = …`: what it is bound to.
+                Some(value.as_str())
             } else {
                 Some(name)
             };
@@ -2109,6 +2124,10 @@ mod tests {
         assert!(debug_quotes_a_named_local(r#"format!("called {:?}", defang_line(n))"#, fields));
         // A positional placeholder is read as its argument.
         assert!(debug_quotes_a_named_local(r#"format!("{0:?} and {0}", title)"#, fields));
+        // So is a named argument (`x = …`), for what it is bound to.
+        assert!(debug_quotes_a_named_local(r#"format!("{t:?}", t = defang_line(x))"#, fields));
+        assert!(debug_quotes_a_named_local(r#"format!("{t:?}", t = title)"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("{t}", t = title)"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("{1:?} {0}", title, e.kind())"#, fields));
     }
 
