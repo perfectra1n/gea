@@ -10,7 +10,14 @@ use assert_cmd::Command;
 /// An empty configuration in `dir`, with every variable that could select a host, a repository
 /// or a token removed.
 fn cmd(dir: &std::path::Path) -> Command {
-    let mut c = Command::from_std(gea_testenv::command(env!("CARGO_BIN_EXE_gea")));
+    let mut c = Command::from_std(std_cmd(dir));
+    c.timeout(std::time::Duration::from_secs(60));
+    c
+}
+
+/// [`cmd`], as a `std::process::Command`, for a test that runs several at once.
+fn std_cmd(dir: &std::path::Path) -> std::process::Command {
+    let mut c = gea_testenv::command(env!("CARGO_BIN_EXE_gea"));
     // Outside any git checkout, so no test reads the repository this one runs in.
     c.current_dir(dir).env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
     // Never the git configuration of whoever runs the tests.
@@ -37,7 +44,6 @@ fn cmd(dir: &std::path::Path) -> Command {
     ] {
         c.env_remove(var);
     }
-    c.timeout(std::time::Duration::from_secs(60));
     c
 }
 
@@ -1497,4 +1503,30 @@ fn the_credential_helper_answers_only_for_the_user_git_names() {
     };
     assert!(env_get("").contains("password=job-token\n"));
     assert_eq!(env_get("username=bob\n"), "", "the job's token answered as bob");
+}
+
+/// Bug this prevents: settings lost, with success said of each, when a script runs several gea
+/// commands that save hosts.toml at once: each wrote back the file as it had read it at its
+/// start, so the last undid the others.
+#[test]
+fn hosts_saved_at_once_are_all_there() {
+    let dir = tmp();
+    let hosts: String = (0..12)
+        .map(|n| format!("[[hosts]]\nname = \"h{n}.test\"\nurl = \"https://h{n}.test\"\n\n"))
+        .collect();
+    std::fs::write(dir.path().join("hosts.toml"), hosts).unwrap();
+    let mut running = Vec::new();
+    for n in 0..12 {
+        let mut c = std_cmd(dir.path());
+        c.args(["config", "set", "ssh_host", &format!("ssh{n}"), "--host", &format!("h{n}.test")]);
+        c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        running.push(c.spawn().expect("gea starts"));
+    }
+    for mut gea in running {
+        assert!(gea.wait().unwrap().success());
+    }
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    for n in 0..12 {
+        assert!(saved.contains(&format!("ssh_host = \"ssh{n}\"")), "ssh{n} lost:\n{saved}");
+    }
 }

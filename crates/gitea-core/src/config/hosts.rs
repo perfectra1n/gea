@@ -619,6 +619,14 @@ pub struct Hosts {
     warnings: Vec<ErrorKind>,
     dirty: bool,
     held: Vec<HeldSetting>,
+    /// The file as this run read it (`None` when there was none), and as this run would have
+    /// written it then: a save applies only what differs from that to the file as it is by then,
+    /// which another gea may have saved since (see `super::save`).
+    read_text: Option<String>,
+    base: toml::Table,
+    /// Logins this run made, which a save writes even where another gea logged them out
+    /// meanwhile.
+    logged_in: Vec<(HostKey, String)>,
 }
 
 impl Hosts {
@@ -635,8 +643,10 @@ impl Hosts {
     pub fn load_at(path: &Path) -> Result<Self> {
         let mut warnings = Vec::new();
         let mut held = Vec::new();
+        let mut read_text = None;
         let mut data = match std::fs::read_to_string(path) {
             Ok(text) => {
+                read_text = Some(text.clone());
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
@@ -796,7 +806,18 @@ impl Hosts {
                 Some(HeldSetting { host, path: h.path, value: h.value })
             })
             .collect();
-        Ok(Self { path: path.to_owned(), data, warnings, dirty: false, held })
+        let mut hosts = Self {
+            path: path.to_owned(),
+            data,
+            warnings,
+            dirty: false,
+            held,
+            read_text,
+            base: toml::Table::new(),
+            logged_in: Vec::new(),
+        };
+        hosts.base = hosts.table_now()?;
+        Ok(hosts)
     }
 
     /// An empty in-memory set of hosts, for tests and for the first `auth login`.
@@ -807,6 +828,9 @@ impl Hosts {
             warnings: Vec::new(),
             dirty: false,
             held: Vec::new(),
+            read_text: None,
+            base: toml::Table::new(),
+            logged_in: Vec::new(),
         }
     }
 
@@ -850,26 +874,104 @@ impl Hosts {
     /// also *repairs* a file that had been left group- or world-readable — so the warning
     /// from [`Hosts::warnings`] has a one-command remedy (`gea auth switch`, or any command
     /// that touches the file).
+    ///
+    /// Another gea may have saved the file since this one read it: under the file's lock, it is
+    /// read again, and only what this run changed is applied to it (see `super::save`), so
+    /// commands run at once keep each other's changes. A login another gea removed meanwhile
+    /// stays removed, unless this run is the one that logged in to it ([`Hosts::logged_in`]).
     pub fn save(&mut self) -> Result<()> {
-        // Only what came from the file, or was added to it: a host adopted from the environment
-        // is for this run alone.
-        let saved = SavedHosts {
+        let _lock = super::save::lock(&self.path, super::save::PATIENCE)?;
+        let now = match std::fs::read_to_string(&self.path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let ours = self.table_now()?;
+        let serialize = |e| local_failure("cannot serialize hosts", e);
+        // Unchanged since it was read: written as this run has it, in its own order.
+        let theirs = match &now {
+            _ if now == self.read_text => None,
+            None => Some(toml::Table::new()),
+            // One that does not read as TOML any more is no one's to merge with.
+            Some(text) => toml::from_str::<toml::Table>(text).ok(),
+        };
+        let text = match theirs {
+            None => self.text_now()?,
+            Some(theirs) => {
+                let mut base = self.base.clone();
+                self.forget_logged_in(&mut base, &theirs);
+                let (merged, _gone) = super::save::merged(&base, &ours, theirs);
+                toml::to_string_pretty(&merged).map_err(serialize)?
+            }
+        };
+        write_atomic(&self.path, &text, Some(0o600))?;
+        self.read_text = Some(text);
+        self.base = ours;
+        self.logged_in.clear();
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Marks `user`'s login to `key` as made by this run: a save writes it even where another gea
+    /// logged it out meanwhile, as a login is meant to.
+    pub fn logged_in(&mut self, key: &HostKey, user: &str) {
+        self.logged_in.push((key.clone(), user.to_owned()));
+    }
+
+    /// Takes the logins this run made out of `base`, so the merge reads them as this run's
+    /// additions; with their host, where the file has it no more.
+    fn forget_logged_in(&self, base: &mut toml::Table, theirs: &toml::Table) {
+        let named = |t: &toml::Table, key: &HostKey| {
+            t.get("name").and_then(toml::Value::as_str) == Some(key.as_str())
+        };
+        let Some(toml::Value::Array(hosts)) = base.get_mut("hosts") else { return };
+        for (key, user) in &self.logged_in {
+            let there = theirs.get("hosts").and_then(toml::Value::as_array).is_some_and(|hs| {
+                hs.iter().filter_map(toml::Value::as_table).any(|t| named(t, key))
+            });
+            if !there {
+                hosts.retain(|h| !h.as_table().is_some_and(|t| named(t, key)));
+                continue;
+            }
+            for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+                if named(host, key)
+                    && let Some(toml::Value::Array(logins)) = host.get_mut("logins")
+                {
+                    logins.retain(|l| {
+                        l.get("user").and_then(toml::Value::as_str) != Some(user.as_str())
+                    });
+                }
+            }
+        }
+    }
+
+    /// What a save writes: only what came from the file, or was added to it (a host adopted
+    /// from the environment is for this run alone).
+    fn saved(&self) -> SavedHosts<'_> {
+        SavedHosts {
             active: self.data.active.as_ref(),
             extra: &self.data.extra,
             hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
-        };
+        }
+    }
+
+    /// The file as this run would write it, as a table, with what gea could not read put back.
+    fn table_now(&self) -> Result<toml::Table> {
+        let mut table = toml::Table::try_from(self.saved())
+            .map_err(|e| local_failure("cannot serialize hosts", e))?;
+        self.put_back_held(&mut table);
+        Ok(table)
+    }
+
+    /// The file as this run would write it, as text: in the order the fields are declared, unless
+    /// what gea could not read has to go back into it.
+    fn text_now(&self) -> Result<String> {
         let serialize = |e| local_failure("cannot serialize hosts", e);
-        let text = if self.held.is_empty() {
-            toml::to_string_pretty(&saved).map_err(serialize)?
+        if self.held.is_empty() {
+            toml::to_string_pretty(&self.saved()).map_err(serialize)
         } else {
-            // What gea could not read goes back where it was, unless the setting is set again.
-            let mut table = toml::Table::try_from(&saved).map_err(serialize)?;
-            self.put_back_held(&mut table);
-            toml::to_string_pretty(&table).map_err(serialize)?
-        };
-        write_atomic(&self.path, &text, Some(0o600))?;
-        self.dirty = false;
-        Ok(())
+            toml::to_string_pretty(&self.table_now()?).map_err(serialize)
+        }
     }
 
     /// Writes every [`HeldSetting`] into `table`, the file about to be saved, at its host's

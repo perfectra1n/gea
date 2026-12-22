@@ -13,6 +13,7 @@
 
 pub mod hosts;
 pub mod instance;
+mod save;
 pub mod secrets;
 pub mod signed;
 

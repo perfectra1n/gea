@@ -621,6 +621,7 @@ fn store_token(
 
         setup.hosts.set_active(key)?;
         setup.hosts.select_login(key, &me.login)?;
+        setup.hosts.logged_in(key, &me.login);
         setup.hosts.save_if_dirty()?;
 
         // Printed after the store attempt, so a keyring that could not be reached is reported

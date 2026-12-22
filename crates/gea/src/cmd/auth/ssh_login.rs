@@ -143,6 +143,7 @@ pub(super) fn run(
         }
         setup.hosts.set_active(&target.key)?;
         setup.hosts.select_login(&target.key, &me.login)?;
+        setup.hosts.logged_in(&target.key, &me.login);
         setup.hosts.save_if_dirty()?;
         for kind in creds.take_warnings() {
             common::warn(&gitea_core::Error::new(kind));
