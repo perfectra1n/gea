@@ -493,7 +493,19 @@ fn create_secret_file(path: &Path) -> io::Result<std::fs::File> {
     // The file just opened, not the path again: a path swapped between the two cannot redirect
     // the chmod.
     if file.metadata()?.is_file() {
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        // A file someone else owns, writable by this user, cannot be narrowed: said, not fatal,
+        // since the user chose to write there.
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                table::inert(&format!(
+                    "warning: could not make {} readable by its owner alone ({e}); the \
+                     credential is written to it with the permissions it already has",
+                    path.display()
+                ))
+            );
+        }
         file.set_len(0)?;
     }
     Ok(file)

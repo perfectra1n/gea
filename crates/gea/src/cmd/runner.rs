@@ -232,6 +232,8 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             }
             Cmd::Token(a) => {
                 let runners = Runners { api: &api, scope: a.scope.resolve(rt, globals)? };
+                // The token is minted by asking for it: its destination first.
+                emit.open_now()?;
                 let token = runners.registration_token().await?;
                 emit.line(&token)
             }

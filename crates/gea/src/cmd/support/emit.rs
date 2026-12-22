@@ -274,6 +274,14 @@ impl Emit {
         self
     }
 
+    /// Open the destination now rather than on the first write: for a command whose answer is
+    /// made on the server (a token minted, a session created), so a `--output` file that cannot
+    /// be opened stops it before the server does anything, rather than after, with the answer
+    /// gone. A file opened here is the one later writes go to.
+    pub fn open_now(&mut self) -> Result<()> {
+        open(&mut self.dest.borrow_mut()).map(|_| ())
+    }
+
     /// Write somewhere other than `--output`/stdout: a test's `Sink::Buffer`.
     #[must_use]
     pub fn to(mut self, sink: Sink) -> Self {

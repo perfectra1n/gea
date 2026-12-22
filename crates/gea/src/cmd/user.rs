@@ -636,6 +636,8 @@ async fn token_create(
 
     let basic = basic_client(rt, globals, &username, Then::Write)?;
     let scopes: Vec<Scope> = args.scopes.iter().map(|s| Scope::from(s.as_str())).collect();
+    // The token exists once it is minted, and is shown only now: its destination first.
+    emit.open_now()?;
     let created = mint::mint(&basic, &username, &args.name, &scopes).await?;
 
     // The value, once. On stderr so that `--jq .sha1` (stdout) stays clean.
