@@ -1668,7 +1668,7 @@ mod tests {
             "full_name",
             "location",
         ];
-        const SINKS: &[&str] = &["defang_line(", "Cell::name(", "fact_name(", "name_row("];
+        const SINKS: &[&str] = PROSE_SINKS;
         // The receivers whose `full_name` is a repository's `owner/name`.
         const REPOS: &[&str] = &["repo", "r", "fork", "parent", "source", "updated"];
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1729,6 +1729,21 @@ mod tests {
              `// name on purpose: <why>`:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// What the prose scan treats as the name filter: a prose field passed to one is flagged.
+    /// `defang_quoted(` is the name form; `defang_quoted_prose(` does not match it.
+    const PROSE_SINKS: &[&str] =
+        &["defang_line(", "defang_quoted(", "Cell::name(", "fact_name(", "name_row("];
+
+    /// Bug this prevents: a title quoted in a message with `defang_quoted`, the name form, which
+    /// escapes the joiners and marks a title keeps, passing the prose scan. The quoted name form
+    /// is a sink; the quoted prose form is not one.
+    #[test]
+    fn the_prose_scan_counts_the_quoted_name_form() {
+        let sinks_in = |code: &str| PROSE_SINKS.iter().filter(|s| code.contains(*s)).count();
+        assert_eq!(sinks_in("defang_quoted(&m.title)"), 1);
+        assert_eq!(sinks_in("defang_quoted_prose(&m.title)"), 0);
     }
 
     /// Whether `call` reads one of the `prose` fields (`x.title`), a local named after one
