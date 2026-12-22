@@ -325,7 +325,9 @@ async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref
             // The server cannot say (down, an expired token): the checked-out branch, as
             // before there was a question to ask, rather than no page at all. Only for the
             // checkout's own repository: one named by -R or the environment need not have it.
-            Err(_) if support::resolve::checkout_is_of(rt, ctx).await => {
+            // Asked no more: the server that cannot say this is the one a fork would be
+            // checked against.
+            Err(_) if support::resolve::checkout_is_of_offline(rt, ctx) => {
                 return Ok(Ref::Branch(candidate.clone()));
             }
             Err(e) => return Err(e),
@@ -996,6 +998,25 @@ mod output_contract {
         );
         result.expect("-R x/y");
         assert_eq!(printed, "https://forge.test/x/y/src/branch/feature/x.md\n");
+    }
+
+    /// Bug this prevents: `browse` in a fork pinned to its upstream, with the server unable to
+    /// say whether the branch is there, asking that same server whether the checkout is a fork
+    /// of the pin, and failing. Offline, the pin is taken for the checkout's.
+    #[test]
+    fn a_server_that_cannot_say_is_not_asked_again() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let fake = Arc::new(t::transport());
+        let (result, printed) = t::run_captured(&["browse", "-n", "x.md"], fake.clone(), fork);
+        result.expect("the checked-out branch");
+        assert_eq!(printed, "https://forge.test/o/r/src/branch/feature/x.md\n");
+        let asked: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
+        assert!(!asked.iter().any(|p| p.contains("/repos/me/r")), "{asked:?}");
     }
 
     /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.

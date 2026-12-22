@@ -1083,6 +1083,19 @@ pub async fn checkout_is_of(
     tied || pinned_on_a_fork_of(rt, repo).await
 }
 
+/// [`checkout_is_of`] with no request: a `set-default` pin is taken for the checkout's, since
+/// only the server can say whether it is on a fork of the pinned repository. For a path that
+/// runs because the server cannot be asked.
+pub fn checkout_is_of_offline(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+) -> bool {
+    let targets = rt.remote_targets();
+    matches!(repo.source, RepoSource::GitConfig { .. })
+        || crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
+            .unwrap_or(false)
+}
+
 /// Whether `repo` is pinned on a remote whose repository, on `rt`'s instance, the server says
 /// is a fork of `repo`. A remote gea cannot place, or a server that cannot say, ties nothing.
 async fn pinned_on_a_fork_of(
