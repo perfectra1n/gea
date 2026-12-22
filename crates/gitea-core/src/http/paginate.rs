@@ -52,7 +52,9 @@
 //! hypothetical; it is what a `?page`-ignoring instance does, and it is what [`FakeTransport`]
 //! does when a canned reply ignores the page parameter.
 //!
-//! So there is a rule (f), [`MAX_PAGES`], that terminates **of our own accord**.
+//! So there is a rule (f), [`MAX_PAGES`], that terminates **of our own accord**. It allows one
+//! page more when page `MAX_PAGES` was short, so that the empty page that confirms a short last
+//! page (rule b) can still be fetched.
 //!
 //! It **errors**; it does not truncate. Quietly returning the first `MAX_PAGES` pages would be
 //! the silent-data-loss failure that rules (a)-(e) exist to prevent, dressed up as a safety
@@ -301,6 +303,9 @@ pub struct Paginator {
     /// and an intent counter left at 1 would re-request a page already yielded. Duplicated items
     /// with a successful exit code is the same class of bug as losing them.
     pub pages_seen: u32,
+    /// The most items any page so far held: a page with fewer is short, and rule (f) lets the
+    /// empty page that would confirm it as the last be fetched.
+    pub largest_page: usize,
 }
 
 impl Paginator {
@@ -328,6 +333,8 @@ impl Paginator {
     ///
     /// [`ItemStream`]: crate::http::ItemStream
     pub fn advance(&mut self, info: &PageInfo) -> Result<Next> {
+        let short = info.returned < self.largest_page;
+        self.largest_page = self.largest_page.max(info.returned);
         self.pages_seen += 1;
         self.cumulative += info.returned;
         if self.first_page_size.is_none() {
@@ -364,8 +371,11 @@ impl Paginator {
         //     MAX_PAGES pages running. Checked LAST so that a walk whose final page happens to
         //     be number MAX_PAGES still terminates normally through (a)-(e) rather than being
         //     reported as a runaway: this point is only reached when we are about to ask for
-        //     page MAX_PAGES + 1.
-        if self.pages_seen >= MAX_PAGES {
+        //     page MAX_PAGES + 1. When page MAX_PAGES was short (fewer items than the largest
+        //     page), that one page more is still fetched: with no `Link` and no total, the empty
+        //     page after a short one is what (b) needs to end the walk normally.
+        let grace = short && self.pages_seen == MAX_PAGES;
+        if self.pages_seen >= MAX_PAGES && !grace {
             return Err(runaway(self.pages_seen, self.cumulative));
         }
 
@@ -637,6 +647,10 @@ mod tests {
 
     /// Rule (f) is checked **last**, so a collection whose genuine final page happens to be
     /// number `MAX_PAGES` terminates normally instead of being reported as a runaway.
+    ///
+    /// Bug this prevents: with no `Link` and no total, a short page is confirmed as the last by
+    /// the empty page after it (rule b). A short page that is number `MAX_PAGES` was reported
+    /// as a runaway before that empty page could be fetched; (f) allows that one page more.
     #[test]
     fn rule_f_does_not_fire_when_another_rule_would_have_stopped_us_anyway() {
         let mut p = Paginator::new(None);
@@ -646,6 +660,32 @@ mod tests {
         assert_eq!(p.pages_seen, MAX_PAGES - 1);
         // The final page is the empty one: rule (b) owns this, not rule (f).
         assert_eq!(p.advance(&info(0, None, None)).unwrap(), Next::Stop(StopReason::EmptyPage));
+
+        // The last page with items is number MAX_PAGES and short: the confirming empty page,
+        // MAX_PAGES + 1, is still fetched.
+        let mut p = Paginator::new(None);
+        for _ in 1..MAX_PAGES {
+            p.advance(&info(50, None, None)).unwrap();
+        }
+        assert_eq!(p.advance(&info(20, None, None)).unwrap(), Next::Page(MAX_PAGES + 1));
+        assert_eq!(p.advance(&info(0, None, None)).unwrap(), Next::Stop(StopReason::EmptyPage));
+    }
+
+    /// The one page more is for a short page only: a full page number `MAX_PAGES` is a runaway,
+    /// and so is anything after the page past it.
+    #[test]
+    fn rule_f_allows_one_page_more_only_after_a_short_one() {
+        let mut p = Paginator::new(None);
+        for _ in 1..MAX_PAGES {
+            p.advance(&info(50, None, None)).unwrap();
+        }
+        assert!(p.advance(&info(50, None, None)).is_err());
+        let mut p = Paginator::new(None);
+        for _ in 1..MAX_PAGES {
+            p.advance(&info(50, None, None)).unwrap();
+        }
+        p.advance(&info(20, None, None)).unwrap();
+        assert!(p.advance(&info(20, None, None)).is_err(), "only one page more");
     }
 
     /// A `Link`-driven runaway is caught too. A server can emit `rel="next"` on every page for
