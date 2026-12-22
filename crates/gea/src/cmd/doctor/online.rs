@@ -290,6 +290,18 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
             };
             (check, Usable::Yes)
         }
+        // A token made without `read:user` cannot read its own account, and works for what it
+        // was made for: the account is not checked, and the repository check still runs.
+        Err(e) if matches!(e.kind(), ErrorKind::InsufficientScope { .. }) => {
+            let check = Check::skipped(
+                CheckName::Account,
+                format!(
+                    "not checked ({from}) · {kind}: the token cannot read the account, which \
+                     needs the read:user scope"
+                ),
+            );
+            (check, Usable::Yes)
+        }
         Err(e) => {
             let mut check = Check::from_error(CheckName::Account, Some(&from), &e);
             // A token from the environment outranks every saved one, so the way out is the
