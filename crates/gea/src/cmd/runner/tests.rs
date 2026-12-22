@@ -429,3 +429,57 @@ fn a_registration_token_is_written_exactly() {
     result.unwrap();
     assert_eq!(printed, "ab\x1b]c\x07d\n");
 }
+
+/// Bug this prevents: a refused request emptying the `--output` file that held the last good
+/// token, so a failed `gea runner token --output token.txt` lost the credential a script still
+/// needed. The new token goes to a private temporary file, renamed over the old one only once
+/// it is written; a failure leaves the old file as it was, and no temporary file behind.
+#[cfg(unix)]
+#[test]
+fn a_failed_request_keeps_the_old_credential() {
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake = on(t::transport(), "POST", route, Canned::json(409, r#"{"message":"conflict"}"#));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token.txt");
+    std::fs::write(&path, "the old token\n").unwrap();
+    let path_arg = path.display().to_string();
+    let (result, _) =
+        t::run_captured(&["runner", "token", "--output", &path_arg], Arc::new(fake), t::checkout);
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "the old token\n");
+    let left: Vec<_> =
+        std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("token.txt")], "a temporary file was left behind");
+}
+
+/// **Security.** Bug this prevents: a credential written through a file someone else can read,
+/// or through a symlink to one. Whatever the destination was, a regular file or a link, it is
+/// replaced by a file only its owner can read, and a link's target is left untouched.
+#[cfg(unix)]
+#[test]
+fn a_credential_replaces_a_readable_file_or_a_link_rather_than_writing_through_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake =
+        Arc::new(on(t::transport(), "POST", route, Canned::json(200, r#"{"token":"s3cret"}"#)));
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared.txt");
+    std::fs::write(&shared, "everyone reads this\n").unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&shared, &link).unwrap();
+    let readable = dir.path().join("readable.txt");
+    std::fs::write(&readable, "old\n").unwrap();
+    std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o666)).unwrap();
+    for dest in [&link, &readable] {
+        let arg = dest.display().to_string();
+        let (result, _) =
+            t::run_captured(&["runner", "token", "--output", &arg], Arc::clone(&fake), t::checkout);
+        result.unwrap();
+        let meta = std::fs::symlink_metadata(dest).unwrap();
+        assert!(meta.is_file(), "{} is a regular file now", dest.display());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{}", dest.display());
+        assert_eq!(std::fs::read_to_string(dest).unwrap(), "s3cret\n");
+    }
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "everyone reads this\n");
+}

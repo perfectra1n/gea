@@ -341,8 +341,9 @@ pub enum Secrecy {
     /// Ordinary output: the file is created with the umask's permissions.
     #[default]
     Plain,
-    /// A token, a session or another credential: the file is readable by its owner alone (mode
-    /// 0600 on Unix), an existing one included, and narrowed before anything is written to it.
+    /// A token, a session or another credential: written to a new file only its owner can read
+    /// (mode 0600 on Unix) and renamed over the destination once written, so an existing file is
+    /// replaced, never written through, and survives a command that fails first.
     Secret,
 }
 
@@ -353,7 +354,10 @@ pub fn open_dest_as(dest: &Dest, secrecy: Secrecy) -> io::Result<Box<dyn Write>>
         // `--output` under a JSON dry-run report is the report's: the command's own output goes
         // to stderr, as it does from stdout (see `crate::session::report_owns_stdout`).
         Dest::File(path) if crate::session::report_owns_output(path) => Ok(Box::new(io::stderr())),
-        Dest::File(path) => Ok(Box::new(create_file_as(path, secrecy)?)),
+        Dest::File(path) => match secrecy {
+            Secrecy::Plain => Ok(Box::new(create_file(path)?)),
+            Secrecy::Secret => secret_dest(path),
+        },
     }
 }
 
@@ -461,60 +465,110 @@ pub mod capture {
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
-    create_file_as(path, Secrecy::Plain)
-}
-
-/// [`create_file`], owner-only when it is to hold a [`Secrecy::Secret`].
-fn create_file_as(path: &Path, secrecy: Secrecy) -> io::Result<std::fs::File> {
-    let file = match secrecy {
-        Secrecy::Plain => std::fs::File::create(path)?,
-        Secrecy::Secret => create_secret_file(path)?,
-    };
+    let file = std::fs::File::create(path)?;
     crate::session::note_opened(path);
     Ok(file)
 }
 
-/// A file only its owner can read: created 0600, and an existing regular file narrowed to 0600
-/// before it is truncated, so the credential never lands in a file someone else can open.
+/// Where a [`Secrecy::Secret`] goes.
 ///
-/// Anything that is not a regular file (`/dev/null`, a terminal, a named pipe, bash's
-/// `>(...)`) is written as `File::create` would write it: it has no contents to truncate, and its
-/// permissions are not this command's to change.
-#[cfg(unix)]
-fn create_secret_file(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    // Not truncated on open: the old contents are dropped only once the file is owner-only.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
-    // The file just opened, not the path again: a path swapped between the two cannot redirect
-    // the chmod.
-    if file.metadata()?.is_file() {
-        // A file someone else owns, writable by this user, cannot be narrowed: said, not fatal,
-        // since the user chose to write there.
-        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-            let _ = writeln!(
-                io::stderr(),
-                "{}",
-                table::inert(&format!(
-                    "warning: could not make {} readable by its owner alone ({e}); the \
-                     credential is written to it with the permissions it already has",
-                    path.display()
-                ))
-            );
+/// A path that names a regular file, a symlink, or nothing yet gets a [`SecretFile`]: the
+/// credential is written to a fresh temporary file only its owner can read, in the same
+/// directory, and renamed over `path` once it is written. So nothing anyone else can read ever
+/// holds it (a foreign-owned or world-readable file is replaced, not written through, and a
+/// symlink is replaced rather than followed), and a command that fails before it writes leaves
+/// the old file exactly as it was.
+///
+/// Anything else (`/dev/null`, a terminal, a named pipe, `/dev/fd/N`) is written to directly,
+/// as any `--output` is: it holds no file to replace.
+fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
+    let replaceable = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+    };
+    let out: Box<dyn Write> = if replaceable {
+        Box::new(SecretFile::create(path)?)
+    } else {
+        Box::new(std::fs::OpenOptions::new().write(true).open(path)?)
+    };
+    crate::session::note_opened(path);
+    Ok(out)
+}
+
+/// A credential on its way to `dest`: written to `temp`, a private file beside it, and renamed
+/// over `dest` on the first flush, which [`crate::cmd::support::Emit`] makes after each complete
+/// write. Dropped unflushed (the command failed before it printed), the temporary file is
+/// removed and `dest` is untouched.
+struct SecretFile {
+    file: std::fs::File,
+    /// `Some` until the rename: the temporary file to rename, or to remove on drop.
+    temp: Option<PathBuf>,
+    dest: PathBuf,
+}
+
+impl SecretFile {
+    /// The temporary file, created now (so a directory that cannot take it fails before
+    /// anything is asked of the server): `O_EXCL`, an unpredictable name, mode 0600.
+    fn create(dest: &Path) -> io::Result<Self> {
+        let dir = match dest.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let stem = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut attempt = 0u32;
+        loop {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let temp = dir.join(format!(".{stem}.{}.{nonce:x}.{attempt}.tmp", std::process::id()));
+            match open_private(&temp) {
+                Ok(file) => return Ok(Self { file, temp: Some(temp), dest: dest.to_path_buf() }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => attempt += 1,
+                Err(e) => return Err(e),
+            }
         }
-        file.set_len(0)?;
     }
-    Ok(file)
+}
+
+/// A new file only its owner can read, failing if the name is taken.
+#[cfg(unix)]
+fn open_private(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
 
 /// Elsewhere the file's permissions are its directory's: there is no mode bit to set.
 #[cfg(not(unix))]
-fn create_secret_file(path: &Path) -> io::Result<std::fs::File> {
-    std::fs::File::create(path)
+fn open_private(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+impl Write for SecretFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        if let Some(temp) = self.temp.take() {
+            self.file.sync_all()?;
+            // `rename` replaces `dest` itself: a symlink is replaced, not followed.
+            if let Err(e) = std::fs::rename(&temp, &self.dest) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
 }
 
 /// `--output`'s file for the dry-run report, which comes after the command: appended to when the
@@ -812,8 +866,8 @@ mod tests {
     }
 
     /// **Security.** Bug this prevents: a credential written with `--output` into a file every
-    /// local user can read. A secret's file is created 0600, and an existing one (left 0644 by
-    /// an earlier run, or by `touch`) is narrowed before the credential reaches it.
+    /// local user can read. A secret goes into a new 0600 file, which replaces an existing one
+    /// (left 0644 by an earlier run, or by `touch`) once it is written.
     #[cfg(unix)]
     #[test]
     fn a_secret_lands_in_a_file_only_its_owner_can_read() {
@@ -827,6 +881,7 @@ mod tests {
         for path in [&fresh, &old] {
             let mut out = open_dest_as(&Dest::File(path.clone()), Secrecy::Secret).unwrap();
             out.write_all(b"s3cret\n").unwrap();
+            out.flush().unwrap();
             drop(out);
             assert_eq!(mode(path), 0o600, "{}", path.display());
             assert_eq!(std::fs::read_to_string(path).unwrap(), "s3cret\n");
