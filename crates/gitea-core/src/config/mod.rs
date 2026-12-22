@@ -407,13 +407,39 @@ pub(crate) fn may_change(path: &Path) -> Result<()> {
     if target == path {
         return Ok(());
     }
-    let readonly = std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly());
+    // Tried, not read off the mode: whether this process may write is the question, which a
+    // write bit for someone else (or an ACL, or a read-only mount) does not answer.
+    let denied = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        )
+    };
+    // Opened for writing, never truncated: nothing in it changes.
+    let file = std::fs::OpenOptions::new().write(true).open(&target);
     let dir = target.parent().unwrap_or(Path::new("."));
-    let dir_readonly = std::fs::metadata(dir).is_ok_and(|m| m.permissions().readonly());
-    if readonly || dir_readonly {
+    if file.as_ref().is_err_and(denied) || !dir_takes_a_new_file(dir) {
         return Err(not_ours(path, &target));
     }
     Ok(())
+}
+
+/// Whether a new file can be made in `dir`, as a save's temporary file is: one is made, and
+/// removed. A directory not there yet is made by the save, and is no refusal.
+fn dir_takes_a_new_file(dir: &Path) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    let trial = dir.join(format!(".gea-may-write.{}.tmp", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&trial) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&trial);
+            true
+        }
+        // One left by a run that died: the directory took it.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(_) => false,
+    }
 }
 
 /// `e`, a failed write of `target`, or, where `named` is a link to it and gea may not write
@@ -1052,6 +1078,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
         write_atomic(&link, "a = 1\n", Some(0o600)).unwrap();
         assert!(may_change(&link).is_err());
+    }
+
+    /// Bug this prevents: a link to a file gea may not write taken for one it may, because the
+    /// file's mode had a write bit for someone else (its group): `readonly()` is no answer to
+    /// "may this process write it". Writability is tried, the file's and its directory's.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_gea_may_not_write_is_refused_whoever_else_may() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("managed.toml");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o464)).unwrap();
+        let link = dir.path().join("hosts.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(may_change(&link).is_err());
+        assert!(write_atomic(&link, "a = 2\n", Some(0o600)).is_err());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
+        may_change(&link).unwrap();
     }
 
     /// Bug this prevents: a `hosts.toml` left readable by others staying so when the save that
