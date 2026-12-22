@@ -651,6 +651,7 @@ pub async fn listed_label_names(
                 Err(e) => return Err(e),
             };
             if pick(&org, name, label_name, Matching::IgnoreCase).is_ok() {
+                // raw on purpose: the name the user typed, quoted
                 return Err(usage(format!(
                     "{name:?} is a label of the organization {}, and Gitea filters a list of \
                      {slug}'s issues by the repository's own labels only: it would ignore it and \

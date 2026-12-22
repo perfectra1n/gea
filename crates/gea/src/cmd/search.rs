@@ -425,6 +425,9 @@ fn repo_query(
 struct Filters {
     labels: Vec<String>,
     milestones: Vec<String>,
+    /// Names Gitea was found to match ignoring case (MySQL's collation), as [`Filters::check`]
+    /// learned: their results carry them in another case, and are kept.
+    ignoring_case: std::collections::BTreeSet<String>,
 }
 
 impl Filters {
@@ -444,23 +447,22 @@ impl Filters {
     /// something without it was not filtered, and the name is refused. Names are compared
     /// exactly, as Gitea looks them up (`GetLabelIDsByNames`, `GetMilestoneIDsByNames`: `IN`,
     /// which ignores case on MySQL alone).
-    async fn check(&self, api: &Api) -> Result<()> {
+    async fn check(&mut self, api: &Api) -> Result<()> {
         for name in &self.labels {
             let q = query::IssueSearchIssuesQuery { labels: Some(name.clone()), ..unfiltered() };
-            let near = |i: &Issue| -> Option<String> {
-                let l = i.labels.iter().find(|l| same_name_ci(&l.name, name))?;
-                Some(l.name.clone())
-            };
-            ignored(api, &q, "label", name, |i| has_label(i, name), near).await?;
+            let cased = |i: &Issue| i.labels.iter().any(|l| same_name_ci(&l.name, name));
+            if !ignored(api, &q, "label", name, |i| has_label(i, name), cased).await? {
+                self.ignoring_case.insert(name.clone());
+            }
         }
         for name in &self.milestones {
             let q =
                 query::IssueSearchIssuesQuery { milestones: Some(name.clone()), ..unfiltered() };
-            let near = |i: &Issue| -> Option<String> {
-                let m = i.milestone.as_ref().filter(|m| same_name_ci(&m.title, name))?;
-                Some(m.title.clone())
-            };
-            ignored(api, &q, "milestone", name, |i| has_milestone(i, name), near).await?;
+            let cased =
+                |i: &Issue| i.milestone.as_ref().is_some_and(|m| same_name_ci(&m.title, name));
+            if !ignored(api, &q, "milestone", name, |i| has_milestone(i, name), cased).await? {
+                self.ignoring_case.insert(name.clone());
+            }
         }
         Ok(())
     }
@@ -469,9 +471,16 @@ impl Filters {
     /// does not is a result of a search index that is out of date, and is left out before the
     /// window is counted.
     fn carries(&self, issue: &Issue) -> bool {
-        (self.labels.is_empty() || self.labels.iter().any(|n| has_label(issue, n)))
-            && (self.milestones.is_empty()
-                || self.milestones.iter().any(|n| has_milestone(issue, n)))
+        let label = |n: &String| match self.ignoring_case.contains(n) {
+            true => issue.labels.iter().any(|l| same_name_ci(&l.name, n)),
+            false => has_label(issue, n),
+        };
+        let milestone = |n: &String| match self.ignoring_case.contains(n) {
+            true => issue.milestone.as_ref().is_some_and(|m| same_name_ci(&m.title, n)),
+            false => has_milestone(issue, n),
+        };
+        (self.labels.is_empty() || self.labels.iter().any(label))
+            && (self.milestones.is_empty() || self.milestones.iter().any(milestone))
     }
 }
 
@@ -483,38 +492,42 @@ fn has_milestone(issue: &Issue, name: &str) -> bool {
     issue.milestone.as_ref().is_some_and(|m| m.title == name)
 }
 
-/// A search of every issue and pull request, open or closed, for one result.
+/// How many results a search for one name alone looks at.
+const PROBE: usize = 10;
+
+/// A search of every issue and pull request, open or closed, for a page of results.
 fn unfiltered() -> query::IssueSearchIssuesQuery {
     query::IssueSearchIssuesQuery {
         state: Some(StateFilter::All.as_query().to_owned()),
-        limit: Some(1),
+        limit: Some(PROBE as i32),
         ..Default::default()
     }
 }
 
-/// Refuse the `noun` `name` when `q`, a search for it alone, finds something `has` says does not
-/// carry it: Gitea did not filter by it.
+/// Refuse the `noun` `name` when `q`, a search for it alone, finds a page where nothing carries
+/// it, in any case: Gitea did not filter by it. `Ok(true)` when something carries it as written
+/// (or nothing was found), `Ok(false)` when only another case does: Gitea matched it ignoring
+/// case, as MySQL's collation does, and filtered.
 async fn ignored(
     api: &Api,
     q: &query::IssueSearchIssuesQuery,
     noun: &str,
     name: &str,
     has: impl Fn(&Issue) -> bool,
-    near: impl Fn(&Issue) -> Option<String>,
-) -> Result<()> {
-    let (first, _) = api.issue().search_issues_page(q, gitea_core::http::Paging::limit(1)).await?;
-    let Some(without) = first.iter().find(|i| !has(i)) else { return Ok(()) };
-    // A name in another case: what Gitea may have matched on MySQL, or ignored elsewhere.
-    let spelled = match near(without) {
-        Some(other) => format!(
-            "; there is a {noun} {other:?}, and Gitea matches the name as written on most \
-             databases, so give it so"
-        ),
-        None => String::new(),
-    };
+    cased: impl Fn(&Issue) -> bool,
+) -> Result<bool> {
+    let page = gitea_core::http::Paging::limit(PROBE);
+    let (found, _) = api.issue().search_issues_page(q, page).await?;
+    if found.is_empty() || found.iter().any(&has) {
+        return Ok(true);
+    }
+    if found.iter().any(&cased) {
+        return Ok(false);
+    }
+    // raw on purpose: the name the user typed, quoted
     Err(usage(format!(
         "there is no {noun} called {name:?} on this instance: Gitea ignores a name it does not \
-         know, and would have listed issues without it{spelled}"
+         know, and would have listed issues without it"
     )))
 }
 
@@ -551,6 +564,7 @@ async fn issues(
     let mut filters = Filters {
         labels: resolve::filter_names("-l/--label", &args.labels)?,
         milestones: resolve::filter_names("-m/--milestone", &args.milestones)?,
+        ignoring_case: std::collections::BTreeSet::new(),
     };
     let found: Vec<Issue> = match place {
         Where::Instance => {
@@ -1358,13 +1372,15 @@ mod tests {
             let named = ["typo", "v9"].iter().any(|n| e.to_string().contains(&format!("\"{n}\"")));
             assert!(named, "{argv:?}: {e}");
         }
-        // Instance-wide Gitea matches a name exactly (on PostgreSQL and SQLite): another case is
-        // another name, dropped, and the issues that carry the label in its own case are only
-        // some of what was listed.
-        for argv in [&["search", "issues", "-l", "A"][..], &["search", "issues", "-m", "V1"]] {
+        // Instance-wide Gitea matches a name exactly on PostgreSQL and SQLite: another case is
+        // another name, dropped, and every issue listed. Only those that carry the name, in any
+        // case, are kept.
+        for (argv, want) in [
+            (&["search", "issues", "-l", "A"][..], &[4, 6][..]),
+            (&["search", "issues", "-m", "V1"], &[4]),
+        ] {
             let (result, _) = listed(argv);
-            let e = result.expect_err(&argv.join(" "));
-            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert_eq!(result.unwrap_or_else(|e| panic!("{argv:?}: {e}")), want, "{argv:?}");
         }
         // An organization's label: Gitea filters a repository's issues by its own alone.
         let (result, _) = listed(&["issue", "list", "-R", "o/r", "-l", "org-only"]);
@@ -1403,6 +1419,37 @@ mod tests {
         let e = result.expect_err("no such label");
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("typo"), "{e}");
+    }
+
+    /// Bug this prevents: a label that exists refused on MySQL, whose collation ignores case:
+    /// Gitea filtered by `bug` for `-l Bug`, and the first result, carrying `bug`, was taken for
+    /// one the filter let through unasked.
+    #[test]
+    fn a_name_matched_ignoring_case_is_a_filter_applied() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", |c| {
+            // MySQL: `IN` ignores case, so `Bug` finds the label `bug`.
+            let asked = names_in(c, "labels");
+            let page: Vec<_> = HELD
+                .iter()
+                .filter(|(_, held, _)| {
+                    asked.iter().all(|a| held.iter().any(|l| l.eq_ignore_ascii_case(a)))
+                })
+                .map(|(n, l, m)| issue_json(*n, l, *m))
+                .collect();
+            t::paged(c, &serde_json::Value::from(page).to_string())
+        });
+        let argv = ["search", "issues", "-l", "A", "--json", "number"];
+        let (result, out) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        result.expect("the label is there, in another case");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        let numbers: Vec<i64> = rows.iter().map(|r| r["number"].as_i64().unwrap()).collect();
+        assert_eq!(numbers, [4, 6]);
     }
 
     /// Bug this prevents: `-L 2` cut before the results of an out-of-date search index were
