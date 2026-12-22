@@ -211,7 +211,7 @@ impl FromStr for Target {
         }
         // An address is already a page: read as a path in the repository, it would be printed
         // inside another one, password and all. Named masked.
-        if gitea_core::types::written_as_url(s) {
+        if gitea_core::types::written_as_url(s) || gitea_core::types::masked(s) != s {
             return Err(Refusal::new(format!(
                 "{} is an address, not a page of this repository; open it as it is, or name a \
                  number, a commit id or a path",
@@ -221,13 +221,11 @@ impl FromStr for Target {
         // `#42` is the issue, as everywhere else in gea.
         let digits = s.strip_prefix('#').unwrap_or(s);
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            let n: IssueIndex = digits
-                .parse()
-                .map_err(|_| Refusal::new(format!("{s} is too large to be an issue number")))?;
-            if n.get() == 0 {
-                return Err(Refusal::new("issues are numbered from 1, so 0 names none"));
-            }
-            return Ok(Self::Number(n));
+            // The number's own reason when it is none: zero, or too large.
+            return s
+                .parse::<IssueIndex>()
+                .map(Self::Number)
+                .map_err(|e| Refusal::new(e.to_string()));
         }
         if AbbrevSha::looks_like(s)
             && let Ok(sha) = s.parse()
@@ -235,13 +233,6 @@ impl FromStr for Target {
             return Ok(Self::Commit(sha));
         }
         let (path, line) = split_line(s);
-        // A path in a repository has no `:` but a :LINE on its end.
-        if path.contains(':') {
-            return Err(Refusal::new(format!(
-                "{s:?} is not a number, a commit id or a path: a path has no `:` but a :LINE on \
-                 its end"
-            )));
-        }
         Ok(Self::Path { path: path.to_owned(), line })
     }
 }
@@ -572,7 +563,7 @@ mod tests {
             "ada:p@ss@forge.test/o/r",
         ] {
             let e = url.parse::<Target>().unwrap_err().to_string();
-            assert!(e.contains("not a page") || e.contains("a path has no `:`"), "{e}");
+            assert!(e.contains("not a page"), "{e}");
             assert!(!e.contains("s3cret") && !e.contains("p@ss"), "{e}");
         }
         assert!(matches!("docs/a@b.md".parse::<Target>(), Ok(Target::Path { .. })));
@@ -581,8 +572,15 @@ mod tests {
             "src/main.rs:120".parse::<Target>(),
             Ok(Target::Path { line: Some(120), .. })
         ));
-        let e = "a:b/c.rs".parse::<Target>().unwrap_err().to_string();
-        assert!(e.contains(":LINE"), "{e}");
+        // A `:` in a path is a path's, unless the whole looks like an address.
+        assert!(matches!(
+            "notes/2024-01-01T10:30.md".parse::<Target>(),
+            Ok(Target::Path { line: None, .. })
+        ));
+        assert!(matches!("a:b/c.rs".parse::<Target>(), Ok(Target::Path { .. })));
+        // A number that is none says why, in the number's own words.
+        let e = "0".parse::<Target>().unwrap_err().to_string();
+        assert!(e.contains("numbered from 1") && e.contains("is not an issue"), "{e}");
     }
 
     #[test]
