@@ -934,10 +934,12 @@ enum Started {
 
 /// Where the worktree for `branch` goes: `gea/backport/<branch>` in the repository's own git
 /// directory, shared by every worktree of the clone, so it is out of the work tree, found again
-/// by `--continue`, and removed with the backport.
+/// by `--continue`, and removed with the backport. One directory, the branch's name with `%` and
+/// `/` escaped (`fix%2Fx`): `fix/x`'s worktree is never inside `fix`'s, nor any two the same.
 fn worktree_path(git: &dyn GitCtx, branch: &str) -> Result<String> {
     let common = common_dir(git)?;
-    let path = common.join("gea").join("backport").join(branch);
+    let one_name = branch.replace('%', "%25").replace('/', "%2F");
+    let path = common.join("gea").join("backport").join(one_name);
     let shown = path.to_str().map(str::to_owned).ok_or_else(|| {
         usage(format!("the repository's git directory {} is not a UTF-8 path", common.display()))
     })?;
@@ -1923,6 +1925,24 @@ mod tests {
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("ls-remote pushes refs/heads/backport-42-release-1"), "{lines}");
         assert!(lines.contains("fetch upstream refs/heads/release/1"), "{lines}");
+    }
+
+    /// Bug this prevents: backports to `fix` and to `fix/x` given worktrees one inside the other
+    /// (`gea/backport/fix` and `gea/backport/fix/x`), so removing the first, its pick done,
+    /// removed the second, unfinished, with it. Each branch's worktree is one directory of its
+    /// own, its name the branch's with `/` (and `%`) escaped, so no two names share one.
+    #[test]
+    fn every_backport_branch_has_a_worktree_of_its_own() {
+        let git = FakeGit::repo();
+        let at = |branch: &str| PathBuf::from(worktree_path(&git, branch).unwrap());
+        let names = ["fix", "fix/x", "fix%2Fx", "a/b/c"];
+        let paths: Vec<PathBuf> = names.iter().map(|b| at(b)).collect();
+        for (i, a) in paths.iter().enumerate() {
+            assert_eq!(a.parent(), Some(Path::new("/fake/repo/.git/gea/backport")), "{a:?}");
+            for b in &paths[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.
