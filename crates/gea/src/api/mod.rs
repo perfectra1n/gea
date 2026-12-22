@@ -429,6 +429,16 @@ fn endpoint_path(
     if trimmed.is_empty() {
         return Err(usage("the endpoint is empty; try `gea api version`".to_owned()));
     }
+    // Anywhere, the query included: a URL parser ends the query at a `#` too, so what follows
+    // would be shown and never sent.
+    if trimmed.contains('#') {
+        // Quoted masked whole: a fragment can carry a credential (`#access_token=…`).
+        return Err(usage(format!(
+            "{:?} has a fragment (from the `#` on), which a request never sends to the server; \
+             drop it (a `#` meant as part of a name or a value is written `%23`)",
+            redact::typed(trimmed)
+        )));
+    }
     let (path, query) = match trimmed.split_once('?') {
         Some((path, qs)) => (path, split_query(qs)?),
         None => (trimmed, Vec::new()),
@@ -447,23 +457,15 @@ fn backslashes_as_slashes(endpoint: &str) -> String {
 }
 
 /// The endpoint's path as the URL parser will send it, so the dry run, `--debug` and the request
-/// all name one path. A `\` is read as the `/` the parser reads it as. A `#`, which starts a
-/// fragment the server never sees, a tab or a line break, which the parser drops, and a `.` or
-/// `..` segment, however spelled, which it resolves out of the route named (or out of `/api/v1`),
-/// are refused.
+/// all name one path. A `\` is read as the `/` the parser reads it as. A tab or a line break,
+/// which the parser drops, and a `.` or `..` segment, however spelled, which it resolves out of
+/// the route named (or out of `/api/v1`), are refused. (A `#` is refused before the path is
+/// split off, by [`endpoint_path`].)
 fn as_sent(path: &str) -> Result<String> {
     if path.contains(['\t', '\r', '\n']) {
         return Err(usage(format!(
             "{:?} has a tab or a line break in its path, which a URL parser drops, so the request \
              would go to another path than the one shown",
-            redact::typed(path)
-        )));
-    }
-    if path.contains('#') {
-        // Quoted masked whole: a fragment can carry a credential (`#access_token=…`).
-        return Err(usage(format!(
-            "{:?} has a fragment (from the `#` on), which a request never sends to the server; \
-             drop it (a `#` meant as part of a name is written `%23`)",
             redact::typed(path)
         )));
     }
@@ -691,7 +693,12 @@ mod tests {
         use gitea_core::http::transport::{Canned, FakeTransport};
         use std::sync::Arc;
 
-        for endpoint in ["repos/o/r/issues#readme", "repos/o/r/contents/a#b?ref=x"] {
+        for endpoint in [
+            "repos/o/r/issues#readme",
+            "repos/o/r/contents/a#b?ref=x",
+            "repos/o/r/issues?q=a#b",
+            "repos/o/r/issues?state=open#access_token=Qz8",
+        ] {
             let fake = Arc::new(FakeTransport::new().fallback(Canned::json(200, "{}")));
             let e = testing::run_argv(&["api", endpoint], fake.clone(), testing::checkout)
                 .expect_err("a fragment");

@@ -1854,10 +1854,12 @@ fn a_token_in_a_query_never_comes_back() {
             });
         }
     });
-    // A dry run prints the request it would send, query and all, with or without a scheme.
+    // A dry run prints the request it would send, query and all, with or without a scheme; an
+    // endpoint with a fragment is refused, quoted masked.
     for endpoint in
         ["repos/o/r?token=Qz8Vt4", "/repos/o/r?ToKeN=Qz8Vt4#x", "repos/o/r?token=Qz8V?Qz8Vt4"]
     {
+        let refused = endpoint.contains('#');
         for format in [&["--dry-run"][..], &["--dry-run", "--json"]] {
             let out = cmd(tmp().path())
                 .env("GEA_HOST", NOWHERE)
@@ -1871,7 +1873,7 @@ fn a_token_in_a_query_never_comes_back() {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert!(out.status.success(), "{endpoint} {format:?}: {said}");
+            assert_eq!(out.status.success(), !refused, "{endpoint} {format:?}: {said}");
             assert!(!said.contains("Qz8Vt4"), "{endpoint} {format:?}: {said}");
         }
     }
