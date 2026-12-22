@@ -553,7 +553,7 @@ fn a_subject_cannot_forge_a_row() {
     let (result, out) = t::run_captured(&["commit", "list", "-R", "o/forged"], fake, t::checkout);
     result.unwrap();
     assert_eq!(out.lines().count(), 1, "{out:?}");
-    assert!(out.contains("Al^Jf00^Iforged^Ix"), "{out:?}");
+    assert!(out.contains("Al f00 forged x"), "{out:?}");
 }
 
 /// A server that has no `nope` or `gone` and answers a comparison naming one with a 404.

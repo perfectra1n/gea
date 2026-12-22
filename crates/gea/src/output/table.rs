@@ -35,7 +35,8 @@ const GUTTER: usize = 2;
 /// One cell of a [`Table`] row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cell {
-    /// Text: [`defang_line`]d when the row is added. What every `String` and `&str` becomes.
+    /// Text: defanged when the row is added (see [`defang_cell`]). What every `String` and `&str`
+    /// becomes.
     Text(String),
     /// What gea drew: [`super::color::paint`]ed or hyperlinked around text that was itself
     /// defanged first (as `render::state_cell` and `render::chip` do). Written as it is.
@@ -56,9 +57,9 @@ impl Cell {
         }
     }
 
-    fn into_shown(self) -> String {
+    fn into_shown(self, term: &Term) -> String {
         match self {
-            Self::Text(text) => defang_line(&text),
+            Self::Text(text) => defang_cell(&text, term),
             Self::Drawn(drawn) => drawn,
         }
     }
@@ -80,6 +81,17 @@ impl From<&String> for Cell {
     fn from(text: &String) -> Self {
         Self::Text(text.clone())
     }
+}
+
+/// A text cell as the table shows it. On a terminal, [`defang_line`]: every control in caret
+/// notation, so a tab or a newline is visible. Piped, a tab, a newline or a carriage return is a
+/// space, as the TSV a script splits has always had it, and only the rest of the controls (an
+/// escape, a BEL, a bidi override) are escaped.
+fn defang_cell(text: &str, term: &Term) -> String {
+    if term.tty || !text.contains(['\t', '\n', '\r']) {
+        return defang_line(text);
+    }
+    defang_line(&text.replace(['\t', '\n', '\r'], " "))
 }
 
 /// A space-padded (TTY) or TAB-separated (piped) table.
@@ -112,7 +124,8 @@ impl Table {
         self
     }
 
-    /// A row: every [`Cell::Text`] [`defang_line`]d on the way in, every [`Cell::Drawn`] kept.
+    /// A row: every [`Cell::Text`] defanged on the way in (see [`defang_cell`]), every
+    /// [`Cell::Drawn`] kept.
     ///
     /// A `String` or `&str` is text, so a row of plain values needs nothing more, and whatever
     /// the server sent cannot reach the terminal raw: no escape sequence in a commit author's
@@ -126,7 +139,8 @@ impl Table {
         I: IntoIterator<Item = S>,
         S: Into<Cell>,
     {
-        self.rows.push(cells.into_iter().map(|c| c.into().into_shown()).collect());
+        let term = self.term;
+        self.rows.push(cells.into_iter().map(|c| c.into().into_shown(&term)).collect());
         self
     }
 
@@ -136,7 +150,8 @@ impl Table {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.rows.push(cells.into_iter().map(|c| defang_line(c.as_ref())).collect());
+        let term = self.term;
+        self.rows.push(cells.into_iter().map(|c| defang_cell(c.as_ref(), &term)).collect());
         self
     }
 
@@ -550,7 +565,7 @@ mod tests {
         let mut t = Table::new(&Term::piped());
         t.text_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
         let out = t.render_to_string();
-        assert_eq!(out, "1\talice^Jforged^Irow^[]0;x^G\n");
+        assert_eq!(out, "1\talice forged row^[]0;x^G\n");
         assert_eq!(defang_line("1.0\u{202E}exe.\u{200B}"), "1.0\\u{202e}exe.\\u{200b}");
         assert_eq!(defang_line("a\u{2028}b\u{061C}"), "a\\u{2028}b\\u{61c}");
     }
@@ -639,8 +654,14 @@ mod tests {
     #[test]
     fn tsv_cells_cannot_contain_a_tab_or_newline() {
         let mut t = Table::new(&Term::piped());
-        t.row(["a\tb", "c\nd"]);
-        assert_eq!(t.render_to_string(), "a^Ib\tc^Jd\n");
+        t.row(["a\tb", "c\nd\r\ne\x1b]0;x\x07"]);
+        // Piped, a tab or a line break is a space, as a script splitting the TSV has always
+        // read it; only what could act on a terminal is escaped.
+        assert_eq!(t.render_to_string(), "a b\tc d  e^[]0;x^G\n");
+        // On a terminal every control is shown.
+        let mut t = Table::new(&Term::tty(80));
+        t.text_row(["a\tb"]);
+        assert_eq!(t.render_to_string(), "a^Ib\n");
         // A cell gea drew is not defanged, and still cannot split the row.
         let mut t = Table::new(&Term::piped());
         t.row([Cell::drawn("a\tb"), Cell::drawn("c\nd")]);
