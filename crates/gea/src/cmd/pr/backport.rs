@@ -64,9 +64,21 @@ const KEY_HOST: &str = "gea-backport-host";
 const KEY_STATE: &str = "gea-backport-state";
 /// The milestone `-m` named, by title, so a bare `--continue` keeps it.
 const KEY_MILESTONE: &str = "gea-backport-milestone";
+/// The commits to pick, space-separated: what `--continue` checks are all on the branch before it
+/// pushes. Absent on a branch kept before they were recorded.
+const KEY_PICKS: &str = "gea-backport-picks";
 /// Every key above, which a finished backport forgets.
-const KEYS: [&str; 8] =
-    [KEY_NUMBER, KEY_TARGET, KEY_ONTO, KEY_WORKTREE, KEY_REPO, KEY_HOST, KEY_STATE, KEY_MILESTONE];
+const KEYS: [&str; 9] = [
+    KEY_NUMBER,
+    KEY_TARGET,
+    KEY_ONTO,
+    KEY_WORKTREE,
+    KEY_REPO,
+    KEY_HOST,
+    KEY_STATE,
+    KEY_MILESTONE,
+    KEY_PICKS,
+];
 
 /// Where a backport is in its life, recorded as `branch.<name>.gea-backport-state` until its pull
 /// request is open: what `--continue` may do with it when its worktree is gone.
@@ -813,6 +825,7 @@ impl Job<'_> {
             (KEY_REPO, self.slug.to_string()),
             (KEY_HOST, self.host.to_string()),
             (KEY_STATE, BackportState::Picking.as_str().to_owned()),
+            (KEY_PICKS, self.picks.join(" ")),
         ] {
             self.git.config_set_local(&format!("branch.{branch}.{key}"), &value)?;
         }
@@ -1157,6 +1170,22 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
             support::git_hint(&["branch", "-D", &branch])
         ))));
     }
+    // Every commit to pick must be on the branch: one whose pick was given up (`git cherry-pick
+    // --skip`, a sequence aborted part-way) would leave the pull request half the change.
+    if let Some(picks) = get(KEY_PICKS) {
+        let picks: Vec<String> = picks.split_whitespace().map(str::to_owned).collect();
+        let missing = missing_picks(git, &branch, &onto, &picks)?;
+        if !missing.is_empty() {
+            return Err(usage(defang_line(&format!(
+                "{branch} lacks {} of the pull request's commits, whose pick was given up: {}; \
+                 pick {} onto it (`{}`), then run this again",
+                missing.len(),
+                missing.join(", "),
+                if missing.len() == 1 { "it" } else { "them" },
+                support::git_hint(&["cherry-pick", "-x", &missing.join(" ")]),
+            ))));
+        }
+    }
     let found = match get(KEY_REPO) {
         Some(repo) => recorded(rt, globals, api, &repo, get(KEY_HOST), number).await?,
         // Kept before the repository was recorded: the number, where this command resolves it.
@@ -1218,6 +1247,33 @@ async fn resume(rt: &Runtime, globals: &GlobalOpts, api: &Api, args: &Args) -> R
         }
     }
     Ok(opened)
+}
+
+/// The commits of `picks` that `branch` (started at `onto`) does not have: neither picked onto it
+/// (its `(cherry picked from commit …)` line, which a pick whose conflicts were resolved keeps)
+/// nor there already by its change (`git cherry`, by patch id: a pick git found empty and
+/// skipped). In `picks`' order.
+fn missing_picks(
+    git: &dyn GitCtx,
+    branch: &str,
+    onto: &str,
+    picks: &[String],
+) -> Result<Vec<String>> {
+    let full = format!("refs/heads/{branch}");
+    let messages = git.stdout_of(&["log", "--format=%B", &format!("{onto}..{full}"), "--"])?;
+    let mut missing = Vec::new();
+    for pick in picks {
+        gitea_core::context::git::refname::refuse_option("a commit", pick)?;
+        if messages.contains(&format!("(cherry picked from commit {pick})")) {
+            continue;
+        }
+        let out = git.try_run(&["cherry", &full, pick, &format!("{pick}^")])?;
+        let equivalent = out.ok && out.stdout.lines().any(|l| l.starts_with('-'));
+        if !equivalent {
+            missing.push(pick.clone());
+        }
+    }
+    Ok(missing)
 }
 
 /// Whether `--continue` may push `branch`. With its worktree (`tree`, at its path) the pick there
@@ -2067,6 +2123,45 @@ mod tests {
         let message = sh(&["log", "-1", "--format=%B"]);
         assert!(message.contains("# 42 is why"), "{message}");
         assert!(!message.contains("Conflicts"), "{message}");
+    }
+
+    /// Bug this prevents: `--continue` pushing a backport branch that lacks a commit whose pick
+    /// was given up (`git cherry-pick --skip`, or the sequence aborted part-way), so the pull
+    /// request it opened carried half the change. Every recorded pick must be on the branch: by
+    /// its `cherry picked from` line, or a change already there (as a pick git found empty).
+    #[test]
+    fn a_pick_given_up_is_found_missing() {
+        let (scratch, git) = real_clone();
+        let root = scratch.path();
+        let sh = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(root));
+            let out = c
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["config", "user.name", "t"]);
+        sh(&["config", "user.email", "t@example.org"]);
+        let onto = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "fix"]);
+        let mut picks = Vec::new();
+        for name in ["one", "two", "three"] {
+            std::fs::write(root.join(name), format!("{name}\n")).unwrap();
+            sh(&["add", name]);
+            sh(&["commit", "-q", "-m", name]);
+            picks.push(sh(&["rev-parse", "HEAD"]));
+        }
+        sh(&["checkout", "-q", "-b", "back", &onto]);
+        // `one` picked, `two` given up, `three` already there by its change alone.
+        sh(&["cherry-pick", "-x", &picks[0]]);
+        std::fs::write(root.join("three"), "three\n").unwrap();
+        sh(&["add", "three"]);
+        sh(&["commit", "-q", "-m", "the same change, made here"]);
+        let missing = missing_picks(&git, "back", &onto, &picks).unwrap();
+        assert_eq!(missing, [picks[1].clone()]);
     }
 
     /// [`Job::start`] and [`Job::pick_in`] on one fake: the clone and the worktree's git both.

@@ -656,6 +656,9 @@ const READ_FORMS: &[ReadForm] = &[
         positionals: Positionals::Any,
     },
     ReadForm { sub: "cat-file", flags: &["-t", "-s", "-e", "-p"], positionals: Positionals::Any },
+    // Which commits have an equivalent upstream, by patch id: how `pr backport --continue` checks
+    // nothing was left out.
+    ReadForm { sub: "cherry", flags: &["-v"], positionals: Positionals::AtMost(3) },
     // Merges two commits' trees into the object store, and moves no ref: how `pr backport` tells
     // whether a merge commit changed anything of its own.
     ReadForm { sub: "merge-tree", flags: &["--write-tree"], positionals: Positionals::AtMost(2) },
@@ -1178,6 +1181,7 @@ mod tests {
             &["rev-list", "--parents", "--max-count=1", "m"],
             &["rev-list", "--merges", "--parents", "b..h", "--"],
             &["merge-tree", "--write-tree", "a", "b"],
+            &["cherry", "refs/heads/b", "p", "p^"],
             &["rev-list", "--reverse", "--format=%an <%ae> %at %s", "--no-merges", "b..h"],
             &["rev-parse", "--verify", "--quiet", "abc^{commit}"],
             &["config", "--get-regexp", "remote\\..*\\.url"],
