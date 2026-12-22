@@ -335,7 +335,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             );
             return emit_said(cx, &existing, &said);
         }
-        let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
+        let milestone = shared::patch_milestone(cx, &existing, &patch).await?;
         return emit(cx, &milestone, "Updated");
     }
     let body = gitea_model::CreateMilestoneOption {
@@ -354,7 +354,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
             .gea_with("milestone edit", &[&milestone.title])
             .flag_value("-d", &due.to_string());
         let patch = MilestonePatch { due_on: Some(due.api_form()), ..MilestonePatch::default() };
-        match shared::patch_milestone(cx, milestone.id, &patch).await {
+        match shared::patch_milestone(cx, &milestone, &patch).await {
             Ok(patched) => {
                 milestone = patched;
                 steps.record("set the due date".to_owned(), retry, Ok(()))?;
@@ -432,7 +432,7 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
             other.id
         )));
     }
-    let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
+    let milestone = shared::patch_milestone(cx, &existing, &patch).await?;
     emit(cx, &milestone, "Updated")
 }
 
@@ -446,7 +446,7 @@ async fn set_state(cx: &mut Cx, a: &TitleArgs, state: OpenClosed) -> Result<()> 
         OpenClosed::Open => "Reopened",
     };
     plan.run(async |existing| {
-        let milestone = shared::patch_milestone(cx, existing.id, &patch).await?;
+        let milestone = shared::patch_milestone(cx, &existing, &patch).await?;
         emit(cx, &milestone, verb)
     })
     .await
@@ -788,18 +788,18 @@ mod tests {
     async fn a_title_is_resolved_to_the_id_the_route_wants() {
         let fake = Arc::new(with_milestones().on(
             method!("PATCH"),
-            "/api/v1/repos/perf3ct/gea/milestones/7",
-            Canned::json(200, r#"{"id":7,"title":"1.0","state":"closed"}"#),
+            "/api/v1/repos/perf3ct/gea/milestones/8",
+            Canned::json(200, r#"{"id":8,"title":"2.0","state":"closed"}"#),
         ));
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx =
             cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
-        set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+        set_state(&mut cx, &TitleArgs { title: "2.0".to_owned() }, OpenClosed::Closed)
             .await
             .unwrap();
 
-        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7");
+        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/8");
         assert_eq!(patch.len(), 1, "the id came from the lookup, not from the title");
         // Only the state: `EditMilestoneOption` would also send `description:""`, erasing it.
         assert_eq!(patch[0].body_str(), r#"{"state":"closed"}"#);
@@ -810,7 +810,45 @@ mod tests {
             .find(|c| c.path == "/api/v1/repos/perf3ct/gea/milestones")
             .expect("the lookup");
         assert!(lookup.query.contains("state=all"), "{}", lookup.query);
-        assert_eq!(text(&buf), "Closed milestone \"1.0\" (closed, due —)\n");
+        assert_eq!(text(&buf), "Closed milestone \"2.0\" (closed, due —)\n");
+    }
+
+    /// Bug this prevents: `milestone close 1.0` on Gitea 1.26 erasing its due date, because that
+    /// version sets the due date from every `PATCH` and one without `due_on` clears it. The due
+    /// date is read by id and sent back as the server wrote it, offset included, so it names the
+    /// same day in the server's zone on 1.26 and on 28.
+    #[tokio::test]
+    async fn a_patch_that_leaves_the_due_date_alone_sends_it_back_as_the_server_wrote_it() {
+        let stored = "2026-12-31T23:59:59+09:00";
+        // What Gitea 1.26 does: the due date the `PATCH` names, or none.
+        let fake = Arc::new(
+            with_milestones()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/milestones/7",
+                    Canned::json(200, format!(r#"{{"id":7,"title":"1.0","due_on":"{stored}"}}"#)),
+                )
+                .on_fn(method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7", |call| {
+                    let sent: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
+                    let due = sent.get("due_on").cloned().unwrap_or(serde_json::Value::Null);
+                    Canned::json(
+                        200,
+                        serde_json::json!({"id": 7, "title": "1.0", "state": "closed", "due_on": due})
+                            .to_string(),
+                    )
+                }),
+        );
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut cx =
+            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
+        set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+            .await
+            .unwrap();
+        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7");
+        let sent: serde_json::Value = serde_json::from_str(&patch[0].body_str()).unwrap();
+        assert_eq!(sent, serde_json::json!({"state": "closed", "due_on": stored}));
+        assert!(text(&buf).contains("due 2026-12-31"), "{}", text(&buf));
     }
 
     /// Bug this prevents: `create 1.0 --update-existing -e` opening a blank buffer, so saving it
@@ -1142,6 +1180,7 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/o/empty/milestones", t::one_page("[]"));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/milestones", Canned::json(201, ONE));
         let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/milestones/7", Canned::json(200, ONE));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/milestones/7", Canned::json(200, ONE));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/milestones/7", t::empty());
         let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", |call| {
             match call.query_param("milestones") {

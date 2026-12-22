@@ -55,9 +55,7 @@ use gitea_client::Api;
 use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::http::Request;
 use gitea_core::types::RepoSlug;
-use gitea_core::types::ids::{
-    AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
-};
+use gitea_core::types::ids::{AttachmentId, CommentId, IssueIndex, LabelId, ReleaseId};
 use gitea_model::{Comment, Issue, Label, Milestone, Release};
 use serde::Serialize;
 
@@ -623,18 +621,31 @@ async fn add_labels(
     api.client().json(Request::post(path).json_body(&body)?).await
 }
 
+/// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`.
+///
+/// A patch that leaves the due date alone still sends it, as the server gave it: Gitea up to
+/// 1.26 sets the due date from every `PATCH` (`ParseAPIDeadlineToEndOfDay(form.Deadline)`), so
+/// one without `due_on` clears it, and `milestone close` erased the deadline. The value is the
+/// server's own text, offset included, read just before: re-sent, it names the same day in the
+/// server's zone, which both 1.26 and 28 keep where it is.
 pub async fn patch_milestone(
     cx: &Cx,
-    id: MilestoneId,
+    existing: &Milestone,
     patch: &MilestonePatch,
 ) -> Result<Milestone> {
     let path = format!(
         "/repos/{}/{}/milestones/{}",
         gitea_core::http::encode::seg(cx.owner()?)?,
         gitea_core::http::encode::seg(cx.name()?)?,
-        id
+        existing.id
     );
-    cx.api.client().json(Request::patch(path).json_body(patch)?).await
+    let mut patch = patch.clone();
+    if patch.due_on.is_none() && existing.due_on.is_some_and(|at| !at.is_unset()) {
+        // By id, which `existing` has: the lookup cannot fall back to a title.
+        let read: serde_json::Value = cx.api.client().json(Request::get(path.clone())).await?;
+        patch.due_on = read.get("due_on").and_then(serde_json::Value::as_str).map(str::to_owned);
+    }
+    cx.api.client().json(Request::patch(path).json_body(&patch)?).await
 }
 
 pub async fn patch_release(cx: &Cx, id: ReleaseId, patch: &ReleasePatch) -> Result<Release> {
