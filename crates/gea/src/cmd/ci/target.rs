@@ -767,8 +767,29 @@ mod tests {
             "{}",
             r.label
         );
-        // A branch that reads as none is still named as typed.
-        assert!(!gitea_core::types::carries_credentials("renovate/zip-9.x"));
+
+        // A branch that reads as none is named as typed, and its label says nothing of pins.
+        let fake = Arc::new(on(
+            on_fn(with_settings(testing::transport()), "GET", "/api/v1/repos/o/r/pulls", |c| {
+                paged(c, "[]")
+            }),
+            "GET",
+            "/api/v1/repos/o/r/branches/renovate%2Fzip-9.x",
+            Canned::json(
+                200,
+                format!(r#"{{"name":"renovate/zip-9.x","commit":{{"id":"{SHA}"}}}}"#),
+            ),
+        ));
+        let r = resolve_branch(
+            &testing::api(fake),
+            &slug(),
+            "renovate/zip-9.x",
+            Some("renovate/zip-9.x".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.selector.as_deref(), Some("renovate/zip-9.x"));
+        assert_eq!(r.label, "branch renovate/zip-9.x");
     }
 
     #[tokio::test]
