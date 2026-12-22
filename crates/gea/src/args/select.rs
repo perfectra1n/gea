@@ -55,7 +55,7 @@ impl FromStr for PrSelector {
     type Err = super::Refusal;
 
     /// A URL first, then a number (`#` allowed), and anything else is a branch, except a value
-    /// that is written as a number and is not one (`0`, `-3`, `+3`, too large): that is refused
+    /// that is written as a number and is not one (`0`, `-3`, too large): that is refused
     /// with the number's own reason, rather than looked up as a branch nobody meant.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // A value with a scheme or a leading `//` is a URL, never a branch (git refuses `:` and
@@ -76,10 +76,11 @@ impl FromStr for PrSelector {
     }
 }
 
-/// All ASCII digits after an optional single `#` or sign: a number, whether or not a usable one.
+/// All ASCII digits, bare or after one `#` or `-`: a number, whether or not a usable one. `+3`
+/// is not written as a number anyone means, so it is left to the branch lookup.
 fn written_as_number(s: &str) -> bool {
     let t = s.trim();
-    let digits = t.strip_prefix(['#', '+', '-']).unwrap_or(t);
+    let digits = t.strip_prefix(['#', '-']).unwrap_or(t);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -105,12 +106,14 @@ mod tests {
     /// name, which no one meant, rather than refused as the number it was written as.
     #[test]
     fn a_number_that_is_none_is_refused_not_taken_for_a_branch() {
-        for s in ["0", "#0", "-3", "+3", "99999999999999999999", "#99999999999999999999"] {
+        for s in ["0", "#0", "-3", "99999999999999999999", "#99999999999999999999"] {
             assert!(s.parse::<PrSelector>().is_err(), "{s:?} was accepted");
         }
         let e = "0".parse::<PrSelector>().unwrap_err().to_string();
         assert!(e.contains("numbered from 1"), "{e}");
         assert_eq!(named("##3"), PrRef::Branch("##3".to_owned()));
+        // Only bare digits, `#N` and `-N` read as numbers; `+3` is a branch's name.
+        assert_eq!(named("+3"), PrRef::Branch("+3".to_owned()));
         assert_eq!(named("fix-3"), PrRef::Branch("fix-3".to_owned()));
     }
 
