@@ -38,9 +38,10 @@ use gitea_core::config::HostKey;
 use gitea_core::context::git::GitCtx;
 use gitea_core::error::Result;
 use gitea_core::http::redact;
-use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug, written_as_url};
+use gitea_core::types::{AbbrevSha, CommitSha, RepoSlug};
 use gitea_model::{ActionWorkflowRun, PullRequest};
 
+use crate::args::select::written_as_number;
 use crate::args::{ActionsOutcome, PrRef, PrSelector, Refusal, StateFilter};
 use crate::cmd::pr::common;
 use crate::cmd::run::workflow_file;
@@ -99,10 +100,9 @@ impl FromStr for Target {
                  omit it for the branch you are on",
             ));
         }
-        let number = s.strip_prefix('#').unwrap_or(s);
-        if (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-            || PrSelector::parse_url(s).is_some()
-        {
+        // A number (bare, `#N` or `-N`) or an address is a pull request's, as `gea pr` reads
+        // them: a number that is none, or an address naming no pull request, is refused there.
+        if written_as_number(s) || gitea_core::types::written_as_url(s) {
             return s.parse::<PrSelector>().map(Target::Pr);
         }
         if AbbrevSha::looks_like(s)
@@ -119,10 +119,8 @@ impl FromStr for Target {
                 gitea_core::types::masked(s)
             )));
         }
-        // What is left is a branch name, unless it is written as a URL that names no pull
-        // request: that is kept, and later quoted, with its credentials masked.
-        let branch = if written_as_url(s) { redact::typed(s) } else { s.to_owned() };
-        Ok(Target::Branch(branch))
+        // What is left is a branch name, kept as typed for the lookup and shown masked.
+        Ok(Target::Branch(s.to_owned()))
     }
 }
 
@@ -252,7 +250,10 @@ async fn resolve_branch(
         return from_pr(slug.clone(), &pr, selector);
     }
     let sha = resolve::branch_tip(api, slug, branch).await?;
-    Ok(Found { slug: slug.clone(), label: format!("branch {branch}"), sha, selector })
+    // Looked up as typed; shown masked, as a name may hold what looks like an address.
+    let shown = gitea_core::types::masked(branch);
+    let selector = selector.map(|s| gitea_core::types::masked(&s));
+    Ok(Found { slug: slug.clone(), label: format!("branch {shown}"), sha, selector })
 }
 
 /// A commit, expanded to its full SHA.
@@ -425,6 +426,37 @@ mod tests {
             assert!(!e.contains("s3cret"), "{e}");
         }
         assert!(matches!("alice:deps@v2/bump".parse::<Target>(), Ok(Target::Branch(_))));
+        // Written as a number that is none, or as an address naming no pull request: refused,
+        // as `gea pr` refuses them.
+        for raw in ["-3", "0", "#0", "https://ada:s3cret@forge.test/o/r", "//h/o/r/tree/main"] {
+            let e = raw.parse::<Target>().unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{raw}: {e}");
+        }
+    }
+
+    /// Bug this prevents: a branch whose name display masking hides kept for the lookup (right)
+    /// but also shown raw in the label and the not-found, password and all.
+    #[tokio::test]
+    async fn a_branch_is_looked_up_as_typed_and_shown_masked() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let branch = "ada:s3cret@gitea/o/r";
+        assert_eq!(branch.parse::<Target>().ok(), Some(Target::Branch(branch.into())));
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            testing::one_page("[]"),
+        )
+        .fallback(Canned::json(404, r#"{"message":"not found"}"#));
+        let fake = std::sync::Arc::new(fake);
+        let api = testing::api(std::sync::Arc::clone(&fake));
+        let slug = RepoSlug::new("o", "r");
+        let e = resolve_branch(&api, &slug, branch, Some(branch.to_owned())).await.unwrap_err();
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("s3cret"), "{shown}");
+        // The lookup itself used the name as typed.
+        assert!(fake.calls().iter().any(|c| c.path.contains("s3cret")), "{:?}", fake.calls());
     }
     use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};
@@ -503,16 +535,14 @@ mod tests {
         assert_eq!(pr_page("https://u:p@h/", &slug, 7), "https://h/o/r/pulls/7");
     }
 
-    /// Bug this prevents: a URL that names no pull request kept, credentials and all, as the
-    /// branch it falls back to, and then quoted in the "no such branch" refusal and the label.
+    /// Bug this prevents: a URL that names no pull request kept as the branch it falls back to,
+    /// and then looked up by its masked text and quoted in the label.
     #[test]
-    fn a_url_kept_as_a_branch_is_kept_masked() {
-        for (raw, kept) in [
-            ("https://user:pass@h/o/r", "https://<redacted>@h/o/r"),
-            ("//user:pass@h/o/r", "//<redacted>@h/o/r"),
-            (" //user:pass@h/o/r/tree/main", "//<redacted>@h/o/r/tree/main"),
-        ] {
-            assert_eq!(raw.parse::<Target>().ok(), Some(Target::Branch(kept.into())), "{raw}");
+    fn a_url_naming_no_pull_request_is_refused_masked() {
+        for raw in ["https://user:pass@h/o/r", "//user:pass@h/o/r", " //user:pass@h/o/r/tree/main"]
+        {
+            let e = raw.parse::<Target>().unwrap_err().to_string();
+            assert!(!e.contains("pass@"), "{raw}: {e}");
         }
     }
 

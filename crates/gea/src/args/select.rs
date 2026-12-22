@@ -54,11 +54,10 @@ impl PrSelector {
 impl FromStr for PrSelector {
     type Err = super::Refusal;
 
-    /// A pull request URL first, then a number (`#` allowed), and anything else is a branch,
-    /// except a value that is written as a number and is not one (`0`, `-3`, too large), refused
-    /// with the number's own reason, and an address that names no pull request (an issue's URL,
-    /// a repository's, `USER:PASS@HOST/…`), refused named masked rather than looked up, and
-    /// kept, as a branch.
+    /// A pull request URL first, then a number (`#` allowed), and anything else is a branch.
+    /// Two things are refused rather than looked up as a branch: a value written as a number
+    /// that is not one (`0`, `-3`, too large), with the number's own reason; and an address that
+    /// names no pull request (an issue's URL, a repository's, `USER:PASS@HOST/…`), named masked.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Only the echo is masked; a branch is looked up as typed.
         let typed = gitea_core::types::masked(s);
@@ -85,7 +84,7 @@ impl FromStr for PrSelector {
 
 /// All ASCII digits, bare or after one `#` or `-`: a number, whether or not a usable one. `+3`
 /// is not written as a number anyone means, so it is left to the branch lookup.
-fn written_as_number(s: &str) -> bool {
+pub(crate) fn written_as_number(s: &str) -> bool {
     let t = s.trim();
     let digits = t.strip_prefix(['#', '-']).unwrap_or(t);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
