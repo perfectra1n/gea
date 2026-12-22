@@ -938,15 +938,15 @@ impl Job<'_> {
         // The branch has the commits; its worktree has done its job. The backport stays recorded,
         // `picked`, until its pull request is open, so a failed push is finished with
         // `--continue`, which pushes it from the branch.
-        self.record_skipped(&passed_over)?;
+        self.record_skipped_or_warn(&passed_over);
         BackportState::Picked.record(self.git, branch)?;
         // gea's own worktree, which only its pick ran in, a moment ago: no one's work is there.
         remove_scratch_worktree(self.git, worktree);
         Ok(Outcome::Picked)
     }
 
-    /// [`Job::record_skipped`] for a conflict kept with `--keep`: a failure is a warning, never
-    /// an error that would undo the conflict the user is about to resolve. (`--continue` then
+    /// [`Job::record_skipped`], a failure a warning: never an error that would undo a pick that went
+    /// through, or a conflict kept with `--keep` the user is about to resolve. (`--continue` then
     /// finds the pick missing, and `--skip-missing` lets it go on.)
     fn record_skipped_or_warn(&self, passed_over: &[String]) {
         if let Err(e) = self.record_skipped(passed_over) {
@@ -2492,6 +2492,30 @@ mod tests {
             .with_response(fail()) // cherry-pick
             .with_response(out("a.txt")) // unmerged files: not an empty pick
             .with_response(out("a.txt")) // the files, for the message
+    }
+
+    /// Bug this prevents: a pick that went through, one commit passed over as empty on the way,
+    /// undone (worktree removed, branch deleted) because recording that pass-over failed. The
+    /// record is a convenience for `--continue`: its failure is a warning, and the pick stands.
+    #[test]
+    fn a_failed_record_of_the_skipped_picks_never_undoes_a_finished_pick() {
+        let picks = vec!["c1".to_owned(), "c2".to_owned()];
+        let git = FakeGit::repo()
+            .with_branch("main")
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}")
+            .with_rev("CHERRY_PICK_HEAD")
+            .with_refused_config(KEY_SKIPPED)
+            .with_response(GitOutput::success()) // fetch
+            .with_response(GitOutput::success()) // worktree add
+            .with_response(fail()) // cherry-pick: c1 stops, empty
+            .with_response(out("")) // unmerged files: none
+            .with_response(GitOutput::success()) // diff --cached --quiet: nothing to commit
+            .with_response(GitOutput::success()) // cherry-pick --skip: c2 goes through
+            .with_response(out("new")); // rev-list: a commit was added
+        let outcome = pick(&job(&git, &picks), &git, false).expect("picked");
+        assert_eq!(outcome, Outcome::Picked);
+        assert!(!git.command_lines().iter().any(|l| l.contains("branch -D")), "nothing undone");
     }
 
     /// Bug this prevents: an empty pick whose `cherry-pick --skip` failed and left the same
