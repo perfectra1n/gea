@@ -180,8 +180,14 @@ fn record_on(
                 if on == host && named.same_repo(slug)
         )
     };
-    if candidates.iter().any(plainly_here) {
-        return record(rt, candidates, slug);
+    // On that remote itself: another naming the same repository may be the one on several.
+    if let Some(c) = candidates.iter().find(|c| plainly_here(c)) {
+        rt.git().config_set_local(&resolved_key(&c.remote), RESOLVED_BASE)?;
+        support::note(
+            rt.term(),
+            &format!("{host}/{slug} recorded: remote {} is the base repository", c.remote),
+        );
+        return Ok(());
     }
     let Some(remote) = candidates.first() else {
         return Err(usage(format!(

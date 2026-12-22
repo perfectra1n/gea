@@ -1821,3 +1821,36 @@ fn the_credential_helper_says_when_git_names_another_user_than_the_one_selected(
     let why = String::from_utf8_lossy(&out.stderr);
     assert!(why.contains("bob") && why.contains("me"), "{why}");
 }
+
+/// Bug this prevents: `repo set-default HOST/o/r` recording `base` on the first remote naming o/r
+/// (an SSH `origin` two saved instances share) though the remote that names it on HOST alone was
+/// another (`mirror`, which `origin` outranks): the pin still settled nothing. `base` goes on the remote that matched.
+#[test]
+fn a_pin_marks_the_remote_that_names_the_repository_on_its_host() {
+    let (active, _) = recording_host();
+    let (other, _) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), "git@127.0.0.1:o/r.git");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["remote", "add", "mirror", &format!("{active}/o/r.git")]);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["repo", "set-default", &format!("{a}/o/r")])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(git(&["config", "--get", "remote.mirror.gea-resolved"]), "base");
+    assert_eq!(git(&["config", "--get", "remote.origin.gea-resolved"]), "");
+}
