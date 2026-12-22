@@ -1494,16 +1494,21 @@ mod output_contract {
         }
 
         /// Bug this prevents: `create --update-existing -d D` saying "unchanged" over a due date
-        /// that is the end of another day where the server is, because one instant is the end of
-        /// a day in two zones; and leaving an older gea's 23:59:59 at UTC+13 where it was. The
-        /// stored due date is read as the server writes it and compared in its own zone.
+        /// that is another day where the server is, because one instant is the end of a day in
+        /// two zones, or patching one that is already D. The stored due date is read as the
+        /// server writes it and its date compared in that zone.
         #[test]
         fn update_existing_compares_the_due_date_in_the_servers_zone() {
             for (written, sent) in [
                 ("2026-12-31T23:59:59+09:00", false),
                 ("2026-12-31T23:59:59Z", false),
-                ("2026-12-31T10:59:59Z", true),
+                // Another time of the day, as a create stored it, and the instant the deadline
+                // routes are sent for it: the day already.
+                ("2026-12-31T10:59:59Z", false),
+                ("2026-12-30T19:00:00-05:00", false),
+                // The end of the 30th where the server is, though it is the 31st in UTC.
                 ("2026-12-30T23:59:59-11:00", true),
+                ("2026-12-30T23:59:59Z", true),
             ] {
                 let listed =
                     format!(r#"[{{"id":7,"title":"1.0","state":"open","due_on":"{written}"}}]"#);
