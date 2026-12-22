@@ -302,11 +302,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 // Read back as git reads it, here: a setting elsewhere (this checkout's, or
                 // one that outranks the file just written) may still keep the path back.
                 let git = crate::runtime::work_dir_git();
-                let unsent: Vec<String> = below
-                    .iter()
-                    .filter(|url| !path_sent(git.as_ref(), url))
-                    .map(|url| gitea_core::http::redact::url(url).into_owned())
-                    .collect();
+                let mut unsent: Vec<String> = Vec::new();
+                for url in &below {
+                    if !path_sent(git.as_ref(), url)? {
+                        unsent.push(gitea_core::http::redact::url(url).into_owned());
+                    }
+                }
                 if !unsent.is_empty() {
                     return Err(support::usage(format!(
                         "git still does not send the repository's path to gea for {}, \
@@ -426,11 +427,22 @@ fn needing_the_path(entry: &HostEntry) -> Vec<String> {
 }
 
 /// Whether git sends the repository's path to a credential helper for `url`: its
-/// `credential.useHttpPath`, read as git reads it, every file and URL pattern included. A git
-/// that cannot be run sends nothing gea knows of.
-pub(crate) fn path_sent(git: &dyn GitCtx, url: &str) -> bool {
-    git.try_run(&["config", "--type=bool", "--get-urlmatch", "credential.useHttpPath", url])
-        .is_ok_and(|out| out.ok && out.stdout.trim() == "true")
+/// `credential.useHttpPath`, read as git reads it, every file and URL pattern included. Read with
+/// `--bool`, which every git has (`--type=bool` is git 2.18's). Unset is `false`; a git that fails
+/// (cannot run, or reads a value that is no boolean) is the `Err`, never taken for "not sent".
+pub(crate) fn path_sent(git: &dyn GitCtx, url: &str) -> gitea_core::Result<bool> {
+    let args = ["config", "--bool", "--get-urlmatch", "credential.useHttpPath", url];
+    let out = git.try_run(&args)?;
+    match (out.ok, out.code) {
+        (true, _) => Ok(out.stdout.trim() == "true"),
+        // `--get-urlmatch` exits 1, saying nothing, when nothing is set for `url`.
+        (false, Some(1)) if out.stderr.trim().is_empty() => Ok(false),
+        _ => Err(support::usage(format!(
+            "git could not read credential.useHttpPath for {}: {}",
+            gitea_core::http::redact::url(url),
+            gitea_core::http::redact::urls_in_text(out.stderr.trim())
+        ))),
+    }
 }
 
 /// The addresses of the instances saved under a prefix of `entry`'s address, when `entry` is at
@@ -487,7 +499,10 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
             continue;
         };
         for url in needing_the_path(entry) {
-            if !path_sent(git, &url) && !missing.iter().any(|m| m.url == url) {
+            // Only a `useHttpPath` git read as not true is missing; a git that could not read it
+            // says nothing either way.
+            if path_sent(git, &url).is_ok_and(|sent| !sent) && !missing.iter().any(|m| m.url == url)
+            {
                 missing.push(MissingPath { url, scope: scope.clone() });
             }
         }

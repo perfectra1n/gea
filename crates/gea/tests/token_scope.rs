@@ -1124,6 +1124,91 @@ fn an_old_git_without_show_scope_still_shows_gea_as_the_helper() {
     assert!(!said.contains("no credential helper is set"), "{said}");
 }
 
+/// A directory holding a `git` that refuses every option in `unknown`, as a git too old to know
+/// it does (exit 129), and runs the real git otherwise; and `PATH` with it first.
+#[cfg(unix)]
+fn older_git(unknown: &[&str]) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = String::from_utf8(
+        std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout,
+    )
+    .unwrap();
+    let checks: String = unknown
+        .iter()
+        .map(|opt| {
+            format!(
+                "if [ \"$a\" = {opt} ]; then echo \"error: unknown option \\`{}'\" >&2; \
+                 exit 129; fi; ",
+                opt.trim_start_matches('-')
+            )
+        })
+        .collect();
+    let script =
+        format!("#!/bin/sh\nfor a in \"$@\"; do {checks}done\nexec {} \"$@\"\n", real.trim());
+    let stub = tmp();
+    let git = stub.path().join("git");
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    (stub, path)
+}
+
+/// Bug this prevents: on a git older than 2.18, which has no `config --type`, every check of
+/// `useHttpPath` read as "not sent": the helper refused the instance at the root of an address
+/// another shares, and setup-git for it always failed. Read with `--bool`, which every git has;
+/// a git that fails is not taken for "not sent".
+#[cfg(unix)]
+#[test]
+fn an_old_git_without_config_type_still_sends_the_root_its_token() {
+    let (_stub, path) = older_git(&["--type=bool", "--type"]);
+    let base = "http://127.0.0.1:9";
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        Some("127.0.0.1:9"),
+        &[
+            host_entry("127.0.0.1:9", base, "root-token"),
+            host_entry("127.0.0.1:9/sub", &format!("{base}/sub"), "sub-token"),
+        ],
+    );
+    let gea = || {
+        let mut c = cmd(dir.path());
+        c.env("PATH", &path).env("HOME", dir.path());
+        c
+    };
+    let out = gea().args(["auth", "setup-git", "--host", "127.0.0.1:9"]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = gea()
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\n\n")
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("password=root-token\n"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A value git cannot read is git's error, said as such, not "not sent".
+    let ok = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args([&format!("credential.{base}/sub.useHttpPath"), "maybe"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = gea()
+        .args(["auth", "git-credential", "get"])
+        .write_stdin("protocol=http\nhost=127.0.0.1:9\n\n")
+        .output()
+        .expect("runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("could not read credential.useHttpPath"), "{why}");
+}
+
 /// Bug this prevents: `config get` and `config unset` naming a host over https moving its
 /// entry, saved over http, to https: only `config set` writes a setting and may move it.
 #[test]
