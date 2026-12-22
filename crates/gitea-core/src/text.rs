@@ -102,7 +102,25 @@ pub fn push_escaped(out: &mut String, c: char) {
 }
 
 /// `s` with every [`unprintable`] character [escaped](push_escaped), borrowed when there is none.
+///
+/// For a name: a ref, a login, a printed command, a confirmation. Every joiner is escaped, even
+/// one that joins letters, because a name with an invisible joiner in it is a different name
+/// that reads the same. Body text keeps the joiners it needs: [`escape_unprintable_text`].
 pub fn escape_unprintable(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(unprintable) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if unprintable(c) { push_escaped(&mut out, c) } else { out.push(c) }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// [`escape_unprintable`] for text a person reads as prose (a description, a comment): a
+/// joiner between the characters it joins is kept ([`unprintable_at`]), so emoji sequences and
+/// Persian, Hindi and other joined words read as written.
+pub fn escape_unprintable_text(s: &str) -> std::borrow::Cow<'_, str> {
     let chars: Vec<char> = s.chars().collect();
     let shown = |i: usize| {
         let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
@@ -147,7 +165,7 @@ mod tests {
         let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
         let persian = "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}";
         for text in [family, persian] {
-            assert_eq!(escape_unprintable(text), text);
+            assert_eq!(escape_unprintable_text(text), text);
         }
     }
 
@@ -157,18 +175,18 @@ mod tests {
     /// or beside ASCII, it is escaped.
     #[test]
     fn a_joiner_prints_only_between_what_it_joins() {
-        assert_eq!(escape_unprintable("main\u{200d}"), "main\\u{200d}");
-        assert_eq!(escape_unprintable("ma\u{200c}in"), "ma\\u{200c}in");
-        assert_eq!(escape_unprintable("\u{200d}\u{1f468}"), "\\u{200d}\u{1f468}");
-        assert_eq!(escape_unprintable("\u{645}\u{200c}"), "\u{645}\\u{200c}");
+        assert_eq!(escape_unprintable_text("main\u{200d}"), "main\\u{200d}");
+        assert_eq!(escape_unprintable_text("ma\u{200c}in"), "ma\\u{200c}in");
+        assert_eq!(escape_unprintable_text("\u{200d}\u{1f468}"), "\\u{200d}\u{1f468}");
+        assert_eq!(escape_unprintable_text("\u{645}\u{200c}"), "\u{645}\\u{200c}");
         // A joiner between an emoji and a letter joins nothing.
-        assert_eq!(escape_unprintable("\u{1f468}\u{200d}a"), "\u{1f468}\\u{200d}a");
+        assert_eq!(escape_unprintable_text("\u{1f468}\u{200d}a"), "\u{1f468}\\u{200d}a");
         // A heart with its emoji presentation selector, then a joiner, is a real sequence.
         let couple = "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}";
-        assert_eq!(escape_unprintable(couple), couple);
+        assert_eq!(escape_unprintable_text(couple), couple);
         // Devanagari uses both: क्‍ष and क्‌ष.
         let hindi = "\u{915}\u{94d}\u{200d}\u{937} \u{915}\u{94d}\u{200c}\u{937}";
-        assert_eq!(escape_unprintable(hindi), hindi);
+        assert_eq!(escape_unprintable_text(hindi), hindi);
     }
 
     /// **Security.** Bug this prevents: an invisible mark changing what a printed name or

@@ -416,9 +416,9 @@ fn escape(text: &str, keep: Keep) -> String {
     let dangerous = |prev: Option<char>, c: char, next: Option<char>| match (c, keep) {
         ('\t' | '\n', Keep::Layout | Keep::LayoutAndCr) | ('\r', Keep::LayoutAndCr) => false,
         ('\r', Keep::Layout) => next != Some('\n'),
-        (c, Keep::Layout | Keep::LayoutAndCr | Keep::Nothing) => {
-            gitea_core::text::unprintable_at(prev, c, next)
-        }
+        // A name (one cell, one line) shows every joiner; a block keeps one where it joins.
+        (c, Keep::Nothing) => gitea_core::text::unprintable(c),
+        (c, Keep::Layout | Keep::LayoutAndCr) => gitea_core::text::unprintable_at(prev, c, next),
     };
     let mut chars = text.chars().peekable();
     let mut out: Option<String> = None;
@@ -523,6 +523,18 @@ mod tests {
 
     /// A block keeps its layout (`\t`, `\n`, `\r\n`) and loses the rest of the controls, a
     /// `\r` that would overwrite its line included.
+    #[test]
+    fn a_name_never_keeps_a_joiner() {
+        // **Security.** Bug this prevents: a branch name such as alef, ZWNJ, lam printing as
+        // alef-lam, a different name a reader cannot tell apart. A name (one line: a cell, a
+        // confirmation, a printed command) shows every joiner; only body text keeps one where
+        // it joins.
+        let name = "\u{627}\u{200c}\u{644}";
+        assert_eq!(defang_line(name), "\u{627}\\u{200c}\u{644}");
+        assert_eq!(gitea_core::text::escape_unprintable(name), "\u{627}\\u{200c}\u{644}");
+        assert_eq!(defang_block(name), name);
+    }
+
     #[test]
     fn a_block_keeps_its_layout() {
         assert_eq!(defang_block("a\tb\nc\x1b"), "a\tb\nc^[");
