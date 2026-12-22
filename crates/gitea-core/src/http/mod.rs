@@ -371,6 +371,8 @@ pub struct RawResponse {
     /// The bare hop a redirect led on to that answered, when one did: its failure is
     /// [`ErrorKind::RedirectTargetFailed`].
     pub hop: Option<HopAnswer>,
+    /// When the request was signed, when it was and its `Date` is still to be read.
+    signed_at: Option<jiff::Timestamp>,
 }
 
 impl RawResponse {
@@ -457,6 +459,19 @@ struct Dispatched {
     /// A write the server answered with a `303` to its result, which was followed: done, or
     /// maybe done, whatever came after. A failure to read that result is not one to rerun.
     confirmed: Option<RedirectedTo>,
+    /// When the request `resp` answers was signed, for [`ClockRead::Caller`]: its `Date` is
+    /// read by [`Client::classify_raw`].
+    signed_at: Option<jiff::Timestamp>,
+}
+
+/// Where the `Date` of the answer to a signed request is read for the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockRead {
+    /// As it comes: one showing the signature did not count is that error.
+    Here,
+    /// By [`Client::classify_raw`], for a caller that shows the answer as it came (`gea api
+    /// -i`) and then its failure.
+    Caller,
 }
 
 /// What a write that a redirect would turn into a `GET` comes back as.
@@ -597,8 +612,8 @@ impl Client {
     /// asked for. Callers decide, using [`RawResponse::is_success`] and
     /// [`Client::classify_raw`].
     pub async fn raw(&self, req: Request) -> Result<RawResponse> {
-        let Dispatched { resp, redirected_write, hop, confirmed } =
-            self.dispatch_as(&req, None, OnRedirectedWrite::Answer).await?;
+        let Dispatched { resp, redirected_write, hop, confirmed, signed_at } =
+            self.dispatch_as(&req, None, OnRedirectedWrite::Answer, ClockRead::Caller).await?;
         let unread_if_failed = confirmed.clone();
         let redirected_write = redirected_write.or(confirmed.filter(|_| !resp.status.is_success()));
         let (status, headers, body) = resp.into_parts();
@@ -614,7 +629,7 @@ impl Client {
             }
             (read, _) => read?,
         };
-        Ok(RawResponse { status: status.as_u16(), headers, body, redirected_write, hop })
+        Ok(RawResponse { status: status.as_u16(), headers, body, redirected_write, hop, signed_at })
     }
 
     /// Whether `resp` is a download a read was sent on to: a 2xx from object storage or a CDN
@@ -646,9 +661,6 @@ impl Client {
             let location = resp.header("location");
             return Some(self.hop_failure(req, hop, resp.status, Some(&resp.body), location));
         }
-        if resp.is_success() {
-            return None;
-        }
         let mut headers = HeaderMap::new();
         for (n, v) in &resp.headers {
             if let (Ok(n), Ok(v)) =
@@ -656,6 +668,21 @@ impl Client {
             {
                 headers.append(n, v);
             }
+        }
+        // The answer's `Date`, read for the signature as `value` reads it, once the answer is
+        // shown: a success is never made a failure, only warned of.
+        if let Some(created) = resp.signed_at {
+            if resp.is_success() {
+                let _ = self.check_clock(true, headers.get(http::header::DATE), created);
+            } else if !(resp.status >= 500 || resp.status == 429)
+                && let Some(refused) =
+                    self.clock_refusal(req, resp.status, &headers, &resp.body, created).await
+            {
+                return Some(refused);
+            }
+        }
+        if resp.is_success() {
+            return None;
         }
         Some(self.error_from(req, resp.status, &headers, &resp.body, false).await)
     }
@@ -741,8 +768,8 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let Dispatched { resp, redirected_write, hop, confirmed } = self
-            .dispatch_as(&req, Some(url.as_str()), OnRedirectedWrite::Answer)
+        let Dispatched { resp, redirected_write, hop, confirmed, .. } = self
+            .dispatch_as(&req, Some(url.as_str()), OnRedirectedWrite::Answer, ClockRead::Here)
             .await
             .map_err(|e| on_web(&req, e))?;
         let redirected_write = redirected_write.or(confirmed.filter(|_| !resp.status.is_success()));
@@ -757,6 +784,7 @@ impl Client {
             body: collect(body).await.map_err(|e| on_web(&req, e))?,
             redirected_write,
             hop,
+            signed_at: None,
         })
     }
 
@@ -1026,7 +1054,8 @@ impl Client {
 
     /// Whether the object at `path` (`/repos/o/r`, `/users/alice`) is there, by one `GET` of it.
     async fn probe_path(&self, path: &str) -> RepoProbe {
-        match self.dispatch_as(&Request::get(path), None, OnRedirectedWrite::Refuse).await {
+        let probe = Request::get(path);
+        match self.dispatch_as(&probe, None, OnRedirectedWrite::Refuse, ClockRead::Here).await {
             // A host a redirect led to says nothing about the repository.
             Ok(Dispatched { hop: Some(_), .. }) => RepoProbe::NotAttempted,
             Ok(Dispatched { resp: r, .. }) if r.status.is_success() => RepoProbe::Exists,
@@ -1083,7 +1112,7 @@ impl Client {
         url: Option<&str>,
     ) -> Result<(Response, Option<HopAnswer>, Option<RedirectedTo>)> {
         let Dispatched { resp, hop, confirmed, .. } =
-            self.dispatch_as(req, url, OnRedirectedWrite::Refuse).await?;
+            self.dispatch_as(req, url, OnRedirectedWrite::Refuse, ClockRead::Here).await?;
         // A confirmed write whose result could not be read where it led: maybe done.
         if let Some(to) = &confirmed
             && !resp.status.is_success()
@@ -1148,18 +1177,31 @@ impl Client {
         req: &Request,
         url: Option<&str>,
         on_write: OnRedirectedWrite,
+        clock: ClockRead,
     ) -> Result<Dispatched> {
-        let mut resp = self.dispatch(req, url).await?;
+        let (resp, signed_at) = self.dispatch(req, url).await?;
+        let (mut resp, signed_at) = match clock {
+            ClockRead::Here => (self.clock_checked(req, resp, signed_at).await?, None),
+            ClockRead::Caller => {
+                let signed_at = signed_at.filter(|_| resp.course.bare_hop.is_none());
+                (resp, signed_at)
+            }
+        };
         let transport::Course { bare_hop: hop, stopped_write, confirmed } =
             std::mem::take(&mut resp.course);
         if let (Some(to), OnRedirectedWrite::Refuse) = (&stopped_write, on_write) {
             return Err(redirected_write(&req.method, to).with_ctx(self.ctx(req, None)));
         }
-        Ok(Dispatched { resp, redirected_write: stopped_write, hop, confirmed })
+        Ok(Dispatched { resp, redirected_write: stopped_write, hop, confirmed, signed_at })
     }
 
-    /// Send with retry, returning whatever status came back.
-    async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
+    /// Send with retry, returning whatever status came back, and when the request it answers
+    /// was signed, if it was.
+    async fn dispatch(
+        &self,
+        req: &Request,
+        url: Option<&str>,
+    ) -> Result<(Response, Option<jiff::Timestamp>)> {
         let mut attempt = 1u32;
         // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
         // time, retries included, from here.
@@ -1182,7 +1224,7 @@ impl Client {
                     // A write the server confirmed is not sent again, whatever the read of its
                     // result answered.
                     if resp.course.confirmed.is_some() {
-                        return self.clock_checked(req, resp, signed_at).await;
+                        return Ok((resp, signed_at));
                     }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
@@ -1209,7 +1251,7 @@ impl Client {
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
-                            return self.clock_checked(req, resp, signed_at).await;
+                            return Ok((resp, signed_at));
                         }
                     }
                 }
@@ -1258,7 +1300,8 @@ impl Client {
             e.with_hint(hint).with_ctx(self.ctx(req, Some(status)))
         };
         if resp.status.is_success() {
-            self.check_clock(&resp, created).map_err(with_status)?;
+            let date = resp.headers.get(http::header::DATE);
+            self.check_clock(true, date, created).map_err(with_status)?;
             return Ok(resp);
         }
         if resp.status.is_server_error() || status == 429 {
@@ -1273,30 +1316,46 @@ impl Client {
             course,
             ..Response::from_bytes(code, headers, bytes.clone())
         };
-        if status == 401 || is_giteas_json(&bytes) {
-            // A 401 while the clocks are close to the edge stays the 401 it is, which the clock
-            // may explain: said with it.
-            if status == 401
-                && let sign::Clock::Near { ahead_secs } = sign::read_clock(
-                    resp.headers.get(http::header::DATE),
-                    created,
-                    jiff::Timestamp::now(),
-                )
-            {
-                let way = if ahead_secs < 0 { "behind" } else { "ahead of" };
-                let classify = self.error_from(req, status, &resp.headers, &bytes, false);
-                let refused = Box::pin(classify).await;
-                return Err(refused.with_hint(format!(
-                    "the clock of {} is at least {}s {way} this machine's, close to what Gitea \
-                     takes of a signature: if it refused the signature for its age, set the \
-                     clock that is wrong",
-                    self.inner.host,
-                    ahead_secs.unsigned_abs()
-                )));
-            }
-            self.check_clock(&resp, created).map_err(with_status)?;
+        match self.clock_refusal(req, status, &resp.headers, &bytes, created).await {
+            Some(refused) => Err(refused),
+            None => Ok(resp),
         }
-        Ok(resp)
+    }
+
+    /// What the `Date` in `headers` says of an answer of `status` with `bytes`, not a success, a
+    /// `5xx` or a `429`, to `req` signed at `created`: read only in Gitea's own answer, a `401`
+    /// or an error in its JSON. `None` when it says nothing against it.
+    async fn clock_refusal(
+        &self,
+        req: &Request,
+        status: u16,
+        headers: &HeaderMap,
+        bytes: &[u8],
+        created: jiff::Timestamp,
+    ) -> Option<Error> {
+        if status != 401 && !is_giteas_json(bytes) {
+            return None;
+        }
+        let date = headers.get(http::header::DATE);
+        // A 401 while the clocks are close to the edge stays the 401 it is, which the clock
+        // may explain: said with it.
+        if status == 401
+            && let sign::Clock::Near { ahead_secs } =
+                sign::read_clock(date, created, jiff::Timestamp::now())
+        {
+            let way = if ahead_secs < 0 { "behind" } else { "ahead of" };
+            let refused = Box::pin(self.error_from(req, status, headers, bytes, false)).await;
+            return Some(refused.with_hint(format!(
+                "the clock of {} is at least {}s {way} this machine's, close to what Gitea \
+                 takes of a signature: if it refused the signature for its age, set the clock \
+                 that is wrong",
+                self.inner.host,
+                ahead_secs.unsigned_abs()
+            )));
+        }
+        let e = self.check_clock(false, date, created).err()?;
+        let hint = format!("the server answered HTTP {status}");
+        Some(e.with_hint(hint).with_ctx(self.ctx(req, Some(status))))
     }
 
     /// What the `Date` of `resp`, the answer to a request signed at `created`, says of its
@@ -1306,13 +1365,16 @@ impl Client {
     /// a `401` comes while the clocks are close to the edge: either is the clock's doing. A
     /// success is never made a failure, as its `Date` may be a proxy's or a CDN's, not Gitea's;
     /// a warning, once, says what it would mean if it is Gitea's.
-    fn check_clock(&self, resp: &Response, created: jiff::Timestamp) -> Result<()> {
+    fn check_clock(
+        &self,
+        ok: bool,
+        date: Option<&http::HeaderValue>,
+        created: jiff::Timestamp,
+    ) -> Result<()> {
         let key = match &self.inner.creds.auth {
             Auth::Signed(signer) => signer.key_id().to_string(),
             _ => String::new(),
         };
-        let date = resp.headers.get(http::header::DATE);
-        let ok = resp.status.is_success();
         let (ahead_secs, missed) = match sign::read_clock(date, created, jiff::Timestamp::now()) {
             sign::Clock::Fine => return Ok(()),
             sign::Clock::Missed { ahead_secs } if !ok => {
@@ -2922,6 +2984,44 @@ mod tests {
             if offset.abs() > 60 && answered && !said.is_empty() {
                 assert!(said.iter().any(|w| w.contains("proxy")), "{case}: {said:?}");
             }
+        }
+    }
+
+    /// Bug this prevents: `gea api -i` printing nothing of an answer whose `Date` shows the
+    /// signature did not count, as `raw` failed before the answer was handed back. `raw` hands it
+    /// back, and [`Client::classify_raw`] says what the clock made of it, as `value` does.
+    #[tokio::test]
+    async fn a_raw_answer_is_kept_and_classified_for_the_clock() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        // (status, server's clock ahead by, a clock error, the 401 kept with a hint)
+        for (status, offset, skew, hinted) in
+            [(404, 3600, true, false), (401, 15, false, true), (404, 0, false, false)]
+        {
+            let reply =
+                Canned::json(status, r#"{"message":"no"}"#).with_header("date", date(offset));
+            let t = Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/user", reply));
+            let c = Client::builder("https://git.example.org", signed())
+                .transport(t)
+                .retry(RetryPolicy::none())
+                .build()
+                .unwrap();
+            let req = Request::get("/user");
+            let case = format!("{status} {offset}");
+            let resp = c.raw(req.clone()).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(resp.status, status, "{case}");
+            assert!(resp.body_str_for_test().contains("no"), "{case}");
+            let e = c.classify_raw(&req, &resp).await.expect("a failure");
+            let is_skew = matches!(
+                e.kind(),
+                ErrorKind::SshSigning { failure: crate::error::SignFailure::ClockSkew { .. }, .. }
+            );
+            assert_eq!(is_skew, skew, "{case}: {e:?}");
+            let hint = e.ctx.hint.clone().unwrap_or_default();
+            assert_eq!(hint.contains("clock"), hinted, "{case}: {hint}");
         }
     }
 
