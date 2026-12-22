@@ -1495,7 +1495,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             )
             .todo(
                 Line::text("   ")
-                    .and_cmd(format!("gea auth login --host {scheme}://{host}:3000")),
+                    .and_cmd(command("auth login", Some(&format!("{scheme}://{host}:3000")), None)),
             )
             .todo(Line::note("check whether a firewall or VPN is blocking the connection."))
         }
@@ -1591,7 +1591,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 TlsProblem::Plaintext => a
                     .todo(Line::text("the server replied with HTTP, but gea used HTTPS."))
                     .todo(Line::text("1. use an explicit HTTP address:").hang(3))
-                    .todo(Line::text("   ").and_cmd(format!("gea auth login --host http://{host}")))
+                    .todo(Line::text("   ").and_cmd(command("auth login", Some(&format!("http://{host}")), None)))
                     .todo(Line::text("2. check the server response:").hang(3))
                     .todo(Line::text("   ").and_cmd(format!(
                         "curl -sS -o /dev/null -w '%{{http_code}}\\n' http://{host}/api/v1/version"
@@ -1689,7 +1689,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .and_url(settings_hint(ctx))
                     .hang(3),
             )
-            .todo(Line::step(2, format!("gea auth login --host {host}")))
+            .todo(Line::step(2, command("auth login", Some(host.as_str()), None)))
             .todo(Line::note(
                 "in CI, set GEA_TOKEN or GITEA_TOKEN instead of logging in.",
             )),
@@ -1705,7 +1705,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "this is a web-only route, which needs a signed-in session rather than a token.",
             ))
-            .todo(Line::step(1, format!("gea auth login --host {host} --with-password")))
+            .todo(Line::step(1, command("auth login --with-password", Some(host.as_str()), None)))
             .todo(Line::note(
                 "in CI, set GEA_WEB_SESSION to a session document instead of logging in.",
             )),
@@ -1716,7 +1716,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "the sign-in that renews it has lapsed, been revoked, or followed a password \
                  change.",
             ))
-            .todo(Line::step(1, format!("gea auth login --host {host} --with-password")))
+            .todo(Line::step(1, command("auth login --with-password", Some(host.as_str()), None)))
             .todo(Line::note(
                 "web sessions are renewed automatically; this means the remember token itself \
                  is gone.",
@@ -1732,7 +1732,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 None => a,
             };
             a.todo(Line::text("check the username and password, then try again."))
-                .todo(Line::step(1, format!("gea auth login --host {host} --with-password")))
+                .todo(Line::step(1, command("auth login --with-password", Some(host.as_str()), None)))
                 .todo(Line::note(
                     "a token is not a password here; this route wants the one you type into the \
                      web UI.",
@@ -1745,7 +1745,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "WebAuthn cannot be completed without a browser, so this account cannot sign in \
                  from the command line. Enrol TOTP alongside it, then:",
             ))
-            .todo(Line::step(1, format!("gea auth login --host {host} --with-password --otp 123456")))
+            .todo(Line::step(1, command("auth login --with-password --otp 123456", Some(host.as_str()), None)))
             .todo(Line::note(
                 "or use a dedicated account for automation, with TOTP or no second factor.",
             ))
@@ -1762,8 +1762,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text(
                         "your OAuth session has expired or been revoked.",
                     ))
-                    .todo(Line::step(1, format!("gea auth login --host {host} --web")))
-                    .todo(Line::step(2, format!("gea auth login --host {host}")))
+                    .todo(Line::step(1, command("auth login --web", Some(host.as_str()), None)))
+                    .todo(Line::step(2, command("auth login", Some(host.as_str()), None)))
                     .todo(Line::note(
                         "OAuth sessions lapse after about 30 days; a token made in the web UI does not.",
                     )),
@@ -1783,7 +1783,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                             .and_url(settings_url.clone())
                             .hang(3),
                     )
-                    .todo(Line::step(2, format!("gea auth login --host {host}")))
+                    .todo(Line::step(2, command("auth login", Some(host.as_str()), None)))
                     .todo(Line::note(
                         "replacing a token requires creating a new one.",
                     )),
@@ -1796,7 +1796,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "this instance answered nothing at its OAuth2 endpoints.",
             ))
-            .todo(Line::step(1, format!("gea auth login --host {host}")))
+            .todo(Line::step(1, command("auth login", Some(host.as_str()), None)))
             .todo(Line::step(2, here(ctx, Some(host), "api version", None)))
             .todo(Line::note(
                 "an administrator can switch the built-in OAuth applications off with [oauth2] DEFAULT_APPLICATIONS.",
@@ -1806,8 +1806,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("reason", oauth_reason(error, description))
             .fact("code", error)
             .todo(Line::text("the browser came back without authorizing gea."))
-            .todo(Line::step(1, format!("gea auth login --host {host} --web")))
-            .todo(Line::step(2, format!("gea auth login --host {host}")))
+            .todo(Line::step(1, command("auth login --web", Some(host.as_str()), None)))
+            .todo(Line::step(2, command("auth login", Some(host.as_str()), None)))
             .todo(Line::note(
                 "access_denied usually means the Authorize button was not clicked.",
             )),
@@ -1817,7 +1817,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "the reply did not carry the value gea sent, so no code was exchanged.",
             ))
-            .todo(Line::step(1, format!("gea auth login --host {host} --web")))
+            .todo(Line::step(1, command("auth login --web", Some(host.as_str()), None)))
             .todo(Line::note(
                 "this can mean two logins were running at once; run one at a time.",
             )),
@@ -1841,9 +1841,9 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             };
             a.todo(Line::step(
                 1,
-                format!("gea auth login --host {host} --web --no-browser"),
+                command("auth login --web --no-browser", Some(host.as_str()), None),
             ))
-            .todo(Line::step(2, format!("gea auth login --host {host} --with-token")))
+            .todo(Line::step(2, command("auth login --with-token", Some(host.as_str()), None)))
             .todo(Line::note(
                 "over SSH, forward the port with ssh -L, or use --no-browser and paste the reply back.",
             ))
@@ -1853,8 +1853,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("reason", oauth_reason(error, description))
             .fact("code", error)
             .todo(Line::text("the authorization code was refused."))
-            .todo(Line::step(1, format!("gea auth login --host {host} --web")))
-            .todo(Line::step(2, format!("gea auth login --host {host}")))
+            .todo(Line::step(1, command("auth login --web", Some(host.as_str()), None)))
+            .todo(Line::step(2, command("auth login", Some(host.as_str()), None)))
             .todo(Line::note(
                 "if this instance registers its own application, pass its --client-id.",
             )),
@@ -1868,8 +1868,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text(
                 "OAuth sessions last about 30 days and cannot be renewed once they lapse.",
             ))
-            .todo(Line::step(1, format!("gea auth login --host {host} --web")))
-            .todo(Line::step(2, format!("gea auth login --host {host}")))
+            .todo(Line::step(1, command("auth login --web", Some(host.as_str()), None)))
+            .todo(Line::step(2, command("auth login", Some(host.as_str()), None)))
             .todo(Line::note(
                 "a token created in the web UI never expires, which is what CI should use.",
             )),
@@ -1906,7 +1906,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .hang(3),
             )
             .todo(Line::text("   ").and_url(settings_url.clone()))
-            .todo(Line::step(2, format!("gea auth login --host {host}")))
+            .todo(Line::step(2, command("auth login", Some(host.as_str()), None)))
             .todo(Line::note(
                 "Gitea scopes use read:<area> and write:<area>.",
             )),
@@ -1917,7 +1917,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 "password authentication requires a two-factor code for this account.",
             ))
             .todo(Line::step(1, here(ctx, Some(host), "--otp 123456 <command>", None)).and_text("  (the current code)"))
-            .todo(Line::step(2, format!("gea auth login --host {host}")).and_text("  (store a token instead)"))
+            .todo(Line::step(2, command("auth login", Some(host.as_str()), None)).and_text("  (store a token instead)"))
             .todo(Line::note("API tokens do not require a two-factor code.")),
 
         SshSigning { host, key, failure } => {
@@ -2414,7 +2414,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .fact("remote", remote)
             .fact("host", host)
             .todo(Line::text("log in to the remote host, or select another repository."))
-            .todo(Line::step(1, format!("gea auth login --host {host}")))
+            .todo(Line::step(1, command("auth login", Some(host.as_str()), None)))
             .todo(Line::step(2, "gea repo set-default").and_text("  (select a repository explicitly)"))
             .todo(Line::note(
                 "An SSH Host alias resolves once named: gea config set ssh_host ALIAS --host HOST.",
@@ -4903,7 +4903,7 @@ mod tests {
         let mut oauth = ctx();
         oauth.credential_kind = Some(CredentialKind::Oauth2);
         let text = render(&Error { kind: Box::new(kind), ctx: Box::new(oauth) }, Color::Never);
-        assert!(text.contains("gea auth login --host git.example.org --web"), "{text}");
+        assert!(text.contains("gea auth login --web --host git.example.org"), "{text}");
         assert!(!text.contains("create a new token"), "{text}");
 
         let kind = ErrorKind::TokenRejected {
@@ -4933,6 +4933,53 @@ mod tests {
         let first = first_remedy(&err).expect("a command");
         assert!(first.starts_with("gea user key add"), "{first}");
         assert!(first.contains("--host b.example"), "{first}");
+    }
+
+    /// Bug this prevents: a remedy pasting the host into `gea auth login --host {host}` as it
+    /// came, so a host named in `$GEA_HOST` or `--host` with `$(…)` in it ran that when the
+    /// advice (or `gea doctor`'s fix, which is the first of it) was pasted.
+    #[test]
+    fn every_login_remedy_quotes_the_host() {
+        use ErrorKind::*;
+        let host = || "a$(id)b.test".to_owned();
+        let kinds = vec![
+            NotAuthenticated { host: host() },
+            WebSessionMissing { host: host() },
+            WebSessionExpired { host: host() },
+            WebLoginFailed { host: host(), reason: None },
+            WebAuthnRequired { host: host() },
+            TokenRejected { host: host(), login: None, settings_url: "https://h/s".into() },
+            OauthNotSupported { host: host(), tried: vec![] },
+            OauthAuthorizationDenied { host: host(), error: "e".into(), description: None },
+            OauthStateMismatch { host: host() },
+            OauthTokenExchangeFailed { host: host(), error: "e".into(), description: None },
+            OauthRefreshFailed { host: host(), login: "me".into(), reason: None },
+            InsufficientScope {
+                host: host(),
+                needed: vec!["write:repository".into()],
+                have: None,
+                settings_url: "https://h/s".into(),
+            },
+            TwoFactorRequired { host: host() },
+            RemoteHostUnknown { remote: "origin".into(), host: host(), ssh_alias_for: None },
+        ];
+        let kinds_of = [CredentialKind::Pat, CredentialKind::Oauth2, CredentialKind::SshSignature];
+        for kind in kinds {
+            for credential in kinds_of {
+                let mut c = ctx();
+                c.credential_kind = Some(credential);
+                for line in advise(&kind, &c).todo {
+                    for frag in &line.frags {
+                        let Frag::Cmd(cmd) = frag else { continue };
+                        assert!(
+                            !cmd.contains("$(id)") || cmd.contains("'a$(id)b.test'"),
+                            "{}: {cmd}",
+                            variant_name(&kind)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// A headline is the one line a user reads first, and it has a house style: lowercase start,

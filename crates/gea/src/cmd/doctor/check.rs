@@ -213,8 +213,10 @@ const PLACEHOLDERS: &[&str] = &[
 /// placeholder.)
 fn runs_as_shown(command: &str) -> bool {
     let placeholder = command.split_whitespace().any(|word| {
+        // `<CODE>`, `<command>`: a word to fill in, which a shell reads as a redirection.
+        let angled = word.starts_with('<') && word.ends_with('>');
         let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-        PLACEHOLDERS.contains(&word)
+        angled || PLACEHOLDERS.contains(&word)
     });
     !placeholder && !command.contains("/path/to/") && !command.contains("config set headers")
 }
@@ -419,6 +421,8 @@ mod tests {
             "gea config set headers x-proxy: --host forge.test",
             "gea config set headers 'NAME:' --host forge.test",
             "gea config set ssh_host ALIAS --host forge.test",
+            "gea --otp <CODE> <command>",
+            "gea <command> -R owner/name --host forge.test",
         ] {
             let fix = Fix::rendered(advice.to_owned());
             assert!(fix.as_str().starts_with("# "), "{advice} -> {fix}");

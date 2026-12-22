@@ -62,7 +62,12 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         crate::output::table::defang_line(&cred.user),
         ctx.key
     ))?;
-    out.line(&format!("  renew it with `gea auth login --host {} --with-password`", ctx.key))
+    let renew = gitea_core::error::render::command(
+        "auth login --with-password",
+        Some(ctx.key.as_str()),
+        None,
+    );
+    out.line(&format!("  renew it with `{renew}`"))
 }
 
 /// The two legs of a sign-in, with the second only when Gitea asks for it.
