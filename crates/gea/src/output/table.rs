@@ -366,8 +366,8 @@ pub fn defang_block(text: &str) -> String {
 }
 
 /// [`defang_block`] for output a program wrote to its own terminal (a job's log): each line's
-/// run of `\r`-separated segments is reduced to its last segment, which is what that terminal
-/// showed (a progress bar's final state), and the rest is defanged as a block.
+/// run of `\r`-separated segments is reduced to its last non-empty segment, which is what that
+/// terminal showed (a progress bar's final state), and the rest is defanged as a block.
 ///
 /// Only for logs. A description, a comment or a diff keeps [`defang_block`]'s rule, which shows
 /// a `\r` as `^M`: there the text before it is something a reader must see, not a redrawn line.
@@ -381,7 +381,9 @@ pub fn defang_overprinted(text: &str) -> String {
             Some(body) => (body, "\r\n"),
             None => line.strip_suffix('\n').map_or((line, ""), |body| (body, "\n")),
         };
-        let shown = body.rsplit('\r').next().unwrap_or(body);
+        // The last segment with something in it: a progress bar that ends its line with `\r`
+        // has drawn its last state before it, not an empty one.
+        let shown = body.rsplit('\r').find(|segment| !segment.is_empty()).unwrap_or("");
         out.push_str(&defang_block(shown));
         out.push_str(end);
     }

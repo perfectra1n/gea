@@ -172,6 +172,11 @@ mod tests {
         let log = "fetch 10%\rfetch 50%\rfetch 100%\ncrlf\r\nx\x1b]0;t\x07\n";
         assert_eq!(for_terminal(&Term::tty(80), log), "fetch 100%\ncrlf\r\nx^[]0;t^G\n");
         assert_eq!(for_terminal(&Term::piped(), log), log);
+        // The last segment with something in it: a line that ends `100%\r`, or whose ending is
+        // `\r\r\n`, still shows its last state, not an empty line.
+        assert_eq!(for_terminal(&Term::tty(80), "50%\r100%\r\n"), "100%\r\n");
+        assert_eq!(for_terminal(&Term::tty(80), "done\r\r\nnext\n"), "done\r\nnext\n");
+        assert_eq!(for_terminal(&Term::tty(80), "a\r100%\r"), "100%");
     }
 
     #[test]
