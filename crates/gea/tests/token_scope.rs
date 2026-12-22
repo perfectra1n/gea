@@ -1045,6 +1045,11 @@ fn a_helper_set_under_a_pattern_git_matches_is_found() {
     assert!(said.contains("git asks gea about http://127.0.0.1/sub without"), "{said}");
     let said = said_about_paths(&entries, "127.0.0.1", &set, &["doctor"]);
     assert!(!said.contains("no credential helper is set"), "{said}");
+    // Beside another tool's helper that gea's reading does find, gea's is found all the same.
+    let beside: [&[&str]; 2] =
+        [&["credential.helper", "store"], &["credential.http://127.0.0.1:80.helper", &helper]];
+    let said = said_about_paths(&entries, "127.0.0.1", &beside, &["auth", "status"]);
+    assert!(said.contains("git asks gea about http://127.0.0.1/sub without"), "{said}");
 }
 
 /// Bug this prevents: a missing `useHttpPath` reported for an instance no other saved one shares

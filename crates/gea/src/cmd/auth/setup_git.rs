@@ -522,8 +522,8 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
 ///
 /// A pattern applies when it is `url` or a path prefix of it at a `/`, its scheme and host alike
 /// in any case. git also matches a pattern with a `*` in its host, one naming a user and one
-/// with an explicit default port: when none read here applies, git's own match is asked
-/// ([`git_s_own_match`]), which is authoritative.
+/// with an explicit default port: when gea's is not among those read here, git's own match is
+/// asked as well ([`git_s_own_match`]), which is authoritative.
 pub(crate) fn helpers_for(
     git: &dyn GitCtx,
     url: &str,
@@ -578,8 +578,15 @@ pub(crate) fn helpers_for(
             helpers.push((scope.to_owned(), value.trim().to_owned()));
         }
     }
-    if helpers.is_empty() {
-        return git_s_own_match(git, url, scoped);
+    // git's own match finds what the reading above does not (a `*` in the host, a user name, an
+    // explicit default port): whenever gea's helper is not among those read, it is asked, and a
+    // helper it names that is not among them is added after them.
+    if !helpers.iter().any(|(_, value)| gea_helper_path(value).is_some()) {
+        for found in git_s_own_match(git, url, scoped)? {
+            if !helpers.contains(&found) {
+                helpers.push(found);
+            }
+        }
     }
     Ok(helpers)
 }
