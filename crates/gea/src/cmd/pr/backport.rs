@@ -911,7 +911,8 @@ impl Job<'_> {
         // `--continue`, which pushes it from the branch.
         self.record_skipped(&passed_over)?;
         BackportState::Picked.record(self.git, branch)?;
-        remove_worktree(self.git, Some(tree), worktree);
+        // gea's own worktree, which only its pick ran in, a moment ago: no one's work is there.
+        remove_scratch_worktree(self.git, worktree);
         Ok(Outcome::Picked)
     }
 
@@ -1058,10 +1059,11 @@ fn remove_empty_parents(worktree: &str) {
     }
 }
 
-/// Remove the scratch worktree of a backport that is being undone, `--force`: [`Job::undo`] made it
-/// for this run's pick and aborted that pick, so nothing in it is anyone's work, and a file the
-/// failed pick left would otherwise keep it. Never for a worktree a user may have worked in
-/// ([`remove_worktree`] is for those).
+/// Remove a backport's scratch worktree, `--force`: one this run made for its pick a moment ago,
+/// which only that pick ran in, whether the pick went through or was aborted ([`Job::undo`]), so
+/// nothing in it is anyone's work, and a file a failed pick left would otherwise keep it. Never
+/// for a worktree a user may have worked in, as a kept one on `--continue` ([`remove_worktree`]
+/// is for those).
 fn remove_scratch_worktree(git: &dyn GitCtx, worktree: &str) {
     match git.try_run(&["worktree", "remove", "--force", worktree]) {
         Ok(out) if out.ok => remove_empty_parents(worktree),
@@ -2349,7 +2351,9 @@ mod tests {
             "{lines}"
         );
         assert!(
-            lines.contains("worktree remove /fake/repo/.git/gea/backport/backport-42-release-2"),
+            lines.contains(
+                "worktree remove --force /fake/repo/.git/gea/backport/backport-42-release-2"
+            ),
             "{lines}"
         );
         assert!(!lines.contains("branch -D"), "the branch is kept, to push: {lines}");
