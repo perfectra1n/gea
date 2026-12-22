@@ -136,6 +136,56 @@ impl fmt::Display for IssueRef {
     }
 }
 
+/// The full ref `r` names in `slug`, as the issue's ref is stored: `refs/heads/NAME` for a
+/// branch, `refs/tags/NAME` for a tag, which is what Gitea's own branch selector stores and
+/// what its page links to (a bare name links nowhere). A bare name is looked up as a branch and
+/// as a tag; one that is both is refused with the two forms to choose from, and one that is
+/// neither is refused: Gitea stores whatever it is given, and the issue would point at nothing.
+pub async fn resolve_ref(api: &Api, slug: &RepoSlug, r: &IssueRef) -> Result<String> {
+    let (o, n) = (&slug.owner, &slug.name);
+    let name = r.as_str();
+    let is_branch = |b: String| async move {
+        match api.repo().get_branch(o, n, &b).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.answered_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let is_tag = |t: String| async move {
+        match api.repo().get_tag(o, n, &t).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.answered_not_found() => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let missing = |what: &str| {
+        support::usage(format!("{slug} has no {what} {name:?}; --ref names a branch or a tag"))
+    };
+    if let Some(branch) = name.strip_prefix("refs/heads/") {
+        return if is_branch(branch.to_owned()).await? {
+            Ok(name.to_owned())
+        } else {
+            Err(missing("branch"))
+        };
+    }
+    if let Some(tag) = name.strip_prefix("refs/tags/") {
+        return if is_tag(tag.to_owned()).await? {
+            Ok(name.to_owned())
+        } else {
+            Err(missing("tag"))
+        };
+    }
+    match (is_branch(name.to_owned()).await?, is_tag(name.to_owned()).await?) {
+        (true, false) => Ok(format!("refs/heads/{name}")),
+        (false, true) => Ok(format!("refs/tags/{name}")),
+        (true, true) => Err(support::usage(format!(
+            "{name:?} is a branch and a tag of {slug}; pass --ref refs/heads/{name} or --ref \
+             refs/tags/{name}"
+        ))),
+        (false, false) => Err(missing("branch or tag")),
+    }
+}
+
 /// `--ref` and `--remove-ref` on `issue edit`.
 #[derive(Debug, Default, ClapArgs)]
 pub struct RefEdit {

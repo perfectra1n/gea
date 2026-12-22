@@ -433,6 +433,10 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssu
     let label_ids = resolved.0?;
     let milestone = resolved.1?;
     let assignees = resolved.2?;
+    let issue_ref = match &draft.issue_ref {
+        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
+        None => None,
+    };
 
     Ok(gitea_model::CreateIssueOption {
         title: draft.title.clone(),
@@ -443,7 +447,7 @@ async fn create_option(cx: &Cx, draft: &Draft) -> Result<gitea_model::CreateIssu
         // Set once the issue exists, through the route that keeps it on its day: see
         // `meta::set_due`.
         due_date: None,
-        r#ref: draft.issue_ref.as_ref().map(|r| r.as_str().to_owned()),
+        r#ref: issue_ref,
         ..gitea_model::CreateIssueOption::default()
     })
 }
@@ -970,7 +974,10 @@ async fn apply_edit(cx: &mut Cx, a: &EditArgs) -> Result<(Issue, Vec<String>, Fo
     if !assignees.is_empty() {
         patch.assignees = Some(edited_assignees(cx, &assignees, &mut current).await?);
     }
-    patch.r#ref = a.issue_ref.change();
+    patch.r#ref = match &a.issue_ref.set {
+        Some(r) => Some(meta::resolve_ref(&cx.api, cx.repo()?, r).await?),
+        None => a.issue_ref.change(),
+    };
 
     // Settled now, written after the `PATCH`: every name is resolved before anything is written.
     let (labels, notes) = plan_labels(cx, a, &mut current).await?;
@@ -2104,6 +2111,18 @@ mod tests {
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/issues/1", Canned::json(200, one));
         let fake = testing::on(
             fake,
+            "GET",
+            "/api/v1/repos/o/r/branches/main",
+            Canned::json(200, r#"{"name":"main"}"#),
+        );
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/tags/main",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        );
+        let fake = testing::on(
+            fake,
             "POST",
             DEADLINE,
             Canned::json(201, r#"{"due_date":"2026-12-31T23:59:59Z"}"#),
@@ -2116,7 +2135,7 @@ mod tests {
     /// Bug this prevents: a due date sent in the create as 23:59:59 at UTC+13, which Gitea keeps
     /// as sent, so a server at UTC showed the issue overdue at 11:00 on its day. The date is set
     /// once the issue exists, through the deadline route, which moves it to the end of the day
-    /// in the server's own zone. The ref goes as typed.
+    /// in the server's own zone. The ref goes as the branch it names.
     #[test]
     fn create_sends_deadline_and_ref() {
         let fake = writable();
@@ -2141,9 +2160,48 @@ mod tests {
         result.unwrap();
         let sent = testing::body(&fake, "POST", ISSUES);
         assert!(sent.get("due_date").is_none(), "{sent}");
-        assert_eq!(sent["ref"], "main", "{sent}");
+        assert_eq!(sent["ref"], "refs/heads/main", "the branch, as Gitea's selector stores it");
         let due = testing::body(&fake, "POST", DEADLINE);
         assert_eq!(due, serde_json::json!({"due_date": "2026-12-31T00:00:00Z"}));
+    }
+
+    /// Bug this prevents: `--ref nope` stored as typed, linking the issue to nothing, and
+    /// `--ref main` stored bare, which Gitea's page links to nowhere. A ref is looked up as a
+    /// branch and a tag before anything is written: neither, or both, is refused.
+    #[test]
+    fn a_ref_must_be_one_branch_or_tag() {
+        let missing = || Canned::json(404, r#"{"message":"not found"}"#);
+        for (branch, tag, said) in [
+            (missing(), missing(), "has no branch or tag \"v1\""),
+            (
+                Canned::json(200, r#"{"name":"v1"}"#),
+                Canned::json(200, r#"{"name":"v1"}"#),
+                "--ref refs/tags/v1",
+            ),
+        ] {
+            let fake = Arc::try_unwrap(writable()).expect("one owner");
+            let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/v1", branch);
+            let fake = Arc::new(testing::on(fake, "GET", "/api/v1/repos/o/r/tags/v1", tag));
+            let argv = ["issue", "edit", "1", "--ref", "v1", "-R", "o/r"];
+            let (result, _) = testing::run_captured(&argv, fake.clone(), testing::checkout);
+            let e = result.unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            assert!(e.to_string().contains(said), "{said}: {e}");
+            assert!(testing::requests(&fake).iter().all(|r| r.starts_with("GET")));
+        }
+        // A tag alone goes as one.
+        let fake = Arc::try_unwrap(writable()).expect("one owner");
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/branches/v1", missing());
+        let fake = Arc::new(testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/tags/v1",
+            Canned::json(200, r#"{"name":"v1"}"#),
+        ));
+        let argv = ["issue", "edit", "1", "--ref", "v1", "-R", "o/r"];
+        testing::run_captured(&argv, fake.clone(), testing::checkout).0.unwrap();
+        let sent = testing::body(&fake, "PATCH", "/api/v1/repos/o/r/issues/1");
+        assert_eq!(sent, serde_json::json!({"ref": "refs/tags/v1"}));
     }
 
     /// `--remove-deadline` clears the date through the deadline route, and patches nothing.

@@ -2675,7 +2675,7 @@ fn an_issue_deadline_set_on_create_matches_one_set_on_edit() {
     let (a, b) = (read_issue(&repo, created), read_issue(&repo, edited));
     assert_eq!(a["due_date"], b["due_date"], "create and edit disagree: {a} / {b}");
     assert_eq!(a["due_date"], "2026-12-31T23:59:59Z", "not the end of its day: {a}");
-    assert_eq!(a["ref"], "main", "--ref did not land: {a}");
+    assert_eq!(a["ref"], "refs/heads/main", "--ref did not land as the branch: {a}");
 
     inst.gea([
         "issue",
