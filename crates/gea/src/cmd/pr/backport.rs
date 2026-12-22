@@ -1069,6 +1069,11 @@ fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) 
     }
     match git.try_run(&["worktree", "remove", worktree]) {
         Ok(out) if out.ok => remove_empty_parents(worktree),
+        // git refuses any worktree holding a submodule, work or none; the checks above found
+        // none here, so that refusal alone is no reason to keep it.
+        Ok(out) if tree.is_some() && out.stderr.contains("containing submodules") => {
+            remove_scratch_worktree(git, worktree);
+        }
         Ok(out) => warn_kept(worktree, out.stderr.trim()),
         Err(e) if gitea_core::dry_run::withheld(&e) => {}
         Err(e) => warn_kept(worktree, &e.to_string()),
@@ -3171,6 +3176,37 @@ mod tests {
         sh(Path::new(&path), &["checkout", "--", "a"]);
         remove_worktree(&git, Some(&tree), &path);
         assert!(!Path::new(&path).exists(), "clean, it goes");
+    }
+
+    /// Bug this prevents: a backport worktree with a submodule kept for good, with a warning,
+    /// because `git worktree remove` refuses any worktree that holds a submodule, though gea's
+    /// own checks (no change, no untracked or hidden file, nothing stopped) found nothing to
+    /// keep. Refused for that alone, it is removed with `--force`.
+    #[test]
+    fn a_clean_worktree_with_a_submodule_is_removed() {
+        let (scratch, git) = real_clone();
+        let sh = |dir: &Path, args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(c.current_dir(dir));
+            let out = c
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(["-c", "protocol.file.allow=always"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let lib = tempfile::tempdir().unwrap();
+        sh(lib.path(), &["init", "-q", "-b", "main"]);
+        sh(lib.path(), &["commit", "-q", "--allow-empty", "-m", "lib"]);
+        sh(scratch.path(), &["submodule", "add", "-q", lib.path().to_str().unwrap(), "lib"]);
+        sh(scratch.path(), &["commit", "-q", "-m", "add lib"]);
+        let path = worktree_path(&git, "fix/back").unwrap();
+        sh(scratch.path(), &["worktree", "add", "--quiet", "-b", "fix/back", &path, "HEAD"]);
+        sh(Path::new(&path), &["submodule", "update", "-q", "--init"]);
+        let tree = gitea_core::context::git::GitCli::in_dir(&path);
+        remove_worktree(&git, Some(&tree), &path);
+        assert!(!Path::new(&path).exists(), "removed");
     }
 
     /// Removing a backport's worktree removes the directories it alone filled under
