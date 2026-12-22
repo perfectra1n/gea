@@ -711,7 +711,8 @@ async fn in_use_by(
     let known = network.found.take();
     let walk = || async move {
         match known {
-            Some(found) => (found, false),
+            // The parents again: a pull request may have been opened there meanwhile.
+            Some(found) => (super::state::refresh_parents(api, slug, branch, found).await, false),
             None => (super::state::pulls_from(api, slug, branch).await, true),
         }
     };

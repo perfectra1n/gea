@@ -1136,6 +1136,35 @@ mod tests {
         assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/up/r").len(), 1);
     }
 
+    /// Bug this prevents: a pull request from the branch opened in the parent while `pr clean`
+    /// ran its local steps, missed because the second inspection took the first's answer. The
+    /// parents' open pull requests are read again at the delete; the siblings are not.
+    #[tokio::test]
+    async fn a_pull_request_opened_in_the_parent_meanwhile_keeps_the_branch() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let opened = r#"[{"number":30,"head":{"ref":"topic","repo":{"full_name":"o/r"}},"base":{"ref":"main"}}]"#;
+        let fake = testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", move |c| {
+            if c.query_param("page").is_some_and(|p| p != "1") {
+                return testing::paged(c, "[]");
+            }
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            testing::paged(c, if n == 0 { "[]" } else { opened })
+        });
+        let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
+        let err = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("up/r#30"), "{said}");
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/up/r/forks").len(), 1);
+    }
+
     /// A protection rule covers the head: Gitea refuses the delete, so the server branch stays
     /// with a note naming the rule's listing, and the local branch is still cleaned up.
     #[tokio::test]

@@ -467,6 +467,8 @@ pub(super) struct Elsewhere {
     /// What else could not be looked into (a sibling fork, a list of forks too long to read in
     /// a fork), for a note; it does not keep the branch.
     pub note: Option<String>,
+    /// The parents read, up to the root: the places [`refresh_parents`] reads again.
+    pub parents: Vec<RepoSlug>,
     /// The same for a repository that is no fork, whose forks are the only place a pull request
     /// from it into another repository can be, and rarely is: said under `--debug` only, as it
     /// would be on every delete in a popular repository.
@@ -484,6 +486,59 @@ impl Elsewhere {
             say(&crate::output::table::defang_line(&format!("debug: {note}")));
         }
     }
+}
+
+/// The open pull requests of `place` whose head is `branch` of `slug`, each by `place` and
+/// number. A `404` (pull requests switched off, the repository out of sight) is none.
+async fn from_branch(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    place: &RepoSlug,
+) -> Result<Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>> {
+    use futures::TryStreamExt;
+
+    let query = gitea_client::query::RepoListPullRequestsQuery::default()
+        .with_state(crate::args::StateFilter::Open.as_query());
+    let listed = api.repo().list_pull_requests(&place.owner, &place.name, &query);
+    let open: Vec<PullRequest> = match listed.try_collect().await {
+        Ok(open) => open,
+        Err(e) if e.not_found().is_some() => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(open
+        .iter()
+        .filter(|pr| {
+            pr.head.as_ref().is_some_and(|h| {
+                h.r#ref == branch
+                    && h.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
+            })
+        })
+        .map(|pr| (place.clone(), pr.number))
+        .collect())
+}
+
+/// `known`, what [`pulls_from`] found a while ago, with the parents' open pull requests read
+/// again: where a pull request from the branch is likely to have been opened meanwhile. The
+/// siblings are taken as they were.
+pub(super) async fn refresh_parents(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    mut known: Elsewhere,
+) -> Elsewhere {
+    let parents = known.parents.clone();
+    known.from.retain(|(repo, _)| parents.iter().all(|p| !p.same_repo(repo)));
+    for parent in &parents {
+        match from_branch(api, slug, branch, parent).await {
+            Ok(found) => known.from.extend(found),
+            Err(e) => {
+                let what = format!("the open pull requests of {parent} could not be read");
+                known.unread_parent.get_or_insert((what, e));
+            }
+        }
+    }
+    known
 }
 
 /// The open pull requests outside `slug` that come from its `branch`, which Gitea closes when
@@ -568,35 +623,18 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
             }
         }
     }
-    let query = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state(crate::args::StateFilter::Open.as_query());
     for place in places {
-        let listed = api.repo().list_pull_requests(&place.owner, &place.name, &query);
-        let open: Vec<PullRequest> = match listed.try_collect().await {
-            Ok(open) => open,
-            // Pull requests switched off there, or the repository out of sight: none.
-            Err(e) if gone(&e) => Vec::new(),
-            Err(e) if parents.iter().any(|p| p.same_repo(&place)) => {
+        let parent = parents.iter().any(|p| p.same_repo(&place));
+        match from_branch(api, slug, branch, &place).await {
+            Ok(found) => out.from.extend(found),
+            Err(e) if parent => {
                 let what = format!("the open pull requests of {place} could not be read");
                 out.unread_parent.get_or_insert((what, e));
-                continue;
             }
-            Err(e) => {
-                unread.push(format!("the open pull requests of {place} ({e})"));
-                continue;
-            }
-        };
-        out.from.extend(
-            open.iter()
-                .filter(|pr| {
-                    pr.head.as_ref().is_some_and(|h| {
-                        h.r#ref == branch
-                            && h.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
-                    })
-                })
-                .map(|pr| (place.clone(), pr.number)),
-        );
+            Err(e) => unread.push(format!("the open pull requests of {place} ({e})")),
+        }
     }
+    out.parents = parents;
     out.note = (!unread.is_empty()).then(|| {
         format!(
             "not looked into for an open pull request from branch {branch}, which deleting it \
