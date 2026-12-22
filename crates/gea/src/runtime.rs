@@ -1424,9 +1424,11 @@ pub fn upkeep_client_builder(
 /// ([`Instance`](gitea_core::http::Instance)). Read here, where every client starts, so no
 /// client can be built without them; one that does not load (said wherever it is loaded for its
 /// hosts) leaves none.
+///
+/// A unit test reads none: the `hosts.toml` there is the configuration of whoever runs the
+/// tests, seam or no seam.
 fn known_roots() -> Vec<String> {
-    #[cfg(test)]
-    if testing::active() {
+    if cfg!(test) {
         return Vec::new();
     }
     Hosts::load(SYS_ENV)
@@ -1747,6 +1749,14 @@ fn elsewhere_note(clone_host: &str, instance_host: &str, host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: a unit test with no seam installed reading the `hosts.toml` of whoever
+    /// runs the tests, to tell the clients it builds which instances are saved below theirs.
+    #[test]
+    fn no_unit_test_reads_the_saved_hosts_of_whoever_runs_it() {
+        assert!(!testing::active());
+        assert!(known_roots().is_empty());
+    }
+
     /// Bug this prevents: a unit test of `repo create --source . --push` pushing the checkout
     /// the tests are run from to its real remote, because only [`Runtime::git`] was the seam's:
     /// `git_in` and `git_here` ran the real git. Every git a command reaches is the seam's.
