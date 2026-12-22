@@ -989,8 +989,8 @@ mod tests {
 
     /// Bug this prevents: a link whose address is not ASCII (`/über`) losing its hyperlink on a
     /// terminal, because the output filter took the non-ASCII target for something gea did not
-    /// draw and escaped the sequence. gea's own links are percent-encoded to ASCII, and the
-    /// filter accepts any printable target.
+    /// draw and escaped the sequence. gea's own links are percent-encoded to ASCII, which the
+    /// filter accepts; a target gea did not encode is not one gea drew.
     #[test]
     fn a_link_to_a_non_ascii_page_stays_a_link() {
         let here = crate::cmd::support::testing::here("o", "r");
@@ -1000,9 +1000,9 @@ mod tests {
         let shown = crate::output::table::inert(&page);
         assert!(shown.contains("\x1b]8;;https://git.example.org/%C3%BCber\x1b\\"), "{shown:?}");
         assert!(!shown.contains("^["), "{shown:?}");
-        // A target gea did not encode still passes, as long as it is printable.
+        // A target gea did not encode is not gea's, so it is shown rather than drawn.
         let raw = "\x1b]8;;https://h/über\x1b\\x\x1b]8;;\x1b\\";
-        assert_eq!(crate::output::table::inert(raw), raw);
+        assert!(crate::output::table::inert(raw).starts_with("^[]8;;"));
     }
 
     /// **Security.** Bug this prevents: a wiki page reaching the terminal (through the pager,

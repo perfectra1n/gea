@@ -513,21 +513,57 @@ pub fn inert(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// The length of the escape sequence `seq` starts with when it is one gea draws: an SGR
-/// (`ESC [`, digits, `;` and `:`, then `m`) or an OSC 8 hyperlink (`ESC ] 8 ;`, printable
-/// characters, then the `ESC \` terminator).
+/// The length of the escape sequence `seq` starts with when it is one gea draws: an SGR whose
+/// parameters are ones gea sets ([`gea_sgr`]), or an OSC 8 hyperlink to an http(s) target (or
+/// the empty one that closes a link), then the `ESC \` terminator.
 fn drawn_sequence(seq: &str) -> Option<usize> {
     if let Some(params) = seq.as_bytes().strip_prefix(b"\x1b[") {
-        let n =
-            params.iter().take_while(|b| b.is_ascii_digit() || matches!(b, b';' | b':')).count();
-        return (params.get(n) == Some(&b'm')).then_some(2 + n + 1);
+        let n = params.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
+        let params = std::str::from_utf8(&params[..n]).ok()?;
+        return (seq.as_bytes().get(2 + n) == Some(&b'm') && gea_sgr(params)).then_some(2 + n + 1);
     }
-    // Any printable target: gea's own are percent-encoded to ASCII, but a link is still one
-    // with a non-ASCII character in it. A control (an ESC that is not the terminator, a BEL)
-    // ends the match, and the sequence is escaped.
+    // An http(s) link, or the empty target that closes one: gea's own are percent-encoded to
+    // printable ASCII. A control (an ESC that is not the terminator, a BEL) ends the match, and
+    // the sequence is escaped.
     let body = seq.strip_prefix("\x1b]8;")?;
     let n: usize = body.chars().take_while(|c| !c.is_control()).map(char::len_utf8).sum();
-    body[n..].starts_with("\x1b\\").then_some(4 + n + 2)
+    let (_params, target) = body[..n].split_once(';')?;
+    let gea_target = target.is_empty()
+        || ((target.starts_with("https://") || target.starts_with("http://"))
+            && target.bytes().all(|b| b.is_ascii_graphic()));
+    (gea_target && body[n..].starts_with("\x1b\\")).then_some(4 + n + 2)
+}
+
+/// Whether `params` (an SGR's, between `ESC [` and `m`) sets only what gea draws: reset, bold,
+/// dim, italic, underline and their resets, the 16 foreground colours and the default, and a
+/// 256-colour or 24-bit foreground. Never conceal, blink, reverse or strike-through.
+fn gea_sgr(params: &str) -> bool {
+    if params.is_empty() {
+        return true;
+    }
+    let mut parts = params.split(';').map(str::parse::<u16>);
+    while let Some(p) = parts.next() {
+        match p {
+            Ok(0..=4 | 22..=24 | 39 | 30..=37 | 90..=97) => {}
+            Ok(38) => match parts.next() {
+                Some(Ok(5)) => {
+                    if !matches!(parts.next(), Some(Ok(0..=255))) {
+                        return false;
+                    }
+                }
+                Some(Ok(2)) => {
+                    for _ in 0..3 {
+                        if !matches!(parts.next(), Some(Ok(0..=255))) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -538,6 +574,46 @@ mod tests {
     fn bidi_controls_are_escaped_in_cells_and_blocks() {
         assert_eq!(super::defang_line("\u{202e}niam\u{2028}"), "\\u{202e}niam\\u{2028}");
         assert_eq!(super::defang_block("a\n\u{2066}b"), "a\n\\u{2066}b");
+    }
+
+    /// **Security.** Bug this prevents: the output filter letting any SGR through, so a conceal
+    /// (`8`) or a blink (`5`) a renderer forgot to defang hid or flashed text, and any OSC 8
+    /// target, so a link could point at `file:` or a `javascript:` URL. Only the styles gea
+    /// draws (reset, bold, dim, italic, underline, the 16 colours and 24-bit foreground) and
+    /// http(s) links pass; anything else is shown.
+    #[test]
+    fn inert_keeps_only_the_sequences_gea_draws() {
+        for kept in [
+            "\x1b[0m",
+            "\x1b[m",
+            "\x1b[1m",
+            "\x1b[2m",
+            "\x1b[3m",
+            "\x1b[4m",
+            "\x1b[22m",
+            "\x1b[39m",
+            "\x1b[31m",
+            "\x1b[92m",
+            "\x1b[1;32m",
+            "\x1b[38;2;1;2;3m",
+            "\x1b[38;5;9m",
+            "\x1b]8;;https://git.example.org/o/r\x1b\\",
+            "\x1b]8;;http://h/x\x1b\\",
+            "\x1b]8;;\x1b\\",
+        ] {
+            assert_eq!(inert(kept), kept, "{kept:?}");
+        }
+        for shown in [
+            "\x1b[8m",
+            "\x1b[5m",
+            "\x1b[1;8m",
+            "\x1b[7m",
+            "\x1b[38;2;1;2m",
+            "\x1b]8;;file:///etc/passwd\x1b\\",
+            "\x1b]8;;javascript:alert(1)\x1b\\",
+        ] {
+            assert!(!inert(shown).contains('\x1b'), "{shown:?} -> {:?}", inert(shown));
+        }
     }
 
     #[test]
