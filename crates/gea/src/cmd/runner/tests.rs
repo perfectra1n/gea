@@ -452,34 +452,88 @@ fn a_failed_request_keeps_the_old_credential() {
     assert_eq!(left, [std::ffi::OsString::from("token.txt")], "a temporary file was left behind");
 }
 
-/// **Security.** Bug this prevents: a credential written through a file someone else can read,
-/// or through a symlink to one. Whatever the destination was, a regular file or a link, it is
-/// replaced by a file only its owner can read, and a link's target is left untouched.
+fn mint_into(path: &std::path::Path, reply: Canned) -> gitea_core::Result<()> {
+    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
+    let fake = Arc::new(on(t::transport(), "POST", route, reply));
+    let arg = path.display().to_string();
+    t::run_captured(&["runner", "token", "--output", &arg], fake, t::checkout).0
+}
+
+fn minted() -> Canned {
+    Canned::json(200, r#"{"token":"s3cret"}"#)
+}
+
+/// **Security.** Bug this prevents: a credential written through a world-readable file. It
+/// is replaced by a file only its owner can read.
 #[cfg(unix)]
 #[test]
-fn a_credential_replaces_a_readable_file_or_a_link_rather_than_writing_through_it() {
+fn a_credential_replaces_a_readable_file() {
     use std::os::unix::fs::PermissionsExt;
-    let route = "/api/v1/repos/o/r/actions/runners/registration-token";
-    let fake =
-        Arc::new(on(t::transport(), "POST", route, Canned::json(200, r#"{"token":"s3cret"}"#)));
     let dir = tempfile::tempdir().unwrap();
-    let shared = dir.path().join("shared.txt");
-    std::fs::write(&shared, "everyone reads this\n").unwrap();
-    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o666)).unwrap();
-    let link = dir.path().join("link.txt");
-    std::os::unix::fs::symlink(&shared, &link).unwrap();
     let readable = dir.path().join("readable.txt");
     std::fs::write(&readable, "old\n").unwrap();
     std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o666)).unwrap();
-    for dest in [&link, &readable] {
-        let arg = dest.display().to_string();
-        let (result, _) =
-            t::run_captured(&["runner", "token", "--output", &arg], Arc::clone(&fake), t::checkout);
-        result.unwrap();
-        let meta = std::fs::symlink_metadata(dest).unwrap();
-        assert!(meta.is_file(), "{} is a regular file now", dest.display());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{}", dest.display());
-        assert_eq!(std::fs::read_to_string(dest).unwrap(), "s3cret\n");
+    mint_into(&readable, minted()).unwrap();
+    let meta = std::fs::symlink_metadata(&readable).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&readable).unwrap(), "s3cret\n");
+}
+
+/// Bug this prevents: `--output ~/.token`, a symlink into a dotfiles repository, replaced by a
+/// regular file, so the dotfiles copy kept the old token and the link was gone. The link is
+/// followed: its target gets the new token, as a private file, and the link stays a link.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_destination_keeps_its_link_and_its_target_gets_the_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let dotfiles = home.path().join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
+    let target = dotfiles.join("token");
+    std::fs::write(&target, "the old token\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = home.path().join(".token");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    mint_into(&link, minted()).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "s3cret\n");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let left: Vec<_> =
+        std::fs::read_dir(&dotfiles).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("token")], "a temporary file was left behind");
+}
+
+/// Bug this prevents: `--output` naming a file the user owns in a directory they cannot write
+/// (a read-only config directory) failing, because the private temporary file could not be
+/// made beside it. The file is narrowed to 0600 and written in place, emptied only when the
+/// credential is written, so a refused request still leaves the old one.
+#[cfg(unix)]
+#[test]
+fn a_file_in_a_directory_you_cannot_write_is_narrowed_and_written_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let file = locked.join("token");
+    std::fs::write(&file, "the old token\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let restore = || std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    if std::fs::write(locked.join("probe"), "").is_ok() {
+        restore().unwrap();
+        return; // running as root: no directory is unwritable
     }
-    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "everyone reads this\n");
+    let refused = mint_into(&file, Canned::json(409, r#"{"message":"conflict"}"#));
+    let kept = std::fs::read_to_string(&file).unwrap();
+    let written = mint_into(&file, minted());
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    let now = std::fs::read_to_string(&file).unwrap();
+    restore().unwrap();
+    assert!(refused.is_err());
+    assert_eq!(kept, "the old token\n", "a refused request emptied the file");
+    written.unwrap();
+    assert_eq!(now, "s3cret\n");
+    assert_eq!(mode, 0o600);
 }

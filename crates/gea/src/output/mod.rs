@@ -343,7 +343,9 @@ pub enum Secrecy {
     Plain,
     /// A token, a session or another credential: written to a new file only its owner can read
     /// (mode 0600 on Unix) and renamed over the destination once written, so an existing file is
-    /// replaced, never written through, and survives a command that fails first.
+    /// replaced, never written through, and survives a command that fails first. A symlink is
+    /// followed to its target; see `secret_dest` for a pipe, a terminal, and a directory that
+    /// cannot be written.
     Secret,
 }
 
@@ -470,30 +472,111 @@ fn create_file(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Where a [`Secrecy::Secret`] goes.
+/// Where a [`Secrecy::Secret`] goes. A symlink is followed and the rules apply to what it
+/// names, so the link itself is never replaced (`~/.token` into a dotfiles repository stays a
+/// link, and its target gets the credential):
 ///
-/// A path that names a regular file, a symlink, or nothing yet gets a [`SecretFile`]: the
-/// credential is written to a fresh temporary file only its owner can read, in the same
-/// directory, and renamed over `path` once it is written. So nothing anyone else can read ever
-/// holds it (a foreign-owned or world-readable file is replaced, not written through, and a
-/// symlink is replaced rather than followed), and a command that fails before it writes leaves
-/// the old file exactly as it was.
-///
-/// Anything else (`/dev/null`, a terminal, a named pipe, `/dev/fd/N`) is written to directly,
-/// as any `--output` is: it holds no file to replace.
+/// - not a regular file (`/dev/null`, a terminal, a pipe, `/dev/fd/N`, `/dev/stdout`): written
+///   to directly, as any `--output` is;
+/// - a regular file, or none yet, in a directory this user can write: a [`SecretFile`], written
+///   to a private temporary file beside it and renamed over it once written, so nothing anyone
+///   else can read ever holds the credential and a failure first leaves the old file as it was;
+/// - a regular file in a directory this user cannot write: narrowed to 0600 when this user owns
+///   it and written in place ([`InPlace`], emptied only by the first real write), and refused
+///   when someone else does, since it can neither be replaced nor made private.
 fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
-    let replaceable = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+    let out: Box<dyn Write> = match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            Box::new(std::fs::OpenOptions::new().write(true).open(path)?)
+        }
+        Ok(_) => {
+            let target = std::fs::canonicalize(path)?;
+            match SecretFile::create(&target) {
+                Ok(file) => Box::new(file),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    Box::new(InPlace::open(&target)?)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Box::new(SecretFile::create(&link_target(path)?)?)
+        }
         Err(e) => return Err(e),
-    };
-    let out: Box<dyn Write> = if replaceable {
-        Box::new(SecretFile::create(path)?)
-    } else {
-        Box::new(std::fs::OpenOptions::new().write(true).open(path)?)
     };
     crate::session::note_opened(path);
     Ok(out)
+}
+
+/// What `path` names once its symlinks are followed, for a path whose final target does not
+/// exist yet (a dangling link is followed to the file it will create). A path that is not a
+/// link is itself.
+fn link_target(path: &Path) -> io::Result<PathBuf> {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&at) {
+            Ok(next) => {
+                at = match at.parent() {
+                    Some(dir) if next.is_relative() => dir.join(next),
+                    _ => next,
+                };
+            }
+            Err(_) => return Ok(at),
+        }
+    }
+    Err(io::Error::other(format!("{}: too many levels of symbolic links", path.display())))
+}
+
+/// A credential written into a file this user owns in a directory they cannot write: the file
+/// is narrowed to 0600 when opened (before anything is asked of the server) and emptied only by
+/// the first write, so a command that fails before it prints leaves the old content.
+struct InPlace {
+    file: std::fs::File,
+    emptied: bool,
+}
+
+impl InPlace {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        if let Err(e) = narrow(&file) {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "refusing to write a credential to {}: it belongs to someone else, and its \
+                     directory cannot be written to put a private file in its place ({e}). \
+                     Choose a file of your own.",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(Self { file, emptied: false })
+    }
+}
+
+/// Make `file` readable by its owner alone; only its owner may.
+#[cfg(unix)]
+fn narrow(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn narrow(_file: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+impl Write for InPlace {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.emptied {
+            self.file.set_len(0)?;
+            self.emptied = true;
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// A credential on its way to `dest`: written to `temp`, a private file beside it, and renamed
@@ -1249,6 +1332,31 @@ mod tests {
         assert!(mentions("&who", "who") && mentions("who.as_str()", "who"));
         assert!(!mentions("who.len", "who") && !mentions("x.who", "who"));
         assert!(!mentions("whom", "who"));
+    }
+
+    /// Bug this prevents: `gea auth token --output /dev/stdout` (or `/dev/fd/N`, which is what
+    /// bash's `>(cmd)` passes) replaced or refused because the path is a symlink. It is followed
+    /// to what it names, and a pipe or a terminal there is written to directly.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_follows_dev_fd_to_a_pipe() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", writer.as_raw_fd()));
+        let mut out = open_dest_as(&Dest::File(path), Secrecy::Secret).expect("/dev/fd/N opens");
+        out.write_all(b"s3cret\n").unwrap();
+        out.flush().unwrap();
+        drop(out);
+        drop(writer);
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "s3cret\n");
+        // `/dev/stdout` is a symlink to what this process's stdout is, never a file to replace.
+        let stdout = PathBuf::from("/dev/stdout");
+        if std::fs::metadata(&stdout).is_ok_and(|m| !m.is_file()) {
+            assert!(open_dest_as(&Dest::File(stdout), Secrecy::Secret).is_ok());
+        }
     }
 
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write
