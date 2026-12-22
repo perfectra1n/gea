@@ -1932,11 +1932,6 @@ mod tests {
         assert!(e.to_string().contains("for the same instance"), "{e}");
     }
 
-    /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into
-    /// under `--cwd`, and the context then running in the shell's directory instead.
-    /// Bug this prevents: a relative `--cwd` (`--cwd ../other`) joined onto a path twice, so
-    /// `git_in("proj")` ran in `../other/../other/proj`. `--cwd` is made absolute when parsed, and
-    /// a checkout path is resolved once, into a type nothing resolves again.
     /// Bug this prevents: API completions waiting on git with no time limit, because only the
     /// git contexts the sources build themselves had one; the runtime an API lookup builds
     /// resolves the repository through git of its own. While completing, every git is limited.
@@ -1950,6 +1945,11 @@ mod tests {
         assert_eq!(checkout_git(None).time_limit(), None);
     }
 
+    /// Bug this prevents: a command handing `git_in` the relative directory git just cloned into
+    /// under `--cwd`, and the context then running in the shell's directory instead.
+    /// Bug this prevents: a relative `--cwd` (`--cwd ../other`) joined onto a path twice, so
+    /// `git_in("proj")` ran in `../other/../other/proj`. `--cwd` is made absolute when parsed, and
+    /// a checkout path is resolved once, into a type nothing resolves again.
     #[test]
     fn a_relative_cwd_is_resolved_once() {
         let globals = GlobalOpts { cwd: ".".parse().ok(), ..GlobalOpts::default() };
