@@ -1126,9 +1126,9 @@ pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args
     }
     if gitea_core::types::written_as_url(gitea_core::types::unwrapped(raw))
         || readings.contains(&UrlReading::Userinfo { git_login: false })
-        || (looks_like_file(raw)
+        || (looks_like_file(gitea_core::types::unwrapped(raw))
             && (gitea_core::types::written_as_address(raw)
-                || gitea_core::types::carries_credentials(raw)))
+                || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(raw))))
     {
         return Err(address_refused(raw));
     }
@@ -1688,6 +1688,8 @@ mod tests {
             // Wrapped in punctuation, a URL all the same; and a URL with a password anywhere.
             "<https://forge.test/o/r/ci.yml>",
             "Mirror to https://ada:s3cret@forge.test/acme/x",
+            // A file wrapped in punctuation is read without it.
+            "(ada:s3cret@forge.test/o/r/ci.yml)",
             // Any userinfo but `git`'s, a token or a user name alike: no shape tells them apart.
             "Mirror to https://ghp_s3cretTokenValue0123@github.com/acme/x",
             "Mirror to https://0123456789abcdef0123s3cret0123456789abcd@forge.test/acme/x",
