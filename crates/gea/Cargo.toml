@@ -57,6 +57,10 @@ jaq-std.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The effective uid, which a credential's `--output` file must be owned by, read without
+# `unsafe`. Already linked on every Unix through tempfile, so this names an existing dependency
+# (with its `process` feature) rather than adding one.
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
 # Paused time, so a watch loop's tests run through hours of intervals without sleeping.

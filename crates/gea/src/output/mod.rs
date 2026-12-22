@@ -506,7 +506,7 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
             if !meta.is_file() {
                 return Ok(Box::new(file));
             }
-            match verdict(owner(&meta), effective_uid()?, || narrow(&file)) {
+            match verdict(owner(&meta), effective_uid(), || narrow(&file)) {
                 Verdict::Write => {}
                 Verdict::WriteAndWarn(e) => {
                     let _ = writeln!(
@@ -576,11 +576,10 @@ fn owner(meta: &std::fs::Metadata) -> u32 {
     meta.uid()
 }
 
-/// The effective uid, without `unsafe`: the owner of an anonymous file this process makes,
-/// which is unlinked from the start and so leaves nothing behind.
+/// The process's effective uid: the one its files are owned by.
 #[cfg(unix)]
-fn effective_uid() -> io::Result<u32> {
-    Ok(owner(&tempfile::tempfile()?.metadata()?))
+fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 /// Elsewhere there is no uid to compare, so every file counts as the user's.
@@ -590,8 +589,8 @@ fn owner(_meta: &std::fs::Metadata) -> u32 {
 }
 
 #[cfg(not(unix))]
-fn effective_uid() -> io::Result<u32> {
-    Ok(0)
+fn effective_uid() -> u32 {
+    0
 }
 
 /// Whether `path` names a descriptor this process inherited from the shell.
@@ -993,7 +992,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mine = dir.path().join("mine");
         std::fs::write(&mine, "").unwrap();
-        assert_eq!(effective_uid().unwrap(), std::fs::metadata(&mine).unwrap().uid());
+        assert_eq!(effective_uid(), std::fs::metadata(&mine).unwrap().uid());
     }
 
     /// Bug this prevents: a refused or failed `--output` leaving behind an empty file this run
