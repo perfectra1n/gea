@@ -1592,12 +1592,23 @@ fn without_userinfo(url: &str) -> Option<std::result::Result<String, ()>> {
         // An `@` past the authority is a path's own unless what stands before the first one
         // reads as a userinfo cut short at a `/` in its password (`me:s3cr/et@h`).
         None => {
-            let before = rest.split_once('@')?.0;
-            // `user:pa` of `user:pa/ss@host`: a `:` before the first `/`, followed by no port.
+            let (before, after_at) = rest.split_once('@')?;
             let first = before.split('/').next().unwrap_or(before);
-            let (_, after) = first.split_once(':')?;
-            let port = !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit());
-            (!port).then_some(Err(()))
+            // A bracketed IPv6 literal's colons are its own: only one after the `]` is a port's.
+            let colon_part = match first.strip_prefix('[') {
+                Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest),
+                None => first,
+            };
+            let (_, after) = colon_part.split_once(':')?;
+            let digits = !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit());
+            // `user:pa` of `user:pa/ss@host`: a `:` before the first `/` followed by no port. A
+            // password of digits reads as a port, and is told from one by what follows the `@`:
+            // a host (`me:1234/abc@h.example`), where a path's `@` is followed by more path.
+            let host_after = after_at.split(['/', '?', '#']).next().unwrap_or_default();
+            let names_a_host = host_after.contains('.')
+                || host_after.starts_with('[')
+                || host_after.eq_ignore_ascii_case("localhost");
+            (!digits || names_a_host).then_some(Err(()))
         }
     }
 }
@@ -2525,7 +2536,9 @@ mod tests {
         }
         // An `@` in a path is no userinfo, behind a port too: the address is left alone, and
         // nothing said.
-        for url in ["https://h.example/gitea@2", "https://h.example:3000/gitea@2"] {
+        for url in
+            ["https://h.example/gitea@2", "https://h.example:3000/gitea@2", "http://[::1]:3000/x@y"]
+        {
             let toml = format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n");
             std::fs::write(&path, toml).unwrap();
             let hosts = Hosts::load_at(&path).unwrap();
@@ -2533,7 +2546,16 @@ mod tests {
             let said = format!("{:?}", hosts.warnings());
             assert!(!said.contains("cannot read around"), "{url}: {said}");
         }
-        // One whose `@` cannot be read around is left as it is, never masked, and said.
+        // One whose `@` cannot be read around is left as it is, never masked, and said: a
+        // password of digits, which reads as a port, among them.
+        for url in ["https://me:1234/abc@h.example", "https://me:99/x@[::1]/gitea"] {
+            let toml = format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n");
+            std::fs::write(&path, toml).unwrap();
+            let hosts = Hosts::load_at(&path).unwrap();
+            let said = format!("{:?}", hosts.warnings());
+            assert!(said.contains("cannot read around"), "{url}: {said}");
+            assert!(!said.contains("1234/abc") && !said.contains("99/x"), "{url}: {said}");
+        }
         let url = "https://me:s3cr/et@h.example";
         std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
             .unwrap();
