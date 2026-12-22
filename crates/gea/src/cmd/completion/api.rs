@@ -109,26 +109,57 @@ impl State {
 /// arrived by [`DEADLINE`]. Each request's answer is sent back as it comes, so one slow request
 /// loses only its own candidates.
 pub fn fetch(ctx: &Context, source: Source, id: &str, current: &str) -> Vec<Item> {
+    let deadline = Instant::now() + DEADLINE;
+    match ask_in_the_background(ctx, source, id, current) {
+        Some(answers) => gather(&answers, deadline),
+        None => Vec::new(),
+    }
+}
+
+/// Start the worker that asks for `source`'s values, and hand back where its answers arrive, one
+/// message per request as each answers; `None` when no thread could be started.
+fn ask_in_the_background(
+    ctx: &Context,
+    source: Source,
+    id: &str,
+    current: &str,
+) -> Option<mpsc::Receiver<Vec<Item>>> {
     let globals = ctx.globals.clone();
     let typed = current.to_owned();
     let scope = Scope::of(ctx, id);
     let (tx, rx) = mpsc::channel::<Vec<Item>>();
     #[cfg(test)]
     let seam = crate::runtime::testing::snapshot();
-    let started = Instant::now();
-    let worker = std::thread::Builder::new().name("gea-complete".into()).spawn(move || {
-        #[cfg(test)]
-        seam.restore();
-        // The session is the worker's own (it is per thread): `--cwd`, then only looking.
-        crate::session::begin(&globals);
-        ask(&globals, source, &typed, &scope, &tx);
-    });
-    if worker.is_err() {
-        return Vec::new();
-    }
+    std::thread::Builder::new()
+        .name("gea-complete".into())
+        .spawn(move || {
+            #[cfg(test)]
+            seam.restore();
+            // The session is the worker's own (it is per thread): `--cwd`, then only looking.
+            crate::session::begin(&globals);
+            ask(&globals, source, &typed, &scope, &tx);
+        })
+        .ok()
+        .map(|_| rx)
+}
+
+/// Every answer that has arrived by `deadline`, or by the time every request has answered if
+/// that is sooner. What is still on its way at the deadline is left behind.
+fn gather(answers: &mpsc::Receiver<Vec<Item>>, deadline: Instant) -> Vec<Item> {
     let mut items = Vec::new();
-    while let Some(left) = DEADLINE.checked_sub(started.elapsed()) {
-        match rx.recv_timeout(left) {
+    loop {
+        // What has already arrived is taken whatever the time, so a slow machine reaching this
+        // late loses nothing that answered.
+        match answers.try_recv() {
+            Ok(more) => {
+                items.extend(more);
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+        match answers.recv_timeout(left) {
             Ok(more) => items.extend(more),
             // Every request answered, or the deadline passed.
             Err(_) => break,
@@ -565,4 +596,93 @@ fn typed(key: &'static str, current: &str) -> Vec<(&'static str, String)> {
 
 fn repos(v: &Value) -> Vec<Item> {
     list(v, |i| Some(Item::new(text(i, "full_name"), text(i, "description"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use futures::FutureExt as _;
+    use futures::future::BoxFuture;
+    use gitea_core::http::transport::{Canned, FakeTransport, HttpRequest, Response, Transport};
+
+    use super::super::Shell;
+    use super::*;
+    use crate::cmd::support::testing as t;
+    use crate::runtime::testing as seam;
+
+    /// `branches` answers at once; `tags` only when the test says so.
+    struct HeldTags {
+        fake: FakeTransport,
+        release: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl Transport for HeldTags {
+        fn execute(&self, req: HttpRequest) -> BoxFuture<'_, gitea_core::Result<Response>> {
+            let held = req.url.contains("/tags").then(|| self.release.lock().unwrap().take());
+            async move {
+                if let Some(Some(release)) = held {
+                    let _ = release.await;
+                }
+                self.fake.execute(req).await
+            }
+            .boxed()
+        }
+    }
+
+    fn names(items: &[Item]) -> Vec<String> {
+        items.iter().map(|i| i.value.clone()).collect()
+    }
+
+    /// One slow request costs only its own candidates. Each request's answer comes back on its
+    /// own, as it arrives: the branches are there while the tags are still held, and the tags
+    /// follow when they answer. No clock is involved, so a loaded machine cannot change it.
+    #[test]
+    fn each_request_answers_on_its_own_as_it_arrives() {
+        let fake = t::on(
+            t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/branches",
+                Canned::json(200, r#"[{"name":"fast-branch"}]"#),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/tags",
+            Canned::json(200, r#"[{"name":"slow-tag"}]"#),
+        );
+        let (release, held) = futures::channel::oneshot::channel();
+        let transport = Arc::new(HeldTags { fake, release: Mutex::new(Some(held)) });
+        seam::install(seam::Seam { transport, git: t::checkout });
+        let line: Vec<std::ffi::OsString> =
+            ["gea", "commit", "view", ""].into_iter().map(Into::into).collect();
+        let ctx = Context::read(Shell::Fish, line, 3, &crate::cli::command());
+        let answers = ask_in_the_background(&ctx, Source::Revision, "rev", "").unwrap();
+        seam::clear();
+        // A deadline that only guards against a hang; the order is what is asserted.
+        let wait = Duration::from_secs(60);
+        let first = answers.recv_timeout(wait).expect("the branches, before the tags answer");
+        assert_eq!(names(&first), ["fast-branch"]);
+        release.send(()).unwrap();
+        let second = answers.recv_timeout(wait).expect("the tags, once they answer");
+        assert_eq!(names(&second), ["slow-tag"]);
+    }
+
+    /// What arrived before the deadline is kept and what had not is left behind, even when the
+    /// gathering starts after the deadline has passed (a loaded machine): the answers already
+    /// there are not dropped for being read late.
+    #[test]
+    fn the_deadline_keeps_what_arrived_and_leaves_what_did_not() {
+        let item = |v: &str| Item::new(v, "");
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![item("fast-branch")]).unwrap();
+        // `tx` stays alive: a request still on its way.
+        let passed =
+            Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+        assert_eq!(names(&gather(&rx, passed)), ["fast-branch"]);
+        tx.send(vec![item("slow-tag")]).unwrap();
+        drop(tx);
+        // Every request answered: gathering ends without waiting for the deadline.
+        let far = Instant::now() + Duration::from_secs(3_600);
+        assert_eq!(names(&gather(&rx, far)), ["slow-tag"]);
+    }
 }
