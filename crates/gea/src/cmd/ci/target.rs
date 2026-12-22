@@ -103,10 +103,15 @@ impl FromStr for Target {
         // A number (bare, `#N` or `-N`) or an address is a pull request's, as `gea pr` reads
         // them: a number that is none, or an address naming no pull request, is refused there.
         // A pull request's path without its host (`/o/r/pulls/42`) too, as `gea pr` takes it.
-        if written_as_number(s)
-            || gitea_core::types::written_as_url(s)
-            || PrSelector::parse_url(s).is_some()
-        {
+        // A URL that is no pull request's (a commit's, a run's) is none of the forms gea ci takes.
+        if gitea_core::types::written_as_url(s) && PrSelector::parse_url(s).is_none() {
+            return Err(Refusal::new(format!(
+                "{} is not a target gea ci takes: pass a pull request (its number or URL), a \
+                 branch, or a commit SHA",
+                gitea_core::types::masked(s)
+            )));
+        }
+        if written_as_number(s) || PrSelector::parse_url(s).is_some() {
             return s.parse::<PrSelector>().map(Target::Pr);
         }
         if AbbrevSha::looks_like(s)
@@ -254,9 +259,10 @@ async fn resolve_branch(
         return from_pr(slug.clone(), &pr, selector);
     }
     let sha = resolve::branch_tip(api, slug, branch).await?;
-    // Looked up as typed; shown masked, as a name may hold what looks like an address.
-    let shown = gitea_core::types::masked(branch);
-    let selector = selector.map(|s| gitea_core::types::masked(&s));
+    // Looked up as typed; shown as typed too, so a hint pastes back, but masked when it surely
+    // holds a password.
+    let shown = gitea_core::types::echoed(branch);
+    let selector = selector.map(|s| gitea_core::types::echoed(&s));
     Ok(Found { slug: slug.clone(), label: format!("branch {shown}"), sha, selector })
 }
 
@@ -451,8 +457,6 @@ mod tests {
     async fn a_branch_is_looked_up_as_typed_and_shown_masked() {
         use crate::cmd::support::testing;
         use gitea_core::http::transport::Canned;
-        let branch = "ada:s3cret@gitea/o/r";
-        assert_eq!(branch.parse::<Target>().ok(), Some(Target::Branch(branch.into())));
         let fake = testing::on(
             testing::transport(),
             "GET",
@@ -463,11 +467,31 @@ mod tests {
         let fake = std::sync::Arc::new(fake);
         let api = testing::api(std::sync::Arc::clone(&fake));
         let slug = RepoSlug::new("o", "r");
+        let shown = |e: &gitea_core::Error| {
+            gitea_core::error::render::render(e, gitea_core::error::render::Color::Never)
+        };
+        // What surely holds a password is shown masked; the lookup used it as typed.
+        let branch = "ada:s3cret@forge.test/o/r";
         let e = resolve_branch(&api, &slug, branch, Some(branch.to_owned())).await.unwrap_err();
-        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
-        assert!(!shown.contains("s3cret"), "{shown}");
-        // The lookup itself used the name as typed.
+        assert!(!shown(&e).contains("s3cret"), "{}", shown(&e));
         assert!(fake.calls().iter().any(|c| c.path.contains("s3cret")), "{:?}", fake.calls());
+        // A branch display masking would hide, but that cannot be told from a name, is shown
+        // as typed, so a hint built from it can be pasted back.
+        let branch = "alice:deps@v2/bump";
+        let e = resolve_branch(&api, &slug, branch, Some(branch.to_owned())).await.unwrap_err();
+        assert!(shown(&e).contains(branch), "{}", shown(&e));
+    }
+
+    /// Bug this prevents: an address with a second `@` further on
+    /// (`ada:s3cret@forge.test/o/r/@x`) read past its credentials, as only the last `@` was
+    /// looked at, and sent as a branch.
+    #[test]
+    fn a_password_before_a_later_at_is_still_refused() {
+        let e = "ada:s3cret@forge.test/o/r/@x".parse::<Target>().unwrap_err().to_string();
+        assert!(!e.contains("s3cret"), "{e}");
+        // A URL that names no pull request is refused in gea ci's own words.
+        let e = "https://forge.test/o/r/commit/abc123".parse::<Target>().unwrap_err().to_string();
+        assert!(e.contains("a commit SHA") && e.contains("a branch"), "{e}");
     }
     use crate::args::Verdict;
     use crate::cmd::support::testing::{self, on, on_fn, paged};

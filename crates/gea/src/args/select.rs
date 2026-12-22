@@ -13,8 +13,8 @@ use gitea_core::types::ids::IssueIndex;
 /// a pull request is the server's question. Parsing refuses two things: a value written as a
 /// number that is none (`0`, `-3`, too large), and an address that names no pull request or
 /// surely carries credentials (an issue's URL, `USER:PASS@HOST/…`). The text echoed back (a
-/// hint, a "these disagree" refusal) is the value as typed through the broad display masking
-/// ([`gitea_core::types::masked`]); a branch is looked up as typed.
+/// hint, a "these disagree" refusal) is the value as typed, a URL's credentials masked
+/// ([`gitea_core::types::echoed`]), so it can be pasted back; a branch is looked up as typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrSelector {
     typed: String,
@@ -61,7 +61,7 @@ impl FromStr for PrSelector {
     /// names no pull request (an issue's URL, a repository's, `USER:PASS@HOST/…`), named masked.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Only the echo is masked; a branch is looked up as typed.
-        let typed = gitea_core::types::masked(s);
+        let typed = gitea_core::types::echoed(s);
         let named = if let Some(url) = Self::parse_url(s) {
             PrRef::Url(url)
         } else if gitea_core::types::written_as_url(s) || gitea_core::types::carries_credentials(s)
@@ -128,8 +128,13 @@ mod tests {
     /// no scheme, which a branch name may well be.
     #[test]
     fn a_selector_is_echoed_masked() {
-        let sel = "ada:s3cret@gitea/o/r".parse::<PrSelector>().unwrap();
+        // A branch is echoed as typed, so a hint built from it pastes back; a URL's password
+        // is masked.
+        let sel = "alice:deps@v2/bump".parse::<PrSelector>().unwrap();
+        assert_eq!(sel.as_str(), "alice:deps@v2/bump");
+        let sel = "https://ada:s3cret@forge.test/o/r/pulls/3".parse::<PrSelector>().unwrap();
         assert!(!sel.as_str().contains("s3cret"), "{}", sel.as_str());
+        assert!("ada:s3cret@forge.test/o/r/@x".parse::<PrSelector>().is_err());
         // An address that names no pull request is no branch: refused, and named masked.
         for raw in [
             "https://ada:s3cret@forge.test/o/r/issues/5",

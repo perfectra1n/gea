@@ -362,8 +362,8 @@ fn tracks_the_head(clone: Clone<'_>, local: &LocalBranch, pr: &PullRequest) -> b
 /// the hint. The hint claims only what was checked: when the scan stopped at [`BRANCH_SCAN`]
 /// pull requests, an older one may still have the branch as its head.
 fn no_pull_request_for(slug: &RepoSlug, branch: &str, capped: bool) -> Error {
-    // Shown masked: a branch's name may hold what looks like an address.
-    let branch = gitea_core::types::masked(branch);
+    // Shown as typed, but masked when it surely holds a password.
+    let branch = gitea_core::types::echoed(branch);
     let hint = if capped {
         format!(
             "none of the {BRANCH_SCAN} most recent pull requests in {slug} has {branch} as its \
@@ -578,10 +578,15 @@ mod tests {
     fn a_missing_branchs_pull_request_is_named_masked() {
         let slug = gitea_core::types::RepoSlug::new("o", "r");
         for capped in [false, true] {
-            let e = super::no_pull_request_for(&slug, "ada:s3cret@gitea/o/r", capped);
+            let e = super::no_pull_request_for(&slug, "ada:s3cret@forge.test/o/r", capped);
             let shown =
                 gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
             assert!(!shown.contains("s3cret"), "{shown}");
+            // A name that cannot be told from a branch is shown as typed.
+            let e = super::no_pull_request_for(&slug, "alice:deps@v2/bump", capped);
+            let shown =
+                gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+            assert!(shown.contains("alice:deps@v2/bump"), "{shown}");
         }
     }
     use gitea_core::error::NotFound;
