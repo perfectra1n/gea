@@ -241,8 +241,13 @@ fn from_pr(slug: RepoSlug, pr: &PullRequest, selector: Option<String>) -> Result
         .map(|h| if h.label.is_empty() { h.r#ref.clone() } else { h.label.clone() })
         .filter(|b| !b.is_empty() && !b.starts_with("refs/"));
     let label = match branch {
-        // The server's text: defanged where it is built, since the label is printed as is.
-        Some(b) => format!("PR #{} ({})", pr.number, crate::output::table::defang_line(&b)),
+        // The server's text: defanged where it is built, since the label is printed as is, and
+        // masked where it reads as a password before a host (`alice:deps@scope/pkg/v2`).
+        Some(b) => format!(
+            "PR #{} ({})",
+            pr.number,
+            crate::output::table::defang_line(&gitea_core::types::echoed(&b))
+        ),
         None => format!("PR #{}", pr.number),
     };
     Ok(Found { slug, sha, label, selector })
@@ -730,6 +735,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.selector.as_deref(), Some("2626"));
+        // Nor does the label name it: the server's head label is the same branch.
+        assert!(r.label.starts_with("PR #2626") && !r.label.contains("alice:deps@"), "{}", r.label);
 
         let fake = Arc::new(on(
             on_fn(with_settings(testing::transport()), "GET", "/api/v1/repos/o/r/pulls", |c| {
