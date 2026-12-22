@@ -135,12 +135,19 @@ fn ask_in_the_background(
         .spawn(move || {
             #[cfg(test)]
             seam.restore();
-            // The session is the worker's own (it is per thread): `--cwd`, then only looking.
-            crate::session::begin(&globals);
+            begin_worker(&globals);
             ask(&globals, source, &typed, &scope, &tx);
         })
         .ok()
         .map(|_| rx)
+}
+
+/// The worker's session, which is its own (sessions are per thread): `--cwd`, then only
+/// looking, and answering a TAB, so every git it runs has completion's time limit.
+fn begin_worker(globals: &crate::global::GlobalOpts) {
+    crate::session::begin(globals);
+    crate::session::begin_inspect();
+    crate::session::begin_completion();
 }
 
 /// Every answer that has arrived by `deadline`, or by the time every request has answered if
@@ -609,6 +616,22 @@ mod tests {
     use super::super::Shell;
     use super::*;
     use crate::cmd::support::testing as t;
+
+    /// Bug this prevents: the worker thread that asks the instance building its runtime, and
+    /// the git that runtime resolves the repository with, in a session that was neither
+    /// completing nor only looking (sessions are per thread), so that git had no time limit and
+    /// could hold up the TAB.
+    #[test]
+    fn the_workers_session_completes_and_only_looks() {
+        let globals = crate::global::GlobalOpts::default();
+        let (completing, inspecting) = std::thread::spawn(move || {
+            begin_worker(&globals);
+            (crate::session::completing(), crate::session::inspecting())
+        })
+        .join()
+        .unwrap();
+        assert!(completing && inspecting, "completing {completing}, inspecting {inspecting}");
+    }
     use crate::runtime::testing as seam;
 
     /// `branches` answers at once; `tags` only when the test says so.
