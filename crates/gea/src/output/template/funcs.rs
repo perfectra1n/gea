@@ -25,10 +25,31 @@ pub const FUNCTIONS: &[&str] = &[
     "truncate",
 ];
 
-/// `text`, which a styling function made from defanged text, recorded as drawn for `tablerow`.
-fn drawn(ctx: &mut Ctx, text: String) -> Value {
-    ctx.drawn.insert(text.clone());
-    Value::String(text)
+/// `text`, which a styling function made from defanged text, as a drawn value.
+fn drawn(_ctx: &mut Ctx, text: String) -> Value {
+    super::eval::drawn_value(text)
+}
+
+/// `args` for an operation whose result is drawn when any of them is: drawn ones as their
+/// text, and the rest (the server's) defanged, so the result holds no raw server text.
+fn mixed(args: &[Value]) -> (bool, Vec<Value>) {
+    let any = args.iter().any(|a| super::eval::as_drawn(a).is_some());
+    if !any {
+        return (false, args.to_vec());
+    }
+    let shown = args
+        .iter()
+        .map(|a| match super::eval::as_drawn(a) {
+            Some(text) => Value::String(text.to_owned()),
+            None => Value::String(defang_line(&to_text(a))),
+        })
+        .collect();
+    (true, shown)
+}
+
+/// `text` as drawn when `is_drawn`, plain otherwise.
+fn maybe_drawn(is_drawn: bool, text: String) -> Value {
+    if is_drawn { super::eval::drawn_value(text) } else { Value::String(text) }
 }
 
 pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Value, Error> {
@@ -41,8 +62,10 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
             // every other value is text, the server's, and is defanged by the row.
             let cells: Vec<Cell> = args
                 .iter()
-                .map(to_text)
-                .map(|t| if ctx.drawn.contains(&t) { Cell::drawn(t) } else { Cell::Text(t) })
+                .map(|v| match super::eval::as_drawn(v) {
+                    Some(text) => Cell::drawn(text),
+                    None => Cell::Text(to_text(v)),
+                })
                 .collect();
             ctx.table.row(cells);
             Ok(Value::String(String::new()))
@@ -63,7 +86,8 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "truncate" => {
             arity(name, args, 2..=2, line)?;
             let max = as_usize(&args[0], name, line)?;
-            Ok(Value::String(color::truncate_visible(&to_text(&args[1]), max)))
+            let is_drawn = super::eval::as_drawn(&args[1]).is_some();
+            Ok(maybe_drawn(is_drawn, color::truncate_visible(&to_text(&args[1]), max)))
         }
         "color" => {
             arity(name, args, 2..=2, line)?;
@@ -97,7 +121,8 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "join" => {
             arity(name, args, 2..=2, line)?;
             let sep = to_text(&args[0]);
-            Ok(Value::String(items(&args[1]).iter().map(to_text).collect::<Vec<_>>().join(&sep)))
+            let (is_drawn, parts) = mixed(&items(&args[1]));
+            Ok(maybe_drawn(is_drawn, parts.iter().map(to_text).collect::<Vec<_>>().join(&sep)))
         }
         "pluck" => {
             arity(name, args, 2..=2, line)?;
@@ -111,7 +136,8 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         }
         "printf" => {
             arity(name, args, 1.., line)?;
-            printf(&to_text(&args[0]), &args[1..], line).map(Value::String)
+            let (is_drawn, values) = mixed(&args[1..]);
+            printf(&to_text(&args[0]), &values, line).map(|text| maybe_drawn(is_drawn, text))
         }
         "hyperlink" => {
             arity(name, args, 1..=2, line)?;

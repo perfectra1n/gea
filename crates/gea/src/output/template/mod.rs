@@ -101,6 +101,30 @@ mod tests {
         assert!(out.contains('\x1b'), "{out:?}");
     }
 
+    /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
+    /// template truncated, formatted or joined it, because only the exact string a styling
+    /// function returned counted as drawn. Drawn-ness goes with the value through `truncate`,
+    /// `printf` and `join`, and the server text mixed into it is defanged.
+    #[test]
+    fn styling_survives_truncate_printf_and_join() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!([{"title": "t\u{1b}]0;x\u{7}", "state": "open"}]);
+        for src in [
+            "{{range .}}{{tablerow (truncate 3 (autocolor .state))}}{{end}}",
+            "{{range .}}{{tablerow (printf \"%s %s\" .title (autocolor .state))}}{{end}}",
+            "{{range .}}{{tablerow (join \", \" (pluck \"state\" $))}}{{end}}",
+        ] {
+            let out = Template::parse(src).unwrap().render(&data, &term).unwrap();
+            assert!(!out.contains("^[["), "{src}: gea's colour was escaped: {out:?}");
+            assert!(!out.contains("\x1b]0;x"), "{src}: the title reached the terminal: {out:?}");
+        }
+        let out = Template::parse("{{range .}}{{tablerow (truncate 3 (autocolor .state))}}{{end}}")
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("\x1b[32m"), "{out:?}");
+    }
+
     #[test]
     fn tablerow_without_tablerender_auto_flushes() {
         let src = "{{range .}}{{tablerow .number .state .title}}{{end}}";

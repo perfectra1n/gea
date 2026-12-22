@@ -32,20 +32,11 @@ pub struct Ctx<'a> {
     /// The `tablerow` buffer. Shared with [`Table`] so `tablerender` and the default human
     /// renderer lay out identically.
     pub table: Table,
-    /// What `color`, `autocolor` and `hyperlink` drew in this render, each from defanged text:
-    /// the only values `tablerow` keeps as drawn. Anything else is text, defanged by the row.
-    pub drawn: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
-        Self {
-            term,
-            root,
-            vars: Vec::new(),
-            table: Table::new(term),
-            drawn: std::collections::BTreeSet::new(),
-        }
+        Self { term, root, vars: Vec::new(), table: Table::new(term) }
     }
 
     /// Render the buffered rows and clear the buffer.
@@ -229,7 +220,43 @@ fn iterate(v: &Value) -> Vec<(Value, Value)> {
 /// `--json` projection an absent field *is* an explicit `null`. Composite values fall back to
 /// compact JSON rather than erroring, so `{{.head}}` shows you the object you forgot to reach
 /// into instead of failing.
+/// The key a drawn value is held under: a styling function's output (`color`, `autocolor`,
+/// `hyperlink`) is an object with this one key, so drawn-ness goes with the value through
+/// `truncate`, `printf` and `join` and `tablerow` can tell it from the server's text. Random
+/// per process and starting with a NUL, so no response, whatever JSON it holds, can name it.
+fn drawn_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        format!("\u{0}gea-drawn-{:016x}", h.finish())
+    })
+}
+
+/// `text`, made by a styling function from defanged text, as a drawn value.
+pub fn drawn_value(text: String) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(drawn_key().to_owned(), Value::String(text));
+    Value::Object(map)
+}
+
+/// The text of a drawn value, or `None` for anything else.
+pub fn as_drawn(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(map) if map.len() == 1 => map.get(drawn_key()).and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 pub fn to_text(v: &Value) -> String {
+    if let Some(text) = as_drawn(v) {
+        return text.to_owned();
+    }
     match v {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
