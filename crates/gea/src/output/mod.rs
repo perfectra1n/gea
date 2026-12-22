@@ -474,7 +474,7 @@ pub mod capture {
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
-    let file = std::fs::File::create(path)?;
+    let file = opening().write(true).create(true).truncate(true).open(path)?;
     crate::session::note_opened(path);
     Ok(file)
 }
@@ -493,7 +493,7 @@ fn create_file(path: &Path) -> io::Result<std::fs::File> {
 ///   - a regular file someone else owns: refused, since it cannot be made private.
 fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
     let out: Box<dyn Write> = if inherited(path) {
-        Box::new(std::fs::OpenOptions::new().append(true).open(path)?)
+        Box::new(opening().append(true).open(path)?)
     } else {
         // Whether this opening made the file: one it made and never wrote is removed again,
         // and so is one an error below leaves behind.
@@ -645,14 +645,14 @@ fn inherited(path: &Path) -> bool {
 /// should.
 fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)> {
     let new = || {
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = opening();
         without_waiting(private(options.write(true)));
         options
     };
     let opened = match new().create_new(true).open(path) {
         Ok(file) => (file, Some(path.to_path_buf())),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            match without_waiting(std::fs::OpenOptions::new().write(true)).open(path) {
+            match without_waiting(opening().write(true)).open(path) {
                 Ok(file) => (file, None),
                 // A symlink to a file not there yet (a dotfiles link): the exclusive create does
                 // not follow it, so the target is created through it, 0600 like any new file.
@@ -678,11 +678,27 @@ fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)>
     Ok(opened)
 }
 
-/// `options` opening without waiting for a FIFO's reader.
+/// Options for opening an output file: with `O_NOCTTY`, so a terminal named by `--output`
+/// (`/dev/pts/N`) never becomes the process's controlling terminal by being opened.
+#[cfg(unix)]
+fn opening() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new(); // the one open: every other goes through here
+    options.custom_flags(libc::O_NOCTTY);
+    options
+}
+
+#[cfg(not(unix))]
+fn opening() -> std::fs::OpenOptions {
+    std::fs::OpenOptions::new() // the one open: every other goes through here
+}
+
+/// `options` (from [`opening`]) opening without waiting for a FIFO's reader. The custom flags
+/// are replaced, not added to, so `O_NOCTTY` is set again with `O_NONBLOCK`.
 #[cfg(unix)]
 fn without_waiting(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
-    options.custom_flags(libc::O_NONBLOCK)
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
 }
 
 #[cfg(not(unix))]
@@ -778,9 +794,9 @@ impl Write for InPlace {
 /// command already wrote there, so neither overwrites the other, and created otherwise.
 pub fn open_report_file(path: &Path) -> io::Result<std::fs::File> {
     if crate::session::output_written() {
-        std::fs::OpenOptions::new().create(true).append(true).open(path)
+        opening().create(true).append(true).open(path)
     } else {
-        std::fs::File::create(path)
+        opening().write(true).create(true).truncate(true).open(path)
     }
 }
 
@@ -1172,6 +1188,23 @@ mod tests {
         drop(open_dest_as(&Dest::File(link2.clone()), Secrecy::Secret).unwrap());
         assert!(!other.exists());
         assert!(std::fs::symlink_metadata(&link2).is_ok());
+    }
+
+    /// Bug this prevents: `--output /dev/pts/N` (a terminal the process has none of) made the
+    /// process's controlling terminal by the open that writes to it, so a hangup there reaches
+    /// gea. Every open of an output file here goes through [`opening`], which sets `O_NOCTTY`.
+    #[test]
+    fn every_output_open_sets_o_noctty() {
+        let src = include_str!("mod.rs");
+        let shipping = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let bare: Vec<&str> = shipping
+            .lines()
+            .filter(|l| {
+                (l.contains("OpenOptions::new()") || l.contains("File::create("))
+                    && !l.contains("// the one open")
+            })
+            .collect();
+        assert!(bare.is_empty(), "open through `opening()`:\n{}", bare.join("\n"));
     }
 
     /// Bug this prevents: whether this run made the file decided by a look before the open, so
