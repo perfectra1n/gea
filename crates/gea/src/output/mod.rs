@@ -563,10 +563,10 @@ fn create_file_settled(
             let mut existing = opening();
             match without_waiting(existing.write(true)).open(path) {
                 Ok(file) => (file, None),
-                // A dangling symlink: its target is what this run makes.
+                // A dangling symlink: its target is what this run makes, unless it appeared
+                // meanwhile, when it is opened as it is.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let target = link_target(path)?;
-                    (fresh().open(&target)?, Some(target))
+                    open_plain_target(&link_target(path)?)?
                 }
                 Err(e) if nobody_reads(&e, path) => {
                     let mut waiting = opening();
@@ -591,6 +591,22 @@ fn create_file_settled(
     }
     crate::session::note_opened(path);
     Ok(file)
+}
+
+/// A dangling link's `target` for plain output: created exclusively, and recorded as made;
+/// or, if it appeared since the link was found dangling, opened as it is and not counted as
+/// made. (A credential's open refuses instead: [`create_through`].)
+fn open_plain_target(target: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)> {
+    let mut options = opening();
+    without_waiting(options.write(true).create_new(true));
+    match options.open(target) {
+        Ok(file) => Ok((file, Some(target.to_path_buf()))),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = opening();
+            Ok((without_waiting(existing.write(true)).open(target)?, None))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether `file`'s descriptor is a FIFO.
@@ -1586,6 +1602,24 @@ mod tests {
         assert!(create_file_settled(&link, failing).is_err());
         assert!(!dir.path().join("target").exists(), "the target this run made is removed");
         assert!(std::fs::symlink_metadata(&link).is_ok(), "the link stays");
+    }
+
+    /// Bug this prevents: plain output through a dangling symlink failing with "already
+    /// exists" when the link's target appeared between the open that found it dangling and the
+    /// exclusive create of the target. Plain output opens the target that is there, and does
+    /// not count it as made (a credential's open stays strict and refuses).
+    #[test]
+    fn a_link_target_that_appeared_is_opened_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "theirs").unwrap();
+        let (file, made) = open_plain_target(&target).unwrap();
+        drop(file);
+        assert!(made.is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs");
+        let fresh = dir.path().join("fresh");
+        let (_, made) = open_plain_target(&fresh).unwrap();
+        assert_eq!(made.as_deref(), Some(fresh.as_path()));
     }
 
     /// Bug this prevents: plain output's `--output` file left behind, empty, when making its
