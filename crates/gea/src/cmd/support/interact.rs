@@ -322,17 +322,35 @@ pub fn ask_with_help(
     help: Option<&str>,
 ) -> Result<String> {
     ensure_allowed(needed)?;
-    // Everything the prompt draws is defanged, the default included: a default the server
-    // sent (a title) is drawn as it would be in any view, and accepting it gives that text.
-    let (prompt, default, help) = (shown(prompt), default.map(shown), help.map(shown));
+    // Everything the prompt draws is defanged. A default the server sent (a title) is shown,
+    // defanged, only in the help line, never as the prompt's own default, which would answer
+    // with the defanged text: Enter gives the default as it was.
+    let prompt = shown(prompt);
+    let help = help_line(default, help);
     let mut q = inquire::Text::new(&prompt);
-    if let Some(d) = &default {
-        q = q.with_default(d);
-    }
     if let Some(h) = &help {
         q = q.with_help_message(h);
     }
-    prompted(needed, q.prompt())
+    prompted(needed, q.prompt()).map(|typed| answered(typed, default))
+}
+
+/// The help line a free-text question shows: its own help, and the default Enter gives, both
+/// defanged.
+fn help_line(default: Option<&str>, help: Option<&str>) -> Option<String> {
+    let default = default.map(|d| format!("Enter for: {}", shown(d)));
+    match (help.map(shown), default) {
+        (Some(h), Some(d)) => Some(format!("{h} · {d}")),
+        (h, d) => h.or(d),
+    }
+}
+
+/// The answer to a free-text question: what was typed, or, for an empty answer, the default
+/// exactly as the caller gave it.
+fn answered(typed: String, default: Option<&str>) -> String {
+    match default {
+        Some(d) if typed.is_empty() => d.to_owned(),
+        _ => typed,
+    }
 }
 
 /// Whether an editor may be opened: the one rule every `-e/--editor` and every editor fallback
@@ -1054,6 +1072,21 @@ mod tests {
         assert_eq!(choices, ["main\\u{200b}", "Fix \u{200f}it", "o/r  about \u{200f}"]);
         let asked = confirmation(&Action::Fragment("delete \u{5e9}\u{200f}"));
         assert!(asked.contains("\u{5e9}\u{200f}"), "{asked:?}");
+    }
+
+    /// Bug this prevents: accepting a default the server sent (an issue title with a tab in
+    /// it) returning its defanged form, `a^Ib`, as the answer, so the edit wrote the escape
+    /// back. The default is shown, defanged, only in the help line; Enter returns it as it was.
+    #[test]
+    fn accepting_a_default_returns_it_as_it_was() {
+        let original = "a\tb\u{1b}";
+        assert_eq!(answered(String::new(), Some(original)), original);
+        assert_eq!(answered("typed".to_owned(), Some(original)), "typed");
+        assert_eq!(answered(String::new(), None), "");
+        let help = help_line(Some(original), Some("the title")).unwrap();
+        assert!(help.contains("a^Ib^[") && help.contains("the title"), "{help}");
+        assert!(!help.contains('\u{1b}'), "{help:?}");
+        assert_eq!(help_line(None, None), None);
     }
 
     /// Bug this prevents: hanging on a confirmation prompt in CI. With nobody to ask, the
