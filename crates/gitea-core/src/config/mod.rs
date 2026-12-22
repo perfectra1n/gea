@@ -341,6 +341,17 @@ pub(crate) fn write_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Re
     // Unchanged: nothing to write, and nothing to refuse (a session renewed into the keyring
     // says nothing new here).
     if std::fs::read(&target).is_ok_and(|now| now == contents.as_bytes()) {
+        // The mode asked for is set all the same: a save is how a file left readable by others
+        // is repaired.
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let now = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+            // Not a file somebody else keeps (a link to a read-only one), which is theirs.
+            if now != m && may_change(path).is_ok() {
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(m))?;
+            }
+        }
         return Ok(());
     }
     may_change(path)?;
@@ -1041,6 +1052,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
         write_atomic(&link, "a = 1\n", Some(0o600)).unwrap();
         assert!(may_change(&link).is_err());
+    }
+
+    /// Bug this prevents: a `hosts.toml` left readable by others staying so when the save that
+    /// promises to repair it (`auth switch`, any command that saves) has nothing new to write.
+    /// The mode asked for is set all the same.
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_save_still_repairs_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, "a = 1\n", Some(0o600)).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     /// Bug this prevents: a save of `config.toml`, which holds no secret, making it readable by
