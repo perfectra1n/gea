@@ -474,7 +474,6 @@ fn warn_refresh_failed(e: &gitea_core::Error) {
     SAID.call_once(|| crate::cmd::support::warn(&refresh_failed_line(e)));
 }
 
-/// `kind` as the helper says a warning: its headline, on one line.
 /// Whether a request for `host` with `path` is refused because it names none of the several
 /// instances gea knows there (see [`lookup`]), said why through `say`. A request with no path
 /// is the root's only when git is known to send the path for every instance under a prefix
@@ -534,6 +533,7 @@ fn unnamed_among_several(
     false
 }
 
+/// `kind` as the helper says a warning: its headline, on one line.
 fn one_line(kind: &ErrorKind) -> String {
     format!("warning: {}", gitea_core::error::render::headline(kind))
 }

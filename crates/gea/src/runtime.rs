@@ -591,14 +591,14 @@ impl Runtime {
         &self.host
     }
 
-    /// What a remote URL must match to be on this runtime's host: its key, and its `ssh_host`
-    /// when `hosts.toml` has one. A host reached only through the environment has no alias.
-    /// Every saved host's, for telling a remote on one of them from one on a host gea does not
-    /// know.
+    /// [`Runtime::remote_target`] of every saved host, for telling a remote on one of them from
+    /// one on a host gea does not know.
     pub fn remote_targets(&self) -> Vec<RemoteTarget<'_>> {
         self.hosts.remote_targets()
     }
 
+    /// What a remote URL must match to be on this runtime's host: its key, and its `ssh_host`
+    /// when `hosts.toml` has one. A host reached only through the environment has no alias.
     pub fn remote_target(&self) -> RemoteTarget<'_> {
         self.hosts
             .remote_target(&self.host)

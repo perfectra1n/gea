@@ -1307,8 +1307,6 @@ fn is_trust_failure(lower: &str) -> bool {
         || lower.contains("notvalidforname")
 }
 
-/// Flatten a `source()` chain into one line, deduplicating the repetition that
-/// reqwest/hyper/rustls layering produces.
 /// [`error_chain`] of a request's failure, with the URL reqwest quotes in it masked: it is one
 /// the user or the server gave, and may carry credentials, a URL named in its path included.
 fn masked_chain(e: &reqwest::Error) -> String {
@@ -1319,6 +1317,8 @@ fn masked_chain(e: &reqwest::Error) -> String {
     }
 }
 
+/// Flatten a `source()` chain into one line, deduplicating the repetition that
+/// reqwest/hyper/rustls layering produces.
 fn error_chain(e: &dyn std::error::Error) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut cur: Option<&dyn std::error::Error> = Some(e);
