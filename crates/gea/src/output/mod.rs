@@ -504,34 +504,28 @@ pub mod capture {
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
 ///
-/// A character device (`/dev/ttyS0`) is opened without waiting, so a serial line with no
-/// carrier cannot hold the open for ever, then its descriptor waits again for the writes.
+/// Opened without waiting, whatever the path is (a serial line with no carrier, a FIFO nobody
+/// reads), and judged by what was opened rather than by a look at the path beforehand: a FIFO
+/// with no reader fails at once, saying so, and the descriptor then waits again for the writes.
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = opening();
     options.write(true).create(true).truncate(true);
-    let waits = !opens_without_waiting(path);
-    let file =
-        if waits { options.open(path)? } else { without_waiting(&mut options).open(path)? };
-    if !waits {
-        blocking(&file)?;
-    }
+    let file = match without_waiting(&mut options).open(path) {
+        Ok(file) => file,
+        Err(e) if nobody_reads(&e, path) => return Err(no_reader(path)),
+        Err(e) => return Err(e),
+    };
+    blocking(&file)?;
     crate::session::note_opened(path);
     Ok(file)
 }
 
-/// Whether `path` is opened without waiting: a character device, whose open can wait on
-/// carrier. Anything else (a regular file, a path not there yet) is opened as ever.
-fn opens_without_waiting(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
+/// The error for a FIFO at `path` that nobody is reading.
+fn no_reader(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        format!("{} is a FIFO nobody is reading; start its reader first", path.display()),
+    )
 }
 
 /// Where a [`Secrecy::Secret`] goes. Opened before anything is asked of the server, and
@@ -730,15 +724,7 @@ fn open_secret_file(path: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)>
                     let (file, target) = create_through(path)?;
                     (file, Some(target))
                 }
-                Err(e) if nobody_reads(&e, path) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        format!(
-                            "{} is a FIFO nobody is reading; start its reader first",
-                            path.display()
-                        ),
-                    ));
-                }
+                Err(e) if nobody_reads(&e, path) => return Err(no_reader(path)),
                 Err(e) => return Err(e),
             }
         }
@@ -1450,22 +1436,29 @@ mod tests {
     }
 
     /// Bug this prevents: `--output /dev/ttyS0` (a serial line with no carrier) hanging the
-    /// command in the open that writes to it, which waits for carrier unless told not to. A
-    /// character device is opened without waiting, then its descriptor waits again for the
-    /// writes; a regular file is opened as ever.
+    /// command in the open that writes to it, and the choice of how to open made from a look at
+    /// the path that another process could change before the open. Every output file is opened
+    /// without waiting, judged by its descriptor, and made to wait again for the writes; a FIFO
+    /// nobody reads fails at once, saying so.
     #[cfg(unix)]
     #[test]
-    fn a_device_destination_is_opened_without_waiting() {
-        assert!(opens_without_waiting(Path::new("/dev/null")));
-        let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("out");
-        assert!(!opens_without_waiting(&plain));
-        std::fs::write(&plain, "x").unwrap();
-        assert!(!opens_without_waiting(&plain));
-        // And the descriptor of the device blocks again once it is open.
+    fn an_output_file_is_opened_without_waiting_and_judged_by_its_descriptor() {
         let file = create_file(Path::new("/dev/null")).unwrap();
         let flags = rustix::fs::fcntl_getfl(&file).unwrap();
         assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK));
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(create_file(&fifo).map(drop));
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("no hang");
+        let e = opened.expect_err("nobody reads it");
+        assert!(e.to_string().contains("nobody is reading"), "{e}");
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
