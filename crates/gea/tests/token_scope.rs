@@ -687,3 +687,119 @@ fn an_https_url_is_never_acted_on_over_plain_http() {
         assert!(heads(&seen).is_empty(), "{url}: {:?}", heads(&seen));
     }
 }
+
+/// Bug this prevents: `auth login` writing `useHttpPath` into the user's global git
+/// configuration whatever had set gea up as the helper. It is written only where gea's helper
+/// for the instance is set (this checkout's configuration after `setup-git --local`), and
+/// nowhere when another helper (`store`) answers git.
+#[test]
+fn the_path_is_sent_only_where_gea_answers_git() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let key = format!("credential.{base}.useHttpPath");
+    let git_in = |dir: &std::path::Path, home: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    for case in ["local", "store"] {
+        let dir = tmp();
+        write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "root-token")]);
+        let home = dir.path();
+        let work = tmp();
+        let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+        let gea = || {
+            let mut c = cmd(dir.path());
+            c.current_dir(&clone)
+                .env("HOME", home)
+                .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            c
+        };
+        if case == "local" {
+            let out = gea().args(["auth", "setup-git", "--host", &name, "--local"]).output();
+            let out = out.expect("runs");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            git_in(
+                &clone,
+                home,
+                &["config", "--global", &format!("credential.{base}.helper"), "store"],
+            );
+        }
+        let out = gea()
+            .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token"])
+            .write_stdin("sub-token\n")
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: {said}");
+        let global = git_in(&clone, home, &["config", "--global", "--get", &key]);
+        let local = git_in(&clone, home, &["config", "--local", "--get", &key]);
+        assert_eq!(global, "", "{case}: the global configuration is not changed");
+        let want = if case == "local" { "true" } else { "" };
+        assert_eq!(local, want, "{case}: {said}");
+        if case == "local" {
+            assert!(said.contains("in the local git configuration"), "{said}");
+        }
+    }
+}
+
+/// Bug this prevents: `doctor` reporting a missing `useHttpPath` in place of what its helper
+/// check found (a helper path that is gone), and `auth status` and `doctor` taking a
+/// `useHttpPath` written `yes` or `1`, which git reads as true, for one not set.
+#[test]
+fn a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    let entries = [
+        host_entry(&name, &base, "root-token"),
+        host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token"),
+    ];
+    write_hosts(dir.path(), Some(&name), &entries);
+    let home = dir.path();
+    let gitconfig = home.join("gitconfig");
+    let set = |key: &str, value: &str| {
+        let ok = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args([key, value])
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok);
+    };
+    let gea = |args: &[&str]| {
+        let out = cmd(dir.path())
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .expect("runs");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    set(&format!("credential.{base}.helper"), "!/nonexistent/bin/gea auth git-credential");
+    let said = gea(&["doctor"]);
+    assert!(said.contains("not an executable file"), "{said}");
+    assert!(said.contains("without the repository's path"), "{said}");
+
+    set(&format!("credential.{base}.useHttpPath"), "yes");
+    for args in [&["doctor"][..], &["auth", "status"]] {
+        let said = gea(args);
+        assert!(!said.contains("without the repository's path"), "{args:?}: {said}");
+    }
+}

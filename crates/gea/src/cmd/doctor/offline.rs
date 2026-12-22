@@ -407,22 +407,19 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
     match helper {
         Ok(out) if out.ok => {
             if let Some(path) = crate::cmd::auth::setup_git::gea_helper_path(out.stdout.trim()) {
+                let check = helper_check(&version, &entry.url, &path, setup());
                 let unsent = match &local.hosts {
                     Some(Ok(hosts)) => crate::cmd::auth::setup_git::paths_missing(git, hosts),
                     _ => Vec::new(),
                 };
-                if unsent.iter().any(|u| u == entry.url.trim_end_matches('/')) {
-                    return Check::warning(
-                        CheckName::Git,
-                        format!(
-                            "{version}; git asks gea about {} without the repository's path, \
-                             which another instance gea knows on that address needs",
-                            entry.url
-                        ),
-                        Some(setup()),
-                    );
+                if !unsent.iter().any(|m| m.url == entry.url.trim_end_matches('/')) {
+                    return check;
                 }
-                helper_check(&version, &entry.url, &path, setup())
+                // Said beside what the helper check found, which it does not replace.
+                let note = "git asks gea about it without the repository's path, which another \
+                            instance gea knows on that address needs";
+                let fix = check.fix.clone().or_else(|| Some(setup()));
+                Check::warning(CheckName::Git, format!("{}; {note}", check.detail), fix)
             } else {
                 // Never the value: a helper written inline can carry a password.
                 Check::warning(

@@ -414,59 +414,87 @@ fn needing_the_path(saved: &[HostEntry], entry: &HostEntry) -> Vec<String> {
     urls
 }
 
-/// The addresses of saved instances git calls gea for whose path git does not send, although
+/// An address of a saved instance git calls gea for whose path git does not send, although
 /// another saved instance shares the address ([`needing_the_path`]): set up before that other
-/// one was saved, so the helper now answers git's requests for them with nothing. Read through
-/// `git`, as git itself reads its configuration.
-pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<String> {
-    let urlmatch = |key: &str, url: &str| {
-        git.try_run(&["config", "--get-urlmatch", key, url])
-            .ok()
-            .filter(|out| out.ok)
-            .map(|out| out.stdout.trim().to_owned())
+/// one was saved, so the helper now answers git's requests for it with nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissingPath {
+    /// The address git must send the path for.
+    pub url: String,
+    /// The git configuration file gea's helper is set in for the instance that needs it
+    /// (`global`, `local`, `system`, …), as `git config --show-scope` names it: the one place
+    /// `useHttpPath` belongs.
+    pub scope: String,
+}
+
+/// Every [`MissingPath`], read through `git`, as git itself reads its configuration.
+pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath> {
+    let read = |args: &[&str]| {
+        git.try_run(args).ok().filter(|out| out.ok).map(|out| out.stdout.trim().to_owned())
     };
-    let mut missing: Vec<String> = Vec::new();
+    let mut missing: Vec<MissingPath> = Vec::new();
     for entry in hosts.hosts().iter().filter(|e| e.origin == Origin::File) {
-        let helper = urlmatch("credential.helper", &entry.url);
-        if !helper.is_some_and(|h| gea_helper_path(&h).is_some()) {
+        // `scope<TAB>value`, for the helper git would run for the instance.
+        let helper =
+            read(&["config", "--show-scope", "--get-urlmatch", "credential.helper", &entry.url]);
+        let Some((scope, value)) = helper.as_deref().and_then(|h| h.split_once('\t')) else {
+            continue;
+        };
+        if gea_helper_path(value.trim()).is_none() {
             continue;
         }
         for url in needing_the_path(hosts.hosts(), entry) {
-            let sent = urlmatch("credential.useHttpPath", &url).is_some_and(|v| v == "true");
-            if !sent && !missing.contains(&url) {
-                missing.push(url);
+            let sent =
+                read(&["config", "--type=bool", "--get-urlmatch", "credential.useHttpPath", &url])
+                    .is_some_and(|v| v == "true");
+            if !sent && !missing.iter().any(|m| m.url == url) {
+                missing.push(MissingPath { url, scope: scope.to_owned() });
             }
         }
     }
     missing
 }
 
-/// Has git send the path for every address [`paths_missing`] names, in the global
-/// configuration `auth setup-git` writes to, through `git` (which withholds it in a dry run),
-/// saying each on stderr. For `auth login`, which can save the instance that makes another's
-/// path needed.
+/// Has git send the path for every address [`paths_missing`] names, in the configuration file
+/// gea's helper for it is set in, and only there: the user's configuration is changed only
+/// where `auth setup-git` changed it, the global file or this checkout's. A helper set anywhere
+/// else (the system's file, a worktree's) is left alone, with the command to run said. What
+/// changed, where and why is said on stderr. For `auth login`, which can save the instance that
+/// makes another's path needed.
 pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
     let dry_run = crate::session::withholding_log().is_some();
-    for url in paths_missing(git, hosts) {
+    for MissingPath { url, scope } in paths_missing(git, hosts) {
         let key = format!("credential.{url}.useHttpPath");
+        let why = "another instance gea knows shares its address, and only the path tells them \
+                   apart";
+        let flag = match scope.as_str() {
+            "global" => "--global",
+            "local" => "--local",
+            _ => {
+                support::warn(&format!(
+                    "warning: git does not send the repository's path to gea for {url}: {why}. \
+                     gea's helper for it is set in the {scope} git configuration, which gea \
+                     does not change; run `git config --{scope} {key} true`"
+                ));
+                continue;
+            }
+        };
         // Withheld, and said so, rather than reported as done.
         if dry_run {
             support::warn(&format!(
-                "note: --dry-run: not having git send the repository's path to gea for {url}, \
-                 which another instance gea knows shares; without --dry-run this runs `git \
-                 config --global {key} true`"
+                "note: --dry-run: not setting {key} in the {scope} git configuration ({why}); \
+                 without --dry-run this runs `git config {flag} {key} true`"
             ));
             continue;
         }
-        match git.try_run(&["config", "--global", &key, "true"]) {
+        match git.try_run(&["config", flag, &key, "true"]) {
             Ok(out) if out.ok => support::warn(&format!(
-                "note: git now sends the repository's path to gea for {url}, since another \
-                 instance gea knows shares its address"
+                "note: set {key}=true in the {scope} git configuration, where gea's helper for \
+                 it is set, so git sends the repository's path to gea for {url}: {why}"
             )),
             _ => support::warn(&format!(
-                "warning: git does not send the repository's path for {url}, which another \
-                 instance gea knows shares, so gea cannot answer it; run `git config --global \
-                 {key} true`"
+                "warning: git does not send the repository's path to gea for {url}: {why}; run \
+                 `git config {flag} {key} true`"
             )),
         }
     }

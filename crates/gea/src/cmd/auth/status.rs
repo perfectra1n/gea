@@ -198,8 +198,9 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut emit = emit.bind(&Term::detect());
     // Said here, where a user who cannot push looks: an instance gea answers git for, whose path
     // git does not send, though another one shares its address.
-    for url in
-        super::setup_git::paths_missing(crate::runtime::work_dir_git().as_ref(), &setup.hosts)
+    let git = crate::runtime::work_dir_git();
+    for super::setup_git::MissingPath { url, .. } in
+        super::setup_git::paths_missing(git.as_ref(), &setup.hosts)
     {
         crate::cmd::support::warn(&format!(
             "warning: git asks gea about {url} without the repository's path, so gea cannot tell \
