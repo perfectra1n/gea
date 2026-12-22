@@ -581,6 +581,144 @@ pub async fn milestone_id(
     }
 }
 
+// ------------------------------------------------------------- filters of an issue list
+
+/// The names a `-l` or `-m` filter holds, as Gitea reads them: the routes take one
+/// comma-separated value, so `-l a,b` is two names, as `-l a -l b` is. A space around a name is
+/// not part of it (`-l "a, b"`): Gitea splits the value on commas and would look for ` b`.
+///
+/// A list without any name (`-l ""`, from a variable that was not set) is refused: it would
+/// filter nothing.
+pub fn filter_names(flag: &str, list: &[String]) -> Result<Vec<String>> {
+    let names: Vec<String> = list
+        .iter()
+        .flat_map(|l| l.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match names.is_empty() && !list.is_empty() {
+        true => Err(usage(format!("{flag} was given no name"))),
+        false => Ok(names),
+    }
+}
+
+/// The labels `names` of a list of `slug`'s issues (`GET /repos/{owner}/{repo}/issues`), as
+/// the repository spells them.
+///
+/// Gitea looks the names up among the repository's own labels and drops any it does not find
+/// (`ListIssues`, routers/api/v1/repo/issue.go), so a typo, or an organization's label, would
+/// list every issue as if it carried the label. So each is looked up first, ignoring case, and
+/// one the repository does not have is refused.
+pub async fn listed_label_names(
+    api: &Api,
+    slug: &RepoSlug,
+    names: &[String],
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope = LabelScope::Repo(slug.clone());
+    let repo = labels(api, &scope).await?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        // Two labels may share a name, and Gitea filters by every one of it: sent as spelled.
+        if let Some(spelled) = one_spelling(repo.iter().map(label_name), name) {
+            out.push(spelled);
+            continue;
+        }
+        let miss = match pick(&repo, name, label_name, Matching::IgnoreCase) {
+            Ok(label) => {
+                out.push(label.name.clone());
+                continue;
+            }
+            Err(miss) => miss,
+        };
+        if matches!(miss, Miss::None { .. }) {
+            let org = match labels(api, &LabelScope::Org(slug.owner.clone())).await {
+                Ok(org) => org,
+                // A user's repository: there is no organization. Or labels this login may not
+                // read: either way, all that can be said is that the repository has none.
+                Err(e)
+                    if e.is_not_found()
+                        || matches!(
+                            e.kind(),
+                            ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+                        ) =>
+                {
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            };
+            if pick(&org, name, label_name, Matching::IgnoreCase).is_ok() {
+                return Err(usage(format!(
+                    "{name:?} is a label of the organization {}, and Gitea filters a list of \
+                     {slug}'s issues by the repository's own labels only: it would ignore it and \
+                     list every issue. Search the organization instead: `gea search issues \
+                     --owner {} -l {}`",
+                    slug.owner,
+                    shell_word(&slug.owner),
+                    shell_word(name),
+                )));
+            }
+        }
+        return Err(miss.into_error(LABEL, name, &scope, &scope.collection(), |l| l.id.to_string()));
+    }
+    Ok(out)
+}
+
+/// The milestones `names` of a list of `slug`'s issues, as Gitea finds them: the title as the
+/// repository spells it, or the id of one whose title it is not.
+///
+/// Gitea looks a name up as a title, then as an id, and drops one it does not find, so a typo
+/// would list every issue as if it were in the milestone. So each is looked up first, a title
+/// ignoring case, and one the repository does not have is refused. A title several milestones
+/// have as typed is sent as it is; only titles that differ from it in case alone are ambiguous.
+pub async fn listed_milestone_names(
+    api: &Api,
+    slug: &RepoSlug,
+    names: &[String],
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = milestones(api, slug).await?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        // Two milestones may share a title, and Gitea takes one of it: sent as spelled.
+        if let Some(spelled) = one_spelling(all.iter().map(milestone_title), name) {
+            out.push(spelled);
+            continue;
+        }
+        match pick(&all, name, milestone_title, Matching::IgnoreCase) {
+            Ok(m) => out.push(m.title.clone()),
+            Err(Miss::None { .. })
+                if let Ok(id) = name.parse::<i64>()
+                    && all.iter().any(|m| m.id.get() == id) =>
+            {
+                out.push(id.to_string());
+            }
+            Err(miss) => {
+                return Err(miss.into_error(MILESTONE, name, slug, &milestones_route(slug), |m| {
+                    m.id.to_string()
+                }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The name of `names` that `typed` is: itself when one is spelled so, or the one spelling the
+/// names that match it ignoring case have. `None` when none matches, or several spellings do.
+fn one_spelling<'a>(names: impl Iterator<Item = &'a str>, typed: &str) -> Option<String> {
+    let matching: Vec<&str> = names.filter(|n| same_name_ci(n, typed)).collect();
+    if matching.contains(&typed) {
+        return Some(typed.to_owned());
+    }
+    let first = *matching.first()?;
+    matching.iter().all(|n| *n == first).then(|| first.to_owned())
+}
+
 /// The API route of `slug`'s milestones.
 fn milestones_route(slug: &RepoSlug) -> String {
     format!("repos/{slug}/milestones")
