@@ -31,8 +31,9 @@ pub struct ParseIdError {
 enum Grammar {
     /// A per-repository number, written with or without one `#`.
     Number { noun: &'static str },
-    /// A database id, never written with `#`; `hash` is what a `#` marks where this id is used.
-    Id { noun: &'static str, hash: &'static str },
+    /// A database id, never written with `#`; `hash` is what a `#` marks where this id is used,
+    /// when there is a number beside it a `#` would name (an issue's, a run's), else `None`.
+    Id { noun: &'static str, hash: Option<&'static str> },
 }
 
 impl fmt::Display for ParseIdError {
@@ -45,11 +46,15 @@ impl fmt::Display for ParseIdError {
         let trimmed = input.trim();
         match hash {
             // An id written as a number: `#` marks something else where this id is used.
-            Some(hash) if trimmed.starts_with('#') => {
+            Some(Some(hash)) if trimmed.starts_with('#') => {
                 return write!(
                     f,
                     "{input:?} is not {noun}: `#` marks {hash}, so write the id without it"
                 );
+            }
+            // No number a `#` would name stands beside this id: only that it takes none.
+            Some(None) if trimmed.starts_with('#') => {
+                return write!(f, "{input:?} is not {noun}: write the id without `#`");
             }
             None if trimmed.starts_with("##") => {
                 return write!(f, "{input:?} is not {noun}: write it with at most one `#`");
@@ -108,9 +113,12 @@ macro_rules! number_id {
 /// `#3` as id 3 would act on whatever row has that id.
 macro_rules! int_id {
     ($noun:literal, $(#[$m:meta])* $name:ident) => {
-        int_id!($noun, hash "an issue or pull request number", $(#[$m])* $name);
+        int_id!(@parse $noun, None, $(#[$m])* $name);
     };
     ($noun:literal, hash $hash:literal, $(#[$m:meta])* $name:ident) => {
+        int_id!(@parse $noun, Some($hash), $(#[$m])* $name);
+    };
+    (@parse $noun:literal, $hash:expr, $(#[$m:meta])* $name:ident) => {
         int_id!(@base $(#[$m])* $name);
 
         impl FromStr for $name {
@@ -155,12 +163,12 @@ macro_rules! int_id {
     };
 }
 
-int_id!("an issue id", /// Global database id of an issue. **Not** the number users see — that is [`IssueIndex`].
+int_id!("an issue id", hash "an issue or pull request number", /// Global database id of an issue. **Not** the number users see — that is [`IssueIndex`].
     IssueId);
 number_id!("an issue or pull request number", /// Per-repository issue or pull-request number. This is what `#42` means, and what
     /// `/issues/{index}` and `/pulls/{index}` want.
     IssueIndex);
-int_id!("a pull request id", /// Global database id of a pull request. Differs from the pull request's [`IssueIndex`].
+int_id!("a pull request id", hash "a pull request number", /// Global database id of a pull request. Differs from the pull request's [`IssueIndex`].
     PullRequestId);
 int_id!("a repository id", /// Global database id of a repository.
     RepoId);
@@ -170,7 +178,7 @@ int_id!("an organization id", /// Global database id of an organization.
     OrgId);
 int_id!("a team id", /// Global database id of a team.
     TeamId);
-int_id!("a comment id", /// Global database id of a comment.
+int_id!("a comment id", hash "an issue or pull request number", /// Global database id of a comment.
     CommentId);
 int_id!("a label id", /// Global database id of a label.
     LabelId);
@@ -192,13 +200,13 @@ int_id!("a key id", /// Global database id of an SSH or deploy key.
     KeyId);
 int_id!("a tracked time id", /// Global database id of a tracked-time entry.
     TrackedTimeId);
-int_id!("a review id", /// Global database id of a pull-request review.
+int_id!("a review id", hash "a pull request number", /// Global database id of a pull-request review.
     ReviewId);
 int_id!("a project id", /// Global database id of a project board.
     ProjectId);
 int_id!("a project column id", /// Global database id of a column on a project board.
     ColumnId);
-int_id!("a notification thread id", /// Global database id of a notification thread.
+int_id!("a notification thread id", hash "an issue or pull request number", /// Global database id of a notification thread.
     NotificationId);
 int_id!("a tag protection rule id", /// Global database id of a tag protection rule. Users name a rule by its pattern; this is
     /// what the routes take once `gea` has found it.
@@ -306,6 +314,16 @@ mod tests {
             "{id}"
         );
         assert_eq!(" 3 ".parse::<CommentId>().unwrap(), CommentId::new(3));
+        // An id with no number of its own beside it (a user's, a key's, a webhook's) is told only
+        // to drop the `#`: no issue or pull request number is anywhere near it.
+        for id in [
+            "#3".parse::<UserId>().unwrap_err().to_string(),
+            "#3".parse::<KeyId>().unwrap_err().to_string(),
+            "#3".parse::<HookId>().unwrap_err().to_string(),
+            "#3".parse::<LabelId>().unwrap_err().to_string(),
+        ] {
+            assert!(id.contains("write the id without `#`") && !id.contains("issue"), "{id}");
+        }
     }
 
     #[test]
