@@ -114,7 +114,10 @@ fn checkout(
         // id rather than through `FETCH_HEAD`, which a dry run's fetch does not write. `--detach`
         // is for reading and testing, and leaving a branch behind after it would be litter.
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
-        support::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
+        support::in_the_way(git.checkout(&Checkout::Detach(head.clone())), "checkout")?;
+        if let Err(e) = record_detached(git, index, &head) {
+            support::warn(&format!("could not record #{index}'s head under {DETACHED}: {e}"));
+        }
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
         say_left_behind(git, &left);
         return post(rt, git, args);
@@ -146,13 +149,27 @@ fn refuse_mid_operation(git: &dyn GitCtx, index: i64) -> Result<()> {
     support::refuse_mid_operation(git, &format!("checking out #{index} here"), Some(&elsewhere))
 }
 
+/// Where a `--detach` checkout records the head commit it fetched (`refs/gea/pr/<n>`): a commit
+/// the server has, which moving off it leaves behind nothing that is lost.
+const DETACHED: &str = "refs/gea/pr";
+
+/// What holds a commit besides `HEAD`: a branch, a tag, a remote-tracking branch, or a
+/// [`DETACHED`] record of a pull request's head.
+const HELD_ELSEWHERE: [&str; 4] = ["--branches", "--tags", "--remotes", "--glob=refs/gea/pr/*"];
+
+/// Record `head`, pull request `index`'s head commit a `--detach` checkout fetched, under
+/// [`DETACHED`]: moving off it later is not leaving commits behind.
+fn record_detached(git: &dyn GitCtx, index: i64, head: &str) -> Result<()> {
+    git.run(&["update-ref", &format!("{DETACHED}/{index}"), head]).map(|_| ())
+}
+
 /// On a detached HEAD, the commits it has that no branch, tag or remote-tracking branch holds,
 /// newest first: what a checkout that moves HEAD would leave behind.
 fn detached_commits(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
     if git.current_branch()?.is_some() {
         return Ok(Vec::new());
     }
-    git.commits_only_in("HEAD", &["--branches", "--tags", "--remotes"])
+    git.commits_only_in("HEAD", &HELD_ELSEWHERE)
 }
 
 /// Name the commits [`detached_commits`] found that the checkout really left behind (HEAD may
@@ -163,7 +180,9 @@ fn detached_commits(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
 /// commits as they were before, never the command's failure.
 fn say_left_behind(git: &dyn GitCtx, before: &[(String, String)]) {
     let Some((tip, _)) = before.first() else { return };
-    let left = match git.commits_only_in(tip, &["HEAD", "--branches", "--tags", "--remotes"]) {
+    let mut held = vec!["HEAD"];
+    held.extend(HELD_ELSEWHERE);
+    let left = match git.commits_only_in(tip, &held) {
         Ok(left) => left,
         Err(e) => {
             support::warn(&crate::output::table::defang_prose_line(&format!(
@@ -760,6 +779,41 @@ mod tests {
         assert!(said.contains("in the middle of a merge"), "{said}");
         assert!(said.contains("git merge --abort") && said.contains("--worktree PATH"), "{said}");
         crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents, with real git: `pr checkout 5 --detach` then `pr checkout 6` warning
+    /// that #5's head commit, which nothing local held, was left behind, though the server has it.
+    /// A detached checkout records the commit it fetched under `refs/gea/pr/<n>`, and what is
+    /// held there is never left behind.
+    #[test]
+    fn a_detached_pull_requests_head_is_never_left_behind() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "the pull request's"]);
+        let head = sh(&["rev-parse", "HEAD"]);
+        sh(&["reset", "-q", "--hard", "HEAD~1"]);
+        let git = GitCli::in_dir(root);
+        git.checkout(&Checkout::Detach(head.clone())).unwrap();
+        record_detached(&git, 5, &head).unwrap();
+        assert!(detached_commits(&git).unwrap().is_empty(), "the server's, recorded");
+        sh(&["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let left = detached_commits(&git).unwrap();
+        assert_eq!(left.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["mine"]);
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its

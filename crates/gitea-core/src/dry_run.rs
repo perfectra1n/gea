@@ -582,6 +582,7 @@ const READ_FORMS: &[ReadForm] = &[
             "-z",
             "--not",
             "--exclude=",
+            "--glob=",
             "--branches",
             "--tags",
             "--remotes",
