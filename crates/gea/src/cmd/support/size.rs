@@ -31,6 +31,10 @@ const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
 /// arithmetic below inside `u128`.
 const MAX_DECIMALS: usize = 20;
 
+/// The largest count of a smaller unit [`human`] prints rather than approximate in a larger
+/// one: `1025 KiB` is exact and readable, where `10486785 KiB` would be neither at a glance.
+const EXACT_UP_TO: u128 = 1 << 20;
+
 /// The bytes in unit `i` of [`UNITS`].
 fn unit_bytes(i: usize) -> u128 {
     1u128 << (10 * (i + 1))
@@ -38,8 +42,9 @@ fn unit_bytes(i: usize) -> u128 {
 
 /// A byte count for a human: `1.5 GiB`, `912 B`, `unlimited`, `~10.4 GiB`.
 ///
-/// Exact when it can be: a whole number of a unit, or a whole number of tenths of one, prints
-/// as such and [`parse`] reads it back to the same bytes. Anything else is rounded to a tenth
+/// Exact when it can be: a whole number of a unit, or a whole number of tenths of one, or a
+/// whole number (under [`EXACT_UP_TO`]) of a smaller unit, prints as such and [`parse`] reads
+/// it back to the same bytes. Anything else is rounded to a tenth
 /// and marked `~`, because `10 GiB` for 10.4 GiB reads back 400 MiB smaller; [`parse`] refuses
 /// the mark rather than take an approximation for the real size. Integer arithmetic
 /// throughout, so no size is off by what a float could not hold.
@@ -64,6 +69,12 @@ pub fn human(bytes: i64) -> String {
         if b * 10 % unit == 0 {
             let tenths = b * 10 / unit;
             return format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[i]);
+        }
+        // Exact in a smaller unit, while that count stays readable, before approximate here.
+        if let Some(j) =
+            (0..i).rev().find(|&j| b % unit_bytes(j) == 0 && b / unit_bytes(j) < EXACT_UP_TO)
+        {
+            return format!("{} {}", b / unit_bytes(j), UNITS[j]);
         }
         let tenths = (b * 20 + unit) / (2 * unit);
         // `1048575` rounds to 1024.0 KiB, which is a mebibyte and is said as one.
@@ -192,6 +203,9 @@ mod tests {
         assert_eq!(human(912), "912 B");
         assert_eq!(human(1_024), "1 KiB");
         assert_eq!(human(1_536), "1.5 KiB");
+        // Exact in a smaller unit before approximate in the larger one.
+        assert_eq!(human(1_049_600), "1025 KiB");
+        assert_eq!(parse("1025 KiB").unwrap(), 1_049_600);
         assert_eq!(human(10 * 1_024), "10 KiB");
         assert_eq!(human(1_610_612_736), "1.5 GiB");
         // KiB rather than KB, because a mislabelled unit is a 2.4% error per level and nobody
