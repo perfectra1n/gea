@@ -184,7 +184,10 @@ impl FromStr for WorkDir {
 /// the variable that answered.
 fn env_user(env: &dyn gitea_core::config::Env) -> Option<(String, String)> {
     ["GEA_USER", "GITEA_USER"].into_iter().find_map(|name| {
-        crate::env::lookup(name, |k| env.get(k))
+        // The environment's own lookup names the variable that answered (`gt`'s spelling among
+        // them); one that knows no fallbacks is given gea's.
+        env.lookup(name)
+            .or_else(|| crate::env::lookup(name, |k| env.get(k)))
             .filter(|v| !v.value.trim().is_empty())
             .map(|v| (v.value, v.name))
     })

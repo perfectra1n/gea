@@ -297,8 +297,7 @@ fn lookup(
         return None;
     };
     let choice = globals.login_for(env, &setup.hosts, &key);
-    let Ok(wanted) = wanted_login(named.as_deref(), &choice, globals.login.is_some(), &key, say)
-    else {
+    let Ok(wanted) = wanted_login(named.as_deref(), &choice, &key, say) else {
         return None;
     };
     let wanted = wanted.as_deref();
@@ -567,7 +566,6 @@ fn unnamed_among_several(
 fn wanted_login(
     named: Option<&str>,
     choice: &crate::global::LoginChoice,
-    typed: bool,
     key: &gitea_core::config::HostKey,
     say: &mut dyn FnMut(String, Remedy),
 ) -> Result<Option<String>, ()> {
@@ -576,7 +574,8 @@ fn wanted_login(
     }
     match (named, choice.login.as_deref()) {
         (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => {
-            let by = if typed { "--login" } else { "GEA_USER" };
+            // `--login`, or the variable that answered.
+            let by = choice.by.as_deref().unwrap_or("--login");
             say(
                 format!(
                     "git asks for {}'s credential on {key}, but {} selects {}; gea answers nothing \

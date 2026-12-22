@@ -1811,15 +1811,18 @@ fn the_credential_helper_says_when_git_names_another_user_than_the_one_selected(
                  active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\ntoken = \"me-token\"\n\n\
                  [[hosts.logins]]\nuser = \"bob\"\ntoken = \"bob-token\"\n\n";
     write_hosts(dir.path(), Some("127.0.0.1:9"), &[entry.to_owned()]);
-    let out = cmd(dir.path())
-        .env("GEA_USER", "me")
-        .args(["auth", "git-credential", "get"])
-        .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=bob\n\n")
-        .output()
-        .expect("runs");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-    let why = String::from_utf8_lossy(&out.stderr);
-    assert!(why.contains("bob") && why.contains("me"), "{why}");
+    // Named as the variable that answered.
+    for var in ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"] {
+        let out = cmd(dir.path())
+            .env(var, "me")
+            .args(["auth", "git-credential", "get"])
+            .write_stdin("protocol=http\nhost=127.0.0.1:9\nusername=bob\n\n")
+            .output()
+            .expect("runs");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(why.contains("bob") && why.contains(&format!("{var} selects me")), "{var}: {why}");
+    }
 }
 
 /// Bug this prevents: `repo set-default HOST/o/r` recording `base` on the first remote naming o/r
