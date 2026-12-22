@@ -184,12 +184,13 @@ impl GlobalOpts {
     /// The login that selects the credential: `--login`, else `GEA_USER` (or `GITEA_USER`, or
     /// `gt`'s spelling), as `--help` says. For where a credential is chosen; a command that acts
     /// on logins themselves (`auth login`, `logout`, `switch`) reads `--login` alone.
-    pub fn login_selected(&self) -> Option<String> {
-        use gitea_core::config::Env;
+    pub fn login_selected(&self, env: &dyn gitea_core::config::Env) -> Option<String> {
         self.login.clone().or_else(|| {
-            ["GEA_USER", "GITEA_USER"]
-                .into_iter()
-                .find_map(|name| crate::env::PROCESS.get(name).filter(|v| !v.trim().is_empty()))
+            ["GEA_USER", "GITEA_USER"].into_iter().find_map(|name| {
+                crate::env::lookup(name, |k| env.get(k))
+                    .map(|v| v.value)
+                    .filter(|v| !v.trim().is_empty())
+            })
         })
     }
 
@@ -762,6 +763,25 @@ fn named(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: the login the environment selects read from the process's own
+    /// environment whatever a caller was given, so a command (or a test) handing in another one
+    /// saw the wrong user. It is read from the environment given, `gt`'s spelling included.
+    #[test]
+    fn the_selected_login_is_read_from_the_environment_given() {
+        use gitea_core::config::MapEnv;
+        let none = GlobalOpts::default();
+        assert_eq!(none.login_selected(&MapEnv::new()), None);
+        for var in ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"] {
+            let env = MapEnv::new().with(var, "bob");
+            assert_eq!(none.login_selected(&env).as_deref(), Some("bob"), "{var}");
+        }
+        let typed = GlobalOpts { login: Some("ann".into()), ..GlobalOpts::default() };
+        assert_eq!(
+            typed.login_selected(&MapEnv::new().with("GEA_USER", "bob")).as_deref(),
+            Some("ann")
+        );
+    }
 
     /// Every global a follow-up carries is spelled as the root really spells it, and its value
     /// parses back to the same `GlobalOpts`.
