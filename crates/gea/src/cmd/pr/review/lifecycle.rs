@@ -227,7 +227,7 @@ pub async fn run_submit(
     };
     // Whatever refuses it from here on, a body typed in an editor or a prompt is kept.
     let submitted = finish.await.map_err(|e| match typed {
-        true => super::create::keep_draft_on(e, "your review body is", || {
+        true => super::create::keep_draft_on(e, ("your review body", false), || {
             super::create::save_draft(rt, &found, &kept_text, "md")
         }),
         false => e,

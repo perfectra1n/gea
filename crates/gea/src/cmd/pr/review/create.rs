@@ -165,8 +165,8 @@ pub struct Checked {
     comments: Vec<LineComment>,
     /// The head an editor review's lines are on (`--commit` cannot be given with it).
     pinned: Option<String>,
-    /// The editor review's fork pull ref could not be read ([`Edited::refused`]).
-    refused: bool,
+    /// What stood in for an editor review's pull ref ([`Edited::ref_state`]).
+    ref_state: RefState,
 }
 
 impl Checked {
@@ -183,7 +183,7 @@ impl Checked {
             comments.extend(comments_file::parse(&text)?);
         }
         let event = event_of(args, !comments.is_empty())?;
-        Ok(Self { event, comments, pinned: None, refused: false })
+        Ok(Self { event, comments, pinned: None, ref_state: RefState::Read })
     }
 }
 
@@ -244,12 +244,12 @@ pub async fn run(
             Some(event) => event,
             None => ask_verdict()?,
         };
-        let (pinned, refused) = (edited.commit, edited.refused);
-        let checked = Checked { event: Some(event), comments: edited.comments, pinned, refused };
+        let (pinned, ref_state) = (edited.commit, edited.ref_state);
+        let checked = Checked { event: Some(event), comments: edited.comments, pinned, ref_state };
         send(rt, globals, args, (&api, &found, me, &unchecked), checked, emit).await
     };
     sent.await.map_err(|e| {
-        keep_draft_on(e, "your review comments are", || {
+        keep_draft_on(e, ("your review comments", true), || {
             save_draft(rt, &found, &edited.text, "diff")
         })
     })
@@ -265,14 +265,15 @@ fn nothing_to_send(no_comments: bool, no_verdict: bool, body_given: bool) -> boo
 /// withheld write lost nothing, and is returned as it is.
 pub(super) fn keep_draft_on(
     mut err: Error,
-    what: &str,
+    (what, plural): (&str, bool),
     keep: impl FnOnce() -> Option<PathBuf>,
 ) -> Error {
     if gitea_core::dry_run::withheld(&err) {
         return err;
     }
     let Some(path) = keep() else { return err };
-    let saved = format!("{what} saved in {}", path.display());
+    let verb = if plural { "are" } else { "is" };
+    let saved = format!("{what} {verb} saved in {}", path.display());
     let hint = match err.ctx.hint.take() {
         Some(hint) => format!("{hint}; {saved}"),
         None => saved,
@@ -287,7 +288,7 @@ async fn send(
     globals: &GlobalOpts,
     args: &Args,
     (api, found, login, unchecked): (&Api, &common::Found, &super::lifecycle::Login, &Unchecked),
-    Checked { event, comments, pinned, refused }: Checked,
+    Checked { event, comments, pinned, ref_state }: Checked,
     emit: &mut Emit,
 ) -> Result<()> {
     let event = event.map_or_else(|| Verdict::default().required(), Ok)?;
@@ -299,27 +300,29 @@ async fn send(
         None => None,
     };
     let from_editor = pinned.clone();
-    let (head, refused) = match pinned {
-        Some(pinned) => (Some(pinned), refused),
-        None => match pull_ref(api, found).await? {
-            PullRef::At(sha) => (Some(sha), false),
-            PullRef::Missing => (None, false),
-            // The repository's own branch (or an AGit push's ref) follows the ref: its head,
-            // read before any editor, is pinned. A fork's branch does not: none is sent.
-            PullRef::Refused if follows_branch(found) => {
-                (found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|s| !s.is_empty()), false)
-            }
-            PullRef::Refused => (None, true),
+    // Without a readable pull ref, no commit is sent (Gitea takes its own ref), and an editor
+    // review's ref was read already (`ref_state`).
+    let (head, ref_state) = match (pinned, ref_state) {
+        (pinned, state) if state != RefState::Read => (pinned, state),
+        (Some(pinned), _) => (Some(pinned), RefState::Read),
+        (None, _) => match pull_ref(api, found).await? {
+            PullRef::At(sha) => (Some(sha), RefState::Read),
+            PullRef::Missing => (None, RefState::Read),
+            PullRef::Refused => (None, RefState::refused(found)),
         },
     };
-    // What a draft's commit is compared with: none when a fork's pull ref cannot be read.
-    let seen = if refused { String::new() } else { head_or_reported(head.as_deref(), found) };
-    let seen = || {
-        if refused {
-            note_unchecked(found, unchecked);
-        }
-        seen.as_str()
+    if ref_state == RefState::Unchecked {
+        note_unchecked(found, unchecked, false);
+    }
+    // What a draft's commit is compared with: the head; refused, `head.sha` where it follows the
+    // ref, or nothing.
+    let reported = found.pr.head.as_ref().map(|h| h.sha.clone()).unwrap_or_default();
+    let seen = match ref_state {
+        RefState::Read => head_or_reported(head.as_deref(), found),
+        RefState::Follows => reported.clone(),
+        RefState::Unchecked => String::new(),
     };
+    let seen = || seen.as_str();
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
     // and again before sending: a draft started in the browser meanwhile is folded in as well.
@@ -366,17 +369,26 @@ async fn send(
             }
         } else if unknown {
             // Without a login, one of the drafts in view may be the caller's own, which Gitea
-            // moves to the commit sent: `--commit`'s, or the head an editor review was written
-            // on. Asked, unless every one in view is on it already.
+            // moves to the commit sent: `--commit`'s, an editor review's, or, with none sent,
+            // its pull ref's head, which it fills in. Asked, unless every one in view is on it
+            // already (as far as can be told: with the ref unreadable, always).
             let sends = named
                 .as_deref()
                 .or(from_editor.as_deref().filter(|_| event == ReviewStateType::Pending));
-            if let Some(sends) = sends.filter(|x| drafts.iter().any(|d| d.commit_id != *x)) {
+            let target = match sends {
+                Some(sends) => Some((sends.chars().take(7).collect::<String>(), Some(sends))),
+                None if event == ReviewStateType::Pending => {
+                    Some(("the current head".to_owned(), head.as_deref()))
+                }
+                None => None,
+            };
+            if let Some((named_as, at)) = target
+                && at.is_none_or(|x| drafts.iter().any(|d| d.commit_id != x))
+            {
                 let question = format!(
-                    "A pending review in view on #{} may be yours, and Gitea would move it to {}. \
-                     Send it anyway?",
-                    found.pr.number,
-                    sends.chars().take(7).collect::<String>()
+                    "A pending review in view on #{} may be yours, and Gitea would move it to \
+                     {named_as}. Send it anyway?",
+                    found.pr.number
                 );
                 interact::confirm(args.yes, support::Action::Question(&defang_line(&question)))?;
             }
@@ -387,6 +399,23 @@ async fn send(
             // No draft, but a review pinned to a commit other than the head still has its
             // comments placed on the head's lines.
             confirm_moved_draft((None, named), seen(), found, args.yes)?;
+        }
+        // Unpinned (the ref refused), the review goes to whatever the head is when it arrives:
+        // where `head.sha` follows the ref, it is read again and a move asked about.
+        if ref_state == RefState::Follows {
+            let now = reported_head_now(api, found).await?.unwrap_or_default();
+            if !now.is_empty() && !reported.is_empty() && now != reported {
+                let short = |sha: &str| sha.chars().take(7).collect::<String>();
+                let question = format!(
+                    "#{}'s head moved from {} to {} while this review was being written, and \
+                     Gitea would file it against {}. Send it anyway?",
+                    found.pr.number,
+                    short(&reported),
+                    short(&now),
+                    short(&now)
+                );
+                interact::confirm(args.yes, support::Action::Question(&defang_line(&question)))?;
+            }
         }
         // Read again once every question is answered (an editor, a prompt, a confirmation): a
         // draft changed meanwhile, in the browser or by another run, would be overwritten with
@@ -416,8 +445,9 @@ async fn send(
             )));
         }
         let kept = draft.as_ref().map(|d| d.commit_id.clone()).filter(|c| !c.is_empty());
-        // Without a login, sending the head could move the caller's own draft off the commit it
-        // was written on, unseen: only a commit asked for (or an editor review's) is sent.
+        // Without a login, nothing of a draft in view is reused, its commit neither: only a commit
+        // asked for (or an editor review's) is sent. With none, Gitea fills in its pull ref's
+        // head, which moves the caller's own draft there too: asked about above.
         let head = if unknown && event == ReviewStateType::Pending { from_editor } else { head };
         let options = CreatePullReviewOptions {
             body: Some(body),
@@ -431,7 +461,9 @@ async fn send(
     };
     // Whatever refuses it from here on, a body typed in an editor or a prompt is kept.
     let review = finish.await.map_err(|e| match typed {
-        true => keep_draft_on(e, "your review body is", || save_draft(rt, found, &kept_text, "md")),
+        true => keep_draft_on(e, ("your review body", false), || {
+            save_draft(rt, found, &kept_text, "md")
+        }),
         false => e,
     })?;
 
@@ -572,6 +604,27 @@ fn confirm_moved_commit(
     interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
 
+/// What stands in for `refs/pull/N/head` when a review is written: the ref itself (or nothing
+/// to read, the ref not being there); or, when it may not be read, the pull request's own
+/// `head.sha` where that follows it ([`follows_branch`]), or nothing at all. Without the ref, no
+/// commit is ever sent: Gitea takes its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RefState {
+    #[default]
+    Read,
+    /// Refused; `head.sha`, read before and after, is checked for a move.
+    Follows,
+    /// Refused; nothing to check a move against ([`note_unchecked`] says why).
+    Unchecked,
+}
+
+impl RefState {
+    /// The state for a pull ref that was `refused`.
+    fn refused(found: &common::Found) -> Self {
+        if follows_branch(found) { Self::Follows } else { Self::Unchecked }
+    }
+}
+
 /// Whether this run has said that a moved head is not checked ([`note_unchecked`]): made once a
 /// run, so the note is said once a run.
 #[derive(Debug, Default)]
@@ -605,15 +658,29 @@ async fn pull_ref(api: &Api, found: &common::Found) -> Result<PullRef> {
 }
 
 /// Say, once a run, that whether #N's head moved is not checked: its pull ref could not be read,
-/// and the head the pull request reports (a fork's branch) is no stand-in for it.
-fn note_unchecked(found: &common::Found, unchecked: &Unchecked) {
-    if !unchecked.0.replace(true) {
-        let n = found.pr.number;
-        support::aside(&format!(
-            "refs/pull/{n}/head could not be read (no access to the repository's code, or a \
-             token without read:repository), so whether #{n}'s head moved is not checked"
-        ));
+/// and the head the pull request reports is no stand-in for it, by cause: a fork's branch, or a
+/// closed or merged pull request's, whose ref stays put. `diff`: an `--in-editor` review, whose
+/// diff was Gitea's own, of that ref.
+fn note_unchecked(found: &common::Found, unchecked: &Unchecked, diff: bool) {
+    if unchecked.0.replace(true) {
+        return;
     }
+    let n = found.pr.number;
+    let open = found.pr.state == gitea_model::StateType::Open && !found.pr.merged;
+    let cause = match (open, found.pr.merged) {
+        (true, _) => "its head is a fork's branch, which the ref need not follow",
+        (false, true) => "it is merged, and its ref stays where it was merged",
+        (false, false) => "it is closed, and its ref stays where it was closed",
+    };
+    let diff = if diff {
+        "; the diff shown was Gitea's own, of that ref, and the review is sent unpinned"
+    } else {
+        ""
+    };
+    support::aside(&format!(
+        "refs/pull/{n}/head could not be read (no access to the repository's code, or a token \
+         without read:repository), and {cause}, so whether #{n}'s head moved is not checked{diff}"
+    ));
 }
 
 /// Whether the pull request's `head.sha` stands in for a `refs/pull/N/head` that may not be
@@ -649,7 +716,7 @@ pub(crate) async fn base_head_now(
     match pull_ref(api, found).await? {
         PullRef::At(sha) => return Ok(Some(sha)),
         PullRef::Refused if !follows_branch(found) => {
-            note_unchecked(found, unchecked);
+            note_unchecked(found, unchecked, false);
             return Ok(None);
         }
         PullRef::Refused | PullRef::Missing => {}
@@ -820,21 +887,16 @@ fn refuse_over(
         // Written on the diff: rerunning the same way opens it again. Where they were saved, if
         // they were, is said by what saved them (`keep_draft_on`).
         (true, chosen) if args.in_editor => {
-            let mut rerun = String::from("--in-editor --pending");
-            if chosen {
-                rerun.push_str(&format!(" in place of {flag}"));
-            }
+            let mut rerun = found.command(host, &format!("pr review {n} --in-editor --pending"));
             match (&args.body.body, &args.body.body_file) {
-                (Some(text), _) => {
-                    rerun.push_str(&format!(" -b {}", gitea_core::dry_run::shell_word(text)))
-                }
-                (None, Some(file)) if file != "-" => {
-                    rerun.push_str(&format!(" -F {}", gitea_core::dry_run::shell_word(file)));
-                }
+                (Some(text), _) => rerun = rerun.flag_value("-b", text),
+                (None, Some(file)) if file != "-" => rerun = rerun.flag_value("-F", file),
                 _ => {}
             }
+            let instead = if chosen { format!(" (in place of {flag})") } else { String::new() };
             format!(
-                "run it again with {rerun}, writing this review's inline comments in again; then "
+                "run it again as `{rerun}`{instead}, writing this review's inline comments in \
+                 again; then "
             )
         }
         (true, true) => format!(
@@ -851,7 +913,7 @@ fn refuse_over(
         format!("{keep}finish the draft with `{submit}`, or discard it with `{delete}`")
     } else if drafts.len() > 1 {
         // `submit` would be refused too: without a login, several drafts cannot be told apart.
-        "use a token with read:user, to tell whose each draft is".to_owned()
+        format!("{keep}use a token with read:user, to tell whose each draft is")
     } else {
         format!(
             "{keep}finish your draft with `{submit}`, or use a token with read:user to tell whose \
@@ -977,16 +1039,22 @@ async fn comments_on_diff(
 ) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
     let reported = found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty());
-    // Pinned to the pull ref, or, with none readable, the head the pull request reports: a
-    // diff-based review is never sent unpinned. Without a readable ref, the review is pinned to the reported head, so that is what is
-    // checked for a move, read again from the pull request: a fork's too, as what is pinned is
-    // its branch. (A fork's is not compared with a draft's commit afterwards: `refused`.)
-    let (commit, was, at_ref, refused) = match pull_ref(api, found).await? {
-        PullRef::At(sha) => (Some(sha.clone()), sha, true, false),
-        state => {
-            let refused = matches!(state, PullRef::Refused) && !follows_branch(found);
-            (reported.clone(), reported.clone().unwrap_or_default(), false, refused)
+    // Pinned to the pull ref; with the ref not there, to the head the pull request reports;
+    // with the ref refused, to nothing (Gitea takes its own). Checked for a move against what it
+    // is pinned to, or, refused, against `head.sha` where that follows the ref; not at all where
+    // nothing does, which the note says.
+    let (commit, was, at_ref, ref_state) = match pull_ref(api, found).await? {
+        PullRef::At(sha) => (Some(sha.clone()), sha, true, RefState::Read),
+        PullRef::Missing => {
+            (reported.clone(), reported.clone().unwrap_or_default(), false, RefState::Read)
         }
+        PullRef::Refused => match RefState::refused(found) {
+            RefState::Unchecked => {
+                note_unchecked(found, unchecked, true);
+                (None, String::new(), false, RefState::Unchecked)
+            }
+            state => (None, reported.clone().unwrap_or_default(), false, state),
+        },
     };
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
@@ -1019,7 +1087,7 @@ async fn comments_on_diff(
     let seed = diff_review::annotate(found.index(), &found.slug, &diff, &existing);
     let edited = editor.edit(&seed, Ext::Diff)?;
     match diff_review::parse(&diff, &seed, &edited) {
-        Ok(comments) => Ok(Edited { comments, text: edited, commit, refused }),
+        Ok(comments) => Ok(Edited { comments, text: edited, commit, ref_state }),
         Err(refused) => {
             let kept = match keep(&edited) {
                 Some(path) => format!("; your comments are saved in {}", path.display()),
@@ -1038,9 +1106,8 @@ struct Edited {
     /// The head the diff was downloaded for, which the comments' lines are on: the review is
     /// posted against it, so a push while the editor was open does not move them.
     commit: Option<String>,
-    /// A fork's pull ref could not be read, so no moved head is checked: nor is a draft's
-    /// commit compared with `commit`, the fork's branch, afterwards.
-    refused: bool,
+    /// What stood in for the pull ref: [`RefState`], carried into sending.
+    ref_state: RefState,
 }
 
 /// Keep text typed for a review that was then refused (an editor session's comments, a body),
@@ -1725,6 +1792,7 @@ mod tests {
             "-R",
             "o/r",
             "--pending",
+            "--yes",
             "-b",
             "mine",
             "--line",
@@ -1763,21 +1831,120 @@ mod tests {
         assert!(e.to_string().contains("changed"), "{e}");
     }
 
-    /// Bug this prevents: with the pull ref refused, a pull request from the repository itself
-    /// was sent with no commit, though its `head.sha`, read before any editor, follows the same
-    /// branch: it is pinned to that.
+    /// The routes of an open #42 from `o/r` itself, its pull ref refused, whose head is `first`
+    /// when the pull request is first read and `then` after.
+    fn same_repo_refused(
+        first: &str,
+        then: &str,
+        me: Canned,
+    ) -> Arc<gitea_core::http::FakeTransport> {
+        let pr = |sha: &str| {
+            format!(
+                r#"{{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{{"ref":"feature","label":"feature","sha":"{sha}","repo":{{"full_name":"o/r","name":"r","owner":{{"login":"o"}}}}}},"base":{{"ref":"main","label":"main","sha":"def","repo":{{"full_name":"o/r","name":"r","owner":{{"login":"o"}}}}}}}}"#
+            )
+        };
+        editor_fake_moving((&pr(first), &pr(then)), refused_ref(), me, ("[]", "[]"))
+    }
+
+    /// Bug this prevents: with the pull ref refused, a review of a pull request from the
+    /// repository itself was pinned to its `head.sha`, a guess at the ref. No commit is sent when
+    /// the ref cannot be read; Gitea takes its own.
     #[test]
-    fn with_a_refused_pull_ref_a_same_repository_review_is_pinned_to_its_head() {
-        let same = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}}}"#;
-        let fake =
-            editor_fake(same, refused_ref(), Canned::json(200, r#"{"login":"me"}"#), ("[]", "[]"));
+    fn with_a_refused_pull_ref_no_commit_is_ever_sent() {
+        let fake = same_repo_refused("abc", "abc", Canned::json(200, r#"{"login":"me"}"#));
         testing::run_argv(
             &["pr", "review", "42", "-R", "o/r", "-a"],
             fake.clone(),
             testing::checkout,
         )
         .unwrap();
-        assert_eq!(sent(&fake)["commit_id"], "abc");
+        assert!(
+            sent(&fake).get("commit_id").is_none_or(serde_json::Value::is_null),
+            "{}",
+            sent(&fake)
+        );
+    }
+
+    /// Bug this prevents: unpinned (the ref refused), a review of an open pull request from the
+    /// repository itself went to whatever was pushed while it was written. Its `head.sha`, read
+    /// before and again after, is compared: a move is asked about, with --yes off a terminal.
+    #[test]
+    fn with_a_refused_pull_ref_a_moved_same_repository_head_is_asked_about() {
+        let fake = same_repo_refused("abc", "m0ved", Canned::json(200, r#"{"login":"me"}"#));
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("m0ved") && e.to_string().contains("--yes"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: with the pull ref refused, nothing said why no move was checked for a
+    /// fork, or a closed pull request; the note says, by cause.
+    #[test]
+    fn the_unchecked_note_says_its_cause() {
+        let closed = r#"{"number":42,"title":"t","state":"closed","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"feature","label":"feature","sha":"abc","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def"}}"#;
+        for (pr, cause) in [(PR, "fork"), (closed, "closed")] {
+            let said = testing::asides(|| {
+                let fake = editor_fake(
+                    pr,
+                    refused_ref(),
+                    Canned::json(200, r#"{"login":"me"}"#),
+                    ("[]", "[]"),
+                );
+                let argv = ["pr", "review", "42", "-R", "o/r", "-c", "-b", "x"];
+                testing::run_argv(&argv, fake, testing::checkout).unwrap();
+            });
+            let note = said
+                .iter()
+                .find(|s| s.contains("not checked"))
+                .unwrap_or_else(|| panic!("{said:?}"));
+            assert!(note.contains(cause) && note.contains("read:repository"), "{note}");
+        }
+    }
+
+    /// Bug this prevents: without a login, `--pending` with no commit was sent without a word,
+    /// though Gitea fills the empty commit with its pull ref's head and moves the caller's own
+    /// draft there, if one in view is theirs. Asked, unless every draft in view is on that head.
+    #[test]
+    fn with_no_login_a_pending_review_asks_before_gitea_moves_a_draft_to_the_head() {
+        let on = |commit: &str| {
+            format!(
+                r#"[{{"id":7,"state":"PENDING","body":"theirs","commit_id":"{commit}","user":{{"login":"someone"}}}}]"#
+            )
+        };
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "-b",
+            "x",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let fake = fake_as(&on("0ld"), no_read_user());
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(e.to_string().contains("current head") && e.to_string().contains("--yes"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        let fake = fake_as(&on("abc"), no_read_user());
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+    }
+
+    /// Bug this prevents: without a login and two drafts in view, the hint dropped how to add
+    /// this review's comments to a draft, along with the `submit` it no longer offers.
+    #[test]
+    fn with_no_login_and_two_drafts_the_hint_keeps_how_to_add_the_comments() {
+        let fake = fake_as(MY_DRAFT, no_read_user());
+        let argv = ["pr", "review", "42", "-R", "o/r", "--line", "README.md:1=x"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("add --pending") && hint.contains("read:user"), "{hint}");
     }
 
     /// Bug this prevents: the refusal after `--in-editor` pointed at "the file named below" even
@@ -1802,8 +1969,15 @@ mod tests {
             refuse_over(&found(), &host(), &ReviewStateType::Comment, (&mine_draft(), true), &a, 1)
                 .unwrap_err();
         let hint = e.ctx.hint.clone().unwrap_or_default();
-        assert!(hint.contains("--in-editor --pending in place of --comment"), "{hint}");
-        assert!(hint.contains("-b 'needs work'"), "{hint}");
+        assert!(hint.contains("in place of --comment"), "{hint}");
+        // Bug this prevents: the command written out by hand, without the pull request or the
+        // repository it is on.
+        let rerun = hint.split('`').find(|c| c.contains("--in-editor")).expect("a command");
+        assert!(
+            rerun.contains("pr review 42 --in-editor --pending") && rerun.contains("-R o/r"),
+            "{rerun}"
+        );
+        assert!(rerun.contains("-b 'needs work'"), "{rerun}");
     }
 
     /// Bug this prevents: without a login and two drafts in view, the refusal of a verdict
@@ -1990,14 +2164,14 @@ mod tests {
     fn the_unknown_login_note_shows_only_with_a_draft_in_view() {
         let said = testing::asides(|| {
             let fake = fake_as("[]", no_read_user());
-            let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "b"];
+            let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "--yes", "-b", "b"];
             testing::run_argv(&argv, fake, testing::checkout).unwrap();
         });
         assert!(said.iter().all(|s| !s.contains("who you are")), "{said:?}");
         let said = testing::asides(|| {
             let theirs = r#"[{"id":7,"state":"PENDING","user":{"login":"someone"}}]"#;
             let fake = fake_as(theirs, no_read_user());
-            let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "b"];
+            let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "--yes", "-b", "b"];
             testing::run_argv(&argv, fake, testing::checkout).unwrap();
         });
         assert_eq!(said.iter().filter(|s| s.contains("who you are")).count(), 1, "{said:?}");
@@ -2057,6 +2231,7 @@ mod tests {
             "-R",
             "o/r",
             "--pending",
+            "--yes",
             "-b",
             "mine",
             "--line",
@@ -2080,6 +2255,7 @@ mod tests {
             "-R",
             "o/r",
             "--pending",
+            "--yes",
             "--line",
             "README.md:1=x",
             "--no-input",
@@ -2333,16 +2509,27 @@ mod tests {
         pr: &str,
         pull_ref: Canned,
         me: Canned,
+        lists: (&str, &str),
+    ) -> Arc<gitea_core::http::FakeTransport> {
+        editor_fake_moving((pr, pr), pull_ref, me, lists)
+    }
+
+    /// [`editor_fake`], #42 read as `pr_first` the first time and `pr_then` after.
+    fn editor_fake_moving(
+        (pr_first, pr_then): (&str, &str),
+        pull_ref: Canned,
+        me: Canned,
         (first, then): (&str, &str),
     ) -> Arc<gitea_core::http::FakeTransport> {
         let lists = std::sync::atomic::AtomicUsize::new(0);
         let (first, then) = (first.to_owned(), then.to_owned());
-        let f = testing::on(
-            testing::transport(),
-            "GET",
-            "/api/v1/repos/o/r/pulls/42",
-            Canned::json(200, pr.to_owned()),
-        );
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let (pr_first, pr_then) = (pr_first.to_owned(), pr_then.to_owned());
+        let f =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls/42", move |_| {
+                let at_first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                Canned::json(200, if at_first { pr_first.clone() } else { pr_then.clone() })
+            });
         let f = testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42.diff", Canned::text(200, DIFF));
         let f = testing::on(f, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", pull_ref);
         let f = testing::on(f, "GET", "/api/v1/user", me);
@@ -2590,24 +2777,48 @@ mod tests {
         testing::api(Arc::new(f))
     }
 
-    /// Bug this prevents: with a fork's pull ref refused, the editor review's moved-head check
-    /// was skipped, though the review is pinned to the head the pull request reported, which the
-    /// pull request read again can be compared with. A move is refused; none goes ahead, pinned.
-    #[tokio::test]
-    async fn with_a_refused_fork_ref_the_reported_head_is_checked() {
+    /// Bug this prevents: an `--in-editor` review of a fork whose pull ref was refused was pinned
+    /// to the reported head (the fork's branch) and checked against it, though neither stands
+    /// in for the ref. It is sent unpinned, and the note says the diff was Gitea's, of its ref.
+    #[test]
+    fn with_a_refused_fork_ref_an_editor_review_is_unpinned_and_says_why() {
         let mut at = found();
         at.pr.head = Some(gitea_model::PrBranchInfo { sha: "a".repeat(40), ..Default::default() });
         let editor = Interact::for_test(NIT_EDITOR);
-        let e = comments_on_diff(
-            &refused_fork_api(&"b".repeat(40)),
-            &at,
-            &editor,
-            &Unchecked::default(),
-            |_| None,
-        )
-        .await
-        .unwrap_err();
-        assert!(e.to_string().contains("moved"), "{e}");
+        let mut result = None;
+        let said = testing::asides(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let api = refused_fork_api(&"b".repeat(40));
+            result = Some(rt.block_on(comments_on_diff(
+                &api,
+                &at,
+                &editor,
+                &Unchecked::default(),
+                |_| None,
+            )));
+        });
+        let edited = result.expect("ran").expect("not refused");
+        assert_eq!(edited.commit, None);
+        assert!(said.iter().any(|s| s.contains("diff")), "{said:?}");
+    }
+
+    /// Bug this prevents: with the pull ref refused, the moved-head check was skipped for every
+    /// pull request, though for one from the repository itself `head.sha` is the same branch the
+    /// ref follows. It is compared against the pull request read again; only a fork's is skipped.
+    /// Bug this prevents: an `--in-editor` review of a pull request from the repository itself,
+    /// its pull ref refused, was pinned to its `head.sha`: no commit is sent without the ref.
+    #[tokio::test]
+    async fn with_a_refused_pull_ref_a_same_repository_editor_review_is_unpinned() {
+        let mut at = found();
+        let repo = gitea_model::Repository { full_name: "o/r".to_owned(), ..Default::default() };
+        at.pr.head = Some(gitea_model::PrBranchInfo {
+            sha: "a".repeat(40),
+            r#ref: "feature".to_owned(),
+            label: "feature".to_owned(),
+            repo: Some(repo),
+            ..Default::default()
+        });
+        let editor = Interact::for_test(NIT_EDITOR);
         let edited = comments_on_diff(
             &refused_fork_api(&"a".repeat(40)),
             &at,
@@ -2617,12 +2828,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(edited.commit.as_deref(), Some("a".repeat(40).as_str()));
+        assert_eq!(edited.commit, None);
     }
 
-    /// Bug this prevents: with the pull ref refused, the moved-head check was skipped for every
-    /// pull request, though for one from the repository itself `head.sha` is the same branch the
-    /// ref follows. It is compared against the pull request read again; only a fork's is skipped.
     #[tokio::test]
     async fn with_a_refused_pull_ref_a_same_repository_head_is_still_checked() {
         let mut at = found();
@@ -2702,8 +2910,19 @@ mod tests {
         let changed =
             r#"[{"id":7,"state":"PENDING","body":"a, edited","user":{"login":"someone"}}]"#;
         let fake = fake_listing(one, changed, no_read_user(), "abc");
-        let argv =
-            ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "x", "--line", "README.md:1=x"];
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--yes",
+            "-b",
+            "x",
+            "--line",
+            "README.md:1=x",
+        ];
         let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
         assert!(e.to_string().contains("a pending review in view on #42 changed"), "{e}");
     }
@@ -2773,6 +2992,11 @@ mod tests {
         let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
         assert!(e.to_string().contains("move") && e.to_string().contains("--yes"), "{e}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        // The comments written were kept in a file the hint names: not left behind by a test.
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        if let Some(path) = hint.rsplit("saved in ").next().filter(|_| hint.contains("saved in ")) {
+            let _ = std::fs::remove_file(path.trim());
+        }
         // All on the head already: nothing would move.
         let there = on("abc");
         let fake = editor_fake(PR, pull_ref("abc"), no_read_user(), (&there, &there));
@@ -2866,15 +3090,21 @@ mod tests {
     /// write does not (nothing was lost), and nothing is saved for it.
     #[test]
     fn a_failure_after_the_editor_keeps_the_draft() {
-        let e = keep_draft_on(usage("refused by the server"), "your review comments", || {
-            Some(PathBuf::from("/kept.diff"))
-        });
+        let e =
+            keep_draft_on(usage("refused by the server"), ("your review comments", true), || {
+                Some(PathBuf::from("/kept.diff"))
+            });
         let hint = e.ctx.hint.clone().unwrap_or_default();
         assert!(hint.contains("/kept.diff"), "{hint}");
+        // The verb is keep_draft_on's, by number.
+        assert!(hint.contains("your review comments are saved in"), "{hint}");
+        let e =
+            keep_draft_on(usage("x"), ("your review body", false), || Some(PathBuf::from("/b.md")));
+        assert!(e.ctx.hint.unwrap_or_default().contains("your review body is saved in"));
 
         let withheld = Error::new(ErrorKind::DryRunWithheld { what: "POST x".to_owned() });
         let mut saved = false;
-        let e = keep_draft_on(withheld, "your review comments", || {
+        let e = keep_draft_on(withheld, ("your review comments", true), || {
             saved = true;
             None
         });
