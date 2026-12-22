@@ -1474,6 +1474,24 @@ mod tests {
         assert!(e.to_string().contains("typo"), "{e}");
     }
 
+    /// Bug this prevents: labels whose names differ in case alone (`Bug`, `bug`) taken as two
+    /// names, where MySQL, whose collation ignores case, takes both for `bug`, and Gitea lists
+    /// only the issues that carry both.
+    #[test]
+    fn labels_that_differ_in_case_alone_share_their_name() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            t::one_page(r#"[{"id": 1, "name": "Bug"}, {"id": 2, "name": "bug"}]"#),
+        );
+        let argv = ["issue", "list", "-R", "o/r", "-l", "bug"];
+        let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        let e = result.expect_err("a shared name");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("ids 1, 2"), "{e}");
+    }
+
     /// Bug this prevents: a label that exists refused on MySQL, whose collation ignores case:
     /// Gitea filtered by `bug` for `-l Bug`, and the first result, carrying `bug`, was taken for
     /// one the filter let through unasked.

@@ -628,14 +628,19 @@ pub async fn listed_label_names(
             pick(&repo, name, label_name, Matching::IgnoreCase).ok().map(|l| l.name.clone())
         });
         if let Some(spelled) = spelled {
-            let shared: Vec<String> =
-                repo.iter().filter(|l| l.name == spelled).map(|l| l.id.to_string()).collect();
+            // Names that differ in case alone are one on MySQL, whose collation ignores case.
+            let shared: Vec<String> = repo
+                .iter()
+                .filter(|l| same_name_ci(&l.name, &spelled))
+                .map(|l| l.id.to_string())
+                .collect();
             if let [_, _, ..] = shared.as_slice() {
                 // raw on purpose: the name the user typed, quoted
                 return Err(usage(format!(
-                    "{spelled:?} is the name of {} labels of {slug} (ids {}), and Gitea lists \
-                     only the issues that carry every label of a name, which it takes by name \
-                     alone: rename all but one of them to filter by it",
+                    "{spelled:?} is the name of {} labels of {slug} (ids {}), in one case or \
+                     another, and Gitea lists only the issues that carry every label of a name, \
+                     which it takes by name alone (in any case on MySQL): rename all but one of \
+                     them to filter by it",
                     shared.len(),
                     shared.join(", ")
                 )));
@@ -726,10 +731,11 @@ pub async fn listed_milestone_names(
 }
 
 /// What to send for the milestones of `all` titled `title`: the title, when one has it; their
-/// ids, when several do, which Gitea reads as ids unless a milestone is titled so.
+/// ids, when several do (in one case or another, which MySQL takes as one title), which Gitea
+/// reads as ids unless a milestone is titled so.
 fn titled(all: &[Milestone], title: &str, slug: &RepoSlug) -> Result<Vec<String>> {
     let ids: Vec<String> =
-        all.iter().filter(|m| m.title == title).map(|m| m.id.to_string()).collect();
+        all.iter().filter(|m| same_name_ci(&m.title, title)).map(|m| m.id.to_string()).collect();
     if ids.len() < 2 {
         return Ok(vec![title.to_owned()]);
     }
@@ -1961,6 +1967,10 @@ mod tests {
         ]));
         assert_eq!(titled(&all, "v1", &slug).unwrap(), ["7", "9"]);
         assert_eq!(titled(&all, "v2", &slug).unwrap(), ["v2"]);
+        // Bug this prevents: titles that differ in case alone taken as two, where MySQL takes
+        // one of them for either.
+        let cased = of(serde_json::json!([{"id": 7, "title": "v1"}, {"id": 8, "title": "V1"}]));
+        assert_eq!(titled(&cased, "v1", &slug).unwrap(), ["7", "8"]);
         let all = of(serde_json::json!([
             {"id": 7, "title": "v1"}, {"id": 9, "title": "v1"}, {"id": 10, "title": "9"},
         ]));
