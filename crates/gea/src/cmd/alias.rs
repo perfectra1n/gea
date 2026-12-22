@@ -169,9 +169,15 @@ fn set(args: &SetArgs) -> Result<()> {
     }
     let note = match outcome {
         // raw on purpose: the alias name the user typed
-        Set::Replaced { old } => format!("{name} was {old:?}, now {expansion:?}"),
-        // raw on purpose: the alias name the user typed
-        Set::Added | Set::Unchanged => format!("{name} expands to {expansion:?}"),
+        Set::Replaced { old } => format!(
+            "{name} was {}, now {}",
+            crate::output::table::defang_quoted(&old),
+            crate::output::table::defang_quoted(expansion)
+        ),
+        Set::Added | Set::Unchanged => {
+            // raw on purpose: the alias name the user typed
+            format!("{name} expands to {}", crate::output::table::defang_quoted(expansion))
+        }
     };
     support::note(&Term::detect(), &note);
     Ok(())
@@ -200,8 +206,9 @@ fn set_in(config: &mut Config, name: &str, expansion: &str, clobber: bool) -> Re
         Some(old) if clobber => Set::Replaced { old },
         Some(old) => {
             return Err(support::usage(format!(
-                "{} already expands to {old:?}; pass --clobber to replace it",
-                crate::output::table::defang_quoted(name)
+                "{} already expands to {}; pass --clobber to replace it",
+                crate::output::table::defang_quoted(name),
+                crate::output::table::defang_quoted(&old)
             )));
         }
     };
@@ -245,9 +252,10 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     };
     if head.starts_with('-') {
         return Err(support::usage(format!(
-            "the expansion for {} starts with the flag {head:?}; it has to start with a \
+            "the expansion for {} starts with the flag {}; it has to start with a \
              command, because that is the word gea will look up",
-            crate::output::table::defang_quoted(name)
+            crate::output::table::defang_quoted(name),
+            crate::output::table::defang_quoted(head)
         )));
     }
     let known_command = super::completion::command_names().iter().any(|c| c == head);
@@ -354,7 +362,10 @@ fn delete(args: &DeleteArgs) -> Result<()> {
     let deleted = delete_in(&mut config, &names)?;
     config.save()?;
     for (name, expansion) in &deleted {
-        support::note(&term, &format!("deleted {name} ({expansion:?})"));
+        support::note(
+            &term,
+            &format!("deleted {name} ({})", crate::output::table::defang_quoted(expansion)),
+        );
     }
     Ok(())
 }
@@ -771,7 +782,10 @@ fn expand_words(
         let (mut substituted, leftover) = substitute(name, &words, &args)?;
         if substituted.is_empty() {
             // Only reachable from a hand-edited `aliases = { x = "" }`; `set` refuses it.
-            return Err(support::usage(format!("the alias {head:?} expands to nothing")));
+            return Err(support::usage(format!(
+                "the alias {} expands to nothing",
+                crate::output::table::defang_quoted(&head)
+            )));
         }
         seen.push(head);
         // The chain continues from the expansion's own first word.
@@ -896,6 +910,14 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: an expansion's flag quoted with Rust's debug quoting (`\u{1b}`),
+    /// which is not gea's to choose; it is quoted with `defang_quoted`.
+    #[test]
+    fn an_expansion_flag_is_quoted_defanged() {
+        let e = check_expansion("x", "-\u{1b}x", &BTreeMap::new()).unwrap_err().to_string();
+        assert!(e.contains("\"-^[x\""), "{e}");
+    }
 
     /// **Security.** Bug this prevents: `gea alias set x 'boo;rm\x1b]0;t\x07'` answered with
     /// `gea raw search boo;rm…` pasted as it was, a command that runs something else and an
