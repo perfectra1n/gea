@@ -227,15 +227,16 @@ pub fn find_in<'a>(
             return Err(usage(format!(
                 "board {id} is called {}, not {}; give its title with --id, or drop --id",
                 crate::output::table::defang_quoted_prose(&board.title),
-                crate::output::table::defang_quoted(name)
+                crate::output::table::defang_quoted_prose(name)
             )));
         }
         return Ok(board);
     }
     pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
-        Miss::None { .. } => {
-            not_found(&format!("no board called {}", crate::output::table::defang_quoted(name)))
-        }
+        Miss::None { .. } => not_found(&format!(
+            "no board called {}",
+            crate::output::table::defang_quoted_prose(name)
+        )),
         Miss::Ambiguous { hits } => ambiguous(scope, name, &hits, by),
     })
 }
@@ -268,7 +269,7 @@ fn matching(name: &str, hits: &[&ProjectRef]) -> String {
     format!(
         "{} boards match {} ignoring case (ids {ids})",
         hits.len(),
-        crate::output::table::defang_quoted(name)
+        crate::output::table::defang_quoted_prose(name)
     )
 }
 
@@ -307,7 +308,7 @@ pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
         |miss| match miss {
             Miss::None { known } => not_found(&format!(
                 "no column called {} on {}. It has: {}",
-                crate::output::table::defang_quoted(name),
+                crate::output::table::defang_quoted_prose(name),
                 crate::output::table::defang_quoted_prose(&board.title),
                 known.join(", ")
             )),
@@ -315,7 +316,7 @@ pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
                 "{} columns on {} are called {}; rename one",
                 hits.len(),
                 crate::output::table::defang_quoted_prose(&board.title),
-                crate::output::table::defang_quoted(name)
+                crate::output::table::defang_quoted_prose(name)
             )),
         },
     )
@@ -759,12 +760,12 @@ pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<V
             |miss| match miss {
                 Miss::None { .. } => not_found(&format!(
                     "no column called {} on this board",
-                    crate::output::table::defang_quoted(name)
+                    crate::output::table::defang_quoted_prose(name)
                 )),
                 Miss::Ambiguous { hits } => usage(format!(
                     "{} columns on this board are called {}; rename one",
                     hits.len(),
-                    crate::output::table::defang_quoted(name)
+                    crate::output::table::defang_quoted_prose(name)
                 )),
             },
         )?;
@@ -796,6 +797,15 @@ fn not_found(msg: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a board or column title the user typed quoted as a name in a
+    /// message, so a joined emoji or a direction mark in it came out escaped. A title is prose.
+    #[test]
+    fn a_typed_title_is_quoted_as_prose() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let said = matching(&format!("for the {family}"), &[]);
+        assert!(said.contains(&format!("\"for the {family}\"")), "{said:?}");
+    }
     use crate::cmd::project::model::Column;
 
     /// Bug this prevents: a recovered draft's missing board said to be perhaps out of sight
