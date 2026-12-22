@@ -350,6 +350,29 @@ pub fn defang_block(text: &str) -> String {
     escape(text, Keep::Layout)
 }
 
+/// [`defang_block`] for output a program wrote to its own terminal (a job's log): each line's
+/// run of `\r`-separated segments is reduced to its last segment, which is what that terminal
+/// showed (a progress bar's final state), and the rest is defanged as a block.
+///
+/// Only for logs. A description, a comment or a diff keeps [`defang_block`]'s rule, which shows
+/// a `\r` as `^M`: there the text before it is something a reader must see, not a redrawn line.
+pub fn defang_overprinted(text: &str) -> String {
+    if !text.contains('\r') {
+        return defang_block(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, end) = match line.strip_suffix("\r\n") {
+            Some(body) => (body, "\r\n"),
+            None => line.strip_suffix('\n').map_or((line, ""), |body| (body, "\n")),
+        };
+        let shown = body.rsplit('\r').next().unwrap_or(body);
+        out.push_str(&defang_block(shown));
+        out.push_str(end);
+    }
+    out
+}
+
 /// Which harmless control characters survive [`escape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Keep {

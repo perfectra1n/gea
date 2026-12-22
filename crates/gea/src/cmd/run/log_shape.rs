@@ -112,9 +112,11 @@ pub(crate) fn shape(log: &str, how: &LogShape, steps: &[StepWindow]) -> String {
 
 /// Log text as it may reach the screen: defanged on a terminal, since a log is whatever a step
 /// printed — any contributor's code — and a terminal executes the escape sequences written to it.
-/// Into a pipe it is passed on as sent, colour codes and all, for a tool that wants the bytes.
+/// A progress bar's redrawn line shows as its last state, as it did on the job's own terminal
+/// ([`crate::output::table::defang_overprinted`]). Into a pipe it is passed on as sent, colour
+/// codes and all, for a tool that wants the bytes.
 pub(crate) fn for_terminal(term: &Term, text: &str) -> String {
-    crate::cmd::diff_view::sanitize(text, !term.tty)
+    if term.tty { crate::output::table::defang_overprinted(text) } else { text.to_owned() }
 }
 
 #[cfg(test)]
@@ -159,6 +161,17 @@ mod tests {
             ),
             "a\n\nb\n"
         );
+    }
+
+    /// Bug this prevents: a job's progress bar (`10%\r50%\r100%`) filling the terminal with
+    /// `^M`s. On a terminal a run of `\r`-separated segments shows as its last segment, which is
+    /// what the job's own terminal showed; the rest of the log is defanged as before, and a pipe
+    /// still gets every byte.
+    #[test]
+    fn an_overprinted_line_shows_its_last_segment_on_a_terminal() {
+        let log = "fetch 10%\rfetch 50%\rfetch 100%\ncrlf\r\nx\x1b]0;t\x07\n";
+        assert_eq!(for_terminal(&Term::tty(80), log), "fetch 100%\ncrlf\r\nx^[]0;t^G\n");
+        assert_eq!(for_terminal(&Term::piped(), log), log);
     }
 
     #[test]
