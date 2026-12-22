@@ -341,7 +341,45 @@ fn ids_among(
                 miss.into_error(LABEL, name, slug, &scope.collection(), |l| l.id.to_string())
             })
         })
-        .collect()
+        .collect::<Result<Vec<LabelId>>>()
+        .and_then(|ids| {
+            let chosen: Vec<&Label> =
+                ids.iter().filter_map(|id| repo.iter().chain(org).find(|l| l.id == *id)).collect();
+            refuse_exclusive_pairs(&chosen)?;
+            Ok(ids)
+        })
+}
+
+/// The scope of an exclusive label, as Gitea reads it (`Label.ExclusiveScope`): its name up to
+/// its last `/`, when that is neither its first nor its last character; `None` for a label that
+/// is not exclusive.
+fn exclusive_scope(label: &Label) -> Option<&str> {
+    if !label.exclusive {
+        return None;
+    }
+    let at = label.name.rfind('/')?;
+    (at > 0 && at < label.name.len() - 1).then(|| &label.name[..at])
+}
+
+/// Refuse two of `labels` that exclude each other: exclusive, in one scope. Gitea keeps one of
+/// them without a word (the last in name order, or the last added), so asking for both says
+/// nothing that will be done.
+fn refuse_exclusive_pairs(labels: &[&Label]) -> Result<()> {
+    for (i, a) in labels.iter().enumerate() {
+        let Some(scope) = exclusive_scope(a) else { continue };
+        if let Some(b) =
+            labels[i + 1..].iter().find(|b| b.id != a.id && exclusive_scope(b) == Some(scope))
+        {
+            return Err(usage(format!(
+                "labels {} and {} exclude each other (scope {}); an issue carries one of them, \
+                 so pass one",
+                crate::output::table::defang_quoted(&a.name),
+                crate::output::table::defang_quoted(&b.name),
+                crate::output::table::defang_quoted(scope)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The labels `slug`'s issues can carry, as far as `names` need: the repository's, and its
@@ -1357,6 +1395,32 @@ mod tests {
             Miss::None { known } => format!("none of {known:?}"),
             Miss::Ambiguous { hits } => format!("ambiguous: {hits:?}"),
         })
+    }
+
+    /// Bug this prevents: `--add-label prio/high --add-label prio/low` (or `-l` twice on a
+    /// create) leaving one of them in silence: Gitea keeps one label per exclusive scope. Two of
+    /// one scope are refused; a label that is not exclusive, or of another scope, is not.
+    #[test]
+    fn two_labels_that_exclude_each_other_are_refused() {
+        let label = |id: i64, name: &str, exclusive: bool| -> Label {
+            serde_json::from_value(
+                serde_json::json!({"id": id, "name": name, "exclusive": exclusive}),
+            )
+            .unwrap()
+        };
+        let repo = [
+            label(1, "prio/high", true),
+            label(2, "prio/low", true),
+            label(3, "kind/bug", true),
+            label(4, "area/ui", false),
+            label(5, "area/api", false),
+        ];
+        let slug = RepoSlug::new("o", "r");
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let e = ids_among(&repo, &[], &slug, &names(&["prio/high", "prio/low"])).unwrap_err();
+        assert!(e.to_string().contains("exclude each other"), "{e}");
+        ids_among(&repo, &[], &slug, &names(&["prio/high", "kind/bug"])).unwrap();
+        ids_among(&repo, &[], &slug, &names(&["area/ui", "area/api"])).unwrap();
     }
 
     #[test]
