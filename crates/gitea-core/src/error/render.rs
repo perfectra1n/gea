@@ -2274,7 +2274,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::text("").and_blank(command(&format!("config set {key} VALUE"), Some(host), None))),
         Warning { fix: WarningFix::KeepOnOne { key, hosts }, .. } => {
             let mut a = a.todo(Line::text(format!(
-                "keep {key} on the one instance it names, and unset it on the others:"
+                "keep {key} on the one instance it names: run all but one of these, leaving out \
+                 that instance's"
             )));
             for host in hosts {
                 a = a.todo(Line::text("").and_cmd(command(
@@ -5018,6 +5019,22 @@ mod tests {
             "  nothing to set again: authorization cannot be configured; remove it from\n  \
              hosts.toml.",
         );
+    }
+
+    /// Bug this prevents: one alias on several instances rendered as "unset it on the others"
+    /// followed by a command for every one of them, which, all run, leave it on none.
+    #[test]
+    fn keeping_an_alias_on_one_says_to_run_all_but_one() {
+        let fix = WarningFix::KeepOnOne {
+            key: crate::config::InstanceKey::SshHost,
+            hosts: vec!["a.example".into(), "b.example".into()],
+        };
+        let text =
+            render(&Error::new(ErrorKind::Warning { problem: "p".into(), fix }), Color::Never);
+        assert!(text.contains("all but one"), "{text}");
+        for host in ["a.example", "b.example"] {
+            assert!(text.contains(&format!("gea config unset ssh_host --host {host}")), "{text}");
+        }
     }
 
     /// Bug this prevents: an expired OAuth session rendering the personal-access-token advice,

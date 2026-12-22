@@ -514,6 +514,7 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
     let remotes = git.remotes().unwrap_or_default();
     let mut matched: Vec<String> = Vec::new();
     let mut unknown: Vec<(String, String)> = Vec::new();
+    let mut ambiguous: Vec<(String, String, Vec<String>, String)> = Vec::new();
     for remote in &remotes {
         let Some(url) = remote.fetch.as_deref() else { continue };
         if !remote_url::parse(url).is_some_and(|u| u.is_ssh_like()) {
@@ -526,13 +527,34 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
                     crate::output::table::defang_quoted(&remote.name)
                 ));
             }
-            // On a hostname several saved instances share, the remote reaches none of them
-            // until an `ssh_host` says which: the same fix as for a host gea does not know.
-            Resolution::UnknownHost { url } | Resolution::Ambiguous { url, .. } => {
-                unknown.push((remote.name.clone(), url.authority()));
-            }
+            Resolution::UnknownHost { url } => unknown.push((remote.name.clone(), url.authority())),
+            // On a hostname several saved instances share, the remote reaches none of them until
+            // something says which.
+            Resolution::Ambiguous { url, hosts: on } => ambiguous.push((
+                remote.name.clone(),
+                url.authority(),
+                on.iter().map(|k| k.to_string()).collect(),
+                url.path.clone(),
+            )),
             Resolution::Unparseable => {}
         }
+    }
+    let resolving = |name: &str| local.unresolved_remote.as_deref() == Some(name);
+    if let Some((name, endpoint, on, path)) = ambiguous
+        .iter()
+        .find(|(name, ..)| resolving(name))
+        .or_else(|| ambiguous.first().filter(|_| matched.is_empty()))
+    {
+        let pin = render::command_with("repo set-default", &[&format!("HOST/{path}")], None, None);
+        // raw on purpose: a git remote of this checkout and saved instances, none the server's.
+        let detail = format!(
+            "remote {name:?} connects over SSH to {endpoint}, a hostname several saved instances \
+             share ({}), and does not say which it is on; pin the repository with the instance \
+             (HOST one of them), or write the remote through an SSH alias set as that \
+             instance's ssh_host",
+            on.join(", ")
+        );
+        return Some(Check::warning(CheckName::Ssh, detail, Some(Fix::gea(pin))));
     }
     let blocking = unknown
         .iter()
@@ -938,6 +960,26 @@ mod tests {
 
     fn git_check(l: &Local<'_>) -> Check {
         git(l.git.as_ref(), l)
+    }
+
+    /// Bug this prevents: an SSH remote on a hostname two saved instances share reported as
+    /// one on a host no saved host names, with a fix that sets the selected one's `ssh_host`
+    /// whatever instance the remote is on. It is said for what it is, with the pin that says.
+    #[test]
+    fn an_ssh_remote_two_instances_share_is_said_to_be_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let two = "active = \"forge.test:3000\"\n[[hosts]]\nname = \"forge.test:3000\"\n\
+                   url = \"https://forge.test:3000\"\n[[hosts]]\nname = \"forge.test:4000\"\n\
+                   url = \"https://forge.test:4000\"\n";
+        let git = FakeGit::repo().with_remote("origin", "git@forge.test:o/r.git");
+        let l = local(&env, hosts_file(dir.path(), two), git, &GlobalOpts::default());
+        let c = ssh(l.git.as_ref(), &l).expect("an SSH remote is reported");
+        assert_eq!(c.status, super::super::check::Status::Warning, "{c:?}");
+        assert!(c.detail.contains("forge.test:3000") && c.detail.contains("forge.test:4000"));
+        assert!(!c.detail.contains("no saved host"), "{}", c.detail);
+        let fix = c.fix.expect("a fix").to_string();
+        assert!(fix.contains("repo set-default"), "{fix}");
     }
 
     #[test]
