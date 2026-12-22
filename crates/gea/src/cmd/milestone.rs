@@ -545,7 +545,7 @@ async fn delete_once(cx: &Cx, existing: &Milestone) -> Result<()> {
 /// answer.
 fn answer_lost(e: &gitea_core::Error) -> bool {
     matches!(&*e.kind, gitea_core::ErrorKind::ServerError { .. })
-        || gitea_core::http::may_have_been_sent(&e.kind)
+        || gitea_core::http::may_have_been_sent(e)
 }
 
 /// Every milestone named, looked up by its exact title before any is changed: a verb that
@@ -1143,13 +1143,18 @@ mod tests {
     fn only_an_answer_that_may_have_been_lost_is_settled_by_listing() {
         use gitea_core::error::Phase;
         let err = |kind| gitea_core::Error::new(kind);
-        let refused = err(gitea_core::ErrorKind::Connect {
-            host: "h".into(),
-            port: 443,
-            cause: "refused".into(),
-            scheme: "https".into(),
-        });
-        assert!(!answer_lost(&refused));
+        let connect = || {
+            err(gitea_core::ErrorKind::Connect {
+                host: "h".into(),
+                port: 443,
+                cause: "x".into(),
+                scheme: "https".into(),
+            })
+        };
+        // A connection that never opened sent nothing.
+        assert!(!answer_lost(&connect().unsent()));
+        // One closed or reset once open, before the answer, may hide a delete that was done.
+        assert!(answer_lost(&connect()));
         let waited = err(gitea_core::ErrorKind::Timeout {
             host: "h".into(),
             after: std::time::Duration::from_secs(1),

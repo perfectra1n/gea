@@ -1319,7 +1319,7 @@ impl Client {
                             let host =
                                 e.ctx.host.clone().unwrap_or_else(|| self.inner.host.clone());
                             self.wait(&host, attempt, after, reason).await;
-                            lost |= may_have_been_sent(e.kind());
+                            lost |= may_have_been_sent(&e);
                             attempt += 1;
                         }
                         retry::Decision::Retry { .. } | retry::Decision::Fail => {
@@ -2155,16 +2155,24 @@ fn on_web(req: &Request, mut e: Error) -> Error {
     e
 }
 
-/// Whether a transport failure of kind `kind` came after the request may have reached the
-/// server: a wait for its answer that ran out. A connection that was never made (a refused
-/// connect, an unresolved name, a connect timeout) sent nothing, so a `404` to the retry is
-/// what there is, not a sign the first attempt did the work.
-pub fn may_have_been_sent(kind: &ErrorKind) -> bool {
-    match kind {
-        ErrorKind::Timeout { phase, .. } => !matches!(phase, crate::error::Phase::Connect),
-        ErrorKind::RedirectTargetUnreachable { failure, .. } => may_have_been_sent(failure),
-        _ => false,
+/// Whether transport failure `e` came after the request may have reached the server: a wait
+/// for its answer that ran out, or a connection that failed once it was open (closed before the
+/// answer, reset). A connection that never opened (refused, an unresolved name, a connect
+/// timeout) sent nothing ([`Error::unsent`]), so a `404` to a retry is what there is, not a
+/// sign the first attempt did the work.
+pub fn may_have_been_sent(e: &Error) -> bool {
+    if e.ctx.unsent {
+        return false;
     }
+    fn kind_sent(kind: &ErrorKind) -> bool {
+        match kind {
+            ErrorKind::Timeout { phase, .. } => !matches!(phase, crate::error::Phase::Connect),
+            ErrorKind::Connect { .. } => true,
+            ErrorKind::RedirectTargetUnreachable { failure, .. } => kind_sent(failure),
+            _ => false,
+        }
+    }
+    kind_sent(&e.kind)
 }
 
 /// `url` with each of `extra`'s pairs appended to its query, in place of every pair of the same
@@ -3011,18 +3019,58 @@ mod tests {
     #[test]
     fn only_a_failure_after_sending_counts_as_a_lost_answer() {
         use crate::error::Phase;
-        let timeout =
-            |phase| ErrorKind::Timeout { host: "h".into(), after: Duration::from_secs(1), phase };
+        let timeout = |phase| {
+            Error::new(ErrorKind::Timeout {
+                host: "h".into(),
+                after: Duration::from_secs(1),
+                phase,
+            })
+        };
         assert!(may_have_been_sent(&timeout(Phase::Headers)));
         assert!(!may_have_been_sent(&timeout(Phase::Connect)));
-        let refused = ErrorKind::Connect {
-            host: "h".into(),
-            port: 443,
-            cause: "refused".into(),
-            scheme: "https".into(),
+        let connect = || {
+            Error::new(ErrorKind::Connect {
+                host: "h".into(),
+                port: 443,
+                cause: "x".into(),
+                scheme: "https".into(),
+            })
         };
-        assert!(!may_have_been_sent(&refused));
-        assert!(!may_have_been_sent(&ErrorKind::Dns { host: "h".into() }));
+        // Refused: the connection never opened.
+        assert!(!may_have_been_sent(&connect().unsent()));
+        // Closed or reset once open, before the answer: the request may have been carried out.
+        assert!(may_have_been_sent(&connect()));
+        assert!(!may_have_been_sent(&Error::new(ErrorKind::Dns { host: "h".into() })));
+    }
+
+    /// Against a real socket: a refused connection is marked as never sent, and one the server
+    /// closes once it has read the request, before any answer, is not: that request may have
+    /// been carried out.
+    #[tokio::test]
+    async fn a_connection_closed_after_the_request_is_not_marked_unsent() {
+        use std::io::Read as _;
+
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refused.local_addr().unwrap().port();
+        drop(refused);
+        let c = Client::new(&format!("http://127.0.0.1:{port}"), Auth::None).unwrap();
+        let e = c.once().empty(Request::delete("/x")).await.unwrap_err();
+        assert!(e.ctx.unsent, "{e:?}");
+        assert!(!may_have_been_sent(&e));
+
+        let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closing.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = closing.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                // Closed with the request read and no answer given.
+            }
+        });
+        let c = Client::new(&format!("http://127.0.0.1:{port}"), Auth::None).unwrap();
+        let e = c.once().empty(Request::delete("/x")).await.unwrap_err();
+        assert!(!e.ctx.unsent, "{e:?}");
+        assert!(may_have_been_sent(&e), "{e:?}");
     }
 
     /// A client over `t` that retries with no wait between tries.
