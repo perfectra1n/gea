@@ -1090,10 +1090,11 @@ fn upload_names(
     for (i, name) in names.iter().enumerate() {
         if let Some(j) = names[..i].iter().position(|earlier| same_asset_name(earlier, name)) {
             return Err(support::usage(format!(
-                "{} and {} would both be uploaded as {name:?}; {}upload one of them on its own \
+                "{} and {} would both be uploaded as {}; {}upload one of them on its own \
                  under another name with `{}`",
                 paths[j].display(),
                 paths[i].display(),
+                crate::output::table::defang_quoted(name),
                 if creating { "create the release without one of them, then " } else { "" },
                 hint_command(cx, "release upload", &[tag, &paths[i].display().to_string()])?
                     .flag("--name <NEW>"),
@@ -1115,8 +1116,9 @@ fn same_asset_name(a: &str, b: &str) -> bool {
 /// refused a conflict would point at the wrong place.
 fn asset_taken(name: &str, path: &Path) -> Error {
     support::usage(format!(
-        "an asset called {name:?} is already attached to this release (uploading {}); pass \
+        "an asset called {} is already attached to this release (uploading {}); pass \
          --clobber to replace it",
+        crate::output::table::defang_quoted(name),
         path.display()
     ))
 }

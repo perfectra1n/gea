@@ -1663,7 +1663,7 @@ mod tests {
                             (FIELDS.iter().any(|f| names(arg, f))
                                 || tainted.iter().any(|local| mentions(arg, local)))
                                 && !SAFE.iter().any(|s| arg.contains(s))
-                        });
+                        }) || debug_quotes_a_named_local(call, FIELDS);
                         // A whole call defanged where it is used: `defang_line(&format!(..))`.
                         let wrapped = ["defang_line(&", "defang_prose_line(&", "defang_block(&"]
                             .iter()
@@ -1865,6 +1865,51 @@ mod tests {
         assert!(!reads_prose("Cell::name(branch.name.clone())", prose, repos));
         // A local holding a title under another name.
         assert!(reads_prose("defang_line(issue_title)", prose, repos));
+    }
+
+    /// Whether `call` debug-quotes a local named after a server field: `{title:?}`, or `{:?}`
+    /// given a bare `title` or `name`. A parameter or a pattern binding has no field access to
+    /// follow, but its name says what it holds, and debug quoting is not a defang for display.
+    fn debug_quotes_a_named_local(call: &str, fields: &[&str]) -> bool {
+        let Some(open) = call.find('(') else { return false };
+        let args = split_args(&call[open + 1..call.len().saturating_sub(1)]);
+        let Some(literal_at) = args.iter().position(|a| a.trim_start().starts_with('"')) else {
+            return false;
+        };
+        let literal = args[literal_at];
+        let positional = &args[literal_at + 1..];
+        let named = |word: &str| fields.contains(&word.trim().trim_start_matches('&'));
+        let mut next = 0;
+        let mut rest = literal;
+        while let Some(at) = rest.find('{') {
+            if rest[at + 1..].starts_with('{') {
+                rest = &rest[at + 2..];
+                continue;
+            }
+            let close = rest[at..].find('}').map_or(rest.len(), |c| at + c);
+            let (name, spec) =
+                rest[at + 1..close].split_once(':').unwrap_or((&rest[at + 1..close], ""));
+            let arg = if name.is_empty() {
+                next += 1;
+                positional.get(next - 1).copied()
+            } else {
+                Some(name)
+            };
+            if spec.ends_with('?') && arg.is_some_and(named) {
+                return true;
+            }
+            rest = &rest[(close + 1).min(rest.len())..];
+        }
+        false
+    }
+
+    #[test]
+    fn debug_quoting_a_named_local_is_flagged() {
+        let fields = &["title", "name"];
+        assert!(debug_quotes_a_named_local(r#"format!("put it on {title:?}")"#, fields));
+        assert!(debug_quotes_a_named_local(r#"format!("remote {:?} is", name)"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("put it on {title}")"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("{:?}", e.kind())"#, fields));
     }
 
     /// `line` without its `//` comment, ignoring a `//` inside a string literal.

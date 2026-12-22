@@ -229,7 +229,10 @@ fn insert(
 }
 
 fn conflict(key: &str, name: &str) -> Error {
-    usage(format!("{key:?} conflicts with an earlier field that set {name:?} to a different shape"))
+    usage(format!(
+        "{key:?} conflicts with an earlier field that set {} to a different shape",
+        crate::output::table::defang_quoted(name)
+    ))
 }
 
 #[cfg(test)]

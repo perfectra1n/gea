@@ -147,9 +147,10 @@ impl<T> Miss<'_, T> {
                     known.into_iter().map(crate::output::table::defang_line).collect();
                 known.sort_unstable();
                 usage(format!(
-                    "{place} has no {} {} {name:?}; it has: {}",
+                    "{place} has no {} {} {}; it has: {}",
                     noun.one,
                     noun.called,
+                    crate::output::table::defang_quoted(name),
                     if known.is_empty() { "none".to_owned() } else { known.join(", ") }
                 ))
             }
@@ -158,11 +159,12 @@ impl<T> Miss<'_, T> {
                 let ids: Vec<String> =
                     hits.iter().map(|hit| crate::output::table::defang_line(&id_of(hit))).collect();
                 usage(format!(
-                    "{place} has {} {} {} {name:?} (ids {}); Gitea does not require {} to be \
+                    "{place} has {} {} {} {} (ids {}); Gitea does not require {} to be \
                      unique, and gea will not guess which you meant. {}",
                     hits.len(),
                     noun.many,
                     noun.called,
+                    crate::output::table::defang_quoted(name),
                     ids.join(", "),
                     noun.keys,
                     by_id(noun, collection, ids.first().map_or("", String::as_str)),
@@ -411,7 +413,12 @@ pub async fn plan_label_change(
     }
     let notes = unattached
         .iter()
-        .map(|name| format!("label {name:?} is not attached; nothing to remove"))
+        .map(|name| {
+            format!(
+                "label {} is not attached; nothing to remove",
+                crate::output::table::defang_quoted(name)
+            )
+        })
         .collect();
     Ok((LabelChange { add, remove, result }, notes))
 }
@@ -488,7 +495,10 @@ pub async fn milestone_id(
         IdFallback::Accept => {
             if let Some(id) = title.trim().strip_prefix("id:") {
                 return id.trim().parse::<i64>().map(MilestoneId::new).map_err(|_| {
-                    usage(format!("{title:?} is not a milestone id; write it as id:12"))
+                    usage(format!(
+                        "{} is not a milestone id; write it as id:12",
+                        crate::output::table::defang_quoted_prose(title)
+                    ))
                 });
             }
             let all = milestones(api, slug).await?;
@@ -502,7 +512,8 @@ pub async fn milestone_id(
                 .map_err(|miss| {
                     match miss {
                         Miss::None { known } => usage(format!(
-                            "{slug} has no milestone called {title:?}.\nit has: {}",
+                            "{slug} has no milestone called {}.\nit has: {}",
+                            crate::output::table::defang_quoted_prose(title),
                             if known.is_empty() {
                                 "none at all".to_owned()
                             } else {
@@ -514,10 +525,11 @@ pub async fn milestone_id(
                             let ids: Vec<String> = hits.iter().map(|m| m.id.to_string()).collect();
                             let first = ids.first().map_or("", String::as_str);
                             usage(format!(
-                                "{slug} has {} milestones titled {title:?} (ids {}); Gitea does \
+                                "{slug} has {} milestones titled {} (ids {}); Gitea does \
                              not require titles to be unique, and gea will not guess which you \
                              meant. Pass one of the ids with -m, as in `-m id:{first}`. {}",
                                 hits.len(),
+                                crate::output::table::defang_quoted_prose(title),
                                 ids.join(", "),
                                 by_id(MILESTONE, &milestones_route(slug), first),
                             ))
@@ -603,9 +615,10 @@ pub async fn team(api: &Api, org: &str, name: &str) -> Result<Team> {
                 server_message: None,
             }),
             Miss::Ambiguous { hits } => usage(format!(
-                "organization {org} has {} teams named {name:?} ({}); type the name with its exact \
+                "organization {org} has {} teams named {} ({}); type the name with its exact \
              case — gea will not guess which you meant",
                 hits.len(),
+                crate::output::table::defang_quoted(name),
                 hits.iter()
                     .map(|t| format!("{} (id {})", defang_line(&t.name), t.id))
                     .collect::<Vec<_>>()

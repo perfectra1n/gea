@@ -590,16 +590,28 @@ async fn members(cx: &mut Cx, a: &MembersArgs, change: Membership) -> Result<()>
             let name = defang_prose_line(issue_title);
             match (change, outcome.changed) {
                 (Membership::Add, true) => {
-                    format!("Added #{number} ({name}) to milestone {title:?}\n")
+                    format!(
+                        "Added #{number} ({name}) to milestone {}\n",
+                        crate::output::table::defang_quoted_prose(title)
+                    )
                 }
                 (Membership::Add, false) => {
-                    format!("#{number} ({name}) is already in milestone {title:?}\n")
+                    format!(
+                        "#{number} ({name}) is already in milestone {}\n",
+                        crate::output::table::defang_quoted_prose(title)
+                    )
                 }
                 (Membership::Remove, true) => {
-                    format!("Removed #{number} ({name}) from milestone {title:?}\n")
+                    format!(
+                        "Removed #{number} ({name}) from milestone {}\n",
+                        crate::output::table::defang_quoted_prose(title)
+                    )
                 }
                 (Membership::Remove, false) => {
-                    format!("#{number} ({name}) is not in milestone {title:?}\n")
+                    format!(
+                        "#{number} ({name}) is not in milestone {}\n",
+                        crate::output::table::defang_quoted_prose(title)
+                    )
                 }
             }
         })

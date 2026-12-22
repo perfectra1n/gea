@@ -386,7 +386,8 @@ fn is_name(name: &str) -> bool {
 pub(crate) fn check_name(name: &str) -> std::result::Result<(), String> {
     if !is_name(name) {
         return Err(format!(
-            "{name:?} is not a valid name: use letters, digits and _, not starting with a digit"
+            "{} is not a valid name: use letters, digits and _, not starting with a digit",
+            crate::output::table::defang_quoted(name)
         ));
     }
     let upper = name.to_ascii_uppercase();

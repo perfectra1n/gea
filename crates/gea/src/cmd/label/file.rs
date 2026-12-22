@@ -148,7 +148,10 @@ pub fn check_unique<'a>(
     let mut clashes = Vec::new();
     for (name, place) in names {
         if let Some((_, first)) = seen.iter().find(|(n, _)| same_name_ci(n, name)) {
-            clashes.push(format!("{name:?} ({first} and {place})"));
+            clashes.push(format!(
+                "{} ({first} and {place})",
+                crate::output::table::defang_quoted(name)
+            ));
         } else {
             seen.push((name, place));
         }

@@ -1004,9 +1004,10 @@ fn upload_files(paths: &[PathBuf]) -> Result<Vec<Upload>> {
         gitea_core::http::encode::refuse_dots(name)?;
         if !generic_file_name_ok(name) {
             return Err(usage(format!(
-                "the generic registry cannot store a file named {name:?}: a name may hold ASCII \
+                "the generic registry cannot store a file named {}: a name may hold ASCII \
                  letters, digits, spaces and -_+=:;.()[]{{}}~!@#$%^&, with no leading or trailing \
                  space; copy {} to such a name and upload that",
+                crate::output::table::defang_quoted(name),
                 path.display()
             )));
         }
@@ -1594,8 +1595,9 @@ async fn package_type(
                 })
                 .collect();
             Err(usage(format!(
-                "{name:?} names a package in {} registries of {owner}, so it is not clear which \
+                "{} names a package in {} registries of {owner}, so it is not clear which \
                  you mean; pass --type:{lines}",
+                crate::output::table::defang_quoted(name),
                 several.len()
             )))
         }

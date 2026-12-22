@@ -281,7 +281,10 @@ impl SaveArgs {
             }
         }
         let base = Path::new(name).file_name().ok_or_else(|| {
-            support::usage(format!("the attachment name {name:?} is not a usable file name"))
+            support::usage(format!(
+                "the attachment name {} is not a usable file name",
+                crate::output::table::defang_quoted(name)
+            ))
         })?;
         Ok(Dest::File(dir.join(base)))
     }
@@ -469,11 +472,12 @@ fn ambiguous(holder: &Holder<'_>, name: &str, hits: Vec<&Attachment>) -> gitea_c
     let called: Vec<String> =
         hits.iter().map(|a| crate::output::table::defang_quoted(&a.name)).collect();
     support::usage(format!(
-        "{} has {}s called {}, which all match {name:?} ignoring case; name one exactly as it is \
+        "{} has {}s called {}, which all match {} ignoring case; name one exactly as it is \
          called",
         defang_line(holder.name),
         holder.noun.one,
-        defang_line(&called.join(" and "))
+        defang_line(&called.join(" and ")),
+        crate::output::table::defang_quoted(name)
     ))
 }
 

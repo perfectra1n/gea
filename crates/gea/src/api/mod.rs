@@ -400,7 +400,9 @@ fn method_for(args: &ApiArgs, any_field: bool) -> Result<String> {
 /// token. That keeps every method reachable (including `HEAD` and any extension a proxy wants)
 /// without `gea` taking a dependency purely to spell one type.
 pub(crate) fn set_method(req: &mut Request, name: &str) -> Result<()> {
-    req.method = name.parse().map_err(|_| usage(format!("{name:?} is not an HTTP method")))?;
+    req.method = name.parse().map_err(|_| {
+        usage(format!("{} is not an HTTP method", crate::output::table::defang_quoted(name)))
+    })?;
     Ok(())
 }
 

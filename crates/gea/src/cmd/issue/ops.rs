@@ -445,15 +445,17 @@ async fn pick_template(cx: &Cx, name: &str) -> Result<gitea_model::IssueTemplate
             let mut names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
             names.sort_unstable();
             Err(support::usage(format!(
-                "{} has no issue template called {name:?}; it has: {}",
+                "{} has no issue template called {}; it has: {}",
                 cx.repo()?,
+                crate::output::table::defang_quoted(name),
                 if names.is_empty() { "none".to_owned() } else { defang_line(&names.join(", ")) }
             )))
         }
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
-            "{} has {} issue templates called {name:?} ({}); pass the file name of one",
+            "{} has {} issue templates called {} ({}); pass the file name of one",
             cx.repo()?,
             hits.len(),
+            crate::output::table::defang_quoted(name),
             hits.iter().map(|t| t.file_name.as_str()).collect::<Vec<_>>().join(", ")
         ))),
     }

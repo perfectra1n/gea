@@ -537,7 +537,8 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
             )
         });
         let mut detail = format!(
-            "remote {name:?} connects over SSH to {endpoint}, which no saved host's ssh_host names"
+            "remote {} connects over SSH to {endpoint}, which no saved host's ssh_host names",
+            crate::output::table::defang_quoted(name)
         );
         if !matched.is_empty() {
             detail.push_str(&format!("; {}", matched.join("; ")));

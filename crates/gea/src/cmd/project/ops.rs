@@ -225,14 +225,17 @@ pub fn find_in<'a>(
         // mistake, and acting on the id alone would change the wrong board.
         if !same_name_ci(&board.title, name) {
             return Err(usage(format!(
-                "board {id} is called {}, not {name:?}; give its title with --id, or drop --id",
-                crate::output::table::defang_quoted_prose(&board.title)
+                "board {id} is called {}, not {}; give its title with --id, or drop --id",
+                crate::output::table::defang_quoted_prose(&board.title),
+                crate::output::table::defang_quoted(name)
             )));
         }
         return Ok(board);
     }
     pick(all, name, |p| p.title.as_str(), Matching::IgnoreCase).map_err(|miss| match miss {
-        Miss::None { .. } => not_found(&format!("no board called {name:?}")),
+        Miss::None { .. } => {
+            not_found(&format!("no board called {}", crate::output::table::defang_quoted(name)))
+        }
         Miss::Ambiguous { hits } => ambiguous(scope, name, &hits, by),
     })
 }
@@ -262,7 +265,11 @@ pub fn clash(scope: &Scope, name: &str, hits: &[&ProjectRef]) -> Error {
 /// of boards with the very same title alike.
 fn matching(name: &str, hits: &[&ProjectRef]) -> String {
     let ids = hits.iter().map(|p| p.id.to_string()).collect::<Vec<_>>().join(", ");
-    format!("{} boards match {name:?} ignoring case (ids {ids})", hits.len())
+    format!(
+        "{} boards match {} ignoring case (ids {ids})",
+        hits.len(),
+        crate::output::table::defang_quoted(name)
+    )
 }
 
 /// The advice to rename one of `hits`, as a command that acts on the same boards.
@@ -299,14 +306,16 @@ pub fn column_of(board: &Board, name: &str) -> Result<ColumnId> {
     pick(&board.columns, name, |c| c.title.as_str(), Matching::Exact).map(|c| c.id).map_err(
         |miss| match miss {
             Miss::None { known } => not_found(&format!(
-                "no column called {name:?} on {}. It has: {}",
+                "no column called {} on {}. It has: {}",
+                crate::output::table::defang_quoted(name),
                 crate::output::table::defang_quoted_prose(&board.title),
                 known.join(", ")
             )),
             Miss::Ambiguous { hits } => usage(format!(
-                "{} columns on {} are called {name:?}; rename one",
+                "{} columns on {} are called {}; rename one",
                 hits.len(),
-                crate::output::table::defang_quoted_prose(&board.title)
+                crate::output::table::defang_quoted_prose(&board.title),
+                crate::output::table::defang_quoted(name)
             )),
         },
     )
@@ -528,8 +537,9 @@ impl Side {
             Ok(hit) => Ok(Some((scope.clone(), hit.clone(), hit.title == title))),
             Err(Miss::None { .. }) => Ok(None),
             Err(Miss::Ambiguous { hits }) => Err(usage(format!(
-                "{} boards are called {title:?} ({}); pass id:N instead",
+                "{} boards are called {} ({}); pass id:N instead",
                 hits.len(),
+                crate::output::table::defang_quoted_prose(title),
                 hits.iter().map(|p| format!("id:{}", p.id)).collect::<Vec<_>>().join(", ")
             ))),
         }
@@ -587,9 +597,10 @@ impl IssueBoards {
                 let host = crate::session::instance();
                 let list = |repo| command_with("project list", &[], host.as_deref(), repo);
                 let mut message = format!(
-                    "neither {slug} nor {} has a board called {title:?}; `{}` and `{}` list \
+                    "neither {slug} nor {} has a board called {}; `{}` and `{}` list \
                      them",
                     slug.owner,
+                    crate::output::table::defang_quoted_prose(title),
                     list(Some(slug)),
                     list(None).flag_value("--owner", &slug.owner),
                 );
@@ -607,10 +618,12 @@ impl IssueBoards {
         let slug = &self.slug;
         // `id:N` is an id and nothing else.
         if let Some(id) = title.trim().strip_prefix("id:") {
-            let id = id
-                .trim()
-                .parse::<ProjectId>()
-                .map_err(|_| usage(format!("{title:?} is not a board id; write it as id:12")))?;
+            let id = id.trim().parse::<ProjectId>().map_err(|_| {
+                usage(format!(
+                    "{} is not a board id; write it as id:12",
+                    crate::output::table::defang_quoted_prose(title)
+                ))
+            })?;
             return Ok(self.by_id(id));
         }
         // Bare digits are a title first and an id only when no title has them; both at once
@@ -622,8 +635,11 @@ impl IssueBoards {
             | (Some((_, _, false)), Some((scope, hit, true))) => Some((scope, hit)),
             (Some((_, here, _)), Some((_, there, _))) => {
                 return Err(usage(format!(
-                    "{title:?} is a board of {slug} (id:{}) and of {} (id:{}); pass id:N instead",
-                    here.id, slug.owner, there.id
+                    "{} is a board of {slug} (id:{}) and of {} (id:{}); pass id:N instead",
+                    crate::output::table::defang_quoted_prose(title),
+                    here.id,
+                    slug.owner,
+                    there.id
                 )));
             }
             (None, None) => None,
@@ -631,8 +647,9 @@ impl IssueBoards {
         match (titled, by_id) {
             (Some((_, named)), Some((_, numbered))) if named.id != numbered.id => {
                 Err(usage(format!(
-                    "{title:?} is the title of board id:{} and the id of board {}; pass \
+                    "{} is the title of board id:{} and the id of board {}; pass \
                      id:{} or id:{} instead",
+                    crate::output::table::defang_quoted_prose(title),
                     named.id,
                     crate::output::table::defang_quoted_prose(&numbered.title),
                     numbered.id,
@@ -740,10 +757,14 @@ pub fn reordered(columns: &[Column], moving: ColumnId, to: Move<'_>) -> Result<V
     let index_of = |name: &str| -> Result<usize> {
         let target = pick(columns, name, |c| c.title.as_str(), Matching::Exact).map_err(
             |miss| match miss {
-                Miss::None { .. } => not_found(&format!("no column called {name:?} on this board")),
+                Miss::None { .. } => not_found(&format!(
+                    "no column called {} on this board",
+                    crate::output::table::defang_quoted(name)
+                )),
                 Miss::Ambiguous { hits } => usage(format!(
-                    "{} columns on this board are called {name:?}; rename one",
-                    hits.len()
+                    "{} columns on this board are called {}; rename one",
+                    hits.len(),
+                    crate::output::table::defang_quoted(name)
                 )),
             },
         )?;

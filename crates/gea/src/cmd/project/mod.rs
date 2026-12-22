@@ -755,8 +755,8 @@ async fn cmd_column(
             let (title, color) = (a.title.as_deref(), a.color.as_ref());
             ops::edit_column(api, &scope, board.id, column, title, color).await?;
             emit.line(&format!(
-                "✓ updated column {:?} on {}",
-                a.column,
+                "✓ updated column {} on {}",
+                crate::output::table::defang_quoted_prose(&a.column),
                 crate::output::table::defang_quoted_prose(&board.title)
             ))
         }
@@ -776,8 +776,8 @@ async fn cmd_column(
             let ordered = ops::reordered(&board.columns, moving, to)?;
             ops::reorder_columns(api, &scope, board.id, &ordered).await?;
             emit.line(&format!(
-                "✓ moved column {:?} on {}",
-                a.column,
+                "✓ moved column {} on {}",
+                crate::output::table::defang_quoted_prose(&a.column),
                 crate::output::table::defang_quoted_prose(&board.title)
             ))
         }
@@ -793,13 +793,16 @@ async fn cmd_column(
             support::confirm(
                 a.yes,
                 support::Action::Fragment(&format!(
-                    "delete column {:?} from {}",
-                    a.column,
+                    "delete column {} from {}",
+                    crate::output::table::defang_quoted_prose(&a.column),
                     crate::output::table::defang_quoted_prose(&board.title)
                 )),
             )?;
             ops::delete_column(api, &scope, board.id, column).await?;
-            emit.line(&format!("✓ deleted column {:?}", a.column))
+            emit.line(&format!(
+                "✓ deleted column {}",
+                crate::output::table::defang_quoted_prose(&a.column)
+            ))
         }
     }
 }
@@ -845,9 +848,9 @@ async fn cmd_card(
             let column = ops::column_of(&board, &a.to)?;
             ops::move_card(api, &scope, board.id, column, issue).await?;
             emit.line(&format!(
-                "✓ moved #{} to {:?} on {}",
+                "✓ moved #{} to {} on {}",
                 a.issue,
-                a.to,
+                crate::output::table::defang_quoted_prose(&a.to),
                 crate::output::table::defang_quoted_prose(&board.title)
             ))
         }

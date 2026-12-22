@@ -347,8 +347,10 @@ impl BoardFlag {
     /// The step, as a partial report names it: `put it on "Roadmap"`.
     fn step(self, title: &str) -> String {
         match self {
-            Self::Add => format!("put it on {title:?}"),
-            Self::Remove => format!("take it off {title:?}"),
+            Self::Add => format!("put it on {}", crate::output::table::defang_quoted_prose(title)),
+            Self::Remove => {
+                format!("take it off {}", crate::output::table::defang_quoted_prose(title))
+            }
         }
     }
 }
