@@ -64,12 +64,22 @@ impl Clock {
 
     /// A connection began to be opened (`true`), or is open or failed (`false`), from when
     /// the clock runs again.
+    ///
+    /// A connect that ends once the request is no longer waiting on it (it went out over a
+    /// connection from the pool, and has moved since) changes nothing.
     fn connecting(&self, on: bool) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.connecting = on;
-        if !on {
+        if on {
+            state.connecting = true;
+        } else if state.connecting {
+            state.connecting = false;
             state.since = Some(Instant::now());
         }
+    }
+
+    /// Whether `self` and `other` are one request's clock.
+    fn same(&self, other: &Clock) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     fn get(&self) -> State {
@@ -161,14 +171,44 @@ impl<S> tower_layer::Layer<S> for ConnectWatch {
 #[derive(Clone)]
 struct Watching<S>(S);
 
-/// Says the connect is over when dropped.
-struct Done(Option<Clock>);
+/// A connect, telling the clock of the request that waits on it when it ends, is dropped
+/// (`connect_timeout` drops it), or is left to the background: hyper hands a connect that lost
+/// the race with a pooled connection to its executor, which polls it outside the request's task,
+/// where the request no longer waits on it.
+struct Connect<F> {
+    connect: Pin<Box<F>>,
+    /// Until the request stops waiting on it.
+    clock: Option<Clock>,
+}
 
-impl Drop for Done {
-    fn drop(&mut self) {
-        if let Some(clock) = &self.0 {
+impl<F> Connect<F> {
+    fn release(&mut self) {
+        if let Some(clock) = self.clock.take() {
             clock.connecting(false);
         }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for Connect<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = &mut *self;
+        if let Some(clock) = &this.clock {
+            let waited_on = WATCHING.try_with(|c| c.same(clock)).unwrap_or(false);
+            if !waited_on {
+                this.release();
+            }
+        }
+        let out = ready!(this.connect.as_mut().poll(cx));
+        this.release();
+        Poll::Ready(out)
+    }
+}
+
+impl<F> Drop for Connect<F> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -195,14 +235,7 @@ where
         if let Some(clock) = &clock {
             clock.connecting(true);
         }
-        let connect = self.0.call(dst);
-        // Ended however it ends: opened, failed, or dropped (`connect_timeout` drops it).
-        let done = Done(clock);
-        Box::pin(async move {
-            let open = connect.await;
-            drop(done);
-            open
-        })
+        Box::pin(Connect { connect: Box::pin(self.0.call(dst)), clock })
     }
 }
 
@@ -399,6 +432,52 @@ mod tests {
             .sync_scope(clock.clone(), || tower_service::Service::call(&mut Watching(Never), ()));
         assert!(clock.get().connecting);
         drop(connect);
+        assert!(!clock.get().connecting);
+    }
+
+    /// Bug this prevents: a request already on a pooled connection paused, or its clock reset,
+    /// by a connect that lost the race and went on in the background. Once a request has
+    /// moved, a connect ending says nothing of it.
+    #[test]
+    fn a_connect_ending_after_the_request_moved_changes_nothing() {
+        let clock = clock_connecting();
+        let moved = Instant::now();
+        clock.set(Some(moved), true);
+        std::thread::sleep(Duration::from_millis(5));
+        clock.connecting(false);
+        assert_eq!(clock.get().since, Some(moved), "not reset");
+    }
+
+    /// A connect that the request stopped waiting for (a pooled connection won, and the connect
+    /// was handed to the background) stops pausing its clock as soon as it is polled elsewhere.
+    #[tokio::test]
+    async fn a_connect_left_to_the_background_lets_the_clock_run() {
+        #[derive(Clone)]
+        struct Never;
+        impl tower_service::Service<()> for Never {
+            type Response = ();
+            type Error = ();
+            type Future = std::future::Pending<std::result::Result<(), ()>>;
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, (): ()) -> Self::Future {
+                std::future::pending()
+            }
+        }
+        let clock = Clock(Arc::new(Mutex::new(State {
+            since: Some(Instant::now()),
+            sending: false,
+            connecting: false,
+        })));
+        let mut connect = WATCHING
+            .sync_scope(clock.clone(), || tower_service::Service::call(&mut Watching(Never), ()));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        // Waited on by the request: it pauses the clock.
+        let _ = WATCHING.sync_scope(clock.clone(), || connect.as_mut().poll(&mut cx));
+        assert!(clock.get().connecting);
+        // Polled in another task: the request has gone on without it.
+        let _ = connect.as_mut().poll(&mut cx);
         assert!(!clock.get().connecting);
     }
 
