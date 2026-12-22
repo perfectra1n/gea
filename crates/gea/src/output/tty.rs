@@ -450,25 +450,38 @@ mod tests {
             return;
         }
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a pseudo-terminal");
-        grantpt(&master).expect("grantpt");
-        unlockpt(&master).expect("unlockpt");
-        let name = ptsname(&master, Vec::new()).expect("its name");
-        let open = || {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(name.to_str().expect("a UTF-8 name"))
-                .expect("the terminal side")
+        // A sandbox without pseudo-terminals cannot run this; that is no failure of gea's.
+        let opened = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).and_then(|master| {
+            grantpt(&master)?;
+            unlockpt(&master)?;
+            let name = ptsname(&master, Vec::new())?;
+            Ok((master, name))
+        });
+        let Ok((master, name)) = opened else {
+            eprintln!("skipped: no pseudo-terminal could be opened here");
+            return;
         };
-        // Nothing reads the master, so the child is quiet: libtest's own lines fit in the
-        // terminal's buffer, and a failure shows in the status.
+        let Ok(path) = name.into_string() else {
+            eprintln!("skipped: the pseudo-terminal's name is not UTF-8");
+            return;
+        };
+        let open = || std::fs::OpenOptions::new().read(true).write(true).open(&path);
+        let (Ok(stdin), Ok(stdout), Ok(stderr)) = (open(), open(), open()) else {
+            eprintln!("skipped: the terminal side of the pseudo-terminal could not be opened");
+            return;
+        };
+        // Whatever the child writes is read off the master, so it never fills the terminal's
+        // buffer and stalls; the thread ends when the last terminal side closes.
+        let mut master = std::fs::File::from(master);
+        let drain = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut master, &mut std::io::sink());
+        });
         let mut child = std::process::Command::new(std::env::current_exe().expect("this binary"))
             .args(["--exact", NAME, "--test-threads=1", "--quiet"])
             .env(CHILD, "1")
-            .stdin(open())
-            .stdout(open())
-            .stderr(open())
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .expect("the child test ran");
         // A child waiting on the terminal is the bug, so it is given a deadline, not for ever.
@@ -484,7 +497,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(status.success(), "a gate saw the terminal: {status}");
-        drop(master);
+        // The child's terminal sides are closed with it, so the master reads end of file (or
+        // EIO, as Linux answers a pty with no other side) and the thread is done.
+        let _ = drain.join();
     }
 
     /// Bug this prevents: treating `GEA_FORCE_TTY=100` as merely "force" and then padding
