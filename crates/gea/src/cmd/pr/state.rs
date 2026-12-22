@@ -722,10 +722,8 @@ async fn edit(
     let (asked, withdrawn) = (logins(&ask), logins(&unask));
     SetEdit::new(&asked, &withdrawn).validate("reviewer", Compare::IgnoreCase)?;
     let this = found.pr.number;
-    let listed = |pr: &PullRequest| -> Vec<String> {
-        pr.requested_reviewers.iter().map(|u| u.login.clone()).collect()
-    };
-    let requested_before = listed(&found.pr);
+    // Who has a request to withdraw, as Gitea decides it, read before anything is written.
+    let reviews_before = super::reviewers::reviews_for(&api, &found, &withdrawn).await?;
     args.depends.validate(this)?;
     let (add_boards, remove_boards) = args.projects.find(&api, &found.slug).await?;
     let links = args.depends.links();
@@ -819,8 +817,9 @@ async fn edit(
     // Steps after the `PATCH`, so a failed one is reported with what it already changed.
     let (slug, ask, unask) = (&found.slug, ask.as_ref(), unask.as_ref());
     super::reviewers::step(&api, slug, this, Ask::Request, ask, &mut steps).await?;
-    let withdrew =
-        super::reviewers::step(&api, slug, this, Ask::Withdraw, unask, &mut steps).await?;
+    if super::reviewers::step(&api, slug, this, Ask::Withdraw, unask, &mut steps).await? {
+        notes.extend(super::reviewers::nothing_withdrawn(&withdrawn, &reviews_before, this));
+    }
     let extras = meta::EditExtras { add: &add_boards, remove: &remove_boards, links: &links };
     if !extras.is_empty() {
         // The card routes take the pull request's *issue* id, not `PullRequest.id`.
@@ -839,14 +838,7 @@ async fn edit(
         // Neither the card nor the review-request routes answer with the pull request. A failed
         // read shows it as the `PATCH` answered, reported with the steps.
         match api.repo().get_pull_request(&found.slug.owner, &found.slug.name, index).await {
-            Ok(read) => {
-                if withdrew {
-                    let after = listed(&read);
-                    let nothing = super::reviewers::nothing_withdrawn;
-                    notes.extend(nothing(&withdrawn, &requested_before, &after, this));
-                }
-                updated = read;
-            }
+            Ok(read) => updated = read,
             Err(e) => steps.fail(format!("read pull request #{this} again to show it"), e)?,
         }
     }
@@ -1289,14 +1281,14 @@ mod tests {
     }
 
     /// Bug this prevents — read from Gitea 28.4's `RemoveReviewRequest`: withdrawing the review
-    /// request of someone who has already reviewed (their latest review is no longer a request)
-    /// or was never asked does nothing and answers 204, and `pr edit --remove-reviewer` said
-    /// nothing of it. Gitea lists everyone who reviewed among `requested_reviewers`, so one
-    /// still there after the withdrawal had already reviewed; one never there was not asked.
+    /// request of someone whose latest approval, change request or request is not a request (who
+    /// has already reviewed) or who has none (never asked) does nothing and answers 204, and
+    /// `pr edit --remove-reviewer` said nothing of it. Decided as Gitea decides, from the reviews
+    /// before the withdrawal: a comment is not a review there, so a request followed by a comment
+    /// is still withdrawn.
     #[test]
     fn a_withdrawal_that_withdrew_nothing_says_why() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use clap::Parser;
         use gitea_core::http::FakeTransport;
@@ -1310,54 +1302,55 @@ mod tests {
             #[command(flatten)]
             edit: EditArgs,
         }
-        let pr = |who: &[&str]| {
-            let users: Vec<String> = who.iter().map(|u| format!(r#"{{"login":"{u}"}}"#)).collect();
-            format!(
-                r#"{{"number":7,"html_url":"https://forge.test/o/r/pulls/7","requested_reviewers":[{}]}}"#,
-                users.join(",")
-            )
-        };
-        // #7 as read before the withdrawal, and as read after it.
-        let run = |before: String, after: String| {
-            let reads = AtomicUsize::new(0);
-            let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
-            let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls/7", move |_| {
-                let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
-                Canned::json(200, if first { before.clone() } else { after.clone() })
-            });
-            let fake = Arc::new(testing::on(
-                fake,
-                "DELETE",
-                "/api/v1/repos/o/r/pulls/7/requested_reviewers",
-                testing::empty(),
-            ));
-            seam::install(seam::Seam { transport: fake, git: testing::checkout });
-            let globals = GlobalOpts::default();
-            let argv = ["edit", "7", "--remove-reviewer", "bob", "--remove-reviewer", "cy"];
-            let line = Line::try_parse_from(argv).expect("parses");
-            let sets = EditSets::check(&line.edit).expect("no contradiction");
-            let tokio = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime");
-            let result = tokio.block_on(async {
-                let rt = Runtime::new(&globals)?;
-                edit(&rt, &globals, &line.edit, sets).await
-            });
-            seam::clear();
-            result.expect("edited").1
-        };
-
-        // bob had reviewed, and is still listed; cy's request was withdrawn.
-        let notes = run(pr(&["bob", "cy"]), pr(&["bob"]));
-        assert_eq!(notes, ["bob had already reviewed #7; there was no request to withdraw"]);
-        // Nobody listed before or after: neither was asked.
-        let notes = run(pr(&[]), pr(&[]));
+        let pr = r#"{"number":7,"html_url":"https://forge.test/o/r/pulls/7"}"#;
+        // bob was asked and then approved; cy was asked and then commented; dee only commented.
+        let reviews = r#"[
+            {"id":1,"state":"REQUEST_REVIEW","user":{"login":"bob"}},
+            {"id":2,"state":"REQUEST_REVIEW","user":{"login":"cy"}},
+            {"id":3,"state":"COMMENT","user":{"login":"dee"}},
+            {"id":4,"state":"COMMENT","user":{"login":"cy"}},
+            {"id":5,"state":"APPROVED","user":{"login":"Bob"}}
+        ]"#;
+        let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/pulls/7/reviews",
+            testing::one_page(reviews),
+        );
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/pulls/7/requested_reviewers",
+            testing::empty(),
+        ));
+        seam::install(seam::Seam { transport: fake, git: testing::checkout });
+        let globals = GlobalOpts::default();
+        let argv = [
+            "edit",
+            "7",
+            "--remove-reviewer",
+            "bob",
+            "--remove-reviewer",
+            "cy",
+            "--remove-reviewer",
+            "dee",
+        ];
+        let line = Line::try_parse_from(argv).expect("parses");
+        let sets = EditSets::check(&line.edit).expect("no contradiction");
+        let tokio =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        let result = tokio.block_on(async {
+            let rt = Runtime::new(&globals)?;
+            edit(&rt, &globals, &line.edit, sets).await
+        });
+        seam::clear();
         assert_eq!(
-            notes,
+            result.expect("edited").1,
             [
-                "bob was not asked to review #7; there was no request to withdraw",
-                "cy was not asked to review #7; there was no request to withdraw",
+                "bob had already reviewed #7; there was no request to withdraw",
+                "dee was not asked to review #7; there was no request to withdraw",
             ]
         );
     }

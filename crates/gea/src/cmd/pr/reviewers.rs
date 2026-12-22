@@ -12,7 +12,7 @@ use gitea_core::Result;
 use gitea_core::error::render::command_with;
 use gitea_core::types::RepoSlug;
 use gitea_core::types::ids::IssueIndex;
-use gitea_model::PullReviewRequestOptions;
+use gitea_model::{PullReview, PullReviewRequestOptions};
 
 use crate::args::{Principal, resolve_users};
 use crate::cmd::protection::{TeamUse, check_teams_for};
@@ -73,33 +73,52 @@ pub async fn step(
     steps.record(what, retry, sent)
 }
 
-/// What a withdrawal of `withdrawn`'s review requests on #`number` did not do, by `before` and
-/// `after`, the users the pull request listed as requested reviewers around it.
+/// The reviews of `found`, which [`nothing_withdrawn`] reads, when there are `withdrawn`
+/// requests to judge; none, and no request, otherwise.
+pub async fn reviews_for(
+    api: &Api,
+    found: &super::common::Found,
+    withdrawn: &[String],
+) -> Result<Vec<PullReview>> {
+    if withdrawn.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = gitea_client::query::RepoListPullReviewsQuery::default();
+    let (o, r) = (&found.slug.owner, &found.slug.name);
+    let reviews = api.repo().list_pull_reviews(o, r, found.index(), &query);
+    futures::TryStreamExt::try_collect(reviews).await
+}
+
+/// What a withdrawal of `withdrawn`'s review requests on #`number` did not do, by `reviews`, the
+/// pull request's reviews read before it.
 ///
-/// Gitea's `RemoveReviewRequest` (28.4) does nothing, and answers 204, for someone whose latest
-/// review is not a request: who has already reviewed, or was never asked. And it lists everyone
-/// who reviewed among the requested reviewers, so one still listed after the withdrawal had
-/// already reviewed, and one listed neither before nor after was not asked.
+/// Gitea's `RemoveReviewRequest` (28.4) withdraws only when a reviewer's latest approval, change
+/// request or review request (`GetReviewByIssueIDAndUserID`; a comment does not count) is a
+/// request. Otherwise it does nothing and answers 204: the reviewer had already reviewed, or, with
+/// none of the three, was never asked.
 pub fn nothing_withdrawn(
     withdrawn: &[String],
-    before: &[String],
-    after: &[String],
+    reviews: &[PullReview],
     number: IssueIndex,
 ) -> Vec<String> {
-    let has = |list: &[String], login: &str| list.iter().any(|l| l.eq_ignore_ascii_case(login));
+    use gitea_model::ReviewStateType as S;
     withdrawn
         .iter()
         .filter_map(|login| {
-            if has(after, login) {
-                Some(format!(
+            let latest = reviews
+                .iter()
+                .filter(|r| r.team.is_none())
+                .filter(|r| r.user.as_ref().is_some_and(|u| u.login.eq_ignore_ascii_case(login)))
+                .filter(|r| matches!(r.state, S::Approved | S::RequestChanges | S::RequestReview))
+                .max_by_key(|r| r.id.get());
+            match latest.map(|r| &r.state) {
+                Some(S::RequestReview) => None,
+                Some(_) => Some(format!(
                     "{login} had already reviewed #{number}; there was no request to withdraw"
-                ))
-            } else if !has(before, login) {
-                Some(format!(
+                )),
+                None => Some(format!(
                     "{login} was not asked to review #{number}; there was no request to withdraw"
-                ))
-            } else {
-                None
+                )),
             }
         })
         .collect()
@@ -189,6 +208,12 @@ mod tests {
             testing::one_page(r#"[{"id":7,"name":"core"}]"#),
         );
         let fake = testing::on(fake, "GET", "/api/v1/repos/acme/r/pulls/5", Canned::json(200, PR));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/acme/r/pulls/5/reviews",
+            testing::one_page(r#"[{"id":1,"state":"REQUEST_REVIEW","user":{"login":"bob"}}]"#),
+        );
         let fake = testing::on(fake, "POST", "/api/v1/repos/acme/r/pulls", Canned::json(201, PR));
         let fake = testing::on(fake, "POST", REQUESTS, requests);
         let fake = testing::on(fake, "GET", "/api/v1/user", me);
