@@ -58,10 +58,13 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// Split as Gitea splits it (`parseHead`): at the first `:`, the part before it an owner or an
 /// owner/repo, each a name as Gitea spells one (ASCII letters, digits, `-`, `_` and `.`), and the
 /// branch after it held to git's rules ([`RefName`]). An scp address (`git@host:o/r`) has no
-/// owner there. Refused besides: a value written as a URL, or one that surely holds a password
-/// ([`gitea_core::types::carries_credentials`]: `ada:s3cret@forge.test/o/r`). A value that
-/// cannot be told from a branch (`alice:deps@v2/bump`, or `ada:s3cret@gitea/o/r` with a one-word
-/// host and no port) is taken as written, and only ever shown masked.
+/// owner there. Refused besides: a value written as a URL, one that surely holds a password
+/// ([`gitea_core::types::carries_credentials`]: `ada:s3cret@forge.test/o/r`), and one that
+/// reads as credentials, a host and an owner/name path however the host or password is
+/// written ([`gitea_core::types::credentials_before_a_repository`]: `ada:s3cret@gitea/o/r`,
+/// `ada:pa/ss@forge.test/o/r`). A value that cannot be told from a branch
+/// (`alice:deps@v2/bump`, `alice:update@package.json`) is taken as written, and only ever shown
+/// masked.
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     if gitea_core::types::written_as_url(raw) {
         return Err(Refusal::new(format!(
@@ -70,8 +73,11 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
             gitea_core::types::masked(raw)
         )));
     }
-    // What surely holds a password is not sent; display masking, which is broad, decides none.
-    if gitea_core::types::carries_credentials(raw) {
+    // What surely holds a password is not sent; nor, here alone, `USER:PASS@HOST/OWNER/NAME`
+    // read broadly, which no fork branch is in practice. Display masking decides none of it.
+    if gitea_core::types::carries_credentials(raw)
+        || gitea_core::types::credentials_before_a_repository(raw)
+    {
         return Err(Refusal::new(format!(
             "{} looks like an address with a password in it, not a branch; --head takes BRANCH, \
              OWNER:BRANCH or OWNER/REPO:BRANCH",
@@ -168,9 +174,6 @@ mod tests {
             "alice:bump@1.2.3.4",
             "alice:update@package.json",
             "notify:team@example.com",
-            // One word after the `@` and no port: no different from a branch, so taken, and
-            // only masked for display.
-            "ada:s3cret@gitea/o/r",
         ] {
             assert_eq!(head_branch(ok).unwrap(), ok);
         }
@@ -180,9 +183,13 @@ mod tests {
             "ada:s3cret@forge.test:3000/o/r",
             "ada:s3cret@10.0.0.1/o/r",
             ":t0ken@forge.test/o/r",
+            // A password holding `/`, and a one-word host before an owner/name path.
+            "ada:pa/ss@forge.test/o/r",
+            "ada:s3cret@gitea/o/r",
         ] {
             let e = head_branch(credential).expect_err(credential).to_string();
-            assert!(!e.contains("s3cret") && !e.contains("t0ken"), "{credential}: {e}");
+            let leaked = ["s3cret", "t0ken", "pa/ss"].iter().any(|p| e.contains(p));
+            assert!(!leaked, "{credential}: {e}");
         }
         for bad in [
             "https://ada:s3cret@forge.test/o/r",

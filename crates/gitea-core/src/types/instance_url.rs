@@ -73,6 +73,21 @@ pub fn carries_credentials(raw: &str) -> bool {
     }
 }
 
+/// Whether `raw` reads, broadly, as credentials then a host then a repository's path:
+/// `USER:PASS@HOST/OWNER/NAME…`, whatever the password holds (`pa/ss`) and whatever the host
+/// (`gitea`, one word). Broader than [`carries_credentials`], for `--head` alone, where a branch
+/// holding `@host/owner/name` after `user:pass` is vanishingly rare; `alice:deps@v2/bump`, with
+/// one segment after its `@`, is still a branch.
+pub fn credentials_before_a_repository(raw: &str) -> bool {
+    let raw = raw.trim();
+    // Every `@` with a `:` before it, the password's own `/`s and `@`s allowed.
+    raw.match_indices('@').map(|(i, _)| i).filter(|&i| raw[..i].contains(':')).any(|i| {
+        let after = &raw[i + 1..];
+        let Some((authority, path)) = after.split_once('/') else { return false };
+        host(authority, true) && path.split('/').filter(|s| !s.is_empty()).count() >= 2
+    })
+}
+
 /// Where the credentials of `word` end, read broadly for display: the last `@` with a `:`
 /// somewhere before it and a host after it — a dotted name, a `[…]` IPv6 address, a name with a
 /// `:PORT`, or a one-word name with a path after it. Every `@` is looked at, so a password
