@@ -27,8 +27,9 @@ use gitea_core::ErrorKind;
 use gitea_core::Result;
 use gitea_core::error::TlsProblem;
 
-use gitea_core::config::Origin;
+use gitea_core::config::hosts::split_segments;
 use gitea_core::config::secrets::{CredStore, EnvStore, Slot, env_instance};
+use gitea_core::config::{HostPart, Origin};
 
 use super::common::{self, Setup};
 use crate::global::GlobalOpts;
@@ -236,7 +237,10 @@ fn lookup(
     mode: Mode,
     say: &mut dyn FnMut(String, Remedy),
 ) -> Option<(String, Option<common::Credential>)> {
-    let host = request.get("host")?;
+    // `host` is a host and a port. Whatever a reader of URLs would take for something else in
+    // it (a path, a query, a userinfo) is a way to have a token answered for one instance and
+    // sent to another.
+    let host = request.get("host").filter(|h| !h.contains(['/', '?', '#', '@', '\\']))?;
     let path = request.get("path").unwrap_or("");
     let env = common::env();
     // The instance the environment names, with a token there for it (a Gitea Actions job's
@@ -252,6 +256,20 @@ fn lookup(
     // Every saved host on git's `host=` is a candidate, a root install among them, so a host
     // that matches nothing here is not saved. One saved under two names is answered with nothing,
     // and the reason goes to stderr, where the user sees why git is asking for a password.
+    // Several instances on one address are told apart by the path alone, which git sends only
+    // when `auth setup-git` asked it to: without one, this could be about any of them.
+    let sharing =
+        setup.hosts.hosts().iter().filter(|h| h.name.same_host(host, HostPart::Authority)).count();
+    if split_segments(path).is_empty() && sharing > 1 {
+        say(
+            format!(
+                "more than one instance gea knows is on {host}, and git did not say which it is \
+                 asking about; run `gea auth setup-git --host HOST` for each one you use there"
+            ),
+            Remedy::None,
+        );
+        return None;
+    }
     let key = match setup.hosts.match_prefix(host, path) {
         Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
         Err(e) => {

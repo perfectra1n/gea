@@ -241,3 +241,48 @@ fn a_password_in_a_saved_address_is_never_printed() {
         assert!(!said.contains("s3cret"), "{args:?}: {said}");
     }
 }
+
+/// Bug this prevents: the credential helper answering git, which named no path, with the token
+/// of the instance at the root of an address another saved instance shares under a prefix. git
+/// leaves the path out unless asked for it, so such a request can mean either instance.
+#[test]
+fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
+    let dir = tmp();
+    write_hosts(
+        dir.path(),
+        None,
+        &[
+            host_entry("h.test", "https://h.test", "root-token"),
+            host_entry("h.test/sub", "https://h.test/sub", "sub-token"),
+            host_entry("one.test", "https://one.test", "one-token"),
+        ],
+    );
+    let get = |request: &str| {
+        let out = cmd(dir.path())
+            .args(["auth", "git-credential", "get"])
+            .write_stdin(format!("{request}\n\n"))
+            .output()
+            .expect("runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (said, why) = get("protocol=https\nhost=h.test");
+    assert_eq!(said, "", "answered without a path");
+    assert!(why.contains("setup-git"), "{why}");
+    for (request, token) in [
+        ("protocol=https\nhost=h.test\npath=o/r.git", Some("root-token")),
+        ("protocol=https\nhost=h.test\npath=sub/o/r.git", Some("sub-token")),
+        ("protocol=https\nhost=one.test", Some("one-token")),
+        // `host` is a host and a port; anything else in it names something git did not.
+        ("protocol=https\nhost=h.test/sub", None),
+        ("protocol=https\nhost=one.test?.evil.test", None),
+        ("protocol=https\nhost=one.test#.evil.test", None),
+        ("protocol=https\nhost=evil.test@one.test", None),
+    ] {
+        let (said, _) = get(request);
+        match token {
+            Some(t) => assert!(said.contains(&format!("password={t}\n")), "{request}: {said}"),
+            None => assert_eq!(said, "", "{request}"),
+        }
+    }
+}

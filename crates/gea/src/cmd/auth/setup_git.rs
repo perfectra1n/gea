@@ -254,7 +254,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let entry = hosts
                 .get(key)
                 .ok_or_else(|| support::usage(format!("{key} is not a configured host")))?;
-            let (steps, left) = stale_only(plan(entry, &helper, mode), |k| read_all(k, &scope));
+            let paths = needing_the_path(hosts.hosts(), entry);
+            let (steps, left) =
+                stale_only(plan(entry, &helper, mode, &paths), |k| read_all(k, &scope));
             let notes: Vec<String> = insecure_note(entry)
                 .into_iter()
                 .chain(env_note(entry))
@@ -313,12 +315,15 @@ fn refuse_unless_answered(globals: &GlobalOpts, setup: &mut Setup, key: &HostKey
     let host = entry.host_flag().unwrap_or_else(|| key.to_string());
     // Asked as git asks for this instance: its scheme, its host as read, and its subpath.
     let read = key.as_read();
+    // With a repository's path, as git sends it once `useHttpPath` is set: without one the
+    // helper answers nothing for an address another saved instance shares.
+    let path = format!("{}/owner/repository.git", read.subpath().trim_matches('/'));
     let (answers, said) = super::git_credential::would_answer(
         globals,
         setup,
         &scheme,
         read.authority(),
-        read.subpath(),
+        path.trim_start_matches('/'),
     );
     if answers {
         return Ok(());
@@ -384,7 +389,32 @@ fn local_checkout() -> Result<PathBuf> {
 }
 
 /// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings.
-fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
+/// The addresses git must send a repository's path for when it asks about `entry`
+/// (`credential.<url>.useHttpPath`), so the helper can tell `entry` from another saved instance
+/// on the same host and port.
+///
+/// A subpath install needs it always: anything else may sit behind the same proxy. The
+/// instance at the root needs it once another saved instance shares its address, whichever was
+/// set up first, as without the path the helper cannot say which of the two git means and
+/// answers neither; setting up one below it sets the root's too.
+fn needing_the_path(saved: &[HostEntry], entry: &HostEntry) -> Vec<String> {
+    let authority = |h: &HostEntry| h.name.as_read().authority().to_owned();
+    let is_root = |h: &HostEntry| h.name.as_read().subpath().is_empty();
+    let sharing: Vec<&HostEntry> =
+        saved.iter().filter(|h| authority(h) == authority(entry)).collect();
+    let mut urls = Vec::new();
+    if !is_root(entry) || sharing.len() > 1 {
+        urls.push(entry.url.trim_end_matches('/').to_owned());
+    }
+    if !is_root(entry)
+        && let Some(root) = sharing.iter().find(|h| is_root(h))
+    {
+        urls.push(root.url.trim_end_matches('/').to_owned());
+    }
+    urls
+}
+
+fn plan(entry: &HostEntry, helper: &str, mode: HelperMode, paths: &[String]) -> Vec<Step> {
     let url = entry.url.trim_end_matches('/');
     let section = format!("credential.{url}.helper");
     let mut steps = match mode {
@@ -407,11 +437,8 @@ fn plan(entry: &HostEntry, helper: &str, mode: HelperMode) -> Vec<Step> {
         ],
     };
 
-    // A subpath install shares its authority with anything else behind the same proxy, and git
-    // only sends the path to a helper when asked to. Without this, two Gitea instances at
-    // example.org/a and example.org/b are indistinguishable to the helper. Of the saved name as
-    // it reads as a host, as the helper matches it: `https://h.example/` has none.
-    if !entry.name.as_read().subpath().is_empty() {
+    // git sends the path to a helper only when asked to; see `needing_the_path`.
+    for url in paths {
         steps.push(Step::Set {
             key: format!("credential.{url}.useHttpPath"),
             value: "true".to_owned(),
@@ -668,6 +695,25 @@ mod tests {
         HostEntry::from_input(url).unwrap()
     }
 
+    /// The plan for `e` as the only saved host.
+    fn plan_alone(e: &HostEntry, mode: HelperMode) -> Vec<Step> {
+        plan(e, H, mode, &needing_the_path(std::slice::from_ref(e), e))
+    }
+
+    /// Bug this prevents: of two instances behind one address, git asking without the path for
+    /// the one at the root, and the helper then unable to say which it meant. Once another
+    /// shares its address, the root's path is sent too, whichever was set up first.
+    #[test]
+    fn instances_sharing_an_address_have_git_send_the_path() {
+        let saved =
+            ["https://h.example", "https://h.example/gitea", "https://o.example"].map(entry);
+        let [root, sub, other] = &saved;
+        assert_eq!(needing_the_path(&saved, root), ["https://h.example"]);
+        assert_eq!(needing_the_path(&saved, sub), ["https://h.example/gitea", "https://h.example"]);
+        assert!(needing_the_path(&saved, other).is_empty());
+        assert!(needing_the_path(std::slice::from_ref(root), root).is_empty());
+    }
+
     fn argvs(steps: &[Step], scope: &ConfigScope) -> Vec<String> {
         steps.iter().map(|s| argv(s, scope).join(" ")).collect()
     }
@@ -676,7 +722,7 @@ mod tests {
 
     #[test]
     fn sole_mode_resets_then_adds() {
-        let steps = plan(&entry("https://git.example.org"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://git.example.org"), HelperMode::Sole);
         assert_eq!(
             argvs(&steps, &ConfigScope::Global)[..2],
             [
@@ -691,7 +737,7 @@ mod tests {
     /// previous gea helper behind so git asks it twice.
     #[test]
     fn keep_helpers_removes_only_gea_then_adds() {
-        let steps = plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers);
+        let steps = plan_alone(&entry("https://git.example.org"), HelperMode::AfterOthers);
         assert_eq!(
             steps[..4],
             [
@@ -821,7 +867,7 @@ mod tests {
             assert!(git(&["config", "--local", "--add", key, value]).status.success());
         }
         let scope = ConfigScope::Local(dir.path().to_owned());
-        for step in plan(&entry("https://git.example.org"), H, HelperMode::AfterOthers) {
+        for step in plan_alone(&entry("https://git.example.org"), HelperMode::AfterOthers) {
             run_git(&step, &scope).unwrap();
         }
         let out = git(&["config", "--local", "--get-all", key]);
@@ -832,7 +878,7 @@ mod tests {
 
     #[test]
     fn subpath_hosts_set_use_http_path() {
-        let steps = plan(&entry("https://example.org/gitea"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://example.org/gitea"), HelperMode::Sole);
         assert!(steps.contains(&Step::Set {
             key: "credential.https://example.org/gitea.useHttpPath".into(),
             value: "true".into(),
@@ -842,7 +888,7 @@ mod tests {
     #[test]
     fn local_scope_runs_in_the_checkout_with_dash_c() {
         let scope = ConfigScope::Local(PathBuf::from("/work/proj"));
-        let steps = plan(&entry("https://git.example.org"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://git.example.org"), HelperMode::Sole);
         assert!(argvs(&steps, &scope).iter().all(|a| a.starts_with("config --local ")));
         assert_eq!(scope_dir(&scope), Some(Path::new("/work/proj")));
         assert_eq!(scope_dir(&ConfigScope::Global), None);
@@ -859,7 +905,7 @@ mod tests {
             Some(gitea_core::config::PemPath::resolve(Path::new("ca.pem"), dir.path()).unwrap());
         e.settings.client_cert =
             Some(gitea_core::config::PemPath::resolve(Path::new("c.pem"), dir.path()).unwrap());
-        let steps = plan(&e, H, HelperMode::Sole);
+        let steps = plan_alone(&e, HelperMode::Sole);
         let ca = dir.path().join("ca.pem").display().to_string();
         let cert = dir.path().join("c.pem").display().to_string();
         for (key, value) in [
@@ -879,7 +925,7 @@ mod tests {
     /// configuration, so git keeps using a file that may be gone.
     #[test]
     fn tls_settings_the_host_no_longer_has_are_cleared() {
-        let steps = plan(&entry("https://example.org/gitea"), H, HelperMode::Sole);
+        let steps = plan_alone(&entry("https://example.org/gitea"), HelperMode::Sole);
         let cleared: Vec<String> = ["sslCAInfo", "sslCert", "sslKey"]
             .map(|k| format!("http.https://example.org/gitea/.{k}"))
             .into();
@@ -917,7 +963,7 @@ mod tests {
     fn insecure_host_writes_no_ssl_verify() {
         let mut e = entry("https://git.example.org");
         e.settings.insecure = Insecure::SkipVerification;
-        let steps = plan(&e, H, HelperMode::Sole);
+        let steps = plan_alone(&e, HelperMode::Sole);
         assert!(!argvs(&steps, &ConfigScope::Global).iter().any(|a| a.contains("sslVerify")));
         assert!(insecure_note(&e).is_some_and(|n| n.contains("config set ca_file")));
         assert!(insecure_note(&entry("https://git.example.org")).is_none());

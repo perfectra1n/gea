@@ -899,7 +899,6 @@ fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
     };
 
     for (request, user) in [
-        ("host=bücher.example\n", "root"),
         ("host=bücher.example\npath=o/r.git\n", "root"),
         ("host=BÜCHER.example\npath=gitea/o/r.git\n", "sub"),
         ("host=0x7f.1:3000\npath=gitea/o/r.git\n", "ip"),
@@ -910,7 +909,10 @@ fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
             "{request}: {said}"
         );
     }
-    for request in ["host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"] {
+    // Without a path, `bücher.example` is either of two saved instances, and neither is answered.
+    for request in
+        ["host=bücher.example\n", "host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"]
+    {
         assert_eq!(get(&format!("protocol=https\n{request}\n")), "", "{request}");
     }
 }
