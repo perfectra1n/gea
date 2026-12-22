@@ -116,7 +116,7 @@ fn checkout(
         let head = fetch_head_commit(git, remote, &pull_ref, pr, &again)?;
         support::in_the_way(git.checkout(&Checkout::Detach(head)), "checkout")?;
         support::note(rt.term(), &format!("checked out #{index} at a detached HEAD"));
-        say_left_behind(git, &left)?;
+        say_left_behind(git, &left);
         return post(rt, git, args);
     }
 
@@ -135,7 +135,7 @@ fn checkout(
     update_branch(git, remote, pr, &branch, args.force, &again)?;
     place(rt.term(), git, remote, slug, pr, &branch, before.as_deref())?;
     support::note(rt.term(), &format!("checked out #{index} as {branch}"));
-    say_left_behind(git, &left)?;
+    say_left_behind(git, &left);
     post(rt, git, args)
 }
 
@@ -164,13 +164,25 @@ fn detached_commits(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
 /// Name the commits [`detached_commits`] found that the checkout really left behind (HEAD may
 /// now be on them), and how to keep them: git's own warning about them is never shown, since
 /// gea captures what git says.
-fn say_left_behind(git: &dyn GitCtx, before: &[(String, String)]) -> Result<()> {
-    let Some((tip, _)) = before.first() else { return Ok(()) };
-    let left = git.commits_only_in(tip, &["HEAD", "--branches", "--tags", "--remotes"])?;
+///
+/// Best-effort: the checkout is done by then, so a failure to look is a warning naming the
+/// commits as they were before, never the command's failure.
+fn say_left_behind(git: &dyn GitCtx, before: &[(String, String)]) {
+    let Some((tip, _)) = before.first() else { return };
+    let left = match git.commits_only_in(tip, &["HEAD", "--branches", "--tags", "--remotes"]) {
+        Ok(left) => left,
+        Err(e) => {
+            support::warn(&crate::output::table::defang_prose_line(&format!(
+                "could not tell whether the commits on the detached HEAD this checkout left are \
+                 held elsewhere ({e}); {}",
+                left_behind(before).unwrap_or_default()
+            )));
+            return;
+        }
+    };
     if let Some(warning) = left_behind(&left) {
         support::warn(&crate::output::table::defang_prose_line(&warning));
     }
-    Ok(())
 }
 
 /// The warning for commits a checkout left behind on the detached HEAD it moved from, newest
@@ -776,6 +788,10 @@ mod tests {
         assert!(said.contains(&format!("git branch NAME {a}")), "{said}");
         crate::cmd::support::testing::assert_pasteable(&said);
         assert_eq!(left_behind(&[]), None);
+        // Bug this prevents: a checkout that was done reported as failed (and `post` never
+        // run) because looking again at what it left behind failed. That is a warning.
+        let unreadable = [("-not-an-id".to_owned(), "s".to_owned())];
+        let () = say_left_behind(&FakeGit::repo(), &unreadable);
     }
 
     /// Bug this prevents: naming a local branch after an AGit pull request's internal ref, which is
