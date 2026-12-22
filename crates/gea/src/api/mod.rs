@@ -492,9 +492,27 @@ pub(crate) fn names_repository(path: &str) -> bool {
         })
         .max_by_key(|(literal, _)| *literal);
     match best {
-        Some((_, template)) => template.contains("{repo}"),
+        Some((_, template)) => template_names_repository(template),
         None => segments.first() == Some(&"repos") && segments.len() >= 3,
     }
+}
+
+/// Whether an operation's path `template` is about one repository, by its shape: a parameter
+/// naming one (`{repo}`, `{template_repo}`, `{repo_name}`), a route under
+/// `/repos/{owner}/{name}`, or one repository by id (`/repositories/{id}`).
+pub(crate) fn template_names_repository(template: &str) -> bool {
+    let segments: Vec<&str> = template.split('/').filter(|s| !s.is_empty()).collect();
+    fn param(s: &str) -> Option<&str> {
+        s.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+    }
+    let names_one = segments
+        .iter()
+        .copied()
+        .filter_map(param)
+        .any(|name| name.ends_with("repo") || name.ends_with("repo_name"));
+    let under_one = matches!(segments.as_slice(), ["repos", o, n, ..] if param(o).is_some() && param(n).is_some());
+    let by_id = matches!(segments.as_slice(), ["repositories", id] if param(id).is_some());
+    names_one || under_one || by_id
 }
 
 /// `endpoint` with every `\` in its path (in front of any `?`) read as the `/` a URL parser reads
@@ -961,6 +979,29 @@ mod tests {
             ));
             testing::run_argv(&["api", endpoint], fake.clone(), fork)
                 .unwrap_or_else(|e| panic!("{endpoint}: {e}"));
+        }
+    }
+
+    /// Bug this prevents: a route whose repository parameter has another name
+    /// (`/repos/{template_owner}/{template_repo}/generate`, a package's `{repo_name}`, a
+    /// repository by id) taken for one about no repository, and sent to a guessed instance.
+    #[test]
+    fn every_route_about_a_repository_names_one() {
+        for path in [
+            "/repos/o/r",
+            "/repos/o/r/issues/3",
+            "/repos/o/t/generate",
+            "/packages/acme/generic/tool/-/link/r",
+            "/repositories/12",
+            "/user/starred/o/r",
+            "/repos/o/r/a-route-newer-than-this-build",
+        ] {
+            assert!(names_repository(path), "{path}");
+        }
+        for path in
+            ["/user", "/repos/search", "/repos/issues/search", "/orgs/acme/repos", "/version"]
+        {
+            assert!(!names_repository(path), "{path}");
         }
     }
 
