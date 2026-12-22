@@ -419,7 +419,8 @@ fn conflicting_host_or_repository_sources_are_refused() {
     assert!(asked.iter().all(|h| !h.contains("/repos/c/d/")), "{asked:?}");
     assert!(asked.iter().any(|h| h.contains("/repos/x/y/actions/runs/5")), "{asked:?}");
 
-    // Named outright as c/d, by -R, the environment or set-default, it is refused.
+    // Named for this command as c/d, by -R or the environment, it is refused with the way out;
+    // a set-default pin is only a default, which the URL overrides.
     a_seen.lock().unwrap().clear();
     let set = tmp();
     let pinned = checkout(set.path(), &format!("{a}/c/d.git"));
@@ -433,16 +434,19 @@ fn conflicting_host_or_repository_sources_are_refused() {
         .success();
     assert!(ok);
     let delete = ["run", "delete", "--yes", run.as_str()];
-    for out in [
-        cmd(dir.path()).args(delete).args(["-R", "c/d"]).output(),
-        cmd(dir.path()).env("GEA_REPO", "c/d").args(delete).output(),
-        cmd(dir.path()).current_dir(&pinned).args(delete).output(),
+    for (out, remedy) in [
+        (cmd(dir.path()).args(delete).args(["-R", "c/d"]).output(), "pass -R x/y, or drop -R"),
+        (cmd(dir.path()).env("GEA_REPO", "c/d").args(delete).output(), "unset GEA_REPO"),
     ] {
         let out = out.expect("runs");
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && said.contains("must agree"), "{said}");
+        assert!(said.contains(remedy), "{said}");
         assert!(!wrote(&heads(&a_seen)), "{:?}", heads(&a_seen));
     }
+    let _ = cmd(dir.path()).current_dir(&pinned).args(["run", "view", &run]).output();
+    let asked = heads(&a_seen);
+    assert!(asked.iter().any(|h| h.contains("/repos/x/y/actions/runs/5")), "{asked:?}");
 
     // A pull request URL of x/y with -R naming c/d.
     let out = cmd(dir.path())

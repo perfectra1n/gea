@@ -768,9 +768,10 @@ pub fn named_repo(
 /// The repository a command works in when it was given `typed`, a pull request or run URL
 /// naming `slug` on the instance the command talks to: the one rule for both.
 ///
-/// The URL names its own repository, and wins over the checkout's remotes, whose repository
-/// it is not about. A repository the user named outright ([`named_repo`]) and the URL must
-/// agree, or the command is refused before any request, naming both. A URL written with
+/// The URL names its own repository, and wins over the checkout's remotes and over a
+/// `set-default` pin, both only defaults. A repository named for this command, by `-R` or the
+/// environment, and the URL must agree, or the command is refused before any request, naming
+/// both and the way out. A URL written with
 /// `https://` is refused when the command reaches the instance over plain http.
 pub fn repo_for_url(
     rt: &crate::runtime::Runtime,
@@ -779,15 +780,22 @@ pub fn repo_for_url(
     slug: &RepoSlug,
 ) -> Result<gitea_core::context::RepoContext> {
     gitea_core::types::refuse_plain_http(typed, typed, rt.client().web_base())?;
+    // A `set-default` pin is a default, which the URL overrides; `-R` and the environment
+    // name a repository for this command, and must agree with it.
     let source = match named_repo(rt, globals)? {
-        Some((named, source)) if !named.same_repo(slug) => {
+        Some((named, source @ (RepoSource::Flag | RepoSource::Env { .. })))
+            if !named.same_repo(slug) =>
+        {
+            let remedy = match &source {
+                RepoSource::Env { var } => format!("unset {var}, or set it to {slug}"),
+                _ => format!("pass -R {slug}, or drop -R"),
+            };
             return Err(super::usage(format!(
-                "{typed} is about {slug}, but {source} names {named}; they must agree, so drop \
-                 one of them"
+                "{typed} is about {slug}, but {source} names {named}; they must agree: {remedy}"
             )));
         }
-        Some((_, source)) => source,
-        None => RepoSource::Url,
+        Some((_, source @ (RepoSource::Flag | RepoSource::Env { .. }))) => source,
+        Some(_) | None => RepoSource::Url,
     };
     Ok(gitea_core::context::RepoContext {
         host: rt.host().clone(),
