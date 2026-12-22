@@ -38,8 +38,14 @@ pub struct Args {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// List variables and their values
+    ///
+    /// The table is for reading: a value's tabs, newlines and control characters are shown
+    /// escaped. `--json name,data` gives the exact bytes, and so does `gea variable get`.
     List(ListArgs),
     /// Print one variable's value
+    ///
+    /// Into a pipe or a file this is the value's exact bytes, with no newline added. On a
+    /// terminal it shows the name and the value, the value's control characters escaped.
     Get(GetArgs),
     /// Show one variable: its value and its description
     View(GetArgs),
@@ -150,7 +156,7 @@ async fn list(
     emit.list_value(support::to_value(&vars)?, vars.len(), Shown::truncated("variables"), |t| {
         t.headers(["NAME", "VALUE"]);
         for v in &vars {
-            t.row([Cell::name(v.name.clone()), Cell::name(v.data.clone())]);
+            t.row([Cell::name(v.name.clone()), Cell::prose(v.data.clone())]);
         }
     })
 }
@@ -164,11 +170,16 @@ async fn get(
 ) -> Result<()> {
     let scope = args.scope.resolve(rt, globals)?;
     let var = fetch(api, &scope, &args.name).await?;
-    // Two columns rather than the bare value, because `--jq .data` (or `--json data`) is the
-    // scriptable form and a human wants to see which name they asked for.
+    // A value is data a script reads, so a pipe or a file gets its exact bytes (no newline is
+    // added, so `$(gea variable get X)` and `gea variable get X > f` both round-trip). A
+    // terminal gets the name and the value, the value defanged as prose so it cannot drive the
+    // terminal.
+    if !emit.machine() && !emit.term().tty {
+        return emit.screened(&var.data);
+    }
     emit.detail(
         support::to_value(&var)?,
-        vec![fact_name("name", &var.name), fact_name("value", &var.data)],
+        vec![fact_name("name", &var.name), fact_prose("value", &var.data)],
     )
 }
 
@@ -186,7 +197,7 @@ async fn view(
         support::to_value(&var)?,
         vec![
             fact_name("name", &var.name),
-            fact_name("value", &var.data),
+            fact_prose("value", &var.data),
             fact_prose("description", support::render::dash(&var.description)),
             fact_name("scope", scope.to_string()),
         ],
@@ -576,7 +587,7 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "VALUE"]);
                             for v in &vars {
-                                t.row([Cell::name(v.name.clone()), Cell::name(v.data.clone())]);
+                                t.row([Cell::name(v.name.clone()), Cell::prose(v.data.clone())]);
                             }
                         },
                     )
@@ -599,6 +610,31 @@ mod output_contract {
     const VARS: &str =
         r#"[{"name":"REGISTRY","data":"ghcr.io"},{"name":"DEPLOY_ENV","data":"staging"}]"#;
     const VAR: &str = r#"{"name":"REGISTRY","data":"ghcr.io"}"#;
+
+    /// Bug this prevents: `gea variable get NAME | cmd` handing the script a two-row TSV with
+    /// the value defanged as a name, a tab turned into a space and an escape into `^[`, when the
+    /// help says it prints the value. Into a pipe it is the value, byte for byte; on a terminal
+    /// it is the name and the value, the value defanged as prose.
+    #[test]
+    fn get_prints_the_value_exactly_into_a_pipe() {
+        let value = "a\tb\u{1b}]0;x\u{7}";
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/o/r/actions/variables/HOSTILE",
+            Canned::json(200, serde_json::json!({"name": "HOSTILE", "data": value}).to_string()),
+        );
+        let fake = Arc::new(fake);
+        let (result, piped) =
+            t::run_captured(&["variable", "get", "HOSTILE"], Arc::clone(&fake), t::checkout);
+        result.unwrap();
+        assert_eq!(piped, value);
+        crate::runtime::testing::draw_for(crate::output::Term::tty(80));
+        let (result, shown) =
+            t::run_captured(&["variable", "get", "HOSTILE"], Arc::clone(&fake), t::checkout);
+        result.unwrap();
+        assert!(shown.contains("a^Ib^[]0;x^G"), "{shown:?}");
+    }
 
     /// Human (piped), `--json <fields>`, `--jq`, bare `--json`, the empty list, and the leaves
     /// that print no document.

@@ -1,6 +1,5 @@
 ---
 source: crates/gea/src/cmd/variable.rs
-assertion_line: 525
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea variable list
@@ -33,9 +32,7 @@ $ gea variable list --org acme --json name
 -> ok
 
 $ gea variable get REGISTRY
-name	REGISTRY
-value	ghcr.io
--> ok
+ghcr.io-> ok
 
 $ gea variable get REGISTRY --json data
 {"data":"ghcr.io"}

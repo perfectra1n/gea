@@ -4,6 +4,9 @@ expression: help
 ---
 List variables and their values
 
+The table is for reading: a value's tabs, newlines and control characters are shown escaped. `--json
+name,data` gives the exact bytes, and so does `gea variable get`.
+
 Usage: gea variable list [OPTIONS]
 
 Options:

@@ -4,6 +4,9 @@ expression: help
 ---
 Print one variable's value
 
+Into a pipe or a file this is the value's exact bytes, with no newline added. On a terminal it shows
+the name and the value, the value's control characters escaped.
+
 Usage: gea variable get [OPTIONS] <NAME>
 
 Arguments:
