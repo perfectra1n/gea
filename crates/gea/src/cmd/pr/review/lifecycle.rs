@@ -181,7 +181,8 @@ pub async fn run_submit(
             // Read once the body is written: a push while an editor or a prompt was open moves
             // what Gitea would approve. The base repository's ref, which Gitea files the verdict
             // against (the pull request read again, when the ref cannot be).
-            let head = super::create::base_head_now(&api, &found).await?;
+            let unchecked = super::create::Unchecked::default();
+            let head = super::create::base_head_now(&api, &found, &unchecked).await?;
             let head = head.as_deref().unwrap_or_default();
             if mine {
                 let may_ask = support::can_prompt(rt);
@@ -1059,6 +1060,24 @@ mod tests {
             run(&["pr", "review", "submit", "42", "-a", "-b", "ok", "--no-input"], &f).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(!e.to_string().contains("()"), "{e}");
+    }
+
+    /// Bug this prevents: with the pull ref refused, `submit`'s check of an older draft was
+    /// skipped for every pull request; for one from the repository itself `head.sha` follows the
+    /// same branch, so it is read again and compared.
+    #[test]
+    fn with_a_refused_pull_ref_a_same_repository_head_is_still_checked() {
+        let same = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42","head":{"ref":"feature","label":"feature","sha":"m0ved","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}},"base":{"ref":"main","label":"main","sha":"def","repo":{"full_name":"o/r","name":"r","owner":{"login":"o"}}}}"#;
+        let draft = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1,"commit_id":"abc"}]"#;
+        let pr = move |_: &gitea_core::http::transport::RecordedCall| Canned::json(200, same);
+        let denied = Canned::json(
+            403,
+            r#"{"message":"token does not have at least one of required scope(s): [read:repository]"}"#,
+        );
+        let f = fake_parts((draft, draft), Canned::json(200, r#"{"login":"me"}"#), pr, denied);
+        let e = run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("m0ved"), "{e}");
     }
 
     /// Bug this prevents: comparing the draft with the fork's `head.sha`, which can be ahead of
