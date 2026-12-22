@@ -583,9 +583,17 @@ pub(crate) fn helpers_for(
     // explicit default port): whenever gea's helper is not among those read, it is asked, and a
     // helper it names that is not among them is added after them.
     if !helpers.iter().any(|(_, value)| gea_helper_path(value).is_some()) {
-        for found in git_s_own_match(git, url, scoped)? {
-            if !helpers.contains(&found) {
-                helpers.push(found);
+        // With helpers read already, git failing at this one more question takes none of them
+        // away; with none, its failure is the answer.
+        let found = match git_s_own_match(git, url, scoped) {
+            Ok(found) => found,
+            Err(_) if !helpers.is_empty() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        // A helper is the same helper under whatever scope it is reported in.
+        for (scope, value) in found {
+            if !helpers.iter().any(|(_, v)| *v == value) {
+                helpers.push((scope, value));
             }
         }
     }
@@ -1216,6 +1224,34 @@ fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: git's own URL match, asked only to find what the reading missed,
+    /// failing the whole reading of helpers it had already found, and a helper it repeats under
+    /// another scope listed twice.
+    #[test]
+    fn git_s_own_match_adds_to_what_was_read_and_never_takes_it_away() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let read = || GitOutput {
+            ok: true,
+            code: Some(0),
+            stdout: "global\tcredential.helper store\n".into(),
+            ..GitOutput::default()
+        };
+        let failing =
+            GitOutput { ok: false, code: Some(128), stderr: "boom".into(), ..GitOutput::default() };
+        let git = FakeGit::repo().with_response(read()).with_response(failing);
+        let helpers = helpers_for(&git, "https://h.example").expect("what was read");
+        assert_eq!(helpers, [("global".to_owned(), "store".to_owned())]);
+        let again = GitOutput {
+            ok: true,
+            code: Some(0),
+            stdout: "system\tstore\n".into(),
+            ..GitOutput::default()
+        };
+        let git = FakeGit::repo().with_response(read()).with_response(again);
+        let helpers = helpers_for(&git, "https://h.example").unwrap();
+        assert_eq!(helpers, [("global".to_owned(), "store".to_owned())]);
+    }
 
     /// No unit test writes the git configuration of whoever runs it.
     #[test]
