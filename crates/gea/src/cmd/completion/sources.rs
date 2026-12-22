@@ -570,7 +570,7 @@ fn local(source: Source, ctx: &Context) -> Vec<Item> {
         Source::Login => configuration().map_or_else(Vec::new, |(_, mut hosts)| {
             // The host the command would use: `--host`, `$GEA_HOST`, `-R`, `$GEA_REPO`, the
             // checkout's remote, `hosts.toml`, as `runtime::locate` decides for every command.
-            let git = crate::runtime::work_dir_git();
+            let git = crate::runtime::completion_git();
             let env = &crate::env::PROCESS;
             let Ok(selected) = crate::runtime::locate(&ctx.globals, &mut hosts, git.as_ref(), env)
             else {
@@ -688,14 +688,14 @@ fn local_part(source: Source, ctx: &Context) -> Vec<Item> {
 }
 
 fn remotes() -> Vec<gitea_core::context::git::Remote> {
-    crate::runtime::work_dir_git().remotes().unwrap_or_default()
+    crate::runtime::completion_git().remotes().unwrap_or_default()
 }
 
 /// Each remote of the checkout that is on a saved host: `owner/name` on the host the command
 /// would use, `host/owner/name` (the host as saved, as `-R` takes it) on any other.
 fn checkout_repos(ctx: &Context) -> Vec<Item> {
     let Some((_, mut hosts)) = configuration() else { return Vec::new() };
-    let git = crate::runtime::work_dir_git();
+    let git = crate::runtime::completion_git();
     let selected =
         crate::runtime::locate(&ctx.globals, &mut hosts, git.as_ref(), &crate::env::PROCESS)
             .ok()
@@ -723,7 +723,7 @@ fn checkout_repos(ctx: &Context) -> Vec<Item> {
 
 /// The checkout's local branches.
 fn local_branches() -> Vec<Item> {
-    let git = crate::runtime::work_dir_git();
+    let git = crate::runtime::completion_git();
     let out = git
         .stdout_of(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
         .unwrap_or_default();

@@ -250,7 +250,7 @@ fn repository(staged: &Staged, globals: &GlobalOpts) -> Option<RepoContext> {
     let found = match &staged.selection.repo {
         Some(ctx) => Some(ctx.clone()),
         None => {
-            let git = crate::runtime::work_dir_git();
+            let git = crate::runtime::completion_git();
             let options = crate::runtime::resolve_options(globals);
             gitea_core::context::resolve_repo(
                 &options,

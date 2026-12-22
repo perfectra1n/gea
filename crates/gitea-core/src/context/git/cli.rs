@@ -24,6 +24,9 @@ pub struct GitCli {
     may_prompt: Option<fn() -> bool>,
     /// Variables set as if gea had been started with them: see [`GitCli::with_inherited_env`].
     inherited: Vec<(OsString, OsString)>,
+    /// How long one git process may run before it is stopped and its call fails: `None` is no
+    /// limit. See [`GitCli::with_time_limit`].
+    time_limit: Option<std::time::Duration>,
 }
 
 /// The configuration a git process that may not prompt runs with, beside its environment (see
@@ -111,6 +114,13 @@ impl GitCli {
     /// a setting learned after this context was made (a host's `prompt = "disabled"`) holds too.
     pub fn prompting_when(mut self, may_prompt: fn() -> bool) -> Self {
         self.may_prompt = Some(may_prompt);
+        self
+    }
+
+    /// Stop any git process that runs longer than `limit`, failing its call: for work that must
+    /// not wait on git (completion, on every TAB), where an answer without git beats a late one.
+    pub fn with_time_limit(mut self, limit: std::time::Duration) -> Self {
+        self.time_limit = Some(limit);
         self
     }
 
@@ -211,7 +221,9 @@ impl GitCli {
     /// be explained, or announced, as a network command itself.
     fn stdout_of(&self, args: &[&str]) -> Option<String> {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let out = self.command(&argv).env("LC_ALL", "C").output().ok()?;
+        let mut cmd = self.command(&argv);
+        cmd.env("LC_ALL", "C");
+        let out = output_within(cmd, self.time_limit).ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         (out.status.success() && !text.is_empty()).then_some(text)
     }
@@ -335,7 +347,7 @@ impl GitCtx for GitCli {
                 // simply does not exist. Inherited output goes straight to the user, so it
                 // stays in the user's own language; see the other arm.
                 cmd.env("LC_ALL", "C");
-                let out = cmd.output().map_err(spawn_error)?;
+                let out = output_within(cmd, self.time_limit).map_err(spawn_error)?;
                 Ok(self.with_redirect_hint(
                     argv,
                     GitIo::Capture,
@@ -504,9 +516,72 @@ pub(super) fn parse_remote_v(out: &str) -> Vec<Remote> {
     by_name.into_values().collect()
 }
 
+/// `cmd`'s output, as [`Command::output`] gives it, but stopped (and an error of kind
+/// `TimedOut`) once it has run longer than `limit`. Its stdout and stderr are read as it runs,
+/// so a process that writes a lot cannot block on a full pipe.
+fn output_within(
+    mut cmd: Command,
+    limit: Option<std::time::Duration>,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    let Some(limit) = limit else { return cmd.output() };
+    let mut child =
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            // This run's own child, by its handle.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("git took longer than {}ms and was stopped", limit.as_millis()),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: completion waiting as long as git took (a checkout on a stalled
+    /// network filesystem, a slow `fsmonitor` hook) before offering anything. A git given a time
+    /// limit is stopped at it, and the call fails, so completion goes on without it.
+    #[cfg(unix)]
+    #[test]
+    fn a_time_limit_stops_a_slow_process() {
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 5"]);
+        let started = std::time::Instant::now();
+        let e = output_within(slow, Some(std::time::Duration::from_millis(200))).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        let mut quick = std::process::Command::new("sh");
+        quick.args(["-c", "echo ok"]);
+        let out = output_within(quick, Some(std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+    }
     use crate::context::git::{Checkout, in_the_way};
 
     /// The arguments of `git fetch origin` as `git` builds them, without [`QUIET_SIGNATURES`],

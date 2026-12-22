@@ -966,6 +966,17 @@ pub fn work_dir_git() -> Box<dyn GitCtx> {
     guarded(checkout_git(dir.as_ref()), dir)
 }
 
+/// How long one git process may run while completing, before completion goes on without it.
+pub const COMPLETION_GIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// [`work_dir_git`] for completion, on every TAB: each git process is stopped after
+/// [`COMPLETION_GIT_LIMIT`] (a checkout on a stalled network mount, a slow hook), so a
+/// completion never waits on git longer than that per call.
+pub fn completion_git() -> Box<dyn GitCtx> {
+    let dir = crate::session::checkout_path(None);
+    guarded(checkout_git(dir.as_ref()).with_time_limit(COMPLETION_GIT_LIMIT), dir)
+}
+
 /// The terminal a command without a [`Runtime`] draws for: detected, then `--color` or the stored
 /// preference for `host` on top, as a runtime's.
 pub fn term_without_runtime(
