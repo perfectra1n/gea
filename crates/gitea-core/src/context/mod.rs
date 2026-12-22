@@ -174,18 +174,12 @@ pub enum RepoSource {
 }
 
 impl RepoSource {
-    /// Whether the user named the repository outright: `-R`, the environment, or a
-    /// `gea repo set-default` choice. A URL naming another repository then contradicts them,
-    /// where it gives way to nothing more than the checkout's remotes.
-    ///
-    /// `set-default`'s `base` picks one of the checkout's remotes rather than naming a
-    /// repository, so it is no more named than the remotes are.
+    /// Whether the user named the repository for this command: `-R` or the environment. The one
+    /// rule for a pasted pull request or run URL naming another repository: it contradicts these,
+    /// and is refused; a `gea repo set-default` pin and the checkout's remotes are defaults,
+    /// which the URL overrides.
     pub fn is_named(&self) -> bool {
-        match self {
-            Self::Flag | Self::Env { .. } => true,
-            Self::GitConfig { value, .. } => value != RESOLVED_BASE,
-            Self::Remote { .. } | Self::Url => false,
-        }
+        matches!(self, Self::Flag | Self::Env { .. })
     }
 }
 
@@ -1233,7 +1227,8 @@ mod tests {
             .with_config(&resolved_key("origin"), "them/proj");
         let (slug, source) = named_repo(None, &pinned, &MapEnv::new()).unwrap().unwrap();
         assert_eq!(slug.to_string(), "them/proj");
-        assert!(source.is_named());
+        // A pin is a default, which a URL overrides.
+        assert!(!source.is_named());
         let env = MapEnv::new().with("GEA_REPO", "x/y");
         let (slug, source) = named_repo(None, &pinned, &env).unwrap().unwrap();
         assert_eq!((slug.to_string(), source.is_named()), ("x/y".into(), true));

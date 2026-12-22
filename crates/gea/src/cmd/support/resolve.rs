@@ -783,9 +783,7 @@ pub fn repo_for_url(
     // A `set-default` pin is a default, which the URL overrides; `-R` and the environment
     // name a repository for this command, and must agree with it.
     let source = match named_repo(rt, globals)? {
-        Some((named, source @ (RepoSource::Flag | RepoSource::Env { .. })))
-            if !named.same_repo(slug) =>
-        {
+        Some((named, source)) if source.is_named() && !named.same_repo(slug) => {
             let remedy = match &source {
                 RepoSource::Env { var } => format!("unset {var}, or set it to {slug}"),
                 _ => format!("pass -R {slug}, or drop -R"),
@@ -794,7 +792,7 @@ pub fn repo_for_url(
                 "{typed} is about {slug}, but {source} names {named}; they must agree: {remedy}"
             )));
         }
-        Some((_, source @ (RepoSource::Flag | RepoSource::Env { .. }))) => source,
+        Some((_, source)) if source.is_named() => source,
         Some(_) | None => RepoSource::Url,
     };
     Ok(gitea_core::context::RepoContext {
