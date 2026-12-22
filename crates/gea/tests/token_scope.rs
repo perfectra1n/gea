@@ -13,6 +13,8 @@ fn cmd(dir: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("gea").expect("the gea binary is built for its own tests");
     // Outside any git checkout, so no test reads the repository this one runs in.
     c.current_dir(dir).env("GEA_CONFIG_DIR", dir).env("GEA_PROMPT_DISABLED", "1");
+    // Never the git configuration of whoever runs the tests.
+    c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig")).env("GIT_CONFIG_NOSYSTEM", "1");
     for var in [
         "GEA_CREDENTIAL_STORE",
         "GEA_HOST",
@@ -277,9 +279,20 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     };
-    // No path on an address with an instance at its root is that instance: setup-git has git
-    // send the path for every instance under a prefix, so only the root's requests lack one,
-    // as they do in a configuration an earlier setup-git wrote.
+    // No path on an address with an instance at its root and one under a prefix: about either,
+    // while git does not send the path for the one under the prefix, and nothing is answered.
+    let (said, why) = get("protocol=https\nhost=h.test");
+    assert_eq!(said, "", "answered a request that may be about h.test/sub");
+    assert!(why.contains("does not send the path for https://h.test/sub"), "{why}");
+    // Once git sends it, a request without one is the root's.
+    let ok = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args(["credential.https://h.test/sub.useHttpPath", "true"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
     let (said, _) = get("protocol=https\nhost=h.test");
     assert!(said.contains("password=root-token\n"), "{said}");
     // With none at the root, no path could mean any of them, and nothing is answered.

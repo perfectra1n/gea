@@ -268,26 +268,57 @@ fn lookup(
     // that matches nothing here is not saved. One saved under two names is answered with nothing,
     // and the reason goes to stderr, where the user sees why git is asking for a password.
     // Several instances on one address are told apart by the path, which git sends only when
-    // `auth setup-git` asked it to, and it always asked for an instance under a prefix. So git
-    // naming no path is asking about the one at the root of the address, when one is saved; with
-    // none there it could be about any of them, and nothing is answered.
+    // asked to (`credential.<url>.useHttpPath`). A request with no path is the root's only when
+    // git is known to send the path for every instance under a prefix there: otherwise it may
+    // well be about one of those, and the root's token would go to it. With no root saved, it
+    // could be about any of them. Either way nothing is answered, and why is said.
     let sharing: Vec<_> = setup
         .hosts
         .hosts()
         .iter()
         .filter(|h| h.name.same_host(host, HostPart::Authority))
         .collect();
-    let root_saved = sharing.iter().any(|h| h.name.as_read().subpath().is_empty());
-    if split_segments(path).is_empty() && sharing.len() > 1 && !root_saved {
-        say(
-            format!(
-                "more than one instance gea knows is on {host}, none at its root, and git did \
-                 not say which it is asking about; run `gea auth setup-git --host HOST` for \
-                 each one you use there"
-            ),
-            Remedy::None,
-        );
-        return None;
+    if split_segments(path).is_empty() && sharing.len() > 1 {
+        let root_saved = sharing.iter().any(|h| h.name.as_read().subpath().is_empty());
+        let git = crate::runtime::work_dir_git();
+        let unsent: Vec<String> = sharing
+            .iter()
+            .filter(|h| !h.name.as_read().subpath().is_empty())
+            .map(|h| h.url.trim_end_matches('/').to_owned())
+            .filter(|url| {
+                !git.try_run(&[
+                    "config",
+                    "--type=bool",
+                    "--get-urlmatch",
+                    "credential.useHttpPath",
+                    url,
+                ])
+                .is_ok_and(|out| out.ok && out.stdout.trim() == "true")
+            })
+            .collect();
+        if !root_saved || !unsent.is_empty() {
+            let why = if root_saved {
+                format!(
+                    "git does not send the path for {}, so this request may be about it",
+                    unsent
+                        .iter()
+                        .map(|u| gitea_core::http::redact::url(u).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                "none of them is at its root".to_owned()
+            };
+            say(
+                format!(
+                    "more than one instance gea knows is on {host}, and git did not say which it \
+                     is asking about ({why}); run `gea auth setup-git --host HOST` for each one \
+                     you use there"
+                ),
+                Remedy::None,
+            );
+            return None;
+        }
     }
     let key = match setup.hosts.match_prefix(host, path) {
         Ok(found) => found.map(|(entry, _)| entry.name.clone())?,
