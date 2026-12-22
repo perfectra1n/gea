@@ -343,8 +343,8 @@ mod tests {
     fn only_the_log_text_is_overprinted() {
         let mut lines = LineBuf::new("build\t".to_owned(), true).overprinted(true);
         assert_eq!(
-            lines.push(b"2026-09-10T12:00:00Z 10%\r100%\n"),
-            "build\t2026-09-10T12:00:00Z 100%\n"
+            lines.push(b"2026-09-10T12:00:00Z    \rok\n"),
+            "build\t2026-09-10T12:00:00Z ok \n"
         );
         let mut piped = LineBuf::new("build\t".to_owned(), false);
         assert_eq!(piped.push(b"10%\r100%\n"), "build\t10%\r100%\n");

