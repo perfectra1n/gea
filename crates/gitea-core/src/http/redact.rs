@@ -207,9 +207,9 @@ fn url_or_urls_in(s: &str) -> Cow<'_, str> {
 /// - a `scheme://` URL, by [`url()`];
 /// - a scheme-relative `//user:pass@host/…` one, by [`url()`] too;
 /// - a `user:pass@host` with no scheme at all, including scp-style `user:pass@host:owner/repo`:
-///   what stands before the `@` is masked. In prose it must go on like an address, with a path
-///   after the host (`…@host/x`, `…@host:o/r`), since `cc:bob@example.com` and
-///   `npm:react@18.2.0` are written alike; a value that is one word needs only the host.
+///   what stands before the `@` is masked. It must go on like an address, with a path after
+///   the host (`…@host/x`, `…@host:o/r`), and its user must be no scheme written without `//`
+///   (`mailto:`, `npm:`), since `cc:bob@example.com` and `npm:react@18.2.0` are written alike.
 ///
 /// A plain login with no password (`git@host:owner/repo.git`, scp's usual form) is left alone:
 /// it hides nothing, and rewriting it would only make a remote unrecognisable. So are `a:b` and
@@ -257,26 +257,39 @@ fn schemed_urls_in_text(s: &str) -> Cow<'_, str> {
     if rewrote { Cow::Owned(out) } else { Cow::Borrowed(s) }
 }
 
-/// [`urls_in_text`]'s second pass, over what the first left: each token, between the
-/// delimiters a URL is told from its text by, that is a scheme-relative address or a
-/// `user:pass@host` one. One pass over the text, so linear however many it holds.
+/// [`urls_in_text`]'s second pass, over what the first left: every `@` that ends a credential
+/// written with no scheme.
+///
+/// The userinfo in front of an `@` is read back to whitespace only, never to `=`, `(` or a
+/// quote, since a password may hold any of them (base64's `=` padding above all): read back to
+/// one of them, the rest of the password was left in the clear. Within a word it starts after
+/// the last `/` (the path of an address before it), and a word's leading bracket, quote or
+/// `key=` is not part of it. Each `@` reads back no further than the one before it, so the text
+/// is walked a bounded number of times: linear however many it holds.
 fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
-    let alone = !s.contains(char::is_whitespace);
-    let delimiter = |c: char| is_left_delim(c) || is_right_delim(c);
+    if !s.contains('@') {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::new();
     let mut emitted = 0;
-    let mut start = 0;
-    for (i, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
-        if !delimiter(c) {
+    let mut floor = 0;
+    for (at, c) in s.char_indices() {
+        if c.is_whitespace() {
+            floor = at + c.len_utf8();
             continue;
         }
-        let token = &s[start..i];
-        if let Some(span) = bare_credential_span(token, alone) {
-            out.push_str(&s[emitted..start + span.start]);
-            out.push_str(MASK);
-            emitted = start + span.end;
+        if c != '@' {
+            continue;
         }
-        start = i + c.len_utf8();
+        let from = floor.max(emitted);
+        floor = at + 1;
+        if let Some(start) = credential_start(&s[from..at])
+            && host_with_path(&s[at + 1..])
+        {
+            out.push_str(&s[emitted..from + start]);
+            out.push_str(MASK);
+            emitted = at;
+        }
     }
     if emitted == 0 {
         return Cow::Borrowed(s);
@@ -285,27 +298,46 @@ fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Where the credential of `token` is, when it is an address with no scheme that carries one:
-/// `//userinfo@host…`, or `user:pass@host…` (followed by a path unless the token is `alone`).
-fn bare_credential_span(token: &str, alone: bool) -> Option<Range<usize>> {
-    if token.contains("://") {
-        return None;
+/// Schemes written `name:` with no `//` (`mailto:bob@…`, `npm:react@18`), and a mail header's
+/// `cc:`: in front of an `@` they are no user name with a password.
+const SCHEME_LIKE: &[&str] =
+    &["mailto", "npm", "pkg", "cc", "bcc", "tel", "sip", "sips", "xmpp", "urn", "news", "jar"];
+
+/// Where in `before`, the text from the last whitespace up to an `@`, a credential starts:
+/// after a scheme-relative `//`, or at a `user:password` whose user is not [`SCHEME_LIKE`].
+/// `None` when what stands there is no credential: a plain login (`git`), or nothing.
+fn credential_start(before: &str) -> Option<usize> {
+    // A leading bracket or quote, and a `key=` in front of the address, are not part of it.
+    let lead = before.len() - before.trim_start_matches(['(', '[', '<', '"', '\'', '`']).len();
+    let mut start = lead;
+    let rest = &before[start..];
+    if let Some(after) = rest.strip_prefix("//") {
+        return (!after.is_empty() && !after.contains('/')).then_some(start + 2);
     }
-    let at = token.rfind('@')?;
-    if let Some(rest) = token.strip_prefix("//") {
-        // Scheme-relative: whatever stands in front of the host is a userinfo, as in a URL.
-        return (at > 2 && !rest[..at - 2].contains('/') && at + 1 < token.len()).then_some(2..at);
+    let colon = rest.find(':')?;
+    if let Some(eq) = rest[..colon].rfind('=') {
+        start += eq + 1;
     }
-    let (userinfo, after) = (&token[..at], &token[at + 1..]);
+    // Within a word, the address before this one ends at its path's last `/`.
+    if let Some(slash) = before[start..].rfind('/') {
+        start += slash + 1;
+    }
+    let (user, password) = before[start..].split_once(':')?;
+    let scheme_like = SCHEME_LIKE.iter().any(|s| s.eq_ignore_ascii_case(user));
+    (!user.is_empty() && !password.is_empty() && !scheme_like).then_some(start)
+}
+
+/// Whether `after`, what follows an `@`, is a host followed by a path (`host/x`, `host:o/r`):
+/// what an address is. A host alone (`x@y`, `react@18.2.0`) is not one.
+fn host_with_path(after: &str) -> bool {
     let host_len = after.find(['/', ':', '?', '#']).unwrap_or(after.len());
     let host = &after[..host_len];
     let is_host = !host.is_empty()
         && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']'));
-    let goes_on = after[host_len..].starts_with(['/', ':']) && after.len() > host_len + 1;
-    let credential = userinfo.contains(':')
-        && !userinfo.starts_with(':')
-        && !userinfo.contains(['/', '@', '?', '#']);
-    (credential && is_host && (alone || goes_on)).then_some(0..at)
+    let path = &after[host_len..];
+    is_host
+        && path.starts_with(['/', ':'])
+        && path[1..].chars().next().is_some_and(|c| !c.is_whitespace())
 }
 
 /// Where the token containing a `://` at `at` starts: the character after the nearest left
@@ -1212,18 +1244,27 @@ mod tests {
             ("(//tok@forge.test/x)", "(//<redacted>@forge.test/x)"),
             ("push ada:s3cret@forge.test:o/r.git", "push <redacted>@forge.test:o/r.git"),
             ("push ada:s3cret@forge.test/o/r", "push <redacted>@forge.test/o/r"),
-            ("ada:s3cret@forge.test", "<redacted>@forge.test"),
             ("url=ada:s3cret@h.test/x", "url=<redacted>@h.test/x"),
             ("'//a:b@h/x' and 'c:d@h/y'", "'//<redacted>@h/x' and '<redacted>@h/y'"),
+            // A password holds what a word is otherwise split at: base64's `=` padding, a
+            // parenthesis, a quote.
+            ("push alice:cGFzcw==@h.test/o/r", "push <redacted>@h.test/o/r"),
+            ("auth=alice:cGFzcw==@h.test/o/r", "auth=<redacted>@h.test/o/r"),
+            ("(alice:pa(ss)@h.test/o/r)", "(<redacted>@h.test/o/r)"),
+            ("alice:pa\"ss@h.test/o/r", "<redacted>@h.test/o/r"),
+            ("u:p@h/x,v:q@h/y", "<redacted>@h/<redacted>@h/y"),
         ] {
             assert_eq!(urls_in_text(text), want, "{text}");
         }
         for text in [
             "a:b",
             "x@y",
+            "ada:s3cret@forge.test",
             "git@forge.test:o/r.git",
             "cc:bob@example.com said so",
             "npm:react@18.2.0 is pinned",
+            "npm:left-pad@registry.example/x.tgz",
+            "mailto:bob@example.org/x",
             "meet at 10:30@home tomorrow",
             "see // a comment",
             "// TODO: x@y",
@@ -1238,6 +1279,8 @@ mod tests {
         );
         let body = |n| "see //u:pw@h/x and u:pw@h:o/r ".repeat(n);
         assert_linear("bare addresses", 5_000, body, |s| assert!(!urls_in_text(s).contains("pw")));
+        let word = |n| "u:pw@h/x,".repeat(n);
+        assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
     }
 
     /// Bug this prevents: a crash on a path with a character of several bytes next to what the
