@@ -5,7 +5,9 @@
 //!   user. Gitea allows one per user and pull request, but an older server or a race can leave
 //!   two; then the ids are listed and nothing is guessed. Gitea files the verdict against the head
 //!   as it is when submitted, so approving (or requesting changes on) a draft written on an older
-//!   head is confirmed first, naming both commits (`--yes` skips the question).
+//!   head is confirmed first, naming both commits (`--yes` skips the question). Gitea replaces
+//!   the draft's body with the one sent, so with none given the draft's own is sent, and `-e`
+//!   opens on it.
 //! * **delete** removes reviews, several at once (each checked first, confirmed once). The server
 //!   refuses anything but a pending review or one of your own; its message is kept.
 //! * **dismiss** marks someone's review as no longer counting, with a reason (required: the
@@ -35,7 +37,8 @@ use crate::runtime::Runtime;
 Submit your pending review with a verdict.
 
 Without --review, submits your own pending review on the pull request; start one with
-`gea pr review --pending`. A comment or a change request needs a body unless the review
+`gea pr review --pending`. The draft's body is kept unless you give a new one; -e
+opens on it. A comment or a change request needs a body unless the review
 already has inline comments. Approving or requesting changes on a draft written on an older
 head asks first (--yes skips the question): Gitea files the verdict against the head as it is now.
 
@@ -150,8 +153,11 @@ pub async fn run_submit(
         None => my_pending(&api, &found, rt.host()).await?,
     };
 
-    let wants_words = needs_body(&event) && review.comments_count == 0;
-    let read = args.body.read(rt, "", Ext::Markdown)?;
+    // Gitea sets the review's body to the one sent, always: with no body given, the draft's own
+    // is sent, and `-e` opens on it. A draft with a body has its words already.
+    let kept = review.body.as_str();
+    let wants_words = needs_body(&event) && review.comments_count == 0 && kept.trim().is_empty();
+    let read = args.body.read(rt, kept, Ext::Markdown)?;
     let read = if wants_words {
         super::needed_words(read, super::flagged(&args.body), "review body")?
     } else {
@@ -159,7 +165,7 @@ pub async fn run_submit(
     };
     let body = match read {
         Some(b) => b,
-        None if !wants_words => String::new(),
+        None if !wants_words => kept.to_owned(),
         None if support::can_prompt(rt) => {
             interact::ask(Needed::Flag("--body"), "Review body", None)?
         }
@@ -466,7 +472,7 @@ mod tests {
         Arc::new(f)
     }
 
-    const MINE: &str = r#"[{"id":8,"state":"PENDING","user":{"login":"someone"}},{"id":9,"state":"PENDING","user":{"login":"Me"},"comments_count":1}]"#;
+    const MINE: &str = r#"[{"id":8,"state":"PENDING","user":{"login":"someone"}},{"id":9,"state":"PENDING","user":{"login":"Me"},"comments_count":1,"body":"first pass"}]"#;
 
     fn run(argv: &[&str], fake: &Arc<gitea_core::http::FakeTransport>) -> gitea_core::Result<()> {
         let mut full = argv.to_vec();
@@ -474,14 +480,43 @@ mod tests {
         testing::run_argv(&full, fake.clone(), testing::checkout)
     }
 
+    /// Bug this prevents — read from Gitea 28.4's `SubmitReview`, which sets the review's body to
+    /// the one sent, always: a submit with no body flag sent `""` and wiped the draft's text. It
+    /// sends the draft's own body unless a new one is given.
     #[test]
-    fn submit_without_id_finds_my_only_pending_review() {
+    fn submit_without_id_finds_my_only_pending_review_and_keeps_its_body() {
         let f = fake(MINE);
         run(&["pr", "review", "submit", "42", "-c"], &f).unwrap();
-        // The review has inline comments, so a comment verdict needs no body.
         assert_eq!(
             testing::body(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9"),
-            serde_json::json!({"body": "", "event": "COMMENT"})
+            serde_json::json!({"body": "first pass", "event": "COMMENT"})
+        );
+        let f = fake(MINE);
+        run(&["pr", "review", "submit", "42", "-c", "-b", "second pass"], &f).unwrap();
+        assert_eq!(
+            testing::body(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9")["body"],
+            "second pass"
+        );
+    }
+
+    /// Bug this prevents: a draft whose words are its body, with no inline comment, asked for a
+    /// body again (or refused under `--no-input`), though it has one. And `-e` opened on an empty
+    /// buffer, so the body written in the draft was retyped or lost: it opens on the draft's.
+    #[test]
+    fn a_drafts_own_body_is_its_words_and_seeds_the_editor() {
+        let bodied = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"body":"first pass"}]"#;
+        let f = fake(bodied);
+        run(&["pr", "review", "submit", "42", "-c", "--no-input"], &f).unwrap();
+        assert_eq!(
+            testing::body(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9")["body"],
+            "first pass"
+        );
+        let f = fake(bodied);
+        crate::runtime::testing::configure("editor", "sed -i -e '1s/^/edited /'");
+        run(&["pr", "review", "submit", "42", "-c", "-e"], &f).unwrap();
+        assert_eq!(
+            testing::body(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9")["body"],
+            "edited first pass"
         );
     }
 
