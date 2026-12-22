@@ -588,8 +588,9 @@ pub async fn delete_remote_head(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
+    tell: Option<bool>,
 ) -> Result<RemoteHead> {
-    match inspect_remote_head(api, slug, pr).await? {
+    match inspect_remote_head(api, slug, pr, tell).await? {
         Inspected::Deletable(branch) => delete_inspected(api, slug, branch).await,
         Inspected::Stays(why) => Ok(why),
     }
@@ -613,6 +614,7 @@ pub async fn inspect_remote_head(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
+    tell: Option<bool>,
 ) -> Result<Inspected> {
     use Inspected::Stays;
     if common::is_agit(pr) {
@@ -640,7 +642,7 @@ pub async fn inspect_remote_head(
         let commits = new_commits(api, slug, &head.sha, &now).await;
         return Ok(Stays(RemoteHead::Moved { branch, now, commits }));
     }
-    let by = in_use_by(api, slug, pr, &branch).await?;
+    let by = in_use_by(api, slug, pr, &branch, tell).await?;
     if !by.is_empty() {
         return Ok(Stays(RemoteHead::InUse { branch, slug: slug.clone(), by, rule }));
     }
@@ -655,13 +657,16 @@ pub async fn inspect_remote_head(
 /// The other open pull requests that use `branch` of `slug`, which Gitea closes when the branch
 /// is deleted: in `slug`, those based on it and those whose head it is; elsewhere, those whose
 /// head it is, found by [`super::state::pulls_from`] as `pr close -d` finds them (its parents,
-/// and the forks of those and of `slug`). What could not be looked into is a warning, and
-/// keeps nothing: only a pull request found does.
+/// and the forks of those and of `slug`). A parent, or its open pull requests, that could not be
+/// read is the error, as this repository's own are: the branch stays. What else could not be
+/// looked into is a warning when `tell` says to (with whether `--debug` was given), and keeps
+/// nothing.
 async fn in_use_by(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
+    tell: Option<bool>,
 ) -> Result<Vec<UsedBy>> {
     // Found open, the pull request being cleaned up was reopened since ([`Use::Reopened`]).
     let this = Some(pr.number);
@@ -687,20 +692,24 @@ async fn in_use_by(
         }
         Ok::<_, gitea_core::Error>(used)
     };
-    let network = || async {
-        let elsewhere = super::state::pulls_from(api, slug, branch).await;
-        if let Some(note) = &elsewhere.note {
-            support::warn(&crate::output::table::defang_line(note));
-        }
-        elsewhere
-            .from
-            .into_iter()
-            .map(|(repo, number)| UsedBy { repo: Some(repo), number, how: Use::Head })
-            .collect::<Vec<_>>()
-    };
+    let network = || async { super::state::pulls_from(api, slug, branch).await };
     let (ours, theirs) = futures::join!(ours(), network());
     let mut used = ours?;
-    used.extend(theirs);
+    if let Some(debug) = tell {
+        theirs.tell(debug, support::warn);
+    }
+    // A pull request found keeps it; so does a parent that could not be read, as this
+    // repository's own pull requests unread keep it.
+    if theirs.from.is_empty()
+        && let Some((_, e)) = theirs.unread_parent
+    {
+        return Err(e);
+    }
+    used.extend(theirs.from.into_iter().map(|(repo, number)| UsedBy {
+        repo: Some(repo),
+        number,
+        how: Use::Head,
+    }));
     Ok(used)
 }
 
@@ -1035,7 +1044,7 @@ mod tests {
         });
         let api = testing::api(std::sync::Arc::new(f));
         let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
-        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic").await.unwrap()
+        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic", None).await.unwrap()
     }
 
     /// Bug this prevents: a pull request in the parent repository from the fork's branch went

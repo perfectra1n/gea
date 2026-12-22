@@ -57,7 +57,13 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<()> 
     let found = common::find(rt, globals, &api, args.pr.as_ref()).await?;
     let remote = crate::cmd::repo::remote_for(rt, &found.slug).ok().flatten();
     let by = if args.ignore_sha { Match::Name } else { Match::HeadSha };
-    let here = Here { git: rt.git(), api: &api, term: rt.term(), target: rt.remote_target() };
+    let here = Here {
+        git: rt.git(),
+        api: &api,
+        term: rt.term(),
+        target: rt.remote_target(),
+        debug: rt.is_debug(),
+    };
     tidy(&here, &found, remote.as_deref(), by).await
 }
 
@@ -68,6 +74,8 @@ struct Here<'a> {
     term: &'a Term,
     /// The instance, and the remote URLs that are on it.
     target: RemoteTarget<'a>,
+    /// `--debug`: say what was not looked into even for a repository that is no fork.
+    debug: bool,
 }
 
 /// The local branch, then the head branch on the server, then a fork's remote.
@@ -83,7 +91,7 @@ async fn tidy(
     remote: Option<&str>,
     by: Match,
 ) -> Result<()> {
-    let Here { git, api, term, target } = *here;
+    let Here { git, api, term, target, debug } = *here;
     // The base's fast-forward, done, that left the uncommitted changes in conflict: the answer.
     let mut left_in_conflict: Option<String> = None;
     let host = target.key;
@@ -94,7 +102,8 @@ async fn tidy(
     // Compared with where the pull request was merged, not where `head.sha` (which follows the
     // branch) says it is now: commits pushed since are not the pull request's.
     let found = &cleanup::as_merged(api, found).await?;
-    match cleanup::inspect_remote_head(api, &found.slug, &found.pr).await? {
+    // Quiet: the delete below inspects again, and says what was not looked into once.
+    match cleanup::inspect_remote_head(api, &found.slug, &found.pr, None).await? {
         // Only a local branch there is to delete can be the other pull request's.
         Inspected::Stays(RemoteHead::NotOurs) if cleanup::find_local(git, found, by).is_some() => {
             let users = cleanup::fork_head_in_use(api, &found.slug, &found.pr).await?;
@@ -161,7 +170,7 @@ async fn tidy(
     // (Not while a worktree's HEAD is on it.)
     super::checkout::forget_detached(git, n.get());
 
-    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr).await?;
+    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr, Some(debug)).await?;
     if let Some(refused) = refusal(&done, host) {
         // It changed since the first look, while the local steps above ran; those stand.
         if matches!(pruned, Some(Pruned::Deleted { .. })) {
@@ -459,7 +468,7 @@ mod tests {
         let host = HostKey::parse("git.example.com").unwrap();
         let term = testing::term();
         let target = RemoteTarget { key: &host, ssh_host: None };
-        let here = Here { git, api: &api, term: &term, target };
+        let here = Here { git, api: &api, term: &term, target, debug: false };
         tidy(&here, found, Some("origin"), by).await
     }
 
@@ -1083,6 +1092,29 @@ mod tests {
                 .unwrap();
             assert_eq!(testing::calls(&fake, "DELETE", BRANCH).len(), 1);
         }
+    }
+
+    /// Bug this prevents: `pr clean` deleting a head branch when the parent's open pull
+    /// requests, the likely place for one from it, could not be read. That refuses, as this
+    /// repository's own unread do.
+    #[tokio::test]
+    async fn a_parent_whose_pull_requests_cannot_be_read_keeps_the_branch() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let fake = testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/up/r/pulls",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
+        clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
     }
 
     /// A protection rule covers the head: Gitea refuses the delete, so the server branch stays
