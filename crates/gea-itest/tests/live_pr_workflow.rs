@@ -155,7 +155,41 @@ fn a_pending_draft_is_kept_until_it_is_submitted_on_purpose() {
     let draft = review(&repo, index, id);
     assert_eq!(draft["state"], "PENDING", "the draft was not published: {draft}");
 
+    // The author's own draft: an inline comment, and no body.
+    let author = |words: &[&str]| {
+        let mut argv = words.to_vec();
+        argv.extend(["-R", &slug]);
+        inst.gea(argv)
+    };
+    let own = author(&["pr", "review", &n, "--pending", "--line", "f.txt:1=mine", "--json", "id"]);
+    own.assert_ok("the author's body-less pending review");
+    let own = own.json()["id"].as_i64().expect("a review id");
+
     commit_and_push(scratch.path(), "feature", "f.txt", "first line\nsecond\n", "push after");
+    let pushed = gea_itest::git(scratch.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    // Gitea moves refs/pull/N/head after the push, asynchronously: wait for it (bounded), so
+    // what follows sees the new head.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (code, body) = repo.api("GET", &format!("git/refs/pull/{index}/head"), None);
+        if code == 200 && body.contains(&pushed) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "refs/pull/{index}/head never reached {pushed}: {body}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+
+    // Moving a body-less draft with comments needs no body: Gitea counts the draft's own
+    // comments as its words (28.4's SubmitReview, an existing pending review).
+    author(&["pr", "review", &n, "--pending", "--commit", &pushed, "--yes"])
+        .assert_ok("moving the author's draft to the new head, with no body");
+    let moved = review(&repo, index, own);
+    assert_eq!(moved["state"], "PENDING", "{moved}");
+    assert_eq!(moved["commit_id"], pushed.as_str(), "{moved}");
+
     gea(&["pr", "review", "submit", &n, "-a"])
         .assert_code(2, "approving a draft of an older head, unconfirmed")
         .assert_says("--yes");
