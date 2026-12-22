@@ -614,6 +614,10 @@ fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
     let Some(q) = value.find(['?', '#']) else { return Vec::new() };
     let mut spans = Vec::new();
     let mut piece = q + 1;
+    // Where the last sensitive value found ends, at the next `&` or `#`. Looked for again only
+    // once passed: in a long list of URLs with neither, that is the end of the text, and
+    // looking for it once per value made masking the list quadratic.
+    let mut value_end = 0;
     let ends = value[piece..]
         .char_indices()
         .filter(|(_, c)| matches!(c, '&' | '#' | '?'))
@@ -625,7 +629,9 @@ fn secret_query_spans(value: &str) -> Vec<Range<usize>> {
             && is_sensitive_query(&percent_decoded(name))
         {
             let start = piece + name.len() + 1;
-            let value_end = value[start..].find(['&', '#']).map_or(value.len(), |i| start + i);
+            if value_end < start {
+                value_end = value[start..].find(['&', '#']).map_or(value.len(), |i| start + i);
+            }
             spans.push(start..value_end);
         }
         piece = end + 1;
@@ -1013,6 +1019,43 @@ mod tests {
         ] {
             assert_eq!(typed(value), kept, "{value:?}");
         }
+    }
+
+    /// Checks that four times the input takes about four times as long; quadratic code takes
+    /// sixteen. The clock alone says more about the machine than the code, so the best of a few
+    /// runs of `n` is compared with the best of `4n`.
+    fn assert_linear(what: &str, n: usize, input: impl Fn(usize) -> String, work: impl Fn(&str)) {
+        let inputs = [input(n), input(4 * n)];
+        let mut best = [std::time::Duration::MAX; 2];
+        for _ in 0..3 {
+            for (input, best) in inputs.iter().zip(&mut best) {
+                let started = std::time::Instant::now();
+                work(input);
+                *best = started.elapsed().min(*best);
+            }
+        }
+        let [small, large] = best;
+        assert!(large < small * 9, "{what}: {small:?} for {n}, {large:?} for four times as many");
+    }
+
+    /// Bug this prevents: a long list of URLs with a credential in each query and no `&`
+    /// anywhere taking quadratic time to mask, because the end of each sensitive value was
+    /// looked for to the end of the text, once per value.
+    #[test]
+    fn masking_a_long_list_of_urls_without_an_ampersand_is_linear() {
+        let list = |n| "https://b:tok@h/x?token=s3cret,".repeat(n);
+        let cx = BodyContext::for_request("https://h/");
+        assert_linear("url", 5_000, list, |s| assert!(!url(s).contains("s3cret")));
+        assert_linear("typed", 5_000, list, |s| assert!(!typed(s).contains("s3cret")));
+        for key in ["clone_addr", "urls"] {
+            assert_linear(key, 5_000, list, |s| {
+                assert!(!body_value(cx, key, s).contains("s3cret"));
+            });
+        }
+        let spaced = |n| "see https://h/x?token=s3cret and ".repeat(n);
+        assert_linear("text", 5_000, spaced, |s| assert!(!text(s, &[]).contains("s3cret")));
+        let fragments = |n| "#access_token=s3cret?".repeat(n);
+        assert_linear("fragments", 5_000, fragments, |s| assert!(!url(s).contains("s3cret")));
     }
 
     /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
