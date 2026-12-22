@@ -1651,7 +1651,10 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             .todo(Line::step(1, "env | grep -i proxy").and_text("  (proxy settings)"))
             .todo(
                 Line::text("2. exclude this host from the proxy: ")
-                    .and_cmd(format!("NO_PROXY={} gea auth status", ctx.host.as_deref().unwrap_or("git.example.org")))
+                    .and_cmd(format!(
+                        "NO_PROXY={} gea auth status",
+                        crate::dry_run::shell_word(ctx.host.as_deref().unwrap_or("git.example.org"))
+                    ))
                     .hang(3),
             ),
 
@@ -4962,12 +4965,14 @@ mod tests {
             },
             TwoFactorRequired { host: host() },
             RemoteHostUnknown { remote: "origin".into(), host: host(), ssh_alias_for: None },
+            Proxy { proxy: "http://proxy:3128".into(), cause: "refused".into() },
         ];
         let kinds_of = [CredentialKind::Pat, CredentialKind::Oauth2, CredentialKind::SshSignature];
         for kind in kinds {
             for credential in kinds_of {
                 let mut c = ctx();
                 c.credential_kind = Some(credential);
+                c.host = Some(host());
                 for line in advise(&kind, &c).todo {
                     for frag in &line.frags {
                         let Frag::Cmd(cmd) = frag else { continue };
