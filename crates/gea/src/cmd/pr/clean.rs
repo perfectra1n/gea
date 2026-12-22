@@ -102,8 +102,9 @@ async fn tidy(
     // Compared with where the pull request was merged, not where `head.sha` (which follows the
     // branch) says it is now: commits pushed since are not the pull request's.
     let found = &cleanup::as_merged(api, found).await?;
-    // Quiet: the delete below inspects again, and says what was not looked into once.
-    match cleanup::inspect_remote_head(api, &found.slug, &found.pr, None).await? {
+    // The fork network is walked once: the delete below inspects again, from what this found.
+    let mut network = cleanup::Network::new(debug);
+    match cleanup::inspect_remote_head(api, &found.slug, &found.pr, &mut network).await? {
         // Only a local branch there is to delete can be the other pull request's.
         Inspected::Stays(RemoteHead::NotOurs) if cleanup::find_local(git, found, by).is_some() => {
             let users = cleanup::fork_head_in_use(api, &found.slug, &found.pr).await?;
@@ -170,7 +171,7 @@ async fn tidy(
     // (Not while a worktree's HEAD is on it.)
     super::checkout::forget_detached(git, n.get());
 
-    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr, Some(debug)).await?;
+    let done = cleanup::delete_remote_head(api, &found.slug, &found.pr, &mut network).await?;
     if let Some(refused) = refusal(&done, host) {
         // It changed since the first look, while the local steps above ran; those stand.
         if matches!(pruned, Some(Pruned::Deleted { .. })) {
@@ -1115,6 +1116,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// `pr clean` inspects the server branch twice (before its local steps, and at the
+    /// delete); the fork network is walked once, its answer kept for the second.
+    #[tokio::test]
+    async fn the_fork_network_is_walked_once() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","parent":{"full_name":"up/r"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let fake =
+            testing::on_fn(fake, "GET", "/api/v1/repos/up/r/pulls", |c| testing::paged(c, "[]"));
+        let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
+        clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha).await.unwrap();
+        assert_eq!(testing::calls(&fake, "DELETE", BRANCH).len(), 1);
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/up/r/forks").len(), 1);
+        assert_eq!(testing::calls(&fake, "GET", "/api/v1/repos/up/r").len(), 1);
     }
 
     /// A protection rule covers the head: Gitea refuses the delete, so the server branch stays

@@ -571,6 +571,22 @@ impl std::fmt::Display for UsedBy {
     }
 }
 
+/// What [`super::state::pulls_from`] found about other repositories, kept across the two
+/// inspections `pr clean` makes (before its local steps, and at the delete), so the fork network
+/// is walked once and what was not looked into is said once.
+#[derive(Debug, Default)]
+pub struct Network {
+    /// `--debug`: say what was not looked into even for a repository that is no fork.
+    pub debug: bool,
+    found: Option<super::state::Elsewhere>,
+}
+
+impl Network {
+    pub fn new(debug: bool) -> Self {
+        Self { debug, found: None }
+    }
+}
+
 /// What [`inspect_remote_head`] found: the head branch may be deleted, or why it stays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inspected {
@@ -588,9 +604,9 @@ pub async fn delete_remote_head(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
-    tell: Option<bool>,
+    network: &mut Network,
 ) -> Result<RemoteHead> {
-    match inspect_remote_head(api, slug, pr, tell).await? {
+    match inspect_remote_head(api, slug, pr, network).await? {
         Inspected::Deletable(branch) => delete_inspected(api, slug, branch).await,
         Inspected::Stays(why) => Ok(why),
     }
@@ -614,7 +630,7 @@ pub async fn inspect_remote_head(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
-    tell: Option<bool>,
+    network: &mut Network,
 ) -> Result<Inspected> {
     use Inspected::Stays;
     if common::is_agit(pr) {
@@ -642,7 +658,7 @@ pub async fn inspect_remote_head(
         let commits = new_commits(api, slug, &head.sha, &now).await;
         return Ok(Stays(RemoteHead::Moved { branch, now, commits }));
     }
-    let by = in_use_by(api, slug, pr, &branch, tell).await?;
+    let by = in_use_by(api, slug, pr, &branch, network).await?;
     if !by.is_empty() {
         return Ok(Stays(RemoteHead::InUse { branch, slug: slug.clone(), by, rule }));
     }
@@ -659,14 +675,14 @@ pub async fn inspect_remote_head(
 /// head it is, found by [`super::state::pulls_from`] as `pr close -d` finds them (its parents,
 /// and the forks of those and of `slug`). A parent, or its open pull requests, that could not be
 /// read is the error, as this repository's own are: the branch stays. What else could not be
-/// looked into is a warning when `tell` says to (with whether `--debug` was given), and keeps
-/// nothing.
+/// looked into is a warning, said once, and keeps nothing. The other repositories are read once
+/// per `network`.
 async fn in_use_by(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
-    tell: Option<bool>,
+    network: &mut Network,
 ) -> Result<Vec<UsedBy>> {
     // Found open, the pull request being cleaned up was reopened since ([`Use::Reopened`]).
     let this = Some(pr.number);
@@ -692,24 +708,31 @@ async fn in_use_by(
         }
         Ok::<_, gitea_core::Error>(used)
     };
-    let network = || async { super::state::pulls_from(api, slug, branch).await };
-    let (ours, theirs) = futures::join!(ours(), network());
-    let mut used = ours?;
-    if let Some(debug) = tell {
-        theirs.tell(debug, support::warn);
+    let known = network.found.take();
+    let walk = || async move {
+        match known {
+            Some(found) => (found, false),
+            None => (super::state::pulls_from(api, slug, branch).await, true),
+        }
+    };
+    let (ours, (mut theirs, fresh)) = futures::join!(ours(), walk());
+    if fresh {
+        theirs.tell(network.debug, support::warn);
     }
     // A pull request found keeps it; so does a parent that could not be read, as this
     // repository's own pull requests unread keep it.
     if theirs.from.is_empty()
-        && let Some((_, e)) = theirs.unread_parent
+        && let Some((_, e)) = theirs.unread_parent.take()
     {
         return Err(e);
     }
-    used.extend(theirs.from.into_iter().map(|(repo, number)| UsedBy {
-        repo: Some(repo),
-        number,
+    let mut used = ours?;
+    used.extend(theirs.from.iter().map(|(repo, number)| UsedBy {
+        repo: Some(repo.clone()),
+        number: *number,
         how: Use::Head,
     }));
+    network.found = Some(theirs);
     Ok(used)
 }
 
@@ -1044,7 +1067,9 @@ mod tests {
         });
         let api = testing::api(std::sync::Arc::new(f));
         let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
-        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic", None).await.unwrap()
+        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic", &mut Network::new(false))
+            .await
+            .unwrap()
     }
 
     /// Bug this prevents: a pull request in the parent repository from the fork's branch went
