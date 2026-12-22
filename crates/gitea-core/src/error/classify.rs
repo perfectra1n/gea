@@ -862,6 +862,10 @@ const NESTED: &[(&str, &str)] = &[
     ("users", "search"),
 ];
 
+/// Route words naming a feature an instance or a holder may have switched off, under which a
+/// 404 says nothing of the holder: `/orgs/acme/actions/variables` with Actions off.
+const FEATURES: &[&str] = &["actions"];
+
 /// Literals before a parameter that is a position in the thing before it, not a thing of its
 /// own: `/runs/{run}/attempts/{attempt}` names the run, `/issues/{index}/pin/{position}` the
 /// issue.
@@ -1153,7 +1157,12 @@ fn spec_named(
         .collect();
     if let Some(last) = trailing.first() {
         let collection = kind_of(last).map(|(k, _)| k);
-        if trailing.len() >= 2 || (method != "GET" && collection.is_some()) {
+        // A feature the instance or the holder may have switched off: its routes 404 whole.
+        let feature = trailing.iter().any(|w| FEATURES.contains(w));
+        // A create in a repository's collection: the repository is there (the probe says so),
+        // and the holder may be, too.
+        let repo_write = root == Some("repos") && method != "GET" && collection.is_some();
+        if feature || repo_write {
             return Some((collection.unwrap_or(UNNAMED), String::new(), None));
         }
     }
@@ -1859,6 +1868,28 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a route a word or two past its holder reported as a missing route or
+    /// "resource", when only the holder can be what is missing: a stopwatch on issue 5, a
+    /// subscription check, a user's or a team's feed; and a write to an organization's teams,
+    /// hooks or labels, whose organization is what is gone.
+    #[test]
+    fn a_route_past_its_holder_names_the_holder_unless_it_is_a_feature() {
+        for (method, path, kind, id) in [
+            ("POST", "/repos/o/r/issues/5/stopwatch/start", Resource::Issue, "5"),
+            ("POST", "/repos/o/r/issues/5/stopwatch/stop", Resource::Issue, "5"),
+            ("DELETE", "/repos/o/r/issues/5/stopwatch/delete", Resource::Issue, "5"),
+            ("GET", "/repos/o/r/issues/5/subscriptions/check", Resource::Issue, "5"),
+            ("GET", "/users/alice/activities/feeds", Resource::User, "alice"),
+            ("GET", "/teams/7/activities/feeds", Resource::Team, "7"),
+            ("POST", "/orgs/acmee/teams", Resource::Org, "acmee"),
+            ("POST", "/orgs/acmee/hooks", Resource::Org, "acmee"),
+            ("POST", "/orgs/acmee/labels", Resource::Org, "acmee"),
+        ] {
+            let (k, i, _) = named_by(method, path);
+            assert_eq!((k, i.as_str()), (kind, id), "{method} {path}");
+        }
+    }
+
     /// Bug this prevents: a 404 on a collection under a holder blamed on the holder when the
     /// holder need not be gone. `/orgs/acme/actions/variables` 404s when Actions is off, and
     /// `POST /pulls/5/reviews` when something the review names is missing; only a read of a
@@ -1998,10 +2029,13 @@ mod tests {
             c.path = filled.clone();
             c.repo_probe = RepoProbe::Exists;
             let last = segs.last().copied().unwrap_or_default();
-            // Ending two words past its last parameter, a route reads as its collection: the
+            // A route under a feature past its last parameter reads as its collection: the
             // holder need not be what is missing.
             let deep = !last.starts_with("v-")
-                && route.rsplit('/').take_while(|w| !w.contains('{')).count() >= 2;
+                && route
+                    .rsplit('/')
+                    .take_while(|w| !w.contains('{'))
+                    .any(|w| FEATURES.contains(&w));
             let (kind, id) = match classify_404(&ServerBody::default(), &filled, &c) {
                 ErrorKind::RouteNotFound { .. } if deep => continue,
                 ErrorKind::ResourceNotFound { id, .. } if deep && id.is_empty() => continue,
