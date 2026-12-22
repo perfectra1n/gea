@@ -1654,3 +1654,113 @@ fn local_leaves_write_to_output_what_they_would_print() {
         );
     }
 }
+
+/// An unencrypted ed25519 key file in `dir`, made from a fixed seed: one key every login in a
+/// test signs with.
+fn ed25519_key(dir: &Path) -> std::path::PathBuf {
+    let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]);
+    let key = ssh_key::PrivateKey::from(pair);
+    let text = key.to_openssh(ssh_key::LineEnding::LF).expect("an OpenSSH key");
+    let path = dir.join("id_ed25519");
+    std::fs::write(&path, text.as_bytes()).expect("write the key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    path
+}
+
+/// Bug this prevents: nobody told that a server a key logs in to can use its signatures on any
+/// other instance that has the key (Gitea compares neither the signed `Host` nor the digest),
+/// least of all when gea itself has such a login on another host.
+#[test]
+fn a_login_with_a_key_another_host_has_names_that_host() {
+    let dir = tmp();
+    let key = ed25519_key(dir.path());
+    let key = key.to_str().unwrap();
+    let (one, two) = (user_stub("me"), user_stub("me"));
+    let login = |host: &str| {
+        let out = cmd(dir.path())
+            .args(["auth", "login", "--host", host, "--ssh-key", key, "--insecure-storage"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        err
+    };
+    let first = login(&one);
+    assert!(first.contains("note: use a key that is only on"), "{first}");
+    let again = login(&one);
+    assert!(!again.contains("also signs for"), "its own login is no other: {again}");
+    // The fingerprint is public, and is what is compared: no other login's stored credential
+    // is read (a keyring would ask for it), so one gone from the store is still found.
+    let hosts = dir.path().join("hosts.toml");
+    let text = std::fs::read_to_string(&hosts).unwrap();
+    assert!(text.contains("ssh_key = \"SHA256:"), "{text}");
+    let unread: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("token ="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&hosts, unread).unwrap();
+    let second = login(&two);
+    let port = one.rsplit(':').next().unwrap();
+    assert!(second.contains("warning: this key also signs for"), "{second}");
+    assert!(second.contains(&format!(":{port}")), "names the other host: {second}");
+}
+
+/// Bug this prevents: `auth login` at an `http://` address of an instance that moved to https
+/// sending the token over plain http before the redirect, and saving the `http://` address.
+/// fjo's login asks first, with no credential, and logs in at the https address.
+#[test]
+fn a_login_at_http_of_an_instance_on_https_sends_no_token_over_http() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("an address");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Ok(clone) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(clone);
+            let mut head = String::new();
+            let mut path = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+                }
+                head.push_str(&line);
+            }
+            let _ = tx.send(head);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{addr}{path}\r\n\
+                 Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    });
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &format!("http://{addr}"), "--with-token"])
+        .write_stdin("sekrit-token\n")
+        .output()
+        .unwrap();
+    let heads: Vec<String> = rx.try_iter().collect();
+    assert!(!heads.is_empty(), "the instance was never asked");
+    for head in &heads {
+        assert!(!head.contains("sekrit-token"), "the token crossed plain http:\n{head}");
+        assert!(!head.to_ascii_lowercase().contains("authorization"), "{head}");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("https://{addr}")), "{stderr}");
+    assert!(
+        !dir.path().join("hosts.toml").exists() || {
+            let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+            !saved.contains("http://")
+        }
+    );
+}

@@ -131,7 +131,10 @@ mod tests {
                         Canned::json(200, "[]"),
                     ],
                 )
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(t.clone())
@@ -162,7 +165,10 @@ mod tests {
                         Canned::json(200, "[]"),
                     ],
                 )
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(t.clone())
@@ -183,7 +189,10 @@ mod tests {
         let t = Arc::new(
             FakeTransport::new()
                 .on(method("GET"), "/api/v1/repos/o/r/issues", Canned::json(200, "[]"))
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(t.clone())
@@ -202,7 +211,10 @@ mod tests {
                     "/api/v1/repos/o/r/issues",
                     vec![Canned::json(200, page_of(50, 0)), Canned::json(200, page_of(50, 50))],
                 )
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(t.clone())
@@ -245,7 +257,10 @@ mod tests {
         let t = Arc::new(
             FakeTransport::new()
                 .on(method("GET"), "/api/v1/repos/o/r/issues", Canned::json(200, page_of(3, 0)))
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let client = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(t)

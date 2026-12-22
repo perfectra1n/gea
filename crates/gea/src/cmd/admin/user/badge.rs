@@ -414,7 +414,10 @@ mod tests {
     /// A missing account is not a missing badge: the 404 is left as it is.
     #[test]
     fn a_missing_account_gets_no_badge_hint() {
-        let gone = Canned::json(404, r#"{"message":"user does not exist [uid: 0, name: nobody]"}"#);
+        let gone = Canned::json(
+            404,
+            r#"{"message":"user does not exist [uid: 0, name: nobody]","url":"https://git.example.org/api/swagger"}"#,
+        );
         let fake =
             Arc::new(t::on(t::transport(), "GET", "/api/v1/admin/users/nobody/badges", gone));
         let (result, _) = t::run_captured(

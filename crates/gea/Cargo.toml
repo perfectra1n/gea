@@ -70,6 +70,8 @@ assert_cmd.workspace = true
 predicates.workspace = true
 # A port held bound and never listened on, for a server that must refuse; already in the tree.
 socket2 = "0.6"
+# A key file for `auth login --ssh-key`, written at test time; already in the tree.
+ssh-key.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # A pseudo-terminal for the test that a unit test never sees a terminal, even run on one; rustix

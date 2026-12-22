@@ -214,7 +214,13 @@ mod route_tests {
             ..ClassifyCtx::default()
         };
         let headers = reqwest::header::HeaderMap::new();
-        match classify(404, &headers, b"{}", &ctx) {
+        // Gitea's own 404, as only that is a missing object.
+        match classify(
+            404,
+            &headers,
+            br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+            &ctx,
+        ) {
             ErrorKind::ResourceNotFound { id, .. } => assert_eq!(id, "5"),
             other => panic!("{other:?}"),
         }

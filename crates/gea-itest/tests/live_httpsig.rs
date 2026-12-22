@@ -142,8 +142,9 @@ fn an_ssh_key_signs_reads_and_writes() {
     let repo = format!("sig-test-{}", std::process::id());
     gea(inst, &dir, &[], &["repo", "create", &repo, "--private"])
         .assert_ok("gea repo create, signed");
-    // A renamed repository answers its old name with a redirect, and the request it leads to
-    // must be signed for its own path.
+    // A renamed repository answers its old name with a redirect. A server that chose what the
+    // key signs could use the signature on another instance with the key, so it is not
+    // followed signed: the error gives the new name, which works.
     let renamed = format!("{repo}-renamed");
     let (code, body) = inst.api(
         "PATCH",
@@ -152,8 +153,12 @@ fn an_ssh_key_signs_reads_and_writes() {
     );
     assert!((200..300).contains(&code), "could not rename {repo}: {code}: {body}");
     let old = format!("{name}/{repo}");
-    let view = gea(inst, &dir, &[], &["repo", "view", &old, "--json", "name"]);
-    view.assert_ok("gea repo view <old name>, signed, through the redirect");
+    let moved = gea(inst, &dir, &[], &["repo", "view", &old, "--json", "name"]);
+    assert_eq!(moved.code, Some(1), "a redirect is not signed again: {}", moved.stderr);
+    moved.assert_says(&format!("the repository is now called {name}/{renamed}"));
+    let new = format!("{name}/{renamed}");
+    let view = gea(inst, &dir, &[], &["repo", "view", &new, "--json", "name"]);
+    view.assert_ok("gea repo view <new name>, signed");
     assert_eq!(view.json()["name"].as_str(), Some(renamed.as_str()), "{}", view.stdout);
 
     let me = gea(inst, &dir, &[], &["api", "/user"]);

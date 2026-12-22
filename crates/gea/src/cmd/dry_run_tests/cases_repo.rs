@@ -64,7 +64,11 @@ pub const CASES: &[Case] = &[
     Case { argv: &["repo", "set-default", "o/r"], reads: &[], git: checkout },
     Case { argv: &["repo", "sync", "o/r"], reads: &[], git: no_checkout },
     // ------------------------------------------------------------------------- release
-    Case { argv: &["release", "create", "v1", "-R", "o/r"], reads: &[], git: checkout },
+    Case {
+        argv: &["release", "create", "v1", "-R", "o/r"],
+        reads: &[("/api/v1/repos/o/r/git/refs/tags", "[]")],
+        git: checkout,
+    },
     Case {
         argv: &["release", "delete", "v1", "--yes", "-R", "o/r"],
         reads: &[("/api/v1/repos/o/r/releases/tags/v1", RELEASE)],
@@ -95,6 +99,8 @@ pub const CASES: &[Case] = &[
         reads: &[
             ("/api/v1/repos/o/r/releases/tags/v1", RELEASE),
             ("/api/v1/repos/o/r/releases/tags/v2", RELEASE_2),
+            ("/api/v1/repos/o/r/git/refs/tags", "[]"),
+            ("/api/v1/repos/o/r/releases", "[]"),
         ],
         git: checkout,
     },

@@ -144,7 +144,10 @@ mod tests {
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/actions/runs/6442",
-            Canned::json(404, r#"{"message":"run not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"run not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = Arc::new(on(
             fake,

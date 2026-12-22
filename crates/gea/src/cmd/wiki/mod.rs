@@ -787,7 +787,10 @@ mod tests {
                     "/api/v1/repos/them/proj/wiki/page/Home",
                     Canned::json(200, page_json("Start Here", markdown)),
                 )
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let api = testing::api(fake.clone());
         let slug = RepoSlug::new("them", "proj");
@@ -822,7 +825,10 @@ mod tests {
                     "/api/v1/repos/them/proj/wiki/page/Release-Process",
                     Canned::json(200, page_json("Release Process", "steps")),
                 )
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let api = testing::api(fake.clone());
         let page = fetch(&api, &RepoSlug::new("them", "proj"), "Release Process").await.unwrap();

@@ -891,7 +891,10 @@ mod tests {
             .fetch_add(1, Ordering::SeqCst)
         {
             0 => Canned::json(429, r#"{"message":"slow down"}"#).with_header("retry-after", "120"),
-            _ => Canned::json(404, r#"{"message":"gone"}"#),
+            _ => Canned::json(
+                404,
+                r#"{"message":"gone","url":"https://git.example.org/api/swagger"}"#,
+            ),
         }));
         let client = gitea_core::http::Client::builder(t::BASE, gitea_core::http::Auth::token("t"))
             .transport(fake)

@@ -52,7 +52,7 @@
 use std::io::Write as _;
 
 use gitea_client::Api;
-use gitea_core::error::{Resource, Result};
+use gitea_core::error::{Error, ErrorKind, Resource, Result};
 use gitea_core::http::Request;
 use gitea_core::types::ids::{
     AttachmentId, CommentId, IssueIndex, LabelId, MilestoneId, ReleaseId,
@@ -566,13 +566,70 @@ pub async fn patch_label(
     cx.api.client().json(Request::patch(path).json_body(patch)?).await
 }
 
-/// A release by tag, with a message that says which tag when there is none.
+/// The release of exactly `tag`, with a message that says which tag when there is none.
+///
+/// Gitea looks a tag up by its lower case and answers with whichever release that finds first
+/// (`GetRelease` in models/repo/release.go), though a repository can have both `v1` and `V1`.
+/// So an answer for another tag is not one, and neither is a 404, which it also gives when what
+/// it finds first is a tag without a release: the release is then looked for in the list, and
+/// one that is not there is refused, naming what Gitea found instead.
 pub async fn release_by_tag(cx: &Cx, tag: &str) -> Result<Release> {
-    cx.api
-        .repo()
-        .get_release_by_tag(cx.owner()?, cx.name()?, tag)
-        .await
-        .map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))
+    use futures::TryStreamExt as _;
+    let (owner, name) = (cx.owner()?, cx.name()?);
+    let found = match cx.api.repo().get_release_by_tag(owner, name, tag).await {
+        Ok(found) if found.tag_name == tag => return Ok(found),
+        Err(e) if !e.answered_not_found() => {
+            return Err(e.retarget_not_found(Resource::Release, tag, cx.repo().ok()));
+        }
+        other => other,
+    };
+    // A 404 is in doubt only when a git tag in another case exists: Gitea's lookup may have come
+    // to that tag's own entry first. With none, there is no release of `tag`.
+    let found = match found {
+        Err(e) => {
+            let twin = |tags: Vec<String>| {
+                tags.iter().any(|t| t != tag && crate::cmd::support::resolve::same_name_ci(t, tag))
+            };
+            if git_tags(cx).await.is_some_and(|tags| !twin(tags)) {
+                return Err(e.retarget_not_found(Resource::Release, tag, cx.repo().ok()));
+            }
+            Err(e)
+        }
+        found => found,
+    };
+    let query = gitea_client::query::RepoListReleasesQuery::default();
+    let mut all = std::pin::pin!(cx.api.repo().list_releases(owner, name, &query));
+    while let Some(release) = all.try_next().await? {
+        if release.tag_name == tag {
+            return Ok(release);
+        }
+    }
+    let found = found.map_err(|e| e.retarget_not_found(Resource::Release, tag, cx.repo().ok()))?;
+    let none = Error::new(ErrorKind::ResourceNotFound {
+        kind: Resource::Release,
+        id: tag.to_owned(),
+        slug: cx.repo().ok().cloned(),
+        org: None,
+        server_message: None,
+    });
+    Err(none.with_hint(format!(
+        "there is a release {}, whose tag differs in case; name it as it is written to use it",
+        crate::output::table::defang_line(&found.tag_name)
+    )))
+}
+
+/// The repository's git tags, all of them in one request, or `None` when they cannot be listed.
+async fn git_tags(cx: &Cx) -> Option<Vec<String>> {
+    match cx.api.repo().list_git_refs(cx.owner().ok()?, cx.name().ok()?, "tags").await {
+        Ok(refs) => Some(
+            refs.iter()
+                .filter_map(|r| r.r#ref.strip_prefix("refs/tags/").map(str::to_owned))
+                .collect(),
+        ),
+        // Gitea's answer when there is none.
+        Err(e) if e.answered_not_found() => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
 /// The latest published release: the newest that is neither a draft nor a prerelease.

@@ -169,6 +169,8 @@ admin) and --token-name its name.
 signed with an SSH key already on your account (ed25519 from a file; ed25519 or
 RSA through ssh-agent). It carries the account's full rights, so --scope does
 not apply, and there is no token for `gea auth token` or git over HTTPS.
+Use a key that is only on this instance: a server you log in to this way can
+use a signature on any other instance that has the key.
 
   gea auth login --host git.example.org --ssh-key ~/.ssh/id_ed25519
   gea auth login --host git.example.org --ssh-agent-key SHA256:…
@@ -194,14 +196,34 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     // Registering the host now gives us its canonical URL for the token-creation hint, and the
     // name it is saved under: a host already saved under another spelling keeps its name. Nothing
     // reaches disk until the token verifies: `Hosts` is only ever saved on the success path.
-    let (key, url, settings_url) = {
+    let saved = setup.hosts.keys().len();
+    let (mut key, mut url, mut settings_url) = {
         let entry = setup.hosts.add_host(&host_input)?;
         (entry.name.clone(), entry.url.clone(), entry.token_settings_url())
     };
     // The connection flags apply to the verifying request too, so they are on the entry before
     // any client is built; like everything else here, they reach disk only on success.
-    let cleared = apply_settings(&mut setup, &key, args)?;
-    let connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
+    let mut cleared = apply_settings(&mut setup, &key, args)?;
+    let mut connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
+    // A new host at an http:// address: asked first, with no credential, whether the instance
+    // moves to https, so the credential never crosses plain http and the https address is saved.
+    if url.starts_with("http://") && setup.hosts.keys().len() > saved {
+        let moved = crate::runtime::block_on_value(gitea_core::http::https_address(
+            &url,
+            &crate::runtime::user_agent(),
+            &connection,
+        ))?;
+        if let Some(https) = moved {
+            // name on purpose: both are addresses the user or the instance's own redirect gave
+            support::warn(&format!("note: {url} moves to {https}; logging in there"));
+            setup.hosts.remove_host(&key);
+            let entry = setup.hosts.add_host(&https)?;
+            (key, url, settings_url) =
+                (entry.name.clone(), entry.url.clone(), entry.token_settings_url());
+            cleared = apply_settings(&mut setup, &key, args)?;
+            connection = crate::runtime::connection(globals, &setup.config, setup.hosts.get(&key))?;
+        }
+    }
     let target = Target { key: key.clone(), url, settings_url, interactive, connection };
     let outcome = login_with(globals, args, setup, term, target);
     if outcome.is_ok() {

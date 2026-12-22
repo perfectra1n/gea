@@ -700,7 +700,10 @@ mod pin_tests {
         let mut fake = t::transport();
         for id in 5..=7 {
             let answer = match Some(id) == missing {
-                true => Canned::json(404, r#"{"message":"thread not found"}"#),
+                true => Canned::json(
+                    404,
+                    r#"{"message":"thread not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
                 false => Canned::json(205, format!(r#"{{"id":{id},"pinned":true}}"#)),
             };
             fake = t::on(fake, "PATCH", &format!("/api/v1/notifications/threads/{id}"), answer);

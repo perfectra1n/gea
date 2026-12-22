@@ -331,6 +331,11 @@ pub struct Login {
     /// and `auth status` reports the slot as empty rather than broken.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_secret")]
     pub web_session: Option<SecretString>,
+    /// For a login that signs with an SSH key, the key's `SHA256:` fingerprint: public, so kept
+    /// here, where `auth login` can see which other hosts sign with the same key without reading
+    /// their credentials. Advisory, as `kind` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_key: Option<String>,
     /// Keys this build does not know, written by a newer gea, kept so a save does not drop
     /// them. See [`HostEntry::unknown_keys`].
     #[serde(flatten)]
@@ -354,6 +359,7 @@ impl std::fmt::Debug for Login {
             .field("web_session", &self.web_session.as_ref().map(|_| "<redacted>"))
             .field("scopes", &self.scopes)
             .field("kind", &self.kind)
+            .field("ssh_key", &self.ssh_key)
             .finish()
     }
 }
@@ -479,18 +485,21 @@ impl HostEntry {
     /// Whether a request over `protocol` to `authority` (git's credential `protocol=` and
     /// `host=`) goes where this instance is saved as being: the same scheme, `http` or `https`
     /// only, and the same effective port (443 is https's when none is written, 80 http's), or the
-    /// safe upgrade, https to an instance saved as http (on its saved port, or 443 when it saved
-    /// none). The host itself is matched by [`Hosts::match_prefix`]. So a token saved for
-    /// `https://h` is never handed to `http://h` or to `https://h:80`, and one goes over plain
-    /// http only to an instance saved as `http://`.
+    /// safe upgrade, https to an instance saved as http, by the rule the transport follows a
+    /// redirect there by (`same_port_upgraded`): both on the schemes'
+    /// default ports (`http://h` and `https://h`), or the same port written out
+    /// (`http://h:3000` and `https://h:3000`). The host itself is matched by
+    /// [`Hosts::match_prefix`]. So a token saved for `https://h` is never handed to `http://h`
+    /// or to `https://h:80`, one saved for `http://h:3000` never to `https://h`, and one goes
+    /// over plain http only to an instance saved as `http://`.
     pub fn serves_origin(&self, protocol: &str, authority: &str) -> bool {
         let protocol = protocol.to_ascii_lowercase();
         let asked = format!("{protocol}://{authority}/");
         match protocol.as_str() {
             "http" | "https" if same_origin(&self.url, &asked) => true,
             // The one step allowed: an instance saved as http reached over https, a safer road to
-            // the same host. On the port it saved, when it saved one; otherwise https's own. Never
-            // the other way: a token saved for https never travels over http.
+            // the same host. On the same port written out, or both on the schemes' defaults.
+            // Never the other way: a token saved for https never travels over http.
             "https" => upgraded(&self.url, &asked),
             _ => false,
         }
@@ -548,6 +557,10 @@ struct HostsFile {
     active: Option<HostKey>,
     #[serde(default)]
     hosts: Vec<HostEntry>,
+    /// Keys this build does not know, written by a newer gea, kept so a save does not drop
+    /// them, as a host's and a login's are.
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 /// What [`Hosts::save`] writes: [`HostsFile`] without the hosts adopted for one run.
@@ -555,6 +568,9 @@ struct HostsFile {
 struct SavedHosts<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     active: Option<&'a HostKey>,
+    /// Before `hosts`, so its plain values come before the `[[hosts]]` tables, as TOML needs.
+    #[serde(flatten)]
+    extra: &'a toml::Table,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<&'a HostEntry>,
 }
@@ -573,14 +589,15 @@ fn same_origin(a: &str, b: &str) -> bool {
 }
 
 /// Whether `asked`, an https URL, reaches the http instance `saved` by the safe upgrade: the same
-/// host over https, on the port `saved` writes, or on 443 when it writes none.
+/// host over https, on the port as the transport follows a redirect there
+/// ([`crate::http::confine::same_port_upgraded`]): both defaults, or the same port written out.
 fn upgraded(saved: &str, asked: &str) -> bool {
     match (url::Url::parse(saved), url::Url::parse(asked)) {
         (Ok(saved), Ok(asked)) => {
             saved.scheme().eq_ignore_ascii_case("http")
                 && asked.scheme().eq_ignore_ascii_case("https")
                 && saved.host_str() == asked.host_str()
-                && asked.port_or_known_default() == Some(saved.port().unwrap_or(443))
+                && crate::http::confine::same_port_upgraded(&saved, &asked)
         }
         _ => false,
     }
@@ -793,6 +810,7 @@ impl Hosts {
         // is for this run alone.
         let saved = SavedHosts {
             active: self.data.active.as_ref(),
+            extra: &self.data.extra,
             hosts: self.data.hosts.iter().filter(|h| h.origin == Origin::File).collect(),
         };
         let text = toml::to_string_pretty(&saved)
@@ -1222,6 +1240,8 @@ impl Hosts {
                 }
                 if kind.is_some() {
                     l.kind = kind.map(str::to_owned);
+                    // Another credential: the key it signed with is no longer this login's.
+                    l.ssh_key = None;
                 }
             }
             None => {
@@ -2707,6 +2727,20 @@ kind = "pat"
         assert!(saved.contains("future_login = \"x\""), "{saved}");
     }
 
+    /// Bug this prevents: a newer gea's keys at the top of `hosts.toml` vanishing the first time
+    /// this one saves: a host's and a login's were kept already.
+    #[test]
+    fn an_unknown_top_level_key_survives_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = load_text(&dir, &format!("future_top = \"kept\"\n{V026}"));
+        let key = HostKey::parse("git.example.org").unwrap();
+        h.set_active(&key).unwrap();
+        let saved = save_text(&mut h);
+        assert!(saved.contains("future_top = \"kept\""), "{saved}");
+        let reread = Hosts::load_at(h.path()).unwrap();
+        assert!(reread.get(&key).is_some());
+    }
+
     /// Bug this prevents: `auth login` against a known host wiping the CA it was told to trust.
     #[test]
     fn add_host_keeps_existing_settings() {
@@ -3085,6 +3119,7 @@ kind = "pat"
             scopes: vec![],
             kind: None,
             web_session: Some("c00k1e".into()),
+            ssh_key: None,
             extra: toml::Table::new(),
         };
         let s = format!("{l:?}");

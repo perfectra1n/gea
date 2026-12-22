@@ -330,7 +330,10 @@ mod tests {
             fake,
             "GET",
             "/api/v1/licenses/nope",
-            Canned::json(404, r#"{"message":"license not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"license not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = t::on(
             fake,

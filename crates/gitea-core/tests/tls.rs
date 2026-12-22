@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gitea_core::config::{HostKey, Insecure, InstanceSettings, MapEnv, PemPath};
-use gitea_core::error::ErrorKind;
-use gitea_core::http::{Auth, Client, Connection, ConnectionSpec, Request};
+use gitea_core::error::{ErrorKind, Phase};
+use gitea_core::http::multipart::Part;
+use gitea_core::http::{Auth, Body, Client, Connection, ConnectionSpec, Request, Source};
 use gitea_core::types::HttpTimeout;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls;
@@ -195,6 +196,93 @@ async fn read_timeout_cuts_a_stalled_response_but_not_a_slow_steady_one() {
     assert!(matches!(e.kind(), ErrorKind::Timeout { .. }), "{e:?}");
 }
 
+/// A plain HTTP server on a fresh port that takes a request's body `per_step` bytes every
+/// 16 ms, until `body` of them came, and then answers after `think`; `None` for never.
+async fn slow_reader(body: usize, per_step: usize, think: Option<Duration>) -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    // So that the body waits in the client rather than in the system's buffers.
+    socket.set_recv_buffer_size(128 * 1024).expect("buffer");
+    socket.bind("127.0.0.1:0".parse().expect("addr")).expect("bind");
+    let listener = socket.listen(8).expect("listen");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; per_step];
+                let mut read = 0;
+                while read < body {
+                    let Ok(n @ 1..) = tcp.read(&mut buf).await else { return };
+                    read += n;
+                    tokio::time::sleep(Duration::from_millis(16)).await;
+                }
+                match think {
+                    Some(think) => tokio::time::sleep(think).await,
+                    None => std::future::pending().await,
+                }
+                let answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                              Content-Length: 2\r\n\r\n{}";
+                let _ = tcp.write_all(answer.as_bytes()).await;
+                let _ = tcp.read(&mut buf).await;
+            });
+        }
+    });
+    port
+}
+
+/// Bug this prevents: `http_timeout` running from the start of the request (reqwest's
+/// `read_timeout` is one timer that sending the body does not reset), so a large upload over a
+/// slow line was cut off while it moved. Every way a body is sent.
+#[tokio::test]
+async fn an_upload_that_keeps_moving_is_never_a_stall() {
+    const SIZE: usize = 24 * 1024 * 1024;
+    const LIMIT: Duration = Duration::from_secs(4);
+    let part = Part::bytes("attachment", vec![b'x'; SIZE]);
+    let raw = Source::Bytes(vec![b'x'; SIZE]);
+    let bodies = [
+        Request::post("/x").body(Body::Json("x".repeat(SIZE).into())),
+        Request::post("/x").body(Body::Multipart(vec![part])),
+        Request::post("/x")
+            .body(Body::Octets { mime: "application/octet-stream".into(), src: raw }),
+    ];
+    let uploads = bodies.map(|request| async move {
+        let port = slow_reader(SIZE, 64 * 1024, Some(Duration::from_millis(500))).await;
+        let client = Client::builder(&format!("http://127.0.0.1:{port}"), Auth::None)
+            .connection(connection(&InstanceSettings::default(), HttpTimeout::after(LIMIT)))
+            .retry(gitea_core::http::RetryPolicy::none())
+            .build()
+            .expect("client");
+        let begun = std::time::Instant::now();
+        client.value(request).await.expect("it kept moving");
+        assert!(begun.elapsed() > LIMIT, "too fast to show anything: {:?}", begun.elapsed());
+    });
+    futures::future::join_all(uploads).await;
+}
+
+/// A server that takes the request and never answers is given up on once the limit passes
+/// after the body, and an upload the server stops reading is a timeout while sending.
+#[tokio::test]
+async fn a_silent_server_and_a_stopped_upload_are_told_apart() {
+    let limit = Duration::from_millis(400);
+    let client = |port: u16| {
+        Client::builder(&format!("http://127.0.0.1:{port}"), Auth::None)
+            .connection(connection(&InstanceSettings::default(), HttpTimeout::after(limit)))
+            .retry(gitea_core::http::RetryPolicy::none())
+            .build()
+            .expect("client")
+    };
+    let port = slow_reader(1, 4096, None).await;
+    let e = client(port).value(Request::get("/version")).await.expect_err("never answered");
+    let ErrorKind::Timeout { phase, .. } = e.kind() else { panic!("{e:?}") };
+    assert_eq!(*phase, Phase::Headers);
+
+    let port = slow_reader(1, 4096, None).await;
+    let body = Body::Json("x".repeat(32 * 1024 * 1024).into());
+    let e = client(port).value(Request::post("/x").body(body)).await.expect_err("never read");
+    let ErrorKind::Timeout { phase, .. } = e.kind() else { panic!("{e:?}") };
+    assert_eq!(*phase, Phase::Send);
+}
+
 /// A download from `https://localhost:{instance}`, which redirects to `location`, with the
 /// instance's CA and a client certificate configured.
 async fn download_through(location: &'static str) -> gitea_core::Result<()> {
@@ -248,4 +336,90 @@ async fn a_redirect_down_to_plain_http_off_the_instance_is_refused() {
         ),
         "{e:?}"
     );
+}
+
+/// A server on one port that answers plain http with a redirect to `location` (`{port}` filled
+/// in), and https (the same port) with `200`; and every plain request's head, for what it sent.
+async fn moved_to_https(location: &'static str) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(format!("{FIXTURES}/server.pem"))
+            .expect("server.pem")
+            .collect::<Result<_, _>>()
+            .expect("certs");
+    let key = PrivateKeyDer::from_pem_file(format!("{FIXTURES}/server.key")).expect("server.key");
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heads);
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let (acceptor, seen) = (acceptor.clone(), Arc::clone(&seen));
+            tokio::spawn(async move {
+                let mut first = [0u8; 1];
+                if tcp.peek(&mut first).await.is_err() {
+                    return;
+                }
+                if first[0] == 0x16 {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let body = br#"{"version":"1.0"}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(head.as_bytes()).await;
+                    let _ = tls.write_all(body).await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
+                let mut tcp = tcp;
+                let mut buf = vec![0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                seen.lock().expect("heads").push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let to = location.replace("{port}", &port.to_string());
+                let reply = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tcp.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (port, heads)
+}
+
+/// Bug this prevents: a login at an `http://` address the instance moves to `https://` sending
+/// its credential over plain http first, and saving the http address for every later request.
+/// The address is asked for first, with no credential and none of the host's configured headers
+/// (an access proxy's secret), and the https one taken when the instance moves there itself.
+#[tokio::test]
+async fn an_instance_that_moved_to_https_is_found_there_first() {
+    let mut settings = InstanceSettings { ca_file: Some(fixture("ca.pem")), ..Default::default() };
+    settings.headers.set("X-Proxy-Secret: s3cret".parse().expect("header"));
+    let conn = connection(&settings, HttpTimeout::NONE);
+    let (port, heads) = moved_to_https("https://localhost:{port}/api/v1/version").await;
+    let found = gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn)
+        .await
+        .expect("no proxy");
+    assert_eq!(found.as_deref(), Some(format!("https://localhost:{port}").as_str()));
+    let heads = heads.lock().expect("heads").clone();
+    assert!(heads.iter().all(|h| !h.to_ascii_lowercase().contains("s3cret")), "{heads:?}");
+    // Another port, or another path, is another instance: not taken.
+    for other in ["https://localhost:1/api/v1/version", "https://localhost:{port}/elsewhere"] {
+        let (port, _) = moved_to_https(other).await;
+        let found =
+            gitea_core::http::https_address(&format!("http://localhost:{port}"), "t", &conn)
+                .await
+                .expect("no proxy");
+        assert_eq!(found, None, "{other}");
+    }
 }

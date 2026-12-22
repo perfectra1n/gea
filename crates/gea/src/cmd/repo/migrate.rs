@@ -341,8 +341,17 @@ pub(crate) async fn post(api: &gitea_client::Api, body: &MigrateRepoOptions) -> 
         if gitea_core::dry_run::withheld(&e) {
             return e;
         }
-        with_reachability_hint(e)
+        with_reachability_hint(e, &shown_target(body))
     })
+}
+
+/// The repository `body` imports into, as `gea repo view` takes it: `owner/name`, or the bare
+/// name of one in the user's own account.
+fn shown_target(body: &MigrateRepoOptions) -> String {
+    match body.repo_owner.as_deref() {
+        Some(owner) => format!("{owner}/{}", body.repo_name),
+        None => body.repo_name.clone(),
+    }
 }
 
 /// `--lfs-endpoint`: an http(s) address (LFS has no `git://` transport) with no credentials in it,
@@ -367,12 +376,19 @@ fn lfs_endpoint(s: &str) -> std::result::Result<CloneUrl, crate::args::Refusal> 
 
 /// The server failing on, or timing out over, the clone it makes itself: the address may be
 /// reachable from here and not from there. Decided by the error's kind, never its wording.
-fn with_reachability_hint(e: gitea_core::Error) -> gitea_core::Error {
+///
+/// A timeout is only this end giving up: the import into `target` may still be running on the
+/// server, and a retry would collide with it, so that is said too.
+fn with_reachability_hint(e: gitea_core::Error, target: &str) -> gitea_core::Error {
     use gitea_core::ErrorKind as K;
-    if matches!(e.kind(), K::ServerError { .. } | K::Timeout { .. }) {
-        e.with_hint("Gitea clones the URL itself, so it must be reachable from the server")
-    } else {
-        e
+    const REACH: &str = "Gitea clones the URL itself, so it must be reachable from the server";
+    match e.kind() {
+        K::Timeout { .. } => e.with_hint(format!(
+            "{REACH}; the import may still be running, so check `gea repo view {target}` before \
+             retrying"
+        )),
+        K::ServerError { .. } => e.with_hint(REACH),
+        _ => e,
     }
 }
 
@@ -607,6 +623,32 @@ mod tests {
         };
         assert!(hint_for(500, "migration failed"));
         assert!(!hint_for(422, "cannot clone into an existing repository"));
+    }
+
+    /// Bug this prevents: a migration retried after a timeout, when the first import is still
+    /// running on the server and the retry can only collide with it.
+    #[test]
+    fn a_timed_out_import_may_still_be_running() {
+        use gitea_core::ErrorKind as K;
+        let timeout = gitea_core::Error::new(K::Timeout {
+            host: "h".into(),
+            after: std::time::Duration::from_secs(30),
+            phase: gitea_core::error::Phase::Headers,
+        });
+        let e = with_reachability_hint(timeout, "o/b");
+        let hint = e.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("reachable from the server"), "{hint}");
+        assert!(hint.contains("may still be running"), "{hint}");
+        assert!(hint.contains("gea repo view o/b"), "{hint}");
+        // No owner given: the repository is the user's own, which a bare name names.
+        let mine = MigrateRepoOptions { repo_name: "b".into(), ..MigrateRepoOptions::default() };
+        assert_eq!(shown_target(&mine), "b");
+        let theirs = MigrateRepoOptions { repo_owner: Some("o".into()), ..mine };
+        assert_eq!(shown_target(&theirs), "o/b");
+        let failed =
+            gitea_core::Error::new(K::ServerError { status: 500, server_message: "x".into() });
+        let hint = with_reachability_hint(failed, "o/b").ctx.hint.unwrap_or_default();
+        assert!(!hint.contains("may still be running"), "{hint}");
     }
 
     /// Gitea drops a token on a plain git clone, so it is refused before anything is read,

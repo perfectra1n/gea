@@ -464,6 +464,15 @@ const RESERVED: &[(&str, &str)] = &[
     ("host", "it is derived from the instance URL"),
     ("content-type", "it is set per request from the body"),
     ("content-length", "it is set per request from the body"),
+    ("transfer-encoding", "it is set per request from the body"),
+    ("connection", "it is the HTTP connection's own"),
+    ("keep-alive", "it is the HTTP connection's own"),
+    ("te", "it is the HTTP connection's own"),
+    ("trailer", "it is the HTTP connection's own"),
+    ("upgrade", "it is the HTTP connection's own"),
+    ("expect", "it would have an upload wait for an answer gea does not read"),
+    ("proxy-*", "it is for a proxy, and would go to the instance; give a proxy's login in its URL"),
+    ("x-ssh-certificate", "Gitea reads a credential from it"),
     ("origin", "the web client's cross-origin checks depend on it"),
     ("sec-fetch-*", "the web client's cross-origin checks depend on it"),
     ("signature", "gea sets it when it signs requests with an SSH key"),
@@ -721,6 +730,18 @@ mod tests {
             "Digest",
             "Accept",
             "User-Agent",
+            // The connection's own, and a proxy's: a stored header goes to the instance.
+            "Connection",
+            "Keep-Alive",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "Transfer-Encoding",
+            "Expect",
+            "Proxy-Authorization",
+            "Proxy-Connection",
+            // Gitea reads a credential from it (`services/auth/httpsign.go`).
+            "X-SSH-Certificate",
         ] {
             let e = format!("{name}: x").parse::<HeaderSpec>().unwrap_err();
             assert_eq!(e.exit_code(), 2, "{name}");

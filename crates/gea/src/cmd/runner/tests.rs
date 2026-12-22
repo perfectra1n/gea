@@ -159,7 +159,12 @@ fn numeric_names() -> Arc<FakeTransport> {
     let fake =
         on(fake, "GET", &format!("{base}/42"), Canned::json(200, r#"{"id":42,"name":"other"}"#));
     let fake = on(fake, "GET", &format!("{base}/7"), Canned::json(200, r#"{"id":7,"name":"42"}"#));
-    Arc::new(on(fake, "GET", &format!("{base}/9"), Canned::json(404, r#"{"message":"not found"}"#)))
+    Arc::new(on(
+        fake,
+        "GET",
+        &format!("{base}/9"),
+        Canned::json(404, r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#),
+    ))
 }
 
 /// Bug this prevents: a runner whose name is all digits could not be named, and its name

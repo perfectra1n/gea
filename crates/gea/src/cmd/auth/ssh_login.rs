@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use gitea_core::config::{Grant, HostEntry, SignerKey, StoredSigner};
+use gitea_core::config::{Grant, HostEntry, HostKey, SignerKey, StoredSigner};
 use gitea_core::error::render::{command, command_with};
 use gitea_core::error::{Error, ErrorKind, Proof, Result, SignFailure};
 use gitea_core::http::sign::key::LoadError;
@@ -136,6 +136,11 @@ pub(super) fn run(
             setup.credentials(Some(&target.key)).insecure_storage(args.insecure_storage);
         let grant = Grant { scopes: Vec::new(), kind: Some(common::SIGNED_KIND) };
         let source = creds.store(&mut setup.hosts, &target.key, &me.login, &doc.into(), grant)?;
+        if let Some(login) =
+            setup.hosts.get_mut(&target.key).and_then(|entry| entry.login_mut(&me.login))
+        {
+            login.ssh_key = Some(key_id.to_string());
+        }
         setup.hosts.set_active(&target.key)?;
         setup.hosts.select_login(&target.key, &me.login)?;
         setup.hosts.save_if_dirty()?;
@@ -150,8 +155,38 @@ pub(super) fn run(
             defang_line(&me.login)
         ))?;
         // raw on purpose: where gea stored the credential, a store gea chose
-        out.line(&format!("Recorded in {}", common::stored_in(&source)))
+        out.line(&format!("Recorded in {}", common::stored_in(&source)))?;
+        let shared = also_signs_for(&setup, &target.key, &key_id);
+        support::warn(&if shared.is_empty() {
+            format!(
+                "note: use a key that is only on {}: a server you log in to with a key can use \
+                 its signatures on any other instance that has the key",
+                target.key
+            )
+        } else {
+            format!(
+                "warning: this key also signs for {}: each of these servers can use a signature \
+                 it is sent on the others, as you; use a key of its own for each instance",
+                shared.join(", ")
+            )
+        });
+        Ok(())
     })
+}
+
+/// The other hosts with a login that signs with the key `id`, by the fingerprint saved with each
+/// at its login. No credential is read for it (a keyring would ask); a login saved without one
+/// (by a gea before this) is passed over, as this is for a warning.
+fn also_signs_for(setup: &Setup, key: &HostKey, id: &KeyId) -> Vec<String> {
+    let id = id.to_string();
+    setup
+        .hosts
+        .hosts()
+        .iter()
+        .filter(|entry| &entry.name != key)
+        .filter(|entry| entry.logins.iter().any(|l| l.ssh_key.as_deref() == Some(id.as_str())))
+        .map(|entry| entry.name.to_string())
+        .collect()
 }
 
 /// A path the user named, against the shell's directory (not `--cwd`), stored absolute.

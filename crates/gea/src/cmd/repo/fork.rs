@@ -444,7 +444,7 @@ mod tests {
             t,
             "GET",
             "/api/v1/repos/me/proj",
-            Canned::json(404, r#"{"message":"nope"}"#),
+            Canned::json(404, r#"{"message":"nope","url":"https://git.example.org/api/swagger"}"#),
         );
         let api = testing::api_at(testing::EXAMPLE, Arc::new(t));
 

@@ -9,6 +9,7 @@ use std::path::Path;
 use secrecy::{ExposeSecret, SecretString};
 use ssh_key::private::Ed25519Keypair;
 use ssh_key::{Algorithm, PrivateKey, PublicKey};
+use zeroize::Zeroizing;
 
 use super::{KeyId, SigAlgorithm, SshSigner};
 use crate::error::{Result, SignFailure, local_failure};
@@ -33,8 +34,7 @@ impl FileSigner {
         path: &Path,
         passphrase: impl FnOnce() -> Result<Option<SecretString>>,
     ) -> std::result::Result<Self, LoadError> {
-        let text = std::fs::read(path)
-            .map_err(|e| SignFailure::Unreadable(format!("cannot read it: {e}")))?;
+        let text = read_key_file(path)?;
         let key = PrivateKey::from_openssh(&text).map_err(|e| {
             SignFailure::Unreadable(format!("it is not an OpenSSH private key: {e}"))
         })?;
@@ -65,6 +65,14 @@ impl FileSigner {
     pub fn public(&self) -> &PublicKey {
         &self.public
     }
+}
+
+/// The text of the key file at `path`, wiped from memory when dropped: an unencrypted key file is
+/// the private key itself.
+fn read_key_file(path: &Path) -> std::result::Result<Zeroizing<Vec<u8>>, SignFailure> {
+    std::fs::read(path)
+        .map(Zeroizing::new)
+        .map_err(|e| SignFailure::Unreadable(format!("cannot read it: {e}")))
 }
 
 /// Why a key file could not become a signer.
@@ -115,6 +123,18 @@ mod tests {
         let path = dir.path().join(name);
         std::fs::write(&path, key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes()).unwrap();
         path
+    }
+
+    /// Bug this prevents: the text of a key file left to the allocator once read. The parsed
+    /// key is wiped when it is dropped; an unencrypted file's text is the key itself. Its type is
+    /// what wipes it, so the type is what is held to.
+    #[test]
+    fn a_key_file_is_read_into_memory_that_is_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "id", &ed25519());
+        let text: zeroize::Zeroizing<Vec<u8>> = read_key_file(&path).unwrap();
+        assert!(text.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert!(read_key_file(&dir.path().join("none")).is_err());
     }
 
     fn ed25519() -> PrivateKey {

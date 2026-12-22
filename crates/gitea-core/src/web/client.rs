@@ -222,17 +222,19 @@ impl WebClient {
     /// `Origin` or `Sec-Fetch-*` (they are refused when set), which keeps the cross-origin
     /// contract above.
     pub fn with_connection(web_base: &str, user_agent: &str, conn: &Connection) -> Result<Self> {
-        let builder = reqwest::Client::builder()
+        let builder = crate::http::stall::watch_connects(reqwest::Client::builder())
             .user_agent(user_agent)
             .connect_timeout(std::time::Duration::from_secs(10))
             // The whole point. See the module comment: a followed `303` destroys both the
             // `Set-Cookie` a sign-in returns and the only signal that a session has lapsed.
             .redirect(reqwest::redirect::Policy::none());
+        let target = reqwest::Url::parse(web_base).ok();
         let inner = conn
-            .configure(builder)
+            .configure(builder, target.as_ref())?
             .build()
             .map_err(|e| local_failure("could not initialise the web client", e))?;
-        let mut client = Self::with_transport(web_base, ReqwestTransport::from_client(inner));
+        let transport = ReqwestTransport::from_client(inner).stalling(conn.read_timeout());
+        let mut client = Self::with_transport(web_base, transport);
         conn.apply_headers(&mut client.headers);
         Ok(client)
     }

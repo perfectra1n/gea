@@ -928,7 +928,10 @@ mod tests {
                 Some(tip) => {
                     Canned::json(200, format!(r#"{{"name":"b{n}","commit":{{"id":"{tip}"}}}}"#))
                 }
-                None => Canned::json(404, r#"{"message":"branch does not exist"}"#),
+                None => Canned::json(
+                    404,
+                    r#"{"message":"branch does not exist","url":"https://git.example.org/api/swagger"}"#,
+                ),
             };
             fake = testing::on(fake, "GET", &branch, read);
             let frozen = format!(
@@ -1038,7 +1041,10 @@ mod tests {
             closable_fake(Some("abc"), None, fork),
             "GET",
             "/api/v1/repos/up/r/pulls",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let unused = testing::on(
             closable_fake(Some("abc"), None, fork),
@@ -1237,7 +1243,10 @@ mod tests {
         }
         let pr = r#"{"number":7,"html_url":"https://forge.test/o/r/pulls/7","labels":[]}"#;
         let routes = |patch: Canned| {
-            let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+            let fake = FakeTransport::new().fallback(Canned::json(
+                404,
+                r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+            ));
             let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
             let fake = testing::on_fn(fake, "GET", "/api/v1/repos/o/r/labels", |c| {
                 testing::paged(c, r#"[{"id":2,"name":"dup"}]"#)
@@ -1312,7 +1321,10 @@ mod tests {
             {"id":4,"state":"COMMENT","user":{"login":"cy"}},
             {"id":5,"state":"APPROVED","user":{"login":"Bob"}}
         ]"#;
-        let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let fake = FakeTransport::new().fallback(Canned::json(
+            404,
+            r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+        ));
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
         let fake = testing::on(
             fake,
@@ -1369,7 +1381,10 @@ mod tests {
         use crate::cmd::support::testing;
 
         let pr = r#"{"number":7,"html_url":"https://forge.test/o/r/pulls/7"}"#;
-        let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+        let fake = FakeTransport::new().fallback(Canned::json(
+            404,
+            r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+        ));
         let fake = testing::on(fake, "GET", "/api/v1/repos/o/r/pulls/7", Canned::json(200, pr));
         let fake = testing::on(
             fake,

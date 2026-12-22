@@ -177,6 +177,9 @@ pub struct ClassifyCtx {
     /// ([`register_routes`]). A test passes its own, so what it classifies never depends on
     /// what else in the process registered first.
     pub routes: Option<&'static RouteTable>,
+    /// The request went to a web route (a release asset, an attachment), not the API: Gitea
+    /// answers those in its web context's own words.
+    pub web: bool,
 }
 
 impl ClassifyCtx {
@@ -378,6 +381,9 @@ fn as_message(v: &serde_json::Value) -> Option<String> {
 }
 
 fn clip(s: &str) -> String {
+    // Masked before it is cut: in half a secret nothing says that it is one.
+    let s = crate::http::redact::secrets_in_json_text(s);
+    let s = &*crate::http::redact::urls_in_text(&s);
     if s.chars().count() <= EXCERPT {
         return s.to_owned();
     }
@@ -465,6 +471,21 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
             }
         }
 
+        // Something before Gitea (a proxy, a load balancer) answering with a 404 of its own says
+        // nothing about the object: read as Gitea's, a deletion would call it already gone.
+        // Gitea's router answers a route it has not got itself, in Go's plain text
+        // (`http.NotFound`, routers/init.go): a missing endpoint, as an HTML page is.
+        404 if body.trim_ascii() == b"404 page not found" => ErrorKind::RouteNotFound {
+            method: ctx.method.clone(),
+            path: path.clone(),
+            instance: ctx.instance.clone(),
+        },
+        // The API's rule alone: Gitea's web routes answer a request that does not ask for HTML
+        // in plain text (`Not found.`, `notFoundInternal` in services/context/context_response.go;
+        // `Not Found` from `http.Error`).
+        404 if !ctx.web && !sb.is_html && !is_giteas_own_404(&ctx.method, body, &path) => {
+            ErrorKind::UnexpectedStatus { status, body_excerpt: sb.raw.clone() }
+        }
         404 => classify_404(&sb, &path, ctx),
 
         // 405 reads like "this path exists but not with this method", and sometimes that is what
@@ -597,6 +618,41 @@ fn not_found_message(sb: &ServerBody) -> Option<String> {
         return None;
     }
     Some(msg.to_owned())
+}
+
+/// Whether a non-HTML 404 is Gitea's own answer, by what only Gitea puts in one.
+///
+/// - Its API's `APIError`: a `message` with the `url` of its API docs, which Gitea sets to
+///   `{ROOT_URL}api/swagger` whatever the configuration (`APIErrorNotFound`,
+///   services/context/api.go; `loadAPIFrom`, modules/setting/api.go). A gateway's own JSON 404
+///   (Kong's `{"message": "no Route matched with those values"}`) has no such `url`.
+/// - `errors`, the list of reasons older releases added.
+/// - The one `error` a handler answers with (`Generate`, routers/api/v1/repo/repo.go):
+///   `request owner `…` does not exist`.
+/// - No body: a block check's "not blocked" (`GET /user/blocks/{name}`,
+///   `GET /orgs/{org}/blocks/{name}`), and any answer to `HEAD`, which has no body.
+fn is_giteas_own_404(method: &str, body: &[u8], path: &str) -> bool {
+    let body = body.trim_ascii();
+    if body.is_empty() {
+        if method.eq_ignore_ascii_case("HEAD") {
+            return true;
+        }
+        let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+        return matches!(segs.as_slice(), ["user", "blocks", _] | ["orgs", _, "blocks", _]);
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return false;
+    };
+    let docs = map
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|u| u.trim_end_matches('/').ends_with("/api/swagger"));
+    let owner = map
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|e| e.starts_with("request owner `"));
+    (map.contains_key("message") && docs) || map.contains_key("errors") || owner
 }
 
 fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
@@ -1575,6 +1631,14 @@ mod tests {
         assert_eq!(b.best_message(), "", "an HTML page is not a message");
     }
 
+    /// Bug this prevents: a secret in an error body quoted back at the user as its raw excerpt.
+    #[test]
+    fn a_quoted_body_masks_the_secrets_in_it() {
+        let b = parse_body(&headers(&[]), br#"{"sha1":"AAAABBBBCCCCDDDD","id":3"#);
+        assert!(!b.raw.contains("AAAABBBB"), "{}", b.raw);
+        assert!(b.raw.contains(r#""id":3"#), "{}", b.raw);
+    }
+
     #[test]
     fn a_huge_body_is_clipped() {
         let big = "x".repeat(5000);
@@ -1722,9 +1786,12 @@ mod tests {
     fn a_404_under_an_existing_repo_names_the_inner_resource() {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Exists;
-        let ErrorKind::ResourceNotFound { kind, id, slug, org: None, server_message } =
-            classify(404, &json(), br#"{"message":"not found"}"#, &c)
-        else {
+        let ErrorKind::ResourceNotFound { kind, id, slug, org: None, server_message } = classify(
+            404,
+            &json(),
+            br#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            &c,
+        ) else {
             panic!("expected ResourceNotFound");
         };
         assert_eq!((kind, id.as_str()), (Resource::PullRequest, "4212"));
@@ -1751,7 +1818,7 @@ mod tests {
     /// create; the id stays empty and the renderer reports the collection.
     #[test]
     fn a_404_on_a_collection_does_not_invent_an_identifier() {
-        let body = br#"["could not find 'no-such-branch' to be a commit, branch or tag"]"#;
+        let body = br#"{"message":"could not find 'no-such-branch' to be a commit, branch or tag","url":"https://git.example.org/api/swagger"}"#;
         let ErrorKind::ResourceNotFound { kind, id, slug, .. } =
             classify(404, &json(), body, &create_pull_ctx())
         else {
@@ -1763,14 +1830,15 @@ mod tests {
     }
 
     /// **Defect 2.** The body is the entire diagnosis, and the variant had nowhere to put it.
-    /// All three body shapes carry it, because Gitea picks between them per handler.
+    /// Each shape of Gitea's own 404 carries it: its `APIError`, the `errors` older releases
+    /// added to it, and the list alone.
     #[test]
     fn a_404_keeps_whatever_the_server_said() {
         let want = "could not find 'no-such-branch' to be a commit, branch or tag";
         for body in [
-            br#"["could not find 'no-such-branch' to be a commit, branch or tag"]"#.as_slice(),
+            br#"{"message":"could not find 'no-such-branch' to be a commit, branch or tag","url":"https://git.example.org/api/swagger"}"#.as_slice(),
+            br#"{"message":"","url":"https://git.example.org/api/swagger","errors":["could not find 'no-such-branch' to be a commit, branch or tag"]}"#,
             br#"{"errors":["could not find 'no-such-branch' to be a commit, branch or tag"]}"#,
-            br#"{"message":"could not find 'no-such-branch' to be a commit, branch or tag"}"#,
         ] {
             let ErrorKind::ResourceNotFound { server_message, .. } =
                 classify(404, &json(), body, &create_pull_ctx())
@@ -1786,10 +1854,9 @@ mod tests {
     #[test]
     fn a_404_that_only_restates_the_status_says_nothing_extra() {
         for body in [
-            br#"{"message":"Not Found"}"#.as_slice(),
-            br#"{"message":"The target couldn't be found."}"#,
+            br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#.as_slice(),
+            br#"{"message":"The target couldn't be found.","url":"https://git.example.org/api/swagger"}"#,
             br#"{"errors":["404 Not Found"]}"#,
-            b"{}",
         ] {
             let ErrorKind::ResourceNotFound { server_message, .. } =
                 classify(404, &json(), body, &create_pull_ctx())
@@ -1805,7 +1872,7 @@ mod tests {
     /// sentence has to survive the trip through the other variant too.
     #[test]
     fn the_probe_still_decides_which_404_this_is() {
-        let body = br#"["could not find 'no-such-branch' to be a commit, branch or tag"]"#;
+        let body = br#"{"message":"could not find 'no-such-branch' to be a commit, branch or tag","url":"https://git.example.org/api/swagger"}"#;
         let mut c = create_pull_ctx();
         c.repo_probe = RepoProbe::NotAttempted;
         let ErrorKind::RepoNotFound { slug, server_message, .. } = classify(404, &json(), body, &c)
@@ -1830,7 +1897,8 @@ mod tests {
         );
     }
 
-    /// The end-to-end rendering of the real response from Forgejo 16.0.4 (measured for fjo, which gea was ported from). Before this change it
+    /// The end-to-end rendering of a create's 404 for a branch that is not there, in Gitea's
+    /// `APIError` shape. Before this change it
     /// read "that pull request does not exist … the identifier is what is wrong" and pointed at
     /// `gea pr list --state all`, for a create.
     #[test]
@@ -1838,7 +1906,7 @@ mod tests {
         insta::assert_snapshot!(rendered(
             404,
             &json(),
-            br#"["could not find 'no-such-branch' to be a commit, branch or tag, or the branch does not exist"]"#,
+            br#"{"message":"could not find 'no-such-branch' to be a commit, branch or tag, or the branch does not exist","url":"https://git.example.org/api/swagger"}"#,
             &create_pull_ctx()
         ));
     }
@@ -1851,7 +1919,7 @@ mod tests {
         insta::assert_snapshot!(rendered(
             404,
             &json(),
-            br#"["could not find 'no-such-branch' to be a commit, branch or tag, or the branch does not exist"]"#,
+            br#"{"message":"could not find 'no-such-branch' to be a commit, branch or tag, or the branch does not exist","url":"https://git.example.org/api/swagger"}"#,
             &c
         ));
     }
@@ -1865,7 +1933,7 @@ mod tests {
         insta::assert_snapshot!(rendered(
             404,
             &json(),
-            br#"{"message":"pull request 4212 has been deleted"}"#,
+            br#"{"message":"pull request 4212 has been deleted","url":"https://git.example.org/api/swagger"}"#,
             &c
         ));
     }
@@ -1877,7 +1945,12 @@ mod tests {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Missing;
         assert!(matches!(
-            classify(404, &json(), br#"{"message":"not found"}"#, &c),
+            classify(
+                404,
+                &json(),
+                br#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                &c
+            ),
             ErrorKind::RepoNotFound { .. }
         ));
     }
@@ -1901,12 +1974,90 @@ mod tests {
         assert_eq!(instance.as_deref(), Some("gitea 7.0.0"));
     }
 
+    /// Bug this prevents: a proxy's own 404 (an empty body, a line of text, JSON of its own)
+    /// read as Gitea saying the object is not there, so a deletion reported it "already gone"
+    /// and exited 0. Gitea's own 404 is always a JSON object with a `message` (an `error` in one
+    /// handler).
+    #[test]
+    fn only_giteas_own_404_says_the_object_is_missing() {
+        let c = ctx();
+        let text = headers(&[("content-type", "text/plain")]);
+        for (h, body) in [
+            (&HeaderMap::new(), &b""[..]),
+            (&text, &b"Not Found"[..]),
+            (&json(), &b"{}"[..]),
+            (&json(), &br#"{"status":404}"#[..]),
+            (&json(), &b"[]"[..]),
+            // Bug this prevents: a gateway's own JSON 404 (Kong's) taken for Gitea's, so a route
+            // it has not got was reported as a missing object.
+            (&json(), &br#"{"message":"no Route matched with those values"}"#[..]),
+            (&json(), &br#"{"error":"not found"}"#[..]),
+            (&json(), &br#"["not found"]"#[..]),
+        ] {
+            let kind = classify(404, h, body, &c);
+            assert!(
+                matches!(kind, ErrorKind::UnexpectedStatus { status: 404, .. }),
+                "{body:?}: {kind:?}"
+            );
+        }
+        for body in [
+            &br#"{"message":"not found","url":"https://h/api/swagger"}"#[..],
+            br#"{"message":"","url":"https://h/gitea/api/swagger","errors":["x"]}"#,
+            br#"{"errors":["user does not exist"]}"#,
+            br#"{"error":"request owner `bob` does not exist"}"#,
+        ] {
+            let kind = classify(404, &json(), body, &c);
+            assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "{body:?}: {kind:?}");
+        }
+        // An answer to HEAD has no body, Gitea's own included.
+        let head = ClassifyCtx { method: "HEAD".into(), ..ctx() };
+        let kind = classify(404, &HeaderMap::new(), b"", &head);
+        assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "HEAD: {kind:?}");
+        // The one bodiless 404 Gitea sends otherwise: a block check's "not blocked".
+        for path in ["/api/v1/user/blocks/bob", "/api/v1/orgs/acme/blocks/bob"] {
+            let c = ClassifyCtx { path: path.into(), ..ctx() };
+            let kind = classify(404, &HeaderMap::new(), b"", &c);
+            assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "{path}: {kind:?}");
+        }
+    }
+
+    /// Bug this prevents: a 404 of Gitea's web routes (a release asset, an attachment) taken
+    /// for something before Gitea. Its web context answers a request that does not ask for HTML
+    /// in plain text, `Not found.` (`notFoundInternal`, services/context/context_response.go),
+    /// so the API's rule for its own 404 is no rule for them.
+    #[test]
+    fn a_web_routes_404_in_plain_text_is_giteas() {
+        let plain = headers(&[("content-type", "text/plain; charset=utf-8")]);
+        let web = ClassifyCtx { web: true, ..ctx() };
+        for body in [&b"Not found.\n"[..], b"Not Found\n"] {
+            let kind = classify(404, &plain, body, &web);
+            assert!(!matches!(kind, ErrorKind::UnexpectedStatus { .. }), "{body:?}: {kind:?}");
+            let kind = classify(404, &plain, body, &ctx());
+            assert!(matches!(kind, ErrorKind::UnexpectedStatus { .. }), "API {body:?}: {kind:?}");
+        }
+    }
+
+    /// Bug this prevents: a route this Gitea has not got (an older release, an optional feature
+    /// that is off) read as an object that is not there. Gitea's router answers it itself, with
+    /// Go's `http.NotFound` (`routers/init.go`), in plain text.
+    #[test]
+    fn a_404_from_the_router_is_a_missing_endpoint() {
+        let plain = headers(&[("content-type", "text/plain; charset=utf-8")]);
+        let kind = classify(404, &plain, b"404 page not found\n", &ctx());
+        assert!(matches!(kind, ErrorKind::RouteNotFound { .. }), "{kind:?}");
+    }
+
     #[test]
     fn a_404_on_an_unknown_root_is_a_missing_endpoint() {
         let mut c = ctx();
         c.path = "/api/v1/quota/attachments".into();
         assert!(matches!(
-            classify(404, &json(), br#"{"message":"Not Found"}"#, &c),
+            classify(
+                404,
+                &json(),
+                br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                &c
+            ),
             ErrorKind::RouteNotFound { .. }
         ));
     }
@@ -1915,7 +2066,8 @@ mod tests {
     fn a_404_on_the_repository_itself_needs_no_probe() {
         let mut c = ctx();
         c.path = "/api/v1/repos/perf3ct/nope".into();
-        let ErrorKind::RepoNotFound { slug, .. } = classify(404, &json(), b"{}", &c) else {
+        let body = br#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#;
+        let ErrorKind::RepoNotFound { slug, .. } = classify(404, &json(), body, &c) else {
             panic!("expected RepoNotFound");
         };
         assert_eq!(slug, "perf3ct/nope");
@@ -2172,7 +2324,12 @@ mod tests {
         let mut c = ctx();
         c.path = "/api/v1/repos/o/r/hooks/git/pre-receive".into();
         c.repo_probe = RepoProbe::Exists;
-        let name = |c: &ClassifyCtx| match classify(404, &json(), b"{}", c) {
+        let name = |c: &ClassifyCtx| match classify(
+            404,
+            &json(),
+            br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+            c,
+        ) {
             ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
             other => panic!("{other:?}"),
         };
@@ -2325,14 +2482,29 @@ mod tests {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Exists;
         c.path = "/api/v1/repos/perf3ct/gea/wiki/page/Release-Process".into();
-        let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
+        let text = rendered(
+            404,
+            &json(),
+            br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+            &c,
+        );
         assert!(text.contains("there is no wiki page Release-Process"), "{text}");
         c.path = "/api/v1/users/alice".into();
-        let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
+        let text = rendered(
+            404,
+            &json(),
+            br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+            &c,
+        );
         assert!(text.contains("there is no user alice"), "{text}");
         c.path = "/api/v1/orgs/acme/teams".into();
         c.holder_probe = RepoProbe::Missing;
-        let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
+        let text = rendered(
+            404,
+            &json(),
+            br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+            &c,
+        );
         assert!(text.contains("there is no organization acme"), "{text}");
     }
 
@@ -2381,9 +2553,12 @@ mod tests {
         let mut c = ctx();
         c.repo_probe = RepoProbe::Exists;
         c.path = "/api/v1/repos/perf3ct/gea/contents/src/main.rs".into();
-        let ErrorKind::ResourceNotFound { kind, id, .. } =
-            classify(404, &json(), br#"{"message":"Not Found"}"#, &c)
-        else {
+        let ErrorKind::ResourceNotFound { kind, id, .. } = classify(
+            404,
+            &json(),
+            br#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+            &c,
+        ) else {
             panic!("expected ResourceNotFound");
         };
         assert_eq!((kind, id.as_str()), (Resource::File, "src/main.rs"));

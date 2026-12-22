@@ -28,7 +28,7 @@ use gitea_core::Result;
 use gitea_core::types::RepoSlug;
 use gitea_model::{EditRepoOption, Repository};
 
-use crate::args::{MergeStyleUnit, RepoArg};
+use crate::args::{MergeStyleUnit, RepoArg, YesArg};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Compare, Emit, SetEdit};
 use crate::global::GlobalOpts;
@@ -144,6 +144,10 @@ pub struct Args {
     /// Stop detecting manually merged pull requests
     #[arg(long)]
     pub no_autodetect_manual_merge: bool,
+
+    // A visibility change takes a repository's forks along, which is asked about on a terminal.
+    #[command(flatten)]
+    pub yes: YesArg,
 }
 
 /// `--visibility`: whether the repository is private.
@@ -225,17 +229,90 @@ pub async fn run(
 ) -> Result<()> {
     let api = support::api(rt);
     let slug = super::target(rt, globals, &api, args.repo.as_ref()).await?;
-    // Only when a pull-request setting is given: the one read it costs is what the check needs.
-    if !pull_request_flags(args).is_empty() {
-        let current = api.repo().get(&slug.owner, &slug.name).await?;
-        check_against(&slug, &current, args, body)?;
+    // Only for the settings whose check needs it: the one read it costs.
+    let before = if body.private.is_some() || !pull_request_flags(args).is_empty() {
+        Some(api.repo().get(&slug.owner, &slug.name).await?)
+    } else {
+        None
+    };
+    let mut sending = body.clone();
+    if let Some(before) = &before {
+        check_against(&slug, before, args, body)?;
+        if let Some(forks) = settle_visibility(&slug, before, &mut sending)? {
+            if args.yes.given() || !support::interact::can_prompt(rt) {
+                support::warn(&format!("warning: {forks}"));
+            } else {
+                let question = format!("{forks} Go ahead?");
+                support::confirm(args.yes, support::Action::Question(&question))?;
+            }
+        }
     }
-    let repo = patch_repo(rt, &api, &slug, body).await?;
+    let repo = match &before {
+        // All that was asked for is a visibility the fork has already.
+        Some(before) if sending == EditRepoOption::default() => {
+            if !emit.machine() {
+                let word = if before.private { "private" } else { "public" };
+                support::note(rt.term(), &format!("{slug} is already {word}; nothing was sent"));
+                return Ok(());
+            }
+            before.clone()
+        }
+        _ => patch_repo(rt, &api, &slug, &sending).await?,
+    };
     if emit.machine() {
         return emit.json(&repo);
     }
     support::note(rt.term(), &format!("Updated {}", defang_line(&repo.full_name)));
     Ok(())
+}
+
+/// The visibility in `sending`, against what Gitea does with one for the repository `now`, and
+/// what a change does to its forks when it takes them along.
+///
+/// Gitea reads any visibility sent for a fork as that of the fork's base (`EditRepo`,
+/// routers/api/v1/repo/repo.go), and the base may be public while the fork is private: a fork is
+/// made private as well when the organization that owns the base is. So for a fork one it has
+/// already is dropped, the base's is sent (the fork gets it, and its own forks with it, as
+/// below), and another is refused. An edit that sends none leaves a fork as it is.
+///
+/// A change to a repository that has forks gives them its new visibility (`updateRepository`,
+/// services/repository/repository.go), private whenever the owner is a private organization:
+/// that is the sentence returned, for the caller to say before it is sent.
+pub(crate) fn settle_visibility(
+    slug: &RepoSlug,
+    now: &Repository,
+    sending: &mut EditRepoOption,
+) -> Result<Option<String>> {
+    let Some(private) = sending.private else { return Ok(None) };
+    let word = if private { "private" } else { "public" };
+    if now.fork {
+        if private == now.private {
+            sending.private = None;
+            return Ok(None);
+        }
+        // Gitea gives the fork its base's, whatever is sent: what the base has can be asked for,
+        // and changes the fork as any repository, its own forks with it.
+        if !now.parent.as_ref().is_some_and(|base| base.private == private) {
+            // name on purpose: a repository's owner/name, not a person's full name
+            let base = now.parent.as_ref().map(|p| format!(", {}", defang_line(&p.full_name)));
+            return Err(usage(format!(
+                "{slug} is a fork, which Gitea gives the visibility of its base{}, whatever is \
+                     asked for; drop --visibility",
+                base.unwrap_or_default()
+            )));
+        }
+    }
+    let of_private_org =
+        now.owner.as_ref().is_some_and(|o| o.visibility == gitea_model::VisibilityMode::Private);
+    let forks_follow = private || !of_private_org;
+    if private == now.private || now.forks_count <= 0 || !forks_follow {
+        return Ok(None);
+    }
+    let (n, one) = (now.forks_count, now.forks_count == 1);
+    Ok(Some(format!(
+        "Gitea gives the forks of {slug} its visibility: its {n} fork{} {word} with it.",
+        if one { " becomes" } else { "s become" }
+    )))
 }
 
 /// The repository to rename and its new name, read from the positionals before the runtime
@@ -804,6 +881,114 @@ mod tests {
             serde_json::to_value(&body).unwrap(),
             serde_json::json!({"allow_squash_merge": false, "allow_fast_forward_only_merge": true})
         );
+    }
+
+    /// A repository's JSON, with `more` over a minimal one.
+    fn a_repo(more: serde_json::Value) -> serde_json::Value {
+        let mut repo = serde_json::json!({"id": 1, "name": "r", "full_name": "o/r"});
+        repo.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        repo
+    }
+
+    /// `gea repo edit o/r <argv>` on the repository `before`, which Gitea answers with `after`;
+    /// the result, what was printed, and the body sent, if any.
+    fn edit_from(
+        argv: &[&str],
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+    ) -> (Result<()>, String, Option<serde_json::Value>) {
+        use crate::cmd::support::testing as t;
+        use gitea_core::http::transport::Canned;
+        let reply = |repo: &serde_json::Value| Canned::json(200, repo.to_string());
+        let path = "/api/v1/repos/o/r";
+        let fake = t::on(t::transport(), "GET", path, reply(before));
+        let fake = std::sync::Arc::new(t::on(fake, "PATCH", path, reply(after)));
+        let argv = [&["repo", "edit", "o/r"], argv].concat();
+        let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+        let sent =
+            (!t::calls(&fake, "PATCH", path).is_empty()).then(|| t::body(&fake, "PATCH", path));
+        (result, out, sent)
+    }
+
+    /// Bug this prevents: `--visibility private` publishing a private fork of a public
+    /// repository. Gitea reads any visibility sent for a fork as its base's (routers/api/v1/repo/
+    /// repo.go), and a fork is private as well when the organization that owns it is.
+    #[test]
+    fn no_visibility_is_ever_sent_for_a_fork() {
+        let parent = serde_json::json!({"full_name": "hidden/r"});
+        let fork = |private| {
+            a_repo(serde_json::json!({
+                "fork": true, "private": private, "parent": parent, "description": "d",
+            }))
+        };
+        for (is, asked) in [(true, "private"), (false, "public")] {
+            let argv = ["--visibility", asked, "--description", "d"];
+            let (result, _, sent) = edit_from(&argv, &fork(is), &fork(is));
+            result.unwrap_or_else(|e| panic!("{asked}: {e}"));
+            assert_eq!(sent, Some(serde_json::json!({"description": "d"})), "{asked}");
+            // Nothing else to change: nothing is sent.
+            let (result, out, sent) =
+                edit_from(&["--visibility", asked, "--json", "private"], &fork(is), &fork(is));
+            result.unwrap_or_else(|e| panic!("{asked}: {e}"));
+            assert_eq!((out, sent), (format!("{{\"private\":{is}}}\n"), None), "{asked}");
+        }
+        // The base here is public: a fork can only become public.
+        let (result, _, sent) = edit_from(&["--visibility", "private"], &fork(false), &fork(false));
+        let e = result.expect_err("a fork has its base's");
+        assert_eq!((e.exit_code(), sent), (2, None), "{e}");
+        assert!(e.to_string().contains("the visibility of its base, hidden/r"), "{e}");
+        // Bug this prevents: a private fork of a public base refused `--visibility public`,
+        // which Gitea does, giving it the base's.
+        let (result, _, sent) = edit_from(&["--visibility", "public"], &fork(true), &fork(false));
+        result.expect("what the base has");
+        assert_eq!(sent, Some(serde_json::json!({"private": false})));
+        // A private base: a fork of it can only be private.
+        let hidden = |private| {
+            a_repo(serde_json::json!({
+                "fork": true, "private": private,
+                "parent": {"full_name": "hidden/r", "private": true},
+            }))
+        };
+        let (result, _, sent) =
+            edit_from(&["--visibility", "public"], &hidden(true), &hidden(true));
+        let e = result.expect_err("a fork has its base's");
+        assert_eq!((e.exit_code(), sent), (2, None), "{e}");
+    }
+
+    /// Bug this prevents: every private fork of a repository published with it, unannounced:
+    /// Gitea gives them its new visibility (services/repository/repository.go).
+    #[test]
+    fn a_change_of_visibility_says_what_becomes_of_the_forks() {
+        let said = |private: bool, forks: i64, owner: &str, asked: bool| {
+            let now: Repository = serde_json::from_value(a_repo(serde_json::json!({
+                "private": private, "forks_count": forks,
+                "owner": {"login": "o", "visibility": owner},
+            })))
+            .unwrap();
+            let mut sending = EditRepoOption { private: Some(asked), ..EditRepoOption::default() };
+            let slug = RepoSlug::new("o", "r");
+            let said = settle_visibility(&slug, &now, &mut sending).unwrap();
+            assert_eq!(sending.private, Some(asked), "a repository's own is sent");
+            said.unwrap_or_default()
+        };
+        assert!(said(true, 2, "public", false).contains("its 2 forks become public with it"));
+        assert!(said(false, 1, "public", true).contains("its 1 fork becomes private with it"));
+        assert_eq!(said(true, 0, "public", false), "");
+        assert_eq!(said(true, 2, "public", true), "", "nothing changes");
+        // The forks of a private organization's repository stay private.
+        assert_eq!(said(true, 2, "private", false), "");
+        // Bug this prevents: a fork with forks of its own given its base's visibility, and its
+        // forks with it, unannounced.
+        let now: Repository = serde_json::from_value(a_repo(serde_json::json!({
+            "fork": true, "private": true, "forks_count": 3,
+            "parent": {"full_name": "up/r", "private": false},
+            "owner": {"login": "o", "visibility": "public"},
+        })))
+        .unwrap();
+        let mut sending = EditRepoOption { private: Some(false), ..EditRepoOption::default() };
+        let said = settle_visibility(&RepoSlug::new("o", "r"), &now, &mut sending).unwrap();
+        assert_eq!(sending.private, Some(false), "the base's is sent");
+        assert!(said.unwrap_or_default().contains("its 3 forks become public with it"));
     }
 
     /// Bug this prevents: `gea repo rename other/thing` being read as a rename *to* `other/thing`,

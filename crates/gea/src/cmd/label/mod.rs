@@ -902,7 +902,7 @@ mod tests {
         let fake = Arc::new(label_routes().on(
             method!("GET"),
             "/api/v1/orgs/perf3ct/labels",
-            Canned::json(404, r#"{"message":"user redirect does not exist"}"#),
+            Canned::json(404, r#"{"message":"user redirect does not exist","url":"https://git.example.org/api/swagger"}"#),
         ));
         let buf = Buffer::default();
         let globals = GlobalOpts::default();

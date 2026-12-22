@@ -50,7 +50,16 @@ impl Error {
         let hint = ctx.hint.or_else(|| self.ctx.hint.take());
         let instance = ctx.instance.or_else(|| self.ctx.instance.take());
         let withheld_body = ctx.withheld_body.or_else(|| self.ctx.withheld_body.take());
-        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, ..ctx });
+        let unsent = ctx.unsent || self.ctx.unsent;
+        self.ctx = Box::new(RequestCtx { hint, instance, withheld_body, unsent, ..ctx });
+        self
+    }
+
+    /// Mark that the request never left: its connection did not open. What decides whether a
+    /// write that failed may have been done ([`RequestCtx::unsent`]).
+    #[must_use]
+    pub fn unsent(mut self) -> Self {
+        self.ctx.unsent = true;
         self
     }
 
@@ -345,6 +354,9 @@ pub struct RequestCtx {
     /// Which root the request was sent under: what decides whether a remedy can name a
     /// `gea api` command for it.
     pub route: Route,
+    /// The request never left: its connection did not open ([`Error::unsent`]). A failure
+    /// without it may have come after the request reached the server.
+    pub unsent: bool,
 }
 
 /// The root a request is sent under.
@@ -426,6 +438,10 @@ pub enum RedirectRefusal {
     NotHttp { scheme: String },
     /// A redirect from `https` down to plain `http`, off the instance: gea never follows one.
     Downgrade,
+    /// A signed request sent on the instance somewhere the server chose. A signature is good on
+    /// any instance that has the key, so only what gea asked for itself is signed. `renamed` is
+    /// the repository's new name, when that is all that differs.
+    Signed { renamed: Option<RepoSlug> },
 }
 
 /// Which phase of a request timed out. Distinguishing these matters: a connect timeout is
@@ -433,6 +449,8 @@ pub enum RedirectRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Connect,
+    /// Sending the request's body: the connection stopped taking it.
+    Send,
     Headers,
     Body,
 }
@@ -450,6 +468,17 @@ pub enum SignFailure {
     /// The agent took the request and gave no answer in time: a key added with `ssh-add -c`
     /// whose confirmation nobody gave, or an agent that is wedged.
     AgentNoAnswer,
+    /// Every signature came so long after it was asked for that Gitea might not take it any
+    /// more: a key whose use somebody confirms slowly each time.
+    AgentTooSlow,
+    /// The answer to a signed request shows that the server's clock and this machine's are too
+    /// far apart for its signature to count: Gitea takes one for about twenty seconds, and
+    /// answers anything else as if there were no login. So the answer is not used. The one
+    /// failure here that comes after the request was sent.
+    ClockSkew {
+        /// How far the server's clock is ahead of this machine's; negative when it is behind.
+        ahead_secs: i64,
+    },
     /// The agent signed an RSA key with SHA-1 (`ssh-rsa`) rather than `rsa-sha2-512`: an
     /// OpenSSH older than 7.2, or an agent that ignores the flag asking for SHA-512.
     AgentNoRsaSha512,
@@ -602,6 +631,9 @@ pub enum WarningFix {
     /// A token in the environment variable `var` was held back from `host`, which it is not for:
     /// naming `host` as the environment's instance (`GEA_HOST`) pairs the two.
     NameTheInstance { var: String, host: String },
+    /// The clocks of this machine and `host` are close to the edge of what Gitea takes of a
+    /// signature: set the one that is wrong, or log in with a token, which does not depend on it.
+    SetTheClock { host: String },
 }
 
 /// A single field-level complaint from a 422 response.
@@ -1104,7 +1136,8 @@ pub enum ErrorKind {
         reason: BasicRefusal,
     },
     /// A request could not be signed with the login's SSH key (`key` is its path or
-    /// fingerprint); nothing was sent.
+    /// fingerprint); nothing was sent. Or, for [`SignFailure::ClockSkew`], its signature did
+    /// not count, and the answer was not used.
     SshSigning {
         host: String,
         key: String,

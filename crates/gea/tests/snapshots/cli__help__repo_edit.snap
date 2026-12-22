@@ -97,6 +97,9 @@ Options:
       --no-autodetect-manual-merge
           Stop detecting manually merged pull requests
 
+      --yes
+          Skip the confirmation
+
   -h, --help
           Print help (see a summary with '-h')
 

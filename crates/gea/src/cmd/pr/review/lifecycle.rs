@@ -689,7 +689,7 @@ mod tests {
             f,
             "GET",
             "/api/v1/repos/o/r/pulls/42/reviews/77",
-            Canned::json(404, r#"{"message":"no"}"#),
+            Canned::json(404, r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#),
         );
         let f = testing::on(f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/9", testing::empty());
         let f = testing::on(f, "DELETE", "/api/v1/repos/o/r/pulls/42/reviews/10", testing::empty());
@@ -959,7 +959,10 @@ mod tests {
             (draft, draft),
             Canned::json(200, r#"{"login":"me"}"#),
             pr,
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let e = run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
@@ -1027,7 +1030,10 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             {
                 0 => Canned::json(200, draft),
-                _ => Canned::json(404, r#"{"message":"not found"}"#),
+                _ => Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             });
         let f = Arc::new(f);
         let e = run(&["pr", "review", "submit", "42", "--review", "9", "-c", "-b", "x"], &f)
@@ -1043,8 +1049,12 @@ mod tests {
         let one = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1}]"#;
         let bare = r#"{"number":42,"title":"t","state":"open","html_url":"https://forge.test/o/r/pulls/42"}"#;
         let pr = move |_: &gitea_core::http::transport::RecordedCall| Canned::json(200, bare);
-        let f =
-            fake_parts((one, one), no_read_user(), pr, Canned::json(404, r#"{"message":"no"}"#));
+        let f = fake_parts(
+            (one, one),
+            no_read_user(),
+            pr,
+            Canned::json(404, r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#),
+        );
         let e =
             run(&["pr", "review", "submit", "42", "-a", "-b", "ok", "--no-input"], &f).unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");

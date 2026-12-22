@@ -12,9 +12,10 @@
 //! `ClientBuilder::tls_certs_merge` (`add_root_certificate` is deprecated), parsed with
 //! `Certificate::from_pem_bundle`; the client identity is `Identity::from_pem` (one buffer holding
 //! the certificate chain and an unencrypted PKCS#8, PKCS#1 or SEC1 key) given to
-//! `ClientBuilder::identity`; certificate checks off is `tls_danger_accept_invalid_certs`; the
-//! stall timeout is `ClientBuilder::read_timeout`, which bounds each read rather than the whole
-//! request; redirects are `ClientBuilder::redirect(redirect::Policy)`.
+//! `ClientBuilder::identity`; certificate checks off is `tls_danger_accept_invalid_certs`;
+//! redirects are `ClientBuilder::redirect(redirect::Policy)`. The stall timeout is none of these:
+//! the transport keeps it ([`ReqwestTransport`](super::transport::ReqwestTransport)), because
+//! `ClientBuilder::read_timeout` runs while a body is being sent and cuts off a moving upload.
 
 use std::fmt;
 use std::path::Path;
@@ -28,7 +29,7 @@ use crate::config::{
     Env, HeaderValueSpec, HostKey, Insecure, InstanceKey, InstanceSettings, PemPath,
 };
 use crate::context::git::GitTls;
-use crate::error::{Error, ErrorKind, Result, WarningFix};
+use crate::error::{Error, ErrorKind, Result, WarningFix, usage};
 use crate::types::HttpTimeout;
 
 /// Why certificate checks are off, so the warning can name what to undo.
@@ -268,13 +269,38 @@ impl Connection {
         self.identity.is_some()
     }
 
-    /// The stall timeout, if any.
+    /// The stall timeout, if any: how long a request may go with nothing moving in either
+    /// direction (`http_timeout`).
     pub fn read_timeout(&self) -> Option<Duration> {
         self.read_timeout
     }
 
-    /// Apply the TLS settings and the stall timeout to a reqwest builder.
-    pub(crate) fn configure(&self, b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    /// Apply the TLS settings to a reqwest builder. Not the stall timeout, which the transport
+    /// keeps ([`ReqwestTransport`](super::transport::ReqwestTransport)): reqwest's
+    /// `read_timeout` is one timer that sending a body does not reset, so it cut off an upload
+    /// that kept moving.
+    ///
+    /// The one way a client is built from a connection, so each is refused an `https://` proxy
+    /// the host's own TLS settings would reach ([`Connection::through_proxy`]). `target` is the
+    /// instance's address; a client without one could be sent anywhere, so for it any `https://`
+    /// proxy counts.
+    pub(crate) fn configure(
+        &self,
+        b: reqwest::ClientBuilder,
+        target: Option<&reqwest::Url>,
+    ) -> Result<reqwest::ClientBuilder> {
+        // Read only when there is something of the host's own to keep from a proxy.
+        if !self.own_tls().is_empty() {
+            let proxies = Proxies::from_system();
+            match target {
+                Some(target) => self.through_proxy(target, &proxies)?,
+                None => {
+                    if let Ok(anywhere) = reqwest::Url::parse("https://gea.invalid/") {
+                        self.through_proxy(&anywhere, &proxies)?;
+                    }
+                }
+            }
+        }
         let mut b = b.tls_certs_merge(self.roots.iter().cloned());
         if let Some(id) = &self.identity {
             b = b.identity(id.as_ref().clone());
@@ -282,10 +308,98 @@ impl Connection {
         if self.tls.accepts_invalid_certs() {
             b = b.tls_danger_accept_invalid_certs(true);
         }
-        if let Some(t) = self.read_timeout {
-            b = b.read_timeout(t);
+        Ok(b)
+    }
+
+    /// The TLS settings of the host's own this connection has, by name.
+    fn own_tls(&self) -> Vec<&'static str> {
+        let mut own = Vec::new();
+        if !self.roots.is_empty() {
+            own.push("ca_file");
         }
-        b
+        if self.identity.is_some() {
+            own.push("client_cert");
+        }
+        if self.tls.accepts_invalid_certs() {
+            own.push(match self.tls {
+                TlsPolicy::AcceptInvalidCerts(InsecureSource::Flag) => "--insecure-skip-tls-verify",
+                _ => "insecure",
+            });
+        }
+        own
+    }
+
+    /// Refuse `target` when `proxies` send it through an `https://` proxy and this connection has
+    /// TLS settings of the host's own. reqwest makes the TLS connection to such a proxy with the
+    /// client's TLS settings, so the host's client certificate would go to the proxy, and the
+    /// proxy's certificate be checked against the host's CA, or not at all.
+    ///
+    /// The proxy is the one reqwest's own matcher picks (`hyper-util`'s, which reqwest's
+    /// `system-proxy` uses), so the two read the address alike. One set for `target` that it
+    /// cannot read is refused too, rather than taken for no proxy: fail closed.
+    pub(crate) fn through_proxy(&self, target: &reqwest::Url, proxies: &Proxies) -> Result<()> {
+        let own = self.own_tls();
+        if own.is_empty() {
+            return Ok(());
+        }
+        let host = target.host_str().unwrap_or_default();
+        let refused = |what: String| {
+            usage(what).with_hint(format!(
+                "reach {host} directly with NO_PROXY={host}, or use an http:// proxy, whose \
+                 connection to {host} is still TLS end to end"
+            ))
+        };
+        // An `http` instance is the same instance once it moves to https (`InstanceScope`), and
+        // goes through whatever proxy is set for https then: both are checked.
+        let mut forms = vec![target.clone()];
+        if target.scheme() == "http" {
+            let mut upgraded = target.clone();
+            if upgraded.set_scheme("https").is_ok() {
+                forms.push(upgraded);
+            }
+        }
+        for form in &forms {
+            // Read as the client sends it; one that cannot be is refused, not let through.
+            let Ok(uri) = form.as_str().parse::<http::Uri>() else {
+                return Err(refused(format!(
+                    "{host}'s address cannot be read to tell whether a proxy would carry its {}",
+                    own.join(" and ")
+                )));
+            };
+            self.through_one(host, &uri, proxies, &own, &refused)?;
+        }
+        Ok(())
+    }
+
+    /// [`Connection::through_proxy`] for one form of the address.
+    fn through_one(
+        &self,
+        host: &str,
+        uri: &http::Uri,
+        proxies: &Proxies,
+        own: &[&'static str],
+        refused: &dyn Fn(String) -> Error,
+    ) -> Result<()> {
+        match proxies.matcher.intercept(uri) {
+            Some(proxy) if proxy.uri().scheme_str() == Some("https") => {
+                let shown = crate::http::redact::url(&proxy.uri().to_string()).into_owned();
+                Err(refused(format!(
+                    "{host} would be reached through the https proxy {shown}, and its {} would \
+                     apply to the proxy's TLS connection too",
+                    own.join(" and ")
+                )))
+            }
+            Some(_) => Ok(()),
+            None => match proxies.unread_for(uri) {
+                Some(raw) => Err(refused(format!(
+                    "the proxy address set for {host}, {}, cannot be read, so whether {host}'s \
+                     {} would reach it cannot be told",
+                    crate::http::redact::url(raw),
+                    own.join(" and ")
+                ))),
+                None => Ok(()),
+            },
+        }
     }
 
     /// Add the configured headers. A header already in `headers` is replaced: call this after
@@ -294,6 +408,62 @@ impl Connection {
         for (name, value) in self.headers.iter() {
             headers.insert(name.clone(), value.clone());
         }
+    }
+}
+
+/// The proxies the HTTP client would use, as it reads them, and the addresses set for them.
+pub(crate) struct Proxies {
+    matcher: hyper_util::client::proxy::matcher::Matcher,
+    /// `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, as set.
+    all: String,
+    http: String,
+    https: String,
+    no: String,
+}
+
+impl Proxies {
+    /// What reqwest's `system-proxy` reads: the environment, then the system's settings.
+    pub(crate) fn from_system() -> Self {
+        let first =
+            |names: [&str; 2]| names.iter().find_map(|n| std::env::var(n).ok()).unwrap_or_default();
+        Self {
+            matcher: hyper_util::client::proxy::matcher::Matcher::from_system(),
+            all: first(["ALL_PROXY", "all_proxy"]),
+            http: first(["HTTP_PROXY", "http_proxy"]),
+            https: first(["HTTPS_PROXY", "https_proxy"]),
+            no: first(["NO_PROXY", "no_proxy"]),
+        }
+    }
+
+    /// As `ALL_PROXY`, `HTTPS_PROXY` and `NO_PROXY` would set them.
+    #[cfg(test)]
+    pub(crate) fn of(all: &str, https: &str, no: &str) -> Self {
+        let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all(all.to_owned())
+            .https(https.to_owned())
+            .no(no.to_owned())
+            .build();
+        Self {
+            matcher,
+            all: all.to_owned(),
+            http: String::new(),
+            https: https.to_owned(),
+            no: no.to_owned(),
+        }
+    }
+
+    /// The address set for `target` that the matcher could not read, when `NO_PROXY` does not
+    /// leave `target` out: what the client would make of it cannot be told.
+    fn unread_for(&self, target: &http::Uri) -> Option<&str> {
+        let specific = if target.scheme_str() == Some("https") { &self.https } else { &self.http };
+        let set = [specific, &self.all].into_iter().find(|v| !v.trim().is_empty())?;
+        let excluded = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("http://gea.invalid".to_owned())
+            .no(self.no.clone())
+            .build()
+            .intercept(target)
+            .is_none();
+        (!excluded).then_some(set.as_str())
     }
 }
 
@@ -409,6 +579,97 @@ mod tests {
             timeout: HttpTimeout::NONE,
         };
         Connection::resolve(spec, &MapEnv::new().with("PRESENT", "v"))
+    }
+
+    /// Bug this prevents: a host's CA, client certificate or `insecure` used for the TLS of an
+    /// `https://` proxy in front of it as well (reqwest gives the proxy the client's TLS
+    /// settings): the client certificate handed to the proxy, and the proxy's own certificate
+    /// trusted on the instance's CA, or not checked at all.
+    #[test]
+    fn an_https_proxy_is_refused_when_the_host_has_tls_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = reqwest::Url::parse("https://git.example.org/api/v1").unwrap();
+        let https = || Proxies::of("https://u:pw@proxy.example:3128", "", "");
+        let plain = Proxies::of("http://proxy.example:3128", "", "");
+        let skip = Proxies::of("https://proxy.example:3128", "", "git.example.org");
+        let ca = InstanceSettings { ca_file: Some(file(&dir, "ca.pem", CA)), ..Default::default() };
+        let cert = InstanceSettings {
+            client_cert: Some(file(&dir, "client.pem", CLIENT)),
+            client_key: Some(file(&dir, "client.key", CLIENT_KEY)),
+            ..Default::default()
+        };
+        let insecure =
+            InstanceSettings { insecure: Insecure::SkipVerification, ..Default::default() };
+        for (settings, setting) in
+            [(&ca, "ca_file"), (&cert, "client_cert"), (&insecure, "insecure")]
+        {
+            let (c, _) = resolve(settings, false).unwrap();
+            let e = c.through_proxy(&target, &https()).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{e}");
+            let said = format!("{e}\n{}", e.ctx.hint.clone().unwrap_or_default());
+            assert!(said.contains(setting), "{setting}: {said}");
+            assert!(said.contains("NO_PROXY=git.example.org"), "{said}");
+            assert!(!said.contains("pw@"), "the proxy's password: {said}");
+            c.through_proxy(&target, &plain).expect("an http proxy");
+            c.through_proxy(&target, &skip).expect("a host the proxy is not for");
+        }
+        let (c, _) = resolve(&InstanceSettings::default(), false).unwrap();
+        c.through_proxy(&target, &https()).expect("nothing of the host's own");
+        let (c, _) = resolve(&InstanceSettings::default(), true).unwrap();
+        c.through_proxy(&target, &https()).expect_err("--insecure-skip-tls-verify");
+    }
+
+    /// Bug this prevents: an instance saved as `http://` reached through `HTTPS_PROXY` with its
+    /// TLS settings once it moves to https, which counts as the same instance: the guard looked
+    /// at `http://` alone, which that proxy is not for.
+    #[test]
+    fn an_http_instance_is_checked_for_its_move_to_https() {
+        let insecure =
+            InstanceSettings { insecure: Insecure::SkipVerification, ..Default::default() };
+        let (c, _) = resolve(&insecure, false).unwrap();
+        let proxies = Proxies::of("", "https://proxy.example:3128", "");
+        for plain in ["http://git.example.org/api/v1", "http://git.example.org:3000/api/v1"] {
+            let target = reqwest::Url::parse(plain).unwrap();
+            c.through_proxy(&target, &proxies).expect_err(plain);
+        }
+    }
+
+    /// The guard reads the instance's address as the HTTP client does (`reqwest::Url`, the same
+    /// parse), so nothing passes it unread (fjo's guard read it another way). Any URL of
+    /// printable ASCII reads as a `http::Uri` too, which is what the proxy matcher takes.
+    #[test]
+    fn every_printable_address_reads_as_the_matcher_takes_it() {
+        for b in 0x20u8..0x7f {
+            let c = b as char;
+            let text = format!("https://git.example.org/a{c}b?c{c}d");
+            if let Ok(url) = reqwest::Url::parse(&text) {
+                assert!(url.as_str().parse::<http::Uri>().is_ok(), "{text}");
+            }
+        }
+    }
+
+    /// Bug this prevents (found in fjo): a proxy address the guard could not read let through,
+    /// so whatever the HTTP client made of it went unchecked. The guard reads it as the client
+    /// does, and refuses one neither can read rather than guess that it is not used.
+    #[test]
+    fn a_proxy_address_that_cannot_be_read_is_refused() {
+        let target = reqwest::Url::parse("https://git.example.org/api/v1").unwrap();
+        let insecure =
+            InstanceSettings { insecure: Insecure::SkipVerification, ..Default::default() };
+        let (c, _) = resolve(&insecure, false).unwrap();
+        for unread in ["https://proxy.example:3128/a b", "https://bücher.example:3128"] {
+            let e = c.through_proxy(&target, &Proxies::of("", unread, "")).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{unread}: {e}");
+            assert!(e.to_string().contains("cannot be read"), "{unread}: {e}");
+            // Not for this host: nothing goes through it.
+            c.through_proxy(&target, &Proxies::of("", unread, "git.example.org"))
+                .unwrap_or_else(|e| panic!("{unread}: {e}"));
+        }
+        // Read as the client reads it: an unreadable `HTTPS_PROXY` leaves `ALL_PROXY` in force.
+        c.through_proxy(&target, &Proxies::of("http://proxy.example:3128", "https://a b", ""))
+            .expect("the http one is used");
+        let (plain, _) = resolve(&InstanceSettings::default(), false).unwrap();
+        plain.through_proxy(&target, &Proxies::of("", "https://a b", "")).expect("nothing to give");
     }
 
     #[test]

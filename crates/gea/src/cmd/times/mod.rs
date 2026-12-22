@@ -616,7 +616,10 @@ mod tests {
                     testing::one_page(ENTRIES),
                 )
                 .on(testing::method("GET"), "/api/v1/user/times", testing::one_page(ENTRIES))
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let api = testing::api(fake.clone());
         let since = Timestamp::from_jiff("2026-09-01T00:00:00Z".parse().unwrap());

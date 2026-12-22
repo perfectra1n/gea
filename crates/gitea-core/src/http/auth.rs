@@ -280,7 +280,7 @@ impl Credentials {
     pub fn sign(&self, headers: &mut HeaderMap, target: &SignTarget<'_>) -> Result<()> {
         match &self.auth {
             Auth::Signed(signer) => {
-                sign::sign_request(signer.as_ref(), target, jiff::Timestamp::now(), headers)
+                sign::sign_fresh(signer.as_ref(), target, jiff::Timestamp::now, headers).map(|_| ())
             }
             Auth::None | Auth::Token(_) | Auth::Bearer(_) | Auth::Basic { .. } => Ok(()),
         }

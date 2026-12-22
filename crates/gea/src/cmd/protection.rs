@@ -514,7 +514,10 @@ mod tests {
             testing::transport(),
             "GET",
             "/api/v1/orgs/alice",
-            Canned::json(404, r#"{"message":"org does not exist"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"org does not exist","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = Arc::new(testing::on(
             fake,
@@ -551,13 +554,19 @@ mod tests {
             testing::transport(),
             "GET",
             "/api/v1/orgs/acme",
-            Canned::json(404, r#"{"message":"org does not exist"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"org does not exist","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = Arc::new(testing::on(
             fake,
             "GET",
             "/api/v1/users/acme",
-            Canned::json(404, r#"{"message":"user does not exist"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"user does not exist","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let api = testing::api(fake);
         let teams = principals(&["acme/release"]);

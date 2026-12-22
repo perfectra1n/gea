@@ -79,9 +79,11 @@ and repo create give the remotes they add; --ssh or --https overrides it.
 api_completion (enabled or disabled, default enabled) is whether shell completion
 may ask the instance for values such as issue numbers and labels.
 
-http_timeout is how long a connection may stall, waiting for the next byte,
-before a request fails: 30s, 2m, or 0 for no limit (the default). A transfer
-that keeps moving is never cut off.
+http_timeout is how long a request may go with nothing moving in either
+direction before it fails: 30s, 2m, or 0 for no limit (the default). An upload
+or download that keeps moving is never cut off; the wait for an answer, which
+starts when the whole request is sent, is, so leave time for the server's
+slowest work, such as a migration.
 
 `config get` prints the stored value, or nothing if unset; --show-source
 prints the value in effect (default included) and where it comes from: host,

@@ -630,13 +630,17 @@ async fn list_query(cx: &Cx, a: &ListArgs) -> Result<IssueListIssuesQuery> {
     if let Some(kind) = a.kind.as_query() {
         query = query.with_type(kind);
     }
-    if !a.label.is_empty() {
-        query = query.with_labels(&a.label.join(","));
+    // Gitea drops a name it does not find, which lists every issue as if it matched: each is
+    // looked up first, and sent as the repository spells it.
+    let labels = support::resolve::filter_names("-l/--label", &a.label)?;
+    if !labels.is_empty() {
+        let labels = support::resolve::listed_label_names(&cx.api, cx.repo()?, &labels).await?;
+        query = query.with_labels(&labels.join(","));
     }
-    if !a.milestone.is_empty() {
-        // The API takes names and falls back to ids, so titles go straight through — and unlike
-        // `create`, a missing milestone here means "no matches", not an error.
-        query = query.with_milestones(&a.milestone.join(","));
+    let milestones = support::resolve::filter_names("-m/--milestone", &a.milestone)?;
+    if !milestones.is_empty() {
+        let found = support::resolve::listed_milestone_names(&cx.api, cx.repo()?, &milestones);
+        query = query.with_milestones(&found.await?.join(","));
     }
     // Gitea filters both on the time an issue was last updated.
     if let Some(since) = a.since {
@@ -1549,7 +1553,10 @@ mod tests {
             let state = if Some(n) == closed { "closed" } else { "open" };
             let extra = if Some(n) == pull { r#","pull_request":{"merged":false}"# } else { "" };
             let read = if Some(n) == missing {
-                Canned::json(404, r#"{"message":"issue does not exist"}"#)
+                Canned::json(
+                    404,
+                    r#"{"message":"issue does not exist","url":"https://git.example.org/api/swagger"}"#,
+                )
             } else {
                 Canned::json(
                     200,
@@ -1930,7 +1937,10 @@ mod tests {
     /// Each filter reaches the query under the name Gitea reads.
     #[test]
     fn mention_since_until_and_two_milestones_reach_the_query() {
-        let fake = mixed_page();
+        let milestones = r#"[{"id": 1, "title": "1.0"}, {"id": 2, "title": "1.1"}]"#;
+        let fake = Arc::into_inner(mixed_page()).expect("not shared yet");
+        let path = "/api/v1/repos/o/r/milestones";
+        let fake = Arc::new(testing::on(fake, "GET", path, testing::one_page(milestones)));
         let (result, _) = testing::run_captured(
             &[
                 "issue",
@@ -2339,7 +2349,10 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/o/r/issues/8",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = testing::on(
             fake,
@@ -2761,6 +2774,23 @@ mod tests {
                         Canned::json(200, format!("[{}]", issue_42())),
                         Canned::json(200, "[]".to_owned()),
                     ]),
+                )
+                // The names are looked up first: Gitea drops one it does not find.
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/labels",
+                    Vec::from([
+                        Canned::json(200, r#"[{"id": 1, "name": "bug"}]"#.to_owned()),
+                        Canned::json(200, "[]".to_owned()),
+                    ]),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/milestones",
+                    Vec::from([
+                        Canned::json(200, r#"[{"id": 1, "title": "1.0"}]"#.to_owned()),
+                        Canned::json(200, "[]".to_owned()),
+                    ]),
                 ),
         );
         let buf = Buffer::default();
@@ -2885,6 +2915,23 @@ mod tests {
                     "/api/v1/repos/perf3ct/gea/issues",
                     Vec::from([
                         Canned::json(200, format!("[{}]", issue_42())),
+                        Canned::json(200, "[]".to_owned()),
+                    ]),
+                )
+                // The names are looked up first: Gitea drops one it does not find.
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/labels",
+                    Vec::from([
+                        Canned::json(200, r#"[{"id": 1, "name": "bug"}]"#.to_owned()),
+                        Canned::json(200, "[]".to_owned()),
+                    ]),
+                )
+                .on_sequence(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/milestones",
+                    Vec::from([
+                        Canned::json(200, r#"[{"id": 1, "title": "1.0"}]"#.to_owned()),
                         Canned::json(200, "[]".to_owned()),
                     ]),
                 ),
@@ -3230,7 +3277,10 @@ mod tests {
     async fn label_notes_come_back_only_after_the_last_write() {
         let routes = |patch: Canned| {
             let issue = r#"{"number":4,"title":"t","state":"open","labels":[]}"#;
-            let fake = FakeTransport::new().fallback(Canned::json(404, r#"{"message":"no"}"#));
+            let fake = FakeTransport::new().fallback(Canned::json(
+                404,
+                r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+            ));
             let fake = testing::on(
                 fake,
                 "GET",

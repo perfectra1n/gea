@@ -230,6 +230,23 @@ fn outside(url: &Url, base: &Url) -> Option<&'static str> {
     None
 }
 
+/// Whether `to` is on `from`'s port: within one scheme, the same effective port (each scheme's
+/// default filled in); from `http` to `https`, both the schemes' defaults (`http://h` and
+/// `https://h`, 80 and 443) or the same port written out (`http://h:3000` and
+/// `https://h:3000`). A port written out against a default (`http://h:3000` or `http://h:443`,
+/// and `https://h`) is another origin, perhaps another instance, and a move from `https` down
+/// to `http` is never the same. (`Url::port` is `None` for a scheme's default.)
+///
+/// The one rule for an `http` instance moving to `https`: the transport following a redirect,
+/// the login finding the instance's https address, and the credential helper handing git a token
+/// ([`crate::config::HostEntry::serves_origin`]) all ask it.
+pub(crate) fn same_port_upgraded(from: &Url, to: &Url) -> bool {
+    if from.scheme() == to.scheme() {
+        return from.port_or_known_default() == to.port_or_known_default();
+    }
+    from.scheme() == "http" && to.scheme() == "https" && from.port() == to.port()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

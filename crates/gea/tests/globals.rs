@@ -1430,7 +1430,8 @@ fn an_endpoint_written_as_a_url_with_backslashes_is_refused_masked() {
 
 /// Bug this prevents: the credential helper handing a saved `https` instance's token to git asking
 /// over plain `http`, or over `https` on another port. The scheme and the effective port (443
-/// for https, 80 for http) must both be the saved instance's.
+/// for https, 80 for http) must both be the saved instance's, or the move to https be the one
+/// the transport follows.
 #[test]
 fn the_credential_helper_matches_the_scheme_and_the_port() {
     let dir = tmp();
@@ -1439,7 +1440,9 @@ fn the_credential_helper_matches_the_scheme_and_the_port() {
                  [[hosts]]\nname = \"plain.example:3000\"\nurl = \"http://plain.example:3000\"\n\
                  active_login = \"pl\"\n\n[[hosts.logins]]\nuser = \"pl\"\ntoken = \"pl-token\"\n\n\
                  [[hosts]]\nname = \"plainroot.example\"\nurl = \"http://plainroot.example\"\n\
-                 active_login = \"pr\"\n\n[[hosts.logins]]\nuser = \"pr\"\ntoken = \"pr-token\"\n";
+                 active_login = \"pr\"\n\n[[hosts.logins]]\nuser = \"pr\"\ntoken = \"pr-token\"\n\n\
+                 [[hosts]]\nname = \"odd.example:443\"\nurl = \"http://odd.example:443\"\n\
+                 active_login = \"od\"\n\n[[hosts.logins]]\nuser = \"od\"\ntoken = \"od-token\"\n";
     let path = dir.path().join("hosts.toml");
     std::fs::write(&path, hosts).unwrap();
     #[cfg(unix)]
@@ -1476,6 +1479,10 @@ fn the_credential_helper_matches_the_scheme_and_the_port() {
         "protocol=https\nhost=plain.example",
         "protocol=http\nhost=plain.example",
         "protocol=https\nhost=plainroot.example:80",
+        // Plain http written out on 443 is no move to https, as the transport judges a
+        // redirect from it: a port written out against a default is another origin.
+        "protocol=https\nhost=odd.example",
+        "protocol=https\nhost=odd.example:443",
         "host=h.example",
     ] {
         assert_eq!(get(request), "", "{request}: answered");

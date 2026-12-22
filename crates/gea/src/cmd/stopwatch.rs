@@ -496,7 +496,10 @@ mod tests {
                     "/api/v1/repos/them/proj/issues/42/stopwatch/stop",
                     Canned::new(204),
                 )
-                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+                .fallback(Canned::json(
+                    404,
+                    r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+                )),
         );
         let api = testing::api(fake.clone());
         let w = running(&api).await.unwrap().expect("one stopwatch is running");

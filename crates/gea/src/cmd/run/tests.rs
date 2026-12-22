@@ -337,7 +337,12 @@ async fn a_run_url_on_another_instance_sends_nothing() {
 #[tokio::test]
 async fn view_falls_back_from_a_missing_id_to_the_run_number() {
     let get = || "GET".parse().unwrap();
-    let missing = || Canned::json(404, r#"{"message":"run not found"}"#);
+    let missing = || {
+        Canned::json(
+            404,
+            r#"{"message":"run not found","url":"https://git.example.org/api/swagger"}"#,
+        )
+    };
     let fake = Arc::new(
         FakeTransport::new()
             .on(get(), "/api/v1/repos/o/r/actions/runs/3623", missing())
@@ -414,7 +419,10 @@ fn id_6442_gone_but_numbered_6442_exists() -> Arc<FakeTransport> {
             .on(
                 get(),
                 "/api/v1/repos/o/r/actions/runs/6442",
-                Canned::json(404, r#"{"message":"run not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"run not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             )
             .on(
                 get(),

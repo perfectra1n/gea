@@ -148,7 +148,9 @@ chains to. `gea config set ca_file` and `gea auth setup-git` say so when they se
 A header value written `$NAME` (or `${NAME}`) is read from the environment variable
 NAME each time gea runs, so the secret need not be stored; an unset variable drops the
 header with a warning. `http_timeout` in config.toml (globally or per host) is how long
-a connection may stall before a request fails: `30s`, `2m`, or `0` for no limit.
+a request may go with nothing moving in either direction before it fails: `30s`, `2m`, or
+`0` for no limit. An upload or download that keeps moving is never cut off; the wait for the
+answer, which starts when the whole request is sent, is.
 
 ## The editor
 

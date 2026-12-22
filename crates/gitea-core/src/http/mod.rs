@@ -25,7 +25,7 @@
 pub mod auth;
 pub mod base64;
 mod bound;
-mod confine;
+pub(crate) mod confine;
 pub mod connection;
 pub mod encode;
 pub mod multipart;
@@ -34,6 +34,7 @@ pub mod redact;
 pub mod retry;
 pub mod root_path;
 pub mod sign;
+pub(crate) mod stall;
 pub mod transport;
 
 use std::borrow::Cow;
@@ -370,6 +371,8 @@ pub struct RawResponse {
     /// The bare hop a redirect led on to that answered, when one did: its failure is
     /// [`ErrorKind::RedirectTargetFailed`].
     pub hop: Option<HopAnswer>,
+    /// When the request was signed, when it was and its `Date` is still to be read.
+    signed_at: Option<jiff::Timestamp>,
 }
 
 impl RawResponse {
@@ -439,6 +442,9 @@ struct Inner {
     on_warning: Option<WarningSink>,
     /// Whether the `http` → `https` upgrade warning has been given; it is given once.
     upgrade_warned: AtomicBool,
+    /// Whether the clocks' being close to the edge of what Gitea takes of a signature was said:
+    /// once per client.
+    clock_warned: AtomicBool,
 }
 
 /// What [`Client::dispatch_as`] hands back: the last response, and where it came from when
@@ -453,6 +459,19 @@ struct Dispatched {
     /// A write the server answered with a `303` to its result, which was followed: done, or
     /// maybe done, whatever came after. A failure to read that result is not one to rerun.
     confirmed: Option<RedirectedTo>,
+    /// When the request `resp` answers was signed, for [`ClockRead::Caller`]: its `Date` is
+    /// read by [`Client::classify_raw`].
+    signed_at: Option<jiff::Timestamp>,
+}
+
+/// Where the `Date` of the answer to a signed request is read for the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockRead {
+    /// As it comes: one showing the signature did not count is that error.
+    Here,
+    /// By [`Client::classify_raw`], for a caller that shows the answer as it came (`gea api
+    /// -i`) and then its failure.
+    Caller,
 }
 
 /// What a write that a redirect would turn into a `GET` comes back as.
@@ -593,8 +612,8 @@ impl Client {
     /// asked for. Callers decide, using [`RawResponse::is_success`] and
     /// [`Client::classify_raw`].
     pub async fn raw(&self, req: Request) -> Result<RawResponse> {
-        let Dispatched { resp, redirected_write, hop, confirmed } =
-            self.dispatch_as(&req, None, OnRedirectedWrite::Answer).await?;
+        let Dispatched { resp, redirected_write, hop, confirmed, signed_at } =
+            self.dispatch_as(&req, None, OnRedirectedWrite::Answer, ClockRead::Caller).await?;
         let unread_if_failed = confirmed.clone();
         let redirected_write = redirected_write.or(confirmed.filter(|_| !resp.status.is_success()));
         let (status, headers, body) = resp.into_parts();
@@ -610,7 +629,7 @@ impl Client {
             }
             (read, _) => read?,
         };
-        Ok(RawResponse { status: status.as_u16(), headers, body, redirected_write, hop })
+        Ok(RawResponse { status: status.as_u16(), headers, body, redirected_write, hop, signed_at })
     }
 
     /// Whether `resp` is a download a read was sent on to: a 2xx from object storage or a CDN
@@ -642,9 +661,6 @@ impl Client {
             let location = resp.header("location");
             return Some(self.hop_failure(req, hop, resp.status, Some(&resp.body), location));
         }
-        if resp.is_success() {
-            return None;
-        }
         let mut headers = HeaderMap::new();
         for (n, v) in &resp.headers {
             if let (Ok(n), Ok(v)) =
@@ -653,7 +669,22 @@ impl Client {
                 headers.append(n, v);
             }
         }
-        Some(self.error_from(req, resp.status, &headers, &resp.body).await)
+        // The answer's `Date`, read for the signature as `value` reads it, once the answer is
+        // shown: a success is never made a failure, only warned of.
+        if let Some(created) = resp.signed_at {
+            if resp.is_success() {
+                let _ = self.check_clock(true, headers.get(http::header::DATE), created);
+            } else if !(resp.status >= 500 || resp.status == 429)
+                && let Some(refused) =
+                    self.clock_refusal(req, resp.status, &headers, &resp.body, created).await
+            {
+                return Some(refused);
+            }
+        }
+        if resp.is_success() {
+            return None;
+        }
+        Some(self.error_from(req, resp.status, &headers, &resp.body, false).await)
     }
 
     /// A streamed body plus its media type, for `zip`, `octet-stream`, and `gzip` responses.
@@ -737,8 +768,8 @@ impl Client {
         fields: Vec<(String, String)>,
     ) -> Result<RawResponse> {
         let (req, url) = self.web_form_request(url, fields)?;
-        let Dispatched { resp, redirected_write, hop, confirmed } = self
-            .dispatch_as(&req, Some(url.as_str()), OnRedirectedWrite::Answer)
+        let Dispatched { resp, redirected_write, hop, confirmed, .. } = self
+            .dispatch_as(&req, Some(url.as_str()), OnRedirectedWrite::Answer, ClockRead::Here)
             .await
             .map_err(|e| on_web(&req, e))?;
         let redirected_write = redirected_write.or(confirmed.filter(|_| !resp.status.is_success()));
@@ -753,6 +784,7 @@ impl Client {
             body: collect(body).await.map_err(|e| on_web(&req, e))?,
             redirected_write,
             hop,
+            signed_at: None,
         })
     }
 
@@ -834,6 +866,7 @@ impl Client {
                 on_wait: self.inner.on_wait.clone(),
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(self.inner.upgrade_warned.load(Ordering::Relaxed)),
+                clock_warned: AtomicBool::new(self.inner.clock_warned.load(Ordering::Relaxed)),
             }),
         }
     }
@@ -874,6 +907,7 @@ impl Client {
                 on_wait: self.inner.on_wait.clone(),
                 on_warning: self.inner.on_warning.clone(),
                 upgrade_warned: AtomicBool::new(false),
+                clock_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -1020,7 +1054,8 @@ impl Client {
 
     /// Whether the object at `path` (`/repos/o/r`, `/users/alice`) is there, by one `GET` of it.
     async fn probe_path(&self, path: &str) -> RepoProbe {
-        match self.dispatch_as(&Request::get(path), None, OnRedirectedWrite::Refuse).await {
+        let probe = Request::get(path);
+        match self.dispatch_as(&probe, None, OnRedirectedWrite::Refuse, ClockRead::Here).await {
             // A host a redirect led to says nothing about the repository.
             Ok(Dispatched { hop: Some(_), .. }) => RepoProbe::NotAttempted,
             Ok(Dispatched { resp: r, .. }) if r.status.is_success() => RepoProbe::Exists,
@@ -1077,7 +1112,7 @@ impl Client {
         url: Option<&str>,
     ) -> Result<(Response, Option<HopAnswer>, Option<RedirectedTo>)> {
         let Dispatched { resp, hop, confirmed, .. } =
-            self.dispatch_as(req, url, OnRedirectedWrite::Refuse).await?;
+            self.dispatch_as(req, url, OnRedirectedWrite::Refuse, ClockRead::Here).await?;
         // A confirmed write whose result could not be read where it led: maybe done.
         if let Some(to) = &confirmed
             && !resp.status.is_success()
@@ -1096,7 +1131,11 @@ impl Client {
                 let location = headers.get(http::header::LOCATION).and_then(|v| v.to_str().ok());
                 self.hop_failure(req, &hop, status.as_u16(), Some(&bytes), location)
             }
-            None => self.error_from(req, status.as_u16(), &headers, &bytes).await,
+            None => {
+                // A URL given whole and not under the API root is a web route's.
+                let web = url.is_some_and(|u| !u.starts_with(self.inner.api_base.as_str()));
+                self.error_from(req, status.as_u16(), &headers, &bytes, web).await
+            }
         })
     }
 
@@ -1138,18 +1177,31 @@ impl Client {
         req: &Request,
         url: Option<&str>,
         on_write: OnRedirectedWrite,
+        clock: ClockRead,
     ) -> Result<Dispatched> {
-        let mut resp = self.dispatch(req, url).await?;
-        let transport::Course { bare_hop: hop, stopped_write, confirmed } =
+        let (resp, signed_at) = self.dispatch(req, url).await?;
+        let (mut resp, signed_at) = match clock {
+            ClockRead::Here => (self.clock_checked(req, resp, signed_at).await?, None),
+            ClockRead::Caller => {
+                let signed_at = signed_at.filter(|_| resp.course.bare_hop.is_none());
+                (resp, signed_at)
+            }
+        };
+        let transport::Course { bare_hop: hop, stopped_write, confirmed, .. } =
             std::mem::take(&mut resp.course);
         if let (Some(to), OnRedirectedWrite::Refuse) = (&stopped_write, on_write) {
             return Err(redirected_write(&req.method, to).with_ctx(self.ctx(req, None)));
         }
-        Ok(Dispatched { resp, redirected_write: stopped_write, hop, confirmed })
+        Ok(Dispatched { resp, redirected_write: stopped_write, hop, confirmed, signed_at })
     }
 
-    /// Send with retry, returning whatever status came back.
-    async fn dispatch(&self, req: &Request, url: Option<&str>) -> Result<Response> {
+    /// Send with retry, returning whatever status came back, and when the request it answers
+    /// was signed, if it was.
+    async fn dispatch(
+        &self,
+        req: &Request,
+        url: Option<&str>,
+    ) -> Result<(Response, Option<jiff::Timestamp>)> {
         let mut attempt = 1u32;
         // When the first attempt began: a bound held ([`bound_requests`]) counts the request's
         // time, retries included, from here.
@@ -1162,16 +1214,20 @@ impl Client {
             let sent = (http.headers.contains_key(http::header::AUTHORIZATION)
                 || http.headers.contains_key("signature"))
             .then(|| http.url.clone());
+            let signed_at = sign::created_of(&http.headers);
 
             match self.inner.transport.execute(http).await {
                 Ok(resp) => {
+                    // The signature of the hop that answered, signed afresh after a redirect,
+                    // when the transport says; the request's own otherwise.
+                    let signed_at = resp.course.created.or(signed_at);
                     if let Some(sent) = &sent {
                         self.note_upgrade(sent, &resp);
                     }
                     // A write the server confirmed is not sent again, whatever the read of its
                     // result answered.
                     if resp.course.confirmed.is_some() {
-                        return Ok(resp);
+                        return Ok((resp, signed_at));
                     }
                     let status = resp.status.as_u16();
                     let after = resp.header("retry-after").and_then(retry::retry_after);
@@ -1197,7 +1253,9 @@ impl Client {
                             self.wait(&host, attempt, after, reason).await;
                             attempt += 1;
                         }
-                        retry::Decision::Retry { .. } | retry::Decision::Fail => return Ok(resp),
+                        retry::Decision::Retry { .. } | retry::Decision::Fail => {
+                            return Ok((resp, signed_at));
+                        }
                     }
                 }
                 Err(e) => {
@@ -1226,6 +1284,135 @@ impl Client {
         }
     }
 
+    /// `resp`, the final answer to `req` (signed at `signed_at`, when it was), once its `Date` is
+    /// read for the signature: only an answer that went through Gitea's own login check, a
+    /// success, a `401`, or an error in Gitea's JSON. A `5xx`, a `429` or a page of something
+    /// before Gitea carries that thing's `Date`, and stands as it is. An error keeps the status.
+    async fn clock_checked(
+        &self,
+        req: &Request,
+        resp: Response,
+        signed_at: Option<jiff::Timestamp>,
+    ) -> Result<Response> {
+        let Some(created) = signed_at.filter(|_| resp.course.bare_hop.is_none()) else {
+            return Ok(resp);
+        };
+        let status = resp.status.as_u16();
+        let with_status = |e: Error| {
+            let hint = format!("the server answered HTTP {status}");
+            e.with_hint(hint).with_ctx(self.ctx(req, Some(status)))
+        };
+        if resp.status.is_success() {
+            let date = resp.headers.get(http::header::DATE);
+            self.check_clock(true, date, created).map_err(with_status)?;
+            return Ok(resp);
+        }
+        if resp.status.is_server_error() || status == 429 {
+            return Ok(resp);
+        }
+        // The body tells Gitea's own answer apart: buffered, as an error's is small.
+        let Response { status: code, headers, body, redirected_to, course } = resp;
+        // A body that breaks off is that failure, with the status it came with.
+        let bytes = collect(body).await.map_err(|e| e.with_ctx(self.ctx(req, Some(status))))?;
+        let resp = Response {
+            redirected_to,
+            course,
+            ..Response::from_bytes(code, headers, bytes.clone())
+        };
+        match self.clock_refusal(req, status, &resp.headers, &bytes, created).await {
+            Some(refused) => Err(refused),
+            None => Ok(resp),
+        }
+    }
+
+    /// What the `Date` in `headers` says of an answer of `status` with `bytes`, not a success, a
+    /// `5xx` or a `429`, to `req` signed at `created`: read only in Gitea's own answer, a `401`
+    /// or an error in its JSON. `None` when it says nothing against it.
+    async fn clock_refusal(
+        &self,
+        req: &Request,
+        status: u16,
+        headers: &HeaderMap,
+        bytes: &[u8],
+        created: jiff::Timestamp,
+    ) -> Option<Error> {
+        if status != 401 && !is_giteas_json(bytes) {
+            return None;
+        }
+        let date = headers.get(http::header::DATE);
+        // A 401 while the clocks are close to the edge stays the 401 it is, which the clock
+        // may explain: said with it.
+        if status == 401
+            && let sign::Clock::Near { ahead_secs } =
+                sign::read_clock(date, created, jiff::Timestamp::now())
+        {
+            let way = if ahead_secs < 0 { "behind" } else { "ahead of" };
+            let refused = Box::pin(self.error_from(req, status, headers, bytes, false)).await;
+            return Some(refused.with_hint(format!(
+                "the clock of {} is at least {}s {way} this machine's, close to what Gitea \
+                 takes of a signature: if it refused the signature for its age, set the clock \
+                 that is wrong",
+                self.inner.host,
+                ahead_secs.unsigned_abs()
+            )));
+        }
+        let e = self.check_clock(false, date, created).err()?;
+        let hint = format!("the server answered HTTP {status}");
+        Some(e.with_hint(hint).with_ctx(self.ctx(req, Some(status))))
+    }
+
+    /// What the `Date` of `resp`, the answer to a request signed at `created`, says of its
+    /// signature ([`sign::read_clock`]).
+    ///
+    /// An error when an answer that is not a success shows the signature cannot have counted, or
+    /// a `401` comes while the clocks are close to the edge: either is the clock's doing. A
+    /// success is never made a failure, as its `Date` may be a proxy's or a CDN's, not Gitea's;
+    /// a warning, once, says what it would mean if it is Gitea's.
+    fn check_clock(
+        &self,
+        ok: bool,
+        date: Option<&http::HeaderValue>,
+        created: jiff::Timestamp,
+    ) -> Result<()> {
+        let key = match &self.inner.creds.auth {
+            Auth::Signed(signer) => signer.key_id().to_string(),
+            _ => String::new(),
+        };
+        let (ahead_secs, missed) = match sign::read_clock(date, created, jiff::Timestamp::now()) {
+            sign::Clock::Fine => return Ok(()),
+            sign::Clock::Missed { ahead_secs } if !ok => {
+                return Err(sign::clock_error(&self.inner.host, &key, ahead_secs));
+            }
+            sign::Clock::Missed { ahead_secs } => (ahead_secs, true),
+            sign::Clock::Near { ahead_secs } => (ahead_secs, false),
+        };
+        if let Some(sink) = &self.inner.on_warning
+            && !self.inner.clock_warned.swap(true, Ordering::Relaxed)
+        {
+            let way = if ahead_secs < 0 { "behind" } else { "ahead of" };
+            let clock = format!(
+                "the clock of {} is at least {}s {way} this machine's",
+                self.inner.host,
+                ahead_secs.unsigned_abs()
+            );
+            let problem = if missed {
+                format!(
+                    "{clock}, by the Date of its answer: if that is Gitea's own, not a proxy's \
+                     or a CDN's in front of it, the request signed with the SSH key did not \
+                     count, and was answered as if there were no login"
+                )
+            } else {
+                format!(
+                    "{clock}: the next request signed with the SSH key may not count, and be \
+                     answered as if there were no login"
+                )
+            };
+            let fix = crate::error::WarningFix::SetTheClock { host: self.inner.host.clone() };
+            sink(&Error::new(ErrorKind::Warning { problem, fix }));
+        }
+        Ok(())
+    }
+
     /// `e`, a transport failure of `req`, with what the client knows of it. A failure the
     /// transport already placed (a bare hop's, at that host) keeps its place; a write whose
     /// result could not be read after its `303` says how to look at it.
@@ -1249,8 +1436,8 @@ impl Client {
     /// Warn, once per client, when a request that carried a credential to `sent`, an `http://`
     /// URL, was answered from `https://` on the same host. The credential crossed plain http
     /// before the redirect. And when the upgrade left the instance, as the transport judges it
-    /// ([`InstanceScope`]: another port once each scheme's default is filled in, such as 80 to
-    /// 443, or a path outside the base), the redirected request went without the credential and
+    /// ([`InstanceScope`]: another port, such as `:3000` to the default 443, or a path outside
+    /// the base), the redirected request went without the credential and
     /// was answered as if none had been sent; within it, it kept the credential. Saving the
     /// instance as `https://` sends every request there directly.
     fn note_upgrade(&self, sent: &str, resp: &Response) {
@@ -1382,7 +1569,9 @@ impl Client {
         let mut wire = HttpRequest { method: req.method.clone(), url, headers, body, timeout };
         // Signing comes last: it covers the final URL and, when buffered, the body.
         let sent = !self.inner.withholds_writes || crate::dry_run::is_read(&req.method);
-        if self.inner.creds.auth.is_signed() && sent {
+        // A URL given whole came from the server (a `Link`, an attachment's address), which is
+        // not to choose what the key signs: see `sign`'s module documentation.
+        if self.inner.creds.auth.is_signed() && sent && url_override.is_none() {
             sign_wire(&self.inner.creds, &self.inner.web_base, &mut wire)?;
         }
         Ok(wire)
@@ -1575,6 +1764,7 @@ impl Client {
             withheld_body: None,
             // `req.path` is under the API root; `web_send` marks a web-root request as it leaves.
             route: crate::error::Route::Api,
+            unsent: false,
         }
     }
 
@@ -1594,6 +1784,7 @@ impl Client {
         status: u16,
         headers: &HeaderMap,
         body: &[u8],
+        web: bool,
     ) -> Error {
         let path = self.wire_path(req);
         let mut cctx = ClassifyCtx {
@@ -1612,6 +1803,7 @@ impl Client {
             uploading: None,
             // The routes the client registered.
             routes: None,
+            web,
         }
         // The authoritative scope, when the caller had one: generated code passes the value
         // codegen derived, layer 2 passes `OpMeta::scope`. `with_op_scope` treats `None` and a
@@ -1865,6 +2057,7 @@ impl ClientBuilder {
                 on_wait: self.on_wait,
                 on_warning: self.on_warning,
                 upgrade_warned: AtomicBool::new(false),
+                clock_warned: AtomicBool::new(false),
             }),
         })
     }
@@ -2078,10 +2271,13 @@ fn json_pointer(path: &serde_path_to_error::Path) -> String {
     if out.is_empty() { "/".to_owned() } else { out }
 }
 
+/// The start of a body, for an error that quotes it. Its JSON loses the values of its secrets
+/// and its URLs their credentials before it is cut: in half a secret nothing says that it is one.
 fn excerpt(bytes: &[u8]) -> String {
     const MAX: usize = 400;
     let s = String::from_utf8_lossy(bytes);
-    let s = s.trim();
+    let s = redact::secrets_in_json_text(s.trim());
+    let s = &*redact::urls_in_text(&s);
     if s.chars().count() <= MAX {
         return s.to_owned();
     }
@@ -2257,6 +2453,13 @@ impl<T: DeserializeOwned> PageWalk<T> {
             // It is resolved against the URL this page was requested at (RFC 8288), and one
             // that is not then under the API root is not followed. The walk goes on by page
             // number, which reaches the same items, rather than failing.
+            // A login that signs its requests never signs an address the server wrote: the
+            // walk goes on by the page number the `Link` names.
+            paginate::Next::Url(u) if self.client.inner.creds.auth.is_signed() => {
+                let counted = self.paginator.pages_seen + 1;
+                let named = page_of(&u).filter(|p| *p > self.paginator.pages_seen);
+                self.next = Some(paginate::Next::Page(named.unwrap_or(counted)));
+            }
             paginate::Next::Url(u) => {
                 let followed = url::Url::parse(&requested)
                     .ok()
@@ -2271,6 +2474,80 @@ impl<T: DeserializeOwned> PageWalk<T> {
         }
         Ok(())
     }
+}
+
+/// The `https` address of the instance at `base`, an `http://` one, when the instance moves its
+/// API there itself: asked of `{base}/api/v1/version` before anything else, with no credential
+/// and none of the host's configured headers (an access proxy's secret), as it goes over plain
+/// http. Taken only when the answer is a redirect to the same path on the same host, over
+/// `https`, on the default ports or the same port written out: another port or path may be
+/// another instance. `None` otherwise, or when the question cannot be answered.
+///
+/// # Errors
+///
+/// When the connection may not be used for the instance or its https address (an `https://`
+/// proxy for a host with its own TLS settings): the login must stop then, not go on over http.
+pub async fn https_address(
+    base: &str,
+    user_agent: &str,
+    conn: &Connection,
+) -> Result<Option<String>> {
+    let Some(base) = url::Url::parse(base).ok().filter(|u| u.scheme() == "http") else {
+        return Ok(None);
+    };
+    let builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(stall::CONNECT_TIMEOUT)
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    // Checked for the instance itself, and its https address, as every client of it is: a
+    // proxy refused for it refuses the login, which must not then go on over plain http.
+    let client = conn.configure(builder, Some(&base))?;
+    Ok(moved(client, &base).await)
+}
+
+/// The https address `base` moves to, as [`https_address`] takes it.
+async fn moved(client: reqwest::ClientBuilder, base: &url::Url) -> Option<String> {
+    let client = client.build().ok()?;
+    let asked = format!("{}/api/v1/version", base.as_str().trim_end_matches('/'));
+    let asked = url::Url::parse(&asked).ok()?;
+    let answer = client.get(asked.clone()).send().await.ok()?;
+    if !answer.status().is_redirection() {
+        return None;
+    }
+    let location = answer.headers().get(http::header::LOCATION)?.to_str().ok()?;
+    let to = asked.join(location).ok()?;
+    let moved = to.scheme() == "https"
+        && to.host_str() == asked.host_str()
+        && confine::same_port_upgraded(&asked, &to)
+        && to.path() == asked.path();
+    if !moved {
+        return None;
+    }
+    let mut https = base.clone();
+    https.set_scheme("https").ok()?;
+    https.set_port(to.port()).ok()?;
+    Some(https.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Whether `body` is an error in Gitea's own JSON: an object with a `message`, an `error` or
+/// `errors`, as its API answers one (`APIError`, services/context/api.go).
+fn is_giteas_json(body: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Value>(body.trim_ascii()) {
+        Ok(serde_json::Value::Object(map)) => {
+            ["message", "error", "errors"].iter().any(|k| map.contains_key(*k))
+        }
+        _ => false,
+    }
+}
+
+/// The page number in a `Link`: all of it that a signed request takes, since a server that chose
+/// the path and query of one could use the signature on another instance that has the key.
+fn page_of(link: &str) -> Option<u32> {
+    let (_, query) = link.split_once('?')?;
+    let query = query.split('#').next().unwrap_or_default();
+    let page = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "page")?.1;
+    page.parse().ok()
 }
 
 #[cfg(test)]
@@ -2531,6 +2808,16 @@ mod tests {
         assert!(expected.contains("array"), "{expected}");
     }
 
+    /// Bug this prevents: a runner registration answer cut short (so not decodable) quoted in the
+    /// error with its token, and with credentials in a URL it holds.
+    #[test]
+    fn an_excerpt_masks_the_secrets_it_quotes() {
+        let e = excerpt(br#"{"token":"AAAABBBBCCCCDDDD", "url":"https://u:Pq8xZZ@h/o"#);
+        assert!(!e.contains("AAAABBBB"), "{e}");
+        assert!(!e.contains("Pq8xZZ"), "{e}");
+        assert!(e.contains(r#""url""#), "{e}");
+    }
+
     #[test]
     fn json_pointer_escapes_rfc_6901_specials() {
         // Exercised via the public behaviour above; this pins the escaping rule itself.
@@ -2601,6 +2888,254 @@ mod tests {
     fn created_of(call: &transport::RecordedCall) -> String {
         let sig = call.header("signature").unwrap_or_default().to_owned();
         sig.split(',').find(|p| p.starts_with("created=")).unwrap_or_default().to_owned()
+    }
+
+    /// Bug this prevents: a server choosing the path or query of a request the user's key signs,
+    /// with the address of the next page or of a file to download. It could use the signature on
+    /// another instance that has the key.
+    #[tokio::test]
+    async fn no_address_the_server_gave_is_ever_signed() {
+        use futures::TryStreamExt;
+        let next = "<https://git.example.org/api/v1/user/emails?x=y&page=2>; rel=\"next\"";
+        let t = Arc::new(
+            FakeTransport::new()
+                .on_fn(Method::GET, "/api/v1/user/repos", move |call| {
+                    if call.query_param("page") == Some("2") {
+                        return Canned::json(200, "[]");
+                    }
+                    Canned::json(200, "[1]").with_header("link", next)
+                })
+                .on(Method::GET, "/api/v1/user/emails", Canned::json(200, "[]"))
+                .on(Method::GET, "/api/v1/settings/api", Canned::json(200, "{}")),
+        );
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let req = Request::get("/user/repos").query("q", "mine");
+        let items: Vec<u32> = c.items::<u32>(req).try_collect().await.unwrap();
+        assert_eq!(items, [1]);
+        let last = t.calls().pop().unwrap();
+        assert_eq!(last.path, "/api/v1/user/repos");
+        assert!(last.header("signature").is_some());
+        assert_eq!(last.query_param("q"), Some("mine"));
+        assert_eq!((last.query_param("page"), last.query_param("x")), (Some("2"), None));
+
+        drop(c.web_bytes("https://git.example.org/api/v1/user/emails").await.unwrap());
+        assert_eq!(t.calls().pop().unwrap().header("signature"), None);
+    }
+
+    /// Bug this prevents: the answer to a signed request used although the server's `Date` shows
+    /// that its signature did not count. Gitea answers such a request as if there were no login,
+    /// so a filtered search widened to public results and exited 0.
+    #[tokio::test]
+    async fn an_answer_from_another_time_is_no_answer_to_a_signed_request() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        // (credential, method, status, server's clock ahead by, answered, warned)
+        for (auth, method, status, offset, answered, warned) in [
+            (signed(), Method::GET, 200, 0, true, false),
+            // Close to the edge: the answer counts, the next request may not.
+            (signed(), Method::GET, 200, 15, true, true),
+            // Bug this prevents: a signed read failed by the `Date` of a proxy or CDN in front of
+            // Gitea. On a success it is said, not made a failure.
+            (signed(), Method::GET, 200, 3600, true, true),
+            (signed(), Method::GET, 200, -3600, true, true),
+            // A refusal whose date shows the signature could not count is the clock's doing.
+            (signed(), Method::GET, 404, 3600, false, false),
+            // A write Gitea carried out was signed in time, whatever the clocks say now.
+            (signed(), Method::POST, 201, 3600, true, true),
+            // A refusal close to the edge is the clock's doing.
+            (signed(), Method::GET, 401, 15, false, false),
+            (Auth::token("t"), Method::GET, 200, 3600, true, false),
+        ] {
+            let body = if status < 400 { r#"{"login":"x"}"# } else { r#"{"message":"no"}"# };
+            let reply = Canned::json(status, body).with_header("date", date(offset));
+            let t = Arc::new(FakeTransport::new().on(method.clone(), "/api/v1/user", reply));
+            let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&said);
+            let c = Client::builder("https://git.example.org", auth)
+                .transport(t)
+                .retry(RetryPolicy::none())
+                .on_warning(move |e: &Error| sink.lock().unwrap().push(e.to_string()))
+                .build()
+                .unwrap();
+            let req = Request { method: method.clone(), ..Request::get("/user") };
+            let got = c.value(req).await;
+            let case = format!("{method} {status} {offset}");
+            assert_eq!(got.is_ok(), answered, "{case}: {got:?}");
+            if let Err(e) = got {
+                assert_eq!(e.exit_code(), 4, "{case}: {e:?}");
+                let skew = matches!(
+                    e.kind(),
+                    ErrorKind::SshSigning {
+                        failure: crate::error::SignFailure::ClockSkew { .. },
+                        ..
+                    }
+                );
+                // A 401 near the edge stays a 401 (what the clock only may explain), with a hint.
+                assert_eq!(skew, status != 401, "{case}: {e:?}");
+                let said = format!("{e}\n{}", e.ctx.hint.clone().unwrap_or_default());
+                assert!(said.contains("clock"), "{case}: {said}");
+            }
+            let said = said.lock().unwrap().clone();
+            assert_eq!(!said.is_empty(), warned, "{case}: {said:?}");
+            assert!(said.iter().all(|w| w.contains("clock")), "{case}: {said:?}");
+            if offset.abs() > 60 && answered && !said.is_empty() {
+                assert!(said.iter().any(|w| w.contains("proxy")), "{case}: {said:?}");
+            }
+        }
+    }
+
+    /// Bug this prevents: `gea api -i` printing nothing of an answer whose `Date` shows the
+    /// signature did not count, as `raw` failed before the answer was handed back. `raw` hands it
+    /// back, and [`Client::classify_raw`] says what the clock made of it, as `value` does.
+    #[tokio::test]
+    async fn a_raw_answer_is_kept_and_classified_for_the_clock() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        // (status, server's clock ahead by, a clock error, the 401 kept with a hint)
+        for (status, offset, skew, hinted) in
+            [(404, 3600, true, false), (401, 15, false, true), (404, 0, false, false)]
+        {
+            let reply =
+                Canned::json(status, r#"{"message":"no"}"#).with_header("date", date(offset));
+            let t = Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/user", reply));
+            let c = Client::builder("https://git.example.org", signed())
+                .transport(t)
+                .retry(RetryPolicy::none())
+                .build()
+                .unwrap();
+            let req = Request::get("/user");
+            let case = format!("{status} {offset}");
+            let resp = c.raw(req.clone()).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(resp.status, status, "{case}");
+            assert!(resp.body_str_for_test().contains("no"), "{case}");
+            let e = c.classify_raw(&req, &resp).await.expect("a failure");
+            let is_skew = matches!(
+                e.kind(),
+                ErrorKind::SshSigning { failure: crate::error::SignFailure::ClockSkew { .. }, .. }
+            );
+            assert_eq!(is_skew, skew, "{case}: {e:?}");
+            let hint = e.ctx.hint.clone().unwrap_or_default();
+            assert_eq!(hint.contains("clock"), hinted, "{case}: {hint}");
+        }
+    }
+
+    /// Bug this prevents: an answer whose body broke off read as an empty one when its `Date` was
+    /// checked, so a stall or a dropped connection became an unrelated error. The body's own
+    /// failure stands, with the status the answer had.
+    #[tokio::test]
+    async fn a_body_that_breaks_off_is_that_failure() {
+        struct Broken;
+        impl transport::Transport for Broken {
+            fn execute(
+                &self,
+                _: transport::HttpRequest,
+            ) -> futures::future::BoxFuture<'_, Result<Response>> {
+                Box::pin(async {
+                    let mut headers = http::HeaderMap::new();
+                    headers.insert("content-type", "application/json".parse().unwrap());
+                    let body = futures::stream::iter([
+                        Ok(bytes::Bytes::from_static(b"{\"mess")),
+                        Err(Error::new(ErrorKind::Io(std::io::Error::other("reset")))),
+                    ])
+                    .boxed();
+                    Ok(Response::new(http::StatusCode::NOT_FOUND, headers, body))
+                })
+            }
+        }
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(Arc::new(Broken))
+            .build()
+            .unwrap();
+        let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Io(_)), "{:?}", e.kind());
+        assert_eq!(e.ctx.status, Some(404));
+    }
+
+    /// Bug this prevents: a missing release asset or attachment (a web route's 404, which
+    /// Gitea answers in plain text) reported as an unexpected answer rather than as missing.
+    #[tokio::test]
+    async fn a_web_routes_plain_404_is_a_missing_thing() {
+        let t = Arc::new(FakeTransport::new().fallback(Canned::text(404, "Not found.\n")));
+        let c = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t)
+            .build()
+            .unwrap();
+        let e = c.web_bytes("https://git.example.org/o/r/releases/download/v1/a.zip").await;
+        let e = e.err().expect("not there");
+        assert!(e.is_not_found(), "{:?}", e.kind());
+    }
+
+    /// Bug this prevents: the `Date` of something before Gitea (a proxy's 502, a gateway's 429,
+    /// a plain-text 404) read as the server's, so a request that would have been retried, or
+    /// reported as that answer, failed as a clock error. Only an answer that passed through
+    /// Gitea's own login check is read so, and the error keeps its status.
+    #[tokio::test]
+    async fn only_giteas_own_answer_is_read_for_the_clock() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        let off = date(3600);
+        // A 503 is retried, and the retry answered.
+        let t = Arc::new(FakeTransport::new().on_sequence(
+            Method::GET,
+            "/api/v1/user",
+            vec![
+                Canned::json(503, "{}").with_header("date", off.clone()),
+                Canned::json(200, r#"{"login":"x"}"#),
+            ],
+        ));
+        let c = Client::builder("https://git.example.org", signed())
+            .transport(t.clone())
+            .retry(RetryPolicy {
+                max: 2,
+                base: Duration::from_millis(1),
+                jitter: 0.0,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .unwrap();
+        c.value(Request::get("/user")).await.expect("retried");
+        assert_eq!(t.calls().len(), 2);
+        // A proxy's own 404: its status, not the clock.
+        let t = Arc::new(
+            FakeTransport::new().on(
+                Method::GET,
+                "/api/v1/user",
+                Canned::new(404)
+                    .with_header("content-type", "text/plain")
+                    .with_header("date", off.clone()),
+            ),
+        );
+        let c = Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
+        let e = c.value(Request::get("/user")).await.unwrap_err();
+        assert!(!e.to_string().contains("clock"), "{e}");
+        // Gitea's own refusal: the clock, and the status it came with.
+        let t = Arc::new(
+            FakeTransport::new().on(
+                Method::GET,
+                "/api/v1/repos/o/r",
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                )
+                .with_header("date", off),
+            ),
+        );
+        let c = Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
+        let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
+        assert!(e.to_string().contains("clock"), "{e}");
+        assert_eq!(e.ctx.status, Some(404));
     }
 
     /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired
@@ -2931,7 +3466,10 @@ mod tests {
                 .on(
                     Method::GET,
                     "/api/v1/repos/o/r/pulls/4212",
-                    Canned::json(404, r#"{"message":"not found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 .on(Method::GET, "/api/v1/repos/o/r", Canned::json(200, r#"{"id":1}"#)),
         );
@@ -2953,7 +3491,10 @@ mod tests {
                 .on(
                     Method::GET,
                     "/api/v1/users/alice/heatmap",
-                    Canned::json(404, r#"{"message":"not found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 .on(Method::GET, "/api/v1/users/alice", Canned::json(200, r#"{"id":1}"#)),
         );
@@ -2966,9 +3507,19 @@ mod tests {
                 .on(
                     Method::GET,
                     "/api/v1/users/alice/heatmap",
-                    Canned::json(404, r#"{"message":"not found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
-                .on(Method::GET, "/api/v1/users/alice", Canned::json(404, r#"{"message":"x"}"#)),
+                .on(
+                    Method::GET,
+                    "/api/v1/users/alice",
+                    Canned::json(
+                        404,
+                        r#"{"message":"x","url":"https://git.example.org/api/swagger"}"#,
+                    ),
+                ),
         );
         let c = client_from(t.clone());
         let e = c.value(Request::get("/users/alice/heatmap")).await.unwrap_err();
@@ -2984,7 +3535,10 @@ mod tests {
         let t = Arc::new(FakeTransport::new().on(
             Method::DELETE,
             "/api/v1/orgs/acme/members/bob",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let c = client_from(t.clone());
         let _ = c.value(Request::delete("/orgs/acme/members/bob")).await.unwrap_err();
@@ -2996,7 +3550,10 @@ mod tests {
         let t = Arc::new(FakeTransport::new().on(
             Method::GET,
             "/api/v1/repos/o/r/pulls/4212",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let c = Client::builder("https://git.example.org", Auth::token("t"))
             .transport(t.clone())
@@ -3080,7 +3637,7 @@ mod tests {
     /// Bug this prevents: an instance saved as `http://` that redirects to `https://` costing a
     /// request its credential without a word. The token went over plain http before the
     /// redirect, and the redirected request went without it when the upgrade left the instance:
-    /// a port change (80 to 443) or a path outside its base. The warning says which, once per
+    /// a port change (`:3000` to the default) or a path outside its base. The warning says which, once per
     /// client, with the fix, and never for an anonymous request.
     #[tokio::test]
     async fn an_authenticated_request_upgraded_to_https_warns_once() {
@@ -3114,7 +3671,8 @@ mod tests {
             "{}",
             seen[0]
         );
-        assert!(seen[0].contains("went without it"), "{}", seen[0]);
+        // Both default ports: the instance moved to https, and the credential went along.
+        assert!(!seen[0].contains("went without it"), "{}", seen[0]);
         assert!(
             seen[0].lines().any(|l| l.trim() == "gea auth login --host https://git.example.org"),
             "{}",
@@ -3841,7 +4399,10 @@ mod tests {
     async fn a_runaway_listing_names_its_collection_with_its_query() {
         let t = FakeTransport::new()
             .on(Method::GET, "/api/v1/repos/o/r/issues", Canned::json(200, "[1,2,3]"))
-            .fallback(Canned::json(404, r#"{"message":"no"}"#));
+            .fallback(Canned::json(
+                404,
+                r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+            ));
         let req = Request::get("/repos/o/r/issues").query("state", "closed").query("token", "s3");
         use futures::TryStreamExt;
         let err = client(t).items::<u32>(req).try_collect::<Vec<_>>().await.unwrap_err();

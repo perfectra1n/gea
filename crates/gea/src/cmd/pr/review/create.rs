@@ -1576,7 +1576,14 @@ mod tests {
     #[test]
     fn with_no_pull_ref_no_commit_is_sent() {
         let me = Canned::json(200, r#"{"login":"me"}"#);
-        let fake = fake_ref("[]", me, Canned::json(404, r#"{"message":"not found"}"#));
+        let fake = fake_ref(
+            "[]",
+            me,
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
+        );
         testing::run_argv(
             &["pr", "review", "42", "-R", "o/r", "-a"],
             fake.clone(),
@@ -2032,7 +2039,10 @@ mod tests {
         let f = testing::on_fn(f, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", move |_| {
             let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             match if first { &before } else { &after } {
-                sha if sha.is_empty() => Canned::json(404, r#"{"message":"not found"}"#),
+                sha if sha.is_empty() => Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
                 sha => pull_ref(sha),
             }
         });
@@ -2111,7 +2121,10 @@ mod tests {
             f,
             "GET",
             "/api/v1/repos/o/r/git/refs/pull/42/head",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let moved =
             format!(r#"{{"number":42,"head":{{"ref":"feature","sha":"{}"}}}}"#, "b".repeat(40));

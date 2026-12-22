@@ -33,6 +33,7 @@ use crate::args::{
 use crate::args::{SortOrder, StateFilter};
 use crate::cmd::support;
 use crate::cmd::support::render::Blank;
+use crate::cmd::support::resolve;
 use crate::cmd::support::usage;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -362,6 +363,7 @@ fn same_owner(owner: &str, slug: &RepoSlug) -> Result<()> {
 /// The instance route's query (`GET /repos/issues/search`).
 fn instance_query(
     args: &IssuesArgs,
+    filters: &Filters,
     review: Review,
     kind: Kind,
     owner: Option<String>,
@@ -371,8 +373,8 @@ fn instance_query(
         q: terms(&args.query),
         state: Some(args.state.as_query().to_owned()),
         // The API takes one comma-separated list, not a repeated parameter.
-        labels: (!args.labels.is_empty()).then(|| args.labels.join(",")),
-        milestones: (!args.milestones.is_empty()).then(|| args.milestones.join(",")),
+        labels: filters.labels(),
+        milestones: filters.milestones(),
         owner,
         team: args.team.clone(),
         assigned: args.assigned.then_some(true),
@@ -396,6 +398,7 @@ fn instance_query(
 /// `created` or `mentioned` switches, so they become `*_by` the authenticated user, `me`.
 fn repo_query(
     args: &IssuesArgs,
+    filters: &Filters,
     kind: Kind,
     me: Option<&str>,
     author: Option<String>,
@@ -404,8 +407,8 @@ fn repo_query(
     query::IssueListIssuesQuery {
         q: terms(&args.query),
         state: Some(args.state.as_query().to_owned()),
-        labels: (!args.labels.is_empty()).then(|| args.labels.join(",")),
-        milestones: (!args.milestones.is_empty()).then(|| args.milestones.join(",")),
+        labels: filters.labels(),
+        milestones: filters.milestones(),
         assigned_by: mine(args.assigned),
         created_by: author.or_else(|| mine(args.created)),
         mentioned_by: mine(args.mentioned),
@@ -414,6 +417,114 @@ fn repo_query(
         r#type: Some(kind.as_query().to_owned()),
         limit: Some(support::PAGE_SIZE),
         ..Default::default()
+    }
+}
+
+/// The `-l` and `-m` names of an issue search, split and trimmed
+/// ([`resolve::filter_names`]).
+struct Filters {
+    labels: Vec<String>,
+    milestones: Vec<String>,
+}
+
+impl Filters {
+    fn labels(&self) -> Option<String> {
+        (!self.labels.is_empty()).then(|| self.labels.join(","))
+    }
+
+    fn milestones(&self) -> Option<String> {
+        (!self.milestones.is_empty()).then(|| self.milestones.join(","))
+    }
+
+    /// Spell each name as the instance does, or refuse it, before an instance-wide search.
+    ///
+    /// Gitea drops a label or milestone name no repository on the instance has
+    /// (`SearchIssues`, routers/api/v1/repo/issue.go), and with none left it lists every issue
+    /// as if each matched. It looks names up exactly on PostgreSQL and SQLite, ignoring case on
+    /// MySQL (`GetLabelIDsByNames`, `GetMilestoneIDsByNames`: `IN`). So each name is searched for
+    /// alone, and the results say how to send it: as typed when one carries it so; as the one
+    /// spelling in another case they carry; and otherwise refused. The search then goes out
+    /// with these spellings, which Gitea knows, so it filters.
+    async fn check(&mut self, api: &Api) -> Result<()> {
+        for name in &mut self.labels {
+            let q = query::IssueSearchIssuesQuery { labels: Some(name.clone()), ..unfiltered() };
+            let names = |i: &Issue| i.labels.iter().map(|l| l.name.clone()).collect();
+            *name = spelled(api, &q, "label", name, names).await?;
+        }
+        for name in &mut self.milestones {
+            let q =
+                query::IssueSearchIssuesQuery { milestones: Some(name.clone()), ..unfiltered() };
+            let names = |i: &Issue| i.milestone.iter().map(|m| m.title.clone()).collect();
+            *name = spelled(api, &q, "milestone", name, names).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether `issue` carries one of the names, as a filtered search's result must: one that
+    /// does not is a result of a search index that is out of date, and is left out before the
+    /// window is counted.
+    fn carries(&self, issue: &Issue) -> bool {
+        let label = |n: &String| issue.labels.iter().any(|l| l.name == *n);
+        let milestone = |n: &String| issue.milestone.as_ref().is_some_and(|m| m.title == *n);
+        (self.labels.is_empty() || self.labels.iter().any(label))
+            && (self.milestones.is_empty() || self.milestones.iter().any(milestone))
+    }
+}
+
+/// How many results a search for one name alone looks at.
+const PROBE: usize = 50;
+
+/// A search of every issue and pull request, open or closed, for a page of results.
+fn unfiltered() -> query::IssueSearchIssuesQuery {
+    query::IssueSearchIssuesQuery {
+        state: Some(StateFilter::All.as_query().to_owned()),
+        limit: Some(PROBE as i32),
+        ..Default::default()
+    }
+}
+
+/// The spelling of the `noun` `name` to send, from `q`, a search for it alone, whose results
+/// carry the `names` of that kind.
+///
+/// - Nothing found, or a result carries `name` as typed: `name`.
+/// - Results carry it only in another case, one spelling: that spelling, said aside.
+/// - Several spellings: refused, naming them.
+/// - None carries it in any case: Gitea did not take it (a filtered search finds only what
+///   carries it), so it would have listed issues without it; refused.
+async fn spelled(
+    api: &Api,
+    q: &query::IssueSearchIssuesQuery,
+    noun: &str,
+    name: &str,
+    names: impl Fn(&Issue) -> Vec<String>,
+) -> Result<String> {
+    let page = gitea_core::http::Paging::limit(PROBE);
+    let (found, _) = api.issue().search_issues_page(q, page).await?;
+    let carried: std::collections::BTreeSet<String> = found.iter().flat_map(names).collect();
+    if found.is_empty() || carried.contains(name) {
+        return Ok(name.to_owned());
+    }
+    let variants: Vec<&String> = carried.iter().filter(|c| same_name_ci(c, name)).collect();
+    match variants.as_slice() {
+        [one] => {
+            // raw on purpose: quoted names, and `aside` makes its line inert
+            support::aside(&format!("using {noun} {one:?} for {name:?}"));
+            Ok((*one).clone())
+        }
+        // raw on purpose: the name the user typed, quoted
+        [] => Err(usage(format!(
+            "Gitea did not recognise {noun} {name:?}; a spelling in another case may exist, \
+             which the first {PROBE} results did not carry. Gitea ignores a name it does not \
+             know, and would have listed issues without it"
+        ))),
+        several => {
+            let listed: Vec<String> = several.iter().map(|v| format!("{v:?}")).collect();
+            // raw on purpose: quoted names; an error is made inert where it is printed
+            Err(usage(format!(
+                "there is no {noun} {name:?}; did you mean {}?",
+                listed.join(" or ")
+            )))
+        }
     }
 }
 
@@ -447,19 +558,31 @@ async fn issues(
     if let (Where::Repo(slug), Some(UserArg::Me), Some(owner)) = (place, &args.owner, &owner) {
         same_owner(owner, slug)?;
     }
+    let mut filters = Filters {
+        labels: resolve::filter_names("-l/--label", &args.labels)?,
+        milestones: resolve::filter_names("-m/--milestone", &args.milestones)?,
+    };
     let found: Vec<Issue> = match place {
         Where::Instance => {
-            if args.labels.len() > 1 {
+            if filters.labels.len() > 1 {
                 support::note(
                     emit.console(),
                     "instance-wide search matches any of these labels; pass -R to require all",
                 );
             }
-            let q = instance_query(args, review, kind, owner, author);
-            window.drain(api.issue().search_issues(&q)).await?
+            filters.check(api).await?;
+            let q = instance_query(args, &filters, review, kind, owner, author);
+            let found = api.issue().search_issues(&q);
+            let passes = futures::TryStreamExt::try_filter(found, |i| {
+                std::future::ready(filters.carries(i))
+            });
+            window.drain(passes).await?
         }
         Where::Repo(slug) => {
-            let q = repo_query(args, kind, me.as_deref(), author);
+            filters.labels = resolve::listed_label_names(api, slug, &filters.labels).await?;
+            filters.milestones =
+                resolve::listed_milestone_names(api, slug, &filters.milestones).await?;
+            let q = repo_query(args, &filters, kind, me.as_deref(), author);
             window.drain(api.issue().list_issues(&slug.owner, &slug.name, &q)).await?
         }
     };
@@ -943,7 +1066,11 @@ mod tests {
 
     #[test]
     fn a_typed_repo_switches_to_the_repository_route() {
-        let (result, fake) = search(&["search", "prs", "heavy", "-R", "o/r", "-l", "a", "-l", "b"]);
+        let fake = Arc::into_inner(issue_server()).expect("not shared yet");
+        let labels = r#"[{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]"#;
+        let fake = Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/labels", t::one_page(labels)));
+        let argv = ["search", "prs", "heavy", "-R", "o/r", "-l", "a", "-l", "b"];
+        let (result, _) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
         result.unwrap();
         assert!(t::calls(&fake, "GET", "/api/v1/repos/issues/search").is_empty());
         let q = sent(&fake, "/api/v1/repos/o/r/issues");
@@ -1117,6 +1244,346 @@ mod tests {
             report.push_str(&format!("== {label}\n{}", out));
         }
         insta::assert_snapshot!(report);
+    }
+    // ------------------------------------------------ label and milestone names Gitea ignores
+
+    /// Issues #4 (label `a`, milestone `v1`), #5 (`b`) and #6 (`a`, `b`). The repository has the
+    /// labels `a`, `b` and `rare` (on no issue) and the milestones `v1` (7) and `V2` (8); its
+    /// organization the label `org-only`.
+    type Held = (i64, &'static [&'static str], Option<(i64, &'static str)>);
+    const HELD: &[Held] =
+        &[(4, &["a"], Some((7, "v1"))), (5, &["b"], None), (6, &["a", "b"], None)];
+    /// `b` twice: Gitea lets two labels of a repository share a name.
+    const REPO_LABELS: &[&str] = &["a", "b", "rare", "b"];
+    /// `v1` twice: Gitea lets two milestones share a title.
+    const REPO_MILESTONES: &[(i64, &str)] = &[(7, "v1"), (8, "V2"), (9, "v1")];
+
+    fn issue_json(
+        number: i64,
+        labels: &[&str],
+        milestone: Option<(i64, &str)>,
+    ) -> serde_json::Value {
+        let labels: Vec<_> =
+            labels.iter().map(|l| serde_json::json!({"id": 1, "name": l})).collect();
+        serde_json::json!({
+            "id": number, "number": number, "title": "t", "state": "open", "labels": labels,
+            "milestone": milestone.map(|(id, title)| serde_json::json!({"id": id, "title": title})),
+            "repository": {"id": 9, "full_name": "o/r"},
+        })
+    }
+
+    /// The names of the comma-separated `key` of `c`'s query.
+    fn names_in(c: &gitea_core::http::transport::RecordedCall, key: &str) -> Vec<String> {
+        let q: Vec<(String, String)> = c
+            .query
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .map(|(k, v)| (k.to_owned(), decode(v)))
+            .collect();
+        param(&q, key).map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default()
+    }
+
+    /// A Gitea that drops a name it does not know, as `SearchIssues` and `ListIssues` do:
+    /// instance-wide any label of the instance and any of the names, in a repository its own
+    /// labels only and all of them.
+    fn gitea_filtering() -> Arc<FakeTransport> {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let answer = |c: &gitea_core::http::transport::RecordedCall, instance: bool| {
+            let known: &[&str] =
+                if instance { &["a", "b", "rare", "org-only"] } else { REPO_LABELS };
+            let labels: Vec<String> =
+                names_in(c, "labels").into_iter().filter(|l| known.contains(&l.as_str())).collect();
+            // In a repository Gitea takes every label of a name (`GetLabelIDsInRepoByNames`) and
+            // lists the issues that carry all of them (`applyLabelsCondition`). An issue here
+            // carries the first label of each name it holds.
+            let label_id = |name: &str| REPO_LABELS.iter().position(|l| *l == name);
+            let required: Vec<usize> = (0..REPO_LABELS.len())
+                .filter(|i| labels.iter().any(|l| REPO_LABELS[*i] == l.as_str()))
+                .collect();
+            let milestones: Vec<String> = names_in(c, "milestones")
+                .into_iter()
+                .filter(|m| ["v1", "V2", "7", "8", "9"].contains(&m.as_str()))
+                .collect();
+            // In a repository a title is one milestone of it (`GetMilestoneByRepoIDANDName`):
+            // here the last; and a name that is no title an id.
+            let in_repo: Vec<i64> = milestones
+                .iter()
+                .filter_map(|n| match REPO_MILESTONES.iter().rev().find(|(_, t)| t == n) {
+                    Some((id, _)) => Some(*id),
+                    None => n.parse().ok(),
+                })
+                .collect();
+            let page: Vec<_> = HELD
+                .iter()
+                .filter(|(_, held, _)| {
+                    labels.is_empty()
+                        || match instance {
+                            true => labels.iter().any(|l| held.contains(&l.as_str())),
+                            false => required
+                                .iter()
+                                .all(|i| held.iter().any(|h| label_id(h) == Some(*i))),
+                        }
+                })
+                .filter(|(_, _, m)| {
+                    milestones.is_empty()
+                        || m.is_some_and(|(id, title)| match instance {
+                            true => milestones.iter().any(|n| *n == title || *n == id.to_string()),
+                            false => in_repo.contains(&id),
+                        })
+                })
+                .map(|(n, l, m)| issue_json(*n, l, *m))
+                .collect();
+            t::paged(c, &serde_json::Value::from(page).to_string())
+        };
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", move |c| answer(c, true));
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/o/r/issues", move |c| answer(c, false));
+        let labels: Vec<_> = REPO_LABELS
+            .iter()
+            .enumerate()
+            .map(|(i, l)| serde_json::json!({"id": i + 1, "name": l}))
+            .collect();
+        let labels = serde_json::Value::from(labels).to_string();
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/labels", t::one_page(&labels));
+        let org = r#"[{"id": 20, "name": "org-only"}]"#;
+        let fake = t::on(fake, "GET", "/api/v1/orgs/o/labels", t::one_page(org));
+        // `v1` twice: Gitea lets two milestones share a title.
+        let milestones =
+            r#"[{"id": 7, "title": "v1"}, {"id": 8, "title": "V2"}, {"id": 9, "title": "v1"}]"#;
+        Arc::new(t::on(fake, "GET", "/api/v1/repos/o/r/milestones", t::one_page(milestones)))
+    }
+
+    /// The issue numbers `gea <argv>` lists, by `--json number`.
+    fn listed(argv: &[&str]) -> (Result<Vec<i64>>, Arc<FakeTransport>) {
+        let fake = gitea_filtering();
+        let argv = [argv, &["--json", "number"]].concat();
+        let (result, out) = t::run_captured(&argv, Arc::clone(&fake), t::checkout);
+        let numbers = result.map(|()| {
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("a JSON array");
+            rows.iter().map(|r| r["number"].as_i64().unwrap()).collect()
+        });
+        (numbers, fake)
+    }
+
+    /// Bug this prevents: a label or milestone name Gitea does not know dropped from the search,
+    /// which then listed every issue, exit 0, as if each carried it.
+    #[test]
+    fn a_name_gitea_would_ignore_is_refused() {
+        for argv in [
+            &["search", "issues", "-l", "typo"][..],
+            &["search", "issues", "-l", "a,typo"],
+            &["search", "issues", "-m", "v9"],
+            &["search", "issues", "-R", "o/r", "-l", "typo"],
+            &["search", "issues", "-R", "o/r", "-l", "a", "-l", "typo"],
+            &["search", "issues", "-R", "o/r", "-m", "v9"],
+            &["issue", "list", "-R", "o/r", "-l", "typo"],
+            &["issue", "list", "-R", "o/r", "-m", "v9"],
+        ] {
+            let (result, _) = listed(argv);
+            let e = result.expect_err(&argv.join(" "));
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            let named = ["typo", "v9"].iter().any(|n| e.to_string().contains(&format!("\"{n}\"")));
+            assert!(named, "{argv:?}: {e}");
+            // Instance-wide, a search that was not filtered cannot tell a name no repository
+            // has from one Gitea did not take: it says what it knows.
+            if argv[2] != "-R" && argv[0] == "search" {
+                let said = e.to_string();
+                assert!(said.contains("Gitea did not recognise"), "{argv:?}: {e}");
+                // Bug this prevents: a search that was not filtered taken as proof there is no
+                // such name, where only a spelling in another case may be there.
+                assert!(said.contains("a spelling in another case may exist"), "{argv:?}: {e}");
+            }
+        }
+        // Instance-wide Gitea matches a name exactly on PostgreSQL and SQLite: another case is
+        // another name, dropped, and every issue listed. The one spelling the results carry is
+        // sent instead, so Gitea filters, and gea never reads the whole instance.
+        for (argv, key, want, sent) in [
+            (&["search", "issues", "-l", "A"][..], "labels", &[4, 6][..], "a"),
+            (&["search", "issues", "-m", "V1"], "milestones", &[4], "v1"),
+        ] {
+            let mut out = None;
+            let said = t::asides(|| out = Some(listed(argv)));
+            let (result, fake) = out.unwrap();
+            assert_eq!(result.unwrap_or_else(|e| panic!("{argv:?}: {e}")), want, "{argv:?}");
+            let calls =
+                fake.calls_to(&gitea_core::http::Method::GET, "/api/v1/repos/issues/search");
+            let (probe, last) = (calls.first().unwrap(), calls.last().unwrap());
+            assert_eq!(probe.query_param("limit"), Some("50"), "{argv:?}");
+            assert_eq!(names_in(last, key), [sent], "{argv:?}");
+            let noun = &key[..key.len() - 1];
+            let typed = argv[3];
+            assert!(
+                said.iter()
+                    .any(|l| l.contains(&format!("using {noun} \"{sent}\" for \"{typed}\""))),
+                "{said:?}"
+            );
+        }
+        // Bug this prevents: a name two labels of a repository share sent, which Gitea reads as
+        // both, listing only the issues that carry both: none here.
+        for argv in [
+            &["issue", "list", "-R", "o/r", "-l", "b"][..],
+            &["issue", "list", "-R", "o/r", "-l", "B"],
+            &["search", "issues", "-R", "o/r", "-l", "a,b"],
+        ] {
+            let (result, _) = listed(argv);
+            let e = result.expect_err(&argv.join(" "));
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            let said = e.to_string();
+            assert!(said.contains("2") && said.contains("4") && said.contains("\"b\""), "{said}");
+        }
+        // An organization's label: Gitea filters a repository's issues by its own alone.
+        let (result, _) = listed(&["issue", "list", "-R", "o/r", "-l", "org-only"]);
+        let e = result.expect_err("an organization's label");
+        assert!(e.to_string().contains("organization o"), "{e}");
+    }
+
+    /// Bug this prevents: an organization's labels that the token may not read (a 403, or a
+    /// scope it lacks) reported as that refusal, where the answer is that the repository has no
+    /// such label.
+    #[test]
+    fn unreadable_organization_labels_leave_the_label_missing() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/labels",
+            t::one_page(r#"[{"id": 1, "name": "a"}]"#),
+        );
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/orgs/o/labels",
+            Canned::json(
+                403,
+                r#"{"message":"token does not have at least one of required scope(s): [read:organization]"}"#,
+            ),
+        );
+        let argv = ["issue", "list", "-R", "o/r", "-l", "typo"];
+        let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        let e = result.expect_err("no such label");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("typo"), "{e}");
+    }
+
+    /// Bug this prevents: a label that exists refused on MySQL, whose collation ignores case:
+    /// Gitea filtered by `bug` for `-l Bug`, and the first result, carrying `bug`, was taken for
+    /// one the filter let through unasked.
+    #[test]
+    fn a_name_matched_ignoring_case_is_a_filter_applied() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", |c| {
+            // MySQL: `IN` ignores case, so `Bug` finds the label `bug`.
+            let asked = names_in(c, "labels");
+            let page: Vec<_> = HELD
+                .iter()
+                .filter(|(_, held, _)| {
+                    asked.iter().all(|a| held.iter().any(|l| l.eq_ignore_ascii_case(a)))
+                })
+                .map(|(n, l, m)| issue_json(*n, l, *m))
+                .collect();
+            t::paged(c, &serde_json::Value::from(page).to_string())
+        });
+        let argv = ["search", "issues", "-l", "A", "--json", "number"];
+        let (result, out) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        result.expect("the label is there, in another case");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        let numbers: Vec<i64> = rows.iter().map(|r| r["number"].as_i64().unwrap()).collect();
+        assert_eq!(numbers, [4, 6]);
+    }
+
+    /// Bug this prevents: a name several labels carry in other cases (`Bug`, `BUG`) taken for
+    /// any of them, where only the user can say which they meant.
+    #[test]
+    fn a_name_several_spellings_answer_is_refused_with_them() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        // PostgreSQL: `bug` is no label, so the search is not filtered.
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", |c| {
+            let page =
+                serde_json::json!([issue_json(4, &["Bug"], None), issue_json(5, &["BUG"], None)]);
+            t::paged(c, &page.to_string())
+        });
+        let argv = ["search", "issues", "-l", "bug", "--json", "number"];
+        let (result, _) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        let e = result.expect_err("two spellings");
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = e.to_string();
+        assert!(said.contains("did you mean"), "{said}");
+        assert!(said.contains("\"BUG\"") && said.contains("\"Bug\""), "{said}");
+    }
+
+    /// Bug this prevents: `-L 2` cut before the results of an out-of-date search index were
+    /// left out, so fewer were listed than there are. The window is filled from what passes.
+    #[test]
+    fn the_limit_counts_what_passes_the_filter() {
+        let fake = t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        );
+        let fake = t::on_fn(fake, "GET", "/api/v1/repos/issues/search", |c| {
+            // Without words the database answers, which is never out of date.
+            if c.query_param("q").is_none() {
+                return Canned::json(
+                    200,
+                    serde_json::json!([issue_json(4, &["a"], None)]).to_string(),
+                );
+            }
+            let page: Vec<_> = match c.query_param("page").unwrap_or("1") {
+                // #5 is a stale result of the index: it no longer carries `a`.
+                "1" => vec![issue_json(4, &["a"], None), issue_json(5, &["b"], None)],
+                "2" => vec![issue_json(6, &["a"], None)],
+                _ => Vec::new(),
+            };
+            Canned::json(200, serde_json::Value::from(page).to_string())
+        });
+        let argv = ["search", "issues", "heavy", "-l", "a", "-L", "2", "--json", "number"];
+        let (result, out) = t::run_captured(&argv, Arc::new(fake), t::checkout);
+        result.unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        let numbers: Vec<i64> = rows.iter().map(|r| r["number"].as_i64().unwrap()).collect();
+        assert_eq!(numbers, [4, 6]);
+    }
+
+    /// The names that are there filter as Gitea does, spelled as the repository spells them.
+    #[test]
+    fn a_name_gitea_knows_filters() {
+        for (argv, want) in [
+            (&["search", "issues", "-l", "a"][..], &[4, 6][..]),
+            (&["search", "issues", "-l", " b , a"], &[4, 5, 6]),
+            (&["search", "issues", "-l", "rare"], &[]),
+            (&["search", "issues", "-m", "v1"], &[4]),
+            (&["search", "issues", "-R", "o/r", "-l", "A"], &[4, 6]),
+            (&["search", "issues", "-R", "o/r", "-m", "V1"], &[4]),
+            (&["issue", "list", "-R", "o/r", "-l", "A"], &[4, 6]),
+            (&["issue", "list", "-R", "o/r", "-m", "7"], &[4]),
+            (&["issue", "list", "-R", "o/r", "-l", "rare"], &[]),
+            // Bug this prevents: a title two milestones share sent as it is, which Gitea reads
+            // as one of them; their ids are sent.
+            (&["issue", "list", "-R", "o/r", "-m", "v1"], &[4]),
+        ] {
+            let (result, _) = listed(argv);
+            assert_eq!(result.unwrap_or_else(|e| panic!("{argv:?}: {e}")), want, "{argv:?}");
+        }
     }
 }
 

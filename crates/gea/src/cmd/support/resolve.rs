@@ -581,6 +581,181 @@ pub async fn milestone_id(
     }
 }
 
+// ------------------------------------------------------------- filters of an issue list
+
+/// The names a `-l` or `-m` filter holds, as Gitea reads them: the routes take one
+/// comma-separated value, so `-l a,b` is two names, as `-l a -l b` is. A space around a name is
+/// not part of it (`-l "a, b"`): Gitea splits the value on commas and would look for ` b`.
+///
+/// A list without any name (`-l ""`, from a variable that was not set) is refused: it would
+/// filter nothing.
+pub fn filter_names(flag: &str, list: &[String]) -> Result<Vec<String>> {
+    let names: Vec<String> = list
+        .iter()
+        .flat_map(|l| l.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match names.is_empty() && !list.is_empty() {
+        true => Err(usage(format!("{flag} was given no name"))),
+        false => Ok(names),
+    }
+}
+
+/// The labels `names` of a list of `slug`'s issues (`GET /repos/{owner}/{repo}/issues`), as
+/// the repository spells them.
+///
+/// Gitea looks the names up among the repository's own labels and drops any it does not find
+/// (`ListIssues`, routers/api/v1/repo/issue.go), so a typo, or an organization's label, would
+/// list every issue as if it carried the label. So each is looked up first, ignoring case, and
+/// one the repository does not have is refused. A name several labels share is refused too:
+/// Gitea takes every label of it and lists the issues that carry all of them
+/// (`applyLabelsCondition`, models/issues/issue_search.go), and the route takes names only.
+pub async fn listed_label_names(
+    api: &Api,
+    slug: &RepoSlug,
+    names: &[String],
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope = LabelScope::Repo(slug.clone());
+    let repo = labels(api, &scope).await?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let spelled = one_spelling(repo.iter().map(label_name), name).or_else(|| {
+            pick(&repo, name, label_name, Matching::IgnoreCase).ok().map(|l| l.name.clone())
+        });
+        if let Some(spelled) = spelled {
+            let shared: Vec<String> =
+                repo.iter().filter(|l| l.name == spelled).map(|l| l.id.to_string()).collect();
+            if let [_, _, ..] = shared.as_slice() {
+                // raw on purpose: the name the user typed, quoted
+                return Err(usage(format!(
+                    "{spelled:?} is the name of {} labels of {slug} (ids {}), and Gitea lists \
+                     only the issues that carry every label of a name, which it takes by name \
+                     alone: rename all but one of them to filter by it",
+                    shared.len(),
+                    shared.join(", ")
+                )));
+            }
+            out.push(spelled);
+            continue;
+        }
+        let Err(miss) = pick(&repo, name, label_name, Matching::IgnoreCase) else {
+            continue;
+        };
+        if matches!(miss, Miss::None { .. }) {
+            let org = match labels(api, &LabelScope::Org(slug.owner.clone())).await {
+                Ok(org) => org,
+                // A user's repository: there is no organization. Or labels this login may not
+                // read: either way, all that can be said is that the repository has none.
+                Err(e)
+                    if e.is_not_found()
+                        || matches!(
+                            e.kind(),
+                            ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+                        ) =>
+                {
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            };
+            if pick(&org, name, label_name, Matching::IgnoreCase).is_ok() {
+                // raw on purpose: the name the user typed, quoted
+                return Err(usage(format!(
+                    "{name:?} is a label of the organization {}, and Gitea filters a list of \
+                     {slug}'s issues by the repository's own labels only: it would ignore it and \
+                     list every issue. Search the organization instead: `gea search issues \
+                     --owner {} -l {}`",
+                    slug.owner,
+                    shell_word(&slug.owner),
+                    shell_word(name),
+                )));
+            }
+        }
+        return Err(miss.into_error(LABEL, name, &scope, &scope.collection(), |l| l.id.to_string()));
+    }
+    Ok(out)
+}
+
+/// The milestones `names` of a list of `slug`'s issues, as Gitea finds them: the title as the
+/// repository spells it, or the id of one whose title it is not.
+///
+/// Gitea looks a name up as a title, then as an id, and drops one it does not find, so a typo
+/// would list every issue as if it were in the milestone. So each is looked up first, a title
+/// ignoring case, and one the repository does not have is refused. A title several milestones
+/// have is sent as their ids, since Gitea takes a title as one milestone of it
+/// (`GetMilestoneByRepoIDANDName`); only titles that differ from it in case alone are
+/// ambiguous.
+pub async fn listed_milestone_names(
+    api: &Api,
+    slug: &RepoSlug,
+    names: &[String],
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = milestones(api, slug).await?;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let spelled = one_spelling(all.iter().map(milestone_title), name).or_else(|| {
+            pick(&all, name, milestone_title, Matching::IgnoreCase).ok().map(|m| m.title.clone())
+        });
+        if let Some(spelled) = spelled {
+            out.extend(titled(&all, &spelled, slug)?);
+            continue;
+        }
+        match pick(&all, name, milestone_title, Matching::IgnoreCase) {
+            Ok(m) => out.push(m.title.clone()),
+            Err(Miss::None { .. })
+                if let Ok(id) = name.parse::<i64>()
+                    && all.iter().any(|m| m.id.get() == id) =>
+            {
+                out.push(id.to_string());
+            }
+            Err(miss) => {
+                return Err(miss.into_error(MILESTONE, name, slug, &milestones_route(slug), |m| {
+                    m.id.to_string()
+                }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What to send for the milestones of `all` titled `title`: the title, when one has it; their
+/// ids, when several do, which Gitea reads as ids unless a milestone is titled so.
+fn titled(all: &[Milestone], title: &str, slug: &RepoSlug) -> Result<Vec<String>> {
+    let ids: Vec<String> =
+        all.iter().filter(|m| m.title == title).map(|m| m.id.to_string()).collect();
+    if ids.len() < 2 {
+        return Ok(vec![title.to_owned()]);
+    }
+    if let Some(clash) = all.iter().find(|m| ids.contains(&m.title)) {
+        // raw on purpose: names the repository holds, quoted
+        return Err(usage(format!(
+            "{title:?} is the title of milestones {} of {slug}, which Gitea takes one of by \
+             title, and the id {:?} is another milestone's title: rename one of them",
+            ids.join(", "),
+            clash.title
+        )));
+    }
+    Ok(ids)
+}
+
+/// The name of `names` that `typed` is: itself when one is spelled so, or the one spelling the
+/// names that match it ignoring case have. `None` when none matches, or several spellings do.
+fn one_spelling<'a>(names: impl Iterator<Item = &'a str>, typed: &str) -> Option<String> {
+    let matching: Vec<&str> = names.filter(|n| same_name_ci(n, typed)).collect();
+    if matching.contains(&typed) {
+        return Some(typed.to_owned());
+    }
+    let first = *matching.first()?;
+    matching.iter().all(|n| *n == first).then(|| first.to_owned())
+}
+
 /// The API route of `slug`'s milestones.
 fn milestones_route(slug: &RepoSlug) -> String {
     format!("repos/{slug}/milestones")
@@ -1300,7 +1475,10 @@ mod tests {
         let slug = RepoSlug::new("o", "r");
         let names = ["nope".to_owned()];
 
-        let api = with_org(Canned::json(404, r#"{"message":"GetOrgByName"}"#));
+        let api = with_org(Canned::json(
+            404,
+            r#"{"message":"GetOrgByName","url":"https://git.example.org/api/swagger"}"#,
+        ));
         let e = label_ids(&api, &slug, &names).await.unwrap_err();
         assert!(e.to_string().contains(r#"no label named "nope""#), "{e}");
 
@@ -1759,7 +1937,10 @@ mod tests {
             ),
             "GET",
             "/api/v1/repos/o/r/branches/nope",
-            Canned::json(404, r#"{"message":"branch does not exist"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"branch does not exist","url":"https://git.example.org/api/swagger"}"#,
+            ),
         ));
         let api = testing::api(fake);
         let slug = RepoSlug::new("o", "r");
@@ -1767,5 +1948,23 @@ mod tests {
         let err = branch_tip(&api, &slug, "nope").await.unwrap_err();
         assert_eq!(err.exit_code(), 5);
         assert!(err.answered_not_found() && err.to_string().contains("branch nope"), "{err}");
+    }
+
+    /// A title several milestones share is sent as their ids, unless an id is another
+    /// milestone's title, which Gitea would take instead.
+    #[test]
+    fn a_shared_title_is_sent_as_its_milestones_ids() {
+        let of = |v: serde_json::Value| -> Vec<Milestone> { serde_json::from_value(v).unwrap() };
+        let slug = RepoSlug::new("o", "r");
+        let all = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 8, "title": "v2"}, {"id": 9, "title": "v1"},
+        ]));
+        assert_eq!(titled(&all, "v1", &slug).unwrap(), ["7", "9"]);
+        assert_eq!(titled(&all, "v2", &slug).unwrap(), ["v2"]);
+        let all = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 9, "title": "v1"}, {"id": 10, "title": "9"},
+        ]));
+        let e = titled(&all, "v1", &slug).expect_err("an id is a title");
+        assert_eq!(e.exit_code(), 2, "{e}");
     }
 }

@@ -764,7 +764,10 @@ mod output_contract {
             t::transport(),
             "GET",
             "/api/v1/repos/acme/other/branches/feature",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = Arc::new(t::on(
             other,
@@ -789,7 +792,10 @@ mod output_contract {
                     t::transport(),
                     "GET",
                     "/api/v1/repos/o/r/branches/feature",
-                    Canned::json(404, r#"{"message":"not found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 ),
                 "GET",
                 "/api/v1/repos/o/r",
@@ -823,7 +829,12 @@ mod output_contract {
     fn a_repository_the_server_will_not_show_is_not_a_missing_branch() {
         use gitea_core::http::transport::Canned;
         let hidden = || {
-            let gone = || Canned::json(404, r#"{"message":"not found"}"#);
+            let gone = || {
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                )
+            };
             let fake = t::on(t::transport(), "GET", "/api/v1/repos/o/r/branches/feature", gone());
             let fake = t::on(fake, "GET", "/api/v1/repos/o/r", gone());
             let fake = t::on(fake, "GET", "/api/v1/repos/acme/other/branches/feature", gone());

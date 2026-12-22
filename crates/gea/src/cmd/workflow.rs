@@ -1328,7 +1328,7 @@ mod tests {
             fake,
             "GET",
             "/api/v1/repos/o/r/contents/.github/workflows",
-            Canned::json(404, r#"{"message":"no"}"#),
+            Canned::json(404, r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#),
         );
         let fake = t::on(
             fake,
@@ -1585,7 +1585,7 @@ mod tests {
                 .on(get(), "/api/v1/repos/o/r/raw/.gitea/workflows/ci.yml", Canned::text(200, "name: CI\non: push\n"))
                 .on(get(), "/api/v1/repos/o/r/raw/.gitea/workflows/nightly.yml", Canned::text(200, "name: Release\non: push\n"))
                 .on(get(), "/api/v1/repos/o/r/raw/.gitea/workflows/release.yml", Canned::text(200, "name: Release\non: push\n"))
-                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+                .fallback(Canned::json(404, r#"{"message":"path does not exist","url":"https://git.example.org/api/swagger"}"#)),
         )
     }
 
@@ -1723,7 +1723,7 @@ mod tests {
                     "/api/v1/repos/o/r/raw/.gitea/workflows/app.yml",
                     Canned::text(200, "name: docker:latest@ghcr.io/acme/app\non: push\n"),
                 )
-                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+                .fallback(Canned::json(404, r#"{"message":"path does not exist","url":"https://git.example.org/api/swagger"}"#)),
         );
         let api = api_for(fake);
         let slug = RepoSlug::new("o", "r");
@@ -1769,7 +1769,7 @@ mod tests {
                             {"name":"README.md","path":".gitea/workflows/README.md","type":"file"}]"#,
                     ),
                 )
-                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+                .fallback(Canned::json(404, r#"{"message":"path does not exist","url":"https://git.example.org/api/swagger"}"#)),
         );
         let files = discover(&api_for(fake.clone()), &RepoSlug::new("o", "r"), None).await.unwrap();
         // The non-YAML file is not a workflow.
@@ -2178,7 +2178,10 @@ mod output_contract {
             fake,
             "GET",
             "/api/v1/repos/o/r/contents/.github/workflows",
-            Canned::json(404, r#"{"message":"not found"}"#),
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
         );
         let fake = t::on(
             fake,

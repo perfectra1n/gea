@@ -448,6 +448,14 @@ pub fn headline(kind: &ErrorKind) -> String {
             }
             SignFailure::AgentRefused => "ssh-agent did not sign the request".to_owned(),
             SignFailure::AgentNoAnswer => "ssh-agent did not answer in time".to_owned(),
+            SignFailure::AgentTooSlow => "each signature took too long to be made".to_owned(),
+            SignFailure::ClockSkew { ahead_secs } => {
+                let way = if *ahead_secs < 0 { "behind" } else { "ahead of" };
+                let secs = ahead_secs.unsigned_abs();
+                format!(
+                    "the server's clock is {secs}s {way} this machine's: the signature did not count"
+                )
+            }
             SignFailure::AgentNoRsaSha512 => {
                 "ssh-agent signed with SHA-1, which Gitea does not accept".to_owned()
             }
@@ -490,6 +498,12 @@ pub fn headline(kind: &ErrorKind) -> String {
         }
         RedirectRefused { reason: RedirectRefusal::Downgrade, .. } => {
             "refused to follow a redirect from https down to plain http".to_owned()
+        }
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, .. } => {
+            format!("the repository is now called {to}")
+        }
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: None }, .. } => {
+            "refused to sign a request to an address the server chose".to_owned()
         }
         TlsVerificationDisabled { source: InsecureSource::Flag } => {
             "TLS certificate verification is off for this command".to_owned()
@@ -884,6 +898,7 @@ fn api_words(ctx: &RequestCtx, rel: &str, method: Option<&str>) -> Command {
 fn phase_label(phase: Phase) -> &'static str {
     match phase {
         Phase::Connect => "opening the connection",
+        Phase::Send => "sending the request",
         Phase::Headers => "waiting for a response",
         Phase::Body => "reading the response body",
     }
@@ -1616,6 +1631,7 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             // phase says exactly that and nothing more.
             .todo(Line::note(match phase {
                 Phase::Connect => "the connection never opened, so nothing was sent. Retrying is safe.",
+                Phase::Send => "part of the request was sent. Check the result before retrying a write.",
                 Phase::Headers => "the request was sent, so a write may have completed. Read-only requests are safe to retry.",
                 Phase::Body => "the response had started. Check the result before retrying a write.",
             })),
@@ -1916,6 +1932,35 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                          confirm it when asked, or check the agent answers at all:",
                     ))
                     .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::AgentTooSlow => a
+                    .todo(Line::text(
+                        "a signature is good for a few seconds. A key added with ssh-add -c waits \
+                         for you to confirm each one; confirm it at once, or add the key without -c:",
+                    ))
+                    .todo(Line::step(1, "ssh-add -l")),
+                SignFailure::ClockSkew { .. } => {
+                    let write = ctx.method.as_deref().is_some_and(|m| !matches!(m, "GET" | "HEAD"));
+                    let a = a
+                        .todo(Line::text(
+                            "Gitea takes a request signed with an SSH key for about twenty \
+                             seconds, and answers any other as if there were no login, so its \
+                             answer was not used. Set the clock that is wrong, this machine's or \
+                             the server's, then retry:",
+                        ))
+                        .todo(Line::step(1, "date -u").and_text("  (what this machine thinks)"))
+                        .todo(
+                            Line::step(2, login("--with-token"))
+                                .and_text("  (a token does not depend on the clock)"),
+                        );
+                    if write {
+                        a.todo(Line::note(
+                            "the server may have carried this request out, or refused it as \
+                             nobody's. Check before you repeat it.",
+                        ))
+                    } else {
+                        a
+                    }
+                }
                 SignFailure::AgentNoRsaSha512 => a
                     .todo(Line::text(
                         "the agent cannot sign RSA with SHA-512; upgrade it (OpenSSH 7.2 or later), or use an ed25519 key:",
@@ -2109,6 +2154,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
         Warning { fix: WarningFix::UpgradeOrDelete { path }, .. } => a
             .todo(Line::text("a newer gea applies them: ").and_cmd("gea upgrade"))
             .todo(Line::text("or delete them from ").and_literal(path.display().to_string())),
+        Warning { fix: WarningFix::SetTheClock { host }, .. } => a
+            .todo(Line::text("set the clock that is wrong, this machine's or the server's:"))
+            .todo(Line::step(1, "date -u").and_text("  (what this machine thinks)"))
+            .todo(
+                Line::step(2, command("auth login --with-token", Some(host), None))
+                    .and_text("  (a token does not depend on the clock)"),
+            ),
         Warning { fix: WarningFix::SaveAsHttps { host }, .. } => a
             .todo(Line::text("save the host as https, so no request crosses plain http:"))
             .todo(
@@ -2231,6 +2283,40 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                  storage or CDN address saved as http://); its administrator can change it to \
                  https.",
             )),
+
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: Some(to) }, location } => a
+            .fact("redirected to", location)
+            .todo(Line::text(
+                "nothing was done: this login signs its requests with an SSH key, and gea signs \
+                 only for the address you gave. Use the new name:",
+            ))
+            .todo(Line::step(1, here(ctx, None, "repo view", Some(to))))
+            .todo(
+                Line::text("2. in a checkout, change the remote's address with ")
+                    .and_cmd("git remote set-url")
+                    .hang(3),
+            ),
+
+        RedirectRefused { reason: RedirectRefusal::Signed { renamed: None }, location } => a
+            .fact("redirected to", location)
+            .todo(Line::text(
+                "this login signs its requests with an SSH key. A server that chose what is \
+                 signed could use the signature on another instance that has the same key, so gea \
+                 follows a redirect only to the same request again: the same path and query, \
+                 over https or with a slash more or less at the end, and for a write only a 307 \
+                 or 308, which keeps its method and body.",
+            ))
+            .todo(
+                Line::step(1, here(ctx, None, "api version", None))
+                    .and_text("  (check the instance answers without one)"),
+            )
+            .todo(
+                Line::text(
+                    "2. if the address is the instance's own, for something renamed or moved, \
+                     run the command again for the new name",
+                )
+                .hang(3),
+            ),
 
         TlsVerificationDisabled { source: InsecureSource::Setting { host } } => a
             .fact("host", host.to_string())
@@ -3492,6 +3578,7 @@ mod tests {
             hint: None,
             withheld_body: None,
             route: crate::error::Route::Api,
+            unsent: false,
         }
     }
 
@@ -3834,6 +3921,11 @@ mod tests {
                 key: "/home/u/.ssh/id_rsa".into(),
                 failure: SignFailure::AgentNoAnswer,
             },
+            SshSigning {
+                host: "git.example.org".into(),
+                key: "SHA256:abc".into(),
+                failure: SignFailure::ClockSkew { ahead_secs: -45 },
+            },
             KeyringUnavailable { cause: KeyringCause::NoBackend },
             KeyringUnavailable { cause: KeyringCause::Timeout },
             CredFilePermissions {
@@ -3868,6 +3960,14 @@ mod tests {
             RedirectRefused {
                 reason: RedirectRefusal::Downgrade,
                 location: "http://objects.example.org/bucket/asset.tar.gz".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Signed { renamed: None },
+                location: "https://git.example.org/api/v1/user/emails".into(),
+            },
+            RedirectRefused {
+                reason: RedirectRefusal::Signed { renamed: Some("perf3ct/new".parse().unwrap()) },
+                location: "https://git.example.org/api/v1/repos/perf3ct/new".into(),
             },
             NotAGitRepo,
             RepoNotResolved {
@@ -4287,6 +4387,7 @@ mod tests {
             SetCertFirst { .. } => "SetCertFirst",
             NotConfigurable { .. } => "NotConfigurable",
             NameTheInstance { .. } => "NameTheInstance",
+            SetTheClock { .. } => "SetTheClock",
         }
     }
 
@@ -4334,6 +4435,7 @@ mod tests {
                 host: "git.example.org".into(),
             },
             NameTheInstance { var: "GEA_TOKEN".into(), host: "git.example.org".into() },
+            SetTheClock { host: "git.example.org".into() },
         ]
     }
 
@@ -4343,7 +4445,7 @@ mod tests {
     fn every_warning_fix_is_put_in_front_of_the_remedy_test() {
         let named: std::collections::BTreeSet<&str> =
             all_warning_fixes().iter().map(fix_name).collect();
-        assert_eq!(named.len(), 17, "a fix has no fixture in all_warning_fixes: {named:?}");
+        assert_eq!(named.len(), 18, "a fix has no fixture in all_warning_fixes: {named:?}");
     }
 
     /// Bug this prevents: a problem whose remedy is the generic `gea --help`, which names no fix.
@@ -6078,6 +6180,20 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_redirect_refused_signed() {
+        let refused = |renamed: Option<&str>, to: &str| {
+            let reason = RedirectRefusal::Signed { renamed: renamed.map(|r| r.parse().unwrap()) };
+            let location = format!("https://git.example.org/api/v1/{to}");
+            snap(ErrorKind::RedirectRefused { reason, location }, ctx())
+        };
+        insta::assert_snapshot!(format!(
+            "{}\n{}",
+            refused(None, "user/emails"),
+            refused(Some("perf3ct/new"), "repos/perf3ct/new/issues"),
+        ));
+    }
+
+    #[test]
     fn snapshot_redirect_refused_not_http() {
         insta::assert_snapshot!(snap(
             ErrorKind::RedirectRefused {
@@ -6093,6 +6209,20 @@ mod tests {
         insta::assert_snapshot!(snap(
             ErrorKind::TlsVerificationDisabled { source: InsecureSource::Flag },
             RequestCtx::default()
+        ));
+    }
+
+    #[test]
+    fn snapshot_ssh_signing_with_a_clock_too_far_off() {
+        let mut ctx = ctx();
+        ctx.method = Some("POST".into());
+        insta::assert_snapshot!(snap(
+            ErrorKind::SshSigning {
+                host: "git.example.org".into(),
+                key: "SHA256:abc".into(),
+                failure: SignFailure::ClockSkew { ahead_secs: -45 },
+            },
+            ctx
         ));
     }
 

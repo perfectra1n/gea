@@ -47,7 +47,10 @@ fn server_from(fake: FakeTransport) -> FakeTransport {
         fake,
         "GET",
         "/api/v1/repos/o/r/tags/nope",
-        Canned::json(404, r#"{"message":"tag does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"tag does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     );
     let fake = t::on(fake, "POST", "/api/v1/repos/o/r/tags", Canned::json(201, tag("v3", "")));
     let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/tags/v1", t::empty());
@@ -252,7 +255,10 @@ fn create_at_a_missing_target_names_the_target() {
         t::transport(),
         "GET",
         "/api/v1/repos/o/r/git/commits/nope",
-        Canned::json(404, r#"{"message":"object does not exist"}"#),
+        Canned::json(
+            404,
+            r#"{"message":"object does not exist","url":"https://git.example.org/api/swagger"}"#,
+        ),
     )));
     let (result, _) =
         t::run_captured(&["tag", "create", "v9", "--target", "nope"], fake.clone(), t::checkout);

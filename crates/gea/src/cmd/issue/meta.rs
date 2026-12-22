@@ -1046,7 +1046,10 @@ mod tests {
                 t::transport(),
                 "GET",
                 "/api/v1/orgs/o",
-                Canned::json(404, r#"{"message":"not found"}"#),
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
             );
             let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
             let fake = Arc::new(t::on(

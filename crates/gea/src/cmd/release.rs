@@ -439,6 +439,32 @@ fn unverified_tag(e: Error, slug: Option<&RepoSlug>, tag: &str) -> Error {
     ))
 }
 
+/// The repository's git tags, all of them in one request.
+async fn git_tags(cx: &Cx) -> Result<Vec<String>> {
+    match cx.api.repo().list_git_refs(cx.owner()?, cx.name()?, "tags").await {
+        Ok(refs) => Ok(refs
+            .iter()
+            .filter_map(|r| r.r#ref.strip_prefix("refs/tags/").map(str::to_owned))
+            .collect()),
+        // Gitea's answer when there is none.
+        Err(e) if e.answered_not_found() => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The tag of every release there is, drafts among them for who may write releases.
+async fn release_tags(cx: &Cx) -> Result<Vec<String>> {
+    let query = gitea_client::query::RepoListReleasesQuery::default();
+    let all = cx.api.repo().list_releases(cx.owner()?, cx.name()?, &query);
+    all.map_ok(|release| release.tag_name).try_collect().await
+}
+
+/// The tag of `tags` that Gitea may take for `tag`: it looks a release or a tag up by the lower
+/// case of the name (`GetRelease` in models/repo/release.go).
+fn twin<'a>(tags: &'a [String], tag: &str) -> Option<&'a str> {
+    tags.iter().map(String::as_str).find(|t| *t != tag && resolve::same_name_ci(t, tag))
+}
+
 async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     // Every asset is checked before the release exists. Creating a release and *then* failing on
     // a mistyped path leaves a published, empty release behind, which somebody has to clean up
@@ -463,6 +489,37 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
             .read(&mut crate::output::tty::stdin())?
             .unwrap_or_default();
+
+    // Gitea makes the release for the tag it already has in another case, `v1` for `V1`. Who
+    // may write releases but not read the code cannot be told beforehand; any other failure to
+    // list the tags stops the release, which could otherwise be made for the wrong one.
+    let tags = match git_tags(cx).await {
+        Ok(tags) => tags,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::Forbidden { .. } | ErrorKind::InsufficientScope { .. }
+            ) =>
+        {
+            Vec::new()
+        }
+        Err(e) => {
+            let hint = format!(
+                "the git tags are listed first, to refuse a tag {} that another differs from in \
+                 case alone; nothing was created",
+                a.tag
+            );
+            return Err(e.with_hint(hint));
+        }
+    };
+    if let Some(twin) = twin(&tags, &a.tag) {
+        let twin = defang_line(twin);
+        return Err(support::usage(format!(
+            "the repository has a tag {twin}, and Gitea ignores case when it looks for {}: it \
+             could make the release for {twin}. Pick a tag that differs in more than case",
+            a.tag
+        )));
+    }
 
     if a.generate_notes {
         let generated = generate_notes(cx, &a.tag).await?;
@@ -511,6 +568,14 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+
+    if release.tag_name != a.tag && resolve::same_name_ci(&release.tag_name, &a.tag) {
+        support::warn(&format!(
+            "note: Gitea already knew the tag {} and made the release for it, not for {}",
+            defang_line(&release.tag_name),
+            defang_line(&a.tag)
+        ));
+    }
 
     let run = Run { clobber: false, created: true };
     let uploaded = upload_all(cx, &release, &a.assets, &names, run, &[]).await?;
@@ -693,9 +758,30 @@ fn nothing_to_change() -> Error {
 // -------------------------------------------------------------------------------- delete
 
 async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
+    let (tags, releases) = if a.cleanup_tag {
+        (git_tags(cx).await?, release_tags(cx).await?)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let plan = Plan::resolve(
         &a.tags,
-        async |tag: &String| shared::release_by_tag(cx, tag).await,
+        async |tag: &String| {
+            let release = shared::release_by_tag(cx, tag).await?;
+            // Its tag is deleted by name, which Gitea looks up ignoring case, among releases:
+            // one of a draft, which has no git tag, stops it as well.
+            let other = twin(&tags, &release.tag_name).map(|t| ("git tag", t));
+            let other =
+                other.or_else(|| twin(&releases, &release.tag_name).map(|t| ("release", t)));
+            if let Some((what, twin)) = other.filter(|_| a.cleanup_tag) {
+                let twin = defang_line(twin);
+                return Err(support::usage(format!(
+                    "the repository also has a {what} {twin}, and Gitea ignores case when it \
+                     looks for the tag to delete; leave out --cleanup-tag, and delete {} with git",
+                    defang_line(&release.tag_name)
+                )));
+            }
+            Ok(release)
+        },
         |release| release.id,
     )
     .await?;
@@ -1622,6 +1708,15 @@ mod tests {
         )
     }
 
+    /// [`by_tag`] with the repository's git tags listed, none of them: what `create` reads first.
+    fn by_tag_untagged() -> FakeTransport {
+        by_tag().on(
+            method!("GET"),
+            "/api/v1/repos/perf3ct/gea/git/refs/tags",
+            Canned::json(200, "[]"),
+        )
+    }
+
     #[tokio::test]
     async fn view_renders_notes_and_an_asset_table() {
         let fake = Arc::new(by_tag());
@@ -1669,15 +1764,19 @@ mod tests {
     /// line and the status along with the classifier's work.
     #[tokio::test]
     async fn a_missing_release_names_the_tag_and_keeps_the_request() {
-        let fake = Arc::new(
+        let fake = Arc::new(listing(
             FakeTransport::new()
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/tags/v9",
-                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
-        );
+            "[]",
+        ));
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
@@ -1952,7 +2051,7 @@ mod tests {
             FakeTransport::new()
                 .on(
                     method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
+                    "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0%09x",
                     Canned::json(200, release),
                 )
                 .on_sequence(
@@ -1977,7 +2076,7 @@ mod tests {
             })
             .collect();
         let args = UploadArgs {
-            target: TagArgs { tag: "v1.0.0".to_owned() },
+            target: TagArgs { tag: "v1.0.0\tx".to_owned() },
             assets: paths,
             clobber: false,
             name: None,
@@ -2199,7 +2298,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_upload_after_create_says_the_release_was_created() {
         let fake = Arc::new(
-            by_tag()
+            by_tag_untagged()
                 .on(
                     method!("POST"),
                     "/api/v1/repos/perf3ct/gea/releases",
@@ -2362,7 +2461,7 @@ mod tests {
         crate::session::begin(&globals);
         let log = crate::session::dry_run().unwrap().log();
         let client = Client::builder("https://git.example.org", Auth::token("t"))
-            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag_untagged()), log.clone())))
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .unwrap();
@@ -2530,7 +2629,10 @@ mod tests {
     /// download that failed (a 404 for the asset) left an empty directory behind.
     #[tokio::test]
     async fn a_failed_download_creates_no_directory() {
-        let fake = Arc::new(by_tag().fallback(Canned::json(404, r#"{"message":"Not Found"}"#)));
+        let fake = Arc::new(by_tag().fallback(Canned::json(
+            404,
+            r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+        )));
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
         let mut cx = cx(fake, &buf, &globals, Term::piped());
@@ -2568,10 +2670,16 @@ mod tests {
     /// leaving the user to work out which half happened.
     #[tokio::test]
     async fn delete_checks_every_tag_before_deleting_any() {
-        let fake = Arc::new(by_tag().on(
-            method!("GET"),
-            "/api/v1/repos/perf3ct/gea/releases/tags/v9",
-            Canned::json(404, r#"{"message":"Not Found"}"#),
+        let fake = Arc::new(listing(
+            by_tag().on(
+                method!("GET"),
+                "/api/v1/repos/perf3ct/gea/releases/tags/v9",
+                Canned::json(
+                    404,
+                    r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                ),
+            ),
+            &format!("[{RELEASE}]"),
         ));
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -2587,6 +2695,190 @@ mod tests {
         };
         assert_eq!(failed.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["v9"]);
         assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
+    }
+
+    const RELEASES: &str = "/api/v1/repos/perf3ct/gea/releases";
+    const REFS: &str = "/api/v1/repos/perf3ct/gea/git/refs/tags";
+
+    /// The git tags `tags`, as `GET …/git/refs/tags` lists them.
+    fn refs(tags: &[&str]) -> Canned {
+        let refs: Vec<_> =
+            tags.iter().map(|t| serde_json::json!({"ref": format!("refs/tags/{t}")})).collect();
+        Canned::json(200, serde_json::Value::from(refs).to_string())
+    }
+
+    /// `fake` with the releases `listed` (a JSON array) behind `GET …/releases`.
+    fn listing(fake: FakeTransport, listed: &str) -> FakeTransport {
+        fake.on(
+            method!("GET"),
+            "/api/v1/settings/api",
+            Canned::json(200, r#"{"max_response_items":50}"#),
+        )
+        .on_sequence(
+            method!("GET"),
+            RELEASES,
+            Vec::from([Canned::json(200, listed.to_owned()), Canned::json(200, "[]")]),
+        )
+    }
+
+    /// `fake` with the lists `--cleanup-tag` reads first: the git tags and the releases, `v1.0.0`
+    /// and `v2.0.0` in both.
+    fn with_tag_lists(fake: FakeTransport) -> FakeTransport {
+        listing(
+            fake.on(method!("GET"), REFS, refs(&["v1.0.0", "v2.0.0"])),
+            &format!("[{RELEASE},{V2}]"),
+        )
+    }
+
+    fn delete_args(tag: &str, cleanup_tag: bool) -> DeleteArgs {
+        DeleteArgs { tags: Vec::from([tag.to_owned()]), cleanup_tag, yes: YesArg { yes: true } }
+    }
+
+    /// Bug this prevents: `release delete V1.0.0` deleting `v1.0.0`. Gitea finds a release by the
+    /// lower case of its tag (`GetRelease`, models/repo/release.go), so its answer for one tag can
+    /// be another's.
+    #[tokio::test]
+    async fn a_release_is_found_by_its_exact_tag_alone() {
+        let upper = RELEASE.replace("v1.0.0", "V1.0.0").replace("\"id\": 3", "\"id\": 9");
+        let forge = |listed: String| {
+            let fake = FakeTransport::new()
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/releases/tags/V1.0.0",
+                    Canned::json(200, RELEASE),
+                )
+                .on(method!("DELETE"), "/api/v1/repos/perf3ct/gea/releases/9", Canned::new(204));
+            Arc::new(listing(fake, &listed))
+        };
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let fake = forge(format!("[{RELEASE}]"));
+        let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e = delete(&mut c, &delete_args("V1.0.0", false)).await.unwrap_err();
+        assert!(format!("{e:?}").contains("v1.0.0"), "names what Gitea found: {e:?}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
+
+        let fake = forge(format!("[{RELEASE},{upper}]"));
+        let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+        delete(&mut c, &delete_args("V1.0.0", false)).await.expect("the exact one, by its id");
+        let deleted: Vec<_> =
+            fake.calls().into_iter().filter(|c| c.method.as_str() == "DELETE").collect();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].path, "/api/v1/repos/perf3ct/gea/releases/9");
+    }
+
+    /// Bug this prevents: a release `V1.0.0` not found, because Gitea comes to the tag `v1.0.0`
+    /// first, which has no release, and answers 404.
+    #[tokio::test]
+    async fn a_release_behind_a_tag_of_another_case_is_found() {
+        let upper = RELEASE.replace("v1.0.0", "V1.0.0").replace("\"id\": 3", "\"id\": 9");
+        let fake = FakeTransport::new()
+            .on(
+                method!("GET"),
+                "/api/v1/repos/perf3ct/gea/releases/tags/V1.0.0",
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
+            )
+            .on(
+                method!("GET"),
+                "/api/v1/repos/perf3ct/gea/releases/tags/v9",
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
+            )
+            .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}"))
+            .on(method!("GET"), REFS, refs(&["v1.0.0", "V1.0.0", "v2.0.0"]));
+        let fake = Arc::new(listing(fake, &format!("[{upper}]")));
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+        let found = shared::release_by_tag(&c, "V1.0.0").await.expect("found in the list");
+        assert_eq!(found.id.get(), 9);
+        let listed = |fake: &FakeTransport| {
+            fake.calls().iter().filter(|c| c.path == RELEASES && c.method.as_str() == "GET").count()
+        };
+        let before = listed(&fake);
+        // Bug this prevents: every release paged through for a tag that is simply not there.
+        // Gitea's 404 is only in doubt when a tag in another case could have shadowed it.
+        let e = shared::release_by_tag(&c, "v9").await.unwrap_err();
+        assert!(e.answered_not_found(), "{e:?}");
+        assert_eq!(listed(&fake), before, "no twin of v9 among the tags: nothing to page");
+        let _ = &mut c;
+    }
+
+    /// Bug this prevents: `delete v1.0.0 --cleanup-tag` deleting the git tag `V1.0.0`, and
+    /// `create V1.0.0` making the release for the tag `v1.0.0`. Gitea finds the tag to delete,
+    /// and the release to make, by the lower case of the name.
+    #[tokio::test]
+    async fn a_tag_that_differs_in_case_alone_stops_what_goes_by_name() {
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let fake = Arc::new(listing(
+            by_tag().on(method!("GET"), REFS, refs(&["V1.0.0", "v1.0.0"])),
+            &format!("[{RELEASE}]"),
+        ));
+        let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e = delete(&mut c, &delete_args("v1.0.0", true)).await.unwrap_err();
+        assert!(format!("{e:?}").contains("also has a git tag V1.0.0"), "{e:?}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
+
+        // A draft has no git tag, and is found by its tag all the same.
+        let draft =
+            RELEASE.replace("v1.0.0", "V1.0.0").replace("\"draft\": false", "\"draft\": true");
+        let fake = Arc::new(listing(
+            by_tag().on(method!("GET"), REFS, refs(&["v1.0.0"])),
+            &format!("[{RELEASE},{draft}]"),
+        ));
+        let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e = delete(&mut c, &delete_args("v1.0.0", true)).await.unwrap_err();
+        assert!(format!("{e:?}").contains("also has a release V1.0.0"), "{e:?}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "DELETE"), "nothing deleted");
+
+        let fake = Arc::new(FakeTransport::new().on(method!("GET"), REFS, refs(&["v1.0.0"])));
+        let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+        let e = create(&mut c, &create_args("V1.0.0")).await.unwrap_err();
+        assert!(e.to_string().contains("the repository has a tag v1.0.0"), "{e}");
+        assert!(fake.calls().iter().all(|c| c.method.as_str() != "POST"), "nothing created");
+    }
+
+    /// Bug this prevents: the check for a tag in another case skipped whenever the tags could
+    /// not be listed, a server error or a timeout as much as a token that may not read the code,
+    /// so `create V1` made the release for `v1`. Only a refusal to show the code passes it over.
+    #[tokio::test]
+    async fn the_tags_are_checked_unless_the_code_cannot_be_read() {
+        let buf = Buffer::default();
+        let globals = GlobalOpts::default();
+        let created = Canned::json(201, RELEASE);
+        for (tags, made) in [
+            (Canned::json(500, r#"{"message":"boom"}"#), false),
+            (Canned::json(401, r#"{"message":"token is required"}"#), false),
+            (Canned::json(403, r#"{"message":"forbidden"}"#), true),
+            (
+                Canned::json(
+                    404,
+                    r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+                ),
+                true,
+            ),
+        ] {
+            let fake = Arc::new(
+                FakeTransport::new()
+                    .on(method!("GET"), REFS, tags)
+                    .on(method!("POST"), RELEASES, created.clone())
+                    .on(
+                        method!("GET"),
+                        "/api/v1/repos/perf3ct/gea/releases/3",
+                        Canned::json(200, RELEASE),
+                    ),
+            );
+            let mut c = cx(fake.clone(), &buf, &globals, Term::piped());
+            let got = create(&mut c, &create_args("v1.0.0")).await;
+            let posted = fake.calls().iter().any(|c| c.method.as_str() == "POST");
+            assert_eq!((got.is_ok(), posted), (made, made), "{got:?}");
+        }
     }
 
     /// Several targets under `--json` are one array, not two documents in a row.
@@ -2618,7 +2910,7 @@ mod tests {
     #[tokio::test]
     async fn a_tag_left_behind_keeps_the_release_done_and_warns() {
         let fake = Arc::new(
-            by_tag()
+            with_tag_lists(by_tag())
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
@@ -2669,7 +2961,7 @@ mod tests {
         use gitea_core::dry_run::{DryRunLog, DryRunTransport};
         let release = RELEASE.replace("\"draft\": false", "\"draft\": true");
         let fake = Arc::new(
-            FakeTransport::new()
+            with_tag_lists(FakeTransport::new())
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
@@ -2735,7 +3027,10 @@ mod tests {
     /// DELETE is sent, and the line says it had none.
     #[tokio::test]
     async fn a_draft_with_no_tag_sends_no_tag_delete() {
-        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+        );
         let (result, out, deletes) = delete_a_draft(missing, false).await;
         result.unwrap();
         assert_eq!(out, "Deleted release v1.0.0, which had no git tag\n");
@@ -2751,7 +3046,10 @@ mod tests {
         assert_eq!(previewed.len(), 2, "{previewed:?}");
         assert!(previewed[1].contains("tags/v1.0.0"), "{previewed:?}");
 
-        let missing = Canned::json(404, r#"{"message":"Not Found"}"#);
+        let missing = Canned::json(
+            404,
+            r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+        );
         let (result, _, previewed) = delete_a_draft(missing, true).await;
         assert!(gitea_core::dry_run::withheld(&result.unwrap_err()));
         assert_eq!(previewed.len(), 1, "{previewed:?}");
@@ -2785,7 +3083,7 @@ mod tests {
     /// `delete v1.0.0 --cleanup-tag` of a published release whose tag DELETE answers 404.
     async fn delete_with_a_missing_tag() -> (Result<()>, String) {
         let fake = Arc::new(
-            FakeTransport::new()
+            with_tag_lists(FakeTransport::new())
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/tags/v1.0.0",
@@ -2795,7 +3093,10 @@ mod tests {
                 .on(
                     method!("DELETE"),
                     "/api/v1/repos/perf3ct/gea/tags/v1.0.0",
-                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 ),
         );
         let buf = Buffer::default();
@@ -2968,7 +3269,7 @@ mod tests {
     #[tokio::test]
     async fn a_tag_left_behind_beside_a_failed_release_is_a_hint_not_a_target() {
         let fake = Arc::new(
-            by_tag()
+            with_tag_lists(by_tag())
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/tags/v2.0.0",
@@ -3027,7 +3328,10 @@ mod tests {
         use gitea_core::dry_run::{DryRunLog, DryRunTransport};
         let log = DryRunLog::new();
         let client = Client::builder("https://git.example.org", Auth::token("t"))
-            .transport(Arc::new(DryRunTransport::new(Arc::new(by_tag()), log.clone())))
+            .transport(Arc::new(DryRunTransport::new(
+                Arc::new(with_tag_lists(by_tag())),
+                log.clone(),
+            )))
             .retry(RetryPolicy { max: 1, ..RetryPolicy::default() })
             .build()
             .unwrap();
@@ -3242,7 +3546,10 @@ mod tests {
                 .on(
                     method!("GET"),
                     "/api/v1/repos/perf3ct/gea/releases/latest",
-                    Canned::json(404, r#"{"message":"Not Found"}"#),
+                    Canned::json(
+                        404,
+                        r#"{"message":"Not Found","url":"https://git.example.org/api/swagger"}"#,
+                    ),
                 )
                 // The classifier asks whether the repository is there before blaming the release.
                 .on(method!("GET"), "/api/v1/repos/perf3ct/gea", Canned::json(200, "{}")),
@@ -3298,7 +3605,12 @@ mod tests {
                     "/api/v1/repos/perf3ct/gea/releases",
                     Canned::json(200, "[]".to_owned()),
                 )
-                .on(method!("POST"), "/api/v1/repos/perf3ct/gea/releases", Canned::json(201, V2)),
+                .on(method!("POST"), "/api/v1/repos/perf3ct/gea/releases", Canned::json(201, V2))
+                .on(
+                    method!("GET"),
+                    "/api/v1/repos/perf3ct/gea/git/refs/tags",
+                    Canned::json(200, "[]"),
+                ),
         );
         let buf = Buffer::default();
         let globals = GlobalOpts::default();
@@ -3457,6 +3769,7 @@ mod output_contract {
             t::on(fake, "GET", "/api/v1/repos/o/r/releases/tags/v0.1.0", Canned::json(200, BARE));
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/releases/3", Canned::json(200, RELEASE));
         let fake = t::on(fake, "POST", "/api/v1/repos/o/r/releases", Canned::json(201, RELEASE));
+        let fake = t::on(fake, "GET", "/api/v1/repos/o/r/git/refs/tags", Canned::json(200, "[]"));
         let fake = t::on(fake, "PATCH", "/api/v1/repos/o/r/releases/3", Canned::json(200, RELEASE));
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/3", t::empty());
         let fake = t::on(fake, "DELETE", "/api/v1/repos/o/r/releases/4", t::empty());

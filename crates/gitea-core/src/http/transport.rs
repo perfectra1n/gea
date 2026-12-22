@@ -30,9 +30,10 @@
 //!   host and port of its base, and a path at or under the base's at a `/` boundary, so on a
 //!   subpath install (`example.org/gitea`) another application on the same host
 //!   (`example.org/other-app`) is off it. An `https` upgrade of an `http` instance stays on it
-//!   only when nothing but the scheme changed: the same host, and the same port once each
-//!   scheme's default is filled in (`http://h:3000` to `https://h:3000`). `http://h` to
-//!   `https://h` moves from port 80 to 443, which may be another service, and leaves it. A
+//!   only when nothing but the scheme changed: the same host, and either both ports the
+//!   schemes' defaults (`http://h` to `https://h`) or the same port written out
+//!   (`http://h:3000` to `https://h:3000`). `http://h:3000` to `https://h` is another origin,
+//!   perhaps another instance, and leaves it. A
 //!   transport built without an [`InstanceScope`] takes the origin each request starts on as
 //!   its instance. Stripped, for the rest of the chain once off it: every header but the
 //!   content-negotiation and transport ones in `PORTABLE_HEADERS` — so the token,
@@ -59,8 +60,12 @@
 //!   other redirect of a write is not followed: the response is that redirect, and
 //!   [`Course::stopped_write`] says why ([`WriteStop`]). A body is repeated only when it is
 //!   buffered: a streamed one (an upload, or stdin, which is gone) is never sent twice.
-//! - **Signatures.** A signed request's hop on the instance is signed afresh for itself by the
-//!   scope's [`HopSigner`], off the runtime's threads; a hop off the instance carries none.
+//! - **Signatures.** A signature ([`super::sign`]) is made only for what gea asked itself: a
+//!   signed request goes on to the same path and query, over `https` or with a slash more or
+//!   less at its end (a write only on a `307` or `308`, which keep its method and body), signed
+//!   afresh for itself by the scope's [`HopSigner`] off the runtime's
+//!   threads, and off the instance unsigned. Any other redirect of one on the instance is
+//!   refused ([`RedirectRefusal::Signed`]), naming a renamed repository's new name.
 //! - **What answered.** A hop sent without gea's credentials is [`Course::bare_hop`]: its answer
 //!   is that host's to an anonymous request, never the instance's API's, which the client
 //!   judges it by. A hop's failure names that host.
@@ -80,12 +85,13 @@ use http::{HeaderMap, HeaderName, Method, StatusCode};
 
 use super::connection::{Connection, TlsPolicy};
 use super::multipart::{self, Part, Progress};
-use super::{Source, redact};
+use super::{Source, redact, stall};
 use crate::config::hosts;
 use crate::error::{
     Error, ErrorKind, Phase, RedirectRefusal, RequestCtx, Result, TlsProblem, WriteStop,
     local_failure, usage,
 };
+use crate::types::RepoSlug;
 
 /// A stream of response body chunks.
 ///
@@ -232,6 +238,9 @@ pub struct Course {
     /// A write the server answered with a `303` to its result on the instance's API, which was
     /// followed: done, or maybe done, whatever the read that followed answered.
     pub confirmed: Option<RedirectedTo>,
+    /// The `created` of the signature of the request that answered, when it was signed: a hop
+    /// on the instance is signed afresh, so not always the first request's.
+    pub created: Option<jiff::Timestamp>,
 }
 
 /// The bare hop a response came from: where, and by which method (a `GET` after a `303`).
@@ -440,13 +449,13 @@ impl InstanceScope {
         if self.base().scheme() != "http" || url.scheme() != "https" {
             return false;
         }
-        let port = url.port_or_known_default();
-        if port != self.base().port_or_known_default() {
+        if !super::confine::same_port_upgraded(self.base(), url) {
             return false;
         }
+        // Read as `http` on the base's own port, so the host and path are judged as for it.
         let mut plain = url.clone();
         plain.set_scheme("http").is_ok()
-            && plain.set_port(port).is_ok()
+            && plain.set_port(self.base().port()).is_ok()
             && super::confine::is_within(&plain, self.base())
     }
 }
@@ -465,6 +474,8 @@ pub struct ReqwestTransport {
     /// back to the instance carries again (an access proxy's id and secret), as the request set
     /// them.
     configured: Vec<HeaderName>,
+    /// How long a request may go without moving, in either direction: see [`super::stall`].
+    stall: Option<Duration>,
 }
 
 /// Where a hop goes, which decides what TLS identity goes with it.
@@ -524,21 +535,22 @@ impl ReqwestTransport {
     }
 
     fn build(user_agent: &str, conn: &Connection, scope: Option<InstanceScope>) -> Result<Self> {
-        let builder = reqwest::Client::builder()
+        let builder = stall::watch_connects(reqwest::Client::builder())
             .user_agent(user_agent)
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(stall::CONNECT_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none());
         let inner = conn
-            .configure(builder)
+            .configure(builder, scope.as_ref().map(InstanceScope::base))?
             .build()
             .map_err(|e| local_failure("could not initialise the HTTP client", e))?;
         Ok(Self {
             inner,
-            elsewhere: elsewhere(user_agent, conn)?,
+            elsewhere: elsewhere(user_agent)?,
             redirects: Redirects::Followed(conn.tls().clone(), scope),
             has_identity: conn.has_identity(),
             configured: conn.header_names().cloned().collect(),
+            stall: conn.read_timeout(),
         })
     }
 
@@ -551,7 +563,16 @@ impl ReqwestTransport {
             redirects: Redirects::ByClient,
             has_identity: false,
             configured: Vec::new(),
+            stall: None,
         }
+    }
+
+    /// Give up on a request once nothing of it has moved, in either direction, for `limit`
+    /// ([`Connection::read_timeout`]): see [`super::stall`].
+    #[must_use]
+    pub(crate) fn stalling(mut self, limit: Option<Duration>) -> Self {
+        self.stall = limit;
+        self
     }
 
     /// Send `req` once, as it is, with the TLS identity `reach` calls for.
@@ -581,10 +602,18 @@ impl ReqwestTransport {
                 rb.multipart(multipart::build_form(&parts, &progress).await?)
             }
         };
-        rb.send().await.map_err(|e| match reach {
+        let failed = |e: reqwest::Error| match reach {
             Reach::Instance => classify_reqwest(&e, &host, &scheme, self.has_identity),
             Reach::Elsewhere => classify_elsewhere(&e, &host, &scheme),
-        })
+        };
+        let request = rb.build().map_err(failed)?;
+        match self.stall {
+            Some(limit) => stall::execute(client, request, limit)
+                .await
+                .map_err(|phase| stall::stalled(&host, limit, phase))?,
+            None => client.execute(request).await,
+        }
+        .map_err(failed)
     }
 
     /// Send `req`, following redirects the way the module documentation describes.
@@ -632,9 +661,12 @@ impl ReqwestTransport {
                 OutBody::Stream { .. } | OutBody::Multipart { .. } => None,
             };
             let (method, headers) = (hop.method.clone(), hop.headers.clone());
+            let sent_as = method.clone();
             if let Some(deadline) = deadline {
                 hop.timeout = Some(deadline.saturating_duration_since(Instant::now()));
             }
+            // The signature this hop carries, which its answer's `Date` is read against.
+            course.created = super::sign::created_of(&hop.headers);
             let resp = match self.send(hop, reach).await {
                 Ok(resp) => resp,
                 Err(e) => return Err(hop_failed(e, &course, &current, &method, &asked)),
@@ -729,6 +761,22 @@ impl ReqwestTransport {
                 });
                 return Err(unread(refused, &course, &asked));
             }
+            // A server that chose what the key signs could use the signature on another
+            // instance that has the key: only a read of the same path and query goes on signed.
+            if signed && !off_instance && !same_request(&sent_as, status, &current, &next) {
+                // A link that carries its own authorisation, or a read sent on to a page of the
+                // instance that is not its API (an attachment or an archive in object storage
+                // served directly, a web route), is followed bare, as a hop off the instance is:
+                // no signature, no credential, and an answer that is nobody's.
+                let read = matches!(sent_as, Method::GET | Method::HEAD);
+                if read && (self_authorised(scope, &next) || !scope.on_api(&next)) {
+                    off_instance = true;
+                } else {
+                    let renamed = renamed(scope, &current, &next);
+                    let refused = redirect_refused(RedirectRefusal::Signed { renamed }, &next);
+                    return Err(unread(refused, &course, &asked));
+                }
+            }
             followed += 1;
 
             let (next, headers) = if off_instance {
@@ -777,18 +825,16 @@ impl ReqwestTransport {
     }
 }
 
-/// The client for [`Reach::Elsewhere`]: what `conn` says of the instance stays with it. Only its
-/// stall timeout carries over; certificate checks stay on, as with them off a redirect off the
-/// instance is refused before it gets here.
-fn elsewhere(user_agent: &str, conn: &Connection) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
+/// The client for [`Reach::Elsewhere`]: what the connection says of the instance stays with it.
+/// Only its stall timeout carries over, which the transport keeps for both clients ([`stall`]);
+/// certificate checks stay on, as with them off a redirect off the instance is refused before it
+/// gets here.
+fn elsewhere(user_agent: &str) -> Result<reqwest::Client> {
+    let b = stall::watch_connects(reqwest::Client::builder())
         .user_agent(user_agent)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(stall::CONNECT_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(t) = conn.read_timeout() {
-        b = b.read_timeout(t);
-    }
     b.build().map_err(|e| local_failure("could not initialise the HTTP client", e))
 }
 
@@ -1052,6 +1098,66 @@ fn may_follow(start: &reqwest::Url, next: &reqwest::Url) -> bool {
     origin_of(start) == origin_of(next) || upgrade
 }
 
+/// Whether `next`, where a request (`method`) to `current` on the instance is redirected with
+/// `status`, is that request again, so that signing it says nothing the server chose: the same
+/// path and query on the same host and port, over `https` instead of `http`, or with or without a slash at
+/// its end. A read goes on so after any redirect; a write only after a `307` or `308`, which
+/// keep its method and body (any other makes it a `GET` the server chose).
+fn same_request(
+    method: &Method,
+    status: StatusCode,
+    current: &reqwest::Url,
+    next: &reqwest::Url,
+) -> bool {
+    let as_itself = matches!(*method, Method::GET | Method::HEAD)
+        || matches!(status, StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT);
+    // Another port is another origin, and may be another instance: `http://h:3000` moving to
+    // `https://h` is not the instance moving to https.
+    as_itself
+        && current.host_str() == next.host_str()
+        && super::confine::same_port_upgraded(current, next)
+        && current.query() == next.query()
+        && if origin_of(current) == origin_of(next) {
+            let bare = |url: &reqwest::Url| url.path().strip_suffix('/').map(str::to_owned);
+            bare(current).as_deref() == Some(next.path())
+                || bare(next).as_deref() == Some(current.path())
+        } else {
+            current.path() == next.path()
+        }
+}
+
+/// Whether `url`, on the instance of `scope`, is an address that carries its own authorisation,
+/// so it can be read with none of gea's: an Actions artifact's raw download, which Gitea checks by
+/// its `sig` and `expires` alone (`/repos/{owner}/{repo}/actions/artifacts/{id}/zip/raw`,
+/// routers/api/v1/api.go; `DownloadArtifactRaw` and `buildSigURL` in
+/// routers/api/v1/repo/action.go), where a `GET` of the artifact's `zip` route sends a reader.
+fn self_authorised(scope: &InstanceScope, url: &reqwest::Url) -> bool {
+    let repos = format!("{}/api/v1/repos/", scope.base().path().trim_end_matches('/'));
+    let Some(rest) = url.path().strip_prefix(repos.as_str()) else { return false };
+    let route = matches!(
+        rest.split('/').collect::<Vec<_>>().as_slice(),
+        [owner, name, "actions", "artifacts", id, "zip", "raw"]
+            if !owner.is_empty() && !name.is_empty() && !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_digit())
+    );
+    let has = |key: &str| url.query_pairs().any(|(k, v)| k == key && !v.is_empty());
+    route && has("sig") && has("expires")
+}
+
+/// The repository's name in `next`, when it is `current` with another one: what Gitea answers
+/// for a renamed or transferred repository (`RedirectToRepo` in services/context/repo.go).
+fn renamed(scope: &InstanceScope, current: &reqwest::Url, next: &reqwest::Url) -> Option<RepoSlug> {
+    let repos = format!("{}/api/v1/repos/", scope.base().path().trim_end_matches('/'));
+    let split = |url: &reqwest::Url| {
+        let mut parts = url.path().strip_prefix(repos.as_str())?.splitn(3, '/');
+        let (owner, name) = (parts.next()?, parts.next()?);
+        let rest = format!("/{}?{}", parts.next().unwrap_or_default(), url.query().unwrap_or(""));
+        Some((format!("{owner}/{name}"), rest))
+    };
+    let ((from, rest), (to, same)) = (split(current)?, split(next)?);
+    (from != to && rest == same).then(|| to.parse().ok())?
+}
+
 /// `scheme://host:port`, with the port made explicit so `https://h` and `https://h:443` agree.
 fn origin_of(url: &reqwest::Url) -> String {
     format!(
@@ -1083,16 +1189,23 @@ fn into_response(
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> BoxFuture<'_, Result<Response>> {
         Box::pin(async move {
-            match &self.redirects {
-                Redirects::Followed(tls, scope) => self.follow(req, tls, scope.as_ref()).await,
+            let asked_of = host_of(&req.url);
+            let mut resp = match &self.redirects {
+                Redirects::Followed(tls, scope) => self.follow(req, tls, scope.as_ref()).await?,
                 Redirects::ByClient => {
                     let sent = reqwest::Url::parse(&req.url).ok();
                     let resp = self.send(req, Reach::Instance).await?;
                     let redirected_to =
                         sent.filter(|sent| sent != resp.url()).map(|_| resp.url().to_string());
-                    Ok(into_response(resp, redirected_to, Course::default()))
+                    into_response(resp, redirected_to, Course::default())
                 }
+            };
+            if let Some(limit) = self.stall {
+                let host = resp.redirected_to.as_deref().map_or(asked_of, host_of);
+                let body = std::mem::replace(&mut resp.body, futures::stream::empty().boxed());
+                resp.body = stall::body(body, host, limit);
             }
+            Ok(resp)
         })
     }
 
@@ -1202,12 +1315,14 @@ fn classify_reqwest(e: &reqwest::Error, host: &str, scheme: &str, has_identity: 
 
     if e.is_connect() || e.is_request() {
         let (h, port) = split_port(host);
-        return Error::new(ErrorKind::Connect {
+        let failed = Error::new(ErrorKind::Connect {
             host: h,
             port,
             cause: chain,
             scheme: scheme.to_owned(),
         });
+        // Only a connection that did not open is known to have carried nothing.
+        return if e.is_connect() { failed.unsent() } else { failed };
     }
 
     Error::new(ErrorKind::Connect {
@@ -1899,20 +2014,23 @@ mod tests {
         assert!(!may_follow(&u("https://git.example.org/a"), &u("https://cdn.example.net/x")));
     }
 
-    /// Bug this prevents: an instance on `http://h:3000` that upgrades to `https://h:3000` losing
-    /// the credential on the way, so every request after the upgrade failed as anonymous. An
-    /// upgrade stays on the instance when only the scheme changed: the same host, and the same
-    /// port once each scheme's default is filled in. `http://h` to `https://h` moves from 80 to
-    /// 443, another service as far as gea can tell, and is off it.
+    /// Bug this prevents: an instance on `http://h:3000` that upgrades to `https://h:3000`, or on
+    /// `http://h` that upgrades to `https://h`, losing the credential on the way, so every request
+    /// after the upgrade failed as anonymous (and a signed one was refused). An upgrade stays on
+    /// the instance when only the scheme changed: the same host, and either both ports the
+    /// schemes' defaults or the same port written out. `http://h:3000` to `https://h` is another
+    /// origin, perhaps another instance, and is off it.
     #[test]
     fn an_https_upgrade_on_the_same_host_and_port_stays_on_the_instance() {
         let u = |s: &str| reqwest::Url::parse(s).expect("a url");
         let on = |base: &str, url: &str| InstanceScope::new(u(base)).holds(&u(url));
         assert!(on("http://h:3000", "https://h:3000/x"));
         assert!(on("http://h:3000/gitea", "https://h:3000/gitea/x"));
-        assert!(on("http://h:443", "https://h/x"));
-        assert!(on("http://h", "https://h:80/x"));
-        assert!(!on("http://h", "https://h/x"), "80 to 443 is a port change");
+        assert!(on("http://h", "https://h/x"), "80 to 443, both the defaults");
+        assert!(on("http://h/gitea", "https://h/gitea/x"));
+        assert!(!on("http://h/gitea", "https://h/other-app/x"));
+        assert!(!on("http://h:443", "https://h/x"), "a port written out is not the default");
+        assert!(!on("http://h", "https://h:80/x"));
         assert!(!on("http://h:3000", "https://h/x"));
         assert!(!on("http://h:3000/gitea", "https://h:3000/other-app"));
         assert!(!on("http://h:3000", "https://other:3000/x"));
@@ -1920,6 +2038,8 @@ mod tests {
         let origin = InstanceScope::of_origin(&u("http://h:3000/api/v1/user?sudo=bob"));
         assert!(origin.holds(&u("https://h:3000/elsewhere")));
         assert!(!origin.holds(&u("https://h/elsewhere")));
+        let origin = InstanceScope::of_origin(&u("http://h/api/v1/user"));
+        assert!(origin.holds(&u("https://h/elsewhere")));
     }
 
     /// Bug this prevents: `--insecure-skip-tls-verify` following a redirect to another host with
@@ -2247,6 +2367,24 @@ mod tests {
         }
     }
 
+    /// A write without a body is a write all the same: a redirect to another origin is not
+    /// followed, whatever the status, so another host's `200` never stands in for a `DELETE`
+    /// that was not done (fjo found `repo delete` saying done that way).
+    #[tokio::test]
+    async fn a_bodiless_write_is_never_followed_to_another_origin() {
+        for method in [Method::DELETE, Method::POST, Method::PUT] {
+            for status in [301, 302, 307, 308] {
+                let (port, seen) = recording_server(status, "http://localhost:{port}/api/v1/x");
+                let mut req = credentialed(method.clone(), port, OutBody::Empty);
+                req.url = format!("http://127.0.0.1:{port}/api/v1/start");
+                let (resp, seen) = send_in(scope(port, ""), req, &seen).await;
+                let stopped = resp.course.stopped_write.expect("stopped");
+                assert_eq!(stopped.why, WriteStop::LeftTheInstance, "{method} {status}");
+                assert_eq!(seen.len(), 1, "{method} {status}: followed to {:?}", seen.last());
+            }
+        }
+    }
+
     /// Bug this prevents: a signed request's redirect followed with its first signature, which
     /// Gitea refuses for the new path (a renamed repository's old name), or sent with it to
     /// another host. A hop on the instance is signed afresh for itself; a hop off it carries
@@ -2263,20 +2401,257 @@ mod tests {
             }
         }
         for (location, signature) in [
-            ("/api/v1/moved", Some("for GET /api/v1/moved")),
+            ("/api/v1/start/", Some("for GET /api/v1/start/")),
             ("http://localhost:{port}/asset", None),
         ] {
             let (port, seen) = recording_server(301, location);
-            let mut req = get(&format!("http://127.0.0.1:{port}/start"));
-            req.headers.insert("signature", "for GET /start".parse().expect("value"));
+            let mut req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+            req.headers.insert("signature", "for GET /api/v1/start".parse().expect("value"));
             req.headers.insert("digest", "SHA-512=abc".parse().expect("value"));
             let scope = scope(port, "").with_signer(std::sync::Arc::new(Stamp));
-            let (resp, seen) = send_in(scope, req, &seen).await;
+            let t =
+                ReqwestTransport::for_instance("gitea-core/test", &Connection::default(), scope)
+                    .expect("transport");
+            let resp = t.execute(req).await;
+            let seen = seen.lock().expect("log").clone();
 
-            assert_eq!(resp.status, 200, "{location}");
-            let hop = seen.last().expect("followed");
+            // `/start/` is answered with itself again: no longer the same request with a slash
+            // more or less, so not signed again.
+            assert_eq!(resp.is_ok(), signature.is_none(), "{location}: {resp:?}");
+            let hop = &seen[1];
             assert_eq!(hop.header("signature"), signature, "{location}");
             assert_eq!(hop.header("digest"), None, "{location}: the first request's digest");
+            assert_eq!(seen.len(), 2, "{location}");
+        }
+    }
+
+    /// Bug this prevents: the `Date` of a redirected signed request's answer read against the
+    /// `created` of its first signature, not that of the hop signed afresh that it answers, so
+    /// the clock was judged by a signature Gitea never saw. The course says which answered.
+    #[tokio::test]
+    async fn the_course_names_the_signature_its_answer_is_to() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Later;
+        impl HopSigner for Later {
+            fn sign(&self, req: &mut HttpRequest) -> Result<()> {
+                let value = r#"keyId="k",created=2000000000,signature="x""#;
+                req.headers.insert("signature", value.parse().expect("value"));
+                Ok(())
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            for answer in [
+                "HTTP/1.1 301 Moved\r\nLocation: /start/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let Ok((mut tcp, _)) = listener.accept().await else { return };
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let _ = tcp.write_all(answer.as_bytes()).await;
+            }
+        });
+        let mut req = get(&format!("http://127.0.0.1:{port}/start"));
+        let first = r#"keyId="k",created=1000000000,signature="x""#;
+        req.headers.insert("signature", first.parse().expect("value"));
+        let scope = scope(port, "").with_signer(std::sync::Arc::new(Later));
+        let t = ReqwestTransport::for_instance("gitea-core/test", &Connection::default(), scope)
+            .expect("transport");
+        let resp = t.execute(req).await.expect("answered");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.course.created, jiff::Timestamp::from_second(2_000_000_000).ok());
+    }
+
+    /// `req`, carrying a signature, sent through a transport for the instance on `port` that
+    /// signs a hop afresh; what it answered, and every request the server read.
+    async fn send_signed(
+        mut req: HttpRequest,
+        port: u16,
+        seen: &std::sync::Mutex<Vec<Seen>>,
+    ) -> (Result<Response>, Vec<Seen>) {
+        struct Stamp;
+        impl HopSigner for Stamp {
+            fn sign(&self, req: &mut HttpRequest) -> Result<()> {
+                req.headers.insert("signature", "afresh".parse().expect("value"));
+                Ok(())
+            }
+        }
+        req.headers.insert("signature", "first".parse().expect("value"));
+        let scope = scope(port, "").with_signer(std::sync::Arc::new(Stamp));
+        let t = ReqwestTransport::for_instance("gitea-core/test", &Connection::default(), scope)
+            .expect("transport");
+        let resp = t.execute(req).await;
+        (resp, seen.lock().expect("log").clone())
+    }
+
+    /// Bug this prevents: a server choosing, with a redirect, what the user's key signs. Gitea
+    /// compares neither the signed `Host` with its own address nor the digest with the body, so
+    /// a server a signed request is sent to can pass the signature on to another Gitea that has
+    /// the same key, and with a redirect it would choose the path and method signed as well.
+    #[tokio::test]
+    async fn a_signed_request_is_never_signed_again_for_what_the_server_chose() {
+        let json = || OutBody::Bytes {
+            mime: "application/json".to_owned(),
+            data: Bytes::from_static(b"{}"),
+        };
+        for (method, status, location) in [
+            (Method::GET, 307, "/api/v1/user/emails"),
+            (Method::GET, 302, "/api/v1/start"),
+            (Method::POST, 307, "/api/v1/next"),
+            (Method::POST, 308, "/api/v1/start/"),
+            (Method::DELETE, 307, "/api/v1/start"),
+        ] {
+            let (port, seen) = recording_server(status, location);
+            let mut req = get(&format!("http://127.0.0.1:{port}/start"));
+            req.method = method.clone();
+            if method == Method::POST {
+                req.body = json();
+            }
+            let (resp, seen) = send_signed(req, port, &seen).await;
+            let e = resp.expect_err(location);
+            let ErrorKind::RedirectRefused { reason, location: to } = e.kind() else {
+                panic!("{method} {location}: {e:?}")
+            };
+            assert_eq!(reason, &RedirectRefusal::Signed { renamed: None }, "{location}");
+            assert!(to.ends_with(location), "{to}");
+            assert_eq!(seen.len(), 1, "{method} {location}: followed to {:?}", seen.last());
+        }
+        // A write the server says is done, with its result elsewhere: done, the result unread.
+        let (port, seen) = recording_server(303, "/api/v1/next");
+        let mut req = get(&format!("http://127.0.0.1:{port}/start"));
+        (req.method, req.body) = (Method::POST, json());
+        let (resp, seen) = send_signed(req, port, &seen).await;
+        let e = resp.expect_err("not followed");
+        assert!(matches!(e.kind(), ErrorKind::RedirectedWrite { .. }), "{e:?}");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    /// Bug this prevents: a signed read refused when Gitea sends it on to a page of the instance
+    /// that is not its API (an attachment or an archive served from object storage with
+    /// `SERVE_DIRECT`, a web route), which a token's read follows. It is followed bare, as a
+    /// hop off the instance is: no signature, no credential, and an answer that is nobody's
+    /// account's view.
+    #[tokio::test]
+    async fn a_signed_read_sent_off_the_api_is_followed_bare() {
+        for method in [Method::GET, Method::HEAD] {
+            for location in ["/attachments/next", "/o/r/archive/main.zip"] {
+                let (port, seen) = recording_server(302, location);
+                let mut req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+                req.method = method.clone();
+                req.headers.insert("authorization", "token t".parse().expect("value"));
+                let (resp, seen) = send_signed(req, port, &seen).await;
+                let resp = resp.unwrap_or_else(|e| panic!("{method} {location}: {e}"));
+                let hop = resp.course.bare_hop.expect("a bare hop");
+                assert!(hop.url.ends_with(location), "{hop:?}");
+                assert_eq!(seen.len(), 2, "{method} {location}");
+                let bare = &seen[1];
+                assert_eq!(bare.header("signature"), None, "{method} {location}");
+                assert_eq!(bare.header("authorization"), None, "{method} {location}");
+            }
+        }
+    }
+
+    /// Bug this prevents: `gea run download` failing for an SSH-key login. Gitea answers an
+    /// artifact download with a redirect to a raw route that carries its own authorisation
+    /// (`sig` and `expires`), which is followed without the signature or any credential. Any
+    /// other address the server chose is still refused.
+    #[tokio::test]
+    async fn a_signed_read_follows_an_artifact_link_bare() {
+        let raw = "/api/v1/repos/o/r/actions/artifacts/7/zip/raw?sig=abc&expires=123";
+        let (port, seen) = recording_server(302, raw);
+        let req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+        let (resp, seen) = send_signed(req, port, &seen).await;
+        let resp = resp.expect("followed");
+        assert_eq!(resp.status, 200);
+        assert!(resp.course.bare_hop.is_some(), "its answer is no account's");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].line, format!("GET {raw}"));
+        assert_eq!(seen[1].header("signature"), None);
+        assert_eq!(seen[1].header("authorization"), None);
+        for other in [
+            "/api/v1/repos/o/r/actions/artifacts/7/zip/raw",
+            "/api/v1/repos/o/r/actions/artifacts/7/zip/raw?sig=abc",
+            "/api/v1/repos/o/r/actions/artifacts/7/zip?sig=abc&expires=123",
+            "/api/v1/orgs/o/members?sig=abc&expires=123",
+        ] {
+            let (port, seen) = recording_server(302, other);
+            let req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+            let (resp, seen) = send_signed(req, port, &seen).await;
+            assert!(resp.is_err(), "{other}");
+            assert_eq!(seen.len(), 1, "{other}");
+        }
+    }
+
+    /// Bug this prevents: a signed write redirected to itself again (over https, or with a
+    /// slash more or less) refused although the server chose nothing new. A `307` keeps the
+    /// method and the body, and the hop is signed for itself.
+    #[tokio::test]
+    async fn a_signed_write_follows_a_307_to_the_same_request() {
+        let (port, seen) = recording_server(307, "/api/v1/start/");
+        let mut req = get(&format!("http://127.0.0.1:{port}/api/v1/start"));
+        req.method = Method::POST;
+        req.body =
+            OutBody::Bytes { mime: "application/json".to_owned(), data: Bytes::from_static(b"{}") };
+        let (resp, seen) = send_signed(req, port, &seen).await;
+        // The server answers `/start/` with itself again, which is no longer the same request
+        // with a slash more or less.
+        assert!(resp.is_err(), "{resp:?}");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].line, "POST /api/v1/start/");
+        assert_eq!(seen[1].header("signature"), Some("afresh"));
+        assert_eq!(seen[1].body, "{}");
+    }
+
+    /// The redirects that ask for the same thing again are still followed, and signed for where
+    /// they lead; a renamed repository is told by its new name.
+    #[test]
+    fn a_signed_read_follows_a_slash_and_an_upgrade_to_https() {
+        let u = |s: &str| reqwest::Url::parse(s).expect("a url");
+        let (get, head, post, put) = (Method::GET, Method::HEAD, Method::POST, Method::PUT);
+        for (method, status, from, to, same) in [
+            (&get, 301, "http://h:3000/api/v1/a?x=1", "https://h:3000/api/v1/a?x=1", true),
+            // Both the schemes' default ports: the canonical upgrade.
+            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/a?x=1", true),
+            (&post, 308, "http://h/api/v1/a", "https://h/api/v1/a", true),
+            (&head, 302, "https://h/api/v1/a", "https://h/api/v1/a/", true),
+            (&get, 301, "https://h/api/v1/a/", "https://h/api/v1/a", true),
+            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/b?x=1", false),
+            (&get, 301, "http://h/api/v1/a?x=1", "https://h/api/v1/a?x=2", false),
+            (&get, 301, "https://h/api/v1/a", "https://h/api/v1/a//", false),
+            (&get, 301, "https://h/api/v1/a", "https://h/api/v1/a", false),
+            (&get, 301, "http://h/api/v1/a", "https://other/api/v1/a", false),
+            // Another port is another origin, perhaps another instance: no upgrade.
+            (&get, 301, "http://h:3000/api/v1/a", "https://h/api/v1/a", false),
+            (&post, 307, "http://h:3000/api/v1/a", "https://h:443/api/v1/a", false),
+            (&get, 301, "http://h:3000/api/v1/a", "https://h:3000/api/v1/a", true),
+            // A write goes on only as itself, method and body: a `307` or `308`.
+            (&post, 307, "http://h:3000/api/v1/a?x=1", "https://h:3000/api/v1/a?x=1", true),
+            (&put, 308, "https://h/api/v1/a", "https://h/api/v1/a/", true),
+            (&post, 301, "https://h/api/v1/a", "https://h/api/v1/a/", false),
+            (&post, 302, "http://h/api/v1/a", "https://h/api/v1/a", false),
+            (&post, 303, "https://h/api/v1/a", "https://h/api/v1/a/", false),
+            (&post, 307, "https://h/api/v1/a", "https://h/api/v1/b", false),
+        ] {
+            let status = StatusCode::from_u16(status).expect("a status");
+            let found = same_request(method, status, &u(from), &u(to));
+            assert_eq!(found, same, "{method} {status} {from} {to}");
+        }
+        let scope = InstanceScope::new(u("https://h/f"));
+        let new = |from: &str, to: &str| {
+            let at = |p: &str| u(&format!("https://h/f/api/v1{p}"));
+            renamed(&scope, &at(from), &at(to)).map(|slug| slug.to_string())
+        };
+        assert_eq!(new("/repos/o/r", "/repos/o/new").as_deref(), Some("o/new"));
+        assert_eq!(new("/repos/o/r?a=1", "/repos/p/new?a=1").as_deref(), Some("p/new"));
+        assert_eq!(new("/repos/o/r/pulls/3?a=1", "/repos/p/r/pulls/3?a=1").as_deref(), Some("p/r"));
+        for (from, to) in [
+            ("/repos/o/r/pulls/3", "/repos/o/new/issues/3"),
+            ("/repos/o/r?a=1", "/repos/o/new"),
+            ("/repos/o/r", "/repos/o/r/keys"),
+            ("/users/o", "/users/p"),
+        ] {
+            assert_eq!(new(from, to), None, "{from} {to}");
         }
     }
 
@@ -2574,5 +2949,28 @@ mod tests {
         assert_eq!(split_port("git.example.org"), ("git.example.org".to_owned(), 0));
         assert_eq!(split_port("[::1]:3000"), ("[::1]".to_owned(), 3000));
         assert_eq!(split_port("host:junk"), ("host:junk".to_owned(), 0));
+    }
+
+    /// Bug this prevents: the transport and the credential helper judging an http instance's
+    /// move to https by two rules, so a redirect a request followed was refused the token git
+    /// asked for, or the other way round; and a move from https down to http taken as the
+    /// same request.
+    #[test]
+    fn one_rule_judges_a_move_to_https() {
+        for (from, to, same) in [
+            ("http://h", "https://h", true),
+            ("http://h:3000", "https://h:3000", true),
+            ("http://h:443", "https://h", false),
+            ("http://h:3000", "https://h", false),
+            ("http://h", "https://h:80", false),
+            ("https://h", "http://h", false),
+            ("https://h:3000", "http://h:3000", false),
+            ("https://h", "https://h:443", true),
+            ("http://h", "http://h:3000", false),
+        ] {
+            let url = |s: &str| reqwest::Url::parse(s).expect("a URL");
+            let (a, b) = (url(from), url(to));
+            assert_eq!(crate::http::confine::same_port_upgraded(&a, &b), same, "{from} -> {to}");
+        }
     }
 }
