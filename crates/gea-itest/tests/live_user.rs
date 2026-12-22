@@ -687,13 +687,12 @@ fn creating_a_token_through_gea_hands_back_a_secret_that_authenticates() {
         ["user", "token", "create", "wanted", "--scope", "read:user", "--username", &name],
     );
     run.assert_ok("gea user token create, with the password on stdin");
-    let secret = run
-        .stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("token\t"))
-        .unwrap_or_else(|| panic!("no token line in the output:\n{}", run.stdout))
-        .trim()
-        .to_owned();
+    // Into a pipe the output is the token alone, exact bytes, as `TOKEN=$(…)` reads it.
+    let secret = run.stdout.clone();
+    assert!(
+        !secret.is_empty() && !secret.contains(['\n', '\t']),
+        "the output is the token alone: {secret:?}"
+    );
 
     let who = inst.gea_as(&secret, ["api", "user", "--jq", ".login"]);
     who.assert_ok("gea api user, with the freshly minted token");

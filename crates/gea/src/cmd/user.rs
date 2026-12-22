@@ -20,9 +20,9 @@
 //! # The `sha1` is shown once, and only once
 //!
 //! Gitea returns the token's plaintext exactly once, in the creation response; there is no route
-//! that can ever show it again. So `token create` prints it as its *result* on stdout (which is
-//! what makes `TOKEN=$(gea user token create ci --jq .sha1)` work) and says on stderr that this
-//! was the only chance. It is never written to a log, a config file, or a keyring by this command:
+//! that can ever show it again. So `token create` prints it as its *result* on stdout, the token
+//! alone (exact bytes into a pipe, so `TOKEN=$(gea user token create ci)` works, as does
+//! `--jq .sha1`), and says on stderr that this was the only chance, with its name, id and scopes. It is never written to a log, a config file, or a keyring by this command:
 //! storing it is `gea auth login`'s job, and doing it in two places would mean two places to leak
 //! from.
 
@@ -655,15 +655,34 @@ async fn token_create(
             "note: no --scope was specified. Token access is limited, and scopes cannot be changed later.",
         );
     }
-    emit.detail(
-        support::to_value(&created)?,
-        vec![
-            ("name".to_owned(), Cell::name(created.name.clone())),
-            ("id".to_owned(), Cell::name(created.id.to_string())),
-            ("scopes".to_owned(), Cell::name(created.scopes.join(", "))),
-            ("token".to_owned(), Cell::name(created.sha1.clone())),
-        ],
-    )
+    if !emit.machine() {
+        support::note(
+            rt.term(),
+            &format!(
+                "created token {} (id {}) with scopes {}",
+                crate::output::table::defang_line(&created.name),
+                created.id,
+                crate::output::table::defang_line(&support::render::dash(
+                    &created.scopes.join(", ")
+                )),
+            ),
+        );
+    }
+    print_created(emit, &created)
+}
+
+/// The created token as the command's output: with `--json`, `--jq` or `--template` the whole
+/// record; otherwise the token alone, through the one credential printer (exact bytes into a
+/// pipe or `--output`, a line on a terminal), as `auth token` and `runner token` print theirs.
+fn print_created(emit: &mut Emit, created: &AccessToken) -> Result<()> {
+    if emit.machine() {
+        return emit.detail_names(support::to_value(created)?, vec![]);
+    }
+    if emit.term().tty {
+        emit.credential(&format!("{}\n", created.sha1))
+    } else {
+        emit.credential(&created.sha1)
+    }
 }
 
 async fn token_delete(
@@ -929,7 +948,9 @@ mod tests {
 
     /// `token create` prints the value once and says so. Bug this prevents: the `sha1` being
     /// dropped from the output (Gitea can never show it again), or being written to stderr where
-    /// `$(…)` cannot capture it.
+    /// `$(…)` cannot capture it; and, into a pipe or `--output`, a `name<TAB>…` table instead of
+    /// the token, so `TOKEN=$(gea user token create ci)` held four rows. The token is the
+    /// output, through the one credential printer, exact bytes into a pipe.
     #[tokio::test]
     async fn a_created_token_reports_its_value_on_stdout() {
         let created = AccessToken {
@@ -944,23 +965,22 @@ mod tests {
             &GlobalOpts::default(),
             FieldTable::Op("userCreateToken"),
             &Term::piped(),
-            |e| {
-                e.detail(
-                    serde_json::to_value(&created).unwrap(),
-                    vec![
-                        ("name".to_owned(), Cell::name(created.name.clone())),
-                        ("token".to_owned(), Cell::name(created.sha1.clone())),
-                    ],
-                )
-            },
+            |e| print_created(e, &created),
         );
-        assert!(out.contains("0123456789abcdef"), "{out}");
+        assert_eq!(out, "0123456789abcdef");
+        let out = crate::cmd::support::testing::emitted(
+            &GlobalOpts::default(),
+            FieldTable::Op("userCreateToken"),
+            &crate::cmd::support::testing::plain_tty(),
+            |e| print_created(e, &created),
+        );
+        assert_eq!(out, "0123456789abcdef\n");
         // And `--jq .sha1` is the scriptable form, which requires the field to survive projection.
         let out = crate::cmd::support::testing::emitted(
             &GlobalOpts { jq: Some(".sha1".into()), ..Default::default() },
             FieldTable::Op("userCreateToken"),
             &Term::piped(),
-            |e| e.detail_names(serde_json::to_value(&created).unwrap(), vec![]),
+            |e| print_created(e, &created),
         );
         assert_eq!(out, "0123456789abcdef\n");
     }
