@@ -256,6 +256,22 @@ fn delete_works_where_pull_requests_are_turned_off() {
     assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branches/feature"]);
 }
 
+/// A list of pull requests that cannot be read (a server error) says nothing about who uses the
+/// branch: nothing is deleted, rather than closing pull requests unseen.
+#[test]
+fn delete_refuses_when_the_pull_requests_cannot_be_read() {
+    let fake = Arc::new(server_from(t::on(
+        t::transport(),
+        "GET",
+        "/api/v1/repos/o/r/pulls",
+        Canned::json(500, r#"{"message":"boom"}"#),
+    )));
+    let (result, _) =
+        t::run_captured(&["branch", "delete", "feature", "--yes"], fake.clone(), t::checkout);
+    assert!(result.is_err(), "refused");
+    assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+}
+
 #[test]
 fn delete_needs_yes_without_a_terminal() {
     let (result, _, fake) = run(&["branch", "delete", "feature"]);
