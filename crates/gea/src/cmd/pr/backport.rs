@@ -896,7 +896,9 @@ impl Job<'_> {
     /// Abort the cherry-pick, remove the worktree, and delete the backport branch.
     fn undo(&self, tree: &dyn GitCtx, worktree: &str) {
         abort_pick(tree);
-        remove_worktree(self.git, Some(tree), worktree);
+        // gea's own scratch worktree, made for this pick a moment ago and its pick aborted: no
+        // work of anyone's is in it, and whatever the failed pick left goes with it.
+        remove_scratch_worktree(self.git, worktree);
         if !self.forget() {
             support::warn(&undo_left(self.branch));
         }
@@ -1002,21 +1004,35 @@ fn remove_worktree(git: &dyn GitCtx, tree: Option<&dyn GitCtx>, worktree: &str) 
         }
     }
     match git.try_run(&["worktree", "remove", worktree]) {
-        Ok(out) if out.ok => {
-            // The empty directories it leaves under `gea/backport` (a branch named `fix/x` makes
-            // `fix/`), up to and including `gea/` itself; a worktree outside it (recorded by an
-            // older gea, or by hand) has no directory above it that is gea's to remove.
-            let Some(top) = Path::new(worktree).ancestors().find(|a| a.ends_with("gea/backport"))
-            else {
-                return;
-            };
-            let stop = top.parent().and_then(Path::parent);
-            for dir in Path::new(worktree).ancestors().skip(1) {
-                if Some(dir) == stop || std::fs::remove_dir(dir).is_err() {
-                    break;
-                }
-            }
+        Ok(out) if out.ok => remove_empty_parents(worktree),
+        Ok(out) => warn_kept(worktree, out.stderr.trim()),
+        Err(e) if gitea_core::dry_run::withheld(&e) => {}
+        Err(e) => warn_kept(worktree, &e.to_string()),
+    }
+}
+
+/// The empty directories a removed worktree leaves under `gea/backport` (one an older gea made
+/// for a branch named `fix/x` leaves `fix/`), up to and including `gea/` itself; a worktree
+/// outside it (recorded by an older gea, or by hand) has no directory above it that is gea's.
+fn remove_empty_parents(worktree: &str) {
+    let Some(top) = Path::new(worktree).ancestors().find(|a| a.ends_with("gea/backport")) else {
+        return;
+    };
+    let stop = top.parent().and_then(Path::parent);
+    for dir in Path::new(worktree).ancestors().skip(1) {
+        if Some(dir) == stop || std::fs::remove_dir(dir).is_err() {
+            break;
         }
+    }
+}
+
+/// Remove the scratch worktree of a backport that is being undone, `--force`: [`Job::undo`] made it
+/// for this run's pick and aborted that pick, so nothing in it is anyone's work, and a file the
+/// failed pick left would otherwise keep it. Never for a worktree a user may have worked in
+/// ([`remove_worktree`] is for those).
+fn remove_scratch_worktree(git: &dyn GitCtx, worktree: &str) {
+    match git.try_run(&["worktree", "remove", "--force", worktree]) {
+        Ok(out) if out.ok => remove_empty_parents(worktree),
         Ok(out) => warn_kept(worktree, out.stderr.trim()),
         Err(e) if gitea_core::dry_run::withheld(&e) => {}
         Err(e) => warn_kept(worktree, &e.to_string()),
@@ -2159,7 +2175,8 @@ mod tests {
             "{lines}"
         );
         assert!(lines.contains("cherry-pick --abort"), "{lines}");
-        assert!(lines.contains(&format!("worktree remove {WORKTREE}")), "{lines}");
+        // Undone: gea's own scratch worktree, its pick aborted, removed whatever it holds.
+        assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
         assert!(lines.contains("branch -D --end-of-options backport-42-release-1"), "{lines}");
         assert!(!git.command_lines().iter().any(|l| l.starts_with("checkout")), "{lines}");
 
@@ -2346,7 +2363,7 @@ mod tests {
             assert!(e.to_string().contains("two"), "{e}");
             let lines = git.command_lines().join("\n");
             assert!(lines.contains("cherry-pick --abort"), "keep={keep}: {lines}");
-            assert!(lines.contains(&format!("worktree remove {WORKTREE}")), "{lines}");
+            assert!(lines.contains(&format!("worktree remove --force {WORKTREE}")), "{lines}");
             assert!(
                 lines.contains("branch -D --end-of-options backport-42-release-1"),
                 "keep={keep}: {lines}"
