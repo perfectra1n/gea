@@ -1015,7 +1015,11 @@ impl Client {
         let (Ok(owner), Ok(repo)) = (encode::seg(owner), encode::seg(repo)) else {
             return RepoProbe::NotAttempted;
         };
-        let path = format!("/repos/{owner}/{repo}");
+        self.probe_path(&format!("/repos/{owner}/{repo}")).await
+    }
+
+    /// Whether the object at `path` (`/repos/o/r`, `/users/alice`) is there, by one `GET` of it.
+    async fn probe_path(&self, path: &str) -> RepoProbe {
         match self.dispatch_as(&Request::get(path), None, OnRedirectedWrite::Refuse).await {
             // A host a redirect led to says nothing about the repository.
             Ok(Dispatched { hop: Some(_), .. }) => RepoProbe::NotAttempted,
@@ -1604,6 +1608,7 @@ impl Client {
             settings_url: self.settings_url(),
             instance: self.cached_caps().and_then(|c| c.instance_label()),
             repo_probe: RepoProbe::NotAttempted,
+            holder_probe: RepoProbe::NotAttempted,
             uploading: None,
             // The routes the client registered.
             routes: None,
@@ -1621,6 +1626,12 @@ impl Client {
             && let Some((owner, repo)) = classify::probe_target(status, &path)
         {
             cctx.repo_probe = self.probe_repo(&owner, &repo).await;
+        }
+        // And for a user's, an organization's or a team's sub-route, the holder.
+        if self.inner.probe_404
+            && let Some(holder) = classify::holder_probe_target(status, &path)
+        {
+            cctx.holder_probe = self.probe_path(&holder).await;
         }
 
         let kind = classify::classify(status, headers, body, &cctx);
@@ -2931,6 +2942,40 @@ mod tests {
         };
         assert_eq!((*kind, id.as_str()), (crate::error::Resource::PullRequest, "4212"));
         assert_eq!(t.calls_to(&Method::GET, "/api/v1/repos/o/r").len(), 1, "exactly one probe");
+    }
+
+    /// The same for a user's, an organization's or a team's sub-route: the holder is probed,
+    /// and found, the route is what is missing, not the holder.
+    #[tokio::test]
+    async fn a_404_under_a_user_probes_the_user() {
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(
+                    Method::GET,
+                    "/api/v1/users/alice/heatmap",
+                    Canned::json(404, r#"{"message":"not found"}"#),
+                )
+                .on(Method::GET, "/api/v1/users/alice", Canned::json(200, r#"{"id":1}"#)),
+        );
+        let c = client_from(t.clone());
+        let e = c.value(Request::get("/users/alice/heatmap")).await.unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::RouteNotFound { .. }), "{:?}", e.kind());
+        assert_eq!(t.calls_to(&Method::GET, "/api/v1/users/alice").len(), 1, "one probe");
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(
+                    Method::GET,
+                    "/api/v1/users/alice/heatmap",
+                    Canned::json(404, r#"{"message":"not found"}"#),
+                )
+                .on(Method::GET, "/api/v1/users/alice", Canned::json(404, r#"{"message":"x"}"#)),
+        );
+        let c = client_from(t.clone());
+        let e = c.value(Request::get("/users/alice/heatmap")).await.unwrap_err();
+        let ErrorKind::ResourceNotFound { kind, id, .. } = e.kind() else {
+            panic!("expected ResourceNotFound, got {:?}", e.kind());
+        };
+        assert_eq!((*kind, id.as_str()), (crate::error::Resource::User, "alice"));
     }
 
     #[tokio::test]

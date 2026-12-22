@@ -168,6 +168,9 @@ pub struct ClassifyCtx {
     /// From `/version`, for a `RouteNotFound` message. Display only.
     pub instance: Option<String>,
     pub repo_probe: RepoProbe,
+    /// What the probe of the user, organization or team a 404's route goes past found
+    /// ([`holder_probe_target`]); `NotAttempted` names the route, never the holder.
+    pub holder_probe: RepoProbe,
     /// What was being uploaded, for a `413`.
     pub uploading: Option<String>,
     /// The route table to name a missing thing by; `None` is the one the client registered
@@ -692,7 +695,18 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     }
 
     // The root is a collection itself (`/users/{username}`, `/orgs/{org}`), so it is walked too.
-    let (kind, id, org) = name_path(routes_of(ctx), &segs, &ctx.method);
+    // A known root alone (`/settings`, `/repos`) names nothing: its route is what is missing.
+    let (kind, id, org) = match segs.as_slice() {
+        [_] => (UNNAMED, String::new(), None),
+        _ => name_path(routes_of(ctx), &segs, &ctx.method),
+    };
+    // A route past a user, an organization or a team that names the holder itself: only its own
+    // probe can tell a missing holder from a sub-route this Gitea does not have, as the
+    // repository's probe does for a repository. Found, or not asked, the route is missing.
+    let names_its_holder =
+        HOLDERS.contains(root) && segs.len() > 2 && segs.get(1) == Some(&id.as_str());
+    let id =
+        if names_its_holder && ctx.holder_probe != RepoProbe::Missing { String::new() } else { id };
     if id.is_empty() {
         // A known root with no identifier in it — `/notifications`, say. Nothing was named, so
         // nothing can be missing; the endpoint must be. (The repository branch above cannot use
@@ -1238,6 +1252,25 @@ pub fn repo_slug_of(path: &str) -> Option<String> {
         ["repos", owner, repo, ..] if !owner.is_empty() && !repo.is_empty() => {
             Some(format!("{owner}/{repo}"))
         }
+        _ => None,
+    }
+}
+
+/// The roots whose second segment is a holder a 404 under it may be about: a user, an
+/// organization, a team. Probed as a repository is ([`holder_probe_target`]).
+const HOLDERS: &[&str] = &["users", "orgs", "teams"];
+
+/// The holder a 404 under a user's, an organization's or a team's route warrants probing:
+/// `/users/{u}`, `/orgs/{o}` or `/teams/{id}`, for a path that goes on past it. A path that
+/// ends on the holder needs none: the request was the probe.
+pub fn holder_probe_target(status: u16, path: &str) -> Option<String> {
+    if status != 404 {
+        return None;
+    }
+    let p = api_path(path);
+    let segs: Vec<&str> = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        [root, holder, _, ..] if HOLDERS.contains(root) => Some(format!("/{root}/{holder}")),
         _ => None,
     }
 }
@@ -1866,11 +1899,62 @@ mod tests {
         c.method = method.into();
         c.path = path.into();
         c.repo_probe = RepoProbe::Exists;
+        // The holder's probe found it gone, as the repository's would: what a route past it
+        // names then is the holder.
+        c.holder_probe = RepoProbe::Missing;
         match classify_404(&ServerBody::default(), path, &c) {
             ErrorKind::ResourceNotFound { kind, id, org, .. } => (kind, id, org),
             ErrorKind::RouteNotFound { .. } => (UNNAMED, "<route>".to_owned(), None),
             other => panic!("{path}: {other:?}"),
         }
+    }
+
+    /// Bug this prevents: an older Gitea without a user's, an organization's or a team's
+    /// sub-route answering 404, reported as "there is no user alice" though alice is there.
+    /// The holder is named missing only once its own probe says so; found, or not asked, the
+    /// route is what is missing. A route that ends on the holder needs no probe.
+    #[test]
+    fn a_holder_is_named_missing_only_once_its_probe_says_so() {
+        let classify_with = |method: &str, path: &str, probe: RepoProbe| {
+            let mut c = ctx();
+            c.method = method.into();
+            c.path = path.into();
+            c.holder_probe = probe;
+            match classify_404(&ServerBody::default(), path, &c) {
+                ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
+                ErrorKind::RouteNotFound { .. } => (UNNAMED, "<route>".to_owned()),
+                other => panic!("{path}: {other:?}"),
+            }
+        };
+        for (method, path, kind, id) in [
+            ("GET", "/users/alice/activities/feeds", Resource::User, "alice"),
+            ("GET", "/teams/7/activities/feeds", Resource::Team, "7"),
+            ("POST", "/orgs/acmee/teams", Resource::Org, "acmee"),
+        ] {
+            let missing = classify_with(method, path, RepoProbe::Missing);
+            assert_eq!(missing, (kind, id.to_owned()), "{path}");
+            for probe in [RepoProbe::Exists, RepoProbe::NotAttempted] {
+                let (_, id) = classify_with(method, path, probe);
+                assert_eq!(id, "<route>", "{path} with {probe:?}");
+            }
+        }
+        assert_eq!(
+            classify_with("GET", "/users/alice", RepoProbe::NotAttempted),
+            (Resource::User, "alice".to_owned())
+        );
+        assert_eq!(
+            holder_probe_target(404, "/api/v1/users/alice/activities/feeds").as_deref(),
+            Some("/users/alice")
+        );
+        assert_eq!(
+            holder_probe_target(404, "/api/v1/orgs/acme/teams").as_deref(),
+            Some("/orgs/acme")
+        );
+        assert_eq!(holder_probe_target(404, "/api/v1/users/alice"), None);
+        assert_eq!(holder_probe_target(500, "/api/v1/users/alice/feeds"), None);
+        // A path of one word, a known root alone, names nothing: the route is missing.
+        assert_eq!(classify_with("GET", "/settings", RepoProbe::NotAttempted).1, "<route>");
+        assert_eq!(classify_with("GET", "/repos", RepoProbe::NotAttempted).1, "<route>");
     }
 
     /// Bug this prevents: a route a word or two past its holder reported as a missing route or
@@ -2043,6 +2127,7 @@ mod tests {
             let mut c = ctx();
             c.path = filled.clone();
             c.repo_probe = RepoProbe::Exists;
+            c.holder_probe = RepoProbe::Missing;
             let last = segs.last().copied().unwrap_or_default();
             // A route under a feature past its last parameter reads as its collection: the
             // holder need not be what is missing.
@@ -2093,6 +2178,7 @@ mod tests {
         let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
         assert!(text.contains("there is no user alice"), "{text}");
         c.path = "/api/v1/orgs/acme/teams".into();
+        c.holder_probe = RepoProbe::Missing;
         let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
         assert!(text.contains("there is no organization acme"), "{text}");
     }
