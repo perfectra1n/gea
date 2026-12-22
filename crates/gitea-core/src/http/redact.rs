@@ -208,8 +208,10 @@ fn url_or_urls_in(s: &str) -> Cow<'_, str> {
 /// - a scheme-relative `//user:pass@host/…` one, by [`url()`] too;
 /// - a `user:pass@host` with no scheme at all, including scp-style `user:pass@host:owner/repo`:
 ///   what stands before the `@` is masked. It must go on like an address, with a path after
-///   the host (`…@host/x`, `…@host:o/r`), and its user must be no scheme written without `//`
-///   (`mailto:`, `npm:`), since `cc:bob@example.com` and `npm:react@18.2.0` are written alike.
+///   the host (`…@host/x`, `…@host:o/r`) or a dotted host that ends it, and its user must be
+///   no scheme written without `//` (`mailto:`, `npm:`), since `cc:bob@example.com` and
+///   `npm:react@18.2.0` are written alike. A commit trailer's or mail header's word
+///   (`Signed-off-by:alice@example.com`, `To:bob@example.com`) needs the path.
 ///
 /// A plain login with no password (`git@host:owner/repo.git`, scp's usual form) is left alone:
 /// it hides nothing, and rewriting it would only make a remote unrecognisable. So are `a:b` and
@@ -290,7 +292,12 @@ fn bare_addresses_in_text(s: &str) -> Cow<'_, str> {
         floor = at + 1;
         let start = pending.or_else(|| credential_start(&s[from..at]).map(|i| from + i));
         let Some(start) = start else { continue };
-        if host_with_path(&s[at + 1..], s[..start].ends_with("//")) {
+        let scheme_relative = s[..start].ends_with("//");
+        // A trailer or header in front of an address (`Signed-off-by:alice@example.com`) is
+        // no credential unless an address's path follows the host.
+        let user = s[start..at].split(':').next().unwrap_or_default();
+        let may_end = scheme_relative || !is_header_word(user);
+        if host_with_path(&s[at + 1..], scheme_relative, may_end) {
             out.push_str(&s[emitted..start]);
             out.push_str(MASK);
             emitted = at;
@@ -335,6 +342,16 @@ fn credential_start(before: &str) -> Option<usize> {
     (!user.is_empty() && !password.is_empty() && !scheme_like).then_some(start)
 }
 
+/// Mail headers that name an address, written `To:bob@example.com`.
+const HEADERS: &[&str] = &["to", "from", "cc", "bcc", "sender", "author", "committer"];
+
+/// Whether `user`, what stands before the `:` of a `user:password@`, reads as a commit trailer
+/// or mail header naming an address (`Signed-off-by`, `Co-authored-by`, `Reply-To`, `To`,
+/// `From`): every trailer has a `-`, which a user name in front of a password seldom has.
+fn is_header_word(user: &str) -> bool {
+    user.contains('-') || HEADERS.iter().any(|h| h.eq_ignore_ascii_case(user))
+}
+
 /// Digest algorithms, which an image reference writes after an `@` (`nginx:1.25@sha256:…`):
 /// never a host.
 const DIGESTS: &[&str] =
@@ -345,8 +362,9 @@ const DIGESTS: &[&str] =
 /// After `//` any host will do. With no scheme at all the host must be a real one, a dotted
 /// name with a path (`host.example/x`, `host.example:o/r`) or a name and a port with one
 /// (`gitea:3000/x`), and no digest algorithm: `x@y`, `react@18.2.0` and an image's
-/// `name:tag@sha256:…` are none.
-fn host_with_path(after: &str, scheme_relative: bool) -> bool {
+/// `name:tag@sha256:…` are none. A dotted host may also end the address (`…@git.example.org`
+/// at the end of a line) when `may_end`: not after a trailer's or header's word.
+fn host_with_path(after: &str, scheme_relative: bool, may_end: bool) -> bool {
     // Read no further than the next `@` or space: what follows another `@` is that one's.
     let host_len = after
         .find(|c: char| matches!(c, '/' | ':' | '?' | '#' | '@') || c.is_whitespace())
@@ -363,7 +381,7 @@ fn host_with_path(after: &str, scheme_relative: bool) -> bool {
     // git.example.org` is a credential in front of a host as much as one with a path is.
     let ends =
         path.is_empty() || path.starts_with(['?', '#']) || path.starts_with(char::is_whitespace);
-    if host.contains('.') && ends {
+    if host.contains('.') && ends && may_end {
         return true;
     }
     if scheme_relative || host.contains('.') {
@@ -1325,6 +1343,12 @@ mod tests {
             "image registry.test/app:1.0@sha256:4c0f1e5b0c3d",
             "pin app:1.0@sha512:ab12/cd",
             "u:p@h/x",
+            // A commit trailer or mail header written without its space names an address, and
+            // no host follows it: no credential.
+            "Signed-off-by:alice@example.com",
+            "Co-authored-by:bob@example.org and more",
+            "To:bob@example.com",
+            "From:alice@example.com?",
         ] {
             assert_eq!(urls_in_text(text), text, "{text}");
         }
