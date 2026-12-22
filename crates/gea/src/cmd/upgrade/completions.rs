@@ -65,6 +65,15 @@ fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
          `gea completion SHELL > FILE`"
             .to_owned()
     })?;
+    // A script changed by hand (a line added after gea's marker) is someone's own: left as it
+    // is, and said.
+    if crate::cmd::completion::edited(&installed) {
+        return Err(format!(
+            "it was changed after gea wrote it, so it was left as it is; to bring it up to date, \
+             write it again with `gea completion {} > FILE` and add your lines back",
+            file.shell
+        ));
+    }
     let kind = crate::cmd::completion::kind_of(&installed);
     let output = Command::new(binary)
         .args(crate::cmd::completion::regenerate_args(file.shell, kind))
@@ -179,6 +188,25 @@ mod tests {
         std::fs::write(&fish, "x\n# gea 0.0.1 dynamic completion\n").unwrap();
         refresh(&bin, &installed(&host(root), root));
         assert_eq!(std::fs::read_to_string(&fish).unwrap(), "# args: completion fish\n");
+    }
+
+    /// Bug this prevents: a completion script someone added a line to (an alias's completion,
+    /// a `source` after it) taken for an old static one, because its marker was no longer the
+    /// last line, and overwritten on upgrade, losing the line. A script with gea's marker that
+    /// does not end with it was changed by hand: it is left as it is, and said.
+    #[test]
+    #[cfg(unix)]
+    fn a_script_someone_added_to_is_left_and_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fish = root.join(".config/fish/completions/gea.fish");
+        std::fs::create_dir_all(fish.parent().unwrap()).unwrap();
+        let edited = "complete -c gea\n# gea 0.0.1 dynamic completion\ncomplete -c g -w gea\n";
+        std::fs::write(&fish, edited).unwrap();
+        let bin = fake_binary(root, r##"echo "# args: $*""##);
+        let results = refresh(&bin, &installed(&host(root), root));
+        assert!(results[0].1.as_ref().is_err_and(|e| e.contains("changed")), "{results:?}");
+        assert_eq!(std::fs::read_to_string(&fish).unwrap(), edited);
     }
 
     /// A script that cannot be read (not UTF-8 or UTF-16) is left as it is, and said: its kind

@@ -603,6 +603,15 @@ pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) ->
         let problem = match text.as_deref() {
             None => format!("cannot read {}", path.display()),
             Some(t) if crate::cmd::completion::is_current(t) => continue,
+            // Someone's own lines are in it: said, with no command that writes over them.
+            Some(t) if crate::cmd::completion::edited(t) => {
+                problems.push(format!(
+                    "{} was changed after gea wrote it; write it again with `gea completion \
+                     {shell}` and add your lines back to bring it up to date",
+                    path.display()
+                ));
+                continue;
+            }
             Some(_) => format!("{} was written by another version of gea", path.display()),
         };
         problems.push(problem);
@@ -918,6 +927,18 @@ mod tests {
         let git = FakeGit::repo().with_remote("origin", "https://forge.test/o/r.git");
         let l = local(&env, hosts_file(dir.path(), ONE), git, &GlobalOpts::default());
         assert!(ssh(l.git.as_ref(), &l).is_none());
+    }
+
+    /// Bug this prevents: doctor's fix for a completion script someone added a line to
+    /// overwriting it with a fresh one, losing their line. Such a script is said to be changed
+    /// by hand, with no command that writes over it.
+    #[test]
+    fn a_completion_script_changed_by_hand_gets_no_overwrite() {
+        let path = PathBuf::from("/c/gea.fish");
+        let edited = Some("complete -c gea\n# gea 0.0.1 dynamic completion\nmine\n".to_owned());
+        let c = completion(&[("fish".to_owned(), path, edited)], "gea");
+        assert!(c.detail.contains("changed"), "{}", c.detail);
+        assert!(c.fix.is_none(), "{:?}", c.fix);
     }
 
     #[test]

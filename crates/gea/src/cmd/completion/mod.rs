@@ -308,6 +308,19 @@ pub fn kind_of(script: &str) -> Kind {
     }
 }
 
+/// Whether `script` was changed by hand after gea wrote it: it holds gea's marker, but does not
+/// end with it (a line was added after it). Such a script is never overwritten. One with no
+/// marker at all is an old gea's, from before markers.
+pub fn edited(script: &str) -> bool {
+    let is_marker = |line: &str| {
+        matches!(
+            line.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["#", "gea", _, "dynamic" | "static", "completion"]
+        )
+    };
+    script.lines().any(|l| is_marker(l.trim())) && !last_line(script).is_some_and(is_marker)
+}
+
 /// The arguments that regenerate a script of `kind` for `shell`: `completion <shell>`, with
 /// `--static` for a static one.
 pub fn regenerate_args(shell: &str, kind: Kind) -> Vec<&str> {
