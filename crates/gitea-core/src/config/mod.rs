@@ -1054,6 +1054,36 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: an error inside a `[[hosts]]` entry losing its line, or the key it is
+    /// about, once the file keeps keys it does not know (a flattened table, through which serde
+    /// passes the entries as values it has already read).
+    #[test]
+    fn an_error_in_a_host_entry_keeps_its_line_and_key() {
+        let dir = tmp();
+        let path = dir.path().join(HOSTS_FILE);
+        for (text, at, said) in [
+            (
+                "future = 1\n\n[[hosts]]\nurl = \"https://h\"\n",
+                "line 3, column 1: ",
+                "a key that must be set is missing: `name`",
+            ),
+            (
+                "future = 1\n\n[[hosts]]\nname = \"h\"\nlogins = 7\n",
+                "line 5, column 10: ",
+                "a value of the wrong type",
+            ),
+            (
+                "future = 1\n\n[[hosts]]\nname = \"h\"\n\n[[hosts.logins]]\ntoken = \"t\"\n",
+                "line 6, column 1: ",
+                "a key that must be set is missing: `user`",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let e = Hosts::load_at(&path).map(|_| ()).expect_err(text).to_string();
+            assert!(e.contains(&format!("{at}{said}")), "{text:?}: {e}");
+        }
+    }
+
     /// Bug this prevents: a quoted key that holds an escape sequence (`"\u001b[31m" = 1`)
     /// printed in backticks as it is, so the terminal ran it. A key is shown only when it is a
     /// bare key, which has nothing a terminal acts on.
