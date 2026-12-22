@@ -55,13 +55,13 @@ fn recording_host() -> (String, Heads) {
 /// and headers), so a test sees which credential reached which path. Returns
 /// `http://127.0.0.1:PORT` and the heads.
 fn recording_host_answering(status: &'static str, extra: &'static str) -> (String, Heads) {
-    recording_host_routing(move |_| (status, extra.to_owned()))
+    recording_host_routing(move |_| (status, extra.to_owned(), "{}"))
 }
 
 /// [`recording_host_answering`], answering each request with what `route` makes of its request
-/// line (`GET /api/v1/user HTTP/1.1`): a status and header lines.
+/// line (`GET /api/v1/user HTTP/1.1`): a status, header lines and a body.
 fn recording_host_routing(
-    route: impl Fn(&str) -> (&'static str, String) + Send + 'static,
+    route: impl Fn(&str) -> (&'static str, String, &'static str) + Send + 'static,
 ) -> (String, Heads) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -80,9 +80,8 @@ fn recording_host_routing(
                 }
                 head.push_str(&line);
             }
-            let (status, extra) = route(head.lines().next().unwrap_or_default());
+            let (status, extra, body) = route(head.lines().next().unwrap_or_default());
             heads.lock().unwrap().push(head);
-            let body = "{}";
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\n\
@@ -305,9 +304,9 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
 fn the_root_instances_token_never_reaches_one_saved_below_it() {
     let (base, seen) = recording_host_routing(|line| {
         if line.starts_with("GET /api/v1/user ") {
-            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned())
+            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned(), "{}")
         } else {
-            ("200 OK", String::new())
+            ("200 OK", String::new(), "{}")
         }
     });
     let name = base.trim_start_matches("http://").to_owned();
@@ -512,9 +511,9 @@ fn a_host_named_over_https_by_any_source_is_refused_and_the_remedy_works() {
 fn every_client_keeps_the_root_token_from_an_instance_below_it() {
     let (base, seen) = recording_host_routing(|line| {
         if line.starts_with("GET /api/v1/user ") {
-            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned())
+            ("302 Found", "Location: /sub/api/v1/user\r\n".to_owned(), "{}")
         } else {
-            ("200 OK", String::new())
+            ("200 OK", String::new(), "{}")
         }
     });
     let name = base.trim_start_matches("http://").to_owned();
@@ -533,4 +532,64 @@ fn every_client_keeps_the_root_token_from_an_instance_below_it() {
     for head in got.iter().filter(|h| h.starts_with("GET /sub/")) {
         assert!(!head.contains("root-token"), "{head}");
     }
+}
+
+/// Bug this prevents: an instance at the root of an address, set up for git before another was
+/// saved under a prefix of it, left without `useHttpPath`, so git kept asking about it without
+/// the path and the helper, unable to tell the two apart, answered nothing: every push to the
+/// root instance failed. Logging in to the second has git send the path for the first, and
+/// `auth status` says when it does not.
+#[test]
+fn saving_an_instance_beside_one_set_up_for_git_keeps_git_answered() {
+    let (base, _) = recording_host_routing(|line| {
+        if line.contains("/api/v1/user ") {
+            ("200 OK", String::new(), r#"{"id":1,"login":"me"}"#)
+        } else {
+            ("200 OK", String::new(), "{}")
+        }
+    });
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "root-token")]);
+    let gitconfig = dir.path().join("gitconfig");
+    let gea = || {
+        let mut c = cmd(dir.path());
+        c.env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        c
+    };
+    let use_path = || {
+        let out = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(&gitconfig)
+            .args(["--get", &format!("credential.{base}.useHttpPath")])
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let out = gea().args(["auth", "setup-git", "--host", &name]).output().expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(use_path(), "", "one instance on the address needs no path");
+
+    // Saved beside it by hand: auth status says so.
+    let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
+    let sub = host_entry(&format!("{name}/sub"), &format!("{base}/sub"), "sub-token");
+    std::fs::write(dir.path().join("hosts.toml"), format!("{saved}{sub}")).unwrap();
+    let out = gea().args(["auth", "status"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains(&format!("git asks gea about {base} without")), "{said}");
+    std::fs::write(dir.path().join("hosts.toml"), saved).unwrap();
+
+    // Saved by logging in: git is told to send the path.
+    let out = gea()
+        .args(["auth", "login", "--host", &format!("{base}/sub"), "--with-token"])
+        .write_stdin("sub-token\n")
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(use_path(), "true");
+    let out = gea().args(["auth", "status"]).output().expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("without the repository's path"), "{said}");
 }

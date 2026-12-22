@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args as ClapArgs;
-use gitea_core::config::{HostEntry, HostKey, Insecure};
+use gitea_core::config::{HostEntry, HostKey, Hosts, Insecure, Origin};
+use gitea_core::context::GitCtx;
 use gitea_core::context::git::{GitTls, InstanceRoot};
 use gitea_core::dry_run::{Withheld, WithheldCommand, shell_word};
 use gitea_core::error::{Error, ErrorKind, Result};
@@ -411,6 +412,54 @@ fn needing_the_path(saved: &[HostEntry], entry: &HostEntry) -> Vec<String> {
         urls.push(root.url.trim_end_matches('/').to_owned());
     }
     urls
+}
+
+/// The addresses of saved instances git calls gea for whose path git does not send, although
+/// another saved instance shares the address ([`needing_the_path`]): set up before that other
+/// one was saved, so the helper now answers git's requests for them with nothing. Read through
+/// `git`, as git itself reads its configuration.
+pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<String> {
+    let urlmatch = |key: &str, url: &str| {
+        git.try_run(&["config", "--get-urlmatch", key, url])
+            .ok()
+            .filter(|out| out.ok)
+            .map(|out| out.stdout.trim().to_owned())
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for entry in hosts.hosts().iter().filter(|e| e.origin == Origin::File) {
+        let helper = urlmatch("credential.helper", &entry.url);
+        if !helper.is_some_and(|h| gea_helper_path(&h).is_some()) {
+            continue;
+        }
+        for url in needing_the_path(hosts.hosts(), entry) {
+            let sent = urlmatch("credential.useHttpPath", &url).is_some_and(|v| v == "true");
+            if !sent && !missing.contains(&url) {
+                missing.push(url);
+            }
+        }
+    }
+    missing
+}
+
+/// Has git send the path for every address [`paths_missing`] names, in the global
+/// configuration `auth setup-git` writes to, through `git` (which withholds it in a dry run),
+/// saying each on stderr. For `auth login`, which can save the instance that makes another's
+/// path needed.
+pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
+    for url in paths_missing(git, hosts) {
+        let key = format!("credential.{url}.useHttpPath");
+        match git.try_run(&["config", "--global", &key, "true"]) {
+            Ok(out) if out.ok => support::warn(&format!(
+                "note: git now sends the repository's path to gea for {url}, since another \
+                 instance gea knows shares its address"
+            )),
+            _ => support::warn(&format!(
+                "warning: git does not send the repository's path for {url}, which another \
+                 instance gea knows shares, so gea cannot answer it; run `git config --global \
+                 {key} true`"
+            )),
+        }
+    }
 }
 
 /// The steps that make `helper` answer for `entry`'s instance, and give git its TLS settings;

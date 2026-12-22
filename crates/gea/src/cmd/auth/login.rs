@@ -207,6 +207,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     if outcome.is_ok() {
         // Said once the settings are saved, as `config set` says it.
         crate::cmd::config::say_cleared(&key, InstanceKey::ClientCert, &cleared);
+        // A new instance on an address another one gea answers git for is told from it by the
+        // path alone, which git sends only when asked to: asked now, not at the next push.
+        if let Ok(saved) = Setup::load() {
+            super::setup_git::send_missing_paths(
+                crate::runtime::work_dir_git().as_ref(),
+                &saved.hosts,
+            );
+        }
     }
     if outcome.is_ok() && globals.insecure_skip_tls_verify && args.ca_file.is_none() {
         // Never persisted by the flag: a one-off relaxation must not become a permanent one.
