@@ -89,7 +89,9 @@ pub struct Api {
 /// process; later calls do nothing. [`Api::new`] calls it; a caller that sends through a bare
 /// [`Client`] calls it too.
 pub fn register_routes() {
-    gitea_core::error::classify::register_routes(meta::OPS.iter().map(|op| op.path));
+    gitea_core::error::classify::register_routes(
+        meta::OPS.iter().map(|op| (op.method, op.path, op.body.is_some())),
+    );
 }
 
 impl Api {

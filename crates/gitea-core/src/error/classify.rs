@@ -818,6 +818,7 @@ const KINDS: &[(&str, Resource, IdShape)] = &[
     ("columns", Resource::Other("project column"), IdShape::Segment),
     ("comments", Resource::Comment, IdShape::Segment),
     ("commits", Resource::Commit, IdShape::Segment),
+    ("dependencies", Resource::Issue, IdShape::Segment),
     ("compare", Resource::Other("comparison"), IdShape::Path),
     // `/repos/{owner}/{repo}/contents/{filepath}` and its siblings, all terminal.
     ("contents", Resource::File, IdShape::Path),
@@ -849,6 +850,7 @@ const KINDS: &[(&str, Resource, IdShape)] = &[
     // `/repos/{owner}/{repo}/git/refs/{ref}`: `refs/heads/main` is three segments, one ref.
     ("refs", Resource::Ref, IdShape::Path),
     ("releases", Resource::Release, IdShape::Segment),
+    ("requested_reviewers", Resource::User, IdShape::Segment),
     ("repositories", Resource::Other("repository"), IdShape::Segment),
     ("reviews", Resource::Review, IdShape::Segment),
     ("revisions", Resource::WikiPage, IdShape::Segment),
@@ -979,9 +981,27 @@ pub struct RouteTable {
     templates: Vec<Template>,
 }
 
+/// One operation of a specification: its method, its path template, and whether it takes a
+/// request body.
+pub type RouteOp = (&'static str, &'static str, bool);
+
 impl RouteTable {
-    pub fn new(templates: impl IntoIterator<Item = &'static str>) -> Self {
-        Self { templates: templates.into_iter().map(Template::parse).collect() }
+    /// The table of `ops`, one template per path, each knowing the methods that take a body.
+    pub fn new(ops: impl IntoIterator<Item = RouteOp>) -> Self {
+        let mut templates: Vec<Template> = Vec::new();
+        for (method, path, body) in ops {
+            let at = match templates.iter().position(|t| t.path == path) {
+                Some(at) => at,
+                None => {
+                    templates.push(Template::parse(path));
+                    templates.len() - 1
+                }
+            };
+            if body {
+                templates[at].bodies.push(method);
+            }
+        }
+        Self { templates }
     }
 }
 
@@ -991,8 +1011,8 @@ static ROUTES: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
 
 /// Register the specification's route templates, which the classifier then names a missing
 /// thing by. The first registration wins; without one, paths are named by their words.
-pub fn register_routes(templates: impl IntoIterator<Item = &'static str>) {
-    let _ = ROUTES.get_or_init(|| RouteTable::new(templates));
+pub fn register_routes(ops: impl IntoIterator<Item = RouteOp>) {
+    let _ = ROUTES.get_or_init(|| RouteTable::new(ops));
 }
 
 /// The routes `ctx` names, else the registered ones.
@@ -1010,7 +1030,11 @@ const DIFF_TYPES: &[&str] = &["diff", "patch"];
 /// One route template, split into its segments.
 #[derive(Debug)]
 struct Template {
+    /// The template as written, which the table groups operations by.
+    path: &'static str,
     segs: Vec<TemplateSeg>,
+    /// The methods whose operation on this path takes a request body.
+    bodies: Vec<&'static str>,
 }
 
 #[derive(Debug)]
@@ -1035,7 +1059,12 @@ impl Template {
                 None => TemplateSeg::Literal(seg),
             })
             .collect();
-        Self { segs }
+        Self { path: template, segs, bodies: Vec::new() }
+    }
+
+    /// Whether `method` on this path takes a request body.
+    fn takes_body(&self, method: &str) -> bool {
+        self.bodies.iter().any(|m| m.eq_ignore_ascii_case(method))
     }
 
     /// The literal at segment `at`, if that segment is one.
@@ -1189,14 +1218,20 @@ fn spec_named(
         })
         .collect();
     if let Some(last) = trailing.first() {
-        let collection = kind_of(last).map(|(k, _)| k);
+        // `blocks` and `dependencies` under an issue are issues, whatever `blocks` is elsewhere.
+        let under_an_issue =
+            template.segs.iter().any(|s| matches!(s, TemplateSeg::Literal("issues")));
+        let collection = match *last {
+            "blocks" | "dependencies" if under_an_issue => Some(Resource::Issue),
+            _ => kind_of(last).map(|(k, _)| k),
+        };
         // A feature the instance or the holder may have switched off: its routes 404 whole.
         let feature = trailing.iter().any(|w| FEATURES.contains(w));
-        // A create in a repository's collection: the repository is there (the probe says so),
-        // and the holder may be, too.
-        // A DELETE has no body to blame, and names the holder as a GET does.
-        let creates = matches!(method, "POST" | "PUT" | "PATCH");
-        let repo_write = root == Some("repos") && creates && collection.is_some();
+        // A write with a body to a repository's collection, whatever its method (a DELETE of a
+        // dependency carries the issue it names): what the body names may be what is missing,
+        // so the holder is not blamed. One without a body names the holder as a read does.
+        let repo_write =
+            root == Some("repos") && template.takes_body(method) && collection.is_some();
         if feature || repo_write {
             return Some((collection.unwrap_or(UNNAMED), String::new(), None));
         }
@@ -1921,10 +1956,33 @@ mod tests {
         })
     }
 
+    /// Every operation of the vendored specification: its method, path and whether it takes a
+    /// body (a parameter `in: body`), as the client registers them from `meta::OPS`.
+    fn spec_ops() -> Vec<RouteOp> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/gitea-v28.4.0.json");
+        let text = std::fs::read_to_string(path).expect("the vendored specification");
+        let spec: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let mut ops = Vec::new();
+        for (route, methods) in spec["paths"].as_object().expect("paths") {
+            let route: &'static str = Box::leak(route.clone().into_boxed_str());
+            for (method, op) in methods.as_object().into_iter().flatten() {
+                if !["get", "post", "put", "patch", "delete"].contains(&method.as_str()) {
+                    continue;
+                }
+                let body = op["parameters"]
+                    .as_array()
+                    .is_some_and(|ps| ps.iter().any(|p| p["in"] == "body"));
+                let method: &'static str = Box::leak(method.to_ascii_uppercase().into_boxed_str());
+                ops.push((method, route, body));
+            }
+        }
+        ops
+    }
+
     /// The vendored specification's routes as a table, for a [`ClassifyCtx`] to carry.
     fn spec_table() -> &'static RouteTable {
         static TABLE: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
-        TABLE.get_or_init(|| RouteTable::new(spec_routes().iter().copied()))
+        TABLE.get_or_init(|| RouteTable::new(spec_ops()))
     }
 
     /// The thing a 404 on `path` names, with the specification's routes registered.
@@ -2044,9 +2102,23 @@ mod tests {
         assert_eq!(id, "", "the collection, not pull request 5");
         assert_eq!(named("/orgs/acme/members"), (Resource::Org, "acme".to_owned(), None));
         assert_eq!(named("/repos/o/r/issues/5/comments").1, "5");
-        // A DELETE names the holder as a GET does: it has no body to blame.
+        // A write without a body names the holder as a read does: nothing else could be missing.
         assert_eq!(named_by("DELETE", "/repos/o/r/issues/5/labels").1, "5");
         assert_eq!(named_by("DELETE", "/repos/o/r/issues/5/times").1, "5");
+        // One with a body, of whatever method, may 404 for what the body names.
+        for (method, path) in [
+            ("DELETE", "/repos/o/r/issues/5/dependencies"),
+            ("POST", "/repos/o/r/issues/5/dependencies"),
+            ("DELETE", "/repos/o/r/issues/5/blocks"),
+            ("POST", "/repos/o/r/issues/5/assignees"),
+            ("DELETE", "/repos/o/r/pulls/5/requested_reviewers"),
+        ] {
+            assert_eq!(named_by(method, path).1, "", "{method} {path}");
+        }
+        // `blocks` under an issue is issues, not the user blocks of `/user/blocks`.
+        assert_eq!(named_by("POST", "/repos/o/r/issues/5/blocks").0, Resource::Issue);
+        assert_eq!(named_by("POST", "/repos/o/r/issues/5/dependencies").0, Resource::Issue);
+        assert_eq!(named("/user/blocks/alice").0, Resource::User);
         // An action on the holder is still about it.
         assert_eq!(named_by("POST", "/repos/o/r/pulls/5/merge").1, "5");
         // And by the words alone, for a path no route matches.
