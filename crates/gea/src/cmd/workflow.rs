@@ -1009,10 +1009,19 @@ pub(crate) async fn resolve_file(
     // has it exactly; otherwise it is refused as the address it looks like, before it is quoted
     // or matched loosely.
     if gitea_core::types::carries_credentials(given) {
-        if let Some((_, entry)) = named.iter().find(|(name, _)| name == given) {
-            return Ok((*entry).clone());
-        }
-        return Err(address_refused(given).into());
+        // Ignoring case, as any name is matched; more than one is refused, as `pick` refuses.
+        let hits: Vec<&(String, &ContentsResponse)> =
+            named.iter().filter(|(name, _)| name.eq_ignore_ascii_case(given)).collect();
+        return match hits.as_slice() {
+            [(_, entry)] => Ok((*entry).clone()),
+            [] => Err(address_refused(given).into()),
+            _ => Err(support::usage(format!(
+                "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
+                hits.len(),
+                gitea_core::types::echoed(given),
+                hits.iter().map(|(_, e)| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
+            ))),
+        };
     }
     match support::resolve::pick(&named, given, |(name, _)| name, Matching::IgnoreCase) {
         Ok((_, entry)) => Ok((*entry).clone()),
@@ -1719,6 +1728,9 @@ mod tests {
         let name = "docker:latest@ghcr.io/acme/app";
         assert_eq!(workflow_arg(name).unwrap(), name, "a name is compared before it is refused");
         assert_eq!(resolve_file(&api, &slug, name, None).await.unwrap().name, "app.yml");
+        // Ignoring case, as any name is matched.
+        let upper = "Docker:Latest@ghcr.io/acme/app";
+        assert_eq!(resolve_file(&api, &slug, upper, None).await.unwrap().name, "app.yml");
         let e = resolve_file(&api, &slug, "ada:s3cret@forge.test/o/r", None).await.unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         let said = e.to_string();
