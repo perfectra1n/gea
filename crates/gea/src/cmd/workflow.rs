@@ -1106,13 +1106,16 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 /// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL, a plain login in it
 /// included (`Mirror to https://git@github.com/acme/x`). Refused here only when written as a
 /// URL, punctuation around it aside, which would be matched by its last segment; when it holds
-/// a URL with a password; or when a file (which is sent as typed when it cannot be read) holds
-/// a URL with any userinfo, or surely a password ([`gitea_core::types::carries_credentials`]).
-/// A display name that looks like an address is compared with the repository's names first,
-/// in [`resolve_file`], and refused there only when none is it.
+/// a URL with a password, or with a token for its user
+/// ([`gitea_core::types::holds_a_url_token`]); or when a file (which is sent as typed when it
+/// cannot be read) holds a URL with any userinfo, or surely a password
+/// ([`gitea_core::types::carries_credentials`]). A display name that looks like an address is
+/// compared with the repository's names first, in [`resolve_file`], and refused there only
+/// when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
     if gitea_core::types::written_as_url(gitea_core::types::unwrapped(raw))
         || gitea_core::types::holds_a_url_password(raw)
+        || gitea_core::types::holds_a_url_token(raw)
         || (looks_like_file(raw)
             && (gitea_core::types::written_as_address(raw)
                 || gitea_core::types::carries_credentials(raw)))
@@ -1678,6 +1681,9 @@ mod tests {
             "Mirror to https://ada:s3/cret@forge.test/acme/x",
             "Mirror to https://ada:s3?cret@forge.test/acme/x",
             "Mirror to https://ada:s3#cret@forge.test/acme/x",
+            // A user that is a token (`https://TOKEN@…`) is a credential with no password.
+            "Mirror to https://ghp_s3cretTokenValue0123@github.com/acme/x",
+            "Mirror to https://0123456789abcdef0123s3cret0123456789abcd@forge.test/acme/x",
             // A file is sent as typed when it cannot be read, so a user in a URL in it is too.
             "x=https://TOKEN@forge.test/o/r/ci.yml",
         ] {
