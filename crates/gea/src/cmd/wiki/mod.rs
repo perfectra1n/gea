@@ -37,6 +37,7 @@ use crate::args::YesArg;
 use crate::cmd::support::BodyOpts;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -309,7 +310,7 @@ async fn view(
     };
     let content = base64::decode_lossy(raw);
     if content.trim().is_empty() {
-        return emit.empty(&format!("{} has no {what} content", page.title));
+        return emit.empty(&format!("{} has no {what} content", defang_line(&page.title)));
     }
 
     // Piped: the committed bytes, verbatim, with nothing added. This is the contract that makes
@@ -385,18 +386,25 @@ pub(crate) fn render_meta(term: &Term, slug: &RepoSlug, page: &WikiPage) -> Stri
     let name = author.map(|a| a.name.clone()).unwrap_or_default();
     let sha = commit.map(|c| c.sha.clone()).unwrap_or_default();
     if term.tty {
-        let _ = writeln!(o, "title      {}", page.title);
+        let _ = writeln!(o, "title      {}", defang_line(&page.title));
         let _ = writeln!(o, "repository {slug}");
         let _ = writeln!(o, "revisions  {}", page.commit_count);
         let _ = writeln!(o, "last       {}", support::render::dash(&date));
         let _ = writeln!(o, "author     {}", support::render::dash(&name));
         let _ = writeln!(o, "commit     {}", support::render::dash(&sha));
-        let _ = writeln!(o, "url        {}", support::render::dash(&page.html_url));
+        let _ = writeln!(o, "url        {}", support::render::dash(&defang_line(&page.html_url)));
         // The decoded length, not the base64 one: `content_base64.len()` is a third larger and
         // would not match what `gea wiki view Home | wc -c` reports.
         let _ = writeln!(o, "bytes      {}", base64::decode_lossy(&page.content_base64).len());
     } else {
-        let _ = writeln!(o, "{}\t{}\t{}\t{}", page.title, page.commit_count, sha, page.html_url);
+        let _ = writeln!(
+            o,
+            "{}\t{}\t{}\t{}",
+            defang_line(&page.title),
+            page.commit_count,
+            sha,
+            defang_line(&page.html_url)
+        );
     }
     o
 }
@@ -446,7 +454,7 @@ async fn create(
         .create_wiki_page(&slug.owner, &slug.name, &body)
         .await
         .map_err(|e| explain(e, slug, Some(&title)))?;
-    report(emit, &page, &format!("Created {} in {slug}'s wiki", page.title))
+    report(emit, &page, &format!("Created {} in {slug}'s wiki", defang_line(&page.title)))
 }
 
 async fn edit(
@@ -484,8 +492,8 @@ async fn edit(
         .map_err(|e| explain(e, slug, Some(&args.page)))?;
 
     let what = match &args.title {
-        Some(t) => format!("Renamed {} to {t}", current.title),
-        None => format!("Updated {}", page.title),
+        Some(t) => format!("Renamed {} to {t}", defang_line(&current.title)),
+        None => format!("Updated {}", defang_line(&page.title)),
     };
     report(emit, &page, &what)
 }

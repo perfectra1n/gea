@@ -221,7 +221,7 @@ fn tags(repo: &Repository) -> Vec<String> {
         tags.push("template".to_owned());
     }
     if let Some(parent) = repo.parent.as_deref() {
-        tags.push(format!("fork of {}", parent.full_name));
+        tags.push(format!("fork of {}", defang_line(&parent.full_name)));
     } else if repo.fork {
         tags.push("fork".to_owned());
     }

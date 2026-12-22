@@ -32,6 +32,7 @@ use crate::args::{MergeStyleUnit, RepoArg};
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Compare, Emit, SetEdit};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -233,7 +234,7 @@ pub async fn run(
     if emit.machine() {
         return emit.json(&repo);
     }
-    support::note(rt.term(), &format!("Updated {}", repo.full_name));
+    support::note(rt.term(), &format!("Updated {}", defang_line(&repo.full_name)));
     Ok(())
 }
 
@@ -271,7 +272,7 @@ pub async fn run_rename(
         &format!(
             "Renamed {slug} to {}; Gitea redirects the old path, so existing clones keep \
              working",
-            updated.full_name
+            defang_line(&updated.full_name)
         ),
     );
     emit.line(&updated.html_url)

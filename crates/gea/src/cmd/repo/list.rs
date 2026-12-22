@@ -26,6 +26,7 @@ use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Table;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -257,7 +258,7 @@ impl Selectable for Row<'_> {
         if about.is_empty() {
             self.repo.full_name.clone()
         } else {
-            format!("{}  {about}", self.repo.full_name)
+            format!("{}  {about}", defang_line(&self.repo.full_name))
         }
     }
 

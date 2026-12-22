@@ -26,6 +26,7 @@ use crate::args::YesArg;
 use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::interact::{Action, Needed};
 use crate::cmd::support::{self, Emit, Ext};
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// `-b/--body`, `-F/--body-file` and `-e/--editor` for a comment. Unlike [`BodyOpts`](crate::cmd::support::BodyOpts), `-e`
@@ -244,7 +245,7 @@ pub async fn run(
     let what = format!("comment {} on #{} was written", written.id, on.index);
     let mut steps = FollowUps::new(what, on.carried.clone());
     attach.upload(&mut steps, rt, api, on.slug, host, on.thread.group()).await?;
-    emit.one_text(&written, |_| format!("{}\n", written.html_url))?;
+    emit.one_text(&written, |_| format!("{}\n", defang_line(&written.html_url)))?;
     steps.finish()
 }
 

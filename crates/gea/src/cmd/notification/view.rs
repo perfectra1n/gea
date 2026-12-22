@@ -14,6 +14,7 @@ use crate::cmd::support;
 use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{Emit, Interact, WebUrl};
 use crate::output::Term;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// How a missing thread is named in the error.
@@ -118,21 +119,25 @@ async fn latest_comment(
 /// lays out what it was given.
 fn view_text(thread: &NotificationThread, comment: Option<&Comment>, term: &Term) -> String {
     let subject = thread.subject.as_ref();
-    let field = |f: fn(&gitea_model::NotificationSubject) -> &str| subject.map_or("", f);
+    // Every value the server sent, defanged as it is read.
+    let field =
+        |f: fn(&gitea_model::NotificationSubject) -> &str| defang_line(subject.map_or("", f));
+    // raw on purpose: `field` defangs every value it reads
     let mut text = format!("{}\n", field(|s| &s.title));
+    let repository = thread.repository.as_ref().map_or("", |r| r.full_name.as_str());
     let rows = [
-        ("Repository", thread.repository.as_ref().map_or("", |r| r.full_name.as_str()).to_owned()),
-        ("Type", field(|s| s.r#type.as_str()).to_owned()),
+        ("Repository", defang_line(repository)),
+        ("Type", field(|s| s.r#type.as_str())),
         ("State", render::state_word(term, field(|s| s.state.as_str()))),
         ("Thread", ThreadState::from(thread).to_string()),
         ("Updated", render::ago(thread.updated_at.as_ref(), Blank::Empty)),
-        ("URL", field(|s| &s.html_url).to_owned()),
+        ("URL", field(|s| &s.html_url)),
     ];
     for (label, value) in rows.iter().filter(|(_, v)| !v.is_empty()) {
         text.push_str(&format!("{label}: {value}\n"));
     }
     if let Some(c) = comment {
-        let who = c.user.as_ref().map_or("someone", |u| u.login.as_str());
+        let who = c.user.as_ref().map_or_else(|| "someone".to_owned(), |u| defang_line(&u.login));
         let when = render::ago(c.created_at.as_ref(), Blank::Empty);
         text.push_str(format!("\n─── {who} commented {when}").trim_end());
         text.push('\n');
@@ -276,6 +281,36 @@ mod tests {
                     .expect("a comment");
             let text = super::view_text(&thread, Some(&comment), &crate::output::Term::tty(80));
             assert!(text.ends_with('\n') && !text.ends_with("\n\n\n"), "{body:?}: {text:?}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: a notification's subject, repository, type, URL or
+    /// commenter reaching the terminal as the server sent them, so a thread could retitle the
+    /// window or hide text. Every value is defanged; the comment keeps its lines.
+    #[test]
+    fn server_text_reaches_the_terminal_defanged() {
+        let h = t::HOSTILE;
+        let thread: gitea_model::NotificationThread = serde_json::from_value(serde_json::json!({
+            "id": 5,
+            "repository": {"id": 1, "full_name": format!("o/r{h}")},
+            "subject": {
+                "title": format!("title{h}"),
+                "type": format!("Issue{h}"),
+                "state": format!("open{h}"),
+                "html_url": format!("https://forge.test/o/r/issues/3{h}"),
+            },
+        }))
+        .expect("a thread");
+        let comment: gitea_model::Comment = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "user": {"login": format!("eve{h}")},
+            "body": format!("one\ntwo{h}"),
+        }))
+        .expect("a comment");
+        for term in [t::plain_tty(), crate::output::Term::piped()] {
+            let text = super::view_text(&thread, Some(&comment), &term);
+            t::assert_inert(&text);
+            assert!(text.contains("one\n"), "{text}");
         }
     }
 

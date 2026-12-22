@@ -19,6 +19,7 @@ use crate::cmd::support::render::{self, Blank};
 use crate::cmd::support::{self, Emit};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::table::defang_line;
 
 /// The flags a timeline takes, shared by `issue timeline` and `pr timeline`.
 #[derive(Debug, ClapArgs)]
@@ -255,10 +256,14 @@ pub fn describe(event: &TimelineComment, here: &RepoSlug) -> String {
 fn milestone(event: &TimelineComment) -> String {
     match (&event.old_milestone, &event.milestone) {
         (Some(old), Some(new)) => {
-            format!("moved this from milestone {} to {}", old.title, new.title)
+            format!(
+                "moved this from milestone {} to {}",
+                defang_line(&old.title),
+                defang_line(&new.title)
+            )
         }
-        (None, Some(new)) => format!("added this to milestone {}", new.title),
-        (Some(old), None) => format!("removed this from milestone {}", old.title),
+        (None, Some(new)) => format!("added this to milestone {}", defang_line(&new.title)),
+        (Some(old), None) => format!("removed this from milestone {}", defang_line(&old.title)),
         (None, None) => "changed the milestone".to_owned(),
     }
 }

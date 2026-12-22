@@ -367,7 +367,7 @@ async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, Str
                 format!(
                     "{} {} · {} · {}",
                     run::outcome(&r.status, &r.conclusion),
-                    r.display_title,
+                    defang_line(&r.display_title),
                     r.head_branch,
                     support::render::ago(r.started_at.as_ref(), Blank::Dash)
                 ),

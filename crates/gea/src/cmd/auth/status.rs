@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::common::{self, Setup};
 use crate::cmd::support::{Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{Term, project::FieldKind, project::FieldSpec};
 
 /// `--json` selectable fields.
@@ -536,7 +537,7 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
                     out,
                     "  {ok_mark} Logged in to {} account {}{}",
                     row.host,
-                    row.login,
+                    defang_line(&row.login),
                     if *is_admin { " (site administrator)" } else { "" }
                 )?;
             }
@@ -544,7 +545,8 @@ fn write_human(rows: &[Row], term: &Term, out: &mut dyn Write) -> std::io::Resul
                 writeln!(
                     out,
                     "  {bad_mark} Failed to log in to {} account {}",
-                    row.host, row.login
+                    row.host,
+                    defang_line(&row.login)
                 )?;
                 writeln!(out, "  - Reason: {}", render::error_headline(e))?;
             }

@@ -268,6 +268,7 @@ pub async fn gpg_view(
     let emails: Vec<String> = key
         .emails
         .iter()
+        // raw on purpose: a table cell, defanged by `Table::row`
         .map(|e| if e.verified { e.email.clone() } else { format!("{} (unverified)", e.email) })
         .collect();
     emit.detail(

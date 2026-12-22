@@ -635,6 +635,7 @@ fn default_subject(pr: &PullRequest, style: &MergeStyle) -> String {
         side.map_or_else(String::new, |b| b.r#ref.clone())
     };
     if *style == MergeStyle::Squash {
+        // raw on purpose: the merge commit's title, sent to the server
         return format!("{} (#{})", pr.title, pr.number);
     }
     let repo = |side: Option<&gitea_model::PrBranchInfo>| {
@@ -647,6 +648,7 @@ fn default_subject(pr: &PullRequest, style: &MergeStyle) -> String {
         }
         _ => branch(pr.head.as_ref()),
     };
+    // raw on purpose: the merge commit's message, sent to the server
     format!(
         "Merge pull request '{}' (#{}) from {head} into {}",
         pr.title,

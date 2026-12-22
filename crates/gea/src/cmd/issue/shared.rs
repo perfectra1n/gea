@@ -600,7 +600,7 @@ pub async fn release_for(cx: &Cx, tag: Option<&str>) -> Result<Release> {
             let release = latest_release(cx).await?;
             // Always, not only on a terminal: a script that left the tag out still has to be
             // able to tell which release it got.
-            support::warn(&format!("using the latest release, {}", release.tag_name));
+            support::warn(&format!("using the latest release, {}", defang_line(&release.tag_name)));
             Ok(release)
         }
     }

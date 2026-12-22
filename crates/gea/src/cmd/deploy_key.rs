@@ -33,6 +33,7 @@ use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 const OP_LIST: &str = "repoListKeys";
@@ -140,7 +141,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
             Ready::Add(pending) => {
                 let key = api.repo().create_key(&slug.owner, &slug.name, &pending.option).await?;
-                emit.done(&format!("added {} deploy key {} ({})", access(&key), key.id, key.title));
+                emit.done(&format!(
+                    "added {} deploy key {} ({})",
+                    access(&key),
+                    key.id,
+                    defang_line(&key.title)
+                ));
                 emit.one(&key, |t| detail(t, &key))
             }
 

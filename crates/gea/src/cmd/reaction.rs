@@ -31,6 +31,7 @@ use gitea_core::types::ids::{CommentId, IssueIndex};
 
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 const OP_LIST: &str = "issueGetIssueReactions";
@@ -146,7 +147,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Add(c) => {
                 let body = EditReactionOption { content: Some(c.content.clone()) };
                 let reaction = add(&api, &slug, on, &body).await?;
-                emit.done(&format!("reacted {} to {}", reaction.content, on.label()));
+                emit.done(&format!("reacted {} to {}", defang_line(&reaction.content), on.label()));
                 emit.one(&reaction, |t| {
                     t.row(["reaction".to_owned(), reaction.content.clone()]);
                     if let Some(u) = &reaction.user {
@@ -157,7 +158,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Remove(c) => {
                 let body = EditReactionOption { content: Some(c.content.clone()) };
                 remove(&api, &slug, on, &body).await?;
-                emit.done(&format!("removed {} from {}", c.content, on.label()));
+                emit.done(&format!("removed {} from {}", defang_line(&c.content), on.label()));
                 Ok(())
             }
         }

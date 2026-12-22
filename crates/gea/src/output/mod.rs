@@ -847,6 +847,230 @@ mod tests {
         assert_eq!(reader.join().unwrap(), "s3cret\n");
     }
 
+    /// **Security.** Bug this prevents: a human view, a confirmation or a note formatting a
+    /// value the server sent (a title, a login, a URL) into what it prints without defanging it.
+    /// The output filter catches every control but the SGR and OSC 8 sequences gea draws itself,
+    /// so such a value can still hide text or fake a link; `notification view` and `wiki view`
+    /// did. Every `format!`, `write!`, `writeln!` or `push_str` here that puts one of the fields
+    /// below into its text must defang it (`defang_line`, `defang_block`, `render::fact`,
+    /// `render::markdown`, `sanitize`), format it with `{:?}` (which escapes controls), or say on
+    /// its line, or the one above, `// raw on purpose: <why>` (a request body, a value that
+    /// is defanged where it is printed).
+    #[test]
+    fn server_text_is_defanged_where_it_is_formatted() {
+        const FIELDS: &[&str] = &[
+            "title",
+            "login",
+            "full_name",
+            "body",
+            "html_url",
+            "description",
+            "message",
+            "content",
+            "display_title",
+            "tag_name",
+            "website",
+            "subject",
+            "filename",
+            "email",
+            "location",
+        ];
+        const SINKS: &[&str] = &["format!(", "writeln!(", "write!(", "push_str("];
+        const SAFE: &[&str] =
+            &["defang", "sanitize", "fact(", "markdown(", "escape_unprintable", "prose_name"];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let test_file = rel.ends_with("/tests.rs") || rel.contains("_tests/");
+                if !rel.ends_with(".rs") || test_file || rel.starts_with("output/") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                // Shipping code only, comments blanked so a field named in prose is not code.
+                let mut code_lines = Vec::new();
+                for (n, line) in lines.iter().enumerate() {
+                    let next = lines.get(n + 1).map_or("", |l| l.trim());
+                    if line.trim() == "#[cfg(test)]"
+                        && next.starts_with("mod ")
+                        && next.ends_with('{')
+                    {
+                        break;
+                    }
+                    code_lines.push(strip_comment(line));
+                }
+                let code = code_lines.join("\n");
+                for sink in SINKS {
+                    for (at, _) in code.match_indices(sink) {
+                        if code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                            continue;
+                        }
+                        let call = call_text(&code[at..], sink.len());
+                        let shown = shown_raw(call, sink.len());
+                        let names_field =
+                            shown.iter().any(|arg| FIELDS.iter().any(|f| names(arg, f)));
+                        if !names_field || SAFE.iter().any(|s| call.contains(s)) {
+                            continue;
+                        }
+                        let line = code[..at].matches('\n').count();
+                        let marked = |n: usize| {
+                            lines.get(n).is_some_and(|l| l.contains("// raw on purpose:"))
+                        };
+                        if marked(line) || (line > 0 && marked(line - 1)) {
+                            continue;
+                        }
+                        offenders.push(format!("{rel}:{}: {}", line + 1, lines[line].trim()));
+                    }
+                }
+            }
+        }
+        offenders.sort();
+        offenders.dedup();
+        assert!(
+            offenders.is_empty(),
+            "defang the server's text where it is formatted, or mark the line \
+             `// raw on purpose: <why>`:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// `line` without its `//` comment, ignoring a `//` inside a string literal.
+    fn strip_comment(line: &str) -> String {
+        let mut in_str = false;
+        let mut escaped = false;
+        let bytes = line.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'/' if !in_str && bytes.get(i + 1) == Some(&b'/') => return line[..i].to_owned(),
+                _ => {}
+            }
+        }
+        line.to_owned()
+    }
+
+    /// The call starting at `from` (whose opening parenthesis ends at `open`), up to its closing
+    /// parenthesis, with parentheses inside string literals ignored.
+    fn call_text(from: &str, open: usize) -> &str {
+        let (mut depth, mut in_str, mut escaped) = (1, false, false);
+        for (i, b) in from.bytes().enumerate().skip(open) {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'(' if !in_str => depth += 1,
+                b')' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &from[..=i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        from
+    }
+
+    /// The arguments of `call` that it shows as they are: for `push_str`, its argument (unless
+    /// that is itself a `format!`, which is scanned on its own); for a formatting macro, each
+    /// positional argument a `{}`-style placeholder takes. `{:?}` escapes control characters, so
+    /// an argument shown only that way is not raw; an inline `{name}` takes no argument.
+    fn shown_raw(call: &str, open: usize) -> Vec<&str> {
+        let args = split_args(&call[open..call.len().saturating_sub(1)]);
+        if call.starts_with("push_str(") {
+            return args.into_iter().filter(|a| !a.contains("format!(")).collect();
+        }
+        // The first argument of `write!`/`writeln!` is the writer; the literal follows it.
+        let Some(literal_at) = args.iter().position(|a| a.trim_start().starts_with('"')) else {
+            return Vec::new();
+        };
+        let literal = args[literal_at].trim();
+        let positional = &args[literal_at + 1..];
+        let mut shown = Vec::new();
+        let mut next = 0;
+        let mut rest = literal;
+        while let Some(open) = rest.find('{') {
+            if rest[open + 1..].starts_with('{') {
+                rest = &rest[open + 2..];
+                continue;
+            }
+            let close = rest[open..].find('}').map_or(rest.len(), |c| open + c);
+            let inner = &rest[open + 1..close];
+            let (name, spec) = inner.split_once(':').unwrap_or((inner, ""));
+            let arg = if name.is_empty() {
+                next += 1;
+                positional.get(next - 1)
+            } else {
+                name.parse::<usize>().ok().and_then(|i| positional.get(i))
+            };
+            if let Some(arg) = arg.filter(|_| !spec.ends_with('?')) {
+                shown.push(*arg);
+            }
+            rest = &rest[(close + 1).min(rest.len())..];
+        }
+        shown
+    }
+
+    /// `args` split at its top-level commas, with commas inside strings, brackets and closures'
+    /// parentheses left alone.
+    fn split_args(args: &str) -> Vec<&str> {
+        let (mut depth, mut in_str, mut escaped, mut from) = (0i32, false, false, 0);
+        let mut out = Vec::new();
+        for (i, b) in args.bytes().enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'(' | b'[' | b'{' if !in_str => depth += 1,
+                b')' | b']' | b'}' if !in_str => depth -= 1,
+                b',' if !in_str && depth == 0 => {
+                    out.push(&args[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if !args[from..].trim().is_empty() {
+            out.push(&args[from..]);
+        }
+        out
+    }
+
+    /// Whether `call` reads the field `.name` (not a method `.name(`, and not a longer name).
+    fn names(call: &str, name: &str) -> bool {
+        let needle = format!(".{name}");
+        call.match_indices(&needle).any(|(at, _)| {
+            let after = call[at + needle.len()..].chars().next();
+            !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
+        })
+    }
+
+    #[test]
+    fn the_server_text_scan_reads_placeholders_and_fields() {
+        let shown = |call: &'static str| shown_raw(call, call.find('(').unwrap() + 1);
+        assert_eq!(shown(r#"format!("{} {x}", a.title)"#), [" a.title"]);
+        assert!(shown(r#"format!("Deleted {:?}", a.title)"#).is_empty());
+        assert_eq!(shown(r#"format!("{{lit}} {} {:?}", n, a.title)"#), [" n"]);
+        assert_eq!(shown(r#"writeln!(out, "{1} {0:?}", a.title, b.login)"#), [" b.login"]);
+        assert_eq!(shown(r#"push_str(&x.body)"#), ["&x.body"]);
+        assert!(shown(r#"push_str(&format!("{}", x.body))"#).is_empty());
+        assert!(names("format!(\"{}\", pr.title)", "title"));
+        assert!(!names("format!(\"{}\", pr.title_len)", "title"));
+        assert!(!names("format!(\"{}\", pr.title())", "title"));
+        assert_eq!(call_text("format!(\"a ) b\", x) tail", 8), "format!(\"a ) b\", x)");
+        assert_eq!(strip_comment(r#"let x = "a // b"; // note"#), r#"let x = "a // b"; "#);
+    }
+
     /// Whether `code` invokes `print!` or `println!` (and not `eprint!`/`eprintln!`, which write
     /// to stderr).
     fn prints(code: &str) -> bool {

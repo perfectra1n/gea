@@ -32,6 +32,7 @@ use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
 use crate::cmd::support::{self, Compare, Emit, SetEdit};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// The visibility values the interactive picker offers, in the order it offers them.
@@ -743,7 +744,7 @@ fn wire_source(
 ) -> Result<()> {
     wire_source_with(git, remote, url, repo, rt.remote_target(), exists)?;
     let said = if exists { "already names" } else { "added for" };
-    support::note(rt.term(), &format!("remote {remote} {said} {}", repo.full_name));
+    support::note(rt.term(), &format!("remote {remote} {said} {}", defang_line(&repo.full_name)));
     Ok(())
 }
 
@@ -793,7 +794,7 @@ fn wire_source_with(
         Some(other) => Err(usage(format!(
             "remote {remote} already exists and points at {other}, which gea cannot confirm is \
              {}; it was left alone",
-            repo.full_name
+            defang_line(&repo.full_name)
         ))),
     }
 }

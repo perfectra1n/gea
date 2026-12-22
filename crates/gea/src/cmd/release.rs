@@ -28,6 +28,7 @@ use crate::cmd::support::resolve::{self, Matching};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::transfer::{self, AttachmentName, Holder, SaveArgs};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -518,8 +519,12 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         let full = cx.api.repo().get_release(cx.owner()?, cx.name()?, release.id.get()).await?;
         return cx.emit.json(&full);
     }
-    let mut text =
-        format!("Created {} {}\n{}\n", kind(&release), release.tag_name, release.html_url);
+    let mut text = format!(
+        "Created {} {}\n{}\n",
+        kind(&release),
+        defang_line(&release.tag_name),
+        defang_line(&release.html_url)
+    );
     if !uploaded.is_empty() {
         text.push_str(&format!(
             "Uploaded {}\n",
@@ -589,10 +594,10 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
 /// `release view`'s human form: the headline, the notes, the assets and the URL.
 fn view_text(term: &Term, release: &Release) -> String {
     let mut text = String::new();
-    text.push_str(&format!("{} — {}\n", release.tag_name, release.name));
+    text.push_str(&format!("{} — {}\n", defang_line(&release.tag_name), release.name));
     let mut facts = Vec::from([kind(release).to_owned()]);
     if let Some(author) = &release.author {
-        facts.push(format!("published by {}", author.login));
+        facts.push(format!("published by {}", defang_line(&author.login)));
     }
     if release.published_at.is_some_and(|t| !t.is_unset()) {
         facts.push(support::render::ago(release.published_at.as_ref(), Blank::EmDash));
@@ -618,7 +623,7 @@ fn view_text(term: &Term, release: &Release) -> String {
         text.push('\n');
         text.push_str(&table.render_to_string());
     }
-    text.push_str(&format!("\n{}\n", release.html_url));
+    text.push_str(&format!("\n{}\n", defang_line(&release.html_url)));
     text
 }
 
@@ -656,14 +661,19 @@ async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
         // Sent anyway: whether Gitea honours it is Gitea's call, and refusing would hide that.
         support::warn(&format!(
             "note: {} is published, so its tag already exists and --target has no effect on it",
-            existing.tag_name
+            defang_line(&existing.tag_name)
         ));
     }
     // A sparse patch matters most here: `EditReleaseOption` sends `draft: false` whether or not
     // the user asked, so a `-n notes` edit of a draft release would publish it.
     let release = shared::patch_release(cx, existing.id, &patch).await?;
     cx.emit.one_text(&release, |_| {
-        format!("Updated {} {}\n{}\n", kind(&release), release.tag_name, release.html_url)
+        format!(
+            "Updated {} {}\n{}\n",
+            kind(&release),
+            defang_line(&release.tag_name),
+            defang_line(&release.html_url)
+        )
     })
 }
 
@@ -690,7 +700,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
         format!(
             "Delete {} {} and its {} asset(s) from {repo}",
             kind(release),
-            release.tag_name,
+            defang_line(&release.tag_name),
             release.assets.len()
         )
     })?;
@@ -730,7 +740,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                                     "dry run: the DELETE of release {} was previewed, but \
                                      checking whether its git tag exists failed, so whether the \
                                      real run deletes the tag is not known",
-                                    release.tag_name
+                                    defang_line(&release.tag_name)
                                 );
                                 let hint = match &check.ctx.hint {
                                     Some(hint) => format!("{context}\n{hint}"),
@@ -781,7 +791,7 @@ async fn delete(cx: &mut Cx, a: &DeleteArgs) -> Result<()> {
                     (true, true, false) => ", but not its git tag",
                     (false, _, _) => "",
                 };
-                format!("Deleted release {}{tag}\n", release.tag_name)
+                format!("Deleted release {}{tag}\n", defang_line(&release.tag_name))
             },
         )
         .await;
@@ -917,7 +927,7 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
     )
     .await?;
     plan.confirm(a.yes, |asset| {
-        format!("Delete asset {:?} from {}", asset.name, release.tag_name)
+        format!("Delete asset {:?} from {}", asset.name, defang_line(&release.tag_name))
     })?;
     let api = &cx.api;
     plan.run_emitting(
@@ -933,7 +943,7 @@ async fn delete_asset(cx: &mut Cx, a: &DeleteAssetArgs) -> Result<()> {
                 .await?;
             Ok(asset)
         },
-        |asset| format!("Deleted asset {:?} from {}\n", asset.name, release.tag_name),
+        |asset| format!("Deleted asset {:?} from {}\n", asset.name, defang_line(&release.tag_name)),
     )
     .await
 }
@@ -957,9 +967,10 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .iter()
         .find(|other| other.id != asset.id && same_asset_name(&other.name, a.new_name.as_str()));
     if let Some(clash) = clash {
+        // raw on purpose: the names go into a printed command, which `Command` defangs
         return Err(support::usage(format!(
             "{} already has an asset called {:?}; delete it first with `{}`",
-            release.tag_name,
+            defang_line(&release.tag_name),
             clash.name,
             hint_command(cx, "release delete-asset", &[&release.tag_name, &clash.name])?
         )));
@@ -971,7 +982,12 @@ async fn edit_asset(cx: &mut Cx, a: &EditAssetArgs) -> Result<()> {
         .edit_release_attachment(cx.owner()?, cx.name()?, release.id.get(), asset.id.get(), &body)
         .await?;
     cx.emit.one_text(&renamed, |_| {
-        format!("Renamed asset {:?} to {:?} on {}\n", asset.name, renamed.name, release.tag_name)
+        format!(
+            "Renamed asset {:?} to {:?} on {}\n",
+            asset.name,
+            renamed.name,
+            defang_line(&release.tag_name)
+        )
     })
 }
 
@@ -1425,7 +1441,7 @@ async fn download(cx: &mut Cx, globals: &GlobalOpts, a: &DownloadArgs) -> Result
     if wanted.is_empty() {
         // Not an error when the release simply has no assets; a pattern that matched nothing
         // already was one, inside `select`.
-        support::note(&cx.term, &format!("{} has no assets", release.tag_name));
+        support::note(&cx.term, &format!("{} has no assets", defang_line(&release.tag_name)));
         return Ok(());
     }
     a.save.check_count(&assets, wanted.len())?;

@@ -22,6 +22,7 @@ use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::defang_line;
 
 /// Scopes worth suggesting interactively.
 ///
@@ -524,7 +525,7 @@ fn store_token(
         }
 
         let mut out = Emit::plain(globals);
-        out.line(&format!("Logged in to {key} as {}", me.login))?;
+        out.line(&format!("Logged in to {key} as {}", defang_line(&me.login)))?;
         if let Some(minted) = created {
             out.line(&format!("Created token {} (scopes {shown})", minted.name))?;
         }

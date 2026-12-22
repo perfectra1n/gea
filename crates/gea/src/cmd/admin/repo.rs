@@ -18,6 +18,7 @@ use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::table::defang_line;
 
 /// `repoSearch` answers with a `{ok, data}` envelope, but what this command *emits* is the
 /// repositories inside it, so `--json` is resolved against the repository's own field table.
@@ -176,7 +177,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             };
             let owner = a.owner.resolve(api).await?;
             let repo = api.admin().create_repo(&owner, &body).await?;
-            emit.done(&format!("created {} for {owner}", repo.full_name));
+            emit.done(&format!("created {} for {owner}", defang_line(&repo.full_name)));
             emit.one(&repo, |t| detail(t, &repo))
         }
     }

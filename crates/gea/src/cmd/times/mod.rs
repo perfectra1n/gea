@@ -36,6 +36,7 @@ use crate::args::duration::{self, WorkDuration};
 use crate::args::{EndBound, TimeBound, UserArg, YesArg};
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{FieldKind, FieldSpec, Table};
 use crate::runtime::Runtime;
 
@@ -463,7 +464,7 @@ pub(crate) fn fill_list(t: &mut Table, times: &[TrackedTime], qualified: bool) {
 fn issue_label(entry: &TrackedTime, qualified: bool) -> String {
     match &entry.issue {
         Some(issue) => match (&issue.repository, qualified) {
-            (Some(repo), true) => format!("{}#{}", repo.full_name, issue.number),
+            (Some(repo), true) => format!("{}#{}", defang_line(&repo.full_name), issue.number),
             _ => format!("#{}", issue.number),
         },
         None => format!("id:{}", entry.issue_id),

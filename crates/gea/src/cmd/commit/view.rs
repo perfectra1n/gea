@@ -10,6 +10,7 @@ use crate::cmd::diff_view::sanitize;
 use crate::cmd::support::render::{Blank, date};
 use crate::cmd::support::{self, Emit, resolve};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::output::{Table, Term};
 use crate::runtime::Runtime;
 
@@ -65,7 +66,9 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, a: &Args, emit: &mut Emit) 
 fn detail(c: &Commit, term: &Term) -> String {
     let rc = c.commit.as_ref();
     let person = |u: Option<&gitea_model::CommitUser>, account: Option<&gitea_model::User>| {
-        let name = u.map(|u| format!("{} <{}>", u.name, u.email)).unwrap_or_default();
+        let name = u
+            .map(|u| format!("{} <{}>", defang_line(&u.name), defang_line(&u.email)))
+            .unwrap_or_default();
         match account.map(|a| a.login.as_str()).filter(|l| !l.is_empty()) {
             Some(login) => format!("{name} (@{login})"),
             None => name,

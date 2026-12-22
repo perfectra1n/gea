@@ -13,6 +13,7 @@ use super::check::{Check, CheckName, Fix, Status};
 use crate::cmd::auth::{common, probe};
 use crate::cmd::nodeinfo::Flavour;
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::{About, CredentialState, Inspect, Runtime, Warned};
 
 /// The longest any one request may take.
@@ -264,7 +265,7 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
     match bounded(&host, probe::account(rt.client())).await {
         Ok(found) => {
             let scopes = rt.recorded_scopes();
-            let mut detail = format!("{} ({from}) · {kind}", found.login);
+            let mut detail = format!("{} ({from}) · {kind}", defang_line(&found.login));
             if !scopes.is_empty() {
                 detail.push_str(&format!(" · scopes: {}", scopes.join(", ")));
             }
@@ -280,7 +281,7 @@ async fn account(rt: &Runtime) -> (Check, Usable) {
                         CheckName::Account,
                         format!(
                             "{detail}; saved as login {saved}, but the server says {}",
-                            found.login
+                            defang_line(&found.login)
                         ),
                         Some(Fix::gea(render::command_with("auth status", &[], Some(&host), None))),
                     )

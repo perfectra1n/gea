@@ -1018,7 +1018,9 @@ async fn finish(at: &Opening<'_>, to: &str, branch: &str) -> Result<PullRequest>
     )?;
     let n = pr.number.get();
     let body = CreatePullRequestOption {
+        // raw on purpose: the new pull request's title, sent to the server
         title: Some(format!("{} (backport of #{n} to {to})", pr.title)),
+        // raw on purpose: the new pull request's body, sent to the server
         body: Some(format!("Backport of #{n} to {to}.\n\n{}", pr.body).trim_end().to_owned()),
         base: Some(to.to_owned()),
         head: Some(branch.to_owned()),

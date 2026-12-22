@@ -18,6 +18,7 @@ use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Cell;
 use crate::output::table::Table;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -102,7 +103,7 @@ fn display_path(file: &ChangedFile) -> String {
     if file.previous_filename.is_empty() || file.previous_filename == file.filename {
         file.filename.clone()
     } else {
-        format!("{} => {}", file.previous_filename, file.filename)
+        format!("{} => {}", file.previous_filename, defang_line(&file.filename))
     }
 }
 

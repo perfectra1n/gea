@@ -37,6 +37,7 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 const OP_REPO: &str = "repoGet";
@@ -140,7 +141,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     support::Action::Fragment(&format!("accept ownership of {slug}")),
                 )?;
                 let repo = api.repo().accept_repo_transfer(&slug.owner, &slug.name).await?;
-                emit.done(&format!("accepted transfer of {slug} to {}", repo.full_name));
+                emit.done(&format!(
+                    "accepted transfer of {slug} to {}",
+                    defang_line(&repo.full_name)
+                ));
                 emit.one(&repo, |t| detail(t, &repo, &slug))
             }
 

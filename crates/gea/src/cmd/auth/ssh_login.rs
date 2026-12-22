@@ -23,6 +23,7 @@ use crate::args::Refusal;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 
 /// `--ssh-agent-key`'s value: nothing (the agent's only usable key), or a fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +144,11 @@ pub(super) fn run(
         }
 
         let mut out = Emit::plain(globals);
-        out.line(&format!("Logged in to {} as {} (signing with {key_id})", target.key, me.login))?;
+        out.line(&format!(
+            "Logged in to {} as {} (signing with {key_id})",
+            target.key,
+            defang_line(&me.login)
+        ))?;
         out.line(&format!("Recorded in {}", common::stored_in(&source)))
     })
 }
