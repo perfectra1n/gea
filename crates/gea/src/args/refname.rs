@@ -111,15 +111,32 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
              and {owner:?} is no owner"
         )));
     }
+    // The branch after an OWNER/REPO: is held to a plain head's checks: an address there is
+    // refused, and named masked.
+    if gitea_core::types::written_as_url(name) || gitea_core::types::carries_credentials(name) {
+        return Err(Refusal::new(format!(
+            "{} is not a branch: what follows the first `:` is an address; --head takes BRANCH, \
+             OWNER:BRANCH or OWNER/REPO:BRANCH",
+            gitea_core::types::masked(raw)
+        )));
+    }
     match why_not(name) {
         None => Ok(raw.to_owned()),
-        // The whole value, masked: the part alone may be what masking would have missed.
-        // Named as typed, so it can be fixed; masked only if it surely carries credentials.
-        Some(why) => Err(Refusal::echoing(format!(
-            "{} is not a branch: {name_shown} is not a valid branch name: {why}",
-            gitea_core::types::echoed(raw),
-            name_shown = "the part after the first `:`"
-        ))),
+        // Named as typed, so it can be fixed; masked when the branch part looks like an address
+        // at all, broadly, as a refusal's address is.
+        Some(why) => {
+            let looks_like_an_address =
+                name.contains("://") || gitea_core::types::masked(name) != name;
+            let shown = if looks_like_an_address {
+                gitea_core::types::masked(raw)
+            } else {
+                gitea_core::types::echoed(raw)
+            };
+            Err(Refusal::echoing(format!(
+                "{shown} is not a branch: the part after the first `:` is not a valid branch \
+                 name: {why}"
+            )))
+        }
     }
 }
 
@@ -195,6 +212,12 @@ mod tests {
         // A value that surely holds a password is not sent, and never shown.
         // Ambiguous between a fork's branch and an address: the refusal names the form that is
         // not, and that form is taken.
+        // OWNER/REPO: does not wave the branch through: an address after it is refused, and named
+        // masked.
+        for raw in ["o/r:https://ada:s3cret@forge.test/x", "o/r:ada:s3cret@forge.test/x/y~"] {
+            let e = head_branch(raw).expect_err(raw).to_string();
+            assert!(!e.contains("s3cret"), "{raw}: {e}");
+        }
         // A fork's head that is no valid ref is named as typed, so it can be fixed.
         let e = head_branch("alice:deps@v2/bump~").unwrap_err().to_string();
         assert!(e.contains("alice:deps@v2/bump~"), "{e}");
