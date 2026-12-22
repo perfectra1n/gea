@@ -127,7 +127,8 @@ async fn locate(
             rt,
             repo,
             "a pull request's number, URL or branch name",
-        )?;
+        )
+        .await?;
         let slug = repo.slug.clone();
         return for_branch(rt, api, slug, &branch, Named::Current).await;
     };

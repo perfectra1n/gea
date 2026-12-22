@@ -210,7 +210,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     // Before any request: the head is the branch checked out here only in a checkout of the
     // repository, and a command told otherwise sends nothing. AGit names no head: it pushes
     // what is checked out.
-    let head = if args.agit && !args.web { None } else { Some(head_for(rt, globals, args)?) };
+    let head = if args.agit && !args.web { None } else { Some(head_for(rt, globals, args).await?) };
     // The base branch falls back to the repository's own default, which is one request and
     // the difference between `gea pr create --fill` working and needing `-B main` every
     // time. Asked for only when it is actually the answer: this used to be unconditional,
@@ -631,11 +631,11 @@ async fn classic(
 /// request is made against the base repository and there may be many forks with that branch name.
 ///
 /// The branch checked out here is one of the repository's only in a checkout of it.
-fn head_for(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<String> {
+async fn head_for(rt: &Runtime, globals: &GlobalOpts, args: &Args) -> Result<String> {
     if let Some(head) = &args.head {
         return Ok(head.clone());
     }
-    support::resolve::current_branch_of(rt, rt.repo(globals)?, "-H/--head")
+    support::resolve::current_branch_of(rt, rt.repo(globals)?, "-H/--head").await
 }
 
 /// What a create puts in place once the pull request exists, all found before it was opened.

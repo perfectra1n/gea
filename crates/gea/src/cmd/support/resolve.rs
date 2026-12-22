@@ -636,30 +636,27 @@ pub fn current_branch(git: &dyn GitCtx, instead: &str) -> Result<String> {
 }
 
 /// The branch checked out in `rt`'s checkout, for a command about `repo`: refused when this is
-/// not a checkout of `repo`, whose branch of the same name is another one. `instead` is as for
-/// [`current_branch`].
-pub fn current_branch_of(
+/// not a checkout of `repo` ([`checkout_is_of`]), whose branch of the same name is another one.
+/// `instead` is as for [`current_branch`].
+pub async fn current_branch_of(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
     instead: &str,
 ) -> Result<String> {
     let branch = current_branch(rt.git(), instead)?;
-    in_checkout_of(rt, repo, instead)?;
+    in_checkout_of(rt, repo, instead).await?;
     Ok(branch)
 }
 
-/// Refuses to go by what is checked out in `rt`'s checkout when it is not one of `repo`:
-/// `-R x/y` inside a checkout of `o/r` on `feat` means x/y, whose `feat` is another branch.
-pub fn in_checkout_of(
+/// Refuses to go by what is checked out in `rt`'s checkout when it is not one of `repo`
+/// ([`checkout_is_of`]): `-R x/y` inside a checkout of `o/r` on `feat` means x/y, whose `feat`
+/// is another branch.
+pub async fn in_checkout_of(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
     instead: &str,
 ) -> Result<()> {
-    // Git that cannot be run is no checkout, refused below with what to pass instead.
-    let here =
-        crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &rt.remote_targets(), repo)
-            .unwrap_or(false);
-    if here {
+    if checkout_is_of(rt, repo).await {
         return Ok(());
     }
     Err(usage(format!(
@@ -667,6 +664,50 @@ pub fn in_checkout_of(
          there; pass {instead}",
         repo.slug
     )))
+}
+
+/// Whether `rt`'s checkout is one of `repo`: a remote here ties it
+/// ([`crate::cmd::repo::is_checkout_of`]), or `repo` was pinned with `gea repo set-default` on
+/// a remote whose own repository is a fork of it, as the server says (the fork whose `origin`
+/// is `me/r`, pinned to the upstream `o/r`). A pin with neither is no tie: `set-default p/q` in
+/// a checkout of `o/r` does not make what is checked out here p/q's. Git that cannot be run is
+/// no checkout.
+pub async fn checkout_is_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+) -> bool {
+    let targets = rt.remote_targets();
+    let tied = crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
+        .unwrap_or(false);
+    tied || pinned_on_a_fork_of(rt, repo).await
+}
+
+/// Whether `repo` is pinned on a remote whose repository, on `rt`'s instance, the server says
+/// is a fork of `repo`. A remote gea cannot place, or a server that cannot say, ties nothing.
+async fn pinned_on_a_fork_of(
+    rt: &crate::runtime::Runtime,
+    repo: &gitea_core::context::RepoContext,
+) -> bool {
+    use gitea_core::context::{RepoSource, remote_url};
+    let RepoSource::GitConfig { remote, .. } = &repo.source else { return false };
+    let Ok(remotes) = rt.git().remotes() else { return false };
+    let keys = [rt.remote_target()];
+    let own = remotes.iter().filter(|r| &r.name == remote).flat_map(|r| r.urls()).find_map(|url| {
+        match remote_url::resolve(url, &keys) {
+            remote_url::Resolution::Matched { slug, .. } => Some(slug),
+            _ => None,
+        }
+    });
+    let Some(own) = own else { return false };
+    if own.same_repo(&repo.slug) {
+        return true;
+    }
+    let api = super::api(rt);
+    let Ok(there) = api.repo().get(&own.owner, &own.name).await else { return false };
+    there.parent.as_deref().is_some_and(|parent| {
+        let owner = parent.owner.as_ref().map(|o| o.login.as_str()).unwrap_or_default();
+        RepoSlug::new(owner, parent.name.as_str()).same_repo(&repo.slug)
+    })
 }
 
 /// Whether `slug` has `branch`: asked of the server, which alone knows whether a local branch

@@ -406,14 +406,7 @@ async fn dispatch(
         // The checkout's branch says something only about the checkout's repository.
         // Git that cannot be run, or that finds no checkout, makes this no checkout: the
         // default branch is the answer, as it was before a checkout was asked about.
-        None if crate::cmd::repo::is_checkout_of(
-            rt.git(),
-            rt.remote_target(),
-            &rt.remote_targets(),
-            here,
-        )
-        .unwrap_or(false) =>
-        {
+        None if support::resolve::checkout_is_of(rt, here).await => {
             support::resolve::current_or_default_branch(rt.git(), api, &slug).await?
         }
         None => support::resolve::default_branch(api, &slug).await?,

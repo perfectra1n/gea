@@ -267,9 +267,11 @@ pub(crate) fn remote_in(
 }
 
 /// Whether the checkout `git` is in is one of `repo`, so that its branches and commits are that
-/// repository's: it was resolved from the remotes, or pinned with `gea repo set-default` in this
-/// very checkout (the fork whose `origin` is `me/r`, pinned to the upstream `o/r`, is the usual
-/// case), or some remote points at it, as `upstream` does in a fork's checkout.
+/// repository's: it was resolved from a remote's URL (a `set-default` pin of `base` included),
+/// or some remote points at it. A pin naming `owner/name` is no tie by itself: it counts only
+/// when a remote here points at that repository, as a fork's `upstream` does (`gea repo fork`
+/// and `gh repo fork` add one), since nothing offline says this checkout's repository is a fork
+/// of the one pinned. Without a tie, what is checked out here is not inferred for `repo`.
 ///
 /// An SSH remote whose host is none of the `saved` ones points at `repo` only when that host is
 /// an alias ssh resolves to `repo`'s instance (`HostName` in `~/.ssh/config`, read with
@@ -283,9 +285,12 @@ pub(crate) fn is_checkout_of(
     repo: &gitea_core::context::RepoContext,
 ) -> Result<bool> {
     use gitea_core::context::{RepoSource, remote_url};
-    // Resolved from this checkout's remotes, or pinned in its own git configuration.
-    let resolved_here =
-        matches!(&repo.source, RepoSource::Remote { .. } | RepoSource::GitConfig { .. });
+    // Resolved from this checkout's remotes: by their URLs, or a pin of a remote's own URL.
+    let resolved_here = match &repo.source {
+        RepoSource::Remote { .. } => true,
+        RepoSource::GitConfig { value, .. } => value == gitea_core::context::RESOLVED_BASE,
+        _ => false,
+    };
     if resolved_here || remote_in(git, host, &repo.slug)?.is_some() {
         return Ok(true);
     }
@@ -402,13 +407,15 @@ mod tests {
             ("https://git.example.com/o/r.git", remote(), true),
             ("https://git.example.com/O/R.git", RepoSource::Flag, true),
             ("https://git.example.com/me/r.git", RepoSource::Flag, false),
-            // A fork pinned to its upstream in this checkout: the pin is this checkout's.
-            ("https://git.example.com/me/r.git", pinned("o/r"), true),
+            // A pin is this checkout's only when a remote here points at what it names: one of
+            // me/r pinned to o/r, with no remote for o/r, is no checkout of o/r (a fork's
+            // `upstream` remote ties it; see below).
+            ("https://git.example.com/me/r.git", pinned("o/r"), false),
             ("https://git.example.com/o/r.git", pinned("o/r"), true),
-            // An SSH alias, which `set-default` cannot read, so it saves the name.
+            // An SSH alias ssh resolves to the instance ties a pin as a URL does.
             ("git@work-forge:o/r.git", pinned("o/r"), true),
-            ("git@work-forge:me/r.git", pinned("o/r"), true),
-            ("https://github.com/o/r.git", pinned("o/r"), true),
+            ("git@work-forge:me/r.git", pinned("o/r"), false),
+            ("https://github.com/o/r.git", pinned("o/r"), false),
             // An SSH alias ssh resolves to the instance names its repository for `-R` and the
             // environment as a pin does; a matching name on another host (GitHub) does not.
             ("git@work-forge:o/r.git", RepoSource::Flag, true),
@@ -432,6 +439,19 @@ mod tests {
             let got = is_checkout_of(&git, target(&here), &saved, &repo).unwrap();
             assert_eq!(got, expected, "{url} {source:?}");
         }
+        // A fork, `origin` me/r, pinned to its upstream o/r, which its `upstream` remote names.
+        let git = FakeGit::repo()
+            .with_branch("feat")
+            .with_remote("origin", "https://git.example.com/me/r.git")
+            .with_remote("upstream", "https://git.example.com/o/r.git");
+        let repo = RepoContext {
+            host: host(),
+            login: None,
+            slug: RepoSlug::new("o", "r"),
+            source: pinned("o/r"),
+        };
+        let here = host();
+        assert!(is_checkout_of(&git, target(&here), &[target(&here)], &repo).unwrap());
     }
 
     /// Bug this prevents: a run URL of the checkout's own repository taking the URL for its only
@@ -470,21 +490,38 @@ mod tests {
 
     /// Bug this prevents: the usual fork, whose `origin` is the user's `me/r` and which
     /// `gea repo set-default o/r` pinned to the upstream, refused `pr view` and `ci` on the
-    /// checked-out branch as "not a checkout of o/r". A pin set in this checkout is its own.
+    /// checked-out branch as "not a checkout of o/r"; and a pin of a repository this checkout's
+    /// is no fork of (`set-default p/q` in a checkout of `me/r`) taking the branch here for
+    /// p/q's. The pin counts when the server says the remote's repository is a fork of it.
     #[test]
     fn a_fork_pinned_to_its_upstream_is_a_checkout_of_it() {
         use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
         let fork = || {
             gitea_core::context::git::FakeGit::repo()
                 .with_branch("feature")
                 .with_remote("origin", "https://forge.test/me/r.git")
                 .with_config("remote.origin.gea-resolved", "o/r")
         };
-        for argv in [&["pr", "view"][..], &["ci"]] {
-            let fake = std::sync::Arc::new(testing::transport());
-            let e = testing::run_argv(argv, fake.clone(), fork).unwrap_err();
-            assert!(!e.to_string().contains("not a checkout of"), "{argv:?}: {e}");
-            assert!(!testing::requests(&fake).is_empty(), "{argv:?}: asked the server");
+        let me_r = |parent: &str| {
+            testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/me/r",
+                Canned::json(200, format!(r#"{{"name":"r","owner":{{"login":"me"}}{parent}}}"#)),
+            )
+        };
+        for (parent, tied) in [
+            (r#","fork":true,"parent":{"name":"r","owner":{"login":"o"}}"#, true),
+            (r#","fork":true,"parent":{"name":"q","owner":{"login":"p"}}"#, false),
+            ("", false),
+        ] {
+            for argv in [&["pr", "view"][..], &["ci"]] {
+                let fake = std::sync::Arc::new(me_r(parent));
+                let e = testing::run_argv(argv, fake.clone(), fork).unwrap_err();
+                let refused = e.to_string().contains("not a checkout of");
+                assert_eq!(refused, !tied, "{argv:?} {parent}: {e}");
+            }
         }
     }
 
