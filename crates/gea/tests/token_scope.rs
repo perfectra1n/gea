@@ -1896,3 +1896,26 @@ fn a_configured_credential_username_is_no_binding_name() {
     assert_eq!(said, "");
     assert!(why.contains("eve"), "{why}");
 }
+
+/// Bug this prevents: `GEA_USER`, set in a shell for one instance, failing every command on
+/// another where no login has that name. The environment's user selects among saved logins; one
+/// that is not saved there leaves the active login, with a note. `--login` stays a hard error.
+#[test]
+fn an_environment_user_not_saved_here_leaves_the_active_login() {
+    let (base, seen) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "me-token")]);
+    let out = cmd(dir.path())
+        .env("GEA_USER", "bob")
+        .args(["api", "user", "--no-retry"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(heads(&seen).iter().all(|h| h.contains("me-token")), "{:?}", heads(&seen));
+    assert!(said.contains("GEA_USER") && said.contains("bob"), "{said}");
+    let out =
+        cmd(dir.path()).args(["--login", "bob", "api", "user", "--no-retry"]).output().unwrap();
+    assert!(!out.status.success());
+}

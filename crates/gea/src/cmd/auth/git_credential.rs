@@ -296,26 +296,12 @@ fn lookup(
     let Ok(named) = named_user(setup, &key, request, host, path, say) else {
         return None;
     };
-    let selected = globals.login_for(env, &setup.hosts, &key);
-    let wanted = match (named.as_deref(), selected.as_deref()) {
-        // Said in either mode: a conflict the user set up, which git, asking for a password next,
-        // would leave unexplained.
-        (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => {
-            let by = if globals.login.is_some() { "--login" } else { "GEA_USER" };
-            say(
-                format!(
-                    "git asks for {}'s credential on {key}, but {} selects {}; gea answers nothing \
-                     rather than push as another user",
-                    crate::output::table::defang_line(git),
-                    by,
-                    crate::output::table::defang_line(flag),
-                ),
-                Remedy::None,
-            );
-            return None;
-        }
-        (git, flag) => git.or(flag),
+    let choice = globals.login_for(env, &setup.hosts, &key);
+    let Ok(wanted) = wanted_login(named.as_deref(), &choice, globals.login.is_some(), &key, say)
+    else {
+        return None;
     };
+    let wanted = wanted.as_deref();
     let login = match setup.hosts.resolve_login(&key, wanted) {
         Ok(login) => login,
         // Several logins, none of them active: the choice is the user's, and nothing is answered.
@@ -336,7 +322,7 @@ fn lookup(
         // answered with a token that belongs to no login.
         // Answered as `ENV_USERNAME`: only when git names no user, or that one.
         Err(_)
-            if selected.is_none()
+            if choice.login.is_none()
                 && wanted.is_none_or(|user| user.eq_ignore_ascii_case(ENV_USERNAME)) =>
         {
             let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
@@ -573,6 +559,38 @@ fn unnamed_among_several(
         return true;
     }
     false
+}
+
+/// The login to answer with: the one git names (`named`), else the one `choice` selects, saying
+/// `choice`'s note. `Err` when the two disagree, said in either mode: a conflict the user set up,
+/// which git, asking for a password next, would leave unexplained.
+fn wanted_login(
+    named: Option<&str>,
+    choice: &crate::global::LoginChoice,
+    typed: bool,
+    key: &gitea_core::config::HostKey,
+    say: &mut dyn FnMut(String, Remedy),
+) -> Result<Option<String>, ()> {
+    if let Some(note) = &choice.note {
+        say(note.trim_start_matches("note: ").to_owned(), Remedy::None);
+    }
+    match (named, choice.login.as_deref()) {
+        (Some(git), Some(flag)) if !git.eq_ignore_ascii_case(flag) => {
+            let by = if typed { "--login" } else { "GEA_USER" };
+            say(
+                format!(
+                    "git asks for {}'s credential on {key}, but {} selects {}; gea answers nothing \
+                     rather than push as another user",
+                    crate::output::table::defang_line(git),
+                    by,
+                    crate::output::table::defang_line(flag),
+                ),
+                Remedy::None,
+            );
+            Err(())
+        }
+        (git, flag) => Ok(git.or(flag).map(str::to_owned)),
+    }
 }
 
 /// The user git names, as the helper reads it ([`lookup`]): the saved login of that name, `None`

@@ -31,7 +31,11 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
     let key = common::resolve_host(globals, &mut setup)?;
     let typed = common::typed_host(globals, &key);
-    let selected = globals.login_for(common::env(), &setup.hosts, &key);
+    let choice = globals.login_for(common::env(), &setup.hosts, &key);
+    if let Some(note) = &choice.note {
+        crate::cmd::support::warn(note);
+    }
+    let selected = choice.login;
     let token = if selected.is_none() && common::known_only_from_env(&setup.hosts, &key) {
         // An instance known only from the environment has no login to look up: its token is the
         // environment's, as every other command sends it.

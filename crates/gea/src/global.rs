@@ -180,11 +180,30 @@ impl FromStr for WorkDir {
     }
 }
 
-/// `GEA_USER` or `GITEA_USER` (or `gt`'s spelling) in `env`, when set to something.
-fn from_env_user(env: &dyn gitea_core::config::Env) -> Option<String> {
+/// `GEA_USER` or `GITEA_USER` (or `gt`'s spelling) in `env`, when set to something: the user, and
+/// the variable that answered.
+fn env_user(env: &dyn gitea_core::config::Env) -> Option<(String, String)> {
     ["GEA_USER", "GITEA_USER"].into_iter().find_map(|name| {
-        crate::env::lookup(name, |k| env.get(k)).map(|v| v.value).filter(|v| !v.trim().is_empty())
+        crate::env::lookup(name, |k| env.get(k))
+            .filter(|v| !v.value.trim().is_empty())
+            .map(|v| (v.value, v.name))
     })
+}
+
+/// The login that selects a credential on one host ([`GlobalOpts::login_for`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginChoice {
+    /// The login asked for; `None` for the host's own choice (its active login, its only one, or
+    /// the environment's token).
+    pub login: Option<String>,
+    /// What asked for it: `--login`, or the variable that answered (`GEA_USER`, …).
+    pub by: Option<String>,
+    /// Said when the environment's user was passed over, being no login on the host.
+    pub note: Option<String>,
+}
+
+fn from_env_user(env: &dyn gitea_core::config::Env) -> Option<String> {
+    env_user(env).map(|(user, _)| user)
 }
 
 impl GlobalOpts {
@@ -198,17 +217,39 @@ impl GlobalOpts {
     /// [`GlobalOpts::login_selected`] for `key` among `hosts`: the environment's user selects
     /// among the logins saved for it, and is no login where none is saved (an instance known only
     /// from a CI job's environment, whose token is the answer). `--login` is always what it says.
+    ///
+    /// An environment user that is no login on the host (set in a shell for another instance)
+    /// leaves the host's own choice, with a note; `--login` is always a hard choice.
     pub fn login_for(
         &self,
         env: &dyn gitea_core::config::Env,
         hosts: &gitea_core::config::Hosts,
         key: &gitea_core::config::HostKey,
-    ) -> Option<String> {
-        if self.login.is_some() {
-            return self.login.clone();
+    ) -> LoginChoice {
+        if let Some(login) = &self.login {
+            return LoginChoice {
+                login: Some(login.clone()),
+                by: Some("--login".to_owned()),
+                note: None,
+            };
         }
-        let saved = hosts.get(key).is_some_and(|e| !e.logins.is_empty());
-        if saved { from_env_user(env) } else { None }
+        let logins = hosts.get(key).map(|e| e.logins.as_slice()).unwrap_or_default();
+        let Some((user, var)) = env_user(env).filter(|_| !logins.is_empty()) else {
+            return LoginChoice::default();
+        };
+        match logins.iter().find(|l| l.user.eq_ignore_ascii_case(&user)) {
+            Some(saved) => {
+                LoginChoice { login: Some(saved.user.clone()), by: Some(var), note: None }
+            }
+            None => LoginChoice {
+                login: None,
+                by: None,
+                note: Some(format!(
+                    "note: {var} names {}, which is no login on {key}; using {key}'s own login",
+                    crate::output::table::defang_line(&user)
+                )),
+            },
+        }
     }
 
     /// The globals a command line gea runs on the user's behalf (a `--select` follow-up) takes
