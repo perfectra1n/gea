@@ -66,11 +66,15 @@ fn parse_one(typing: Typing, spec: &str, stdin: &mut dyn Read) -> Result<Field> 
             return Ok(Field { key: spec.to_owned(), value: Value::Array(Vec::new()) });
         }
         return Err(usage(format!(
-            "{spec:?} is not a field: write it as key=value (or key[] for an empty array)"
+            "{} is not a field: write it as key=value (or key[] for an empty array)",
+            crate::output::table::defang_quoted(spec)
         )));
     };
     if key.is_empty() {
-        return Err(usage(format!("{spec:?} has no field name before the '='")));
+        return Err(usage(format!(
+            "{} has no field name before the '='",
+            crate::output::table::defang_quoted(spec)
+        )));
     }
     let value = match typing {
         Typing::Raw => Value::String(raw.to_owned()),
@@ -162,16 +166,25 @@ fn split_key(key: &str) -> Result<(String, Vec<Seg>)> {
     };
     let name = key[..open].to_owned();
     if name.is_empty() {
-        return Err(usage(format!("{key:?} has no field name before the '['")));
+        return Err(usage(format!(
+            "{} has no field name before the '['",
+            crate::output::table::defang_quoted(key)
+        )));
     }
     let mut segs = Vec::new();
     let mut rest = &key[open..];
     while !rest.is_empty() {
         let Some(close) = rest.find(']') else {
-            return Err(usage(format!("{key:?} has an unclosed '['")));
+            return Err(usage(format!(
+                "{} has an unclosed '['",
+                crate::output::table::defang_quoted(key)
+            )));
         };
         if !rest.starts_with('[') {
-            return Err(usage(format!("{key:?}: expected '[' after ']'")));
+            return Err(usage(format!(
+                "{}: expected '[' after ']'",
+                crate::output::table::defang_quoted(key)
+            )));
         }
         let inner = &rest[1..close];
         segs.push(if inner.is_empty() { Seg::Push } else { Seg::Key(inner.to_owned()) });
@@ -222,15 +235,17 @@ fn insert(
         // index, and inventing one would silently attach the value to whichever element came
         // last.
         Some((Seg::Push, _)) => Err(usage(format!(
-            "{key:?} indexes into an array element, which --field cannot express; \
-             use --input <file> with the body you want"
+            "{} indexes into an array element, which --field cannot express; \
+             use --input <file> with the body you want",
+            crate::output::table::defang_quoted(key)
         ))),
     }
 }
 
 fn conflict(key: &str, name: &str) -> Error {
     usage(format!(
-        "{key:?} conflicts with an earlier field that set {} to a different shape",
+        "{} conflicts with an earlier field that set {} to a different shape",
+        crate::output::table::defang_quoted(key),
         crate::output::table::defang_quoted(name)
     ))
 }
@@ -238,6 +253,24 @@ fn conflict(key: &str, name: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a `--field` spec with no `=` quoted with Rust's debug quoting; it is
+    /// quoted with `defang_quoted`.
+    #[test]
+    fn a_bad_spec_is_quoted_defanged() {
+        let e = parse_one(Typing::Raw, "x\u{1b}", &mut std::io::empty()).unwrap_err().to_string();
+        assert!(e.contains("\"x^[\""), "{e}");
+        let e = parse_one(Typing::Raw, "=\u{1b}", &mut std::io::empty()).unwrap_err().to_string();
+        assert!(e.contains("\"=^[\""), "{e}");
+    }
+
+    /// Bug this prevents: a field key quoted in an error with Rust's debug quoting, which shows
+    /// an escape as `\u{1b}` and is not gea's to choose; it is quoted with `defang_quoted`.
+    #[test]
+    fn a_bad_key_is_quoted_defanged() {
+        let e = split_key("[x\u{1b}]").unwrap_err().to_string();
+        assert!(e.contains("\"[x^[]\""), "{e}");
+    }
     use serde_json::json;
 
     fn body(specs: &[(Typing, &str)]) -> Value {

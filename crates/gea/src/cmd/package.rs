@@ -1758,9 +1758,9 @@ fn ambiguous(
         }
     }
     usage(format!(
-        "{:?} matches {} package versions, so it is not clear which one you mean. Name the \
+        "{} matches {} package versions, so it is not clear which one you mean. Name the \
          version (and --type if the name exists in more than one registry):{lines}",
-        defang_line(name),
+        crate::output::table::defang_quoted(name),
         candidates.len()
     ))
 }

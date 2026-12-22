@@ -169,9 +169,15 @@ fn set(args: &SetArgs) -> Result<()> {
     }
     let note = match outcome {
         // raw on purpose: the alias name the user typed
-        Set::Replaced { old } => format!("{name} was {old:?}, now {expansion:?}"),
-        // raw on purpose: the alias name the user typed
-        Set::Added | Set::Unchanged => format!("{name} expands to {expansion:?}"),
+        Set::Replaced { old } => format!(
+            "{name} was {}, now {}",
+            crate::output::table::defang_quoted(&old),
+            crate::output::table::defang_quoted(expansion)
+        ),
+        Set::Added | Set::Unchanged => {
+            // raw on purpose: the alias name the user typed
+            format!("{name} expands to {}", crate::output::table::defang_quoted(expansion))
+        }
     };
     support::note(&Term::detect(), &note);
     Ok(())
@@ -200,8 +206,9 @@ fn set_in(config: &mut Config, name: &str, expansion: &str, clobber: bool) -> Re
         Some(old) if clobber => Set::Replaced { old },
         Some(old) => {
             return Err(support::usage(format!(
-                "{} already expands to {old:?}; pass --clobber to replace it",
-                crate::output::table::defang_quoted(name)
+                "{} already expands to {}; pass --clobber to replace it",
+                crate::output::table::defang_quoted(name),
+                crate::output::table::defang_quoted(&old)
             )));
         }
     };
@@ -245,9 +252,10 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
     };
     if head.starts_with('-') {
         return Err(support::usage(format!(
-            "the expansion for {} starts with the flag {head:?}; it has to start with a \
+            "the expansion for {} starts with the flag {}; it has to start with a \
              command, because that is the word gea will look up",
-            crate::output::table::defang_quoted(name)
+            crate::output::table::defang_quoted(name),
+            crate::output::table::defang_quoted(head)
         )));
     }
     let known_command = super::completion::command_names().iter().any(|c| c == head);
@@ -255,9 +263,12 @@ fn check_expansion(name: &str, expansion: &str, existing: &BTreeMap<String, Stri
         || BUILTIN.iter().any(|(n, _)| *n == head)
         || head == name;
     if !known_command && !known_alias {
+        // The search is built by the shared builder, which quotes the word and defangs it.
+        let search = gitea_core::error::render::command_with("raw search", &[head], None, None);
         return Err(support::usage(format!(
-            "{head:?} is not a real gea command or an existing alias, so {} could never run; \
-             `gea --help` lists the commands and `gea raw search {head}` searches the API",
+            "{} is not a real gea command or an existing alias, so {} could never run; \
+             `gea --help` lists the commands and `{search}` searches the API",
+            crate::output::table::defang_quoted(head),
             crate::output::table::defang_quoted(name)
         )));
     }
@@ -351,7 +362,10 @@ fn delete(args: &DeleteArgs) -> Result<()> {
     let deleted = delete_in(&mut config, &names)?;
     config.save()?;
     for (name, expansion) in &deleted {
-        support::note(&term, &format!("deleted {name} ({expansion:?})"));
+        support::note(
+            &term,
+            &format!("deleted {name} ({})", crate::output::table::defang_quoted(expansion)),
+        );
     }
     Ok(())
 }
@@ -467,19 +481,20 @@ fn parse_import(text: &str) -> Result<BTreeMap<String, String>> {
             }
             return Err(support::usage(format!(
                 "line {at}: only an [aliases] table is understood here, not [{}]",
-                header.trim()
+                crate::output::table::defang_line(header.trim())
             )));
         }
         let Some((name, value)) = line.split_once('=') else {
             return Err(support::usage(format!(
-                "line {at}: expected `name = \"command\"`, got {line:?}"
+                "line {at}: expected `name = \"command\"`, got {}",
+                crate::output::table::defang_quoted(line)
             )));
         };
         let name = name.trim();
         let value = unquote(value.trim()).ok_or_else(|| {
             support::usage(format!(
-                "line {at}: an alias expansion has to be a quoted string, and {:?} is not",
-                value.trim()
+                "line {at}: an alias expansion has to be a quoted string, and {} is not",
+                crate::output::table::defang_quoted(value.trim())
             ))
         })?;
         if name.is_empty() {
@@ -575,7 +590,9 @@ pub fn expand_with(argv: &[OsString], shadowed: impl FnOnce(Error)) -> Result<Ve
             Some(s) => tail.push(s.to_owned()),
             None => {
                 return Err(support::usage(format!(
-                    "alias {word:?} received an argument that is not valid UTF-8. Run the underlying command directly."
+                    "alias {} received an argument that is not valid UTF-8. Run the underlying \
+                     command directly.",
+                    crate::output::table::defang_quoted(word)
                 )));
             }
         }
@@ -731,19 +748,25 @@ fn expand_words(
     let mut prefix: Vec<String> = Vec::new();
 
     for _ in 0..MAX_DEPTH {
-        if seen.contains(&head) {
-            seen.push(head);
+        if let Some(start) = seen.iter().position(|s| *s == head) {
             // Reachable only from a hand-edited config.toml, since `set` refuses cycles. Still
             // checked, because the alternative is an infinite loop before any output.
-            // The fix is built by the shared builder, which quotes the name and defangs it.
-            let fix = gitea_core::error::render::command_with("alias delete", &[name], None, None);
-            let chain: Vec<String> =
-                seen.iter().map(|s| crate::output::table::defang_line(s)).collect();
+            // The alias that closes the cycle (whose expansion leads back into it) is the one to
+            // delete: the alias run may only lead into the loop. The fix is built by the shared
+            // builder, which quotes the name and defangs it.
+            let closer = seen.last().map_or(name, String::as_str);
+            let fix =
+                gitea_core::error::render::command_with("alias delete", &[closer], None, None);
+            let cycle: Vec<String> = seen[start..]
+                .iter()
+                .chain(std::iter::once(&head))
+                .map(|s| crate::output::table::defang_line(s))
+                .collect();
             return Err(support::usage(format!(
                 "the alias {} expands in a loop: {}. Fix it with `{fix}` or by editing \
                  config.toml.",
                 crate::output::table::defang_quoted(name),
-                chain.join(" -> ")
+                cycle.join(" -> ")
             )));
         }
         // A user alias a command now has the name of is the command, past the first word too.
@@ -762,7 +785,10 @@ fn expand_words(
         let (mut substituted, leftover) = substitute(name, &words, &args)?;
         if substituted.is_empty() {
             // Only reachable from a hand-edited `aliases = { x = "" }`; `set` refuses it.
-            return Err(support::usage(format!("the alias {head:?} expands to nothing")));
+            return Err(support::usage(format!(
+                "the alias {} expands to nothing",
+                crate::output::table::defang_quoted(&head)
+            )));
         }
         seen.push(head);
         // The chain continues from the expansion's own first word.
@@ -887,6 +913,52 @@ fn split(input: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: `alias import` echoing an unrecognised table header,
+    /// a malformed line or an unquoted value from the file as it was, so an escape sequence in
+    /// the file drove the terminal from the error, or quoting it with Rust's debug quoting. Each
+    /// is shown defanged, quoted with `defang_quoted`.
+    #[test]
+    fn alias_import_errors_show_the_file_defanged() {
+        let header = parse_import("[x\u{1b}]0;t\u{7}]\n").unwrap_err().to_string();
+        assert!(header.contains("x^[]0;t^G") && !header.contains('\u{1b}'), "{header:?}");
+        let line = parse_import("[aliases]\nnope\u{1b}\n").unwrap_err().to_string();
+        assert!(line.contains("\"nope^[\""), "{line:?}");
+        let value = parse_import("[aliases]\nx = bare\u{1b}\n").unwrap_err().to_string();
+        assert!(value.contains("\"bare^[\""), "{value:?}");
+    }
+
+    /// Bug this prevents: an expansion's flag quoted with Rust's debug quoting (`\u{1b}`),
+    /// which is not gea's to choose; it is quoted with `defang_quoted`.
+    #[test]
+    fn an_expansion_flag_is_quoted_defanged() {
+        let e = check_expansion("x", "-\u{1b}x", &BTreeMap::new()).unwrap_err().to_string();
+        assert!(e.contains("\"-^[x\""), "{e}");
+    }
+
+    /// **Security.** Bug this prevents: `gea alias set x 'boo;rm\x1b]0;t\x07'` answered with
+    /// `gea raw search boo;rm…` pasted as it was, a command that runs something else and an
+    /// escape sequence that drives the terminal. The hint is built by the shared builder.
+    #[test]
+    fn the_raw_search_hint_quotes_the_word() {
+        let head = "boo;rm\u{1b}]0;t\u{7}";
+        let e = check_expansion("x", head, &BTreeMap::new()).unwrap_err().to_string();
+        let hint = gitea_core::error::render::command_with("raw search", &[head], None, None);
+        assert!(e.contains(&format!("`{hint}`")), "{e}");
+    }
+
+    /// Bug this prevents: an alias loop's fix naming the alias the user ran, which is not in
+    /// the loop when it only leads into one (`a -> b -> c -> b`): deleting `a` fixes nothing.
+    /// The fix names the alias that closes the cycle, and the message lists the cycle.
+    #[test]
+    fn the_fix_for_an_alias_loop_names_the_alias_that_closes_it() {
+        let aliases: BTreeMap<String, String> =
+            [("a", "b"), ("b", "c"), ("c", "b")].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+        let e = expand_words("a", &[], &aliases, &BTreeMap::new()).unwrap_err().to_string();
+        let fix = gitea_core::error::render::command_with("alias delete", &["c"], None, None);
+        assert!(e.contains(&format!("`{fix}`")), "{e}");
+        assert!(e.contains("b -> c -> b"), "{e}");
+    }
 
     /// **Security.** Bug this prevents: the fix for an alias loop printed with the alias's name
     /// pasted into the command as it was, so a hand-edited name with a space, a `;` or an

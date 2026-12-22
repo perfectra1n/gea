@@ -548,36 +548,65 @@ fn create_file_settled(
     path: &Path,
     block: impl FnOnce(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<std::fs::File> {
-    let mut options = opening();
+    // Whether this run made the file is what the open says: an exclusive create first, then
+    // the file already there, then, for a dangling symlink, its target created through it.
     // Not truncated on open: an existing file is emptied only once its descriptor is settled,
     // so a failure before then leaves what it held.
-    options.write(true).create(true).truncate(false);
-    // Only to know what to remove if the open's last step fails: the open itself decides the
-    // rest from its descriptor.
-    let existed = std::fs::symlink_metadata(path).is_ok();
-    let file = match without_waiting(&mut options).open(path) {
-        Ok(file) => file,
-        Err(e) if nobody_reads(&e, path) => {
-            let mut waiting = opening();
-            let file = waiting.write(true).open(path)?;
-            if !is_fifo(&file)? {
-                return Err(io::Error::other(format!(
-                    "{} changed from a FIFO to something else while it was opened",
-                    path.display()
-                )));
+    let fresh = || {
+        let mut options = opening();
+        without_waiting(options.write(true).create_new(true));
+        options
+    };
+    let (file, made) = match fresh().open(path) {
+        Ok(file) => (file, Some(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = opening();
+            match without_waiting(existing.write(true)).open(path) {
+                Ok(file) => (file, None),
+                // A dangling symlink: its target is what this run makes, unless it appeared
+                // meanwhile, when it is opened as it is.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    open_plain_target(&link_target(path)?)?
+                }
+                Err(e) if nobody_reads(&e, path) => {
+                    let mut waiting = opening();
+                    let file = waiting.write(true).open(path)?;
+                    if !is_fifo(&file)? {
+                        return Err(io::Error::other(format!(
+                            "{} changed from a FIFO to something else while it was opened",
+                            path.display()
+                        )));
+                    }
+                    crate::session::note_opened(path);
+                    return Ok(file);
+                }
+                Err(e) => return Err(e),
             }
-            crate::session::note_opened(path);
-            return Ok(file);
         }
         Err(e) => return Err(e),
     };
-    let made = (!existed).then(|| path.to_path_buf());
     let (file, _) = settled((file, made), block)?;
     if file.metadata()?.is_file() {
         file.set_len(0)?;
     }
     crate::session::note_opened(path);
     Ok(file)
+}
+
+/// A dangling link's `target` for plain output: created exclusively, and recorded as made;
+/// or, if it appeared since the link was found dangling, opened as it is and not counted as
+/// made. (A credential's open refuses instead: [`create_through`].)
+fn open_plain_target(target: &Path) -> io::Result<(std::fs::File, Option<PathBuf>)> {
+    let mut options = opening();
+    without_waiting(options.write(true).create_new(true));
+    match options.open(target) {
+        Ok(file) => Ok((file, Some(target.to_path_buf()))),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = opening();
+            Ok((without_waiting(existing.write(true)).open(target)?, None))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether `file`'s descriptor is a FIFO.
@@ -826,6 +855,14 @@ fn settled(
 /// resolved path, and that path. A target that appeared since the link was found dangling is
 /// not this run's, so it is an error rather than a file gea would remove as its own.
 fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+    let (target, mut options) = (link_target(link)?, opening());
+    without_waiting(private(options.write(true).create_new(true)));
+    Ok((options.open(&target)?, target))
+}
+
+/// The name a symlink at `link` (followed through a chain of links) names, under its real
+/// directory: the path a file created through the link really has.
+fn link_target(link: &Path) -> io::Result<PathBuf> {
     let mut target = link.to_path_buf();
     // Follow a chain of links (a dotfiles link to another), as the kernel would, to the name
     // that does not exist yet.
@@ -847,9 +884,7 @@ fn create_through(link: &Path) -> io::Result<(std::fs::File, PathBuf)> {
     if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
         target = real_dir(dir)?.join(name);
     }
-    let mut options = opening();
-    without_waiting(private(options.write(true).create_new(true)));
-    Ok((options.open(&target)?, target))
+    Ok(target)
 }
 
 /// Where `dir` really is: canonicalized, the empty parent of a bare name (`token`) being the
@@ -1553,6 +1588,40 @@ mod tests {
         assert_eq!(got, "listed\n");
     }
 
+    /// Bug this prevents: `--output` naming a dangling symlink, whose target this run created,
+    /// leaving that target behind when the open's last step failed, because whether the run made
+    /// the file was judged by the link, which was there. What the open made is what an exclusive
+    /// create says, and for a link it is the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_plain_open_through_a_link_removes_the_target_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("out");
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let failing = |_: &std::fs::File| -> io::Result<()> { Err(io::Error::other("fcntl")) };
+        assert!(create_file_settled(&link, failing).is_err());
+        assert!(!dir.path().join("target").exists(), "the target this run made is removed");
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link stays");
+    }
+
+    /// Bug this prevents: plain output through a dangling symlink failing with "already
+    /// exists" when the link's target appeared between the open that found it dangling and the
+    /// exclusive create of the target. Plain output opens the target that is there, and does
+    /// not count it as made (a credential's open stays strict and refuses).
+    #[test]
+    fn a_link_target_that_appeared_is_opened_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "theirs").unwrap();
+        let (file, made) = open_plain_target(&target).unwrap();
+        drop(file);
+        assert!(made.is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs");
+        let fresh = dir.path().join("fresh");
+        let (_, made) = open_plain_target(&fresh).unwrap();
+        assert_eq!(made.as_deref(), Some(fresh.as_path()));
+    }
+
     /// Bug this prevents: plain output's `--output` file left behind, empty, when making its
     /// descriptor wait again failed after the open created it. A file the open made is removed;
     /// one that was there is left.
@@ -1986,8 +2055,9 @@ mod tests {
         assert!(reads_prose("defang_line(issue_title)", prose, repos));
     }
 
-    /// Whether `call` debug-quotes a local named after a server field: `{title:?}`, or `{:?}`
-    /// given a bare `title` or `name`. A parameter or a pattern binding has no field access to
+    /// Whether `call` debug-quotes a local named after a server field (`{title:?}`, or `{:?}`
+    /// or `{0:?}` given a bare `title` or `name`), or text already defanged, which debug quoting
+    /// escapes twice. A parameter or a pattern binding has no field access to
     /// follow, but its name says what it holds, and debug quoting is not a defang for display.
     fn debug_quotes_a_named_local(call: &str, fields: &[&str]) -> bool {
         let Some(open) = call.find('(') else { return false };
@@ -1996,7 +2066,19 @@ mod tests {
             return false;
         };
         let literal = args[literal_at];
-        let positional = &args[literal_at + 1..];
+        // Named arguments (`x = expr`) are looked up by name; the rest are positional.
+        let binding = |a: &str| {
+            let (name, value) = a.split_once('=')?;
+            let name = name.trim();
+            (!value.starts_with('=')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .then_some((name.to_owned(), value.to_owned()))
+        };
+        let rest_args = &args[literal_at + 1..];
+        let bound: Vec<(String, String)> = rest_args.iter().filter_map(|a| binding(a)).collect();
+        let positional: Vec<&str> =
+            rest_args.iter().copied().filter(|a| binding(a).is_none()).collect();
         let named = |word: &str| fields.contains(&word.trim().trim_start_matches('&'));
         let mut next = 0;
         let mut rest = literal;
@@ -2011,10 +2093,18 @@ mod tests {
             let arg = if name.is_empty() {
                 next += 1;
                 positional.get(next - 1).copied()
+            } else if let Ok(i) = name.parse::<usize>() {
+                // `{0:?}`: the positional argument it names.
+                positional.get(i).copied()
+            } else if let Some((_, value)) = bound.iter().find(|(n, _)| n == name) {
+                // `{x:?}` with `x = …`: what it is bound to.
+                Some(value.as_str())
             } else {
                 Some(name)
             };
-            if spec.ends_with('?') && arg.is_some_and(named) {
+            // A local named after a server field, or text already defanged, which debug
+            // quoting would escape a second time.
+            if spec.ends_with('?') && arg.is_some_and(|a| named(a) || a.contains("defang")) {
                 return true;
             }
             rest = &rest[(close + 1).min(rest.len())..];
@@ -2029,6 +2119,16 @@ mod tests {
         assert!(debug_quotes_a_named_local(r#"format!("remote {:?} is", name)"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("put it on {title}")"#, fields));
         assert!(!debug_quotes_a_named_local(r#"format!("{:?}", e.kind())"#, fields));
+        // Debug quoting of text already defanged escapes it twice (`^[` becomes `"^["`, a `\`
+        // doubled): `defang_quoted` is the one quoting.
+        assert!(debug_quotes_a_named_local(r#"format!("called {:?}", defang_line(n))"#, fields));
+        // A positional placeholder is read as its argument.
+        assert!(debug_quotes_a_named_local(r#"format!("{0:?} and {0}", title)"#, fields));
+        // So is a named argument (`x = …`), for what it is bound to.
+        assert!(debug_quotes_a_named_local(r#"format!("{t:?}", t = defang_line(x))"#, fields));
+        assert!(debug_quotes_a_named_local(r#"format!("{t:?}", t = title)"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("{t}", t = title)"#, fields));
+        assert!(!debug_quotes_a_named_local(r#"format!("{1:?} {0}", title, e.kind())"#, fields));
     }
 
     /// `line` without its `//` comment, ignoring a `//` inside a string literal.

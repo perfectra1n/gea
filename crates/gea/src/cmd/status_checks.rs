@@ -186,8 +186,8 @@ pub fn verdict(status: &CombinedStatus) -> Verdict {
 /// without saying so, and a route may filter a page after cutting it. With no `x-total-count`,
 /// the body's `total_count` ends the walk once reached only when it is larger than its page and
 /// that page holds no more than the limit asked for: Gitea's counts the page it came with
-/// (`ToCombinedStatus`), which cannot end the walk. When more than one page held statuses, the `state` and `total_count` are recomputed
-/// over all of them ([`combined_state`]).
+/// (`ToCombinedStatus`), which cannot end the walk. When more than one page held statuses, the
+/// `state` and `total_count` are recomputed over all of them ([`combined_state`]).
 pub async fn combined(api: &Api, slug: &RepoSlug, sha: &CommitSha) -> Result<CombinedStatus> {
     let mut first: Option<CombinedStatus> = None;
     let mut statuses: Vec<CommitStatus> = Vec::new();
