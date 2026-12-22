@@ -577,8 +577,21 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args, who: &mut Me) -> Result<
             )?
         }
     };
-    let typed = typed.parse::<RepoArg>().map_err(gitea_core::Error::from)?;
-    slug_for(rt.host(), api, &typed, who).await
+    slug_for(rt.host(), api, &bare_name(&typed)?, who).await
+}
+
+/// A name from `--source`'s directory or the prompt: `owner/name`, or a bare name in your
+/// account, which is held to Gitea's rules for a repository's name rather than read for an
+/// address (`widget@2` is a name Gitea refuses, not credentials without a URL).
+fn bare_name(typed: &str) -> Result<RepoArg> {
+    if !typed.contains('/') && !crate::args::url::gitea_repo_name(typed.trim()) {
+        return Err(usage(format!(
+            "{typed:?} is not a name Gitea takes for a repository: ASCII letters, digits, `-`, \
+             `_` and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom; \
+             pass the name as the argument"
+        )));
+    }
+    typed.parse::<RepoArg>().map_err(gitea_core::Error::from)
 }
 
 /// The repository `typed` names on `host`: `owner/name`, a URL of one on this instance (whose
@@ -1362,6 +1375,16 @@ mod tests {
         let (result, _) = created(&["https://me:s3cret@other.test/acme/x", "--private"]);
         let e = result.unwrap_err();
         assert!(!e.to_string().contains("s3cret"), "{e}");
+    }
+
+    /// Bug this prevents: a directory called `widget@2` given to --source, with no name,
+    /// refused as "credentials need a URL" when its name is what Gitea would not take.
+    #[test]
+    fn a_bare_name_gitea_will_not_take_is_refused_by_the_name_rules() {
+        let e = bare_name("widget@2").unwrap_err().to_string();
+        assert!(e.contains("letters, digits") && !e.contains("credentials"), "{e}");
+        assert_eq!(bare_name("widget-2").unwrap().name(), "widget-2");
+        assert_eq!(bare_name("acme/widget").unwrap().owner(), Some("acme"));
     }
 
     #[test]
