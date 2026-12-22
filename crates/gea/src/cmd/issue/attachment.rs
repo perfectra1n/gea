@@ -744,10 +744,7 @@ impl AttachArg {
                     settings.max_size
                 )));
             }
-            let extension = std::path::Path::new(name)
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
+            let extension = go_extension(name);
             if by_extension_only && !allowed.contains(&extension) {
                 return Err(support::usage(format!(
                     "this instance does not take {name:?} as an attachment; it takes {}",
@@ -787,6 +784,13 @@ impl AttachArg {
         }
         Ok(())
     }
+}
+
+/// A file name's extension as Gitea's check takes it (Go's `path.Ext`): from its last `.`, the
+/// dot included, lowercased, so `.env` is `.env` and `notes` is none.
+fn go_extension(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.rfind('.').map(|i| base[i..].to_lowercase()).unwrap_or_default()
 }
 
 /// The refusal for a name no attachment of `holder` has, listing what it does have.
@@ -847,6 +851,16 @@ mod tests {
             assert!(e.to_string().contains(said), "{said}: {e}");
             assert!(t::requests(&fake).iter().all(|r| r.starts_with("GET")), "{said}");
         }
+    }
+
+    /// Bug this prevents: `--attachment .env` refused by an instance that takes `.env`: the
+    /// extension is taken as Gitea takes it, from the last dot.
+    #[test]
+    fn an_extension_is_from_the_last_dot_as_gitea_takes_it() {
+        assert_eq!(super::go_extension(".env"), ".env");
+        assert_eq!(super::go_extension("a.tar.GZ"), ".gz");
+        assert_eq!(super::go_extension("notes"), "");
+        assert_eq!(super::go_extension("dir.d/notes"), "");
     }
 
     /// Bug this prevents: a delete whose answer was lost to a `502`, retried, and reported as a
