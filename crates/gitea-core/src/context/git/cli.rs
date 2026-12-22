@@ -40,6 +40,36 @@ const NO_PROMPT_ARGS: [&str; 4] = ["-c", "core.askPass=", "-c", "credential.inte
 /// and hooks git runs share its environment, and a gea run that way must never be taken for it.
 const REFUSING_ASKPASS: &str = "false";
 
+/// The variables that tell git which repository, work tree and index to use, wherever it runs:
+/// git sets them for a hook, an `!` alias and `rebase --exec` (in a linked worktree, `GIT_DIR`
+/// and `GIT_WORK_TREE` among them), and a gea started from one inherits them. A git that gea
+/// points at another directory (`-C`, or a context made for another checkout) must find that
+/// directory's repository, not the one in its environment: with `GIT_DIR` and `GIT_WORK_TREE`
+/// inherited, a cherry-pick meant for a new worktree commits onto the branch checked out where
+/// gea was started.
+pub const REPOSITORY_ENV: [&str; 10] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+];
+
+/// Remove [`REPOSITORY_ENV`] from `cmd`'s environment, for a git run in a directory of gea's
+/// choosing (`-C`, or `current_dir`): there it finds the repository from that directory, as it
+/// would run by hand.
+pub fn find_repository_from_dir(cmd: &mut Command) -> &mut Command {
+    for var in REPOSITORY_ENV {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 impl GitCli {
     pub fn new() -> Self {
         Self::default()
@@ -175,6 +205,12 @@ impl GitCli {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
+        // In a directory gea chose, the repository is that directory's: see [`REPOSITORY_ENV`].
+        // Run where gea itself was started, git keeps the environment it was given, which may
+        // name the repository on purpose (`GIT_DIR=~/.dotfiles gea …`).
+        if self.cwd.is_some() || names_a_directory(argv) {
+            find_repository_from_dir(&mut cmd);
+        }
         cmd.args(self.trusted.git_args());
         if self.may_prompt.is_some_and(|may| !may()) {
             cmd.args(NO_PROMPT_ARGS)
@@ -222,6 +258,22 @@ fn subcommand(argv: &[OsString]) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether `argv` points git at a directory of its own with `-C` before the subcommand.
+fn names_a_directory(argv: &[OsString]) -> bool {
+    let mut words = argv.iter().filter_map(|a| a.to_str());
+    while let Some(word) = words.next() {
+        match word {
+            "-C" => return true,
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                words.next();
+            }
+            w if w.starts_with('-') => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The word a network subcommand acts on — a remote's name or a URL: the first word after the
@@ -519,10 +571,37 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: `pr backport` run from a hook, an `!` alias or `rebase --exec` in a
+    /// linked worktree, where git has set `GIT_DIR` and `GIT_WORK_TREE`: its cherry-pick in the
+    /// backport's own worktree found the user's checkout through them, and committed onto the
+    /// branch checked out there. A git gea runs in a directory it chose, or with `-C`, finds that
+    /// directory's repository; one run where gea was started keeps the environment it was given.
+    #[test]
+    fn a_git_run_in_another_directory_does_not_inherit_the_repository_from_the_environment() {
+        let removed = |git: &GitCli, argv: &[&str]| -> Vec<String> {
+            let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            let mut gone: Vec<String> = git
+                .command(&argv)
+                .get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            gone.sort();
+            gone
+        };
+        let mut every: Vec<String> = REPOSITORY_ENV.iter().map(|v| (*v).to_owned()).collect();
+        every.sort();
+        assert_eq!(removed(&GitCli::in_dir("/elsewhere"), &["cherry-pick", "x"]), every);
+        assert_eq!(removed(&GitCli::new(), &["-C", "/elsewhere", "rev-parse"]), every);
+        assert_eq!(removed(&GitCli::new(), &["-c", "a=b", "-C", "/elsewhere", "status"]), every);
+        assert!(removed(&GitCli::new(), &["cherry-pick", "x"]).is_empty());
+        // `-C` as a subcommand's own option is not git's.
+        assert!(removed(&GitCli::new(), &["commit", "-C", "HEAD"]).is_empty());
+    }
+
     /// `git` in `dir`, which must succeed.
     fn git_ok(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .current_dir(dir)
+        let out = find_repository_from_dir(std::process::Command::new("git").current_dir(dir))
             .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
             .args(args)
             .output()
@@ -710,11 +789,11 @@ mod tests {
         git_ok(&root, &["worktree", "add", "-q", other.to_str().unwrap(), "topic"]);
         std::fs::write(other.join("a"), "topic\n").unwrap();
         git_ok(&other, &["commit", "-q", "-am", "topic"]);
-        let rebase = std::process::Command::new("git")
-            .current_dir(&other)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
-            .output()
-            .unwrap();
+        let rebase =
+            find_repository_from_dir(std::process::Command::new("git").current_dir(&other))
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "rebase", "main"])
+                .output()
+                .unwrap();
         assert!(!rebase.status.success(), "stopped on the conflict");
         let git = GitCli::in_dir(&root);
         assert_eq!(git.worktree_of("topic").unwrap(), None, "HEAD is detached there");

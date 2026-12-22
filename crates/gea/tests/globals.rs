@@ -2172,3 +2172,48 @@ fn api_placeholders_are_filled_from_the_repository_or_refused_by_name() {
         .code(2)
         .stderr(contains("\"repos/{owner}/{repo\" has an unclosed '{'"));
 }
+
+/// Bug this prevents: gea started by a hook, an `!` alias or `rebase --exec` (git has set
+/// `GIT_DIR` and `GIT_WORK_TREE` for the checkout it runs in) acting on that checkout when told
+/// to work in another one: `--cwd B` wrote, here forgot, `A`'s settings. The repository gea is
+/// pointed at is found from the directory, as git finds it by hand.
+#[test]
+fn a_repository_named_in_the_environment_does_not_follow_gea_into_another_directory() {
+    let dir = tmp();
+    let git = |at: &std::path::Path, args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR"] {
+            c.env_remove(var);
+        }
+        let out = c
+            .current_dir(at)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .expect("git runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let [a, b] = ["a", "b"].map(|name| {
+        let repo = dir.path().join(name);
+        std::fs::create_dir(&repo).unwrap();
+        assert!(git(&repo, &["init", "-q"]).0);
+        assert!(git(&repo, &["remote", "add", "origin", &format!("{NOWHERE}/o/{name}.git")]).0);
+        assert!(git(&repo, &["config", "remote.origin.gea-resolved", "base"]).0);
+        repo
+    });
+    cmd(dir.path())
+        .env("GEA_HOST", NOWHERE)
+        .env("GEA_TOKEN", "t")
+        .env("GIT_DIR", a.join(".git"))
+        .env("GIT_WORK_TREE", &a)
+        .current_dir(&a)
+        .arg("--cwd")
+        .arg(&b)
+        .args(["repo", "set-default", "--unset"])
+        .assert()
+        .success();
+    let resolved = |repo: &std::path::Path| git(repo, &["config", "remote.origin.gea-resolved"]);
+    assert_eq!(resolved(&a), (true, "base".to_owned()), "A, where gea started, is untouched");
+    assert!(!resolved(&b).0, "B, where gea was sent, is unset");
+}

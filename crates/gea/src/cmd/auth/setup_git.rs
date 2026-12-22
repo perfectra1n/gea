@@ -834,7 +834,7 @@ fn read_all(key: &str, scope: &ConfigScope) -> Vec<String> {
     let scope_flag = scope.flag();
     let mut cmd = Command::new("git");
     if let Some(dir) = scope_dir(scope) {
-        cmd.arg("-C").arg(dir);
+        gitea_core::context::git::find_repository_from_dir(cmd.arg("-C").arg(dir));
     }
     match cmd.args(["config", scope_flag, "--get-all", key]).output() {
         Ok(out) if out.status.success() => {
@@ -884,7 +884,7 @@ fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
     let args = argv(step, scope);
     let mut cmd = Command::new("git");
     if let Some(dir) = scope_dir(scope) {
-        cmd.arg("-C").arg(dir);
+        gitea_core::context::git::find_repository_from_dir(cmd.arg("-C").arg(dir));
     }
     let out = cmd.args(&args).output().map_err(|e| {
         support::usage(format!("could not run git ({e}); it has to be installed for this to work"))
