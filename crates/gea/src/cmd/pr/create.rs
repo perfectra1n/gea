@@ -977,6 +977,11 @@ mod tests {
             crate::cli::Parsed::from_argv(&words).is_ok()
         };
         assert!(ok(&["pr", "create", "--head", "ada:feature/x", "--base", "main"]));
+        assert!(ok(&["pr", "create", "--head", "ada-b.c_d:x"]));
+        // An scp address and a userinfo are no OWNER:BRANCH, and an owner is a name.
+        for head in ["git@forge.test:o/r.git", "a/b:x", "a b:x", ":x", "é:x"] {
+            assert!(!ok(&["pr", "create", "--head", head]), "{head:?} was accepted");
+        }
         assert!(ok(&["pr", "edit", "3", "--base", "release/1.2"]));
     }
 

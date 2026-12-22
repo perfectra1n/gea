@@ -61,13 +61,26 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 
 /// A branch for `--head`: a [`RefName`], or `owner:branch` for a fork's, kept as the text the
 /// request sends.
+///
+/// The owner is a user or organization name, as Gitea spells one (ASCII letters, digits, `-`,
+/// `_` and `.`): `git@host:owner/name`, an scp address, has an `@` there and is refused, named
+/// masked, rather than sent with whatever it carries.
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
-    match raw.split_once(':') {
-        Some((owner, name)) if !gitea_core::types::written_as_url(raw) && !owner.is_empty() => {
-            name.parse::<RefName>().map(|_| raw.to_owned())
-        }
-        _ => branch(raw),
+    let Some((owner, name)) = raw.split_once(':') else { return branch(raw) };
+    if gitea_core::types::written_as_url(raw) {
+        return branch(raw);
     }
+    let named = !owner.is_empty()
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !named {
+        return Err(Refusal::new(format!(
+            "{} is not a branch: --head takes BRANCH, or OWNER:BRANCH for a fork's, and {:?} is \
+             no owner",
+            gitea_core::http::redact::typed(raw),
+            gitea_core::http::redact::typed(owner)
+        )));
+    }
+    name.parse::<RefName>().map(|_| raw.to_owned())
 }
 
 /// What `git check-ref-format` would object to in `name`, if anything.
