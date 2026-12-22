@@ -147,10 +147,39 @@ fn reaches(
     stream_is_terminal: impl Fn(Stream) -> bool,
     path_is_terminal: impl Fn(&Path) -> bool,
 ) -> bool {
+    match landing(dest, report_owns) {
+        Landing::Stream(stream) => stream_is_terminal(stream),
+        Landing::Path(path) => path_is_terminal(path),
+    }
+}
+
+/// Whether what is written to `dest` lands in a regular file (`> out.txt`, or `--output`
+/// naming one), by where [`open_dest_as`] routes it: an `--output` the dry-run report owns is
+/// judged by stderr, where its text goes, not by the path.
+pub fn lands_in_a_file(dest: &Dest) -> bool {
+    match landing(dest, crate::session::report_owns_output) {
+        Landing::Stream(stream) => tty::stream_is_a_file(stream),
+        Landing::Path(path) => std::fs::metadata(path).is_ok_and(|m| m.is_file()),
+    }
+}
+
+/// Where what is written to `dest` really lands.
+#[derive(Debug, PartialEq, Eq)]
+enum Landing<'a> {
+    /// One of the process's own streams.
+    Stream(Stream),
+    /// `--output`'s file.
+    Path(&'a Path),
+}
+
+/// Where [`open_dest_as`] routes `dest`: stdout's stream in this run ([`Stream::current`]),
+/// stderr for an `--output` the dry-run report owns (`report_owns`), or the file itself. The
+/// one routing every "is it a terminal" and "is it a file" question asks.
+fn landing(dest: &Dest, report_owns: impl Fn(&Path) -> bool) -> Landing<'_> {
     match dest {
-        Dest::Stdout => stream_is_terminal(Stream::current()),
-        Dest::File(path) if report_owns(path) => stream_is_terminal(Stream::Stderr),
-        Dest::File(path) => path_is_terminal(path),
+        Dest::Stdout => Landing::Stream(Stream::current()),
+        Dest::File(path) if report_owns(path) => Landing::Stream(Stream::Stderr),
+        Dest::File(path) => Landing::Path(path),
     }
 }
 
@@ -1568,6 +1597,20 @@ mod tests {
         assert!(reaches(&file, |_| false, |_| false, |_| true));
         // Stdout: the stream it is in this run.
         assert!(!reaches(&Dest::Stdout, |_| false, tty_stderr, not_a_tty));
+    }
+
+    /// **Security.** Bug this prevents: a dry run whose JSON report owns `--output report.json`
+    /// (so the command's text goes to stderr) judging by the path, so a leftover regular
+    /// `report.json` made server text go to a terminal stderr unfiltered, as if into a file.
+    /// Where the text lands is decided once, as `open_dest_as` routes it, and both "is it a
+    /// terminal" and "is it a file" ask that.
+    #[test]
+    fn a_report_owned_output_is_judged_by_the_stream_it_goes_to() {
+        let path = PathBuf::from("/tmp/report.json");
+        let file = Dest::File(path.clone());
+        assert_eq!(landing(&file, |p| p == path.as_path()), Landing::Stream(Stream::Stderr));
+        assert_eq!(landing(&file, |_| false), Landing::Path(path.as_path()));
+        assert_eq!(landing(&Dest::Stdout, |_| false), Landing::Stream(Stream::current()));
     }
 
     /// Bug this prevents: whether this run made the file decided by a look before the open, so

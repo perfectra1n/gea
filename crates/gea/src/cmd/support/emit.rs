@@ -190,13 +190,12 @@ impl Dest {
     }
 
     /// Whether what is written here lands in a regular file (`> out.txt`, or `--output`
-    /// naming one), which gets the exact bytes whatever terminal it is drawn for; a test's
-    /// buffer is not one.
+    /// naming one), as [`output::open_dest_as`] routes it ([`output::lands_in_a_file`]),
+    /// which gets the exact bytes whatever terminal it is drawn for; a test's buffer is not one.
     fn is_a_file(&self) -> bool {
         let Self::Lazy { sink, .. } = self;
         match sink {
-            Sink::Output(Some(path)) => std::fs::metadata(path).is_ok_and(|m| m.is_file()),
-            Sink::Output(None) => output::tty::stream_is_a_file(output::Stream::current()),
+            Sink::Output(path) => output::lands_in_a_file(&output::dest_for(path.as_deref())),
             #[cfg(test)]
             Sink::Buffer(_) | Sink::ClosedPipe => false,
         }
