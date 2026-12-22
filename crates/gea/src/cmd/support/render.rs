@@ -54,11 +54,16 @@ pub const fn yes_no(b: bool, style: YesNo) -> &'static str {
     }
 }
 
-/// One row of a detail view, its value as the server sent it (a name, a message). Raw on
-/// purpose: the detail view's table defangs every text cell as it is added, a tab in it a space
-/// in a pipe and `^I` on a terminal, which a value defanged here first could not be.
-pub fn fact(key: &str, value: impl AsRef<str>) -> (String, String) {
-    (key.to_owned(), value.as_ref().to_owned())
+/// One row of a detail view whose value is a name (a branch, a login, a URL), as the server
+/// sent it: the table defangs it as a [`Cell::Name`](crate::output::table::Cell::Name).
+pub fn fact_name(key: &str, value: impl AsRef<str>) -> (String, crate::output::table::Cell) {
+    (key.to_owned(), crate::output::table::Cell::name(value.as_ref()))
+}
+
+/// One row of a detail view whose value is prose (a title, a description, a message), as the
+/// server sent it: the table defangs it as a [`Cell::Prose`](crate::output::table::Cell::Prose).
+pub fn fact_prose(key: &str, value: impl AsRef<str>) -> (String, crate::output::table::Cell) {
+    (key.to_owned(), crate::output::table::Cell::prose(value.as_ref()))
 }
 
 /// `-` for an absent value, so a column never collapses.

@@ -442,18 +442,21 @@ impl Emit {
     /// Emit one object: the document under machine output, otherwise an aligned label/value
     /// block — a headerless [`Table`], so it pads on a terminal and is TSV in a pipe.
     ///
-    /// A value is a [`Cell`](output::table::Cell): text is defanged, and a cell gea drew (a
-    /// coloured state) is kept.
-    pub fn detail<V: Into<output::table::Cell>>(
-        &mut self,
-        value: Value,
-        rows: Vec<(String, V)>,
-    ) -> Result<()> {
+    /// Each value is a [`Cell`](output::table::Cell), so each says whether it is a name, prose
+    /// or what gea drew; the labels are gea's own words.
+    pub fn detail(&mut self, value: Value, rows: Vec<(String, output::table::Cell)>) -> Result<()> {
         self.value(value, |table| {
             for (label, v) in rows {
-                table.row([output::table::Cell::from(label), v.into()]);
+                table.row([output::table::Cell::name(label), v]);
             }
         })
+    }
+
+    /// [`Emit::detail`] for a view whose every value is a name (an id, a login, a URL): the
+    /// call site's way of saying none of them is prose.
+    pub fn detail_names(&mut self, value: Value, rows: Vec<(String, String)>) -> Result<()> {
+        let rows = rows.into_iter().map(|(k, v)| (k, output::table::Cell::name(v))).collect();
+        self.detail(value, rows)
     }
 
     /// The machine path on its own: for a document with no human view (`mirror add` reports
@@ -831,6 +834,7 @@ impl<'a> Shown<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::output::table::Cell;
     use gitea_core::error::ErrorKind;
     use serde_json::json;
 
@@ -860,7 +864,7 @@ mod tests {
         let value = json!([{"username": "acme", "visibility": "public"}]);
         e.list_value(value, 1, Shown::truncated("organizations").total(Some(4)), |t| {
             t.headers(["NAME", "VISIBILITY"]);
-            t.row(["acme", "public"]);
+            t.row([Cell::name("acme"), Cell::name("public")]);
         })
         .unwrap();
         buf.text()
@@ -1054,8 +1058,8 @@ mod tests {
     fn the_counted_banner_states_the_size_on_a_terminal() {
         let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Ignored, &Term::tty(80));
         e.list(&[1, 2], Shown::counted("entries"), |t| {
-            t.row(["1"]);
-            t.row(["2"]);
+            t.row([Cell::name("1")]);
+            t.row([Cell::name("2")]);
         })
         .unwrap();
         assert!(buf.text().starts_with("Showing 2 entries\n"), "{}", buf.text());
@@ -1094,10 +1098,10 @@ mod tests {
     fn a_fact_with_a_tab_is_a_space_in_a_pipe() {
         let g = GlobalOpts::default();
         let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::piped());
-        e.detail(json!({}), vec![super::super::render::fact("note", "a\tb\x07")]).unwrap();
+        e.detail(json!({}), vec![super::super::render::fact_prose("note", "a\tb\x07")]).unwrap();
         assert_eq!(buf.text(), "note\ta b^G\n");
         let (mut e, buf) = ready(&g, FieldTable::Ignored, &Term::tty(80));
-        e.detail(json!({}), vec![super::super::render::fact("note", "a\tb")]).unwrap();
+        e.detail(json!({}), vec![super::super::render::fact_prose("note", "a\tb")]).unwrap();
         assert!(buf.text().contains("a^Ib"), "{:?}", buf.text());
     }
 
@@ -1120,7 +1124,8 @@ mod tests {
             assert_eq!(run(&term, &|e| e.one_text(&json!({}), |_| hostile.to_owned())), inert);
             assert_eq!(run(&term, &|e| e.line(hostile.trim_end())), inert);
             assert_eq!(run(&term, &|e| e.record(&json!({}), |_| hostile.trim_end().into())), inert);
-            let table = run(&term, &|e| e.one(&json!({}), |t| _ = t.row([hostile.trim_end()])));
+            let table =
+                run(&term, &|e| e.one(&json!({}), |t| _ = t.row([Cell::name(hostile.trim_end())])));
             super::super::testing::assert_inert(&table);
             assert_eq!(run(&term, &|e| e.screened(hostile)), hostile);
         }
@@ -1172,11 +1177,11 @@ mod tests {
     fn a_detail_view_is_label_value_rows_or_the_document() {
         let rows = || vec![("name".to_owned(), "acme".to_owned())];
         let (mut e, buf) = ready(&GlobalOpts::default(), FieldTable::Op("orgGet"), &Term::piped());
-        e.detail(json!({"username": "acme"}), rows()).unwrap();
+        e.detail_names(json!({"username": "acme"}), rows()).unwrap();
         assert_eq!(buf.text(), "name\tacme\n");
         let (mut e, buf) =
             ready(&globals(Some("username")), FieldTable::Op("orgGet"), &Term::piped());
-        e.detail(json!({"username": "acme", "id": 1}), rows()).unwrap();
+        e.detail_names(json!({"username": "acme", "id": 1}), rows()).unwrap();
         assert_eq!(buf.text(), "{\"username\":\"acme\"}\n");
     }
 

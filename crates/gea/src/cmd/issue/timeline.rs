@@ -6,6 +6,7 @@
 //! from its `type` ([`EventKind`]) and the fields that type fills in. The machine output is the
 //! API's own `TimelineComment` documents.
 
+use crate::output::table::Cell;
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_client::query::IssueGetCommentsAndTimelineQuery;
@@ -66,9 +67,9 @@ pub fn render(table: &mut Table, events: &[TimelineComment], here: &RepoSlug) {
     table.headers(["WHEN", "WHO", "EVENT"]);
     for event in events {
         table.row([
-            render::ago(event.created_at.as_ref(), Blank::EmDash),
-            render::dash(event.user.as_ref().map_or("", |u| u.login.as_str())),
-            describe(event, here),
+            Cell::name(render::ago(event.created_at.as_ref(), Blank::EmDash)),
+            Cell::name(render::dash(event.user.as_ref().map_or("", |u| u.login.as_str()))),
+            Cell::prose(describe(event, here)),
         ]);
     }
 }

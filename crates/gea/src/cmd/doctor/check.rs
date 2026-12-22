@@ -279,18 +279,22 @@ fn draw(table: &mut Table, checks: &[Check], term: &Term) {
     for check in checks {
         if !term.tty {
             let fix = check.fix.as_ref().map(Fix::as_str).unwrap_or_default();
-            table.text_row([check.status.as_str(), check.name.as_str(), &check.detail, fix]);
+            table.name_row([check.status.as_str(), check.name.as_str(), &check.detail, fix]);
             continue;
         }
         let (mark, style) = check.status.mark();
         let detail = crate::output::table::defang_line(&check.detail);
         table.row([
             Cell::drawn(paint(term, style, mark)),
-            check.name.as_str().into(),
-            detail.into(),
+            Cell::name(check.name.as_str()),
+            Cell::prose(detail),
         ]);
         if let Some(fix) = check.fix.as_ref().filter(|_| check.status != Status::Ok) {
-            table.row([String::new(), String::new(), format!("→ {}", defang(fix.as_str()))]);
+            table.row([
+                Cell::name(String::new()),
+                Cell::name(String::new()),
+                Cell::name(format!("→ {}", defang(fix.as_str()))),
+            ]);
         }
     }
 }

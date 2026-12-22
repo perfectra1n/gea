@@ -21,6 +21,7 @@
 //!
 //! The docs point users who want camelCase at `--jq 'with_entries(...)'`.
 
+use crate::output::table::Cell;
 use std::io::{self, Write};
 
 use gitea_core::error::usage;
@@ -212,7 +213,11 @@ pub fn write_field_list(fields: &[FieldSpec], term: &Term, out: &mut impl Write)
     }
     let mut table = Table::new(term);
     for f in fields {
-        table.row([f.name.to_string(), f.kind.label(), f.doc.to_string()]);
+        table.row([
+            Cell::name(f.name.to_string()),
+            Cell::name(f.kind.label()),
+            Cell::name(f.doc.to_string()),
+        ]);
     }
     table.render(out)
 }

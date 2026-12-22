@@ -10,6 +10,7 @@
 //! only way this command can tell the operator the truth, and one extra `GET` is a cheap price for
 //! not lying about a maintenance job.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::Api;
@@ -69,11 +70,11 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
                 table.headers(["TASK", "SCHEDULE", "RUNS", "LAST", "NEXT"]);
                 for c in &tasks {
                     table.row([
-                        c.name.clone(),
-                        c.schedule.clone(),
-                        c.exec_times.to_string(),
-                        support::render::rfc3339(c.prev.as_ref()),
-                        support::render::rfc3339(c.next.as_ref()),
+                        Cell::name(c.name.clone()),
+                        Cell::name(c.schedule.clone()),
+                        Cell::name(c.exec_times.to_string()),
+                        Cell::name(support::render::rfc3339(c.prev.as_ref())),
+                        Cell::name(support::render::rfc3339(c.next.as_ref())),
                     ]);
                 }
             })

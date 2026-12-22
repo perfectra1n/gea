@@ -4,6 +4,7 @@
 //! [`transfer`], which issue and comment attachments share. What stays here is release-specific:
 //! which route an asset goes to, replacing a same-named asset (`--clobber`), and source archives.
 
+use crate::output::table::Cell;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -384,11 +385,11 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         table.headers(["TAG", "TITLE", "KIND", "ASSETS", "PUBLISHED"]);
         for r in &releases {
             table.row([
-                r.tag_name.clone(),
-                r.name.clone(),
-                kind(r).to_owned(),
-                r.assets.len().to_string(),
-                support::render::ago(r.published_at.as_ref(), Blank::EmDash),
+                Cell::name(r.tag_name.clone()),
+                Cell::name(r.name.clone()),
+                Cell::name(kind(r).to_owned()),
+                Cell::name(r.assets.len().to_string()),
+                Cell::name(support::render::ago(r.published_at.as_ref(), Blank::EmDash)),
             ]);
         }
         table.banner(support::banner(releases.len(), total, &noun));
@@ -619,9 +620,9 @@ fn view_text(term: &Term, release: &Release) -> String {
         table.headers(["ASSET", "SIZE", "DOWNLOADS"]);
         for asset in &release.assets {
             table.row([
-                asset.name.clone(),
-                support::size::human(asset.size),
-                asset.download_count.to_string(),
+                Cell::name(asset.name.clone()),
+                Cell::name(support::size::human(asset.size)),
+                Cell::name(asset.download_count.to_string()),
             ]);
         }
         text.push('\n');

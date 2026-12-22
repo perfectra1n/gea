@@ -8,6 +8,7 @@
 //! takes the account and the id, and an id copied from the wrong listing must be refused rather
 //! than answered with a 404 that reads like the account is missing.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
@@ -108,9 +109,9 @@ async fn add(api: &Api, emit: &mut Emit, args: &AddArgs) -> Result<()> {
     emit.detail(
         support::to_value(&created)?,
         vec![
-            ("id".to_owned(), created.id.to_string()),
-            ("title".to_owned(), defang_line(&created.title)),
-            ("fingerprint".to_owned(), defang_line(&created.fingerprint)),
+            ("id".to_owned(), Cell::name(created.id.to_string())),
+            ("title".to_owned(), Cell::prose(created.title.clone())),
+            ("fingerprint".to_owned(), Cell::name(defang_line(&created.fingerprint))),
         ],
     )
 }

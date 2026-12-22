@@ -39,6 +39,7 @@
 //! it. The `/version` half still answers "is this Gitea and which version", which is most of the
 //! value, so a failure there is a note on stderr rather than a non-zero exit.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::config::HostEntry;
@@ -264,24 +265,26 @@ async fn limits(api: &Api, emit: &mut Emit) -> Result<()> {
 pub(crate) fn fill_limits(t: &mut Table, settings: &GeneralApiSettings) {
     t.headers(["SETTING", "VALUE", "MEANING"]);
     t.row([
-        "max_response_items".to_owned(),
-        settings.max_response_items.to_string(),
-        "every `limit` query parameter is clamped to this, without saying so".to_owned(),
+        Cell::name("max_response_items".to_owned()),
+        Cell::name(settings.max_response_items.to_string()),
+        Cell::name(
+            "every `limit` query parameter is clamped to this, without saying so".to_owned(),
+        ),
     ]);
     t.row([
-        "default_paging_num".to_owned(),
-        settings.default_paging_num.to_string(),
-        "page size when a request does not ask for one".to_owned(),
+        Cell::name("default_paging_num".to_owned()),
+        Cell::name(settings.default_paging_num.to_string()),
+        Cell::name("page size when a request does not ask for one".to_owned()),
     ]);
     t.row([
-        "default_git_trees_per_page".to_owned(),
-        settings.default_git_trees_per_page.to_string(),
-        "entries per page when listing a git tree".to_owned(),
+        Cell::name("default_git_trees_per_page".to_owned()),
+        Cell::name(settings.default_git_trees_per_page.to_string()),
+        Cell::name("entries per page when listing a git tree".to_owned()),
     ]);
     t.row([
-        "default_max_blob_size".to_owned(),
-        crate::cmd::support::size::human(settings.default_max_blob_size),
-        "file contents above this are omitted from responses".to_owned(),
+        Cell::name("default_max_blob_size".to_owned()),
+        Cell::name(crate::cmd::support::size::human(settings.default_max_blob_size)),
+        Cell::name("file contents above this are omitted from responses".to_owned()),
     ]);
     // A terminal-only banner: a pipe's TSV has no room for one.
     t.banner(crate::cmd::support::banner(t.len(), None, "settings"));

@@ -38,6 +38,7 @@
 //! reaches every repository. So `edit` of anything but its description, `delete`, and
 //! `repo remove` on it are refused before any request.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
@@ -290,7 +291,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&teams)?, teams.len(), Shown::truncated("teams"), |t| {
         t.headers(["ID", "NAME", "PERMISSION", "UNITS", "ALL REPOS", "DESCRIPTION"]);
         for team in &teams {
-            t.text_row([
+            t.name_row([
                 team.id.to_string(),
                 team.name.clone(),
                 team.permission.as_str().to_owned(),
@@ -309,24 +310,24 @@ async fn view(emit: &mut Emit, api: &Api, args: &TeamArgs) -> Result<()> {
 
 fn detail(emit: &mut Emit, team: &Team) -> Result<()> {
     let mut rows = vec![
-        ("name".to_owned(), team.name.to_string()),
-        ("id".to_owned(), team.id.to_string()),
-        ("description".to_owned(), team.description.to_string()),
-        ("permission".to_owned(), team.permission.as_str().to_owned()),
-        ("units".to_owned(), unit_names(team)),
+        ("name".to_owned(), Cell::name(team.name.to_string())),
+        ("id".to_owned(), Cell::name(team.id.to_string())),
+        ("description".to_owned(), Cell::prose(team.description.to_string())),
+        ("permission".to_owned(), Cell::name(team.permission.as_str())),
+        ("units".to_owned(), Cell::name(unit_names(team))),
         (
             "all repositories".to_owned(),
-            support::render::yes_no(team.includes_all_repositories, YesNo::YesNo).to_owned(),
+            Cell::name(support::render::yes_no(team.includes_all_repositories, YesNo::YesNo)),
         ),
         (
             "can create repos".to_owned(),
-            support::render::yes_no(team.can_create_org_repo, YesNo::YesNo).to_owned(),
+            Cell::name(support::render::yes_no(team.can_create_org_repo, YesNo::YesNo)),
         ),
     ];
     // The per-unit access map is the part people actually need when debugging permissions, and it
     // is invisible in the `units` list.
     for (unit, access) in &team.units_map {
-        rows.push((format!("unit {}", defang_line(unit)), defang_line(access)));
+        rows.push((format!("unit {}", defang_line(unit)), Cell::name(access.as_str())));
     }
     emit.detail(support::to_value(&team)?, rows)
 }
@@ -541,7 +542,7 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL"]);
         for u in &members {
-            t.text_row([&u.login, &u.full_name, &u.email]);
+            t.name_row([&u.login, &u.full_name, &u.email]);
         }
     })
 }
@@ -580,7 +581,7 @@ async fn repo_list(
         |t| {
             t.headers(["NAME", "VISIBILITY", "DESCRIPTION"]);
             for r in &repos {
-                t.text_row([
+                t.name_row([
                     r.full_name.clone(),
                     if r.private { "private".to_owned() } else { "public".to_owned() },
                     r.description.clone(),
@@ -1055,16 +1056,16 @@ mod tests {
                             ]);
                             for team in &teams {
                                 t.row([
-                                    team.id.to_string(),
-                                    team.name.clone(),
-                                    team.permission.as_str().to_owned(),
-                                    unit_names(team),
-                                    if team.includes_all_repositories {
+                                    Cell::name(team.id.to_string()),
+                                    Cell::name(team.name.clone()),
+                                    Cell::name(team.permission.as_str().to_owned()),
+                                    Cell::name(unit_names(team)),
+                                    Cell::name(if team.includes_all_repositories {
                                         "yes".to_owned()
                                     } else {
                                         String::new()
-                                    },
-                                    team.description.clone(),
+                                    }),
+                                    Cell::prose(team.description.clone()),
                                 ]);
                             }
                         },

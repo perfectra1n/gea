@@ -9,6 +9,7 @@
 //! Attachments are named by file name. Gitea allows two with one name, so an ambiguous name is
 //! refused with the ids listed, and `--id` picks one: the same escape hatch `gea project` has.
 
+use crate::output::table::Cell;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -414,10 +415,10 @@ async fn list(here: &Here<'_>, emit: &mut Emit) -> Result<()> {
         table.headers(["NAME", "SIZE", "ID", "UPLOADED"]);
         for a in &items {
             table.row([
-                a.name.clone(),
-                support::size::human(a.size),
-                a.id.to_string(),
-                render::ago(a.created_at.as_ref(), Blank::EmDash),
+                Cell::name(a.name.clone()),
+                Cell::name(support::size::human(a.size)),
+                Cell::name(a.id.to_string()),
+                Cell::name(render::ago(a.created_at.as_ref(), Blank::EmDash)),
             ]);
         }
     })

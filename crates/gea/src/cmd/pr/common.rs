@@ -442,11 +442,11 @@ pub fn add_wip(title: &str) -> String {
 /// title and the branch are the author's text, defanged; the state is styled on purpose.
 pub fn row(pr: &PullRequest, term: &Term) -> Vec<Cell> {
     vec![
-        format!("#{}", pr.number).into(),
-        pr.title.clone().into(),
-        pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default().into(),
+        Cell::name(format!("#{}", pr.number)),
+        Cell::prose(pr.title.clone()),
+        Cell::name(pr.head.as_ref().map(|h| h.label.clone()).unwrap_or_default()),
         support::render::state_cell(term, PrState::from(pr)),
-        support::render::ago(pr.updated_at.as_ref(), Blank::Empty).into(),
+        Cell::name(support::render::ago(pr.updated_at.as_ref(), Blank::Empty)),
     ]
 }
 
@@ -533,8 +533,9 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
     if !facts.is_empty() {
         let mut table = crate::output::table::Table::new(term);
         for (k, v) in facts {
-            let (k, v) = support::render::fact(k, v);
-            table.row([k, v]);
+            // A milestone's title is prose; the rest are names.
+            let v = if k == "milestone" { Cell::prose(v) } else { Cell::name(v) };
+            table.row([Cell::name(k), v]);
         }
         out.push('\n');
         out.push_str(&table.render_to_string());

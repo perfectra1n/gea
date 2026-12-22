@@ -23,6 +23,7 @@
 //! Nothing here resolves a repository, so `gea org list` works anywhere — which is required by
 //! `docs/porcelain-conventions.md` and asserted by a test in `tests/porcelain.rs`.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::TryStreamExt;
 use gitea_client::{Api, query};
@@ -271,7 +272,7 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
     emit.list_value(support::to_value(&orgs)?, orgs.len(), Shown::truncated("organizations"), |t| {
         t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
         for o in &orgs {
-            t.text_row([
+            t.name_row([
                 o.username.clone(),
                 o.full_name.clone(),
                 o.visibility.to_string(),
@@ -290,14 +291,14 @@ fn detail(emit: &mut Emit, org: &Organization) -> Result<()> {
     emit.detail(
         support::to_value(&org)?,
         vec![
-            ("name".to_owned(), org.username.to_string()),
-            ("full name".to_owned(), org.full_name.to_string()),
-            ("description".to_owned(), org.description.to_string()),
-            ("visibility".to_owned(), org.visibility.to_string()),
-            ("website".to_owned(), org.website.to_string()),
-            ("location".to_owned(), org.location.to_string()),
-            ("email".to_owned(), org.email.to_string()),
-            ("id".to_owned(), org.id.to_string()),
+            ("name".to_owned(), Cell::name(org.username.to_string())),
+            ("full name".to_owned(), Cell::name(org.full_name.to_string())),
+            ("description".to_owned(), Cell::prose(org.description.to_string())),
+            ("visibility".to_owned(), Cell::name(org.visibility.to_string())),
+            ("website".to_owned(), Cell::name(org.website.to_string())),
+            ("location".to_owned(), Cell::prose(org.location.to_string())),
+            ("email".to_owned(), Cell::name(org.email.to_string())),
+            ("id".to_owned(), Cell::name(org.id.to_string())),
         ],
     )
 }
@@ -394,7 +395,7 @@ async fn member_list(
     emit.list_value(support::to_value(&members)?, members.len(), Shown::truncated("members"), |t| {
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN"]);
         for u in &members {
-            t.text_row([
+            t.name_row([
                 u.login.clone(),
                 u.full_name.clone(),
                 u.email.clone(),
@@ -852,7 +853,7 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "FULL NAME", "VISIBILITY", "DESCRIPTION"]);
                             for o in &orgs {
-                                t.text_row([
+                                t.name_row([
                                     o.username.clone(),
                                     o.full_name.clone(),
                                     o.visibility.to_string(),

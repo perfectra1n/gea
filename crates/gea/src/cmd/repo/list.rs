@@ -11,6 +11,7 @@
 //! Walking `ItemStream` and filtering here means `-L` is honoured exactly, at the cost of fetching
 //! rows we then discard.
 
+use crate::output::table::Cell;
 use clap::Args as ClapArgs;
 use futures::TryStreamExt;
 use gitea_client::Api;
@@ -368,10 +369,10 @@ pub(crate) fn table(repos: &[Repository], term: &Term) -> String {
     t.headers(["NAME", "DESCRIPTION", "VISIBILITY", "UPDATED"]);
     for repo in repos {
         t.row([
-            repo.full_name.clone().into(),
-            repo.description.clone().into(),
+            Cell::name(repo.full_name.clone()),
+            Cell::prose(repo.description.clone()),
             support::render::state_cell(term, visibility(repo)),
-            support::render::ago(repo.updated_at.as_ref(), Blank::Empty).into(),
+            Cell::name(support::render::ago(repo.updated_at.as_ref(), Blank::Empty)),
         ]);
     }
     t.render_to_string()

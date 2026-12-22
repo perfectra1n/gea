@@ -80,17 +80,17 @@ fn detail(c: &Commit, term: &Term) -> String {
         .map(|p| gitea_core::types::sha::abbreviate(&p.sha, gitea_core::types::CommitSha::SHORT))
         .collect();
     let mut facts = Table::new(term);
-    facts.text_row(["commit", &c.sha]);
-    facts.text_row(["author", &person(rc.and_then(|r| r.author.as_ref()), c.author.as_ref())]);
-    facts.text_row([
+    facts.name_row(["commit", &c.sha]);
+    facts.name_row(["author", &person(rc.and_then(|r| r.author.as_ref()), c.author.as_ref())]);
+    facts.name_row([
         "committer",
         &person(rc.and_then(|r| r.committer.as_ref()), c.committer.as_ref()),
     ]);
-    facts.text_row(["date", &date(c.created.as_ref(), Blank::Dash)]);
-    facts.text_row(["parents", &parents.join(" ")]);
-    facts.text_row(["signature", &signature(rc.and_then(|r| r.verification.as_ref()))]);
+    facts.name_row(["date", &date(c.created.as_ref(), Blank::Dash)]);
+    facts.name_row(["parents", &parents.join(" ")]);
+    facts.name_row(["signature", &signature(rc.and_then(|r| r.verification.as_ref()))]);
     if let Some(s) = &c.stats {
-        facts.text_row(["stats", &format!("+{} -{}", s.additions, s.deletions)]);
+        facts.name_row(["stats", &format!("+{} -{}", s.additions, s.deletions)]);
     }
     let mut out = facts.render_to_string();
     let message = rc.map_or("", |r| r.message.as_str()).trim_end();
@@ -103,7 +103,7 @@ fn detail(c: &Commit, term: &Term) -> String {
         let mut files = Table::new(term);
         files.headers(["STATUS", "FILE"]);
         for f in &c.files {
-            files.text_row([&f.status, &f.filename]);
+            files.name_row([&f.status, &f.filename]);
         }
         out.push('\n');
         out.push_str(&files.render_to_string());

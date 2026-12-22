@@ -195,7 +195,7 @@ pub(crate) async fn run_license(
             emit.list(&items, shown, |t| {
                 t.headers(["KEY", "NAME"]);
                 for l in &items {
-                    t.row([l.key.clone(), l.name.clone()]);
+                    t.row([Cell::name(l.key.clone()), Cell::name(l.name.clone())]);
                 }
             })
         }
@@ -274,7 +274,7 @@ fn names(
     emit.list(&items, shown, |t| {
         t.headers(["NAME"]);
         for n in &items {
-            t.row([n.name.clone()]);
+            t.row([Cell::name(n.name.clone())]);
         }
     })
 }
@@ -301,9 +301,9 @@ fn label_rows(t: &mut crate::output::Table, term: &Term, labels: &[LabelTemplate
     for l in labels {
         t.row([
             Cell::drawn(render::chip(term, &l.name, &l.color)),
-            l.color.clone().into(),
-            render::yes_no(l.exclusive, YesNo::YesBlank).into(),
-            l.description.clone().into(),
+            Cell::name(l.color.clone()),
+            Cell::name(render::yes_no(l.exclusive, YesNo::YesBlank)),
+            Cell::prose(l.description.clone()),
         ]);
     }
 }
@@ -374,7 +374,7 @@ mod tests {
         let (items, shown) = windowed(vec![1, 2, 3], Some(2), &g, "licences");
         let shown_on_tty = t::listed(&Term::tty(80), &items, shown, |t| {
             for i in &items {
-                t.row([i.to_string()]);
+                t.row([Cell::name(i.to_string())]);
             }
         });
         assert!(shown_on_tty.contains("Showing 2 of 3 licences"), "{shown_on_tty}");

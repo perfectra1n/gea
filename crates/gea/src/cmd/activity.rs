@@ -229,11 +229,18 @@ pub(crate) mod feed {
             t.headers(["WHEN", "WHO", "WHAT", "REPOSITORY", "DETAIL"]);
             for a in &fetched.items {
                 t.row([
-                    support::render::ago(a.created.as_ref(), Blank::Empty),
-                    a.act_user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
-                    phrase(&a.op_type).into_owned(),
-                    a.repo.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-                    detail(a),
+                    crate::output::table::Cell::name(support::render::ago(
+                        a.created.as_ref(),
+                        Blank::Empty,
+                    )),
+                    crate::output::table::Cell::name(
+                        a.act_user.as_ref().map(|u| u.login.clone()).unwrap_or_default(),
+                    ),
+                    crate::output::table::Cell::name(phrase(&a.op_type).into_owned()),
+                    crate::output::table::Cell::name(
+                        a.repo.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
+                    ),
+                    crate::output::table::Cell::prose(detail(a)),
                 ]);
             }
         })

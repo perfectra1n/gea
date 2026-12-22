@@ -8,6 +8,7 @@
 //! answers for the whole instance and an ordinary token answers only for what it can see. That
 //! difference is worth knowing, so the help says it: with a non-admin token this is a search of
 //! *your* repositories, and it will not error to tell you so.
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_client::gitea_model::{CreateRepoOption, Repository};
@@ -151,10 +152,10 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
                 table.headers(["REPOSITORY", "VISIBILITY", "SIZE (KiB)", "UPDATED"]);
                 for r in &repos {
                     table.row([
-                        r.full_name.clone(),
-                        visibility(r),
-                        r.size.to_string(),
-                        support::render::rfc3339(r.updated_at.as_ref()),
+                        Cell::name(r.full_name.clone()),
+                        Cell::name(visibility(r)),
+                        Cell::name(r.size.to_string()),
+                        Cell::name(support::render::rfc3339(r.updated_at.as_ref())),
                     ]);
                 }
             })
@@ -202,12 +203,12 @@ fn visibility(r: &Repository) -> String {
 }
 
 fn detail(table: &mut Table, r: &Repository) {
-    table.row(["repository".to_owned(), r.full_name.clone()]);
-    table.row(["id".to_owned(), r.id.to_string()]);
-    table.row(["visibility".to_owned(), visibility(r)]);
-    table.row(["default_branch".to_owned(), r.default_branch.clone()]);
-    table.row(["clone_url".to_owned(), r.clone_url.clone()]);
-    table.row(["ssh_url".to_owned(), r.ssh_url.clone()]);
+    table.row([Cell::name("repository".to_owned()), Cell::name(r.full_name.clone())]);
+    table.row([Cell::name("id".to_owned()), Cell::name(r.id.to_string())]);
+    table.row([Cell::name("visibility".to_owned()), Cell::name(visibility(r))]);
+    table.row([Cell::name("default_branch".to_owned()), Cell::name(r.default_branch.clone())]);
+    table.row([Cell::name("clone_url".to_owned()), Cell::name(r.clone_url.clone())]);
+    table.row([Cell::name("ssh_url".to_owned()), Cell::name(r.ssh_url.clone())]);
 }
 
 /// Whether `owner` owns `repo`, its login compared as Gitea compares one: ignoring case.

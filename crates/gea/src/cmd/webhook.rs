@@ -476,7 +476,7 @@ async fn list(api: &Api, target: &OwnerScope, globals: &GlobalOpts, emit: &mut E
     emit.list(&hooks, shown, |table| {
         table.headers(["ID", "TYPE", "URL", "EVENTS", "ACTIVE"]);
         for h in &hooks {
-            table.text_row([
+            table.name_row([
                 h.id.to_string(),
                 h.r#type.clone(),
                 redacted_url(&hook_url(h), instance),
@@ -908,22 +908,22 @@ fn detail(table: &mut crate::output::Table, h: &Hook, url: Url, instance: Option
         Url::Redacted => redacted_url(&hook_url(h), instance),
         Url::Whole => hook_url(h),
     };
-    table.text_row(["id".to_owned(), h.id.to_string()]);
+    table.name_row(["id".to_owned(), h.id.to_string()]);
     if !h.name.is_empty() {
-        table.text_row(["name".to_owned(), h.name.clone()]);
+        table.name_row(["name".to_owned(), h.name.clone()]);
     }
-    table.text_row(["type".to_owned(), h.r#type.clone()]);
-    table.text_row(["url".to_owned(), shown]);
-    table.text_row(["active".to_owned(), h.active.to_string()]);
-    table.text_row(["events".to_owned(), h.events.join(",")]);
+    table.name_row(["type".to_owned(), h.r#type.clone()]);
+    table.name_row(["url".to_owned(), shown]);
+    table.name_row(["active".to_owned(), h.active.to_string()]);
+    table.name_row(["events".to_owned(), h.events.join(",")]);
     if !h.branch_filter.is_empty() {
-        table.text_row(["branch_filter".to_owned(), h.branch_filter.clone()]);
+        table.name_row(["branch_filter".to_owned(), h.branch_filter.clone()]);
     }
     for (key, value) in &h.config {
         if key == "url" {
             continue;
         }
-        table.text_row([format!("config.{key}"), value.clone()]);
+        table.name_row([format!("config.{key}"), value.clone()]);
     }
 }
 

@@ -22,6 +22,7 @@
 
 pub(crate) mod markdown;
 
+use crate::output::table::Cell;
 use std::ops::ControlFlow;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -276,10 +277,10 @@ pub(crate) fn fill_list(t: &mut Table, pages: &[WikiPageMetaData]) {
             None => (String::new(), String::new(), String::new()),
         };
         t.row([
-            p.title.clone(),
-            support::render::dash(&short_date(&when)),
-            support::render::dash(&author),
-            support::render::dash(&message),
+            Cell::prose(p.title.clone()),
+            Cell::name(support::render::dash(&short_date(&when))),
+            Cell::name(support::render::dash(&author)),
+            Cell::prose(support::render::dash(&message)),
         ]);
     }
 }
@@ -587,10 +588,12 @@ pub(crate) fn fill_revisions(t: &mut Table, commits: &[gitea_model::WikiCommit])
     for c in commits {
         let author = c.author.as_ref();
         t.row([
-            abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned(),
-            support::render::dash(&short_date(&author.map(|a| a.date.clone()).unwrap_or_default())),
-            support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default()),
-            support::render::dash(&first_line(&c.message)),
+            Cell::name(abbreviate(&c.sha, WIKI_SHA_WIDTH).to_owned()),
+            Cell::name(support::render::dash(&short_date(
+                &author.map(|a| a.date.clone()).unwrap_or_default(),
+            ))),
+            Cell::name(support::render::dash(&author.map(|a| a.name.clone()).unwrap_or_default())),
+            Cell::prose(support::render::dash(&first_line(&c.message))),
         ]);
     }
 }

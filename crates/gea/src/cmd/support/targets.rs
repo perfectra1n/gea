@@ -283,6 +283,7 @@ fn settle(holding: held::Holding, withheld: bool, report: &mut dyn FnMut(&str)) 
 
 #[cfg(test)]
 mod tests {
+    use crate::output::table::Cell;
     use std::sync::Arc;
 
     use gitea_client::Api;
@@ -518,7 +519,7 @@ mod tests {
                 ..gitea_model::Milestone::default()
             };
             emit.one(&milestone, |t| {
-                t.row([title]);
+                t.row([Cell::prose(title)]);
             })
         })
         .await

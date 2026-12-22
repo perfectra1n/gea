@@ -14,6 +14,7 @@
 pub mod model;
 pub mod ops;
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 
 use gitea_client::Api;
@@ -471,9 +472,9 @@ fn write_boards(emit: &mut Emit, boards: &[ProjectRef]) -> Result<()> {
         table.headers(["TITLE", "STATE", "ID"]);
         for b in boards {
             table.row([
-                b.title.clone(),
-                if b.closed { "closed" } else { "open" }.to_owned(),
-                b.id.to_string(),
+                Cell::prose(b.title.clone()),
+                Cell::name(if b.closed { "closed" } else { "open" }.to_owned()),
+                Cell::name(b.id.to_string()),
             ]);
         }
     })
@@ -504,11 +505,19 @@ fn write_board(emit: &mut Emit, board: &Board) -> Result<()> {
         table.headers(["COLUMN", "ISSUE", "TITLE"]);
         for column in &board.columns {
             if column.cards.is_empty() {
-                table.row([column.title.clone(), "-".to_owned(), "(empty)".to_owned()]);
+                table.row([
+                    Cell::prose(column.title.clone()),
+                    Cell::name("-".to_owned()),
+                    Cell::name("(empty)".to_owned()),
+                ]);
                 continue;
             }
             for card in &column.cards {
-                table.row([column.title.clone(), format!("#{}", card.number), card.title.clone()]);
+                table.row([
+                    Cell::prose(column.title.clone()),
+                    Cell::name(format!("#{}", card.number)),
+                    Cell::prose(card.title.clone()),
+                ]);
             }
         }
         let n = board.columns.len();

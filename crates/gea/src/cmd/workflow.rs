@@ -33,6 +33,7 @@
 
 pub(crate) mod yaml;
 
+use crate::output::table::Cell;
 use std::collections::BTreeMap;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -51,7 +52,7 @@ use crate::cmd::run::follow::{Followed, Tail, follow_jobs};
 use crate::cmd::run::log_shape::for_terminal;
 use crate::cmd::run::{self};
 use crate::cmd::support;
-use crate::cmd::support::render::{Blank, YesNo, fact};
+use crate::cmd::support::render::{Blank, YesNo, fact_name, fact_prose};
 use crate::cmd::support::resolve::{Matching, Miss};
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::cmd::support::{Interval, Tick, Ticker, Timeout};
@@ -253,13 +254,15 @@ async fn list(
         t.headers(["NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS"]);
         for (entry, parsed) in &rows {
             t.row([
-                parsed.display_name(&entry.path),
-                entry.name.clone(),
-                state_of(entry),
-                support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
-                join(&parsed.runs_on),
-                join(&parsed.events),
-                join(&parsed.jobs),
+                Cell::name(parsed.display_name(&entry.path)),
+                Cell::name(entry.name.clone()),
+                Cell::name(state_of(entry)),
+                Cell::name(
+                    support::render::yes_no(parsed.dispatchable(), YesNo::YesBlank).to_owned(),
+                ),
+                Cell::name(join(&parsed.runs_on)),
+                Cell::name(join(&parsed.events)),
+                Cell::name(join(&parsed.jobs)),
             ]);
         }
     })?;
@@ -299,15 +302,15 @@ async fn view(
     let parsed = yaml::parse(&source);
     let state = states(api, &slug).await.remove(&entry.name).unwrap_or_default();
     let mut rows = vec![
-        ("name".to_owned(), parsed.display_name(&entry.path)),
-        ("path".to_owned(), entry.path.clone()),
-        ("state".to_owned(), state.clone()),
-        ("events".to_owned(), join(&parsed.events)),
-        ("runs-on".to_owned(), join(&parsed.runs_on)),
-        ("jobs".to_owned(), join(&parsed.jobs)),
+        ("name".to_owned(), Cell::name(parsed.display_name(&entry.path))),
+        ("path".to_owned(), Cell::name(entry.path.clone())),
+        ("state".to_owned(), Cell::name(state.clone())),
+        ("events".to_owned(), Cell::name(join(&parsed.events))),
+        ("runs-on".to_owned(), Cell::name(join(&parsed.runs_on))),
+        ("jobs".to_owned(), Cell::name(join(&parsed.jobs))),
         (
             "dispatch".to_owned(),
-            if parsed.dispatchable() {
+            Cell::name(if parsed.dispatchable() {
                 let run = rt.repo(globals)?.command_with("workflow run", &[&entry.name]);
                 let run = match args.git_ref.as_deref() {
                     Some(r) => run.flag_value("--ref", r),
@@ -316,7 +319,7 @@ async fn view(
                 format!("yes: `{run}`")
             } else {
                 "no (the file declares no workflow_dispatch trigger)".to_owned()
-            },
+            }),
         ),
     ];
     // The inputs are the reason to run `view` before `run`: they are the only place the legal
@@ -333,9 +336,9 @@ async fn view(
             described.push_str(&format!(" default {}", input.default));
         }
         // raw on purpose: a detail label, defanged by `Table::row`
-        rows.push((format!("input {}", input.name), described));
+        rows.push((format!("input {}", input.name), Cell::name(described)));
     }
-    rows.push(("url".to_owned(), entry.html_url.clone()));
+    rows.push(("url".to_owned(), Cell::name(entry.html_url.clone())));
     // The newest runs, for a person only: `--json` keeps the file's own fields.
     if !emit.machine() {
         rows.extend(recent_runs(api, &slug, &entry.name).await);
@@ -350,7 +353,7 @@ const RECENT_RUNS: i32 = 5;
 /// `run 6442` → `failure Fix the table · main · 3 minutes ago`, for the newest runs of `file`.
 ///
 /// Best-effort, as [`states`] is: a few rows of context should cost those rows, not the view.
-async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, String)> {
+async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, Cell)> {
     let q = query::ActionsListWorkflowRunsQuery {
         page: Some(1),
         limit: Some(RECENT_RUNS),
@@ -363,7 +366,7 @@ async fn recent_runs(api: &Api, slug: &RepoSlug, file: &str) -> Vec<(String, Str
         .workflow_runs
         .iter()
         .map(|r| {
-            fact(
+            fact_prose(
                 &format!("run {}", r.id),
                 format!(
                     "{} {} · {} · {}",
@@ -437,11 +440,11 @@ async fn dispatch(
     // The file name and the ref are what was asked for; the URL is the server's: every value
     // reaches the terminal defanged.
     let rows = vec![
-        fact("workflow", &filename),
-        fact("ref", &git_ref),
-        ("run".to_owned(), started.workflow_run_id.to_string()),
-        fact("url", &started.html_url),
-        ("next".to_owned(), here.command(&format!("run watch {}", started.workflow_run_id))),
+        fact_name("workflow", &filename),
+        fact_name("ref", &git_ref),
+        fact_name("run", started.workflow_run_id.to_string()),
+        fact_name("url", &started.html_url),
+        fact_name("next", here.command(&format!("run watch {}", started.workflow_run_id))),
     ];
     if !args.follow {
         return emit.detail(support::to_value(&started)?, rows);
@@ -449,7 +452,7 @@ async fn dispatch(
     // Following: the logs are the output, so the summary goes to stderr, always: a script that
     // captures the logs still needs to know which run they are.
     for (key, value) in &rows[..4] {
-        support::warn(&format!("{key}: {value}"));
+        support::warn(&format!("{key}: {}", value.as_str()));
     }
     if started.workflow_run_id == 0 {
         // The dispatch went through, so this is not a failure of the command: there is only no
@@ -1879,13 +1882,13 @@ on: push
                                 "NAME", "FILE", "STATE", "DISPATCH", "RUNS-ON", "EVENTS", "JOBS",
                             ]);
                             t.row([
-                                parsed.display_name(&entry.path),
-                                entry.name.clone(),
-                                "active".to_owned(),
-                                "yes".to_owned(),
-                                join(&parsed.runs_on),
-                                join(&parsed.events),
-                                join(&parsed.jobs),
+                                Cell::name(parsed.display_name(&entry.path)),
+                                Cell::name(entry.name.clone()),
+                                Cell::name("active".to_owned()),
+                                Cell::name("yes".to_owned()),
+                                Cell::name(join(&parsed.runs_on)),
+                                Cell::name(join(&parsed.events)),
+                                Cell::name(join(&parsed.jobs)),
                             ]);
                         },
                     )

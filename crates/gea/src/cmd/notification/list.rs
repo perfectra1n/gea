@@ -1,5 +1,6 @@
 //! `gea notification list`.
 
+use crate::output::table::Cell;
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::error::Result;
@@ -30,14 +31,14 @@ pub struct ListArgs {
 pub(super) const HEADERS: [&str; 6] = ["ID", "STATE", "REPOSITORY", "TYPE", "SUBJECT", "UPDATED"];
 
 /// One thread as [`HEADERS`] lays it out.
-pub(super) fn row(n: &NotificationThread) -> [String; 6] {
+pub(super) fn row(n: &NotificationThread) -> [Cell; 6] {
     [
-        n.id.to_string(),
-        ThreadState::from(n).to_string(),
-        n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default(),
-        n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default(),
-        n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
-        support::render::ago(n.updated_at.as_ref(), Blank::Empty),
+        Cell::name(n.id.to_string()),
+        Cell::name(ThreadState::from(n).to_string()),
+        Cell::name(n.repository.as_ref().map(|r| r.full_name.clone()).unwrap_or_default()),
+        Cell::name(n.subject.as_ref().map(|s| s.r#type.as_str().to_owned()).unwrap_or_default()),
+        Cell::prose(n.subject.as_ref().map(|s| s.title.clone()).unwrap_or_default()),
+        Cell::name(support::render::ago(n.updated_at.as_ref(), Blank::Empty)),
     ]
 }
 

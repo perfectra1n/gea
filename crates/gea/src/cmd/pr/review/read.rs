@@ -84,12 +84,12 @@ fn table(t: &mut Table, reviews: &[PullReview], owner: &str, term: &Term) {
     t.headers(["ID", "REVIEWER", "STATE", "COMMENTS", "SUBMITTED", "FLAGS"]);
     for r in reviews {
         t.row([
-            r.id.to_string().into(),
-            reviewer(r, owner).into(),
+            Cell::name(r.id.to_string()),
+            Cell::name(reviewer(r, owner)),
             render::state_cell(term, r.state.as_str()),
-            r.comments_count.to_string().into(),
-            render::ago(r.submitted_at.as_ref(), Blank::Dash).into(),
-            render::dash(&flags(r)).into(),
+            Cell::name(r.comments_count.to_string()),
+            Cell::name(render::ago(r.submitted_at.as_ref(), Blank::Dash)),
+            Cell::name(render::dash(&flags(r))),
         ]);
     }
 }
@@ -172,16 +172,16 @@ pub(crate) fn missing_review(
 fn detail(review: &PullReview, comments: &[PullReviewComment], owner: &str, term: &Term) -> String {
     let mut t = Table::new(term);
     let rows: [(&str, Cell); 7] = [
-        ("Review", review.id.to_string().into()),
-        ("Reviewer", reviewer(review, owner).into()),
+        ("Review", Cell::name(review.id.to_string())),
+        ("Reviewer", Cell::name(reviewer(review, owner))),
         ("State", render::state_cell(term, review.state.as_str())),
-        ("Submitted", render::ago(review.submitted_at.as_ref(), Blank::Dash).into()),
-        ("Commit", render::dash(&sanitize(&review.commit_id, false)).into()),
-        ("Flags", render::dash(&flags(review)).into()),
-        ("URL", render::dash(&sanitize(&review.html_url, false)).into()),
+        ("Submitted", Cell::name(render::ago(review.submitted_at.as_ref(), Blank::Dash))),
+        ("Commit", Cell::name(render::dash(&sanitize(&review.commit_id, false)))),
+        ("Flags", Cell::name(render::dash(&flags(review)))),
+        ("URL", Cell::name(render::dash(&sanitize(&review.html_url, false)))),
     ];
     for (label, value) in rows {
-        t.row([label.into(), value]);
+        t.row([Cell::name(label), value]);
     }
     let mut out = t.render_to_string();
     if !review.body.trim().is_empty() {

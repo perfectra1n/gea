@@ -11,6 +11,7 @@
 //! milestone's own progress counters in the banner, which is the question people actually ask
 //! ("what is left in 1.0?").
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_core::error::Result;
 use gitea_model::{Issue, Milestone};
@@ -272,12 +273,12 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
         table.headers(["TITLE", "STATE", "OPEN", "CLOSED", "DUE", "UPDATED"]);
         for m in &milestones {
             table.row([
-                m.title.clone(),
-                m.state.to_string(),
-                m.open_issues.to_string(),
-                m.closed_issues.to_string(),
-                support::render::date(m.due_on.as_ref(), Blank::EmDash),
-                support::render::ago(m.updated_at.as_ref(), Blank::EmDash),
+                Cell::prose(m.title.clone()),
+                Cell::name(m.state.to_string()),
+                Cell::name(m.open_issues.to_string()),
+                Cell::name(m.closed_issues.to_string()),
+                Cell::name(support::render::date(m.due_on.as_ref(), Blank::EmDash)),
+                Cell::name(support::render::ago(m.updated_at.as_ref(), Blank::EmDash)),
             ]);
         }
         table.banner(support::banner(milestones.len(), total, &noun));
@@ -516,14 +517,15 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
         support::render::markdown(&cx.term, &m.description).trim_end().to_owned()
     };
     let rows = [
-        ("Title", m.title.clone()),
-        ("State", m.state.to_string()),
-        ("Due", support::render::date(m.due_on.as_ref(), Blank::EmDash)),
-        ("Open", m.open_issues.to_string()),
-        ("Closed", m.closed_issues.to_string()),
-        ("Progress", progress),
-        ("Description", description),
-        ("URL", url.to_string()),
+        ("Title", Cell::prose(m.title.clone())),
+        ("State", Cell::name(m.state.to_string())),
+        ("Due", Cell::name(support::render::date(m.due_on.as_ref(), Blank::EmDash))),
+        ("Open", Cell::name(m.open_issues.to_string())),
+        ("Closed", Cell::name(m.closed_issues.to_string())),
+        ("Progress", Cell::name(progress)),
+        // Rendered markdown: defanged by `markdown`, and styled.
+        ("Description", Cell::drawn(description)),
+        ("URL", Cell::name(url.to_string())),
     ];
     let rows = rows.into_iter().map(|(label, value)| (label.to_owned(), value)).collect();
     cx.emit.detail(support::to_value(&m)?, rows)

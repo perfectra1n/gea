@@ -393,11 +393,11 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, scope: &LabelScope, a: &ListArg
         for (where_, label) in &rows {
             let mut cells: Vec<Cell> = Vec::new();
             if scoped {
-                cells.push(where_.into());
+                cells.push(Cell::name(where_));
             }
             cells.push(Cell::drawn(support::render::label_chip(&term, label)));
-            cells.push(shown(&label.color).into());
-            cells.push(label.description.as_str().into());
+            cells.push(Cell::name(shown(&label.color)));
+            cells.push(Cell::prose(label.description.as_str()));
             table.row(cells);
         }
         table.banner(support::banner(

@@ -603,18 +603,18 @@ pub(crate) fn issue_rows(table: &mut Table, issues: &[Issue], term: &Term, kind:
     headers.extend(["STATE", "TITLE", "LABELS", "UPDATED"]);
     table.headers(headers);
     for issue in issues {
-        let mut row: Vec<Cell> = vec![format!("#{}", issue.number).into()];
+        let mut row: Vec<Cell> = vec![Cell::name(format!("#{}", issue.number))];
         if with_kind {
-            row.push(if issue.pull_request.is_some() { "pr" } else { "issue" }.into());
+            row.push(Cell::name(if issue.pull_request.is_some() { "pr" } else { "issue" }));
         }
         // The chips are drawn, each from a defanged name.
         let chips: Vec<String> =
             issue.labels.iter().map(|l| support::render::label_chip(term, l)).collect();
         row.extend([
-            issue.state.to_string().into(),
-            issue.title.as_str().into(),
+            Cell::name(issue.state.to_string()),
+            Cell::prose(issue.title.as_str()),
             Cell::drawn(chips.join(", ")),
-            support::render::ago(issue.updated_at.as_ref(), Blank::EmDash).into(),
+            Cell::name(support::render::ago(issue.updated_at.as_ref(), Blank::EmDash)),
         ]);
         table.row(row);
     }
@@ -1200,7 +1200,7 @@ async fn depends_list(cx: &mut Cx, a: &TargetArgs) -> Result<()> {
 
 fn push_dependencies(table: &mut Table, direction: &str, issues: &[Issue]) {
     for issue in issues {
-        table.text_row([
+        table.name_row([
             direction.to_owned(),
             format!("#{}", issue.number),
             issue.state.to_string(),
@@ -1297,6 +1297,30 @@ mod tests {
             ago(2),
             ago(1)
         )
+    }
+
+    /// Bug this prevents: an issue titled with a family emoji, or a Persian word, listed with
+    /// its joiners escaped, because every cell was treated as a name. A title is prose, and
+    /// keeps a joiner where it joins, on a terminal and in a pipe.
+    #[test]
+    fn a_title_keeps_its_joiners_in_the_list() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let persian = "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}";
+        let issues: Vec<Issue> = [family, persian]
+            .iter()
+            .enumerate()
+            .map(|(n, title)| Issue {
+                number: IssueIndex::new(i64::try_from(n).unwrap() + 1),
+                title: (*title).to_owned(),
+                ..Issue::default()
+            })
+            .collect();
+        for term in [Term::tty(80), Term::piped()] {
+            let mut table = Table::new(&term);
+            issue_rows(&mut table, &issues, &term, IssueKind::Issues);
+            let out = table.render_to_string();
+            assert!(out.contains(family) && out.contains(persian), "{out:?}");
+        }
     }
 
     /// **Security.** Bug this prevents: an issue's title, body, names, labels or comments

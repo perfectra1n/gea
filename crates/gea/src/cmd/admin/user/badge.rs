@@ -85,7 +85,7 @@ async fn list(api: &Api, emit: &mut Emit, args: &ListArgs) -> Result<()> {
     emit.list(&badges, Shown::counted("badges"), |t| {
         t.headers(["SLUG", "DESCRIPTION", "IMAGE"]);
         for b in &badges {
-            t.text_row([&b.slug, &b.description, &b.image_url]);
+            t.name_row([&b.slug, &b.description, &b.image_url]);
         }
     })
 }

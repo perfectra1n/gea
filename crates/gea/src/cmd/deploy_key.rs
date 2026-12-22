@@ -21,6 +21,7 @@
 //! better default title than making everyone invent one. `-t/--title` overrides it; a key with no
 //! comment is an error that names the flag rather than a key called `""`.
 
+use crate::output::table::Cell;
 use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -130,10 +131,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                     table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
                     for k in &keys {
                         table.row([
-                            k.id.to_string(),
-                            k.title.clone(),
-                            access(k).to_owned(),
-                            k.fingerprint.clone(),
+                            Cell::name(k.id.to_string()),
+                            Cell::prose(k.title.clone()),
+                            Cell::name(access(k).to_owned()),
+                            Cell::name(k.fingerprint.clone()),
                         ]);
                     }
                 })
@@ -246,11 +247,11 @@ fn access(k: &DeployKey) -> &'static str {
 }
 
 fn detail(table: &mut Table, k: &DeployKey) {
-    table.row(["id".to_owned(), k.id.to_string()]);
-    table.row(["title".to_owned(), k.title.clone()]);
-    table.row(["access".to_owned(), access(k).to_owned()]);
-    table.row(["fingerprint".to_owned(), k.fingerprint.clone()]);
-    table.row(["key".to_owned(), k.key.clone()]);
+    table.row([Cell::name("id".to_owned()), Cell::name(k.id.to_string())]);
+    table.row([Cell::name("title"), Cell::prose(k.title.clone())]);
+    table.row([Cell::name("access".to_owned()), Cell::name(access(k).to_owned())]);
+    table.row([Cell::name("fingerprint".to_owned()), Cell::name(k.fingerprint.clone())]);
+    table.row([Cell::name("key".to_owned()), Cell::name(k.key.clone())]);
 }
 
 #[cfg(test)]
@@ -367,10 +368,10 @@ mod tests {
                         table.headers(["ID", "TITLE", "ACCESS", "FINGERPRINT"]);
                         for k in &keys {
                             table.row([
-                                k.id.to_string(),
-                                k.title.clone(),
-                                access(k).to_owned(),
-                                k.fingerprint.clone(),
+                                Cell::name(k.id.to_string()),
+                                Cell::prose(k.title.clone()),
+                                Cell::name(access(k).to_owned()),
+                                Cell::name(k.fingerprint.clone()),
                             ]);
                         }
                     },

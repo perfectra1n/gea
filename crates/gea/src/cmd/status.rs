@@ -522,9 +522,9 @@ fn issue_row(issue: &Issue) -> Vec<Cell> {
     let repo = issue.repository.as_ref().map_or("", |r| r.full_name.as_str());
     vec![
         // raw on purpose: a table cell, which `Table::row` defangs
-        format!("{repo}#{}", issue.number).into(),
-        issue.title.as_str().into(),
-        render::ago(issue.updated_at.as_ref(), Blank::Empty).into(),
+        Cell::name(format!("{repo}#{}", issue.number)),
+        Cell::prose(issue.title.as_str()),
+        Cell::name(render::ago(issue.updated_at.as_ref(), Blank::Empty)),
     ]
 }
 
@@ -534,28 +534,27 @@ fn activity_row(thread: &NotificationThread) -> Vec<Cell> {
     let repo = thread.repository.as_ref().map_or("", |r| r.full_name.as_str());
     let (kind, title) =
         thread.subject.as_ref().map_or(("", ""), |s| (s.r#type.as_str(), s.title.as_str()));
-    let row = vec![
-        match (repo.is_empty(), kind.is_empty()) {
+    vec![
+        Cell::name(match (repo.is_empty(), kind.is_empty()) {
             (true, _) => kind.to_owned(),
             (false, true) => repo.to_owned(),
             // raw on purpose: a table cell, which `Table::row` defangs
             (false, false) => format!("{repo} ({kind})"),
-        },
-        title.to_owned(),
-        render::ago(thread.updated_at.as_ref(), Blank::Empty),
-    ];
-    row.into_iter().map(Cell::from).collect()
+        }),
+        Cell::prose(title),
+        Cell::name(render::ago(thread.updated_at.as_ref(), Blank::Empty)),
+    ]
 }
 
 /// A failing run: its id, how it ended, the workflow file, the branch, its title, and when.
 fn run_row(run: &ActionWorkflowRun, term: &Term) -> Vec<Cell> {
     vec![
-        run.id.to_string().into(),
+        Cell::name(run.id.to_string()),
         render::state_cell(term, outcome(&run.status, &run.conclusion)),
-        workflow_file(&run.path).into(),
-        run_ref(run).into(),
-        run.display_title.as_str().into(),
-        render::ago(run.started_at.as_ref().or(run.created_at.as_ref()), Blank::Empty).into(),
+        Cell::name(workflow_file(&run.path)),
+        Cell::name(run_ref(run)),
+        Cell::prose(run.display_title.as_str()),
+        Cell::name(render::ago(run.started_at.as_ref().or(run.created_at.as_ref()), Blank::Empty)),
     ]
 }
 

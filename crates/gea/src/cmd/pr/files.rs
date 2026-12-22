@@ -88,10 +88,10 @@ pub(crate) fn table(files: &[ChangedFile], term: &Term, allow_escapes: bool) -> 
         // for the row to defang again.
         let path = sanitize_line(&display_path(file), allow_escapes);
         t.row([
-            if allow_escapes { Cell::drawn(path) } else { display_path(file).into() },
+            if allow_escapes { Cell::drawn(path) } else { Cell::name(display_path(file)) },
             support::render::state_cell(term, &file.status),
-            format!("+{}", file.additions).into(),
-            format!("-{}", file.deletions).into(),
+            Cell::name(format!("+{}", file.additions)),
+            Cell::name(format!("-{}", file.deletions)),
         ]);
     }
     t.render_to_string()

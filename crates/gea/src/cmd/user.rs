@@ -28,6 +28,7 @@
 
 mod keys;
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::{ErrorKind, Result};
@@ -314,24 +315,30 @@ async fn view(emit: &mut Emit, api: &Api, args: &ViewArgs) -> Result<()> {
     emit.detail(
         support::to_value(&user)?,
         vec![
-            ("login".to_owned(), user.login.clone()),
-            ("name".to_owned(), user.full_name.clone()),
-            ("id".to_owned(), user.id.to_string()),
-            ("email".to_owned(), user.email.clone()),
-            ("bio".to_owned(), user.description.clone()),
-            ("location".to_owned(), user.location.clone()),
-            ("website".to_owned(), user.website.clone()),
-            ("followers".to_owned(), user.followers_count.to_string()),
-            ("following".to_owned(), user.following_count.to_string()),
-            ("starred".to_owned(), user.starred_repos_count.to_string()),
+            ("login".to_owned(), Cell::name(user.login.clone())),
+            ("name".to_owned(), Cell::name(user.full_name.clone())),
+            ("id".to_owned(), Cell::name(user.id.to_string())),
+            ("email".to_owned(), Cell::name(user.email.clone())),
+            ("bio".to_owned(), Cell::prose(user.description.clone())),
+            ("location".to_owned(), Cell::prose(user.location.clone())),
+            ("website".to_owned(), Cell::name(user.website.clone())),
+            ("followers".to_owned(), Cell::name(user.followers_count.to_string())),
+            ("following".to_owned(), Cell::name(user.following_count.to_string())),
+            ("starred".to_owned(), Cell::name(user.starred_repos_count.to_string())),
             (
                 "admin".to_owned(),
-                support::render::yes_no(user.is_admin, YesNo::YesBlank).to_owned(),
+                Cell::name(support::render::yes_no(user.is_admin, YesNo::YesBlank)),
             ),
-            ("visibility".to_owned(), user.visibility.to_string()),
-            ("created".to_owned(), support::render::ago(user.created.as_ref(), Blank::Empty)),
-            ("last login".to_owned(), support::render::ago(user.last_login.as_ref(), Blank::Empty)),
-            ("url".to_owned(), user.html_url.clone()),
+            ("visibility".to_owned(), Cell::name(user.visibility.to_string())),
+            (
+                "created".to_owned(),
+                Cell::name(support::render::ago(user.created.as_ref(), Blank::Empty)),
+            ),
+            (
+                "last login".to_owned(),
+                Cell::name(support::render::ago(user.last_login.as_ref(), Blank::Empty)),
+            ),
+            ("url".to_owned(), Cell::name(user.html_url.clone())),
         ],
     )
 }
@@ -352,11 +359,11 @@ async fn list(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &ListArgs)
         t.headers(["LOGIN", "NAME", "EMAIL", "ADMIN", "CREATED"]);
         for u in &users {
             t.row([
-                u.login.clone(),
-                u.full_name.clone(),
-                u.email.clone(),
-                support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned(),
-                support::render::ago(u.created.as_ref(), Blank::Empty),
+                Cell::name(u.login.clone()),
+                Cell::name(u.full_name.clone()),
+                Cell::name(u.email.clone()),
+                Cell::name(support::render::yes_no(u.is_admin, YesNo::YesBlank).to_owned()),
+                Cell::name(support::render::ago(u.created.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -393,7 +400,7 @@ async fn ssh_list(
 pub(crate) fn ssh_key_table(t: &mut crate::output::Table, keys: &[PublicKey]) {
     t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
     for k in keys {
-        t.text_row([
+        t.name_row([
             k.id.to_string(),
             k.title.clone(),
             key_type(&k.key),
@@ -414,9 +421,9 @@ async fn ssh_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &KeyAddArgs) ->
     emit.detail(
         support::to_value(&created)?,
         vec![
-            ("id".to_owned(), created.id.to_string()),
-            ("title".to_owned(), created.title.to_string()),
-            ("fingerprint".to_owned(), created.fingerprint.to_string()),
+            ("id".to_owned(), Cell::name(created.id.to_string())),
+            ("title".to_owned(), Cell::prose(created.title.to_string())),
+            ("fingerprint".to_owned(), Cell::name(created.fingerprint.to_string())),
         ],
     )
 }
@@ -502,12 +509,12 @@ async fn gpg_list(
         t.headers(["ID", "KEY ID", "EMAILS", "CAN SIGN", "VERIFIED", "EXPIRES"]);
         for k in &keys {
             t.row([
-                k.id.to_string(),
-                k.key_id.clone(),
-                k.emails.iter().map(|e| e.email.clone()).collect::<Vec<_>>().join(", "),
-                support::render::yes_no(k.can_sign, YesNo::YesBlank).to_owned(),
-                support::render::yes_no(k.verified, YesNo::YesBlank).to_owned(),
-                support::render::ago(k.expires_at.as_ref(), Blank::Empty),
+                Cell::name(k.id.to_string()),
+                Cell::name(k.key_id.clone()),
+                Cell::name(k.emails.iter().map(|e| e.email.clone()).collect::<Vec<_>>().join(", ")),
+                Cell::name(support::render::yes_no(k.can_sign, YesNo::YesBlank).to_owned()),
+                Cell::name(support::render::yes_no(k.verified, YesNo::YesBlank).to_owned()),
+                Cell::name(support::render::ago(k.expires_at.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -546,11 +553,11 @@ async fn gpg_add(rt: &Runtime, emit: &mut Emit, api: &Api, args: &GpgAddArgs) ->
     emit.detail(
         support::to_value(&created)?,
         vec![
-            ("id".to_owned(), created.id.to_string()),
-            ("key id".to_owned(), created.key_id.to_string()),
+            ("id".to_owned(), Cell::name(created.id.to_string())),
+            ("key id".to_owned(), Cell::name(created.key_id.to_string())),
             (
                 "verified".to_owned(),
-                support::render::yes_no(created.verified, YesNo::YesBlank).to_owned(),
+                Cell::name(support::render::yes_no(created.verified, YesNo::YesBlank)),
             ),
         ],
     )
@@ -597,13 +604,15 @@ async fn token_list(
         t.headers(["ID", "NAME", "SCOPES", "LAST EIGHT", "CREATED"]);
         for tok in &tokens {
             t.row([
-                tok.id.to_string(),
-                tok.name.clone(),
-                tok.scopes.join(", "),
-                // The last eight characters are all Gitea keeps of the value, and they are what
-                // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
-                tok.token_last_eight.clone(),
-                support::render::ago(tok.created_at.as_ref(), Blank::Empty),
+                Cell::name(tok.id.to_string()),
+                Cell::name(tok.name.clone()),
+                Cell::name(tok.scopes.join(", ")),
+                Cell::name(
+                    // The last eight characters are all Gitea keeps of the value), Cell::name(and they are what
+                    // lets you tell two tokens apart. Not a secret: they cannot be used to authenticate.
+                    tok.token_last_eight.clone(),
+                ),
+                Cell::name(support::render::ago(tok.created_at.as_ref(), Blank::Empty)),
             ]);
         }
     })
@@ -651,10 +660,10 @@ async fn token_create(
     emit.detail(
         support::to_value(&created)?,
         vec![
-            ("name".to_owned(), created.name.clone()),
-            ("id".to_owned(), created.id.to_string()),
-            ("scopes".to_owned(), created.scopes.join(", ")),
-            ("token".to_owned(), created.sha1.clone()),
+            ("name".to_owned(), Cell::name(created.name.clone())),
+            ("id".to_owned(), Cell::name(created.id.to_string())),
+            ("scopes".to_owned(), Cell::name(created.scopes.join(", "))),
+            ("token".to_owned(), Cell::name(created.sha1.clone())),
         ],
     )
 }
@@ -768,10 +777,10 @@ async fn stars(emit: &mut Emit, globals: &GlobalOpts, api: &Api, args: &StarsArg
             t.headers(["REPOSITORY", "STARS", "DESCRIPTION", "UPDATED"]);
             for r in &repos {
                 t.row([
-                    r.full_name.clone(),
-                    r.stars_count.to_string(),
-                    r.description.clone(),
-                    support::render::ago(r.updated_at.as_ref(), Blank::Empty),
+                    Cell::name(r.full_name.clone()),
+                    Cell::name(r.stars_count.to_string()),
+                    Cell::prose(r.description.clone()),
+                    Cell::name(support::render::ago(r.updated_at.as_ref(), Blank::Empty)),
                 ]);
             }
         },
@@ -941,8 +950,8 @@ mod tests {
                 e.detail(
                     serde_json::to_value(&created).unwrap(),
                     vec![
-                        ("name".to_owned(), created.name.clone()),
-                        ("token".to_owned(), created.sha1.clone()),
+                        ("name".to_owned(), Cell::name(created.name.clone())),
+                        ("token".to_owned(), Cell::name(created.sha1.clone())),
                     ],
                 )
             },
@@ -953,7 +962,7 @@ mod tests {
             &GlobalOpts { jq: Some(".sha1".into()), ..Default::default() },
             FieldTable::Op("userCreateToken"),
             &Term::piped(),
-            |e| e.detail::<String>(serde_json::to_value(&created).unwrap(), vec![]),
+            |e| e.detail_names(serde_json::to_value(&created).unwrap(), vec![]),
         );
         assert_eq!(out, "0123456789abcdef\n");
     }
@@ -999,11 +1008,11 @@ mod tests {
                             t.headers(["ID", "TITLE", "TYPE", "FINGERPRINT", "ADDED"]);
                             for k in &keys {
                                 t.row([
-                                    k.id.to_string(),
-                                    k.title.clone(),
-                                    key_type(&k.key),
-                                    k.fingerprint.clone(),
-                                    String::new(),
+                                    Cell::name(k.id.to_string()),
+                                    Cell::prose(k.title.clone()),
+                                    Cell::name(key_type(&k.key)),
+                                    Cell::name(k.fingerprint.clone()),
+                                    Cell::name(String::new()),
                                 ]);
                             }
                         },

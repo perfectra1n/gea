@@ -1,5 +1,6 @@
 //! `gea run artifacts`.
 
+use crate::output::table::Cell;
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_core::http::{Request, encode};
@@ -42,12 +43,14 @@ pub(super) async fn artifacts(
             t.headers(["ID", "NAME", "SIZE", "RUN", "EXPIRED", "AGE"]);
             for a in items {
                 t.row([
-                    a.id.to_string(),
-                    a.name.clone(),
-                    size::human(a.size_in_bytes),
-                    a.workflow_run.as_ref().map(|r| r.id.to_string()).unwrap_or_default(),
-                    support::render::yes_no(a.expired, YesNo::YesBlank).to_owned(),
-                    support::render::ago(a.created_at.as_ref(), Blank::Empty),
+                    Cell::name(a.id.to_string()),
+                    Cell::name(a.name.clone()),
+                    Cell::name(size::human(a.size_in_bytes)),
+                    Cell::name(
+                        a.workflow_run.as_ref().map(|r| r.id.to_string()).unwrap_or_default(),
+                    ),
+                    Cell::name(support::render::yes_no(a.expired, YesNo::YesBlank).to_owned()),
+                    Cell::name(support::render::ago(a.created_at.as_ref(), Blank::Empty)),
                 ]);
             }
         },

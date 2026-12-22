@@ -511,12 +511,12 @@ pub(crate) async fn list(
             t.headers(["ID", "NAME", "STATUS", "LABELS", "BUSY", "DISABLED"]);
             for r in &items {
                 t.row([
-                    r.id.to_string().into(),
-                    r.name.clone().into(),
+                    Cell::name(r.id.to_string()),
+                    Cell::name(r.name.clone()),
                     support::render::state_cell(term, &r.status),
-                    labels(r).into(),
-                    support::render::yes_no(r.busy, YesNo::YesBlank).into(),
-                    support::render::yes_no(r.disabled, YesNo::YesBlank).into(),
+                    Cell::name(labels(r)),
+                    Cell::name(support::render::yes_no(r.busy, YesNo::YesBlank)),
+                    Cell::name(support::render::yes_no(r.disabled, YesNo::YesBlank)),
                 ]);
             }
         },
@@ -555,13 +555,13 @@ pub(crate) fn labels(r: &ActionRunner) -> String {
 
 fn rows(term: &Term, r: &ActionRunner) -> Vec<(String, Cell)> {
     vec![
-        ("id".to_owned(), r.id.to_string().into()),
-        ("name".to_owned(), r.name.clone().into()),
+        ("id".to_owned(), Cell::name(r.id.to_string())),
+        ("name".to_owned(), Cell::name(r.name.clone())),
         ("status".to_owned(), support::render::state_cell(term, &r.status)),
-        ("busy".to_owned(), support::render::yes_no(r.busy, YesNo::YesNo).into()),
-        ("disabled".to_owned(), support::render::yes_no(r.disabled, YesNo::YesNo).into()),
-        ("ephemeral".to_owned(), support::render::yes_no(r.ephemeral, YesNo::YesNo).into()),
-        ("labels".to_owned(), labels(r).into()),
+        ("busy".to_owned(), Cell::name(support::render::yes_no(r.busy, YesNo::YesNo))),
+        ("disabled".to_owned(), Cell::name(support::render::yes_no(r.disabled, YesNo::YesNo))),
+        ("ephemeral".to_owned(), Cell::name(support::render::yes_no(r.ephemeral, YesNo::YesNo))),
+        ("labels".to_owned(), Cell::name(labels(r))),
     ]
 }
 

@@ -23,6 +23,7 @@
 //! * **Totals.** A timesheet's question is "how long did this take", which is a sum the API
 //!   never returns.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::{StreamExt, TryStreamExt};
 use gitea_client::Api;
@@ -448,11 +449,11 @@ pub(crate) fn fill_list(t: &mut Table, times: &[TrackedTime], qualified: bool) {
     t.headers(["ID", "ISSUE", "TIME", "USER", "WHEN"]);
     for entry in times {
         t.row([
-            entry.id.to_string(),
-            issue_label(entry, qualified),
-            duration::format_compact(entry.time),
-            support::render::dash(&entry.user_name),
-            support::render::when(entry.created),
+            Cell::name(entry.id.to_string()),
+            Cell::name(issue_label(entry, qualified)),
+            Cell::name(duration::format_compact(entry.time)),
+            Cell::name(support::render::dash(&entry.user_name)),
+            Cell::name(support::render::when(entry.created)),
         ]);
     }
 }

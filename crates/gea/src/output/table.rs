@@ -32,18 +32,33 @@ use super::tty::Term;
 /// vertical rule is the box drawing we are avoiding.
 const GUTTER: usize = 2;
 
-/// One cell of a [`Table`] row.
+/// One cell of a [`Table`] row. There is no default: every row says, cell by cell, what it holds,
+/// because a name and a sentence are defanged differently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cell {
-    /// Text: defanged when the row is added (see [`defang_cell`]). What every `String` and `&str`
-    /// becomes.
-    Text(String),
+    /// An identifier the server or the user chose: a branch, a tag, a login, a repository, a
+    /// label's name. Every control and every joiner is escaped, so two names that read the same
+    /// are the same name ([`defang_line`]).
+    Name(String),
+    /// Text a person wrote to be read: a title, a description. Controls are escaped, but a joiner
+    /// between the characters it joins (emoji, Persian, Hindi) is kept ([`defang_prose_line`]).
+    Prose(String),
     /// What gea drew: [`super::color::paint`]ed or hyperlinked around text that was itself
     /// defanged first (as `render::state_cell` and `render::chip` do). Written as it is.
     Drawn(String),
 }
 
 impl Cell {
+    /// A [`Cell::Name`].
+    pub fn name(text: impl Into<String>) -> Self {
+        Self::Name(text.into())
+    }
+
+    /// A [`Cell::Prose`].
+    pub fn prose(text: impl Into<String>) -> Self {
+        Self::Prose(text.into())
+    }
+
     /// A cell gea styled itself. Its text must already be defanged: only gea's own SGR and OSC 8
     /// sequences belong in it.
     pub fn drawn(text: impl Into<String>) -> Self {
@@ -53,45 +68,28 @@ impl Cell {
     /// The cell's content as given: text not yet defanged, or what gea drew.
     pub fn as_str(&self) -> &str {
         match self {
-            Self::Text(s) | Self::Drawn(s) => s,
+            Self::Name(s) | Self::Prose(s) | Self::Drawn(s) => s,
         }
     }
 
     fn into_shown(self, term: &Term) -> String {
         match self {
-            Self::Text(text) => defang_cell(&text, term),
+            Self::Name(text) => defang_cell(&text, term, defang_line),
+            Self::Prose(text) => defang_cell(&text, term, defang_prose_line),
             Self::Drawn(drawn) => drawn,
         }
     }
 }
 
-impl From<String> for Cell {
-    fn from(text: String) -> Self {
-        Self::Text(text)
-    }
-}
-
-impl From<&str> for Cell {
-    fn from(text: &str) -> Self {
-        Self::Text(text.to_owned())
-    }
-}
-
-impl From<&String> for Cell {
-    fn from(text: &String) -> Self {
-        Self::Text(text.clone())
-    }
-}
-
-/// A text cell as the table shows it. On a terminal, [`defang_line`]: every control in caret
-/// notation, so a tab or a newline is visible. Piped, a tab, a newline or a carriage return is a
-/// space, as the TSV a script splits has always had it, and only the rest of the controls (an
-/// escape, a BEL, a bidi override) are escaped.
-fn defang_cell(text: &str, term: &Term) -> String {
+/// A text cell as the table shows it, defanged by `defang`. On a terminal every control is in
+/// caret notation, so a tab or a newline is visible. Piped, a tab, a newline or a carriage
+/// return is a space, as the TSV a script splits has always had it, and only the rest of the
+/// controls (an escape, a BEL, a bidi override) are escaped.
+fn defang_cell(text: &str, term: &Term, defang: fn(&str) -> String) -> String {
     if term.tty || !text.contains(['\t', '\n', '\r']) {
-        return defang_line(text);
+        return defang(text);
     }
-    defang_line(&text.replace(['\t', '\n', '\r'], " "))
+    defang(&text.replace(['\t', '\n', '\r'], " "))
 }
 
 /// A space-padded (TTY) or TAB-separated (piped) table.
@@ -124,7 +122,8 @@ impl Table {
         self
     }
 
-    /// A row: every [`Cell::Text`] defanged on the way in (see [`defang_cell`]), every
+    /// A row: every [`Cell::Name`] and [`Cell::Prose`] defanged on the way in (see
+    /// [`defang_cell`]), every
     /// [`Cell::Drawn`] kept.
     ///
     /// A `String` or `&str` is text, so a row of plain values needs nothing more, and whatever
@@ -144,15 +143,14 @@ impl Table {
         self
     }
 
-    /// [`Table::row`] for a row of text alone. Kept as the name that says so at the call site.
-    pub fn text_row<I, S>(&mut self, cells: I) -> &mut Self
+    /// [`Table::row`] for a row of names alone (every cell a [`Cell::Name`]): the call site's
+    /// way of saying no cell in it is prose.
+    pub fn name_row<I, S>(&mut self, cells: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let term = self.term;
-        self.rows.push(cells.into_iter().map(|c| defang_cell(c.as_ref(), &term)).collect());
-        self
+        self.row(cells.into_iter().map(|c| Cell::name(c.as_ref())))
     }
 
     /// The `Showing N of M` hook.
@@ -356,6 +354,13 @@ pub fn defang_line(text: &str) -> String {
     escape(text, Keep::Nothing)
 }
 
+/// [`defang_line`] for prose on one line (a title, a description in a cell): every control is
+/// escaped, `\t`, `\n` and `\r` included, but a joiner between the characters it joins is kept,
+/// so an emoji sequence or a Persian word reads as written.
+pub fn defang_prose_line(text: &str) -> String {
+    escape(text, Keep::ProseLine)
+}
+
 /// Text a user chose that is printed as a **block** (a diff, a whole commit or tag message, a
 /// description): control characters become caret notation, but `\t` and `\n` survive, and `\r`
 /// does as part of a `\r\n` line ending, because a diff of a file containing tabs has to remain
@@ -401,8 +406,10 @@ pub fn overprint(line: &str) -> Option<String> {
 /// Which harmless control characters survive [`escape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Keep {
-    /// None: the text is one cell.
+    /// None: the text is one name.
     Nothing,
+    /// None, but a joiner where it joins: the text is one line of prose.
+    ProseLine,
     /// `\t`, `\n`, and `\r` before `\n`: the text is a block with its own layout.
     Layout,
     /// `\t`, `\n` and every `\r`: a block on its way to a program, not a terminal.
@@ -418,7 +425,9 @@ fn escape(text: &str, keep: Keep) -> String {
         ('\r', Keep::Layout) => next != Some('\n'),
         // A name (one cell, one line) shows every joiner; a block keeps one where it joins.
         (c, Keep::Nothing) => gitea_core::text::unprintable(c),
-        (c, Keep::Layout | Keep::LayoutAndCr) => gitea_core::text::unprintable_at(prev, c, next),
+        (c, Keep::Layout | Keep::LayoutAndCr | Keep::ProseLine) => {
+            gitea_core::text::unprintable_at(prev, c, next)
+        }
     };
     let mut chars = text.chars().peekable();
     let mut out: Option<String> = None;
@@ -550,7 +559,7 @@ mod tests {
     fn a_text_cell_cannot_style_the_table() {
         let term = Term { color: true, ..Term::tty(80) };
         let mut t = Table::new(&term);
-        t.row(["x\x1b[8mhidden\x1b]8;;https://evil.example\x1b\\link".to_owned()]);
+        t.name_row(["x\x1b[8mhidden\x1b]8;;https://evil.example\x1b\\link".to_owned()]);
         t.row([Cell::drawn("\x1b[32mopen\x1b[0m")]);
         let out = t.render_to_string();
         assert!(out.contains("x^[[8mhidden^[]8;;https://evil.example^[\\link"), "{out:?}");
@@ -562,8 +571,8 @@ mod tests {
     #[test]
     fn a_defanged_cell_lines_up() {
         let mut t = Table::new(&Term::tty(80));
-        t.row(["a\x07b", "x"]);
-        t.row(["abcd", "y"]);
+        t.name_row(["a\x07b", "x"]);
+        t.name_row(["abcd", "y"]);
         let out = t.render_to_string();
         let columns: Vec<usize> = out.lines().map(|l| l.find(['x', 'y']).unwrap()).collect();
         assert_eq!(columns[0], columns[1], "{out}");
@@ -595,7 +604,7 @@ mod tests {
     #[test]
     fn a_text_row_cell_cannot_forge_a_row_or_reprogram_the_terminal() {
         let mut t = Table::new(&Term::piped());
-        t.text_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
+        t.name_row(["1", "alice\nforged\trow\u{1b}]0;x\u{7}"]);
         let out = t.render_to_string();
         assert_eq!(out, "1\talice forged row^[]0;x^G\n");
         assert_eq!(defang_line("1.0\u{202E}exe.\u{200B}"), "1.0\\u{202e}exe.\\u{200b}");
@@ -605,9 +614,9 @@ mod tests {
     fn sample(term: &Term) -> Table {
         let mut t = Table::new(term);
         t.headers(["NUMBER", "STATE", "TITLE"]);
-        t.row(["1", "open", "add the thing"]);
+        t.name_row(["1", "open", "add the thing"]);
         // The empty middle cell is the interesting one: TSV must keep it as an empty field.
-        t.row(["22", "", "fix the other thing"]);
+        t.name_row(["22", "", "fix the other thing"]);
         t
     }
 
@@ -642,9 +651,9 @@ mod tests {
     #[test]
     fn unicode_columns_align() {
         let mut t = Table::new(&Term::tty(80));
-        t.row(["日本語", "x"]);
-        t.row(["ab", "y"]);
-        t.row(["🚀🚀", "z"]);
+        t.name_row(["日本語", "x"]);
+        t.name_row(["ab", "y"]);
+        t.name_row(["🚀🚀", "z"]);
         let out = t.render_to_string();
         let starts: Vec<usize> = out
             .lines()
@@ -662,7 +671,7 @@ mod tests {
     fn narrow_terminal_shrinks_the_widest_column() {
         let mut t = Table::new(&Term::tty(30));
         t.headers(["NUMBER", "TITLE"]);
-        t.row(["1", "a title that is far too long to fit in thirty columns"]);
+        t.name_row(["1", "a title that is far too long to fit in thirty columns"]);
         let out = t.render_to_string();
         for line in out.lines() {
             assert!(display_width(line) <= 30, "{line:?} is {} wide", display_width(line));
@@ -677,7 +686,7 @@ mod tests {
     fn piped_output_is_never_truncated() {
         let long = "x".repeat(400);
         let mut t = Table::new(&Term { tty: false, width: 20, ..Term::default() });
-        t.row([long.clone()]);
+        t.name_row([long.clone()]);
         assert_eq!(t.render_to_string(), format!("{long}\n"));
     }
 
@@ -686,13 +695,13 @@ mod tests {
     #[test]
     fn tsv_cells_cannot_contain_a_tab_or_newline() {
         let mut t = Table::new(&Term::piped());
-        t.row(["a\tb", "c\nd\r\ne\x1b]0;x\x07"]);
+        t.name_row(["a\tb", "c\nd\r\ne\x1b]0;x\x07"]);
         // Piped, a tab or a line break is a space, as a script splitting the TSV has always
         // read it; only what could act on a terminal is escaped.
         assert_eq!(t.render_to_string(), "a b\tc d  e^[]0;x^G\n");
         // On a terminal every control is shown.
         let mut t = Table::new(&Term::tty(80));
-        t.text_row(["a\tb"]);
+        t.name_row(["a\tb"]);
         assert_eq!(t.render_to_string(), "a^Ib\n");
         // A cell gea drew is not defanged, and still cannot split the row.
         let mut t = Table::new(&Term::piped());
@@ -729,7 +738,7 @@ mod tests {
         for width in [1usize, 2, 3, 4, 5] {
             let mut t = Table::new(&Term::tty(width));
             t.headers(["AAAA", "BBBB", "CCCC"]);
-            t.row(["1111", "2222", "3333"]);
+            t.name_row(["1111", "2222", "3333"]);
             let out = t.render_to_string();
             assert!(!out.is_empty());
         }

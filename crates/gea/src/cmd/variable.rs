@@ -14,6 +14,7 @@
 //!   set` is idempotent. So `set` reads the variable first and then chooses. That costs one extra
 //!   GET and removes an error nobody can act on.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
@@ -22,7 +23,7 @@ use gitea_model::{ActionVariable, CreateVariableOption, UpdateVariableOption};
 use crate::args::YesArg;
 use crate::cmd::secret::{self, Scope, ScopeArgs};
 use crate::cmd::support;
-use crate::cmd::support::render::fact;
+use crate::cmd::support::render::{fact_name, fact_prose};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
@@ -149,7 +150,7 @@ async fn list(
     emit.list_value(support::to_value(&vars)?, vars.len(), Shown::truncated("variables"), |t| {
         t.headers(["NAME", "VALUE"]);
         for v in &vars {
-            t.row([v.name.clone(), v.data.clone()]);
+            t.row([Cell::name(v.name.clone()), Cell::name(v.data.clone())]);
         }
     })
 }
@@ -167,7 +168,7 @@ async fn get(
     // scriptable form and a human wants to see which name they asked for.
     emit.detail(
         support::to_value(&var)?,
-        vec![("name".to_owned(), var.name.clone()), ("value".to_owned(), var.data.clone())],
+        vec![fact_name("name", &var.name), fact_name("value", &var.data)],
     )
 }
 
@@ -184,10 +185,10 @@ async fn view(
     emit.detail(
         support::to_value(&var)?,
         vec![
-            fact("name", &var.name),
-            fact("value", &var.data),
-            fact("description", support::render::dash(&var.description)),
-            fact("scope", scope.to_string()),
+            fact_name("name", &var.name),
+            fact_name("value", &var.data),
+            fact_prose("description", support::render::dash(&var.description)),
+            fact_name("scope", scope.to_string()),
         ],
     )
 }
@@ -575,7 +576,7 @@ mod tests {
                         |t| {
                             t.headers(["NAME", "VALUE"]);
                             for v in &vars {
-                                t.row([v.name.clone(), v.data.clone()]);
+                                t.row([Cell::name(v.name.clone()), Cell::name(v.data.clone())]);
                             }
                         },
                     )

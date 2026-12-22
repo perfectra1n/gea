@@ -11,7 +11,7 @@ use super::*;
 use crate::args::ActionsOutcome;
 use crate::cmd::support;
 use crate::cmd::support::Emit;
-use crate::cmd::support::render::{Blank, fact};
+use crate::cmd::support::render::{Blank, fact_name, fact_prose};
 use crate::global::GlobalOpts;
 use crate::output::Term;
 use crate::output::table::Cell;
@@ -60,7 +60,7 @@ pub(super) async fn view(
 
     let mut rows = run_rows(emit.term(), &run);
     for job in &jobs {
-        let (key, value) = fact(
+        rows.push(fact_name(
             &format!("job {}", defang_line(&job.name)),
             format!(
                 "{} (id {}, runs-on {})",
@@ -68,8 +68,7 @@ pub(super) async fn view(
                 job.id,
                 labels(&job.labels)
             ),
-        );
-        rows.push((key, value.into()));
+        ));
     }
 
     emit.detail(support::to_value(&run)?, rows)?;
@@ -86,23 +85,23 @@ pub(super) async fn view(
 /// The run's own rows of `run view`, every value the server sent defanged.
 fn run_rows(term: &Term, run: &ActionWorkflowRun) -> Vec<(String, Cell)> {
     let rows = vec![
-        fact("title", &run.display_title),
-        fact("workflow", workflow_file(&run.path)),
-        fact("event", &run.event),
-        fact("branch", &run.head_branch),
-        fact("commit", &run.head_sha),
-        fact(
+        fact_prose("title", &run.display_title),
+        fact_name("workflow", workflow_file(&run.path)),
+        fact_name("event", &run.event),
+        fact_name("branch", &run.head_branch),
+        fact_name("commit", &run.head_sha),
+        fact_name(
             "triggered by",
             run.trigger_actor.as_ref().map(|u| u.login.as_str()).unwrap_or_default(),
         ),
-        ("started".to_owned(), support::render::ago(run.started_at.as_ref(), Blank::Empty)),
-        ("duration".to_owned(), duration(run.started_at.as_ref(), run.completed_at.as_ref())),
-        ("attempt".to_owned(), run.run_attempt.to_string()),
-        ("id".to_owned(), run.id.to_string()),
-        ("number".to_owned(), run.run_number.to_string()),
-        fact("url", &run.html_url),
+        fact_name("started", support::render::ago(run.started_at.as_ref(), Blank::Empty)),
+        fact_name("duration", duration(run.started_at.as_ref(), run.completed_at.as_ref())),
+        fact_name("attempt", run.run_attempt.to_string()),
+        fact_name("id", run.id.to_string()),
+        fact_name("number", run.run_number.to_string()),
+        fact_name("url", &run.html_url),
     ];
-    let mut rows: Vec<(String, Cell)> = rows.into_iter().map(|(k, v)| (k, v.into())).collect();
+    let mut rows: Vec<(String, Cell)> = rows;
     let status = support::render::state_cell(term, outcome(&run.status, &run.conclusion));
     rows.insert(1, ("status".to_owned(), status));
     rows

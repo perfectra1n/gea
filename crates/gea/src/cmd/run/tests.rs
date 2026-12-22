@@ -6,6 +6,7 @@ use crate::args::{ActionsOutcome, YesArg};
 use crate::cmd::support::Shown;
 use crate::global::GlobalOpts;
 use crate::output::Term;
+use crate::output::table::Cell;
 use gitea_client::Api;
 use gitea_core::error::ErrorKind;
 use gitea_core::http::FakeTransport;
@@ -667,14 +668,14 @@ fn run_list_output_goldens() {
                     ]);
                     for r in &runs {
                         t.row([
-                            outcome(&r.status, &r.conclusion).to_owned(),
-                            r.display_title.clone(),
-                            workflow_file(&r.path).to_owned(),
-                            r.head_branch.clone(),
-                            r.event.clone(),
-                            r.id.to_string(),
-                            r.run_number.to_string(),
-                            String::new(),
+                            Cell::name(outcome(&r.status, &r.conclusion).to_owned()),
+                            Cell::prose(r.display_title.clone()),
+                            Cell::name(workflow_file(&r.path).to_owned()),
+                            Cell::name(r.head_branch.clone()),
+                            Cell::name(r.event.clone()),
+                            Cell::name(r.id.to_string()),
+                            Cell::name(r.run_number.to_string()),
+                            Cell::name(String::new()),
                         ]);
                     }
                 },

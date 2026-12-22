@@ -167,23 +167,23 @@ pub(crate) fn render(repo: &Repository, readme: Option<&str>, term: &Term) -> St
     // A small table rather than hand-aligned text, so it lines up with every other `gea` view
     // and uses the one width algorithm.
     let mut facts = Table::new(term);
-    facts.text_row(["default branch", &repo.default_branch]);
+    facts.name_row(["default branch", &repo.default_branch]);
     if !repo.language.is_empty() {
-        facts.text_row(["language", &repo.language]);
+        facts.name_row(["language", &repo.language]);
     }
-    facts.text_row(["stars", &repo.stars_count.to_string()]);
-    facts.text_row(["forks", &repo.forks_count.to_string()]);
+    facts.name_row(["stars", &repo.stars_count.to_string()]);
+    facts.name_row(["forks", &repo.forks_count.to_string()]);
     if repo.has_issues {
-        facts.text_row(["open issues", &repo.open_issues_count.to_string()]);
+        facts.name_row(["open issues", &repo.open_issues_count.to_string()]);
     }
     if repo.has_pull_requests {
-        facts.text_row(["open pull requests", &repo.open_pr_counter.to_string()]);
+        facts.name_row(["open pull requests", &repo.open_pr_counter.to_string()]);
     }
     if !repo.website.is_empty() {
-        facts.text_row(["website", &repo.website]);
+        facts.name_row(["website", &repo.website]);
     }
     if !repo.topics.is_empty() {
-        facts.text_row(["topics", &repo.topics.join(", ")]);
+        facts.name_row(["topics", &repo.topics.join(", ")]);
     }
     out.push('\n');
     out.push_str(&facts.render_to_string());

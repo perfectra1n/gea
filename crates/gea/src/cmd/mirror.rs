@@ -29,6 +29,7 @@
 //! Gitea's push-mirror API takes a username and password (or token) and nothing else: there is no
 //! SSH-key authentication for push mirrors, so an address should be `https://`.
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use futures::StreamExt;
 use gitea_client::Api;
@@ -196,12 +197,12 @@ pub(crate) fn fill_list(t: &mut Table, mirrors: &[PushMirror]) {
     t.headers(["REMOTE", "ADDRESS", "INTERVAL", "ON COMMIT", "LAST SYNC", "ERROR"]);
     for m in mirrors {
         t.row([
-            support::render::dash(&m.remote_name),
-            support::render::dash(&m.remote_address),
-            support::render::dash(&m.interval),
-            support::render::yes_no(m.sync_on_commit, YesNo::YesNo).to_owned(),
-            support::render::when(m.last_update),
-            support::render::dash(&first_line(&m.last_error)),
+            Cell::name(support::render::dash(&m.remote_name)),
+            Cell::name(support::render::dash(&m.remote_address)),
+            Cell::name(support::render::dash(&m.interval)),
+            Cell::name(support::render::yes_no(m.sync_on_commit, YesNo::YesNo).to_owned()),
+            Cell::name(support::render::when(m.last_update)),
+            Cell::name(support::render::dash(&first_line(&m.last_error))),
         ]);
     }
 }

@@ -21,6 +21,7 @@
 //! inventing an `{"owner": …, "name": …}` shape would break the promise that `--json` field names
 //! are the API's own (`docs/output.md`).
 
+use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
 use gitea_client::Api;
 use gitea_core::error::Result;
@@ -95,7 +96,7 @@ pub async fn run(api: &Api, globals: &GlobalOpts, emit: &mut Emit, cmd: &Cmd) ->
             let paths = paths.items;
             emit.list(&paths, shown, |table| {
                 for p in &paths {
-                    table.row([p.clone()]);
+                    table.row([Cell::name(p.clone())]);
                 }
             })
         }

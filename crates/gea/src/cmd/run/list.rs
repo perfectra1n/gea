@@ -1,5 +1,6 @@
 //! `gea run list`.
 
+use crate::output::table::Cell;
 use gitea_client::{Api, query};
 use gitea_core::error::Result;
 use gitea_core::types::{CommitSha, RepoSlug, Timestamp};
@@ -171,13 +172,13 @@ pub(super) async fn list(
         for r in runs {
             t.row([
                 support::render::state_cell(&drawn, outcome(&r.status, &r.conclusion)),
-                r.display_title.clone().into(),
-                workflow_file(&r.path).into(),
-                r.head_branch.clone().into(),
-                r.event.clone().into(),
-                r.id.to_string().into(),
-                r.run_number.to_string().into(),
-                support::render::ago(r.started_at.as_ref(), Blank::Empty).into(),
+                Cell::prose(r.display_title.clone()),
+                Cell::name(workflow_file(&r.path)),
+                Cell::name(r.head_branch.clone()),
+                Cell::name(r.event.clone()),
+                Cell::name(r.id.to_string()),
+                Cell::name(r.run_number.to_string()),
+                Cell::name(support::render::ago(r.started_at.as_ref(), Blank::Empty)),
             ]);
         }
     })

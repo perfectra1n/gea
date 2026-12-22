@@ -122,7 +122,7 @@ pub(crate) fn table(table: &mut crate::output::Table, commits: &[gitea_model::Co
     use crate::cmd::support::render::{Blank, ago};
     table.headers(["SHA", "SUBJECT", "AUTHOR", "DATE"]);
     for c in commits {
-        table.text_row([
+        table.name_row([
             gitea_core::types::sha::abbreviate(&c.sha, gitea_core::types::CommitSha::SHORT)
                 .to_owned(),
             subject(c.commit.as_ref().map_or("", |rc| rc.message.as_str())).to_owned(),

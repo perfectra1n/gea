@@ -1,5 +1,6 @@
 //! `gea run jobs`.
 
+use crate::output::table::Cell;
 use gitea_client::Api;
 use gitea_core::error::Result;
 
@@ -27,12 +28,12 @@ pub(super) async fn jobs(
         t.headers(["ID", "NAME", "STATUS", "RUNS-ON", "ATTEMPT", "RUNNER"]);
         for j in &jobs {
             t.row([
-                j.id.to_string().into(),
-                j.name.clone().into(),
+                Cell::name(j.id.to_string()),
+                Cell::name(j.name.clone()),
                 support::render::state_cell(&drawn, outcome(&j.status, &j.conclusion)),
-                labels(&j.labels).into(),
-                j.run_attempt.to_string().into(),
-                j.runner_name.clone().into(),
+                Cell::name(labels(&j.labels)),
+                Cell::name(j.run_attempt.to_string()),
+                Cell::name(j.runner_name.clone()),
             ]);
         }
     })?;
