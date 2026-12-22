@@ -415,7 +415,11 @@ fn editor_stdio(
     ))
 }
 
-fn controlling_tty() -> Option<std::fs::File> {
+pub(crate) fn controlling_tty() -> Option<std::fs::File> {
+    // Never in a unit test, as no real stream is a terminal there (see `output::tty`).
+    if cfg!(test) {
+        return None;
+    }
     std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()
 }
 

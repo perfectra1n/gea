@@ -446,6 +446,8 @@ mod tests {
             assert!(!stdin_is_terminal());
             assert!(!stderr_is_terminal());
             assert!(!Term::detect().tty);
+            // Nor opens the controlling terminal for an editor.
+            assert!(crate::cmd::support::interact::controlling_tty().is_none());
             // And reads nothing from it, as from `/dev/null`, rather than wait on the keyboard.
             let mut read = Vec::new();
             std::io::Read::read_to_end(&mut stdin(), &mut read).expect("stdin reads");
