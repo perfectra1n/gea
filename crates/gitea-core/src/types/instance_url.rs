@@ -25,6 +25,62 @@ pub fn written_as_url(raw: &str) -> bool {
     raw.contains("://") || raw.starts_with("//")
 }
 
+/// Whether `raw` is written as an address with credentials and no scheme:
+/// `USER:PASS@HOST[:PORT][/…]`. A `:` before the **last** `@` (a password may hold an `@`), and
+/// after it a host — one with a dot whose last label is a name or a dotted IPv4, a `[…]` IPv6, or
+/// any name with a `:PORT` — followed by `/` or nothing. `fix@v2`, `a:b`, `x@y` and
+/// `owner:fix@v2.1` are not addresses; a branch may well be called any of them.
+pub fn written_with_credentials(raw: &str) -> bool {
+    let Some((userinfo, rest)) = raw.trim().rsplit_once('@') else { return false };
+    if !userinfo.contains(':') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((inside, after)) if !inside.is_empty() => {
+                return after.is_empty() || after.strip_prefix(':').is_some_and(digits);
+            }
+            _ => return false,
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let name = |h: &str| {
+        !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    match port {
+        Some(port) => name(host) && digits(port),
+        None => {
+            let labels: Vec<&str> = host.split('.').collect();
+            let ipv4 = labels.len() == 4 && labels.iter().all(|l| digits(l));
+            name(host)
+                && labels.len() > 1
+                && labels.iter().all(|l| !l.is_empty())
+                && (ipv4
+                    || labels.last().is_some_and(|l| !l.starts_with(|c: char| c.is_ascii_digit())))
+        }
+    }
+}
+
+/// Whether `s` is one or more ASCII digits.
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `raw` as gea quotes a value back: an address masked, whether written with a scheme
+/// ([`redact::typed`]) or as `USER:PASS@HOST/…` ([`written_with_credentials`], everything before
+/// the last `@` hidden), and anything else as typed.
+pub fn masked(raw: &str) -> String {
+    if written_with_credentials(raw) {
+        let (_, rest) = raw.trim().rsplit_once('@').unwrap_or_default();
+        return format!("<redacted>@{rest}");
+    }
+    if written_as_url(raw) { redact::typed(raw) } else { raw.to_owned() }
+}
+
 /// A page on some Gitea instance: `https://host[/subpath]/owner/name/<marker>/<rest>`.
 ///
 /// Parsed by [`InstanceUrl::parse`]. The repository and the page are reachable only through
@@ -195,6 +251,33 @@ pub fn refuse_plain_http(typed: &str, named: &str, web_base: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `USER:PASS@HOST/…` with no scheme passing every "is it an address"
+    /// check, so it was sent or echoed as a branch, a workflow or a page, password and all.
+    #[test]
+    fn a_credentialed_address_is_known_by_its_shape() {
+        for raw in [
+            "ada:s3cret@forge.test/o/r",
+            "ada:p@ss@forge.test/o/r",
+            "ada:s3cret@forge.test",
+            "u:p@10.0.0.1/o/r",
+            "u:p@host:3000/o/r",
+            "u:p@[::1]:3000/o",
+            " ada:s3cret@forge.test/o/r ",
+        ] {
+            assert!(written_with_credentials(raw), "{raw:?}");
+            let shown = masked(raw);
+            assert!(!shown.contains("s3cret") && !shown.contains(":p@"), "{raw:?}: {shown}");
+            assert!(shown.contains('@'), "{raw:?}: {shown}");
+        }
+        for raw in
+            ["fix@v2", "a:b", "x@y", "ada:fix@v2", "ada:fix@v2.1", "feature/x@1.0", "a@b.c", ""]
+        {
+            assert!(!written_with_credentials(raw), "{raw:?}");
+            assert_eq!(masked(raw), raw);
+        }
+        assert!(!masked("https://ada:s3cret@forge.test/o/r").contains("s3cret"));
+    }
 
     fn host(h: &str) -> HostKey {
         HostKey::parse(h).expect("a host")

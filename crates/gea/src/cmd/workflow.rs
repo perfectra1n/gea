@@ -1084,10 +1084,10 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 /// A workflow as typed: its file, its path or its `name:`, never an address. An address would
 /// be matched by its last segment, or named in a not-found with its password in it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    if gitea_core::types::written_as_url(raw) {
+    if crate::args::refname::is_address(raw) {
         return Err(crate::args::Refusal::new(format!(
             "{} is an address, not a workflow; name its file (ci.yml), its path or its name:",
-            gitea_core::http::redact::typed(raw)
+            gitea_core::types::masked(raw)
         )));
     }
     Ok(raw.to_owned())
@@ -1606,6 +1606,14 @@ mod tests {
     /// in the not-found that answered it. Every workflow argument refuses an address, masked.
     #[test]
     fn an_address_is_no_workflow_and_its_password_is_not_shown() {
+        for raw in ["ada:s3cret@forge.test/o/r/ci.yml", "ada:p@ss@forge.test/o/r"] {
+            let e = workflow_arg(raw).unwrap_err().to_string();
+            assert!(
+                e.contains("not a workflow") && !e.contains("s3cret") && !e.contains("p@ss"),
+                "{e}"
+            );
+        }
+        assert_eq!(workflow_arg("deploy@prod.yml").unwrap(), "deploy@prod.yml");
         let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
         for argv in [
             &["workflow", "view", url][..],

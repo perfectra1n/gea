@@ -39,10 +39,10 @@ impl FromStr for RefName {
     fn from_str(raw: &str) -> Result<Self, Refusal> {
         // An address is no name, and sent as one it carries whatever password it holds to the
         // server. Named masked, as every address gea shows is.
-        if gitea_core::types::written_as_url(raw) {
+        if is_address(raw) {
             return Err(Refusal::new(format!(
                 "{} is an address, not a branch or tag name; give the name itself",
-                gitea_core::http::redact::typed(raw)
+                gitea_core::types::masked(raw)
             )));
         }
         match why_not(raw) {
@@ -52,6 +52,12 @@ impl FromStr for RefName {
             }
         }
     }
+}
+
+/// Whether `raw` is an address of any shape gea knows: with a scheme, scheme-relative, or
+/// `USER:PASS@HOST/…`.
+pub fn is_address(raw: &str) -> bool {
+    gitea_core::types::written_as_url(raw) || gitea_core::types::written_with_credentials(raw)
 }
 
 /// A branch for `--base`: a [`RefName`], kept as the text the request sends.
@@ -67,7 +73,7 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// masked, rather than sent with whatever it carries.
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
     let Some((owner, name)) = raw.split_once(':') else { return branch(raw) };
-    if gitea_core::types::written_as_url(raw) {
+    if is_address(raw) {
         return branch(raw);
     }
     let named = !owner.is_empty()
@@ -76,8 +82,8 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
         return Err(Refusal::new(format!(
             "{} is not a branch: --head takes BRANCH, or OWNER:BRANCH for a fork's, and {:?} is \
              no owner",
-            gitea_core::http::redact::typed(raw),
-            gitea_core::http::redact::typed(owner)
+            gitea_core::types::masked(raw),
+            gitea_core::types::masked(owner)
         )));
     }
     name.parse::<RefName>().map(|_| raw.to_owned())
@@ -126,6 +132,22 @@ pub(super) fn not_in_a_ref(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: `USER:PASS@HOST/…` with no scheme taken for a branch (by `--base`,
+    /// or as `--head`'s OWNER:BRANCH) and sent, password and all.
+    #[test]
+    fn a_credentialed_address_is_no_branch() {
+        for raw in ["ada:s3cret@forge.test/o/r", "ada:p@ss@forge.test/o/r", "u:s3cret@h.io:22/x"] {
+            for refused in [branch(raw), head_branch(raw)] {
+                let e = refused.expect_err(raw).to_string();
+                assert!(!e.contains("s3cret") && !e.contains("p@ss"), "{e}");
+            }
+        }
+        assert_eq!(branch("fix@v2").unwrap(), "fix@v2");
+        assert_eq!(head_branch("ada:fix@v2").unwrap(), "ada:fix@v2");
+        assert_eq!(head_branch("a:b").unwrap(), "a:b");
+        assert_eq!(head_branch("x@y").unwrap(), "x@y");
+    }
 
     #[test]
     fn refname_follows_check_ref_format() {

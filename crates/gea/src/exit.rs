@@ -299,19 +299,10 @@ fn mask_addresses(text: &str) -> String {
     out
 }
 
-/// One token of [`mask_addresses`].
+/// One token of [`mask_addresses`], as gea quotes any value back
+/// ([`gitea_core::types::masked`]).
 fn mask_token(token: &str) -> String {
-    use gitea_core::http::redact;
-    if gitea_core::types::written_as_url(token) {
-        return redact::typed(token);
-    }
-    // `user:password@host…` with no scheme: what is before the `@` is a credential.
-    match token.split_once('@') {
-        Some((userinfo, host)) if userinfo.contains(':') && !host.is_empty() => {
-            format!("<redacted>@{host}")
-        }
-        _ => token.to_owned(),
-    }
+    gitea_core::types::masked(token)
 }
 
 /// The same shape for clap's own refusals, which are always usage errors.
@@ -499,16 +490,23 @@ mod tests {
         let json = clap_json(&e).to_string();
         assert!(!json.contains("s3cret"), "{json}");
         // Scheme-relative, and a userinfo with no scheme at all, the same.
-        for typed in ["//ada:s3cret@forge.test/o/r/actions/runs/7", "ada:s3cret@forge.test/o/r"] {
+        for typed in [
+            "//ada:s3cret@forge.test/o/r/actions/runs/7",
+            "ada:s3cret@forge.test/o/r",
+            "ada:p@ss@forge.test/o/r",
+        ] {
             let words: Vec<std::ffi::OsString> =
                 ["gea", "ci", "view", typed].into_iter().map(Into::into).collect();
             let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else {
                 panic!("{typed}: not clap's own refusal");
             };
             let text = clap_text(&e);
-            assert!(!text.contains("s3cret"), "{text}");
+            assert!(!text.contains("s3cret") && !text.contains("p@ss"), "{text}");
             assert!(text.contains("forge.test"), "{text}");
+            // Up to the last `@`: a password may hold one.
+            assert!(!text.contains("ss@forge.test"), "{text}");
         }
+        assert_eq!(mask_addresses("'fix@v2' 'ada:fix@v2'"), "'fix@v2' 'ada:fix@v2'");
         // Text that only looks a little like an address is left alone.
         assert_eq!(
             mask_addresses("error: unexpected 'a:b' and 'x@y'"),
