@@ -19,8 +19,8 @@ Options:
           Repository to sync *from*, when syncing this checkout
 
   -f
-          Reset a diverged local branch instead of refusing. The long form is the global `--force`,
-          which means something else, so only `-f` is available here
+          Reset a diverged local branch instead of refusing, unless it has commits no remote has.
+          The long form is the global `--force`, which means something else, so only `-f` here
 
       --merge
           On the server, create a merge commit when the fork has diverged instead of refusing

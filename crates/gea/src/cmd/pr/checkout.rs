@@ -177,18 +177,11 @@ fn say_left_behind(git: &dyn GitCtx, before: &[(String, String)]) -> Result<()> 
 /// first, naming each and the command that keeps them; `None` when there are none.
 fn left_behind(left: &[(String, String)]) -> Option<String> {
     let (tip, _) = left.first()?;
-    let listed: Vec<String> = left
-        .iter()
-        .take(10)
-        .map(|(id, subject)| format!("{} {subject}", &id[..id.len().min(12)]))
-        .collect();
-    let more = left.len().saturating_sub(listed.len());
-    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
     Some(format!(
-        "the detached HEAD this checkout left had {} commit(s) that no branch holds: {}{more}; \
-         keep them with `{}`",
+        "the detached HEAD this checkout left had {} commit(s) that no branch holds: {}; keep \
+         them with `{}`",
         left.len(),
-        listed.join("; "),
+        support::name_commits(left),
         support::git_hint(&["branch", "NAME", tip])
     ))
 }

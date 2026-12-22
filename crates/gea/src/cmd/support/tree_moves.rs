@@ -114,6 +114,7 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
     let argv = ["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", target];
     let out = git.try_run(&argv)?;
     if out.ok {
+        refuse_conflicts_left(git, branch)?;
         return Ok(Forwarded::Done);
     }
     let failure = || {
@@ -135,6 +136,49 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
         return Ok(Forwarded::Uncommitted);
     }
     Err(failure())
+}
+
+/// After a move git reported as done: the files left in conflict, if any. With
+/// `merge.autoStash`, git stashes the uncommitted changes, moves, and puts them back, and when
+/// they clash with what came in, it leaves them as conflicts, keeps the stash, and still exits 0.
+/// That is not done: it is an error naming the files and where the changes are.
+pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
+    // Unmerged, in `status --porcelain`'s two letters: either side `U`, or both added or deleted.
+    let status = git.run(&["status", "--porcelain", "--untracked-files=no"])?.stdout;
+    let files: Vec<&str> = status
+        .lines()
+        .filter(|l| matches!(l.get(..2), Some("DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")))
+        .filter_map(|l| l.get(3..))
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    Err(super::usage(defang_line(&format!(
+        "{branch} was moved, but the uncommitted changes git put back afterwards \
+         (merge.autoStash) clash with it, and are now conflicts in {}; they are kept in \
+         `git stash list` too. Resolve them and `git stash drop`, or `git reset --hard` and \
+         `git stash pop` to have them back as they were",
+        files.join(", ")
+    ))))
+}
+
+/// The commits `branch` has that neither `tip` nor any remote-tracking branch holds, newest
+/// first: what moving it to `tip` by force would lose for good.
+pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String, String)>> {
+    git.commits_only_in(&format!("refs/heads/{branch}"), &[tip, "--remotes"])
+}
+
+/// `commits`, newest first, as a list a message can carry: each one's short id and subject, the
+/// first ten of them.
+pub fn name_commits(commits: &[(String, String)]) -> String {
+    let listed: Vec<String> = commits
+        .iter()
+        .take(10)
+        .map(|(id, subject)| format!("{} {subject}", &id[..id.len().min(12)]))
+        .collect();
+    let more = commits.len().saturating_sub(listed.len());
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    defang_line(&format!("{}{more}", listed.join("; ")))
 }
 
 /// `moved`, with git's refusal to overwrite untracked or ignored files (gea's checkouts and
