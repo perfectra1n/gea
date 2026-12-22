@@ -43,8 +43,11 @@ pub async fn walk(client: &Client, base: &Request, limit: Option<usize>) -> Resu
         paginate::effective_limit(None, caps.as_deref())
     };
 
-    let mut paginator =
-        Paginator::new(limit).with_page_size(per_page.and_then(|n| usize::try_from(n).ok()));
+    // The page size every request carries: the one sent here, or the `limit` the user wrote
+    // into the path, which every page repeats.
+    let typed = base.query.iter().find(|(k, _)| k == "limit").and_then(|(_, v)| v.parse().ok());
+    let page_size = per_page.and_then(|n| usize::try_from(n).ok()).or(typed);
+    let mut paginator = Paginator::new(limit).with_page_size(page_size);
     let mut pages = Vec::new();
     let mut items = 0usize;
     let mut page = 1u32;
@@ -139,6 +142,31 @@ mod tests {
         assert_eq!(out.pages.len(), 4, "page boundaries must survive for --slurp");
         assert_eq!(out.stopped, StopReason::EmptyPage);
         assert_eq!(flatten(out.pages).as_array().map(Vec::len), Some(120));
+    }
+
+    /// Bug this prevents: `gea api --paginate 'repos/o/r/issues?limit=10'` asking for an empty
+    /// page after a short one, or failing where the server answers that page with an error. The
+    /// `limit` the user put in the path is the page size sent, so page 1 coming back with 10
+    /// shows it is honoured, and a short page after it is the last.
+    #[tokio::test]
+    async fn a_limit_in_the_path_is_the_page_size_the_walk_trusts() {
+        let t = Arc::new(
+            FakeTransport::new()
+                .on_sequence(
+                    method("GET"),
+                    "/api/v1/repos/o/r/issues",
+                    vec![Canned::json(200, page_of(10, 0)), Canned::json(200, page_of(4, 10))],
+                )
+                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+        );
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let req = Request::get("/repos/o/r/issues").query("limit", "10");
+        let out = walk(&client, &req, None).await.unwrap();
+        assert_eq!(out.items, 14);
+        assert_eq!(out.stopped, StopReason::ShortPageWithoutLink);
     }
 
     #[tokio::test]
