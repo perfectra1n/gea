@@ -190,6 +190,26 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         keys
     } else {
         let key = common::resolve_host(globals, &mut setup)?;
+        // An instance known only from the environment is configured only when the helper will
+        // answer git for it, by the helper's own rule.
+        if setup.hosts.get(&key).is_some_and(|e| e.origin == gitea_core::config::Origin::Env) {
+            let (answers, why) =
+                super::git_credential::answers_with_env_token(&setup.hosts, &key, common::env());
+            if !answers {
+                let why = why
+                    .first()
+                    .map(|k| format!(" ({})", gitea_core::error::render::headline(k)))
+                    .unwrap_or_default();
+                let host = setup.hosts.get(&key).and_then(HostEntry::host_flag);
+                let host = host.unwrap_or_else(|| key.to_string());
+                return Err(support::usage(format!(
+                    "{key} is not saved, and the git credential helper gives git a token from the \
+                     environment only for the instance the environment names{why}; name it for \
+                     the token, then run this again: export GEA_HOST={}",
+                    gitea_core::dry_run::shell_word(&host)
+                )));
+            }
+        }
         if setup.hosts.get(&key).is_some_and(active_login_signs) {
             return Err(support::usage(format!(
                 "the active login on {key} signs requests with an SSH key, and git over HTTPS \

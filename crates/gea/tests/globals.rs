@@ -1019,6 +1019,61 @@ fn auth_export_follows_the_typed_host_and_says_what_resolution_held_back() {
     assert!(stderr.contains("$GITEA_TOKEN is for https://ci.example"), "{stderr}");
 }
 
+/// Bug this prevents: `gea auth setup-git` configuring the credential helper for an instance the
+/// helper will then not answer for: a `--host` the environment's token was adopted for, though
+/// the token names no instance (or names another), so git got nothing. setup-git asks the
+/// helper's own rule, and refuses, saying why and how to pair the two.
+#[test]
+fn setup_git_refuses_an_instance_the_helper_would_not_answer_for() {
+    for env in [
+        &[("GEA_TOKEN", "t")][..],
+        &[
+            ("GITEA_ACTIONS", "true"),
+            ("GITEA_SERVER_URL", "https://ci.example"),
+            ("GEA_TOKEN", "t"),
+        ],
+    ] {
+        let dir = tmp();
+        let mut c = cmd(dir.path());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["auth", "setup-git", "--host", "http://127.0.0.1:9"])
+            .assert()
+            .code(2)
+            .stderr(contains("GEA_HOST"));
+        assert!(!dir.path().join(".gitconfig").exists(), "{env:?}: nothing was written");
+    }
+    // Named by the environment, it is configured.
+    let dir = tmp();
+    cmd(dir.path())
+        .env("GEA_HOST", "http://127.0.0.1:9")
+        .env("GEA_TOKEN", "t")
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["auth", "setup-git"])
+        .assert()
+        .success();
+}
+
+/// Bug this prevents: `gea auth status --host H` neither adopting an unsaved host the
+/// environment's token is for nor saying why one was held back, unlike every other command.
+#[test]
+fn auth_status_resolves_its_host_as_every_command_does() {
+    let dir = tmp();
+    let out = cmd(dir.path())
+        .env("GITEA_ACTIONS", "true")
+        .env("GITEA_SERVER_URL", "https://ci.example")
+        .env("GITEA_TOKEN", "t")
+        .args(["auth", "status", "--host", "unsaved.example"])
+        .output()
+        .expect("runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("$GITEA_TOKEN is for https://ci.example"), "{stderr}");
+}
+
 /// Bug this prevents: an endpoint written as a URL with backslashes (`https:\\u:pw@h\x`) passing
 /// the "is a URL" check, which looked for `//`, and its credentials printed. The path is read with
 /// `\` as `/` before that check, as a URL parser reads it.

@@ -179,7 +179,7 @@ pub fn run(globals: &GlobalOpts, _args: &Args) -> Result<()> {
     let mut setup = Setup::load()?;
 
     let selected: Vec<HostKey> = match globals.host.as_deref() {
-        Some(h) => vec![setup.hosts.resolve_host(Some(h), common::env())?],
+        Some(_) => vec![common::resolve_host(globals, &mut setup)?],
         None => setup.hosts.keys(),
     };
     let mut emit = emit.bind(&Term::detect());

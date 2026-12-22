@@ -704,8 +704,8 @@ mod tests {
 
     /// Bug this prevents: an endpoint shown one way and sent another. A tab or a line break in
     /// the path is dropped by the URL parser, so it is refused, with a message that reads as one
-    /// sentence; in the query it is encoded like any other byte, and kept. A `#` in the path would
-    /// start a fragment the server never sees, so it is sent encoded, as it is shown.
+    /// sentence; in the query it is encoded like any other byte, and kept. (A `#` in the path is
+    /// refused too; see `a_fragment_in_the_endpoint_is_refused`.)
     #[test]
     fn the_path_shown_is_the_path_sent() {
         use crate::cmd::support::testing;

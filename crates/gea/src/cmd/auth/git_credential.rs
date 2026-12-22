@@ -179,15 +179,14 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
         // is for it (see `EnvStore`). Nothing else: a `--login` that is not saved, or a choice
         // between saved logins, is not answered with a token that belongs to no login.
         Err(_) if globals.login.is_none() => {
-            let entry = setup.hosts.get(&key)?;
-            if !(entry.logins.is_empty() || entry.origin == Origin::Env) {
-                return None;
-            }
-            let store = EnvStore::bound_only(env);
-            let token = store.get(&key, "", Slot::Api, &setup.hosts);
-            for kind in store.take_warnings() {
+            let (answers, why) = answers_with_env_token(&setup.hosts, &key, env);
+            for kind in why {
                 crate::cmd::support::warn(&one_line(&kind));
             }
+            if !answers {
+                return None;
+            }
+            let token = EnvStore::bound_only(env).get(&key, "", Slot::Api, &setup.hosts);
             return Some((ENV_USERNAME.to_owned(), common::Credential::new(token.ok()??)));
         }
         Err(_) => return None,
@@ -260,6 +259,25 @@ fn lookup(globals: &GlobalOpts, request: &Request) -> Option<(String, common::Cr
     // exception and saves itself, because a rotated refresh token that is not recorded is a
     // session that cannot be renewed again.
     Some((login, credential))
+}
+
+/// Whether the helper answers git for `key`, which has no saved login of its own, with the
+/// environment's token: only when the environment names exactly that instance
+/// ([`EnvStore::bound_only`]), since git runs the helper for any host it is configured for. With
+/// why not, when it does not. The one rule, which `auth setup-git` asks too before it configures
+/// the helper for an instance known only from the environment, so the two cannot drift.
+pub(crate) fn answers_with_env_token(
+    hosts: &gitea_core::config::Hosts,
+    key: &gitea_core::config::HostKey,
+    env: &dyn gitea_core::config::Env,
+) -> (bool, Vec<ErrorKind>) {
+    let Some(entry) = hosts.get(key) else { return (false, Vec::new()) };
+    if !(entry.logins.is_empty() || entry.origin == Origin::Env) {
+        return (false, Vec::new());
+    }
+    let store = EnvStore::bound_only(env);
+    let answers = store.serves(key, hosts, Slot::Api);
+    (answers, store.take_warnings())
 }
 
 /// The username answered with a token from the environment, which names no account. Gitea reads
