@@ -71,6 +71,19 @@ impl Timestamp {
         self.1
     }
 
+    /// This as RFC 3339 in the offset it was written in (`2026-12-31T23:59:59+09:00`), as the
+    /// server wrote it; in UTC when no offset is known.
+    pub fn as_written(self) -> String {
+        match self.1 {
+            Some(offset) => self
+                .0
+                .to_zoned(jiff::tz::TimeZone::fixed(offset))
+                .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string(),
+            None => self.0.to_string(),
+        }
+    }
+
     /// Read RFC 3339 `text`, remembering its offset.
     fn parse(text: &str) -> Result<Self, jiff::Error> {
         let at = text.parse::<JiffTimestamp>()?;
@@ -180,6 +193,7 @@ mod tests {
         assert_eq!(utc.written_offset(), Some(jiff::tz::Offset::UTC));
         assert_eq!(west, utc);
         assert_eq!(serde_json::to_string(&west).unwrap(), r#""2027-01-01T04:59:59Z""#);
+        assert_eq!(west.as_written(), "2026-12-31T23:59:59-05:00");
     }
 
     #[test]

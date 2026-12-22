@@ -732,52 +732,33 @@ async fn add_labels(
 
 /// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`.
 ///
-/// A patch that leaves the due date alone still sends it, as the server gave it: Gitea up to
-/// 1.26 sets the due date from every `PATCH` (`ParseAPIDeadlineToEndOfDay(form.Deadline)`), so
-/// one without `due_on` clears it, and `milestone close` erased the deadline. The value is the
-/// server's own text, offset included, read just before: re-sent, it names the same day in the
-/// server's zone, which both 1.26 and 28 keep where it is.
+/// A patch that leaves the due date alone does not send it: Gitea 28 keeps a due date a `PATCH`
+/// does not name. Gitea up to 1.26 sets it from every `PATCH`
+/// (`ParseAPIDeadlineToEndOfDay(form.Deadline)`), so one without `due_on` clears it; told by its
+/// answer, not by a version (see `gitea_core::capabilities`), the due date is then sent again as
+/// the server wrote it, offset included, which names the same day there. Re-sending it on 28 as
+/// well would move it on a server whose display zone is not its process zone.
 pub async fn patch_milestone(
     cx: &Cx,
     existing: &Milestone,
     patch: &MilestonePatch,
 ) -> Result<Milestone> {
-    let mut patch = patch.clone();
-    if patch.due_on.is_none() {
-        patch.due_on = due_on_as_written(cx, existing).await?;
-    }
-    cx.api.client().json(Request::patch(milestone_path(cx, existing)?).json_body(&patch)?).await
+    let path = milestone_path(cx, existing)?;
+    let answered: Milestone =
+        cx.api.client().json(Request::patch(path.clone()).json_body(patch)?).await?;
+    let had = existing.due_on.filter(|at| !at.is_unset());
+    let (Some(had), None, None) = (had, patch.due_on.as_ref(), answered.due_on) else {
+        return Ok(answered);
+    };
+    let restore = MilestonePatch { due_on: Some(had.as_written()), ..MilestonePatch::default() };
+    cx.api.client().json(Request::patch(path).json_body(&restore)?).await
 }
 
-/// `existing`'s due date as the server writes it, in its own zone with its offset, or `None`
-/// when it has none: read by id, which `existing` has, so the lookup cannot fall back to a
-/// title. Not read at all for a milestone listed without one.
-///
-/// The text, not the instant: its date and time are the server's, which is what tells whether
-/// it is the end of a given day there ([`crate::args::DueDay::is_due_on`]), and sent back it
-/// names the same day on every version.
-pub async fn due_on_as_written(cx: &Cx, existing: &Milestone) -> Result<Option<String>> {
-    if existing.due_on.is_none_or(|at| at.is_unset()) {
-        return Ok(None);
-    }
-    let read: serde_json::Value =
-        cx.api.client().json(Request::get(milestone_path(cx, existing)?)).await?;
-    // The route falls back from an id to a title: milestone 7 gone, it answers with the one
-    // titled `7`, whose due date is not this one's.
-    if read.get("id").and_then(serde_json::Value::as_i64) != Some(existing.id.get()) {
-        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
-            resource: Some(format!(
-                "milestone {}",
-                crate::output::table::defang_quoted_prose(&existing.title)
-            )),
-            state: Some("gone".to_owned()),
-            server_message: format!(
-                "milestone {} is no longer there; its id answered with another milestone",
-                existing.id
-            ),
-        }));
-    }
-    Ok(read.get("due_on").and_then(serde_json::Value::as_str).map(str::to_owned))
+/// `existing`'s due date as the server wrote it, in its own zone with its offset, or `None`
+/// when it has none: what tells whether it is the end of a given day there
+/// ([`crate::args::DueDay::is_due_on`]).
+pub fn due_on_as_written(existing: &Milestone) -> Option<String> {
+    existing.due_on.filter(|at| !at.is_unset()).map(gitea_core::types::Timestamp::as_written)
 }
 
 /// `/repos/{owner}/{repo}/milestones/{id}` of `existing`.

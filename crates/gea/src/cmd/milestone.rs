@@ -322,7 +322,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
         // Only what differs from the milestone as it is: a value it already has is no change.
         // The due date is compared as the server writes it, in its own zone.
         let written = match due {
-            Some(_) => shared::due_on_as_written(cx, &existing).await?,
+            Some(_) => shared::due_on_as_written(&existing),
             None => None,
         };
         let patch = MilestonePatch {
@@ -879,41 +879,68 @@ mod tests {
     }
 
     /// Bug this prevents: `milestone close 1.0` on Gitea 1.26 erasing its due date, because that
-    /// version sets the due date from every `PATCH` and one without `due_on` clears it. The due
-    /// date is read by id and sent back as the server wrote it, offset included, so it names the
-    /// same day in the server's zone on 1.26 and on 28.
+    /// version sets the due date from every `PATCH` and one without `due_on` clears it; and, on
+    /// 28, which keeps it, sending it again anyway, which moves it on a server whose display zone
+    /// is not its process zone. The `PATCH` leaves it out; an answer without it (1.26) is
+    /// followed by one that sends it back as the server wrote it.
     #[tokio::test]
-    async fn a_patch_that_leaves_the_due_date_alone_sends_it_back_as_the_server_wrote_it() {
-        let stored = "2026-12-31T23:59:59+09:00";
-        // What Gitea 1.26 does: the due date the `PATCH` names, or none.
-        let fake = Arc::new(
-            with_milestones()
-                .on(
-                    method!("GET"),
-                    "/api/v1/repos/perf3ct/gea/milestones/7",
-                    Canned::json(200, format!(r#"{{"id":7,"title":"1.0","due_on":"{stored}"}}"#)),
+    async fn a_patch_that_leaves_the_due_date_alone_sends_it_only_where_it_was_cleared() {
+        // `MILESTONES` lists 1.0 due 2026-12-31T00:00:00Z.
+        let echoing = |keeps: bool| {
+            move |call: &gitea_core::http::transport::RecordedCall| {
+                let sent: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
+                let due = match (sent.get("due_on").cloned(), keeps) {
+                    (Some(due), _) => due,
+                    // 28 keeps what the patch leaves out; 1.26 clears it.
+                    (None, true) => serde_json::json!("2026-12-31T00:00:00Z"),
+                    (None, false) => serde_json::Value::Null,
+                };
+                Canned::json(
+                    200,
+                    serde_json::json!({"id": 7, "title": "1.0", "state": "closed", "due_on": due})
+                        .to_string(),
                 )
-                .on_fn(method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7", |call| {
-                    let sent: serde_json::Value = serde_json::from_str(&call.body_str()).unwrap();
-                    let due = sent.get("due_on").cloned().unwrap_or(serde_json::Value::Null);
-                    Canned::json(
-                        200,
-                        serde_json::json!({"id": 7, "title": "1.0", "state": "closed", "due_on": due})
-                            .to_string(),
-                    )
-                }),
-        );
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx =
-            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
-        set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
-            .await
-            .unwrap();
-        let patch = fake.calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7");
-        let sent: serde_json::Value = serde_json::from_str(&patch[0].body_str()).unwrap();
-        assert_eq!(sent, serde_json::json!({"state": "closed", "due_on": stored}));
-        assert!(text(&buf).contains("due 2026-12-31"), "{}", text(&buf));
+            }
+        };
+        for (keeps, bodies) in [
+            (true, vec![serde_json::json!({"state": "closed"})]),
+            (
+                false,
+                vec![
+                    serde_json::json!({"state": "closed"}),
+                    serde_json::json!({"due_on": "2026-12-31T00:00:00+00:00"}),
+                ],
+            ),
+        ] {
+            let fake = Arc::new(with_milestones().on_fn(
+                method!("PATCH"),
+                "/api/v1/repos/perf3ct/gea/milestones/7",
+                echoing(keeps),
+            ));
+            let buf = Buffer::default();
+            let globals = GlobalOpts::default();
+            let mut cx = cx(
+                fake.clone(),
+                &buf,
+                &globals,
+                Term::piped(),
+                gitea_client::fields::FIELDS_MILESTONE,
+            );
+            set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
+                .await
+                .unwrap();
+            let sent: Vec<serde_json::Value> = fake
+                .calls_to(&method!("PATCH"), "/api/v1/repos/perf3ct/gea/milestones/7")
+                .iter()
+                .map(|c| serde_json::from_str(&c.body_str()).unwrap())
+                .collect();
+            assert_eq!(sent, bodies, "keeps: {keeps}");
+            assert!(text(&buf).contains("due 2026-12-31"), "{}", text(&buf));
+            // Nothing is read by id: the route would fall back to a title.
+            assert!(
+                fake.calls_to(&method!("GET"), "/api/v1/repos/perf3ct/gea/milestones/7").is_empty()
+            );
+        }
     }
 
     /// Bug this prevents: `create 1.0 --update-existing -e` opening a blank buffer, so saving it
@@ -1113,27 +1140,6 @@ mod tests {
                 "{verb}: nothing is changed"
             );
         }
-    }
-
-    /// Bug this prevents: `milestone close 1.0` (id 7), deleted meanwhile, reading the due date
-    /// of the milestone *titled* `7`, to which Gitea's id route falls back, and writing it onto
-    /// whatever answered the `PATCH`. The answer to the read must be milestone 7.
-    #[tokio::test]
-    async fn a_due_date_read_by_id_must_be_that_milestones() {
-        let fake = Arc::new(with_milestones().on(
-            method!("GET"),
-            "/api/v1/repos/perf3ct/gea/milestones/7",
-            Canned::json(200, r#"{"id":12,"title":"7","due_on":"2027-03-01T23:59:59Z"}"#),
-        ));
-        let buf = Buffer::default();
-        let globals = GlobalOpts::default();
-        let mut cx =
-            cx(fake.clone(), &buf, &globals, Term::piped(), gitea_client::fields::FIELDS_MILESTONE);
-        let e = set_state(&mut cx, &TitleArgs { title: "1.0".to_owned() }, OpenClosed::Closed)
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("1.0"), "{e}");
-        assert!(fake.calls().iter().all(|c| c.method.as_str() != "PATCH"), "nothing is patched");
     }
 
     /// A refused connection sent nothing: the delete's error is returned as it is, with no
