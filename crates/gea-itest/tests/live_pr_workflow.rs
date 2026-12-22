@@ -108,6 +108,63 @@ fn a_pending_review_is_started_listed_viewed_and_submitted() {
     assert_eq!(after["body"], "done", "{after}");
 }
 
+/// A draft is neither published by a verdict nor wiped by a second `--pending`, and approving a
+/// draft written before a push asks first. Gitea 28.4 folds any review into the author's pending
+/// one and replaces its body, and submits against the head as it is then.
+#[test]
+fn a_pending_draft_is_kept_until_it_is_submitted_on_purpose() {
+    let inst = instance_or_skip!();
+    cover!(
+        porcelain: ["pr review", "pr review submit"],
+        hits: ["repoCreatePullReview", "repoListPullReviews", "repoSubmitPullReview"],
+    );
+    let repo = TestRepo::create_initialized(inst, "pr-draft");
+    let scratch = Scratch::new("draft");
+    let index = open_pull_request(&repo, scratch.path(), "feature", "f.txt");
+    let (n, slug) = (index.to_string(), repo.slug());
+    let reviewer = collaborator(inst, &repo, "wsdraft");
+    let gea = |words: &[&str]| {
+        let mut argv = words.to_vec();
+        argv.extend(["-R", &slug]);
+        inst.gea_as(&reviewer.token, argv)
+    };
+
+    let started = gea(&[
+        "pr",
+        "review",
+        &n,
+        "--pending",
+        "-b",
+        "first pass",
+        "--line",
+        "f.txt:1=nit",
+        "--json",
+        "id",
+    ]);
+    started.assert_ok("a pending review");
+    let id = started.json()["id"].as_i64().expect("a review id");
+    gea(&["pr", "review", &n, "--pending", "--line", "f.txt:1=and another"])
+        .assert_ok("a second pending call, with no body");
+    let draft = review(&repo, index, id);
+    assert_eq!(draft["state"], "PENDING", "{draft}");
+    assert_eq!(draft["body"], "first pass", "the second call kept the body: {draft}");
+
+    gea(&["pr", "review", &n, "-a"])
+        .assert_code(2, "an approval while the draft is pending")
+        .assert_says("pending review");
+    let draft = review(&repo, index, id);
+    assert_eq!(draft["state"], "PENDING", "the draft was not published: {draft}");
+
+    commit_and_push(scratch.path(), "feature", "f.txt", "first line\nsecond\n", "push after");
+    gea(&["pr", "review", "submit", &n, "-a"])
+        .assert_code(2, "approving a draft of an older head, unconfirmed")
+        .assert_says("--yes");
+    gea(&["pr", "review", "submit", &n, "-a", "--yes"]).assert_ok("approving it, confirmed");
+    let done = review(&repo, index, id);
+    assert_eq!(done["state"], "APPROVED", "{done}");
+    assert_eq!(done["body"], "first pass", "submit kept the draft's body: {done}");
+}
+
 /// An approval from somebody else is dismissed and restored (its state stays APPROVED, only
 /// `dismissed` moves), and a pending review is deleted; deleting a missing one alongside it
 /// deletes nothing.
