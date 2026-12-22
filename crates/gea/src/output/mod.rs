@@ -495,28 +495,103 @@ fn secret_dest(path: &Path) -> io::Result<Box<dyn Write>> {
     let out: Box<dyn Write> = if inherited(path) {
         Box::new(std::fs::OpenOptions::new().append(true).open(path)?)
     } else {
-        // Whether this opening makes the file: one it made and never wrote is removed again.
+        // Whether this opening makes the file: one it made and never wrote is removed again,
+        // and so is one an error below leaves behind.
         let created = std::fs::symlink_metadata(path).is_err();
         let file = open_private(path)?;
-        if file.metadata()?.is_file() {
-            if let Err(e) = narrow(&file) {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "refusing to write a credential to {}: it belongs to someone else, so it \
-                         cannot be made readable by you alone ({e}). Choose a file of your own.",
-                        path.display()
-                    ),
-                ));
+        let made = created.then(|| path.to_path_buf());
+        let gone = made.clone();
+        removing_on_error(gone.as_deref(), move || -> io::Result<Box<dyn Write>> {
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Ok(Box::new(file));
             }
-            let made = created.then(|| path.to_path_buf());
-            Box::new(InPlace { file, emptied: false, made })
-        } else {
-            Box::new(file)
-        }
+            match verdict(owner(&meta), effective_uid()?, || narrow(&file)) {
+                Verdict::Write => {}
+                Verdict::WriteAndWarn(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "warning: {} could not be made readable by you alone ({e}); its \
+                         filesystem may not keep Unix permissions. Writing the credential anyway.",
+                        table::defang_line(&path.display().to_string())
+                    );
+                }
+                Verdict::Refuse => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to write a credential to {}: it belongs to someone else. \
+                             Choose a file of your own.",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            Ok(Box::new(InPlace { file, emptied: false, made }))
+        })?
     };
     crate::session::note_opened(path);
     Ok(out)
+}
+
+/// What becomes of an existing regular file a credential is bound for.
+#[derive(Debug)]
+enum Verdict {
+    /// The user's, now readable by them alone.
+    Write,
+    /// The user's, but its mode could not be narrowed (a filesystem without Unix modes).
+    WriteAndWarn(io::Error),
+    /// Someone else's: never written, whatever `chmod` would do.
+    Refuse,
+}
+
+/// The verdict on a file owned by `file_uid` for a process whose effective uid is `euid`.
+/// Ownership is read from the owner, not from whether `narrow` works: `narrow` runs only on the
+/// user's own file.
+fn verdict(file_uid: u32, euid: u32, narrow: impl FnOnce() -> io::Result<()>) -> Verdict {
+    if file_uid != euid {
+        return Verdict::Refuse;
+    }
+    match narrow() {
+        Ok(()) => Verdict::Write,
+        Err(e) => Verdict::WriteAndWarn(e),
+    }
+}
+
+/// `f`'s result, with the file at `made` (one this run created) removed when it fails.
+fn removing_on_error<T>(made: Option<&Path>, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let result = f();
+    if result.is_err()
+        && let Some(path) = made
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// The uid that owns `meta`'s file.
+#[cfg(unix)]
+fn owner(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid()
+}
+
+/// The effective uid, without `unsafe`: the owner of an anonymous file this process makes,
+/// which is unlinked from the start and so leaves nothing behind.
+#[cfg(unix)]
+fn effective_uid() -> io::Result<u32> {
+    Ok(owner(&tempfile::tempfile()?.metadata()?))
+}
+
+/// Elsewhere there is no uid to compare, so every file counts as the user's.
+#[cfg(not(unix))]
+fn owner(_meta: &std::fs::Metadata) -> u32 {
+    0
+}
+
+#[cfg(not(unix))]
+fn effective_uid() -> io::Result<u32> {
+    Ok(0)
 }
 
 /// Whether `path` names a descriptor this process inherited from the shell.
@@ -539,8 +614,7 @@ fn open_private(path: &Path) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)
 }
 
-/// Make `file` readable by its owner alone. Only its owner may, so a file someone else owns
-/// fails here.
+/// Make `file` readable by its owner alone. It fails on a filesystem without Unix modes.
 #[cfg(unix)]
 fn narrow(file: &std::fs::File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -899,6 +973,48 @@ mod tests {
             assert_eq!(mode(path), 0o600, "{}", path.display());
             assert_eq!(std::fs::read_to_string(path).unwrap(), "s3cret\n");
         }
+    }
+
+    /// **Security.** Bug this prevents: ownership read from whether `chmod` worked. A file of
+    /// the user's on a filesystem without Unix modes (vfat, CIFS, some FUSE) was refused as
+    /// someone else's; and a foreign file whose `chmod` happened to work would be written. The
+    /// owner is compared with the effective uid: someone else's file is refused whatever
+    /// `chmod` does, and the user's own is written, with a warning when it cannot be narrowed.
+    #[cfg(unix)]
+    #[test]
+    fn ownership_is_read_from_the_owner_not_from_chmod() {
+        let failed = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(matches!(verdict(1000, 1000, || Ok(())), Verdict::Write));
+        assert!(matches!(verdict(1000, 1000, failed), Verdict::WriteAndWarn(_)));
+        assert!(matches!(verdict(0, 1000, || Ok(())), Verdict::Refuse));
+        assert!(matches!(verdict(0, 1000, failed), Verdict::Refuse));
+        // The effective uid is the owner of a file this process makes.
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        std::fs::write(&mine, "").unwrap();
+        assert_eq!(effective_uid().unwrap(), std::fs::metadata(&mine).unwrap().uid());
+    }
+
+    /// Bug this prevents: a refused or failed `--output` leaving behind an empty file this run
+    /// made. Every error after the file is created removes it again; a file that was there
+    /// before is left alone.
+    #[test]
+    fn an_error_removes_a_file_this_run_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made");
+        let had = dir.path().join("had");
+        std::fs::write(&made, "").unwrap();
+        std::fs::write(&had, "kept").unwrap();
+        let fail = || -> io::Result<()> { Err(io::Error::other("refused")) };
+        assert!(removing_on_error(Some(&made), fail).is_err());
+        assert!(!made.exists());
+        assert!(removing_on_error(None, fail).is_err());
+        assert_eq!(std::fs::read_to_string(&had).unwrap(), "kept");
+        let made = dir.path().join("ok");
+        std::fs::write(&made, "").unwrap();
+        removing_on_error(Some(&made), || Ok(())).unwrap();
+        assert!(made.exists());
     }
 
     /// Bug this prevents: `gea auth token --output /dev/null` (or a pipe, a terminal, a bash
