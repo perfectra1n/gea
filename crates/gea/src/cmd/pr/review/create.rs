@@ -332,15 +332,21 @@ async fn send(
                     confirm_moved_commit(draft, named, found, args.yes)?;
                     if !comments.is_empty() {
                         let seen = head_or_reported(head.as_deref(), found);
-                        confirm_moved_draft((draft.id, named), &seen, found, args.yes)?;
+                        confirm_moved_draft((Some(draft.id), named), &seen, found, args.yes)?;
                     }
                 }
                 None if !comments.is_empty() => {
                     let seen = head_or_reported(head.as_deref(), found);
-                    confirm_moved_draft((draft.id, &draft.commit_id), &seen, found, args.yes)?;
+                    let pinned = (Some(draft.id), draft.commit_id.as_str());
+                    confirm_moved_draft(pinned, &seen, found, args.yes)?;
                 }
                 None => {}
             }
+        } else if let Some(named) = named.as_deref().filter(|_| !comments.is_empty()) {
+            // No draft, but a review pinned to a commit other than the head still has its
+            // comments placed on the head's lines.
+            let seen = head_or_reported(head.as_deref(), found);
+            confirm_moved_draft((None, named), &seen, found, args.yes)?;
         }
         // Read again once every question is answered (an editor, a prompt, a confirmation): a
         // draft changed meanwhile, in the browser or by another run, would be overwritten with
@@ -536,12 +542,12 @@ pub(crate) async fn base_head_now(api: &Api, found: &common::Found) -> Result<Op
     Ok(pr.head.map(|h| h.sha).filter(|sha| !sha.is_empty()))
 }
 
-/// Confirm new inline comments on pending review `id`, which stays on (or moves to) `pinned`,
-/// when that is another commit than `head`: Gitea places them on `head`'s lines (28.4's
-/// `createCodeComment` diffs against the pull ref), while the draft, and so `submit`'s check, is
-/// on `pinned`.
+/// Confirm new inline comments on a review pinned to `pinned` (pending review `id`, when they
+/// are added to one, which stays on or moves to it), when that is another commit than `head`:
+/// Gitea places them on `head`'s lines (28.4's `createCodeComment` diffs against the pull ref),
+/// while the review, and so `submit`'s check of a draft, is on `pinned`.
 fn confirm_moved_draft(
-    (id, pinned): (ReviewId, &str),
+    (id, pinned): (Option<ReviewId>, &str),
     head: &str,
     found: &common::Found,
     yes: YesArg,
@@ -551,11 +557,17 @@ fn confirm_moved_draft(
     }
     let short = |sha: &str| sha.chars().take(7).collect::<String>();
     let (pinned, head) = (short(pinned), short(head));
-    let question = format!(
-        "Pending review {id} is on {pinned}, but #{}'s head is now {head}: the new comments are \
-         placed on {head}'s lines, and the draft stays on {pinned}. Add them anyway?",
-        found.pr.number
-    );
+    let n = found.pr.number;
+    let question = match id {
+        Some(id) => format!(
+            "Pending review {id} is on {pinned}, but #{n}'s head is now {head}: the new comments \
+             are placed on {head}'s lines, and the draft stays on {pinned}. Add them anyway?"
+        ),
+        None => format!(
+            "This review is pinned to {pinned}, but #{n}'s head is now {head}: its inline \
+             comments are placed on {head}'s lines. Send it anyway?"
+        ),
+    };
     interact::confirm(yes, support::Action::Question(&crate::output::table::defang_line(&question)))
 }
 
@@ -1450,6 +1462,37 @@ mod tests {
                 said.iter().find(|s| s.contains("stale")).unwrap_or_else(|| panic!("{said:?}"));
             assert!(note.contains(says) && note.contains("ignore_stale_approvals"), "{note}");
         }
+    }
+
+    /// Bug this prevents: `--commit OLD --line …` with no draft put the comments on the head's
+    /// lines (Gitea places them against the pull ref) while the review was pinned to OLD, without
+    /// a word. Confirmed first; `--yes` off a terminal.
+    #[test]
+    fn comments_on_a_named_commit_other_than_the_head_are_confirmed_without_a_draft() {
+        let mut argv = vec![
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "-c",
+            "-b",
+            "x",
+            "--commit",
+            "abc1234",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let fake = fake_with("[]");
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("--yes"), "{e}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        argv.push("--yes");
+        let fake = fake_with("[]");
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "abc1234000000000000000000000000000000000");
     }
 
     /// Bug this prevents: a reviewer who may read pull requests but not code gets a 403 for
