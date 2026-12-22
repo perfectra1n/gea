@@ -337,7 +337,7 @@ async fn drafted(
     host: &HostKey,
     event: &ReviewStateType,
 ) -> Result<Option<PullReview>> {
-    let (_, mut drafts) = super::lifecycle::my_drafts(api, found).await?;
+    let mut drafts = super::lifecycle::my_drafts(api, found).await?.mine;
     if *event != ReviewStateType::Pending {
         return refuse_over(found, host, event, &drafts).map(|()| None);
     }
@@ -709,13 +709,18 @@ mod tests {
 
     /// [`fake`], whose pull request has the reviews `reviews`, read by `me`.
     fn fake_with(reviews: &str) -> Arc<gitea_core::http::FakeTransport> {
+        fake_as(reviews, Canned::json(200, r#"{"login":"me"}"#))
+    }
+
+    /// [`fake_with`], `GET /user` answered with `me`.
+    fn fake_as(reviews: &str, me: Canned) -> Arc<gitea_core::http::FakeTransport> {
         let fake = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/42",
             Canned::json(200, PR),
         );
-        let fake = testing::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = testing::on(fake, "GET", "/api/v1/user", me);
         let fake = testing::on(
             fake,
             "GET",
@@ -878,6 +883,39 @@ mod tests {
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("7, 9"), "{e}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// What a token without `read:user` gets from `GET /user`.
+    fn no_read_user() -> Canned {
+        Canned::json(
+            403,
+            r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"#,
+        )
+    }
+
+    /// Bug this prevents: looking for my drafts through `GET /user`, which needs `read:user`, so
+    /// a token with only `write:repository` could not review at all. Gitea lists a pending review
+    /// only to its author (and to admins), so with no login every visible draft counts as mine.
+    #[test]
+    fn a_token_that_cannot_read_the_user_still_reviews() {
+        let fake = fake_as("[]", no_read_user());
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["event"], "APPROVED");
+
+        let fake = fake_as(r#"[{"id":7,"state":"PENDING","user":{"login":"me"}}]"#, no_read_user());
+        let e = testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("pending review 7"), "{e}");
     }
 
     /// Bug this prevents: `pr review --in-editor -b "looks good"` with no comment written and no

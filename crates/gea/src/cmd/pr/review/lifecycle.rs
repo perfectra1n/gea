@@ -151,15 +151,7 @@ pub async fn run_submit(
             }
             // Gitea submits the caller's own draft whatever the id names, so another's (which
             // only an admin sees) would publish mine instead.
-            let me = crate::args::user::me(&api).await?;
-            if !is_by(&review, &me) {
-                let whose = review.user.as_ref().map_or("someone else", |u| u.login.as_str());
-                return Err(usage(crate::output::table::defang_line(&format!(
-                    "review {id} on #{} is {whose}'s pending review, not yours ({me}); Gitea \
-                     submits only your own, so nothing was sent",
-                    found.pr.number
-                ))));
-            }
+            refuse_anothers(&review, &my_drafts(&api, &found).await?, &found)?;
             review
         }
         None => my_pending(&api, &found, rt.host()).await?,
@@ -231,6 +223,33 @@ pub async fn run_submit(
     Ok(())
 }
 
+/// Refuse a named pending review that is not mine: Gitea submits the caller's own draft whatever
+/// the id names, so another's (which only an admin sees) would publish mine instead.
+///
+/// Without my login ([`Drafts::me`]), it is mine unless pending reviews by another author are
+/// visible too, which only an admin sees; then whose is whose cannot be told, and it is refused.
+fn refuse_anothers(review: &PullReview, drafts: &Drafts, found: &common::Found) -> Result<()> {
+    let author = review.user.as_ref().map(|u| u.login.as_str());
+    let id = review.id;
+    let n = found.pr.number;
+    let refusal = match (&drafts.me, author) {
+        (Some(me), _) if is_by(review, me) => return Ok(()),
+        (Some(me), whose) => format!(
+            "review {id} on #{n} is {}'s pending review, not yours ({me}); Gitea submits only \
+             your own, so nothing was sent",
+            whose.unwrap_or("someone else")
+        ),
+        (None, Some(whose)) if drafts.mine.iter().all(|r| is_by(r, whose)) => return Ok(()),
+        (None, whose) => format!(
+            "review {id} on #{n} is {}'s, and with no way to read who you are (GET /user) and \
+             pending reviews by others in view, it cannot be told to be yours; Gitea submits only \
+             your own, so nothing was sent",
+            whose.unwrap_or("someone else")
+        ),
+    };
+    Err(usage(crate::output::table::defang_line(&refusal)))
+}
+
 /// Confirm a verdict on a draft written on another commit than the head.
 ///
 /// Submitting cannot name a commit: Gitea 28.4's `SubmitPullReview` pins the review to the head
@@ -270,7 +289,9 @@ pub(crate) async fn my_pending(
     found: &common::Found,
     host: &HostKey,
 ) -> Result<PullReview> {
-    let (me, mut mine) = my_drafts(api, found).await?;
+    let drafts = my_drafts(api, found).await?;
+    let me = drafts.who().to_owned();
+    let mut mine = drafts.mine;
     match mine.len() {
         // The id is one word, as a headline shows it plainly; the hint says whose and where.
         0 => Err(support::not_found(Resource::Review, "pending", &found.slug).with_hint(format!(
@@ -292,23 +313,54 @@ pub(crate) async fn my_pending(
     }
 }
 
-/// The authenticated user's login, and their pending reviews on this pull request: the drafts
-/// Gitea's `GetCurrentReview` finds, which any review they write next is folded into.
-pub(crate) async fn my_drafts(
-    api: &Api,
-    found: &common::Found,
-) -> Result<(String, Vec<PullReview>)> {
+/// My pending reviews on this pull request: the drafts Gitea's `GetCurrentReview` finds, which
+/// any review I write next is folded into.
+pub(crate) struct Drafts {
+    /// My login, when `GET /user` could be read; `None` when it could not (a token without
+    /// `read:user`), and then every pending review I can see is in `mine`.
+    pub me: Option<String>,
+    pub mine: Vec<PullReview>,
+}
+
+impl Drafts {
+    /// Who I am, as a message says it.
+    pub fn who(&self) -> &str {
+        self.me.as_deref().unwrap_or("you")
+    }
+}
+
+/// [`Drafts`] on this pull request.
+///
+/// `GET /user` needs the `read:user` scope, which reviewing does not: a token without it is not
+/// refused for that. Gitea 28.4 lists a pending review only to its author and to admins
+/// (`ToPullReviewList`), so every pending review a non-admin sees is their own; without a login,
+/// each one visible is counted as mine, and a note says so.
+pub(crate) async fn my_drafts(api: &Api, found: &common::Found) -> Result<Drafts> {
     let query = gitea_client::query::RepoListPullReviewsQuery::default();
     let (owner, name) = (&found.slug.owner, &found.slug.name);
-    let (me, reviews) = futures::try_join!(
+    let (me, reviews) = futures::join!(
         crate::args::user::me(api),
         api.repo().list_pull_reviews(owner, name, found.index(), &query).try_collect::<Vec<_>>(),
-    )?;
+    );
+    let reviews = reviews?;
+    let me = match me {
+        Ok(me) => Some(me),
+        Err(e) => {
+            support::aside(&format!(
+                "could not read who you are ({e}); every pending review you can see on #{} is \
+                 taken as yours, as Gitea shows a pending review only to its author and admins",
+                found.pr.number
+            ));
+            None
+        }
+    };
     let mine = reviews
         .into_iter()
-        .filter(|r| r.state == ReviewStateType::Pending && is_by(r, &me))
+        .filter(|r| {
+            r.state == ReviewStateType::Pending && me.as_deref().is_none_or(|me| is_by(r, me))
+        })
         .collect();
-    Ok((me, mine))
+    Ok(Drafts { me, mine })
 }
 
 /// Whether `review` was written by `login` (Gitea compares logins without case).
@@ -438,13 +490,18 @@ mod tests {
     const BASE: &str = "/api/v1/repos/o/r/pulls/42/reviews";
 
     fn fake(reviews: &str) -> Arc<gitea_core::http::FakeTransport> {
+        fake_as(reviews, Canned::json(200, r#"{"login":"me"}"#))
+    }
+
+    /// [`fake`], `GET /user` answered with `me`.
+    fn fake_as(reviews: &str, me: Canned) -> Arc<gitea_core::http::FakeTransport> {
         let f = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/42",
             Canned::json(200, PR),
         );
-        let f = testing::on(f, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let f = testing::on(f, "GET", "/api/v1/user", me);
         let f = testing::on(f, "GET", BASE, testing::one_page(reviews));
         let done = r#"{"id":9,"state":"COMMENT"}"#;
         let f =
@@ -601,6 +658,34 @@ mod tests {
         let f = fake(MINE);
         run(&["pr", "review", "submit", "42", "--review", "9", "-a"], &f).unwrap();
         assert_eq!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").len(), 1);
+    }
+
+    /// Bug this prevents: `submit` reading `GET /user`, which needs `read:user`, so a token with
+    /// only `write:repository` could not submit. Gitea lists a pending review only to its author
+    /// (and to admins): with no login, the one visible draft is mine, and a named one is taken
+    /// as mine unless drafts by two authors are visible (an admin's view).
+    #[test]
+    fn a_token_that_cannot_read_the_user_still_submits() {
+        let denied = || {
+            Canned::json(
+                403,
+                r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"#,
+            )
+        };
+        let one = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"comments_count":1}]"#;
+        let f = fake_as(one, denied());
+        run(&["pr", "review", "submit", "42", "-c"], &f).unwrap();
+        assert_eq!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").len(), 1);
+        let f = fake_as(one, denied());
+        run(&["pr", "review", "submit", "42", "--review", "9", "-c", "-b", "x"], &f).unwrap();
+        assert_eq!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").len(), 1);
+
+        // Two authors' drafts visible: whose is whose cannot be told, so a named one is refused.
+        let f = fake_as(MINE, denied());
+        let e = run(&["pr", "review", "submit", "42", "--review", "9", "-c", "-b", "x"], &f)
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
     }
 
     #[test]
