@@ -22,6 +22,8 @@ pub struct GitCli {
     /// Asked as each git process starts: whether the person at the keyboard may be asked for
     /// something. `None` leaves git to prompt as it would. See [`GitCli::prompting_when`].
     may_prompt: Option<fn() -> bool>,
+    /// Variables set as if gea had been started with them: see [`GitCli::with_inherited_env`].
+    inherited: Vec<(OsString, OsString)>,
 }
 
 /// The configuration a git process that may not prompt runs with, beside its environment (see
@@ -76,6 +78,17 @@ pub fn find_repository_from_dir(cmd: &mut Command) -> &mut Command {
 impl GitCli {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Run every git as if gea's own environment held `key=value`: how a test stands in for gea
+    /// started by a hook or an `!` alias, or with `GIT_DIR` set by the user, without changing
+    /// the test process's environment. What [`find_repository_from_dir`] removes is removed from
+    /// these too.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_inherited_env(mut self, key: &str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        self.inherited.push((key.into(), value.as_ref().to_owned()));
+        self
     }
 
     /// Runs in `dir` instead of the current directory.
@@ -205,13 +218,15 @@ impl GitCli {
 
     fn command(&self, argv: &[OsString]) -> Command {
         let mut cmd = Command::new("git");
+        cmd.envs(self.inherited.iter().map(|(k, v)| (k, v)));
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
-        // In a directory gea chose, the repository is that directory's: see [`REPOSITORY_ENV`].
-        // Run where gea itself was started, git keeps the environment it was given, which may
-        // name the repository on purpose (`GIT_DIR=~/.dotfiles gea …`).
-        if self.cwd.is_some() || names_a_directory(argv) {
+        // In a directory gea chose (another checkout, a worktree, `--cwd`), the repository is
+        // that directory's: see [`REPOSITORY_ENV`]. Run where gea itself was started, git keeps
+        // the environment it was given, which may name the repository on purpose
+        // (`GIT_DIR=~/.dotfiles gea …`); nothing gea asks of that repository goes through `-C`.
+        if self.cwd.is_some() {
             find_repository_from_dir(&mut cmd);
         }
         cmd.args(self.trusted.git_args());
@@ -264,22 +279,6 @@ fn subcommand(argv: &[OsString]) -> Option<&str> {
         }
     }
     None
-}
-
-/// Whether `argv` points git at a directory of its own with `-C` before the subcommand.
-fn names_a_directory(argv: &[OsString]) -> bool {
-    let mut words = argv.iter().filter_map(|a| a.to_str());
-    while let Some(word) = words.next() {
-        match word {
-            "-C" => return true,
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
-                words.next();
-            }
-            w if w.starts_with('-') => {}
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// The word a network subcommand acts on — a remote's name or a URL: the first word after the
@@ -604,11 +603,7 @@ mod tests {
         let mut every: Vec<String> = REPOSITORY_ENV.iter().map(|v| (*v).to_owned()).collect();
         every.sort();
         assert_eq!(removed(&GitCli::in_dir("/elsewhere"), &["cherry-pick", "x"]), every);
-        assert_eq!(removed(&GitCli::new(), &["-C", "/elsewhere", "rev-parse"]), every);
-        assert_eq!(removed(&GitCli::new(), &["-c", "a=b", "-C", "/elsewhere", "status"]), every);
         assert!(removed(&GitCli::new(), &["cherry-pick", "x"]).is_empty());
-        // `-C` as a subcommand's own option is not git's.
-        assert!(removed(&GitCli::new(), &["commit", "-C", "HEAD"]).is_empty());
     }
 
     /// `git` in `dir`, which must succeed.

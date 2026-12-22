@@ -548,3 +548,14 @@ fn files_in_the_way_reads_gits_refusal() {
     let e = git.checkout(&Checkout::Rev("main".into())).expect_err("refused");
     assert_eq!(in_the_way(&e).unwrap(), ["local.toml"]);
 }
+
+/// A path from git is joined to the absolute directory it is relative to lexically, `.` and `..`
+/// folded, and never canonicalized (which on Windows answers a `\\?\\` path git misreads).
+#[test]
+fn a_path_from_git_is_joined_lexically() {
+    use std::path::Path;
+    assert_eq!(super::lexical_join(Path::new("/r"), ".git"), Path::new("/r/.git"));
+    assert_eq!(super::lexical_join(Path::new("/r/sub"), "../.git"), Path::new("/r/.git"));
+    assert_eq!(super::lexical_join(Path::new("/r"), "./.git/"), Path::new("/r/.git"));
+    assert_eq!(super::lexical_join(Path::new("/r/wt"), "/main/.git"), Path::new("/main/.git"));
+}

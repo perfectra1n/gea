@@ -959,30 +959,9 @@ fn worktree_path(git: &dyn GitCtx, branch: &str) -> Result<String> {
 }
 
 /// The repository's common git directory (the main checkout's `.git`, whichever worktree this
-/// is), absolute. `rev-parse --git-common-dir` answers relative to where it runs, so it runs at
-/// the top of the work tree, which `--show-toplevel` names absolutely; `--path-format=absolute`
-/// would do it in one, but only from git 2.31.
+/// is), absolute: [`GitCtx::common_git_dir`].
 fn common_dir(git: &dyn GitCtx) -> Result<PathBuf> {
-    let top = git.stdout_of(&["rev-parse", "--show-toplevel"])?;
-    let common = git.stdout_of(&["-C", &top, "rev-parse", "--git-common-dir"])?;
-    Ok(joined_dir(Path::new(&top), &common))
-}
-
-/// `dir` (from `rev-parse`, absolute or relative to `top`) joined to the absolute `top`, with
-/// `.` and `..` folded lexically. Not `canonicalize`, which on Windows answers a `\\?\` verbatim
-/// path that git and the user's tools misread.
-fn joined_dir(top: &Path, dir: &str) -> PathBuf {
-    let mut clean = PathBuf::new();
-    for part in top.join(dir).components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                clean.pop();
-            }
-            other => clean.push(other),
-        }
-    }
-    clean
+    git.common_git_dir()
 }
 
 /// Remove a backport's worktree, `--force` (the tree is gea's, and what it made is committed on
@@ -1620,6 +1599,49 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{e}");
             assert!(!e.to_string().contains("  "), "one sentence: {e}");
         }
+    }
+
+    /// Bug this prevents: `GIT_DIR=~/.dotfiles GIT_WORK_TREE=~ gea pr backport`, a bare
+    /// repository whose work tree is elsewhere, failing to find where its worktrees go: the
+    /// common directory was asked with `-C <work tree>`, where gea then dropped the repository
+    /// the environment names, and the work tree alone is no repository. Asked of the repository
+    /// itself, it is the bare one.
+    #[test]
+    fn a_repository_named_in_the_environment_keeps_its_worktrees() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let bare = scratch.path().join("dotfiles.git");
+        let home = scratch.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(scratch.path()));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_DIR", &bare)
+                .env("GIT_WORK_TREE", &home)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap();
+        assert!(init.success());
+        std::fs::write(home.join(".rc"), "x\n").unwrap();
+        sh(&["add", ".rc"]);
+        sh(&["commit", "-q", "-m", "rc"]);
+        let git = gitea_core::context::git::GitCli::new()
+            .with_inherited_env("GIT_DIR", &bare)
+            .with_inherited_env("GIT_WORK_TREE", &home);
+        let canonical = |p: &Path| p.canonicalize().unwrap();
+        assert_eq!(canonical(&common_dir(&git).expect("found")), canonical(&bare));
     }
 
     /// Bug this prevents: a refusal of a base branch git would not take carrying a run of
@@ -2602,10 +2624,6 @@ mod tests {
     /// top lexically, `.` and `..` folded, and never canonicalized.
     #[test]
     fn the_common_dir_is_joined_lexically() {
-        assert_eq!(joined_dir(Path::new("/r"), ".git"), Path::new("/r/.git"));
-        assert_eq!(joined_dir(Path::new("/r/sub"), "../.git"), Path::new("/r/.git"));
-        assert_eq!(joined_dir(Path::new("/r"), "./.git/"), Path::new("/r/.git"));
-        assert_eq!(joined_dir(Path::new("/r/wt"), "/main/.git"), Path::new("/main/.git"));
         let (_scratch, git) = real_clone();
         let common = common_dir(&git).unwrap();
         assert!(!common.to_string_lossy().starts_with(r"\\?\"), "{}", common.display());

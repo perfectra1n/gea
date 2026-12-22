@@ -537,13 +537,11 @@ pub trait GitCtx {
             }
         }
         let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        let common = self.common_git_dir().ok();
         for worktree in worktrees {
-            let Some(at) = worktree.to_str() else { continue };
-            let dir = self.try_run(&["-C", at, "rev-parse", "--absolute-git-dir"])?;
-            if !dir.ok {
-                continue;
-            }
-            let git_dir = PathBuf::from(dir.stdout.trim_end());
+            // Read from the worktree's own files, not by running git there: a repository the
+            // environment names (`GIT_DIR=~/.dotfiles`) is found by no git run in its work tree.
+            let Some(git_dir) = worktree_git_dir(&worktree, common.as_deref()) else { continue };
             let rebasing = ["rebase-merge/head-name", "rebase-apply/head-name"]
                 .iter()
                 .any(|f| read(git_dir.join(f)).trim() == full);
@@ -553,6 +551,19 @@ pub trait GitCtx {
             }
         }
         Ok(None)
+    }
+
+    /// The repository's common git directory, absolute: the one every worktree of it shares,
+    /// where `git worktree add` keeps them. The work tree's own git directory, or the one its
+    /// `commondir` file names. Asked of the repository git is pointed at, not by running git
+    /// elsewhere, so one the environment names (`GIT_DIR`) is found too.
+    fn common_git_dir(&self) -> Result<PathBuf> {
+        let dir = self.stdout_of(&["rev-parse", "--absolute-git-dir"])?;
+        let dir = PathBuf::from(dir);
+        Ok(match std::fs::read_to_string(dir.join("commondir")) {
+            Ok(common) => lexical_join(&dir, common.trim_end_matches(['\n', '\r'])),
+            Err(_) => dir,
+        })
     }
 
     /// Whether a cherry-pick is stopped in this work tree: one commit's (`CHERRY_PICK_HEAD`), or
@@ -700,6 +711,37 @@ impl InProgress {
             Self::Bisect => "`git bisect reset`",
         }
     }
+}
+
+/// `path` (absolute, or relative to `base`) joined to `base`, with `.` and `..` folded lexically.
+/// Not `canonicalize`, which on Windows answers a `\\?\\` verbatim path git misreads.
+fn lexical_join(base: &Path, path: &str) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in base.join(path).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    clean
+}
+
+/// The git directory of the worktree at `worktree`, from its files: a linked worktree's `.git`
+/// file names it (`gitdir: …`), a main worktree's `.git` is it, and a work tree with neither (a
+/// bare repository's, `core.worktree`) has the `common` one.
+fn worktree_git_dir(worktree: &Path, common: Option<&Path>) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if let Ok(file) = std::fs::read_to_string(&dot_git) {
+        let named = file.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+        return Some(lexical_join(worktree, named));
+    }
+    common.map(Path::to_path_buf)
 }
 
 /// The commits of [`GitCtx::log_messages`]' output, one per NUL-ended record, empty ones kept:

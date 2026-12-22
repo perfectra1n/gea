@@ -388,12 +388,10 @@ impl GitCtx for FakeGit {
             ["rev-parse", "--show-toplevel"] => {
                 return Ok(GitOutput::success().with_stdout("/fake/repo\n".to_owned()));
             }
-            ["-C", _, "rev-parse", "--git-common-dir"] => {
-                return Ok(GitOutput::success().with_stdout(".git\n".to_owned()));
-            }
-            // No `sequencer` directory to find: a stopped pick is `with_rev("CHERRY_PICK_HEAD")`.
-            ["rev-parse", "--absolute-git-dir"] | ["-C", _, "rev-parse", "--absolute-git-dir"] => {
-                return Ok(GitOutput::failure(128, "fatal: not a real directory"));
+            // A directory nothing is in: no `sequencer`, no `commondir` (a stopped pick is
+            // `with_rev("CHERRY_PICK_HEAD")`).
+            ["rev-parse", "--absolute-git-dir"] => {
+                return Ok(GitOutput::success().with_stdout("/fake/repo/.git\n".to_owned()));
             }
             ["rev-parse", "--show-prefix"] => {
                 return Ok(match self.git_dir {
