@@ -351,10 +351,12 @@ pub(crate) fn read_env_file(file: &support::FileArg) -> Result<Vec<(String, Stri
         }
         check_name(&entry.name).map_err(at)?;
         if entry.value.is_empty() {
+            // raw on purpose: a name from the user's own --env-file
             return Err(at(format!("{} has an empty value", entry.name)));
         }
         match pairs.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&entry.name)) {
             Some(earlier) => {
+                // raw on purpose: a name from the user's own --env-file
                 support::warn(&format!(
                     "warning: --env-file {file} sets {} more than once; line {} wins",
                     entry.name, entry.line

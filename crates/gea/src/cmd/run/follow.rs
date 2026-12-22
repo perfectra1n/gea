@@ -82,7 +82,7 @@ pub(crate) async fn follow_jobs(
 ) -> Result<Followed> {
     let prefixed = jobs.len() > 1;
     for job in jobs {
-        let prefix = if prefixed { format!("{}\t", job.name) } else { String::new() };
+        let prefix = if prefixed { format!("{}\t", defang_line(&job.name)) } else { String::new() };
         let mut lines = LineBuf::new(prefix, tail.stamps);
         if follow_one(tail, job, ticker, &mut lines, out, note).await? == Followed::TimedOut {
             return Ok(Followed::TimedOut);

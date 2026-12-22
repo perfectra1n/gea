@@ -527,6 +527,7 @@ fn store_token(
         let mut out = Emit::plain(globals);
         out.line(&format!("Logged in to {key} as {}", defang_line(&me.login)))?;
         if let Some(minted) = created {
+            // raw on purpose: the token's name is one gea chose or the user typed
             out.line(&format!("Created token {} (scopes {shown})", minted.name))?;
         }
         out.line(&format!("Token stored in {}", common::stored_in(&source)))

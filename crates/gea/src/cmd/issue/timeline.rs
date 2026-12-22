@@ -272,7 +272,7 @@ fn milestone(event: &TimelineComment) -> String {
 fn assignee(event: &TimelineComment) -> String {
     match (&event.assignee, &event.assignee_team) {
         (Some(user), _) => user.login.clone(),
-        (None, Some(team)) => format!("team {}", team.name),
+        (None, Some(team)) => format!("team {}", defang_line(&team.name)),
         (None, None) => "someone".to_owned(),
     }
 }

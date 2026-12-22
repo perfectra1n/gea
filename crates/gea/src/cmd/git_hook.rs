@@ -51,6 +51,7 @@ use crate::args::YesArg;
 use crate::cmd::support::{self, Emit, FieldTable, Prepared, Shown};
 use crate::global::GlobalOpts;
 use crate::output::Table;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 /// The git hooks Gitea ships. Advisory — see the module comment.
@@ -191,8 +192,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 }
                 // The human rendering of a script is the script. See the module comment.
                 if hook.content.is_empty() {
-                    return emit
-                        .empty(&format!("{} is not active: its script is empty", hook.name));
+                    return emit.empty(&format!(
+                        "{} is not active: its script is empty",
+                        defang_line(&hook.name)
+                    ));
                 }
                 emit.text(&verbatim(&hook.content))
             }
@@ -213,7 +216,12 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
                 let body = EditGitHookOption { content: Some(content) };
                 let hook =
                     api.repo().edit_git_hook(&slug.owner, &slug.name, &a.hook, &body).await?;
-                emit.done(&format!("{} is now {} ({})", hook.name, active(&hook), summary(&hook)));
+                emit.done(&format!(
+                    "{} is now {} ({})",
+                    defang_line(&hook.name),
+                    active(&hook),
+                    summary(&hook)
+                ));
                 emit.one(&hook, |t| detail(t, &hook))
             }
 

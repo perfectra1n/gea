@@ -332,6 +332,7 @@ async fn view(
         if !input.default.is_empty() {
             described.push_str(&format!(" default {}", input.default));
         }
+        // raw on purpose: a detail label, defanged by `Table::row`
         rows.push((format!("input {}", input.name), described));
     }
     rows.push(("url".to_owned(), entry.html_url.clone()));
@@ -837,7 +838,7 @@ fn check_inputs(
 fn flag_for(input: &yaml::Input) -> String {
     format!(
         "-f {}=<value>{}",
-        input.name,
+        defang_line(&input.name),
         if input.options.is_empty() {
             String::new()
         } else {

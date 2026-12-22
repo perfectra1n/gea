@@ -467,6 +467,7 @@ async fn create(cx: &mut Cx, scope: &LabelScope, a: &CreateArgs) -> Result<()> {
     };
     if let Some(taken) = taken {
         if !a.update_existing {
+            // raw on purpose: the name goes into a printed command, which `Command` defangs
             return Err(support::usage(format!(
                 "{scope} already has a label called {:?}; pass --update-existing to update it, \
                  or `{}` to change it",

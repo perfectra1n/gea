@@ -861,6 +861,7 @@ mod tests {
         const FIELDS: &[&str] = &[
             "title",
             "login",
+            "name",
             "full_name",
             "body",
             "html_url",
@@ -876,8 +877,16 @@ mod tests {
             "location",
         ];
         const SINKS: &[&str] = &["format!(", "writeln!(", "write!(", "push_str("];
-        const SAFE: &[&str] =
-            &["defang", "sanitize", "fact(", "markdown(", "escape_unprintable", "prose_name"];
+        // `encode::seg` percent-encodes a path segment, so a value in it is not shown raw.
+        const SAFE: &[&str] = &[
+            "defang",
+            "sanitize",
+            "fact(",
+            "markdown(",
+            "escape_unprintable",
+            "prose_name",
+            "encode::seg(",
+        ];
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
         let mut stack = vec![src.clone()];
@@ -915,9 +924,16 @@ mod tests {
                         }
                         let call = call_text(&code[at..], sink.len());
                         let shown = shown_raw(call, sink.len());
-                        let names_field =
-                            shown.iter().any(|arg| FIELDS.iter().any(|f| names(arg, f)));
-                        if !names_field || SAFE.iter().any(|s| call.contains(s)) {
+                        // Judged argument by argument: one defanged value beside a raw one
+                        // does not make the raw one safe.
+                        let names_field = shown.iter().any(|arg| {
+                            FIELDS.iter().any(|f| names(arg, f))
+                                && !SAFE.iter().any(|s| arg.contains(s))
+                        });
+                        // A whole call defanged where it is used: `defang_line(&format!(..))`.
+                        let wrapped = code[..at].trim_end().ends_with("defang_line(&")
+                            || code[..at].trim_end().ends_with("defang_block(&");
+                        if !names_field || wrapped {
                             continue;
                         }
                         let line = code[..at].matches('\n').count();

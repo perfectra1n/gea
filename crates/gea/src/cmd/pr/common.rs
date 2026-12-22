@@ -471,6 +471,7 @@ pub fn team_path(team: &gitea_model::Team, owner: Option<&str>) -> String {
         .and_then(|o| [o.name.as_str(), o.username.as_str()].into_iter().find(|n| !n.is_empty()))
         .or(owner.filter(|o| !o.is_empty()))
         .unwrap_or_default();
+    // raw on purpose: the caller defangs the team path
     if org.is_empty() { team.name.clone() } else { format!("{org}/{}", team.name) }
 }
 

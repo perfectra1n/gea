@@ -11,6 +11,7 @@ use crate::args::{RefName, RevArg, YesArg};
 use crate::cmd::support::targets::Plan;
 use crate::cmd::support::{self, Emit, resolve, usage};
 use crate::global::GlobalOpts;
+use crate::output::table::defang_line;
 use crate::runtime::Runtime;
 
 #[derive(Debug, ClapArgs)]
@@ -99,7 +100,7 @@ pub async fn create(
             }
         })?;
     let from = a.source.as_ref().map_or_else(|| "the default branch".to_owned(), |s| s.to_string());
-    emit.done(&format!("Created branch {} of {slug} from {from}", branch.name));
+    emit.done(&format!("Created branch {} of {slug} from {from}", defang_line(&branch.name)));
     emit.detail(support::to_value(&branch)?, branch_rows(&branch))
 }
 
@@ -184,7 +185,7 @@ pub async fn delete(
         |b: &Branch| b.name.clone(),
     )
     .await?;
-    plan.confirm(a.yes, |b| format!("delete branch {} of {slug}", b.name))?;
+    plan.confirm(a.yes, |b| format!("delete branch {} of {slug}", defang_line(&b.name)))?;
     plan.run(async |b| {
         api.repo().delete_branch(&slug.owner, &slug.name, &b.name).await.map_err(|e| {
             match super::protection_hint(ctx, &b) {
@@ -192,7 +193,7 @@ pub async fn delete(
                 Some(_) | None => e,
             }
         })?;
-        emit.done(&format!("Deleted branch {} of {slug}", b.name));
+        emit.done(&format!("Deleted branch {} of {slug}", defang_line(&b.name)));
         Ok(())
     })
     .await

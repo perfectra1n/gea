@@ -528,7 +528,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
     if !uploaded.is_empty() {
         text.push_str(&format!(
             "Uploaded {}\n",
-            uploaded.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ")
+            defang_line(&uploaded.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", "))
         ));
     }
     cx.emit.text(&text)
@@ -594,7 +594,11 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
 /// `release view`'s human form: the headline, the notes, the assets and the URL.
 fn view_text(term: &Term, release: &Release) -> String {
     let mut text = String::new();
-    text.push_str(&format!("{} — {}\n", defang_line(&release.tag_name), release.name));
+    text.push_str(&format!(
+        "{} — {}\n",
+        defang_line(&release.tag_name),
+        defang_line(&release.name)
+    ));
     let mut facts = Vec::from([kind(release).to_owned()]);
     if let Some(author) = &release.author {
         facts.push(format!("published by {}", defang_line(&author.login)));
@@ -1010,6 +1014,7 @@ fn asset_named<'a>(release: &'a Release, repo: &RepoSlug, name: &str) -> Result<
 
 /// The API route `release`'s assets live at, for the commands that reach one by id.
 fn assets_route(repo: &RepoSlug, release: &Release) -> String {
+    // raw on purpose: an API route built from the repository as the user named it
     format!("repos/{}/{}/releases/{}/assets", repo.owner, repo.name, release.id)
 }
 
@@ -1045,7 +1050,11 @@ async fn upload(cx: &mut Cx, a: &UploadArgs) -> Result<()> {
         uploaded
             .iter()
             .map(|asset| {
-                format!("Uploaded {} ({})\n", asset.name, support::size::human(asset.size))
+                format!(
+                    "Uploaded {} ({})\n",
+                    defang_line(&asset.name),
+                    support::size::human(asset.size)
+                )
             })
             .collect()
     })
@@ -1204,7 +1213,7 @@ fn stopped(
     if let ErrorKind::PartlyDone { what, done: inner, failed, retry } = e.kind() {
         let mut done: Vec<String> =
             run.created.then(|| format!("create release {tag}")).into_iter().collect();
-        done.extend(uploaded.iter().map(|a| format!("upload {}", a.name)));
+        done.extend(uploaded.iter().map(|a| format!("upload {}", defang_line(&a.name))));
         done.extend(inner.iter().cloned());
         let mut retry = retry.clone();
         retry.extend(upload_rest(rest.get(1..).unwrap_or_default())?);
@@ -1302,14 +1311,16 @@ async fn replace(
             .delete_release_attachment(cx.owner()?, cx.name()?, release.id.get(), old.id.get())
             .await;
         match deleted {
-            Ok(()) => done.push(format!("delete the old {} (asset {})", old.name, old.id)),
+            Ok(()) => {
+                done.push(format!("delete the old {} (asset {})", defang_line(&old.name), old.id))
+            }
             Err(e) if gitea_core::dry_run::withheld(&e) => {}
             Err(e) => {
                 return Err(Error::new(ErrorKind::PartlyDone {
                     what: format!("{} was uploaded as {temp}", path.display()),
                     done,
                     failed: vec![(
-                        format!("delete the old {} (asset {})", old.name, old.id),
+                        format!("delete the old {} (asset {})", defang_line(&old.name), old.id),
                         StepFailure::from(&e),
                     )],
                     // Every old asset not yet deleted, by id: twins share a name, and a name
@@ -1510,6 +1521,29 @@ mod tests {
         ($name:literal) => {
             $name.parse().expect("a valid HTTP method")
         };
+    }
+
+    /// **Security.** Bug this prevents: a release's name, tag, author, notes, asset names or
+    /// URL reaching the terminal as the server sent them, so a release could hide text or fake
+    /// a link. Every one is defanged; the notes keep their lines.
+    #[test]
+    fn release_view_defangs_what_the_server_sent() {
+        let h = crate::cmd::support::testing::HOSTILE;
+        let release: Release = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "tag_name": format!("v1{h}"),
+            "name": format!("name{h}"),
+            "body": format!("first line\nsecond{h}"),
+            "author": {"login": format!("eve{h}")},
+            "html_url": format!("https://git.example.org/o/r/releases/v1{h}"),
+            "assets": [{"id": 2, "name": format!("a.tgz{h}"), "size": 3}],
+        }))
+        .expect("a release");
+        for term in [crate::cmd::support::testing::plain_tty(), Term::piped()] {
+            let out = view_text(&term, &release);
+            crate::cmd::support::testing::assert_inert(&out);
+            assert!(out.contains("first line\n"), "{out}");
+        }
     }
 
     fn cx(fake: Arc<FakeTransport>, buf: &Buffer, globals: &GlobalOpts, term: Term) -> Cx {

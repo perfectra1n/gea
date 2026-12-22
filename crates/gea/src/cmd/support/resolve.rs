@@ -27,6 +27,7 @@ use gitea_model::{Label, Milestone, PullRequest, StateType, Team};
 use super::set_edit::SetEdit;
 use super::{not_found, usage};
 use crate::args::StateFilter;
+use crate::output::table::defang_line;
 
 /// How a typed name is matched against what exists. Each caller states its rule; nothing is
 /// guessed.
@@ -606,7 +607,7 @@ pub async fn team(api: &Api, org: &str, name: &str) -> Result<Team> {
              case — gea will not guess which you meant",
                 hits.len(),
                 hits.iter()
-                    .map(|t| format!("{} (id {})", t.name, t.id))
+                    .map(|t| format!("{} (id {})", defang_line(&t.name), t.id))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),

@@ -190,7 +190,7 @@ fn clone_the_fork(rt: &Runtime, args: &Args, fork: &Repository, source: &Reposit
         &format!(
             "cloned {} into ./{}; {} is {upstream} and is the base repository",
             defang_line(&fork.full_name),
-            fork.name,
+            defang_line(&fork.name),
             defang_line(&source.full_name)
         ),
     );
@@ -260,6 +260,7 @@ fn source_url(rt: &Runtime, source: &RepoSlug, protocol: GitProtocol) -> Result<
     }
     Ok(crate::cmd::support::WebUrl::root(rt)
         .segment(&source.owner)?
+        // raw on purpose: a URL path segment, which `segment` encodes
         .segment(&format!("{}.git", source.name))?
         .into())
 }

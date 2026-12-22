@@ -54,6 +54,7 @@ use crate::args::Refusal;
 use crate::cmd::run::int;
 use crate::cmd::support;
 use crate::cmd::support::resolve::{Matching, Miss, pick};
+use crate::output::table::defang_line;
 
 /// The accepted forms, as one clause. Shared by the parse error and the not-found hint, so the
 /// two cannot come to describe different syntaxes.
@@ -348,7 +349,7 @@ pub(crate) fn resolve_job<'a>(
     jobs: &'a [ActionWorkflowJob],
     r: &JobRef,
 ) -> Result<&'a ActionWorkflowJob> {
-    pick_job(jobs, 1, |j| j, |j| format!("{} (id {})", j.name, j.id), r)
+    pick_job(jobs, 1, |j| j, |j| format!("{} (id {})", defang_line(&j.name), j.id), r)
 }
 
 /// [`resolve_job`] over any list that carries jobs — one run's, or several runs' at once.

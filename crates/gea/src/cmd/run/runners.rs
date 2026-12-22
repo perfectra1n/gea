@@ -158,7 +158,11 @@ pub(crate) async fn diagnose_waiting(
 pub(super) fn explain_job(job: &ActionWorkflowJob, runners: &[ActionRunner]) -> String {
     let wanted = &job.labels;
     if wanted.is_empty() {
-        return format!("job {} is {} and declares no runs-on labels", job.name, job.status);
+        return format!(
+            "job {} is {} and declares no runs-on labels",
+            defang_line(&job.name),
+            job.status
+        );
     }
     let matching: Vec<&ActionRunner> = runners
         .iter()
@@ -169,7 +173,7 @@ pub(super) fn explain_job(job: &ActionWorkflowJob, runners: &[ActionRunner]) -> 
     if matching.is_empty() {
         let offered: Vec<String> = runners
             .iter()
-            .map(|r| format!("{} [{}]", r.name, runner_labels(r).join(",")))
+            .map(|r| format!("{} [{}]", defang_line(&r.name), runner_labels(r).join(",")))
             .collect();
         let have = if offered.is_empty() {
             "no runner is visible to this repository".to_owned()
@@ -178,22 +182,22 @@ pub(super) fn explain_job(job: &ActionWorkflowJob, runners: &[ActionRunner]) -> 
         };
         return format!(
             "job {} requires runs-on {}, but no runner matches all labels. The job will wait indefinitely. {have}",
-            job.name,
+            defang_line(&job.name),
             labels(wanted),
         );
     }
     if matching.iter().all(|r| RunnerStatus::from(r.status.as_str()) == RunnerStatus::Offline) {
         return format!(
             "job {} wants runs-on {}, and the only runner(s) with those labels are offline: {}",
-            job.name,
+            defang_line(&job.name),
             labels(wanted),
-            matching.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+            defang_line(&matching.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "))
         );
     }
     format!(
         "job {} wants runs-on {} and {} could take it; it is queued behind other work",
-        job.name,
+        defang_line(&job.name),
         labels(wanted),
-        matching.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+        defang_line(&matching.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "))
     )
 }

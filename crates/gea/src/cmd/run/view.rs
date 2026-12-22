@@ -61,7 +61,7 @@ pub(super) async fn view(
     let mut rows = run_rows(emit.term(), &run);
     for job in &jobs {
         let (key, value) = fact(
-            &format!("job {}", job.name),
+            &format!("job {}", defang_line(&job.name)),
             format!(
                 "{} (id {}, runs-on {})",
                 outcome(&job.status, &job.conclusion),

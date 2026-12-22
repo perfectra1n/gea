@@ -201,6 +201,7 @@ pub(crate) async fn resolve_target(
 /// any place in a command meant to be pasted.
 fn pr_page(web_base: &str, slug: &RepoSlug, index: i64) -> String {
     let base = redact::without_sensitive_params(web_base);
+    // raw on purpose: a URL built from the repository as the user named it
     format!("{}/{}/{}/pulls/{index}", base.trim_end_matches('/'), slug.owner, slug.name)
 }
 

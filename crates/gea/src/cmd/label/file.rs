@@ -96,6 +96,7 @@ impl LabelSpec {
         if flags(description).is_some() {
             return Err(format!("its description {description:?} would read back as flags"));
         }
+        // raw on purpose: a line of the label file this command writes, which keeps the name as it is
         let mut row = format!("{color} {}", self.name);
         let flags = self.flags();
         if !description.is_empty() || !flags.is_empty() {

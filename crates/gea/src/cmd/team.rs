@@ -352,7 +352,7 @@ async fn create(rt: &Runtime, emit: &mut Emit, api: &Api, args: &CreateArgs) -> 
     let team = api.org().create_team(&args.org, &body).await?;
     support::note(
         rt.term(),
-        &format!("created the team {} (id {}) in {}", team.name, team.id, args.org),
+        &format!("created the team {} (id {}) in {}", defang_line(&team.name), team.id, args.org),
     );
     detail(emit, &team)
 }

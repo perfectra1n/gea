@@ -185,6 +185,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         for (name, signs) in &with_logins {
             if *signs {
                 skipped += 1;
+                // raw on purpose: a host as hosts.toml saves it
                 support::warn(&format!(
                     "note: skipping {}: its active login signs requests with an SSH key, and git \
                      over HTTPS needs a token",
@@ -443,6 +444,7 @@ fn ca_note(entry: &HostEntry) -> Option<String> {
 /// What to say about a host whose certificate checks are off: git is not told to skip them.
 fn insecure_note(entry: &HostEntry) -> Option<String> {
     (!entry.settings.insecure.is_verify()).then(|| {
+        // raw on purpose: the name goes into a printed command, which `command` defangs
         format!(
             "note: {host} skips certificate checks in gea (insecure), but git's configuration is \
              not changed to: that would reach every program using it. Trust the CA instead: {}, \
@@ -526,6 +528,7 @@ fn left_note(key: &str, entry: &HostEntry, scope: &ConfigScope) -> String {
     let at = scope_dir(scope)
         .map(|dir| format!("-C {} ", shell_word(&dir.display().to_string())))
         .unwrap_or_default();
+    // raw on purpose: a key of the user's git configuration
     format!(
         "note: git still has {key}, which gea no longer sets for {}; if gea wrote it, remove it: \
          git {at}config {} --unset-all {}",

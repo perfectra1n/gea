@@ -22,6 +22,7 @@ use crate::cmd::support::render::{self, YesNo};
 use crate::cmd::support::{self, Emit, FieldTable, Shown};
 use crate::global::GlobalOpts;
 use crate::output::table::Cell;
+use crate::output::table::defang_line;
 use crate::output::{FieldKind, FieldSpec, Term};
 use crate::runtime::Runtime;
 
@@ -252,8 +253,8 @@ pub(crate) async fn run_label_set(
                 .get_label_template_info(&a.name)
                 .await
                 .map_err(|e| Kind::LabelSet.missing(rt, e, &a.name))?;
-            let shown =
-                Shown::counted("labels").when_empty(format!("label set {} is empty", a.name));
+            let shown = Shown::counted("labels")
+                .when_empty(format!("label set {} is empty", defang_line(&a.name)));
             let term = *emit.term();
             emit.list(&labels, shown, |t| label_rows(t, &term, &labels))
         }

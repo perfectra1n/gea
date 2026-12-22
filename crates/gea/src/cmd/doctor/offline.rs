@@ -285,6 +285,7 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
                 .unwrap_or_else(|| gitea_core::http::redact::typed(&found.value));
             let fix = render::command_with("auth login", &[], Some(&host), None);
             problems.push((
+                // raw on purpose: the name of an environment variable
                 format!(
                     "${} names a host hosts.toml does not save, and no token is set",
                     found.name
@@ -297,6 +298,7 @@ pub fn environment(env: &dyn Env, hosts: Option<&Hosts>) -> Check {
         && value.value.parse::<crate::exit::ErrorFormat>().is_err()
     {
         problems.push((
+            // raw on purpose: the name of an environment variable
             format!("${} is neither text nor json", value.name),
             Some(Fix::unset(&value.name)),
         ));

@@ -336,7 +336,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if let Some(team) = team {
         let granted = api.repo().add_team(owner, name, &team.name).await;
         steps.record(
-            format!("give team {} access", team.name),
+            format!("give team {} access", defang_line(&team.name)),
             retry.gea(
                 Command::new("raw repo add-team").operand(owner).operand(name).operand(&team.name),
             ),
@@ -723,6 +723,7 @@ fn after(
     if args.clone {
         let cloned = rt.git().clone_repo(&CloneSpec::new(&url).into_dir(&repo.name)).map(drop);
         steps.record(
+            // raw on purpose: the repository the user just created, by the name the user gave it
             format!("clone it into {}", repo.name),
             retry.gea(args.protocol.carried(Command::new("repo clone").operand(&repo.full_name))),
             cloned,

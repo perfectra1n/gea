@@ -423,7 +423,10 @@ async fn member_add(rt: &Runtime, api: &Api, args: &MemberAddArgs) -> Result<()>
     let team = support::resolve::team(api, &args.org, team_name).await?;
     let user = args.user.resolve(api).await?;
     api.org().add_team_member(team.id.get(), &user).await?;
-    support::note(rt.term(), &format!("added {user} to the team {} in {}", team.name, args.org));
+    support::note(
+        rt.term(),
+        &format!("added {user} to the team {} in {}", defang_line(&team.name), args.org),
+    );
     Ok(())
 }
 

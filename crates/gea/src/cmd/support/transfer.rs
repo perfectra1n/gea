@@ -373,7 +373,10 @@ pub fn select<'a>(
         return Err(support::usage(format!(
             "{} has {}s called {:?} and {:?}, which would be saved to one file; rename one of \
              them first",
-            holder.name, holder.noun.one, twin.name, a.name
+            defang_line(holder.name),
+            holder.noun.one,
+            twin.name,
+            a.name
         )));
     }
     Ok(picked)
@@ -442,7 +445,7 @@ fn pick<'a>(
     Err(support::usage(format!(
         "no {} of {} matches {}; it has: {}",
         holder.noun.one,
-        holder.name,
+        defang_line(holder.name),
         patterns.join(", "),
         listing(items)
     )))
@@ -467,7 +470,7 @@ fn ambiguous(holder: &Holder<'_>, name: &str, hits: Vec<&Attachment>) -> gitea_c
     support::usage(format!(
         "{} has {}s called {}, which all match {name:?} ignoring case; name one exactly as it is \
          called",
-        holder.name,
+        defang_line(holder.name),
         holder.noun.one,
         called.join(" and ")
     ))
