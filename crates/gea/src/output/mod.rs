@@ -503,10 +503,35 @@ pub mod capture {
 /// A destination file, created or truncated — every time, whatever was opened before. The
 /// opening is noted for the session, which remembers it only if it is `--output`'s file (see
 /// [`crate::session::note_opened`]).
+///
+/// A character device (`/dev/ttyS0`) is opened without waiting, so a serial line with no
+/// carrier cannot hold the open for ever, then its descriptor waits again for the writes.
 fn create_file(path: &Path) -> io::Result<std::fs::File> {
-    let file = opening().write(true).create(true).truncate(true).open(path)?;
+    let mut options = opening();
+    options.write(true).create(true).truncate(true);
+    let waits = !opens_without_waiting(path);
+    let file =
+        if waits { options.open(path)? } else { without_waiting(&mut options).open(path)? };
+    if !waits {
+        blocking(&file)?;
+    }
     crate::session::note_opened(path);
     Ok(file)
+}
+
+/// Whether `path` is opened without waiting: a character device, whose open can wait on
+/// carrier. Anything else (a regular file, a path not there yet) is opened as ever.
+fn opens_without_waiting(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Where a [`Secrecy::Secret`] goes. Opened before anything is asked of the server, and
@@ -1422,6 +1447,25 @@ mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let e = open_dest_as(&Dest::File(socket), Secrecy::Secret).map(drop).unwrap_err();
         assert!(!e.to_string().contains("FIFO"), "{e}");
+    }
+
+    /// Bug this prevents: `--output /dev/ttyS0` (a serial line with no carrier) hanging the
+    /// command in the open that writes to it, which waits for carrier unless told not to. A
+    /// character device is opened without waiting, then its descriptor waits again for the
+    /// writes; a regular file is opened as ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_destination_is_opened_without_waiting() {
+        assert!(opens_without_waiting(Path::new("/dev/null")));
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("out");
+        assert!(!opens_without_waiting(&plain));
+        std::fs::write(&plain, "x").unwrap();
+        assert!(!opens_without_waiting(&plain));
+        // And the descriptor of the device blocks again once it is open.
+        let file = create_file(Path::new("/dev/null")).unwrap();
+        let flags = rustix::fs::fcntl_getfl(&file).unwrap();
+        assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK));
     }
 
     /// Bug this prevents: a file gea created left behind, empty, when making its descriptor
