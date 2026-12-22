@@ -178,11 +178,15 @@ async fn execute(
     let triad = crate::cmd::support::machine::Triad::untabled(globals)?;
 
     let m: Method = method.parse().map_err(|_| usage(format!("{method} is not an HTTP method")))?;
+    let client = rt.web_client()?;
     let mut reached = Reached::No;
-    let sent = request(rt, m, &path, body, &mut reached).await;
+    let sent = request(rt, m.clone(), &path, body, &mut reached).await;
     let resp = after_request(rt.term(), globals, sent, reached)?;
     outcome(rt.term(), globals, args, &triad, &resp)?;
-    classify(&resp, &path)
+    if let Some(note) = classify(&resp, &path, &m, |l| client.holds(l))? {
+        crate::cmd::support::warn(&note);
+    }
+    Ok(())
 }
 
 /// [`write_outcome`], with `--output`'s file emptied when writing it fails (a `--jq` or
@@ -491,22 +495,39 @@ fn write_response(
 /// Without this `gea web` exits 0 on a 404 or a 403, so a script cannot tell a refused write
 /// from a successful one — and neither could this command's own integration tests, which is how
 /// it was found.
-fn classify(resp: &WebResponse, path: &str) -> Result<()> {
+fn classify(
+    resp: &WebResponse,
+    path: &str,
+    method: &Method,
+    on_instance: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
     if resp.status.is_success() {
-        return Ok(());
+        return Ok(None);
     }
-    // gea follows no redirect on a web route, and one is not success: Gitea redirects a form it
-    // refused back to the form, a renamed repository to its new name, and an account that must
-    // change its password to that page, as readily as it confirms a write. Said with where it
-    // pointed, so the user can look.
+    // gea follows no redirect on a web route. After a write, a `302` or `303` back onto the
+    // instance is how Gitea answers a form it took ("done, see there"): success, with where it
+    // pointed said and not followed, since following it would send the session there. Any other
+    // redirect is no success: Gitea redirects a renamed repository to its new name, and an
+    // account that must change its password to that page.
     if resp.status.is_redirection() {
-        let to = resp.location().map(gitea_core::http::redact::url).unwrap_or_default();
-        return Err(usage(format!(
-            "{} {path}: the server redirected to {}, which gea web does not follow; on a web \
-             route that is as often a refusal as a success, so check it there, or with -i",
-            resp.status,
-            if to.is_empty() { "nowhere it named".into() } else { to },
-        )));
+        let location = resp.location().unwrap_or_default();
+        let shown = gitea_core::http::redact::url(location);
+        let write = !gitea_core::dry_run::is_read(method);
+        if write && matches!(resp.status.as_u16(), 302 | 303) && on_instance(location) {
+            return Ok(Some(format!(
+                "note: {} {path}: done; the server pointed to {shown}, which gea web does not \
+                 follow",
+                resp.status
+            )));
+        }
+        return Err(Error::new(ErrorKind::UnexpectedStatus {
+            status: resp.status.as_u16(),
+            body_excerpt: format!(
+                "{path} redirected to {}, which gea web does not follow; check it there, or \
+                 with -i",
+                if shown.is_empty() { "nowhere it named".into() } else { shown },
+            ),
+        }));
     }
     // Gitea answers a refused web write with a JSON `{"message": …}`; prefer its words.
     let said = serde_json::from_slice::<serde_json::Value>(&resp.body)
@@ -720,10 +741,11 @@ mod tests {
     }
 
     /// Bug this prevents: a redirect from a web route reported as success, exit 0, though Gitea
-    /// answers a refused form, a renamed repository and an account that must change its
-    /// password with one. Only a 2xx is success.
+    /// answers a renamed repository and an account that must change its password with one. A
+    /// write's `302`/`303` back onto the instance is Gitea's "done", and is success, said; any
+    /// other redirect fails, and not as a usage error.
     #[test]
-    fn a_redirect_is_not_success() {
+    fn only_a_writes_redirect_onto_the_instance_is_success() {
         let answer = |status: u16, location: Option<&str>| {
             let mut resp = WebResponse {
                 status: status.to_string().parse().unwrap(),
@@ -735,14 +757,27 @@ mod tests {
             }
             resp
         };
-        assert!(classify(&answer(200, None), "o/r/projects").is_ok());
-        assert!(classify(&answer(204, None), "o/r/projects").is_ok());
+        let client = WebClient::new("https://h.example/gitea", "gea/test").unwrap();
+        let (get, post) = (Method::GET, Method::POST);
+        let ok = |s, l, m: &Method| classify(&answer(s, l), "o/r/projects", m, |l| client.holds(l));
+        assert_eq!(ok(200, None, &get).unwrap(), None);
         for (status, location) in
-            [(303, Some("/o/r/projects/new")), (307, Some("/x?token=s3cret")), (302, None)]
+            [(303, "/gitea/o/r/projects/3"), (302, "https://h.example/gitea/o/r")]
         {
-            let e = classify(&answer(status, location), "o/r/projects").unwrap_err().to_string();
-            assert!(e.contains("redirected"), "{status}: {e}");
-            assert!(!e.contains("s3cret"), "{e}");
+            let note = ok(status, Some(location), &post).unwrap().expect("said");
+            assert!(note.contains(location), "{note}");
+        }
+        for (status, location, method) in [
+            (303, Some("/gitea/o/r/projects"), &get),
+            (307, Some("/gitea/o/r/projects"), &post),
+            (303, Some("/other-app/x"), &post),
+            (303, Some("https://evil.example/x?token=s3cret"), &post),
+            (302, None, &post),
+            (301, Some("/gitea/new/r/projects"), &get),
+        ] {
+            let e = ok(status, location, method).unwrap_err();
+            assert_eq!(e.exit_code(), 1, "{status} {location:?}: {e}");
+            assert!(!e.to_string().contains("s3cret"), "{e}");
         }
     }
 

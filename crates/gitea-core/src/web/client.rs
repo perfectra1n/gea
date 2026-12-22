@@ -240,6 +240,18 @@ impl WebClient {
         &self.web_base
     }
 
+    /// Whether `location`, a redirect's target as the server wrote it (absolute, or relative to
+    /// the web root), is on this instance as its session goes: under the web root and not under
+    /// an instance known below it ([`Instance`](crate::http::Instance)).
+    pub fn holds(&self, location: &str) -> bool {
+        let Ok(base) = url::Url::parse(&format!("{}/", self.web_base)) else { return false };
+        let Ok(to) = base.join(location) else { return false };
+        !location.is_empty()
+            && crate::http::Instance::new(base)
+                .with_below(self.below.iter().map(String::as_str))
+                .contains(&to)
+    }
+
     /// Resolve an instance-relative path against the web root.
     ///
     /// Refuses anything that would leave the instance, by [`confine`](crate::http::confine()):
