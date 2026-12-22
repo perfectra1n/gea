@@ -1432,7 +1432,8 @@ impl Hosts {
                 // value replaces only the header of its own name.
                 let named = value.split_once(':').map_or(value, |(n, _)| n).trim();
                 let held = self.release_held_header(key, named);
-                let removal = value.trim_end().ends_with(':');
+                // `NAME:` with nothing after the first `:`; `x: a:` is a value.
+                let removal = value.split_once(':').is_some_and(|(_, rest)| rest.trim().is_empty());
                 if settings.headers.remove_stored(value).is_none() && !(held && removal) {
                     settings.headers.set(value.parse::<HeaderSpec>()?);
                 }
@@ -3617,6 +3618,16 @@ kind = "pat"
         let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
         assert!(!saved.contains("authorization"), "{saved}");
         assert!(saved.contains("x-bad = \"3\""), "{saved}");
+        // A value that ends in `:` is a value, not the removal `NAME:` is.
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\nx-bad = 2\n",
+        );
+        let mut h = load_text(&dir, &text);
+        h.instance_set(&key, InstanceKey::Headers, "x-bad: a:", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(saved.contains("x-bad = \"a:\""), "{saved}");
     }
 
     /// Bug this prevents: one hand-edited setting (`insecure = "yes"`, a number for a path)
