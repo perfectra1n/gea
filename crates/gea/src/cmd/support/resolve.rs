@@ -609,7 +609,9 @@ pub fn filter_names(flag: &str, list: &[String]) -> Result<Vec<String>> {
 /// Gitea looks the names up among the repository's own labels and drops any it does not find
 /// (`ListIssues`, routers/api/v1/repo/issue.go), so a typo, or an organization's label, would
 /// list every issue as if it carried the label. So each is looked up first, ignoring case, and
-/// one the repository does not have is refused.
+/// one the repository does not have is refused. A name several labels share is refused too:
+/// Gitea takes every label of it and lists the issues that carry all of them
+/// (`applyLabelsCondition`, models/issues/issue_search.go), and the route takes names only.
 pub async fn listed_label_names(
     api: &Api,
     slug: &RepoSlug,
@@ -622,17 +624,27 @@ pub async fn listed_label_names(
     let repo = labels(api, &scope).await?;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        // Two labels may share a name, and Gitea filters by every one of it: sent as spelled.
-        if let Some(spelled) = one_spelling(repo.iter().map(label_name), name) {
+        let spelled = one_spelling(repo.iter().map(label_name), name).or_else(|| {
+            pick(&repo, name, label_name, Matching::IgnoreCase).ok().map(|l| l.name.clone())
+        });
+        if let Some(spelled) = spelled {
+            let shared: Vec<String> =
+                repo.iter().filter(|l| l.name == spelled).map(|l| l.id.to_string()).collect();
+            if let [_, _, ..] = shared.as_slice() {
+                // raw on purpose: the name the user typed, quoted
+                return Err(usage(format!(
+                    "{spelled:?} is the name of {} labels of {slug} (ids {}), and Gitea lists \
+                     only the issues that carry every label of a name, which it takes by name \
+                     alone: rename all but one of them to filter by it",
+                    shared.len(),
+                    shared.join(", ")
+                )));
+            }
             out.push(spelled);
             continue;
         }
-        let miss = match pick(&repo, name, label_name, Matching::IgnoreCase) {
-            Ok(label) => {
-                out.push(label.name.clone());
-                continue;
-            }
-            Err(miss) => miss,
+        let Err(miss) = pick(&repo, name, label_name, Matching::IgnoreCase) else {
+            continue;
         };
         if matches!(miss, Miss::None { .. }) {
             let org = match labels(api, &LabelScope::Org(slug.owner.clone())).await {

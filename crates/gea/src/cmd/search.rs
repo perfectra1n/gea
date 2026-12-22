@@ -1295,6 +1295,13 @@ mod tests {
                 if instance { &["a", "b", "rare", "org-only"] } else { REPO_LABELS };
             let labels: Vec<String> =
                 names_in(c, "labels").into_iter().filter(|l| known.contains(&l.as_str())).collect();
+            // In a repository Gitea takes every label of a name (`GetLabelIDsInRepoByNames`) and
+            // lists the issues that carry all of them (`applyLabelsCondition`). An issue here
+            // carries the first label of each name it holds.
+            let label_id = |name: &str| REPO_LABELS.iter().position(|l| *l == name);
+            let required: Vec<usize> = (0..REPO_LABELS.len())
+                .filter(|i| labels.iter().any(|l| REPO_LABELS[*i] == l.as_str()))
+                .collect();
             let milestones: Vec<String> = names_in(c, "milestones")
                 .into_iter()
                 .filter(|m| ["v1", "V2", "7", "8"].contains(&m.as_str()))
@@ -1305,7 +1312,9 @@ mod tests {
                     labels.is_empty()
                         || match instance {
                             true => labels.iter().any(|l| held.contains(&l.as_str())),
-                            false => labels.iter().all(|l| held.contains(&l.as_str())),
+                            false => required
+                                .iter()
+                                .all(|i| held.iter().any(|h| label_id(h) == Some(*i))),
                         }
                 })
                 .filter(|(_, _, m)| {
@@ -1395,6 +1404,19 @@ mod tests {
                     .any(|l| l.contains(&format!("using {noun} \"{sent}\" for \"{typed}\""))),
                 "{said:?}"
             );
+        }
+        // Bug this prevents: a name two labels of a repository share sent, which Gitea reads as
+        // both, listing only the issues that carry both: none here.
+        for argv in [
+            &["issue", "list", "-R", "o/r", "-l", "b"][..],
+            &["issue", "list", "-R", "o/r", "-l", "B"],
+            &["search", "issues", "-R", "o/r", "-l", "a,b"],
+        ] {
+            let (result, _) = listed(argv);
+            let e = result.expect_err(&argv.join(" "));
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            let said = e.to_string();
+            assert!(said.contains("2") && said.contains("4") && said.contains("\"b\""), "{said}");
         }
         // An organization's label: Gitea filters a repository's issues by its own alone.
         let (result, _) = listed(&["issue", "list", "-R", "o/r", "-l", "org-only"]);
@@ -1533,14 +1555,13 @@ mod tests {
             (&["search", "issues", "-l", " b , a"], &[4, 5, 6]),
             (&["search", "issues", "-l", "rare"], &[]),
             (&["search", "issues", "-m", "v1"], &[4]),
-            (&["search", "issues", "-R", "o/r", "-l", "A", "-l", "b"], &[6]),
+            (&["search", "issues", "-R", "o/r", "-l", "A"], &[4, 6]),
             (&["search", "issues", "-R", "o/r", "-m", "V1"], &[4]),
-            (&["issue", "list", "-R", "o/r", "-l", "B"], &[5, 6]),
+            (&["issue", "list", "-R", "o/r", "-l", "A"], &[4, 6]),
             (&["issue", "list", "-R", "o/r", "-m", "7"], &[4]),
             (&["issue", "list", "-R", "o/r", "-l", "rare"], &[]),
-            // Bug this prevents: a name two labels or milestones share refused as ambiguous,
-            // where Gitea filters by it.
-            (&["issue", "list", "-R", "o/r", "-l", "b"], &[5, 6]),
+            // Bug this prevents: a title two milestones share refused as ambiguous, where Gitea
+            // filters by it.
             (&["issue", "list", "-R", "o/r", "-m", "v1"], &[4]),
         ] {
             let (result, _) = listed(argv);
