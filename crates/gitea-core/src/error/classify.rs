@@ -1215,7 +1215,10 @@ fn name_path(
         return named;
     }
     let repo = segs.first() == Some(&"repos") && segs.len() >= 3;
-    let (kind, id) = resource_of(if repo { &segs[3..] } else { segs }, method == "GET");
+    // A read or a DELETE names the holder, as `spec_named` reads them; a body-carrying write
+    // does not.
+    let holder = !matches!(method, "POST" | "PUT" | "PATCH");
+    let (kind, id) = resource_of(if repo { &segs[3..] } else { segs }, holder);
     let org = match segs {
         ["orgs", org, _, ..] if kind != Resource::Org => Some((*org).to_owned()),
         _ => None,
@@ -1914,6 +1917,13 @@ mod tests {
             (Resource::Review, String::new())
         );
         assert_eq!(resource_of(&["pulls", "5", "reviews"], true).1, "5");
+        // A DELETE with no route matched names the holder too.
+        static NONE: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+        let words = Some(NONE.get_or_init(RouteTable::default));
+        assert_eq!(
+            name_path(words, &["repos", "o", "r", "pulls", "5", "reviews"], "DELETE").1,
+            "5"
+        );
     }
 
     /// Bug this prevents: what a test classifies depending on which test registered routes
