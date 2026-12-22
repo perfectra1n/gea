@@ -726,11 +726,11 @@ fn link_target<'a>(owner: &str, given: &'a str) -> Result<&'a str> {
         }
         None => given,
         Some((repo_owner, name)) if repo_owner.eq_ignore_ascii_case(owner) => name,
-        Some((repo_owner, _)) => {
+        Some(_) => {
             return Err(usage(format!(
-                "a package can only be linked to a repository of its own owner ({owner}), not \
-                 {}'s; pass the repository as NAME or {owner}/NAME",
-                gitea_core::types::masked_text(repo_owner)
+                "a package can only be linked to a repository of its own owner ({owner}), and \
+                 {:?} is not one of its; pass the repository as NAME or {owner}/NAME",
+                gitea_core::types::masked(given)
             )));
         }
     };
@@ -1832,9 +1832,12 @@ mod tests {
     /// password and all.
     #[test]
     fn a_link_target_that_is_an_address_is_named_masked() {
-        for given in
-            ["ada:s3cret@forge.test/o/r", "https://ada:s3cret@forge.test/o/r", "a:s3cret@x.io/"]
-        {
+        for given in [
+            "ada:s3cret@forge.test/o/r",
+            "https://ada:s3cret@forge.test/o/r",
+            "a:s3cret@x.io/",
+            "ada:s3cret@gitea/o",
+        ] {
             let e = link_target("acme", given).unwrap_err().to_string();
             assert!(!e.contains("s3cret"), "{e}");
         }
