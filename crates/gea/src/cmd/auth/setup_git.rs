@@ -66,8 +66,10 @@ output.
 enum ConfigScope {
     /// `~/.gitconfig`.
     Global,
-    /// The `.git/config` of the checkout in this directory.
-    Local(PathBuf),
+    /// The `.git/config` of the checkout in `dir`. `chosen` when `--cwd` named it: git then runs
+    /// there (`-C`), finding the repository from the directory; otherwise it runs where gea
+    /// does, in the environment gea was given (which may name the repository: `GIT_DIR`).
+    Local { dir: PathBuf, chosen: bool },
 }
 
 impl ConfigScope {
@@ -75,7 +77,7 @@ impl ConfigScope {
     const fn flag(&self) -> &'static str {
         match self {
             Self::Global => "--global",
-            Self::Local(_) => "--local",
+            Self::Local { .. } => "--local",
         }
     }
 }
@@ -171,8 +173,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         )));
     }
     let mut setup = Setup::load()?;
-    let scope =
-        if args.local { ConfigScope::Local(local_checkout()?) } else { ConfigScope::Global };
+    let scope = if args.local { local_checkout()? } else { ConfigScope::Global };
     let mode = if args.keep_helpers { HelperMode::AfterOthers } else { HelperMode::Sole };
     let helper = helper_command()?;
 
@@ -401,17 +402,17 @@ fn active_login_signs(entry: &HostEntry) -> bool {
 
 /// The checkout `--local` writes to: `--cwd`, or the current directory, which must be in a git
 /// work tree.
-fn local_checkout() -> Result<PathBuf> {
+fn local_checkout() -> Result<ConfigScope> {
     let refuse = || {
         support::usage(
             "--local writes this repository's .git/config; run it inside a checkout or pass --cwd",
         )
     };
     crate::runtime::work_dir_git().git_dir()?.ok_or_else(refuse)?;
-    match crate::session::checkout_path(None) {
-        Some(dir) => Ok(dir.into_path_buf()),
-        None => Ok(std::env::current_dir()?),
-    }
+    Ok(match crate::session::checkout_path(None) {
+        Some(dir) => ConfigScope::Local { dir: dir.into_path_buf(), chosen: true },
+        None => ConfigScope::Local { dir: std::env::current_dir()?, chosen: false },
+    })
 }
 
 /// The addresses git must send a repository's path for when it asks about `entry`
@@ -832,10 +833,7 @@ fn left_note(key: &str, entry: &HostEntry, scope: &ConfigScope) -> String {
 /// Every value of `key` in `scope`'s git configuration; none when git cannot say.
 fn read_all(key: &str, scope: &ConfigScope) -> Vec<String> {
     let scope_flag = scope.flag();
-    let mut cmd = Command::new("git");
-    if let Some(dir) = scope_dir(scope) {
-        gitea_core::context::git::find_repository_from_dir(cmd.arg("-C").arg(dir));
-    }
+    let mut cmd = git_for(scope);
     match cmd.args(["config", scope_flag, "--get-all", key]).output() {
         Ok(out) if out.status.success() => {
             String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
@@ -844,12 +842,23 @@ fn read_all(key: &str, scope: &ConfigScope) -> Vec<String> {
     }
 }
 
-/// The directory git runs in: the checkout for `--local`, nowhere in particular otherwise.
+/// The checkout `--local` writes, named, for a printed command: nowhere in particular otherwise.
 fn scope_dir(scope: &ConfigScope) -> Option<&Path> {
     match scope {
         ConfigScope::Global => None,
-        ConfigScope::Local(dir) => Some(dir),
+        ConfigScope::Local { dir, .. } => Some(dir),
     }
+}
+
+/// `git`, to run for `scope`: in the checkout `--cwd` named (`-C`, the repository found from
+/// that directory, not from the environment); otherwise where gea runs, in the environment gea
+/// was given, which may name the repository on purpose (`GIT_DIR=~/.dotfiles gea …`).
+fn git_for(scope: &ConfigScope) -> Command {
+    let mut cmd = Command::new("git");
+    if let ConfigScope::Local { dir, chosen: true } = scope {
+        gitea_core::context::git::find_repository_from_dir(cmd.arg("-C").arg(dir));
+    }
+    cmd
 }
 
 /// The value git stores, e.g. `!/usr/local/bin/gea auth git-credential`.
@@ -882,10 +891,7 @@ fn helper_for(path: &str) -> String {
 #[cfg(not(test))]
 fn run_git(step: &Step, scope: &ConfigScope) -> Result<()> {
     let args = argv(step, scope);
-    let mut cmd = Command::new("git");
-    if let Some(dir) = scope_dir(scope) {
-        gitea_core::context::git::find_repository_from_dir(cmd.arg("-C").arg(dir));
-    }
+    let mut cmd = git_for(scope);
     let out = cmd.args(&args).output().map_err(|e| {
         support::usage(format!("could not run git ({e}); it has to be installed for this to work"))
     })?;
@@ -916,7 +922,9 @@ mod tests {
     #[test]
     fn writing_git_configuration_fails_the_test() {
         let step = Step::Set { key: "gea.test-only".to_owned(), value: "x".to_owned() };
-        for scope in [ConfigScope::Global, ConfigScope::Local(std::env::temp_dir())] {
+        for scope in
+            [ConfigScope::Global, ConfigScope::Local { dir: std::env::temp_dir(), chosen: true }]
+        {
             let wrote = std::panic::catch_unwind(|| run_git(&step, &scope));
             assert!(wrote.is_err(), "{scope:?}");
         }
@@ -1149,7 +1157,7 @@ mod tests {
         }
         // The steps as `run_git` would run them, in this test's own repository: `run_git` itself
         // refuses to run in a unit test.
-        let scope = ConfigScope::Local(dir.path().to_owned());
+        let scope = ConfigScope::Local { dir: dir.path().to_owned(), chosen: true };
         for step in plan_alone(&entry("https://git.example.org"), HelperMode::AfterOthers) {
             let args = argv(&step, &scope);
             let out = git(&args.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1173,9 +1181,30 @@ mod tests {
         }));
     }
 
+    /// Bug this prevents: `GIT_DIR=~/.dotfiles gea auth setup-git --local` (no `--cwd`) writing
+    /// nothing to that repository: git ran with `-C` the current directory and the repository
+    /// variables removed, so it looked for a repository there. Only a checkout `--cwd` named is
+    /// reached with `-C`, and only there are the variables dropped.
+    #[test]
+    fn local_scope_keeps_the_environment_unless_cwd_named_the_checkout() {
+        let parts = |cmd: &Command| {
+            let args: Vec<String> =
+                cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let removed = cmd.get_envs().filter(|(_, v)| v.is_none()).count();
+            (args, removed)
+        };
+        let here = ConfigScope::Local { dir: PathBuf::from("/work/proj"), chosen: false };
+        assert_eq!(parts(&git_for(&here)), (Vec::new(), 0));
+        let named = ConfigScope::Local { dir: PathBuf::from("/work/proj"), chosen: true };
+        let (args, removed) = parts(&git_for(&named));
+        assert_eq!(args, ["-C", "/work/proj"]);
+        assert!(removed > 0, "the repository variables are removed");
+        assert_eq!(parts(&git_for(&ConfigScope::Global)), (Vec::new(), 0));
+    }
+
     #[test]
     fn local_scope_runs_in_the_checkout_with_dash_c() {
-        let scope = ConfigScope::Local(PathBuf::from("/work/proj"));
+        let scope = ConfigScope::Local { dir: PathBuf::from("/work/proj"), chosen: true };
         let steps = plan_alone(&entry("https://git.example.org"), HelperMode::Sole);
         assert!(argvs(&steps, &scope).iter().all(|a| a.starts_with("config --local ")));
         assert_eq!(scope_dir(&scope), Some(Path::new("/work/proj")));
