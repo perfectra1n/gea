@@ -112,7 +112,8 @@ pub(crate) fn shape(log: &str, how: &LogShape, steps: &[StepWindow]) -> String {
 
 /// Log text as it may reach the screen: defanged on a terminal, since a log is whatever a step
 /// printed — any contributor's code — and a terminal executes the escape sequences written to it.
-/// A progress bar's redrawn line shows as its last state, as it did on the job's own terminal
+/// A line redrawn with carriage returns shows as the job's terminal showed it only when that hides
+/// nothing but blanks; otherwise every segment is shown, each `\r` as `^M`
 /// ([`overprint_content`]). Into a pipe it is passed on as sent, colour codes and all, for a
 /// tool that wants the bytes.
 pub(crate) fn for_terminal(term: &Term, text: &str) -> String {
@@ -191,10 +192,11 @@ mod tests {
         );
     }
 
-    /// Bug this prevents: a job's progress bar (`10%\r50%\r100%`) filling the terminal with
-    /// `^M`s. On a terminal a run of `\r`-separated segments shows as its last segment, which is
-    /// what the job's own terminal showed; the rest of the log is defanged as before, and a pipe
-    /// still gets every byte.
+    /// What a carriage return in a log does on a terminal. A line whose `\r`-separated segments
+    /// only redraw blanks or the same characters shows as the job's terminal showed it. One that
+    /// would cover any other text is shown whole, each `\r` as `^M`, so nothing a step printed
+    /// can be hidden behind a later segment; a progress bar whose numbers change is shown that
+    /// way too. A pipe still gets every byte.
     #[test]
     fn an_overprinted_line_shows_what_its_terminal_showed() {
         let tty = Term::tty(80);
