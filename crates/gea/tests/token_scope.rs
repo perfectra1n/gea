@@ -1117,3 +1117,34 @@ fn a_helper_set_outside_any_file_gets_advice_git_can_take() {
     assert!(said.contains("in the command git configuration"), "{said}");
     assert!(!said.contains("git config --command"), "{said}");
 }
+
+/// Bug this prevents: `ssh -G`, asked whether an SSH remote on an unknown host is an alias for
+/// the instance, hanging the command (a `Match exec` that waits, a prompt). It has a few
+/// seconds, no stdin and batch mode, and is then taken for no answer.
+#[cfg(unix)]
+#[test]
+fn a_slow_ssh_configuration_never_hangs_a_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let stub = tmp();
+    let ssh = stub.path().join("ssh");
+    std::fs::write(&ssh, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    let work = tmp();
+    let clone = checkout(work.path(), "git@alias-only.invalid:o/r.git");
+    let started = std::time::Instant::now();
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .env("PATH", &path)
+        .args(["pr", "view", "-R", "o/r", "--no-retry"])
+        .output()
+        .expect("runs");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("not a checkout of o/r"), "{said}");
+}

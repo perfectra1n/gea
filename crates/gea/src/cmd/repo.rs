@@ -304,17 +304,47 @@ pub(crate) fn is_checkout_of(
 }
 
 /// The host ssh connects to for `alias`: its `HostName` in the user's ssh configuration, as
-/// `ssh -G` prints it (which connects to nothing). `None` when ssh cannot say.
+/// `ssh -G` prints it. `None` when ssh cannot say.
+///
+/// Asked only as a last resort, for a remote on a host gea does not know whose `owner/name` is
+/// the repository's. `ssh -G` connects to nothing, but evaluates the configuration, a
+/// `Match exec` included, which runs a command: so it runs with no stdin, in batch mode (it
+/// asks nothing), and is given [`SSH_CONFIG_TIMEOUT`] before it is stopped and taken for no
+/// answer.
 #[cfg(not(test))]
 fn ssh_hostname(alias: &str) -> Option<String> {
-    let out = std::process::Command::new("ssh").args(["-G", "--", alias]).output().ok()?;
-    if !out.status.success() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-G", "--", alias])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + SSH_CONFIG_TIMEOUT;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_owned()))
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.lines().find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_owned()))
 }
+
+/// How long `ssh -G` may take to print its configuration (see [`ssh_hostname`]).
+#[cfg(not(test))]
+const SSH_CONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A unit test reads no ssh configuration: `work-forge` is an alias for `git.example.com`, and
 /// every other host is itself.
