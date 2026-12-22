@@ -633,7 +633,8 @@ async fn classic(
     // command reports exactly what it always reported.
     let resolve_assignees = resolve_users(api, &args.assignee);
     let resolve_labels = async {
-        support::resolve::labels_to_write(api, slug, &args.label, &[]).await.map(|(ids, _)| ids)
+        let written = support::resolve::labels_to_write(api, slug, (&args.label, &[]), false);
+        written.await.map(|(ids, ..)| ids)
     };
     let resolve_milestone = async {
         match &args.milestone {

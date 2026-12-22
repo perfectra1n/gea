@@ -149,6 +149,9 @@ struct Draft {
     /// server drops is not a failure of the create.
     #[serde(default)]
     template_labels: Vec<String>,
+    /// Whether the labels came from a draft `--recover` read, not from `-l`.
+    #[serde(skip)]
+    recovered: bool,
     #[serde(default)]
     assignees: Vec<UserArg>,
     #[serde(default)]
@@ -397,7 +400,8 @@ async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Dr
 /// given now taking precedence over the saved one.
 fn recovered(a: &CreateArgs, saved: Draft) -> Draft {
     Draft {
-        labels: if a.label.is_empty() { saved.labels } else { a.label.clone() },
+        labels: if a.label.is_empty() { saved.labels.clone() } else { a.label.clone() },
+        recovered: a.label.is_empty(),
         assignees: if a.assignee.is_empty() { saved.assignees } else { a.assignee.clone() },
         milestone: a.milestone.clone().or(saved.milestone),
         deadline: a.deadline.deadline.or(saved.deadline),
@@ -457,11 +461,14 @@ async fn create_option(
     // labels were looked up first, and `try_join!` returns the first error to *occur* — so
     // `-l nope -m nope` would report a different problem depending on which response the network
     // delivered first.
+    // A draft that keeps no template's labels apart (an older gea's) holds them among `-l`'s:
+    // taken leniently, the first of each exclusive scope kept.
+    let lenient = draft.recovered && draft.template_labels.is_empty();
     let resolve_labels = support::resolve::labels_to_write(
         &cx.api,
         cx.repo()?,
-        &draft.labels,
-        &draft.template_labels,
+        (&draft.labels, &draft.template_labels),
+        lenient,
     );
     let resolve_milestone = async {
         match &draft.milestone {
@@ -475,7 +482,10 @@ async fn create_option(
     };
     let resolve_assignees = resolve_users(&cx.api, &draft.assignees);
     let resolved = futures::join!(resolve_labels, resolve_milestone, resolve_assignees);
-    let (given, template) = resolved.0?;
+    let (given, template, notes) = resolved.0?;
+    for note in &notes {
+        support::note(&cx.term, note);
+    }
     let milestone = resolved.1?;
     let assignees = resolved.2?;
     let given: Vec<i64> = given.into_iter().map(LabelId::get).collect();
@@ -2844,6 +2854,49 @@ mod tests {
             writes(&fake),
             [format!("POST {ISSUES}"), "POST /api/v1/repos/o/r/issues/1/assets".to_owned()]
         );
+    }
+
+    /// Bug this prevents: `--recover` of a draft an older gea saved, which kept a template's
+    /// labels among `-l`'s, refused for two of one exclusive scope; and a template carrying two
+    /// of one scope sending both. Either keeps the first of each scope, with a note.
+    #[test]
+    fn exclusive_labels_of_a_template_or_an_old_draft_keep_the_first() {
+        let labels = r#"[{"id":1,"name":"prio/high","exclusive":true},
+            {"id":2,"name":"prio/low","exclusive":true},{"id":3,"name":"bug"}]"#;
+        let answer = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":1,"name":"prio/high"},{"id":3,"name":"bug"}]}"#;
+        let fake = || {
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/o/r/labels",
+                testing::one_page(labels),
+            );
+            let templates = r#"[{"name":"Bug","file_name":"bug.md","title":"","content":"x",
+                "labels":["prio/high","prio/low","bug"]}]"#;
+            let fake = testing::on(
+                fake,
+                "GET",
+                "/api/v1/repos/o/r/issue_templates",
+                Canned::json(200, templates),
+            );
+            Arc::new(testing::on(fake, "POST", ISSUES, Canned::json(201, answer)))
+        };
+        // A template with two of one scope.
+        let templated = fake();
+        let argv = ["issue", "create", "--title", "t", "-b", "", "-T", "Bug", "-R", "o/r"];
+        testing::run_captured(&argv, templated.clone(), testing::checkout).0.unwrap();
+        assert_eq!(testing::body(&templated, "POST", ISSUES)["labels"], serde_json::json!([1, 3]));
+
+        // An old draft: the template's labels among `labels`, no `template_labels`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        let old = r#"{"title":"t","body":"","labels":["prio/high","prio/low","bug"]}"#;
+        std::fs::write(&path, old).unwrap();
+        let path = path.display().to_string();
+        let recovered = fake();
+        let argv = ["issue", "create", "--recover", &path, "-R", "o/r"];
+        testing::run_captured(&argv, recovered.clone(), testing::checkout).0.unwrap();
+        assert_eq!(testing::body(&recovered, "POST", ISSUES)["labels"], serde_json::json!([1, 3]));
     }
 
     /// Issues 1 and 7 with the dependency routes of 1 answering; 8 is missing.

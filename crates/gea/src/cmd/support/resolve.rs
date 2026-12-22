@@ -314,35 +314,72 @@ pub async fn label_ids(api: &Api, slug: &RepoSlug, names: &[String]) -> Result<V
 }
 
 /// The labels a create puts on a new issue or pull request: the ids `given` (`-l`) names, and
-/// those of `template` (an issue template's) that are left once `given` is settled.
+/// those of `template` (an issue template's) that are left once `given` is settled, with notes
+/// about any left out.
 ///
 /// Two of `given` that exclude each other (exclusive, one scope) are refused: Gitea keeps one
 /// of them without a word. A template's label of the scope of one of `given` is dropped, as
-/// `-l` replaces it, and so is one `given` already names. Only for a write: a list filter of
-/// two such labels is a fine question.
+/// `-l` replaces it, and so is one `given` already names; of the template's labels that are
+/// left, the first of each scope is kept, with a note for the rest. With `lenient`, `given`
+/// (a recovered draft's, which holds a template's labels with `-l`'s) is taken that way too.
+/// Only for a write: a list filter of two such labels is a fine question.
 pub async fn labels_to_write(
     api: &Api,
     slug: &RepoSlug,
-    given: &[String],
-    template: &[String],
-) -> Result<(Vec<LabelId>, Vec<LabelId>)> {
+    (given, template): (&[String], &[String]),
+    lenient: bool,
+) -> Result<(Vec<LabelId>, Vec<LabelId>, Vec<String>)> {
     if given.is_empty() && template.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let names: Vec<String> = given.iter().chain(template).cloned().collect();
     let (repo, org) = usable_labels(api, slug, &names).await?;
-    let given_ids = ids_among(&repo, &org, slug, given)?;
-    let chosen = labels_of(&repo, &org, &given_ids);
-    refuse_exclusive_pairs(&chosen)?;
+    let mut notes = Vec::new();
+    let mut given_ids = ids_among(&repo, &org, slug, given)?;
+    if lenient {
+        given_ids = first_of_each_scope(&repo, &org, given_ids, &[], &mut notes);
+    } else {
+        refuse_exclusive_pairs(&labels_of(&repo, &org, &given_ids))?;
+    }
     let template_ids = ids_among(&repo, &org, slug, template)?
         .into_iter()
         .filter(|id| !given_ids.contains(id))
-        .filter(|id| {
-            let scope = labels_of(&repo, &org, &[*id]).first().and_then(|l| exclusive_scope(l));
-            scope.is_none_or(|scope| chosen.iter().all(|c| exclusive_scope(c) != Some(scope)))
-        })
         .collect();
-    Ok((given_ids, template_ids))
+    let template_ids = first_of_each_scope(&repo, &org, template_ids, &given_ids, &mut notes);
+    Ok((given_ids, template_ids, notes))
+}
+
+/// Of `ids`, each that excludes none of `kept` or of the ones kept before it: the first of each
+/// exclusive scope, with a note in `notes` for each left out.
+fn first_of_each_scope(
+    repo: &[Label],
+    org: &[Label],
+    ids: Vec<LabelId>,
+    kept: &[LabelId],
+    notes: &mut Vec<String>,
+) -> Vec<LabelId> {
+    let mut chosen: Vec<LabelId> = kept.to_vec();
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(label) = labels_of(repo, org, &[id]).first().copied() else { continue };
+        let clash = exclusive_scope(label).and_then(|scope| {
+            labels_of(repo, org, &chosen).into_iter().find(|c| exclusive_scope(c) == Some(scope))
+        });
+        match clash {
+            Some(other) => {
+                notes.push(format!(
+                    "label {} left out: it excludes {}, which the issue carries",
+                    crate::output::table::defang_quoted(&label.name),
+                    crate::output::table::defang_quoted(&other.name)
+                ));
+            }
+            None => {
+                chosen.push(id);
+                out.push(id);
+            }
+        }
+    }
+    out
 }
 
 /// The ids of the labels `names` name among `repo` and `org`, the labels [`usable_labels`] read:
