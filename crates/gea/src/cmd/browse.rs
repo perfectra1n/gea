@@ -209,6 +209,15 @@ impl FromStr for Target {
                 "an empty target names nothing; pass a number, a commit id or a path, or none",
             ));
         }
+        // An address is already a page: read as a path in the repository, it would be printed
+        // inside another one, password and all. Named masked.
+        if gitea_core::types::written_as_url(s) {
+            return Err(Refusal::new(format!(
+                "{} is an address, not a page of this repository; open it as it is, or name a \
+                 number, a commit id or a path",
+                gitea_core::http::redact::typed(s)
+            )));
+        }
         // `#42` is the issue, as everywhere else in gea.
         let digits = s.strip_prefix('#').unwrap_or(s);
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -547,6 +556,13 @@ mod tests {
         assert_eq!("#42".parse::<Target>().unwrap(), Target::Number(IssueIndex::new(42)));
         assert!("0".parse::<Target>().is_err());
         assert!("#0".parse::<Target>().is_err());
+        // Bug this prevents: an address read as a path in the repository, so `browse -n URL`
+        // printed a page whose path held the address's password.
+        for url in ["https://ada:s3cret@forge.test/o/r", "//ada:s3cret@forge.test/o/r"] {
+            let e = url.parse::<Target>().unwrap_err().to_string();
+            assert!(e.contains("not a page"), "{e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     #[test]
