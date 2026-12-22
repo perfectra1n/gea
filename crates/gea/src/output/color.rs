@@ -187,7 +187,7 @@ fn ascii_uri(url: &str) -> std::borrow::Cow<'_, str> {
 ///
 /// The length always ends on a character boundary: every terminator is ASCII, and an
 /// unterminated sequence runs to the end of `s`.
-fn escape_len(s: &str) -> Option<usize> {
+pub(crate) fn escape_len(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     if b.first() != Some(&0x1b) {
         return None;

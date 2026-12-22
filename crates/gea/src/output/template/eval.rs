@@ -32,68 +32,108 @@ pub struct Ctx<'a> {
     /// The `tablerow` buffer. Shared with [`Table`] so `tablerender` and the default human
     /// renderer lay out identically.
     pub table: Table,
-    /// Every escape sequence `color`, `autocolor` and `hyperlink` emitted in this render. A
-    /// value carries gea's styling as these exact sequences, through a variable, `printf` or
-    /// `truncate`; everything else in it is the data's, and is defanged where it is shown
-    /// ([`Ctx::shown`]).
-    pub drawn: std::collections::BTreeSet<String>,
+    /// The private marker this render puts before every escape sequence gea draws (`color`,
+    /// `autocolor`, `hyperlink`, and what the table and `truncate` add): an OSC no terminal
+    /// acts on, carrying a nonce the data cannot know. A sequence is gea's by where it came
+    /// from, then, not by how it is spelled: the same bytes in the data (a `range` key) have no
+    /// marker and are shown, not obeyed. The marker travels with the sequence through a
+    /// variable, `printf`, `join` or `truncate`, and is removed where the text is written.
+    mark: String,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(root: Value, term: &'a Term) -> Self {
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(0u8);
         Self {
             term,
             root,
             vars: Vec::new(),
             table: Table::new(term),
-            // The reset `truncate` adds after cutting styled text is gea's too.
-            drawn: if term.color { ["\x1b[0m".to_owned()].into() } else { Default::default() },
+            mark: format!("\x1b]9999;gea:{nonce:016x}\x1b\\"),
         }
     }
 
-    /// Record `sequence` as one gea drew.
-    pub fn drew(&mut self, sequence: impl Into<String>) {
-        let sequence = sequence.into();
-        if !sequence.is_empty() {
-            self.drawn.insert(sequence);
+    /// `sequences` (one or several, as a style that sets two attributes renders), each marked
+    /// as one gea drew.
+    pub fn drawn(&self, sequences: &str) -> String {
+        self.mark_all(sequences)
+    }
+
+    /// `text` with every escape sequence in it marked as gea's: for text gea built whole (a
+    /// rendered table, whose cells were defanged, and the tail `truncate` adds).
+    pub fn mark_all(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            if rest.starts_with(self.mark.as_str()) {
+                out.push_str(&self.mark);
+                i += self.mark.len();
+                continue;
+            }
+            if let Some(len) = crate::output::color::escape_len(rest) {
+                out.push_str(&self.mark);
+                out.push_str(&rest[..len]);
+                i += len;
+                continue;
+            }
+            let c = rest.chars().next().map_or(1, char::len_utf8);
+            out.push_str(&rest[..c]);
+            i += c;
         }
+        out
     }
 
     /// Whether `text` holds any sequence gea drew.
     pub fn holds_drawn(&self, text: &str) -> bool {
-        text.contains('\x1b') && self.drawn.iter().any(|d| text.contains(d.as_str()))
+        text.contains(self.mark.as_str())
     }
 
-    /// `text` with every sequence gea drew kept as it is and everything between them defanged
-    /// by `defang`: the data's text, whatever escapes it holds, is shown, never obeyed.
-    pub fn shown(&self, text: &str, defang: fn(&str) -> String) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut plain = 0; // `text[plain..i]` is data not yet defanged
+    /// `text` as segments: a sequence gea drew (`true`, marker removed) or the data between.
+    fn segments<'t>(&self, text: &'t str) -> Vec<(bool, &'t str)> {
+        let mut out = Vec::new();
+        let mut plain = 0;
         let mut i = 0;
         while i < text.len() {
             let rest = &text[i..];
-            let drawn = rest
-                .starts_with('\x1b')
-                .then(|| {
-                    self.drawn
-                        .iter()
-                        .filter(|d| rest.starts_with(d.as_str()))
-                        .map(String::len)
-                        .max()
-                })
-                .flatten();
-            match drawn {
-                Some(len) => {
-                    out.push_str(&defang(&text[plain..i]));
-                    out.push_str(&rest[..len]);
-                    i += len;
-                    plain = i;
-                }
-                None => i += rest.chars().next().map_or(1, char::len_utf8),
+            if let Some(after) = rest.strip_prefix(self.mark.as_str())
+                && let Some(len) = crate::output::color::escape_len(after)
+            {
+                out.push((false, &text[plain..i]));
+                let start = i + self.mark.len();
+                out.push((true, &text[start..start + len]));
+                i = start + len;
+                plain = i;
+                continue;
             }
+            i += rest.chars().next().map_or(1, char::len_utf8);
         }
-        out.push_str(&defang(&text[plain..]));
+        out.push((false, &text[plain..]));
         out
+    }
+
+    /// `text` as it is shown: every sequence gea drew kept as it is (its marker removed), and
+    /// everything else, the data's, defanged by `defang`, whatever escapes it holds.
+    pub fn shown(&self, text: &str, defang: fn(&str) -> String) -> String {
+        self.segments(text)
+            .into_iter()
+            .map(|(drawn, s)| if drawn { s.to_owned() } else { defang(s) })
+            .collect()
+    }
+
+    /// [`Ctx::shown`] keeping the markers: for text a styling call wraps, so an inner call's
+    /// sequences are still gea's when the outer one's value is shown.
+    pub fn defanged_data(&self, text: &str, defang: fn(&str) -> String) -> String {
+        self.segments(text)
+            .into_iter()
+            .map(|(drawn, s)| if drawn { format!("{}{s}", self.mark) } else { defang(s) })
+            .collect()
+    }
+
+    /// `text` with the markers removed and nothing else changed: what a pipe gets.
+    pub fn unmarked(&self, text: &str) -> String {
+        text.replace(self.mark.as_str(), "")
     }
 
     /// Render the buffered rows and clear the buffer: the one flush, for `{{tablerender}}`
@@ -107,7 +147,7 @@ impl<'a> Ctx<'a> {
         }
         let rendered = self.table.render_to_string();
         self.table = Table::new(self.term);
-        rendered
+        self.mark_all(&rendered)
     }
 }
 
@@ -125,11 +165,7 @@ pub fn render(nodes: &[Node], data: &Value, term: &Term) -> Result<String, Error
     let dot = data.clone();
     walk(&mut ctx, nodes, &dot, &mut out)?;
     let rest = ctx.flush_table();
-    if ctx.term.tty {
-        out.push_str(&ctx.shown(&rest, crate::output::table::defang_block));
-    } else {
-        out.push_str(&rest);
-    }
+    out.push_str(&ctx.unmarked(&rest));
     Ok(out)
 }
 
@@ -141,13 +177,14 @@ fn walk(ctx: &mut Ctx, nodes: &[Node], dot: &Value, out: &mut String) -> Result<
                 let v = eval(ctx, expr, dot)?;
                 let text = to_text(&v);
                 // On a terminal, what is printed is defanged here, the last step before the
-                // output, all but the sequences gea drew (`color`, `autocolor`, `hyperlink`).
+                // output, all but the sequences gea drew (`color`, `autocolor`, `hyperlink`), known by
+                // their markers.
                 // The data's strings are defanged already, so this catches a `range` key, which
                 // is bound raw, and whatever a function built from one.
                 if ctx.term.tty {
                     out.push_str(&ctx.shown(&text, crate::output::table::defang_block));
                 } else {
-                    out.push_str(&text);
+                    out.push_str(&ctx.unmarked(&text));
                 }
             }
             Node::Assign { name, value, .. } => {

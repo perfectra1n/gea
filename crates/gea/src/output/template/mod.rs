@@ -230,6 +230,38 @@ mod tests {
         assert_eq!(out, "1\n22\n== end ==");
     }
 
+    /// Bug this prevents: a styling call around another (`hyperlink .url (color "cyan" .title)`,
+    /// `color "bold" (autocolor .state)`) escaping the inner call's sequences as `^[[36m`,
+    /// because the outer one defanged its whole argument. Only the data in it is defanged.
+    #[test]
+    fn styling_nests() {
+        let term = Term { color: true, hyperlinks: true, ..Term::tty(80) };
+        let data = serde_json::json!({"title": "t", "state": "open", "url": "https://h/x"});
+        for src in [
+            r#"{{hyperlink .url (color "cyan" .title)}}"#,
+            r#"{{color "bold" (autocolor .state)}}"#,
+        ] {
+            let out = Template::parse(src).unwrap().render(&data, &term).unwrap();
+            assert!(!out.contains("^["), "{src}: {out:?}");
+            assert!(out.matches('\u{1b}').count() >= 4, "{src}: {out:?}");
+        }
+    }
+
+    /// **Security.** Bug this prevents: a `range` key holding exactly a sequence gea draws
+    /// (`\x1b[0m`, or a colour a call in the same template drew) passing through as gea's own,
+    /// because what gea drew was recognised by its text. It is recognised by where it came
+    /// from: the key's copy is shown, not obeyed.
+    #[test]
+    fn a_key_spelling_a_drawn_sequence_is_still_shown() {
+        let term = Term { color: true, ..Term::tty(80) };
+        let data = serde_json::json!({"\u{1b}[0m\u{1b}[31mk": "open"});
+        let out = Template::parse(r#"{{range $k, $v := .}}{{autocolor $v}}{{$k}}{{end}}"#)
+            .unwrap()
+            .render(&data, &term)
+            .unwrap();
+        assert!(out.contains("^[[0m^[[31mk"), "{out:?}");
+    }
+
     /// Bug this prevents: a styled value losing its styling (its SGR escaped as `^[`) once a
     /// template truncated, formatted or joined it. Styling survives `truncate`, `printf` and
     /// `join`, and the server text mixed into it was defanged before the template saw it.

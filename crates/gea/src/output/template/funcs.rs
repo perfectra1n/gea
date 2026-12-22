@@ -65,7 +65,16 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
         "truncate" => {
             arity(name, args, 2..=2, line)?;
             let max = as_usize(&args[0], name, line)?;
-            Ok(Value::String(color::truncate_visible(&to_text(&args[1]), max)))
+            let text = to_text(&args[1]);
+            let cut = color::truncate_visible(&text, max);
+            // What truncation adds after its ellipsis (a reset, a link's close) is gea's.
+            Ok(Value::String(match (cut != text).then(|| cut.rfind(color::ELLIPSIS)).flatten() {
+                Some(at) => {
+                    let tail = at + color::ELLIPSIS.len_utf8();
+                    format!("{}{}", &cut[..tail], ctx.mark_all(&cut[tail..]))
+                }
+                None => cut,
+            }))
         }
         "color" => {
             arity(name, args, 2..=2, line)?;
@@ -125,10 +134,9 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
                 return Ok(Value::String(text));
             }
             let (open, close) = color::hyperlink_sequences(&url);
-            ctx.drew(open.clone());
-            ctx.drew(close.clone());
-            let text = crate::output::table::defang_block(&text);
-            Ok(Value::String(format!("{open}{text}{close}")))
+            // The text's data defanged, an inner call's styling kept as gea's.
+            let text = ctx.defanged_data(&text, crate::output::table::defang_block);
+            Ok(Value::String(format!("{}{text}{}", ctx.drawn(&open), ctx.drawn(&close))))
         }
         other => Err(template_err(
             line,
@@ -137,16 +145,19 @@ pub fn call(ctx: &mut Ctx, name: &str, args: &[Value], line: usize) -> Result<Va
     }
 }
 
-/// `text` in `style`, as [`color::paint`] draws it, with the sequences it emits recorded as
-/// gea's ([`Ctx::drew`]) and the text defanged first: only the styling is gea's, never what it
-/// styles.
+/// `text` in `style`, as [`color::paint`] draws it, with the sequences it emits marked as gea's
+/// ([`Ctx::drawn`]) and only the data in the text defanged ([`Ctx::defanged_data`]): an inner
+/// call's styling stays gea's, and nothing the data holds is.
 fn paint(ctx: &mut Ctx, style: anstyle::Style, text: &str) -> String {
     if !ctx.term.color || style == anstyle::Style::new() || text.is_empty() {
         return text.to_owned();
     }
-    ctx.drew(style.render().to_string());
-    ctx.drew(style.render_reset().to_string());
-    color::paint(ctx.term, style, &crate::output::table::defang_block(text))
+    format!(
+        "{}{}{}",
+        ctx.drawn(&style.render().to_string()),
+        ctx.defanged_data(text, crate::output::table::defang_block),
+        ctx.drawn(&style.render_reset().to_string()),
+    )
 }
 
 /// Treat a non-array as a one-element list.
