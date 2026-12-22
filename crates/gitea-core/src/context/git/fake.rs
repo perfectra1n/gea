@@ -63,6 +63,8 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// Other refs than branches, by full name, and the ids they point at.
+    refs: BTreeMap<String, String>,
     /// A config key (its ending) whose write git refuses, for a test of what a failed write does.
     refused_config: Option<String>,
     /// What `commits_only_in` finds for a revision, as `<id> <subject>` lines.
@@ -300,6 +302,13 @@ impl FakeGit {
         self
     }
 
+    /// A ref other than a branch (`refs/gea/pr/7`), at `id`, as `show-ref` reads it.
+    #[must_use]
+    pub fn with_ref(mut self, refname: &str, id: &str) -> Self {
+        self.refs.insert(refname.to_owned(), id.to_owned());
+        self
+    }
+
     /// Make every `config --local` write of a key ending in `key` fail, as a locked config file
     /// does.
     #[must_use]
@@ -374,9 +383,16 @@ impl GitCtx for FakeGit {
         match as_str.as_slice() {
             // A local branch's tip, as `with_local_branch` set it.
             ["show-ref", "--verify", "--hash", refname] => {
-                let tip = refname.strip_prefix("refs/heads/").and_then(|name| {
-                    self.branches.borrow().iter().find(|b| b.name == name).map(|b| b.tip.clone())
-                });
+                let tip = refname
+                    .strip_prefix("refs/heads/")
+                    .and_then(|name| {
+                        self.branches
+                            .borrow()
+                            .iter()
+                            .find(|b| b.name == name)
+                            .map(|b| b.tip.clone())
+                    })
+                    .or_else(|| self.refs.get(*refname).cloned());
                 return Ok(match tip {
                     Some(tip) => GitOutput::success().with_stdout(format!("{tip}\n")),
                     None => GitOutput::failure(1, format!("fatal: '{refname}' - not a valid ref")),

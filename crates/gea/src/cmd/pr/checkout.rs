@@ -184,15 +184,27 @@ fn detached_records_here(git: &dyn GitCtx) -> Vec<String> {
 /// any another worktree's HEAD is on still. Best-effort: one left over only keeps a commit the
 /// server has.
 fn prune_detached(git: &dyn GitCtx, stood_on: &[String], keep: Option<i64>) {
-    let Ok(listed) = git.stdout_of(&["worktree", "list", "--porcelain"]) else { return };
-    let heads: Vec<&str> = listed.lines().filter_map(|l| l.strip_prefix("HEAD ")).collect();
     let kept = keep.map(|n| format!("{DETACHED}/{n}"));
     for refname in stood_on.iter().filter(|r| Some(r.as_str()) != kept.as_deref()) {
-        let Ok(Some(at)) = git.ref_id(refname) else { continue };
-        if !heads.contains(&at.as_str()) {
-            let _ = git.try_run(&["update-ref", "-d", refname, &at]);
-        }
+        forget_unless_stood_on(git, refname);
     }
+}
+
+/// Forget pull request `index`'s [`DETACHED`] record (`pr clean`), unless a worktree's HEAD is on
+/// it still.
+pub(crate) fn forget_detached(git: &dyn GitCtx, index: i64) {
+    forget_unless_stood_on(git, &format!("{DETACHED}/{index}"));
+}
+
+/// Delete `refname`, a [`DETACHED`] record, unless any worktree's HEAD is on its commit
+/// (`git worktree list --porcelain`), and only from where it was read. Best-effort.
+fn forget_unless_stood_on(git: &dyn GitCtx, refname: &str) {
+    let Ok(Some(at)) = git.ref_id(refname) else { return };
+    let Ok(listed) = git.stdout_of(&["worktree", "list", "--porcelain"]) else { return };
+    if listed.lines().filter_map(|l| l.strip_prefix("HEAD ")).any(|head| head == at) {
+        return;
+    }
+    let _ = git.try_run(&["update-ref", "-d", refname, &at]);
 }
 
 /// On a detached HEAD, the commits it has that no branch, tag or remote-tracking branch holds,
@@ -863,6 +875,14 @@ mod tests {
         sh(&["worktree", "remove", "--force", other.to_str().unwrap()]);
         prune_detached(&git, &stood_on, None);
         assert_eq!(records(), "refs/gea/pr/6", "moved off 5; 6 was never stood on here");
+        // Bug this prevents: `pr clean 6` dropping the record a worktree's HEAD is on. Forgetting
+        // one by its number keeps it while any worktree stands on it.
+        sh(&["checkout", "-q", "--detach", "refs/gea/pr/6"]);
+        forget_detached(&git, 6);
+        assert_eq!(records(), "refs/gea/pr/6", "this worktree is on it");
+        sh(&["checkout", "-q", "--detach", &head]);
+        forget_detached(&git, 6);
+        assert_eq!(records(), "", "no worktree is on it");
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its
