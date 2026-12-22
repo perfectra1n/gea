@@ -68,10 +68,17 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
+    /// The picker line, built from defanged parts (the remote's name and URL are git config's,
+    /// the slug the server's): the picker draws it as it is.
     fn label(&self) -> String {
+        use crate::output::table::defang_line;
+        let remote = defang_line(&self.remote);
         match &self.slug {
-            Some(slug) => format!("{slug}  ({})", self.remote),
-            None => format!("{}  ({} — not a repository URL on this host)", self.url, self.remote),
+            Some(slug) => format!("{}  ({remote})", defang_line(&slug.to_string())),
+            None => format!(
+                "{}  ({remote} — not a repository URL on this host)",
+                defang_line(&self.url)
+            ),
         }
     }
 }
@@ -196,7 +203,8 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
         return Err(usage("this checkout has no Git remotes".to_owned()));
     }
 
-    let mut labels: Vec<Cell> = candidates.iter().map(|c| Cell::name(c.label())).collect();
+    // Each label is built from defanged parts: drawn as it is.
+    let mut labels: Vec<Cell> = candidates.iter().map(|c| Cell::drawn(c.label())).collect();
     labels.push(Cell::prose("none (disable automatic repository selection)"));
 
     let chosen = support::interact::select(
@@ -231,6 +239,22 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Security.** Bug this prevents: a picker label built from a remote's name and URL as
+    /// git config holds them, so an escape or a zero-width space in either reached the picker,
+    /// which draws past the output filter. The label is built from defanged parts.
+    #[test]
+    fn a_candidate_label_is_built_defanged() {
+        let c = Candidate {
+            remote: "orig\u{200b}in".to_owned(),
+            slug: None,
+            url: "https://git.example.org/x\u{1b}]0;t\u{7}".to_owned(),
+            score: 0,
+        };
+        let label = c.label();
+        assert!(label.contains("orig\\u{200b}in"), "{label:?}");
+        assert!(!label.contains('\u{1b}') && label.contains("^[]0;t^G"), "{label:?}");
+    }
 
     fn candidate(remote: &str, slug: Option<&str>) -> Candidate {
         Candidate {
