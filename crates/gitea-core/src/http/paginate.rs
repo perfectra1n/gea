@@ -209,9 +209,6 @@ pub enum StopReason {
     LinkExhausted,
     /// Rule (b): the page was empty.
     EmptyPage,
-    /// No longer produced: a short page alone never ends a walk, and the empty page after it
-    /// does ([`StopReason::EmptyPage`]). Kept so a caller matching on it still compiles.
-    ShortPageWithoutLink,
     /// Rule (d): `x-total-count` says we have them all.
     TotalReached,
     /// Rule (e): the user's `--limit` is satisfied.
@@ -223,10 +220,6 @@ impl fmt::Display for StopReason {
         f.write_str(match self {
             StopReason::LinkExhausted => "the Link header offered no next page",
             StopReason::EmptyPage => "the page was empty",
-            StopReason::ShortPageWithoutLink => {
-                "no Link header or total, and a short page (no longer produced: an empty page ends \
-                 such a walk)"
-            }
             StopReason::TotalReached => "x-total-count was reached",
             StopReason::UserLimit => "the requested limit was reached",
         })
