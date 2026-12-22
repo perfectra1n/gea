@@ -712,8 +712,27 @@ impl Hosts {
             h.credential_store = h.credential_store.filter(|s| *s != CredentialStore::Env);
             // A password in an address would be printed wherever the address is (`auth status`,
             // `browse`, `doctor`), and gea sends the credential it keeps for the host instead.
-            if crate::http::redact::userinfo(&h.url).is_some() {
-                h.url = crate::http::redact::without_credential_params(&h.url);
+            match without_userinfo(&h.url) {
+                Some(Ok(clean)) => h.url = clean,
+                // An `@` the address cannot be read around (a `/` in the password): left as it
+                // is, never rewritten to a masked value that names no instance, and said.
+                Some(Err(())) => {
+                    let masked = crate::http::redact::url(&h.url).into_owned();
+                    warnings.push(ErrorKind::Warning {
+                        problem: format!(
+                            "hosts.toml saves the address '{masked}' for '{}' with what looks \
+                             like credentials in it, which gea cannot read around; remove them \
+                             from its url",
+                            h.name
+                        ),
+                        fix: WarningFix::RemoveCredentials {
+                            masked,
+                            host: h.name.to_string(),
+                            path: path.to_owned(),
+                        },
+                    });
+                }
+                None => {}
             }
         }
         Ok(Self { path: path.to_owned(), data, warnings, dirty: false })
@@ -1557,6 +1576,20 @@ impl Hosts {
         let shown = crate::http::redact::typed(given);
         let login_as = login_spelling(given).unwrap_or_else(|| shown.clone());
         Error::new(ErrorKind::UnknownHost { given: shown, login_as, known: self.known() })
+    }
+}
+
+/// `url` without the userinfo in its authority, cut at the authority's last `@`: `None` when
+/// it has none, an `Err` when it has an `@` the authority cannot be read around (one past the
+/// first `/`, as a password with a `/` in it puts it), which nothing should rewrite.
+fn without_userinfo(url: &str) -> Option<std::result::Result<String, ()>> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    match authority.rfind('@') {
+        Some(at) => Some(Ok(format!("{scheme}://{}{tail}", &authority[at + 1..]))),
+        None if tail.contains('@') => Some(Err(())),
+        None => None,
     }
 }
 
@@ -2473,12 +2506,23 @@ mod tests {
             ("https://me:s3cret@h.example", "https://h.example"),
             ("https://me:s3cret@h.example:3000/gitea", "https://h.example:3000/gitea"),
             ("https://s3cret@h.example/", "https://h.example/"),
+            ("https://me:p@ss@h.example/gitea", "https://h.example/gitea"),
         ] {
             std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
                 .unwrap();
             let hosts = Hosts::load_at(&path).unwrap();
             assert_eq!(hosts.hosts()[0].url, want, "{url}");
+            assert!(!format!("{:?}", hosts.warnings()).contains("cannot read around"), "{url}");
         }
+        // One whose `@` cannot be read around is left as it is, never masked, and said.
+        let url = "https://me:s3cr/et@h.example";
+        std::fs::write(&path, format!("[[hosts]]\nname = \"h.example\"\nurl = \"{url}\"\n"))
+            .unwrap();
+        let hosts = Hosts::load_at(&path).unwrap();
+        assert_eq!(hosts.hosts()[0].url, url);
+        assert!(!hosts.hosts()[0].url.contains("<redacted>"));
+        let said = format!("{:?}", hosts.warnings());
+        assert!(said.contains("cannot read around") && !said.contains("s3cr"), "{said}");
     }
 
     /// Bug this prevents: `credential_store = "env"`, which an earlier version recorded after one
