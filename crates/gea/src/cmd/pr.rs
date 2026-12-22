@@ -369,6 +369,12 @@ mod output_contract {
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/6/files", t::one_page("[]"));
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/5/reviews", t::one_page(REVIEWS));
         let fake = t::on(fake, "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = t::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/git/refs/pull/5/head",
+            Canned::json(200, r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#),
+        );
         let fake = t::on(fake, "GET", "/api/v1/repos/o/r/pulls/6/reviews", t::one_page("[]"));
         let fake = t::on(
             fake,

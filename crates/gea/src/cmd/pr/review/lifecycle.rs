@@ -185,13 +185,9 @@ pub async fn run_submit(
         return Err(Error::new(ErrorKind::Cancelled));
     }
     if matches!(event, ReviewStateType::Approved | ReviewStateType::RequestChanges) {
-        // Read again after an editor: a push while it was open moves what Gitea would approve.
-        let head = if args.body.editor {
-            let (o, n) = (&found.slug.owner, &found.slug.name);
-            api.repo().get_pull_request(o, n, found.index()).await?.head.map(|h| h.sha)
-        } else {
-            found.pr.head.as_ref().map(|h| h.sha.clone())
-        };
+        // Read once the body is written: a push while an editor or a prompt was open moves what
+        // Gitea would approve. The base repository's ref, which Gitea files the verdict against.
+        let head = super::create::base_head(&api, &found).await?;
         confirm_older_draft(
             &review,
             head.as_deref().unwrap_or_default(),
@@ -495,13 +491,24 @@ mod tests {
 
     /// [`fake`], `GET /user` answered with `me`.
     fn fake_as(reviews: &str, me: Canned) -> Arc<gitea_core::http::FakeTransport> {
+        fake_full(reviews, me, PR)
+    }
+
+    /// [`fake_as`], #42 read as `pr`.
+    fn fake_full(reviews: &str, me: Canned, pr: &str) -> Arc<gitea_core::http::FakeTransport> {
         let f = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/42",
-            Canned::json(200, PR),
+            Canned::json(200, pr.to_owned()),
         );
         let f = testing::on(f, "GET", "/api/v1/user", me);
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/r/git/refs/pull/42/head",
+            Canned::json(200, r#"[{"ref":"refs/pull/42/head","object":{"sha":"abc"}}]"#),
+        );
         let f = testing::on(f, "GET", BASE, testing::one_page(reviews));
         let done = r#"{"id":9,"state":"COMMENT"}"#;
         let f =
@@ -686,6 +693,19 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").is_empty());
+    }
+
+    /// Bug this prevents: comparing the draft with the fork's `head.sha`, which can be ahead of
+    /// `refs/pull/N/head` in the base repository, the head Gitea files the submitted verdict
+    /// against. The draft is compared with the base repository's ref.
+    #[test]
+    fn submit_compares_the_draft_with_the_base_repositorys_pull_ref() {
+        let draft = r#"[{"id":9,"state":"PENDING","user":{"login":"me"},"commit_id":"abc"}]"#;
+        let me = Canned::json(200, r#"{"login":"me"}"#);
+        let f = fake_full(draft, me, &PR.replace(r#""sha":"abc""#, r#""sha":"f0rk""#));
+        // The fork's branch moved on to f0rk; the base repository still has abc, as the draft.
+        run(&["pr", "review", "submit", "42", "-a", "--no-input"], &f).unwrap();
+        assert_eq!(testing::calls(&f, "POST", "/api/v1/repos/o/r/pulls/42/reviews/9").len(), 1);
     }
 
     #[test]

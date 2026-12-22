@@ -263,9 +263,10 @@ async fn send(
     // With no commit named, the head read before any editor opened: Gitea files a review sent
     // without one against the head as it is on arrival, so a push while the review was being
     // written would have it approve code nobody saw. Pinned, Gitea marks it stale instead.
-    let commit_id = match &args.commit {
-        Some(short) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
-        None => pinned.or_else(|| head_of(found)),
+    let commit_id = match (&args.commit, pinned) {
+        (Some(short), _) => Some(expand(rt, globals, api, &found.slug, short).await?.to_string()),
+        (None, Some(pinned)) => Some(pinned),
+        (None, None) => base_head(api, found).await?,
     };
     let comments = check_paths(api, found, rt.host(), &comments).await?;
     // Looked for before the body's editor opens, so nobody writes a body only to have it refused,
@@ -307,9 +308,14 @@ async fn send(
     Ok(())
 }
 
-/// The pull request's head as `found` read it, if it says.
-fn head_of(found: &common::Found) -> Option<String> {
-    found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty())
+/// The pull request's head as its base repository has it: `refs/pull/N/head`, the commit Gitea
+/// files a review against and judges it stale by (`GetGitHeadRefName` in 28.4's `SubmitReview`).
+/// A fork's `head.sha` is its branch, which can be ahead of that. `head.sha` only when the ref is
+/// not there.
+pub(crate) async fn base_head(api: &Api, found: &common::Found) -> Result<Option<String>> {
+    let pulled = crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number).await?;
+    let branch = || found.pr.head.as_ref().map(|h| h.sha.clone());
+    Ok(pulled.or_else(branch).filter(|sha| !sha.is_empty()))
 }
 
 /// What a pending review sent as `id` says: started, or added to the draft that was there.
@@ -479,15 +485,15 @@ async fn comments_on_diff(
     keep: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
-    let commit = head_of(found);
+    let commit = base_head(api, found).await?;
     let query = gitea_client::query::RepoDownloadPullDiffOrPatchQuery::default();
     let diff =
         api.repo().download_pull_diff_or_patch(owner, name, found.index(), "diff", &query).await?;
     // The review is pinned to `commit`, so the diff has to be that commit's: a push between
-    // reading the pull request and the download would show the new head's lines and file the
-    // comments on the old one's. Read the head again, and refuse if it moved.
-    let now = api.repo().get_pull_request(owner, name, found.index()).await?;
-    let now = now.head.as_ref().map(|h| h.sha.as_str()).unwrap_or_default();
+    // reading the head and the download would show the new head's lines and file the comments
+    // on the old one's. Read the head again, and refuse if it moved.
+    let now = base_head(api, found).await?.unwrap_or_default();
+    let now = now.as_str();
     if let Some(was) = commit.as_deref()
         && !now.is_empty()
         && now != was
@@ -714,12 +720,24 @@ mod tests {
 
     /// [`fake_with`], `GET /user` answered with `me`.
     fn fake_as(reviews: &str, me: Canned) -> Arc<gitea_core::http::FakeTransport> {
+        fake_full(reviews, me, "abc")
+    }
+
+    /// `refs/pull/42/head` in the base repository, at `sha`.
+    fn pull_ref(sha: &str) -> Canned {
+        Canned::json(200, format!(r#"[{{"ref":"refs/pull/42/head","object":{{"sha":"{sha}"}}}}]"#))
+    }
+
+    /// [`fake_as`], the base repository's `refs/pull/42/head` at `head`.
+    fn fake_full(reviews: &str, me: Canned, head: &str) -> Arc<gitea_core::http::FakeTransport> {
         let fake = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/42",
             Canned::json(200, PR),
         );
+        let fake =
+            testing::on(fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", pull_ref(head));
         let fake = testing::on(fake, "GET", "/api/v1/user", me);
         let fake = testing::on(
             fake,
@@ -975,6 +993,22 @@ mod tests {
         }
     }
 
+    /// Bug this prevents — read from Gitea 28.4: a review is judged stale against
+    /// `refs/pull/N/head` in the base repository (`SubmitReview` reads `GetRefCommitID` of
+    /// `GetGitHeadRefName`), while a fork's `head.sha` is its branch, which can be ahead of what
+    /// the base repository has. The review is pinned to the base repository's ref.
+    #[test]
+    fn a_review_is_pinned_to_the_base_repositorys_pull_ref() {
+        let fake = fake_full("[]", Canned::json(200, r#"{"login":"me"}"#), "f0f0f0f");
+        testing::run_argv(
+            &["pr", "review", "42", "-R", "o/r", "-a"],
+            fake.clone(),
+            testing::checkout,
+        )
+        .unwrap();
+        assert_eq!(sent(&fake)["commit_id"], "f0f0f0f");
+    }
+
     #[test]
     fn comments_file_comments_travel_with_the_review() {
         let dir = tempfile::tempdir().unwrap();
@@ -1072,14 +1106,27 @@ mod tests {
 
     /// [`diff_api`], with the pull request's head at `head` when it is read again.
     fn diff_api_at(head: &str) -> gitea_client::Api {
+        diff_api_moving(head, head)
+    }
+
+    /// [`diff_api`], the base repository's `refs/pull/42/head` at `before` when first read and at
+    /// `after` from then on (`""`: no such ref).
+    fn diff_api_moving(before: &str, after: &str) -> gitea_client::Api {
         let f = testing::on(
             testing::transport(),
             "GET",
             "/api/v1/repos/o/r/pulls/42.diff",
             Canned::text(200, DIFF),
         );
-        let pr = format!(r#"{{"number":42,"head":{{"ref":"feature","sha":"{head}"}}}}"#);
-        let f = testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42", Canned::json(200, pr));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let (before, after) = (before.to_owned(), after.to_owned());
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head", move |_| {
+            let first = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            match if first { &before } else { &after } {
+                sha if sha.is_empty() => Canned::json(404, r#"{"message":"not found"}"#),
+                sha => pull_ref(sha),
+            }
+        });
         let f =
             testing::on(f, "GET", "/api/v1/repos/o/r/pulls/42/reviews", testing::one_page("[]"));
         testing::api(Arc::new(f))
@@ -1126,9 +1173,8 @@ mod tests {
         let mut at = found();
         at.pr.head = Some(gitea_model::PrBranchInfo { sha: "a".repeat(40), ..Default::default() });
         let editor = Interact::for_test("false");
-        let e = comments_on_diff(&diff_api_at(&"b".repeat(40)), &at, &editor, |_| None)
-            .await
-            .unwrap_err();
+        let api = diff_api_moving(&"a".repeat(40), &"b".repeat(40));
+        let e = comments_on_diff(&api, &at, &editor, |_| None).await.unwrap_err();
         assert_eq!(e.exit_code(), 2, "{e}");
         assert!(e.to_string().contains("moved") && e.to_string().contains("bbbbbbb"), "{e}");
     }

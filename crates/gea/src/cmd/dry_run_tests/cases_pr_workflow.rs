@@ -3,6 +3,8 @@
 
 use super::{Case, checkout};
 
+/// `refs/pull/5/head` in the base repository, at the head #5 reports.
+const PULL_REF: &str = r#"[{"ref":"refs/pull/5/head","object":{"sha":"abc"}}]"#;
 const PR: &str = r#"{"number":5,"title":"t","state":"open","merged":false,"html_url":"https://forge.test/o/r/pulls/5","head":{"ref":"feature","label":"feature","sha":"abc"},"base":{"ref":"main","label":"main","sha":"def"}}"#;
 const ME: &str = r#"{"login":"me"}"#;
 const PENDING: &str = r#"[{"id":9,"state":"PENDING","comments_count":1,"user":{"login":"me"}}]"#;
@@ -44,6 +46,7 @@ pub const CASES: &[Case] = &[
             ("/api/v1/repos/o/r/pulls/5", PR),
             ("/api/v1/user", ME),
             ("/api/v1/repos/o/r/pulls/5/reviews", PENDING),
+            ("/api/v1/repos/o/r/git/refs/pull/5/head", PULL_REF),
         ],
         git: checkout,
     },
@@ -53,6 +56,7 @@ pub const CASES: &[Case] = &[
             ("/api/v1/repos/o/r/pulls/5", PR),
             ("/api/v1/user", ME),
             ("/api/v1/repos/o/r/pulls/5/reviews", PENDING),
+            ("/api/v1/repos/o/r/git/refs/pull/5/head", PULL_REF),
         ],
         git: checkout,
     },
