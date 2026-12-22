@@ -146,8 +146,5 @@ fn search(chain: &[&clap::ArgMatches]) -> Result<(), Fail> {
         m.get_many::<String>("terms").map(|v| v.cloned().collect()).unwrap_or_default();
     let hits = gea_raw::search::search(OPS, &terms, gea_raw::search::DEFAULT_LIMIT);
     let text = gea_raw::search::render(&hits, &terms);
-    gea::cmd::support::Emit::plain(&globals)
-        .bind(&gea::output::Term::detect())
-        .text(&text)
-        .map_err(Fail::from)
+    gea::cmd::support::Emit::plain(&globals).text(&text).map_err(Fail::from)
 }

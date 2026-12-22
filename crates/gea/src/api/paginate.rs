@@ -72,6 +72,11 @@ pub async fn walk(client: &Client, base: &Request, limit: Option<usize>) -> Resu
         }
     };
 
+    // The empty page that confirmed the end is not a page of the collection: dropped, unless it
+    // is the whole collection, which `--slurp` prints as one empty page.
+    if pages.len() > 1 && pages.last().is_some_and(|p| p.as_array().is_some_and(Vec::is_empty)) {
+        pages.pop();
+    }
     Ok(Pages { pages, items, stopped })
 }
 
@@ -135,7 +140,8 @@ mod tests {
 
         let out = walk(&client, &Request::get("/repos/o/r/issues"), None).await.unwrap();
         assert_eq!(out.items, 120, "items past the clamp were dropped");
-        assert_eq!(out.pages.len(), 4, "page boundaries must survive for --slurp");
+        // Three pages for --slurp: the empty page that confirmed the end is not one of them.
+        assert_eq!(out.pages.len(), 3, "page boundaries must survive for --slurp");
         assert_eq!(out.stopped, StopReason::EmptyPage);
         assert_eq!(flatten(out.pages).as_array().map(Vec::len), Some(120));
     }
@@ -166,8 +172,25 @@ mod tests {
         let out = walk(&client, &req, None).await.unwrap();
         assert_eq!(out.items, 14);
         assert_eq!(out.stopped, StopReason::EmptyPage);
+        assert_eq!(out.pages.len(), 2, "the empty page that ended the walk is not a page");
         let sent = t.calls_to(&method("GET"), "/api/v1/repos/o/r/issues");
         assert!(sent.iter().all(|c| c.query.contains("limit=10")), "{sent:?}");
+    }
+
+    /// A collection that is empty is one empty page, for `--slurp` to print as `[[]]`.
+    #[tokio::test]
+    async fn an_empty_collection_is_one_empty_page() {
+        let t = Arc::new(
+            FakeTransport::new()
+                .on(method("GET"), "/api/v1/repos/o/r/issues", Canned::json(200, "[]"))
+                .fallback(Canned::json(404, r#"{"message":"no"}"#)),
+        );
+        let client = Client::builder("https://git.example.org", Auth::token("t"))
+            .transport(t.clone())
+            .build()
+            .unwrap();
+        let out = walk(&client, &Request::get("/repos/o/r/issues"), None).await.unwrap();
+        assert_eq!(out.pages, [serde_json::json!([])]);
     }
 
     #[tokio::test]
