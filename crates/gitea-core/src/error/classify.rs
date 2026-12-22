@@ -640,7 +640,15 @@ fn is_giteas_own_404(method: &str, body: &[u8], path: &str) -> bool {
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
         return matches!(segs.as_slice(), ["user", "blocks", _] | ["orgs", _, "blocks", _]);
     }
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body)
+    is_giteas_own_error(body)
+}
+
+/// Whether `body` is an error in Gitea's own JSON, by what only Gitea puts in one (see
+/// [`is_giteas_own_404`]): a `message` with the `url` of its API docs, `errors`, or the one
+/// handler's `error`.
+pub(crate) fn is_giteas_own_error(body: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_slice::<serde_json::Value>(body.trim_ascii())
     else {
         return false;
     };

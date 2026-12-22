@@ -1286,8 +1286,9 @@ impl Client {
 
     /// `resp`, the final answer to `req` (signed at `signed_at`, when it was), once its `Date` is
     /// read for the signature: only an answer that went through Gitea's own login check, a
-    /// success, a `401`, or an error in Gitea's JSON. A `5xx`, a `429` or a page of something
-    /// before Gitea carries that thing's `Date`, and stands as it is. An error keeps the status.
+    /// success, a `401`, or an error in Gitea's own JSON (by its API docs' `url`). A `5xx`, a
+    /// `429` or a page of something before Gitea carries that thing's `Date`, and stands as it
+    /// is. An error keeps the status.
     async fn clock_checked(
         &self,
         req: &Request,
@@ -1336,7 +1337,7 @@ impl Client {
         bytes: &[u8],
         created: jiff::Timestamp,
     ) -> Option<Error> {
-        if status != 401 && !is_giteas_json(bytes) {
+        if status != 401 && !crate::error::classify::is_giteas_own_error(bytes) {
             return None;
         }
         let date = headers.get(http::header::DATE);
@@ -2530,17 +2531,6 @@ async fn moved(client: reqwest::ClientBuilder, base: &url::Url) -> Option<String
     Some(https.as_str().trim_end_matches('/').to_owned())
 }
 
-/// Whether `body` is an error in Gitea's own JSON: an object with a `message`, an `error` or
-/// `errors`, as its API answers one (`APIError`, services/context/api.go).
-fn is_giteas_json(body: &[u8]) -> bool {
-    match serde_json::from_slice::<serde_json::Value>(body.trim_ascii()) {
-        Ok(serde_json::Value::Object(map)) => {
-            ["message", "error", "errors"].iter().any(|k| map.contains_key(*k))
-        }
-        _ => false,
-    }
-}
-
 /// The page number in a `Link`: all of it that a signed request takes, since a server that chose
 /// the path and query of one could use the signature on another instance that has the key.
 fn page_of(link: &str) -> Option<u32> {
@@ -2952,7 +2942,11 @@ mod tests {
             (signed(), Method::GET, 401, 15, false, false),
             (Auth::token("t"), Method::GET, 200, 3600, true, false),
         ] {
-            let body = if status < 400 { r#"{"login":"x"}"# } else { r#"{"message":"no"}"# };
+            let body = if status < 400 {
+                r#"{"login":"x"}"#
+            } else {
+                r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#
+            };
             let reply = Canned::json(status, body).with_header("date", date(offset));
             let t = Arc::new(FakeTransport::new().on(method.clone(), "/api/v1/user", reply));
             let said = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3004,8 +2998,11 @@ mod tests {
         for (status, offset, skew, hinted) in
             [(404, 3600, true, false), (401, 15, false, true), (404, 0, false, false)]
         {
-            let reply =
-                Canned::json(status, r#"{"message":"no"}"#).with_header("date", date(offset));
+            let reply = Canned::json(
+                status,
+                r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#,
+            )
+            .with_header("date", date(offset));
             let t = Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/user", reply));
             let c = Client::builder("https://git.example.org", signed())
                 .transport(t)
@@ -3136,6 +3133,29 @@ mod tests {
         let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
         assert!(e.to_string().contains("clock"), "{e}");
         assert_eq!(e.ctx.status, Some(404));
+    }
+
+    /// Bug this prevents: a gateway's own JSON error in front of Gitea (Kong's `{"message": …}`,
+    /// with no `url` of Gitea's API docs) read as Gitea's for the clock, so its `Date` made the
+    /// answer a clock error. Only Gitea's own error is read so, by what only Gitea puts in it.
+    #[tokio::test]
+    async fn a_gateways_json_error_is_not_read_for_the_clock() {
+        let date = |secs: i64| {
+            let at = jiff::Timestamp::now().as_second() + secs;
+            let at = jiff::Timestamp::from_second(at).unwrap();
+            jiff::fmt::rfc2822::DateTimePrinter::new().timestamp_to_rfc9110_string(&at).unwrap()
+        };
+        for (body, clock) in [
+            (r#"{"message":"no Route matched with those values"}"#, false),
+            (r#"{"message":"no","url":"https://git.example.org/api/swagger"}"#, true),
+        ] {
+            let reply = Canned::json(404, body).with_header("date", date(3600));
+            let t = Arc::new(FakeTransport::new().on(Method::GET, "/api/v1/repos/o/r", reply));
+            let c =
+                Client::builder("https://git.example.org", signed()).transport(t).build().unwrap();
+            let e = c.value(Request::get("/repos/o/r")).await.unwrap_err();
+            assert_eq!(e.to_string().contains("clock"), clock, "{body}: {e}");
+        }
     }
 
     /// Bug this prevents: a retry re-sending the first attempt's signature, which has expired
