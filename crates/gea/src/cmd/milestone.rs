@@ -13,6 +13,7 @@
 
 use crate::output::table::Cell;
 use clap::{Args as ClapArgs, Subcommand};
+use futures::TryStreamExt;
 use gitea_core::error::Result;
 use gitea_model::{Issue, Milestone};
 
@@ -558,16 +559,27 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
     // `type=issues` by default, for the same reason as `gea issue list`: this endpoint answers
     // with pull requests too. `milestones` takes the title; the id would also work, but the
     // title is what the `Link` header then echoes, which keeps `--paginate` legible in `--debug`.
-    let mut query = gitea_client::query::IssueListIssuesQuery::default()
-        .with_state(a.state.as_query())
-        .with_milestones(&milestone.title);
+    //
+    // A title with a comma cannot go in that filter, which is a comma-separated list of titles
+    // (and of ids, for a piece no title has): `1.0, beta` would be the milestones `1.0` and
+    // ` beta`. Its id would do, unless another milestone is titled like it, since a title is
+    // tried first. So such a milestone's issues are read unfiltered and picked by its id here.
+    let by_title = !milestone.title.contains(',');
+    let mut query =
+        gitea_client::query::IssueListIssuesQuery::default().with_state(a.state.as_query());
+    if by_title {
+        query = query.with_milestones(&milestone.title);
+    }
     if let Some(kind) = a.kind.as_query() {
         query = query.with_type(kind);
     }
     issue_ops::note_pulls(a.kind, &cx.term);
     let window = support::Window::new(a.limit, globals);
-    let found: Vec<Issue> =
-        window.drain(cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query)).await?;
+    let id = milestone.id;
+    let listed = cx.api.issue().list_issues(cx.owner()?, cx.name()?, &query).try_filter(|issue| {
+        futures::future::ready(by_title || issue.milestone.as_ref().is_some_and(|m| m.id == id))
+    });
+    let found: Vec<Issue> = window.drain(listed).await?;
 
     if found.is_empty() && !cx.emit.machine() {
         let (_, many) = a.kind.noun();
@@ -1530,6 +1542,32 @@ mod output_contract {
                 let patches = t::calls(&fake, "PATCH", "/api/v1/repos/o/r/milestones/7");
                 assert_eq!(!patches.is_empty(), sent, "{written}");
             }
+        }
+
+        /// Bug this prevents: `milestone issues 'a, b'` listing the issues of milestones `a` and
+        /// ` b`, or none: the filter is a comma-separated list. Such a milestone's issues are read
+        /// without the filter and picked by its id.
+        #[test]
+        fn issues_of_a_title_with_a_comma_are_picked_by_its_id() {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/repos/o/r/milestones",
+                t::one_page(
+                    r#"[{"id":7,"title":"a, b","state":"open"},{"id":8,"title":"a","state":"open"}]"#,
+                ),
+            );
+            let issues = r#"[{"number":1,"title":"in","state":"open","milestone":{"id":7,"title":"a, b"}},
+                {"number":2,"title":"other","state":"open","milestone":{"id":8,"title":"a"}},
+                {"number":3,"title":"none","state":"open"}]"#;
+            let fake = Arc::new(t::on(fake, "GET", ISSUES, t::one_page(issues)));
+            let argv = ["milestone", "issues", "a, b", "-R", "o/r", "--json", "number"];
+            let (result, out) = t::run_captured(&argv, fake.clone(), t::checkout);
+            result.unwrap();
+            let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(listed, serde_json::json!([{"number": 1}]));
+            let asked = t::calls(&fake, "GET", ISSUES);
+            assert!(asked.iter().all(|c| c.query_param("milestones").is_none()), "{asked:?}");
         }
 
         /// The detail view: progress as a share of everything in the milestone, the due date,
