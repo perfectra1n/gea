@@ -484,11 +484,83 @@ pub async fn run(
                 let place = BaseBranch { slug: &found.slug, name: base, remote: remote.as_deref() };
                 return Err(explain_manual_refusal(err, commit, &place));
             }
-            (Err(err), _) => return Err(err),
+            (Err(err), _) => {
+                let err = blocked_by_dependencies(&api, &found, err).await;
+                return Err(match &strategy {
+                    Strategy::Merge { when: When::ChecksPass, .. } => {
+                        maybe_scheduled(err, &found, rt.host())
+                    }
+                    _ => err,
+                });
+            }
         }
     }
     report(rt, &found, &strategy);
     Ok(())
+}
+
+/// A merge refused with a bare 500, as Gitea answers one blocked by an open dependency (its
+/// `ErrDependenciesLeft` reaches the API as an internal error, whose message only an admin
+/// sees): when the pull request has open dependencies, the refusal names them. Any other error,
+/// or one the dependencies cannot be read for, is returned as it came.
+async fn blocked_by_dependencies(
+    api: &gitea_client::Api,
+    found: &common::Found,
+    err: Error,
+) -> Error {
+    use futures::TryStreamExt;
+    if !matches!(err.kind(), ErrorKind::ServerError { status: 500, .. }) {
+        return err;
+    }
+    let index = found.pr.number.to_string();
+    let q = gitea_client::query::IssueListIssueDependenciesQuery::default();
+    let Ok(deps) = api
+        .issue()
+        .list_issue_dependencies(&found.slug.owner, &found.slug.name, &index, &q)
+        .try_collect::<Vec<_>>()
+        .await
+    else {
+        return err;
+    };
+    let open: Vec<String> = deps
+        .iter()
+        .filter(|d| d.state == gitea_model::StateType::Open)
+        .map(|d| match d.repository.as_ref().map(|r| r.full_name.as_str()) {
+            Some(repo) if !found.slug.is_full_name(repo) => format!("{repo}#{}", d.number),
+            _ => format!("#{}", d.number),
+        })
+        .collect();
+    if open.is_empty() {
+        return err;
+    }
+    Error::new(ErrorKind::StateConflict {
+        resource: Some(format!("pull request #{}", found.pr.number)),
+        state: Some("blocked by open dependencies".to_owned()),
+        server_message: crate::output::table::defang_line(&format!(
+            "#{} depends on {}, which {} still open; Gitea merges it only once {} closed or \
+             merged",
+            found.pr.number,
+            open.join(", "),
+            if open.len() == 1 { "is" } else { "are" },
+            if open.len() == 1 { "that is" } else { "they are" },
+        )),
+    })
+}
+
+/// `--auto` that failed where the server may have scheduled the merge before the failure (the
+/// answer lost, a timeout, a server error after the request): gea cannot tell, so the error says
+/// how to look, and how to cancel a merge that should not happen.
+fn maybe_scheduled(err: Error, found: &common::Found, host: &HostKey) -> Error {
+    if !matches!(err.exit_code(), 6 | 7) {
+        return err;
+    }
+    let n = found.pr.number;
+    let view = found.command(host, &format!("pr view {n}"));
+    let cancel = found.command(host, &format!("pr merge {n} --disable-auto"));
+    err.with_hint(format!(
+        "the server may have scheduled the merge before this failed; `{view}` shows whether it \
+         did, and `{cancel}` cancels it"
+    ))
 }
 
 /// The base branch a manual merge's commit has to be on, and the checkout's remote for its
@@ -1054,6 +1126,62 @@ mod tests {
         let mut argv = vec!["pr", "merge", "5", "-R", "acme/r"];
         argv.extend_from_slice(extra);
         (testing::run_argv(&argv, fake.clone(), testing::checkout), fake)
+    }
+
+    /// Bug this prevents: `pr merge --auto` whose answer was lost (a server error, a timeout)
+    /// failing with no word of the merge the server may have scheduled before it; nothing in gea
+    /// could clear it up afterwards. The error says how to look, and how to cancel it.
+    #[test]
+    fn an_auto_merge_that_may_have_been_scheduled_says_how_to_cancel_it() {
+        let (result, _) = merge_answering(Canned::json(502, r#"{"message":""}"#), &["--auto"]);
+        let err = result.expect_err("a server error");
+        let hint = err.ctx.hint.clone().unwrap_or_default();
+        assert!(hint.contains("may have scheduled the merge"), "{hint}");
+        assert!(
+            hint.contains("`gea pr merge 5 --disable-auto --host forge.test -R acme/r`"),
+            "{hint}"
+        );
+        testing::assert_pasteable(&hint);
+        // A refusal is not a lost answer: nothing was scheduled.
+        let (result, _) =
+            merge_answering(Canned::json(405, r#"{"message":"not allowed"}"#), &["--auto"]);
+        assert!(result.unwrap_err().ctx.hint.is_none_or(|h| !h.contains("--disable-auto")));
+    }
+
+    /// Bug this prevents: a merge blocked by an open dependency shown as a bare 500 (Gitea's
+    /// `ErrDependenciesLeft` is an internal error, its message shown to admins only). The
+    /// refusal names the open dependencies; a 500 with none open stays the server's error.
+    #[test]
+    fn a_merge_blocked_by_an_open_dependency_names_it() {
+        let run = |deps: &'static str| {
+            let pr = r#"{"number":5,"title":"t","state":"open","mergeable":true,
+                "html_url":"https://forge.test/acme/r/pulls/5",
+                "head":{"ref":"feature","sha":"0123456789abcdef0123456789abcdef01234567"},
+                "base":{"ref":"main"}}"#;
+            let fake = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/acme/r/pulls/5",
+                Canned::json(200, pr),
+            );
+            let fake = testing::on_fn(
+                fake,
+                "GET",
+                "/api/v1/repos/acme/r/issues/5/dependencies",
+                move |c| testing::paged(c, deps),
+            );
+            let fake =
+                Arc::new(testing::on(fake, "POST", MERGE, Canned::json(500, r#"{"message":""}"#)));
+            testing::run_argv(&["pr", "merge", "5", "-R", "acme/r"], fake, testing::checkout)
+        };
+        let err = run(r#"[{"number":3,"state":"open"},{"number":4,"state":"closed"},{"number":9,"state":"open","repository":{"full_name":"other/lib"}}]"#)
+            .expect_err("blocked");
+        assert_eq!(err.exit_code(), 1, "{err}");
+        let said = gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(said.contains("#5 depends on #3, other/lib#9, which are still open"), "{said}");
+        assert!(!said.contains("#4"), "{said}");
+        let err = run("[]").expect_err("a server error");
+        assert!(matches!(err.kind(), ErrorKind::ServerError { .. }), "{err:?}");
     }
 
     /// Bug this prevents: a refused merge reported as done, exit 0. The refusal handling for a
