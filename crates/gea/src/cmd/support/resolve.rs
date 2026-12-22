@@ -686,7 +686,9 @@ pub async fn listed_label_names(
 /// Gitea looks a name up as a title, then as an id, and drops one it does not find, so a typo
 /// would list every issue as if it were in the milestone. So each is looked up first, a title
 /// ignoring case, and one the repository does not have is refused. A title several milestones
-/// have as typed is sent as it is; only titles that differ from it in case alone are ambiguous.
+/// have is sent as their ids, since Gitea takes a title as one milestone of it
+/// (`GetMilestoneByRepoIDANDName`); only titles that differ from it in case alone are
+/// ambiguous.
 pub async fn listed_milestone_names(
     api: &Api,
     slug: &RepoSlug,
@@ -698,9 +700,11 @@ pub async fn listed_milestone_names(
     let all = milestones(api, slug).await?;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        // Two milestones may share a title, and Gitea takes one of it: sent as spelled.
-        if let Some(spelled) = one_spelling(all.iter().map(milestone_title), name) {
-            out.push(spelled);
+        let spelled = one_spelling(all.iter().map(milestone_title), name).or_else(|| {
+            pick(&all, name, milestone_title, Matching::IgnoreCase).ok().map(|m| m.title.clone())
+        });
+        if let Some(spelled) = spelled {
+            out.extend(titled(&all, &spelled, slug)?);
             continue;
         }
         match pick(&all, name, milestone_title, Matching::IgnoreCase) {
@@ -719,6 +723,26 @@ pub async fn listed_milestone_names(
         }
     }
     Ok(out)
+}
+
+/// What to send for the milestones of `all` titled `title`: the title, when one has it; their
+/// ids, when several do, which Gitea reads as ids unless a milestone is titled so.
+fn titled(all: &[Milestone], title: &str, slug: &RepoSlug) -> Result<Vec<String>> {
+    let ids: Vec<String> =
+        all.iter().filter(|m| m.title == title).map(|m| m.id.to_string()).collect();
+    if ids.len() < 2 {
+        return Ok(vec![title.to_owned()]);
+    }
+    if let Some(clash) = all.iter().find(|m| ids.contains(&m.title)) {
+        // raw on purpose: names the repository holds, quoted
+        return Err(usage(format!(
+            "{title:?} is the title of milestones {} of {slug}, which Gitea takes one of by \
+             title, and the id {:?} is another milestone's title: rename one of them",
+            ids.join(", "),
+            clash.title
+        )));
+    }
+    Ok(ids)
 }
 
 /// The name of `names` that `typed` is: itself when one is spelled so, or the one spelling the
@@ -1918,5 +1942,23 @@ mod tests {
         let err = branch_tip(&api, &slug, "nope").await.unwrap_err();
         assert_eq!(err.exit_code(), 5);
         assert!(err.answered_not_found() && err.to_string().contains("branch nope"), "{err}");
+    }
+
+    /// A title several milestones share is sent as their ids, unless an id is another
+    /// milestone's title, which Gitea would take instead.
+    #[test]
+    fn a_shared_title_is_sent_as_its_milestones_ids() {
+        let of = |v: serde_json::Value| -> Vec<Milestone> { serde_json::from_value(v).unwrap() };
+        let slug = RepoSlug::new("o", "r");
+        let all = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 8, "title": "v2"}, {"id": 9, "title": "v1"},
+        ]));
+        assert_eq!(titled(&all, "v1", &slug).unwrap(), ["7", "9"]);
+        assert_eq!(titled(&all, "v2", &slug).unwrap(), ["v2"]);
+        let all = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 9, "title": "v1"}, {"id": 10, "title": "9"},
+        ]));
+        let e = titled(&all, "v1", &slug).expect_err("an id is a title");
+        assert_eq!(e.exit_code(), 2, "{e}");
     }
 }

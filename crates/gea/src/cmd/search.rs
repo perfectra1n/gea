@@ -1254,6 +1254,8 @@ mod tests {
         &[(4, &["a"], Some((7, "v1"))), (5, &["b"], None), (6, &["a", "b"], None)];
     /// `b` twice: Gitea lets two labels of a repository share a name.
     const REPO_LABELS: &[&str] = &["a", "b", "rare", "b"];
+    /// `v1` twice: Gitea lets two milestones share a title.
+    const REPO_MILESTONES: &[(i64, &str)] = &[(7, "v1"), (8, "V2"), (9, "v1")];
 
     fn issue_json(
         number: i64,
@@ -1304,7 +1306,16 @@ mod tests {
                 .collect();
             let milestones: Vec<String> = names_in(c, "milestones")
                 .into_iter()
-                .filter(|m| ["v1", "V2", "7", "8"].contains(&m.as_str()))
+                .filter(|m| ["v1", "V2", "7", "8", "9"].contains(&m.as_str()))
+                .collect();
+            // In a repository a title is one milestone of it (`GetMilestoneByRepoIDANDName`):
+            // here the last; and a name that is no title an id.
+            let in_repo: Vec<i64> = milestones
+                .iter()
+                .filter_map(|n| match REPO_MILESTONES.iter().rev().find(|(_, t)| t == n) {
+                    Some((id, _)) => Some(*id),
+                    None => n.parse().ok(),
+                })
                 .collect();
             let page: Vec<_> = HELD
                 .iter()
@@ -1319,8 +1330,9 @@ mod tests {
                 })
                 .filter(|(_, _, m)| {
                     milestones.is_empty()
-                        || m.is_some_and(|(id, title)| {
-                            milestones.iter().any(|n| *n == title || *n == id.to_string())
+                        || m.is_some_and(|(id, title)| match instance {
+                            true => milestones.iter().any(|n| *n == title || *n == id.to_string()),
+                            false => in_repo.contains(&id),
                         })
                 })
                 .map(|(n, l, m)| issue_json(*n, l, *m))
@@ -1560,8 +1572,8 @@ mod tests {
             (&["issue", "list", "-R", "o/r", "-l", "A"], &[4, 6]),
             (&["issue", "list", "-R", "o/r", "-m", "7"], &[4]),
             (&["issue", "list", "-R", "o/r", "-l", "rare"], &[]),
-            // Bug this prevents: a title two milestones share refused as ambiguous, where Gitea
-            // filters by it.
+            // Bug this prevents: a title two milestones share sent as it is, which Gitea reads
+            // as one of them; their ids are sent.
             (&["issue", "list", "-R", "o/r", "-m", "v1"], &[4]),
         ] {
             let (result, _) = listed(argv);
