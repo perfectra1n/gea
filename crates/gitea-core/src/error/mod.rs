@@ -88,7 +88,7 @@ impl Error {
     ) -> Self {
         let server_message = match &mut *self.kind {
             ErrorKind::ResourceNotFound { server_message, .. } => server_message.take(),
-            ErrorKind::RouteNotFound { .. } => None,
+            ErrorKind::RouteNotFound { .. } | ErrorKind::HolderOrRouteNotFound { .. } => None,
             _ => return self,
         };
         *self.kind = ErrorKind::ResourceNotFound {
@@ -109,6 +109,9 @@ impl Error {
             ErrorKind::RepoNotFound { probed: false, .. } => Some(NotFound::Unprobed),
             ErrorKind::RepoNotFound { probed: true, .. } => Some(NotFound::Repository),
             ErrorKind::RouteNotFound { .. } => Some(NotFound::Route),
+            // Either the holder or the route is not there: not there, as a missing route is, to
+            // a caller asking whether what it read exists.
+            ErrorKind::HolderOrRouteNotFound { .. } => Some(NotFound::Route),
             _ => None,
         }
     }
@@ -211,6 +214,7 @@ impl std::error::Error for Error {
             | RepoNotFound { .. }
             | ResourceNotFound { .. }
             | RouteNotFound { .. }
+            | HolderOrRouteNotFound { .. }
             | Conflict { .. }
             | Validation { .. }
             | QuotaExceeded { .. }
@@ -1270,6 +1274,17 @@ pub enum ErrorKind {
         path: String,
         instance: Option<String>,
     },
+    /// A 404 on a route past a user, an organization or a team, whose holder could not be
+    /// checked (the probe was refused, redirected or failed): either the holder is missing or
+    /// this Gitea has no such route, and the message says both, as an unprobed repository's
+    /// does.
+    HolderOrRouteNotFound {
+        kind: Resource,
+        id: String,
+        method: String,
+        path: String,
+        instance: Option<String>,
+    },
     Conflict {
         server_message: String,
     },
@@ -1734,7 +1749,10 @@ impl ErrorKind {
             | OauthRefreshFailed { .. }
             | OauthEntropyUnavailable { .. } => 4,
 
-            RepoNotFound { .. } | ResourceNotFound { .. } | RouteNotFound { .. } => 5,
+            RepoNotFound { .. }
+            | ResourceNotFound { .. }
+            | RouteNotFound { .. }
+            | HolderOrRouteNotFound { .. } => 5,
 
             Dns { .. }
             | Connect { .. }
@@ -1912,6 +1930,7 @@ impl ErrorKind {
             RepoNotFound { .. }
             | ResourceNotFound { .. }
             | RouteNotFound { .. }
+            | HolderOrRouteNotFound { .. }
             | Conflict { .. }
             | Validation { .. }
             | QuotaExceeded { .. }

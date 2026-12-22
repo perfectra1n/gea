@@ -235,6 +235,7 @@ fn transport_retryable(kind: &ErrorKind) -> bool {
         RepoNotFound { .. }
         | ResourceNotFound { .. }
         | RouteNotFound { .. }
+        | HolderOrRouteNotFound { .. }
         | Conflict { .. }
         | Validation { .. }
         | QuotaExceeded { .. }

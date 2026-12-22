@@ -703,10 +703,29 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
     // A route past a user, an organization or a team that names the holder itself: only its own
     // probe can tell a missing holder from a sub-route this Gitea does not have, as the
     // repository's probe does for a repository. Found, or not asked, the route is missing.
-    let names_its_holder =
-        HOLDERS.contains(root) && segs.len() > 2 && segs.get(1) == Some(&id.as_str());
-    let id =
-        if names_its_holder && ctx.holder_probe != RepoProbe::Missing { String::new() } else { id };
+    if names_its_holder(&segs, &id) {
+        match ctx.holder_probe {
+            RepoProbe::Missing => {}
+            // Found: the holder is there, so the route is what this Gitea lacks.
+            RepoProbe::Exists => {
+                return ErrorKind::RouteNotFound {
+                    method: ctx.method.clone(),
+                    path: path.to_owned(),
+                    instance: ctx.instance.clone(),
+                };
+            }
+            // Not checked (a 403, a redirect, a failure, or no probe): either, and said so.
+            RepoProbe::NotAttempted => {
+                return ErrorKind::HolderOrRouteNotFound {
+                    kind,
+                    id,
+                    method: ctx.method.clone(),
+                    path: path.to_owned(),
+                    instance: ctx.instance.clone(),
+                };
+            }
+        }
+    }
     if id.is_empty() {
         // A known root with no identifier in it — `/notifications`, say. Nothing was named, so
         // nothing can be missing; the endpoint must be. (The repository branch above cannot use
@@ -1229,9 +1248,9 @@ fn name_path(
         return named;
     }
     let repo = segs.first() == Some(&"repos") && segs.len() >= 3;
-    // A read or a DELETE names the holder, as `spec_named` reads them; a body-carrying write
-    // does not.
-    let holder = !matches!(method, "POST" | "PUT" | "PATCH");
+    // A read or a DELETE names the holder, as `spec_named` reads them; a body-carrying write to
+    // a repository's collection does not (and outside a repository, it does, as there).
+    let holder = !repo || !matches!(method, "POST" | "PUT" | "PATCH");
     let (kind, id) = resource_of(if repo { &segs[3..] } else { segs }, holder);
     let org = match segs {
         ["orgs", org, _, ..] if kind != Resource::Org => Some((*org).to_owned()),
@@ -1261,18 +1280,39 @@ pub fn repo_slug_of(path: &str) -> Option<String> {
 const HOLDERS: &[&str] = &["users", "orgs", "teams"];
 
 /// The holder a 404 under a user's, an organization's or a team's route warrants probing:
-/// `/users/{u}`, `/orgs/{o}` or `/teams/{id}`, for a path that goes on past it. A path that
-/// ends on the holder needs none: the request was the probe.
-pub fn holder_probe_target(status: u16, path: &str) -> Option<String> {
-    if status != 404 {
+/// `/users/{u}`, `/orgs/{o}` or `/teams/{id}`, for a path that goes on past it and whose 404
+/// would name the holder ([`names_holder`]). A path that ends on the holder needs none: the
+/// request was the probe; nor one whose 404 names something else (a member, a hook).
+pub fn holder_probe_target(status: u16, path: &str, method: &str) -> Option<String> {
+    if status != 404 || !names_holder(path, method) {
         return None;
     }
     let p = api_path(path);
     let segs: Vec<&str> = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    match segs.as_slice() {
-        [root, holder, _, ..] if HOLDERS.contains(root) => Some(format!("/{root}/{holder}")),
-        _ => None,
+    Some(format!("/{}/{}", segs[0], segs[1]))
+}
+
+/// Whether a 404 on `path` for `method` would name its user, organization or team holder,
+/// by the registered routes: what [`holder_probe_target`] probes for.
+pub fn names_holder(path: &str, method: &str) -> bool {
+    names_holder_in(ROUTES.get(), path, method)
+}
+
+/// [`names_holder`] by `routes`.
+fn names_holder_in(routes: Option<&RouteTable>, path: &str, method: &str) -> bool {
+    let p = api_path(path);
+    let segs: Vec<&str> = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 3 {
+        return false;
     }
+    let (_, id, _) = name_path(routes, &segs, method);
+    names_its_holder(&segs, &id)
+}
+
+/// Whether `id`, what a 404 on `segs` names, is the user, organization or team the path goes
+/// on past.
+fn names_its_holder(segs: &[&str], id: &str) -> bool {
+    segs.len() > 2 && HOLDERS.contains(&segs[0]) && segs[1] == id
 }
 
 /// Whether a 404 on this path warrants the one cheap `GET /repos/{owner}/{repo}` probe.
@@ -1923,9 +1963,20 @@ mod tests {
             match classify_404(&ServerBody::default(), path, &c) {
                 ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
                 ErrorKind::RouteNotFound { .. } => (UNNAMED, "<route>".to_owned()),
+                ErrorKind::HolderOrRouteNotFound { kind, .. } => (kind, "<either>".to_owned()),
                 other => panic!("{path}: {other:?}"),
             }
         };
+        // A holder is probed only when what the route would name is the holder.
+        for (method, path) in [
+            ("DELETE", "/orgs/acme/members/bob"),
+            ("GET", "/orgs/acme/hooks/3"),
+            ("GET", "/teams/7/repos/o/r"),
+            ("GET", "/orgs/acme/actions/variables"),
+            ("GET", "/users/alice"),
+        ] {
+            assert!(!names_holder_in(Some(spec_table()), path, method), "{method} {path}");
+        }
         for (method, path, kind, id) in [
             ("GET", "/users/alice/activities/feeds", Resource::User, "alice"),
             ("GET", "/teams/7/activities/feeds", Resource::Team, "7"),
@@ -1933,25 +1984,28 @@ mod tests {
         ] {
             let missing = classify_with(method, path, RepoProbe::Missing);
             assert_eq!(missing, (kind, id.to_owned()), "{path}");
-            for probe in [RepoProbe::Exists, RepoProbe::NotAttempted] {
-                let (_, id) = classify_with(method, path, probe);
-                assert_eq!(id, "<route>", "{path} with {probe:?}");
-            }
+            let (_, found) = classify_with(method, path, RepoProbe::Exists);
+            assert_eq!(found, "<route>", "{path} with its holder found");
+            // Not asked (a 403, a redirect, a failure): either, and said so.
+            let (_, unprobed) = classify_with(method, path, RepoProbe::NotAttempted);
+            assert_eq!(unprobed, "<either>", "{path} with its holder not checked");
+            assert!(names_holder_in(Some(spec_table()), path, method), "{method} {path}");
         }
         assert_eq!(
             classify_with("GET", "/users/alice", RepoProbe::NotAttempted),
             (Resource::User, "alice".to_owned())
         );
         assert_eq!(
-            holder_probe_target(404, "/api/v1/users/alice/activities/feeds").as_deref(),
+            holder_probe_target(404, "/api/v1/users/alice/activities/feeds", "GET").as_deref(),
             Some("/users/alice")
         );
         assert_eq!(
-            holder_probe_target(404, "/api/v1/orgs/acme/teams").as_deref(),
+            holder_probe_target(404, "/api/v1/orgs/acme/teams", "POST").as_deref(),
             Some("/orgs/acme")
         );
-        assert_eq!(holder_probe_target(404, "/api/v1/users/alice"), None);
-        assert_eq!(holder_probe_target(500, "/api/v1/users/alice/feeds"), None);
+        assert_eq!(holder_probe_target(404, "/api/v1/users/alice", "GET"), None);
+        assert_eq!(holder_probe_target(500, "/api/v1/users/alice/feeds", "GET"), None);
+        assert_eq!(holder_probe_target(404, "/api/v1/orgs/acme/hooks/3", "GET"), None);
         // A path of one word, a known root alone, names nothing: the route is missing.
         assert_eq!(classify_with("GET", "/settings", RepoProbe::NotAttempted).1, "<route>");
         assert_eq!(classify_with("GET", "/repos", RepoProbe::NotAttempted).1, "<route>");

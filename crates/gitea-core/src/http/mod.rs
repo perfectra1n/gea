@@ -1629,7 +1629,7 @@ impl Client {
         }
         // And for a user's, an organization's or a team's sub-route, the holder.
         if self.inner.probe_404
-            && let Some(holder) = classify::holder_probe_target(status, &path)
+            && let Some(holder) = classify::holder_probe_target(status, &path, req.method.as_str())
         {
             cctx.holder_probe = self.probe_path(&holder).await;
         }
@@ -2976,6 +2976,19 @@ mod tests {
             panic!("expected ResourceNotFound, got {:?}", e.kind());
         };
         assert_eq!((*kind, id.as_str()), (crate::error::Resource::User, "alice"));
+    }
+
+    /// No probe where the route would not name the holder: a member's DELETE names the member.
+    #[tokio::test]
+    async fn a_404_that_names_no_holder_fires_no_probe() {
+        let t = Arc::new(FakeTransport::new().on(
+            Method::DELETE,
+            "/api/v1/orgs/acme/members/bob",
+            Canned::json(404, r#"{"message":"not found"}"#),
+        ));
+        let c = client_from(t.clone());
+        let _ = c.value(Request::delete("/orgs/acme/members/bob")).await.unwrap_err();
+        assert_eq!(t.call_count(), 1, "no probe");
     }
 
     #[tokio::test]
