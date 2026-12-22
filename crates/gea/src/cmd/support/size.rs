@@ -24,73 +24,115 @@ use gitea_core::error::Result;
 /// "no limit", as Gitea spells it.
 pub const UNLIMITED: i64 = -1;
 
-const KIB: f64 = 1024.0;
+/// The binary units above bytes, smallest first; unit `i` is `1024^(i + 1)` bytes.
+const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
 
-/// A byte count for a human: `1.5 GiB`, `912 B`, `unlimited`.
+/// More decimal places than this in a typed size is not a size anyone means, and keeps the
+/// arithmetic below inside `u128`.
+const MAX_DECIMALS: usize = 20;
+
+/// The bytes in unit `i` of [`UNITS`].
+fn unit_bytes(i: usize) -> u128 {
+    1u128 << (10 * (i + 1))
+}
+
+/// A byte count for a human: `1.5 GiB`, `912 B`, `unlimited`, `~10.4 GiB`.
+///
+/// Exact when it can be: a whole number of a unit, or a whole number of tenths of one, prints
+/// as such and [`parse`] reads it back to the same bytes. Anything else is rounded to a tenth
+/// and marked `~`, because `10 GiB` for 10.4 GiB reads back 400 MiB smaller; [`parse`] refuses
+/// the mark rather than take an approximation for the real size. Integer arithmetic
+/// throughout, so no size is off by what a float could not hold.
 pub fn human(bytes: i64) -> String {
     if bytes == UNLIMITED {
         return "unlimited".to_owned();
     }
     // Any other negative is not something Gitea documents. Printing it rather than clamping
     // keeps the surprise visible instead of turning it into a plausible-looking number.
-    if bytes < 0 {
+    let Ok(b) = u128::try_from(bytes) else {
+        return format!("{bytes} B");
+    };
+    if b < 1024 {
         return format!("{bytes} B");
     }
-    let mut value = bytes as f64;
-    for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
-        if value < KIB || unit == "PiB" {
-            return if unit == "B" {
-                format!("{bytes} B")
-            } else if value < 10.0 {
-                // One decimal below 10 so `1.5 GiB` and `9.8 GiB` keep their precision, and
-                // none above it so a table column does not wobble between `12.0` and `12`.
-                format!("{value:.1} {unit}")
-            } else {
-                format!("{:.0} {unit}", value)
-            };
+    let mut i = (0..UNITS.len()).rev().find(|&i| b >= unit_bytes(i)).unwrap_or(0);
+    loop {
+        let unit = unit_bytes(i);
+        if b % unit == 0 {
+            return format!("{} {}", b / unit, UNITS[i]);
         }
-        value /= KIB;
+        if b * 10 % unit == 0 {
+            let tenths = b * 10 / unit;
+            return format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[i]);
+        }
+        let tenths = (b * 20 + unit) / (2 * unit);
+        // `1048575` rounds to 1024.0 KiB, which is a mebibyte and is said as one.
+        if tenths >= 10_240 && i + 1 < UNITS.len() {
+            i += 1;
+            continue;
+        }
+        return format!("~{}.{} {}", tenths / 10, tenths % 10, UNITS[i]);
     }
-    unreachable!("the loop returns on PiB")
 }
 
 /// A size a user typed: `10GiB`, `500 MB`, `1024`, `-1`, `unlimited`.
 ///
 /// A bare number is bytes, matching the API. That is safe here in a way it is not for durations:
-/// the API's unit *is* bytes and there is no plausible second reading.
+/// the API's unit *is* bytes and there is no plausible second reading. Read exactly, in
+/// integers: a fraction of a unit rounds to the nearest byte, and a size `i64` cannot hold, or a
+/// non-zero one that rounds to no bytes at all, is refused rather than clamped or zeroed.
 pub fn parse(input: &str) -> Result<i64> {
     let text = input.trim();
     let lower = text.to_ascii_lowercase();
     if matches!(lower.as_str(), "unlimited" | "none" | "-1" | "inf" | "infinite") {
         return Ok(UNLIMITED);
     }
-    let digits =
-        text.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-').unwrap_or(text.len());
-    if digits == 0 {
-        return Err(bad(input));
+    if text.starts_with('~') {
+        return Err(usage(format!(
+            "{input:?} is an approximate size, as gea prints one that is not exact; write the \
+             exact size, in bytes (1048576) or a unit (512MiB, 10G)"
+        )));
     }
-    let number: f64 = text[..digits].parse().map_err(|_| bad(input))?;
-    if number < 0.0 {
+    let digits = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let number = &text[..digits];
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || fraction.contains('.')
+        || fraction.len() > MAX_DECIMALS
+    {
         return Err(bad(input));
     }
     let suffix = text[digits..].trim().to_ascii_lowercase();
-    let multiplier: f64 = match suffix.as_str() {
-        "" | "b" => 1.0,
+    let unit: u128 = match suffix.as_str() {
+        "" | "b" => 1,
         // `kb` is accepted as binary rather than decimal on purpose: someone typing `--limit
         // 10GB` at a shell means the same thing they mean by `10G`, and a 7% surprise in a quota
         // is worse than a pedantic unit.
-        "k" | "kb" | "kib" => KIB,
-        "m" | "mb" | "mib" => KIB * KIB,
-        "g" | "gb" | "gib" => KIB * KIB * KIB,
-        "t" | "tb" | "tib" => KIB * KIB * KIB * KIB,
-        "p" | "pb" | "pib" => KIB * KIB * KIB * KIB * KIB,
+        "k" | "kb" | "kib" => unit_bytes(0),
+        "m" | "mb" | "mib" => unit_bytes(1),
+        "g" | "gb" | "gib" => unit_bytes(2),
+        "t" | "tb" | "tib" => unit_bytes(3),
+        "p" | "pb" | "pib" => unit_bytes(4),
         _ => return Err(bad(input)),
     };
-    let bytes = (number * multiplier).round();
-    if bytes > i64::MAX as f64 {
-        return Err(bad(input));
+    let whole: u128 = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| bad(input))? };
+    let (numerator, scale) = if fraction.is_empty() {
+        (0, 1)
+    } else {
+        (fraction.parse::<u128>().map_err(|_| bad(input))?, 10u128.pow(fraction.len() as u32))
+    };
+    // Half a byte rounds up; `numerator < scale <= 10^20` and `unit <= 2^50`, so no overflow.
+    let part = (numerator * unit * 2 + scale) / (2 * scale);
+    let bytes = whole.checked_mul(unit).and_then(|w| w.checked_add(part));
+    let bytes = bytes.and_then(|b| i64::try_from(b).ok()).ok_or_else(|| {
+        usage(format!("{input:?} is larger than the largest size Gitea can store, 8 EiB"))
+    })?;
+    if bytes == 0 && (whole > 0 || numerator > 0) {
+        return Err(usage(format!(
+            "{input:?} is less than one byte; write a size of at least 1, or 0 for none"
+        )));
     }
-    Ok(bytes as i64)
+    Ok(bytes)
 }
 
 fn bad(input: &str) -> gitea_core::Error {
@@ -144,7 +186,7 @@ mod tests {
     fn sizes_render_in_binary_units_labelled_as_binary() {
         assert_eq!(human(0), "0 B");
         assert_eq!(human(912), "912 B");
-        assert_eq!(human(1_024), "1.0 KiB");
+        assert_eq!(human(1_024), "1 KiB");
         assert_eq!(human(1_536), "1.5 KiB");
         assert_eq!(human(10 * 1_024), "10 KiB");
         assert_eq!(human(1_610_612_736), "1.5 GiB");
@@ -181,6 +223,60 @@ mod tests {
         for bytes in [0i64, 1_024, 536_870_912, 10_737_418_240] {
             let text = human(bytes);
             assert_eq!(parse(&text).unwrap(), bytes, "{text:?}");
+        }
+    }
+
+    /// Bug this prevents: a whole number of bytes going through `f64`, which has 53 bits, so
+    /// a large exact size came back as a neighbour; a size past `i64` clamped to the maximum
+    /// instead of being refused; and a tiny non-zero size rounding to zero bytes.
+    #[test]
+    fn sizes_parse_exactly_and_refuse_what_they_cannot_hold() {
+        assert_eq!(parse("9007199254740993").unwrap(), 9_007_199_254_740_993);
+        assert_eq!(parse("9223372036854775807").unwrap(), i64::MAX);
+        assert_eq!(parse("8191P").unwrap(), 8_191 * (1 << 50));
+        assert_eq!(parse("0.5K").unwrap(), 512);
+        assert_eq!(parse("10.4G").unwrap(), 11_166_914_970);
+        for input in ["8192P", "9223372036854775808", "0.0001K", "1e3", ".", "~10.4 GiB"] {
+            let e = parse(input).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{input:?}");
+        }
+        assert_eq!(parse("0").unwrap(), 0);
+        assert_eq!(parse("0.0K").unwrap(), 0);
+    }
+
+    /// Bug this prevents: `10.4 GiB` printed as `10 GiB`, which reads back 400 MiB smaller,
+    /// and 1048575 bytes printed as `1024 KiB`. An exact size prints exactly and parses back to
+    /// itself; one that is not is marked `~`, and parsing refuses it rather than guess.
+    #[test]
+    fn a_printed_size_is_exact_or_says_it_is_not() {
+        assert_eq!(human(11_166_914_970), "~10.4 GiB");
+        assert_eq!(human(1_048_575), "~1.0 MiB");
+        assert_eq!(human(10 * 1_024), "10 KiB");
+        assert_eq!(human(1_536), "1.5 KiB");
+        assert_eq!(human(i64::MAX), "~8192.0 PiB");
+        // A property over many sizes: exact ones round-trip; approximate ones are within half a
+        // tenth of their unit, and never shown at 1024 of a unit.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for i in 0..20_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = i64::try_from(x >> (1 + i % 63)).unwrap();
+            let text = human(bytes);
+            match text.strip_prefix('~') {
+                None => assert_eq!(parse(&text).unwrap(), bytes, "{bytes} printed {text:?}"),
+                Some(approx) => {
+                    let (number, unit) = approx.split_once(' ').unwrap();
+                    let shown = parse(approx).unwrap_or(i64::MAX);
+                    let tenth = parse(&format!("0.1 {unit}")).unwrap();
+                    assert!(
+                        shown.abs_diff(bytes) <= tenth.unsigned_abs() / 2 + 1,
+                        "{bytes}: {text}"
+                    );
+                    assert!(unit == "PiB" || !number.starts_with("1024"), "{bytes}: {text}");
+                    assert!(parse(&text).is_err(), "{text:?} must not parse");
+                }
+            }
         }
     }
 

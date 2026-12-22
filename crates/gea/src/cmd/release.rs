@@ -2388,7 +2388,7 @@ mod tests {
         assert_eq!(upload.method.as_str(), "POST");
         assert!(upload.url.ends_with("/releases/<new release>/assets"), "{}", upload.url);
         let WithheldBody::Described(text) = &upload.body else { panic!("{:?}", upload.body) };
-        assert!(text.starts_with("a.tgz (2.0 KiB)"), "{text}");
+        assert!(text.starts_with("a.tgz (2 KiB)"), "{text}");
     }
 
     /// The commands a release error suggests reach this repository wherever they are pasted.

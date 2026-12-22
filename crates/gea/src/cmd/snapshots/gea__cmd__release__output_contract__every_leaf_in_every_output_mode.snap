@@ -1,5 +1,6 @@
 ---
 source: crates/gea/src/cmd/release.rs
+assertion_line: 3434
 expression: "report.replace(&root, \"[tmp]\")"
 ---
 $ gea release list
@@ -47,7 +48,7 @@ v1.0.0 — First
 release • published by alice
 
 notes here
-gea-x86_64.tar.gz	2.0 KiB	7
+gea-x86_64.tar.gz	2 KiB	7
 checksums.txt	64 B	1
 
 https://forge.test/o/r/releases/tag/v1.0.0
@@ -204,7 +205,7 @@ v1.0.0 — First
 release • published by alice
 
 notes here
-gea-x86_64.tar.gz	2.0 KiB	7
+gea-x86_64.tar.gz	2 KiB	7
 checksums.txt	64 B	1
 
 https://forge.test/o/r/releases/tag/v1.0.0
