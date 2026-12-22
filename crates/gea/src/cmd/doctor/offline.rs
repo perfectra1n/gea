@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use gitea_core::config::{Config, ConfigDirSource, Env, GitProtocol, HostEntry, Hosts, Origin};
+use gitea_core::config::{
+    Config, ConfigDirSource, Env, GitProtocol, HostEntry, HostPart, Hosts, Origin,
+};
 use gitea_core::context::GitCtx;
 use gitea_core::context::remote_url::{self, Resolution};
 use gitea_core::error::render::{self, Command};
@@ -412,12 +414,22 @@ pub fn git(git: &dyn GitCtx, local: &Local<'_>) -> Check {
                     Some(Ok(hosts)) => crate::cmd::auth::setup_git::paths_missing(git, hosts),
                     _ => Vec::new(),
                 };
-                if !unsent.iter().any(|m| m.url == entry.url.trim_end_matches('/')) {
+                // An instance on this one's address whose requests git sends without the path.
+                let on_this_address: Vec<&str> = unsent
+                    .iter()
+                    .filter(|m| entry.name.same_host(&m.url, HostPart::Authority))
+                    .map(|m| m.url.as_str())
+                    .collect();
+                if on_this_address.is_empty() {
                     return check;
                 }
                 // Said beside what the helper check found, which it does not replace.
-                let note = "git asks gea about it without the repository's path, which another \
-                            instance gea knows on that address needs";
+                let note = format!(
+                    "git asks gea about {} without the repository's path, which gea needs to tell \
+                     it from {} on the same address",
+                    on_this_address.join(", "),
+                    entry.url
+                );
                 let fix = check.fix.clone().or_else(|| Some(setup()));
                 Check::warning(CheckName::Git, format!("{}; {note}", check.detail), fix)
             } else {

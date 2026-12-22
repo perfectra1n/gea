@@ -443,7 +443,14 @@ pub(crate) fn paths_missing(git: &dyn GitCtx, hosts: &Hosts) -> Vec<MissingPath>
         if gea_helper_path(value.trim()).is_none() {
             continue;
         }
-        for url in needing_the_path(hosts.hosts(), entry) {
+        // The root's requests are answered without a path (the helper takes a request with
+        // none for the instance at the root); one under a prefix needs it.
+        let under_a_prefix = |url: &String| {
+            hosts.hosts().iter().any(|h| {
+                h.url.trim_end_matches('/') == url && !h.name.as_read().subpath().is_empty()
+            })
+        };
+        for url in needing_the_path(hosts.hosts(), entry).into_iter().filter(under_a_prefix) {
             let sent =
                 read(&["config", "--type=bool", "--get-urlmatch", "credential.useHttpPath", &url])
                     .is_some_and(|v| v == "true");

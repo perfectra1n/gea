@@ -252,7 +252,8 @@ fn a_password_in_a_saved_address_is_never_printed() {
 
 /// Bug this prevents: the credential helper answering git, which named no path, with the token
 /// of the instance at the root of an address another saved instance shares under a prefix. git
-/// leaves the path out unless asked for it, so such a request can mean either instance.
+/// leaves the path out unless asked for it, which `setup-git` does for every instance under a
+/// prefix: a request without one is the root's, or, with none at the root, could be any.
 #[test]
 fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
     let dir = tmp();
@@ -263,6 +264,8 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
             host_entry("h.test", "https://h.test", "root-token"),
             host_entry("h.test/sub", "https://h.test/sub", "sub-token"),
             host_entry("one.test", "https://one.test", "one-token"),
+            host_entry("two.test/a", "https://two.test/a", "a-token"),
+            host_entry("two.test/b", "https://two.test/b", "b-token"),
         ],
     );
     let get = |request: &str| {
@@ -274,7 +277,13 @@ fn the_credential_helper_does_not_guess_between_instances_on_one_address() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     };
-    let (said, why) = get("protocol=https\nhost=h.test");
+    // No path on an address with an instance at its root is that instance: setup-git has git
+    // send the path for every instance under a prefix, so only the root's requests lack one,
+    // as they do in a configuration an earlier setup-git wrote.
+    let (said, _) = get("protocol=https\nhost=h.test");
+    assert!(said.contains("password=root-token\n"), "{said}");
+    // With none at the root, no path could mean any of them, and nothing is answered.
+    let (said, why) = get("protocol=https\nhost=two.test");
     assert_eq!(said, "", "answered without a path");
     assert!(why.contains("setup-git"), "{why}");
     for (request, token) in [
@@ -567,7 +576,7 @@ fn saving_an_instance_beside_one_set_up_for_git_keeps_git_answered() {
         let out = std::process::Command::new("git")
             .args(["config", "--file"])
             .arg(&gitconfig)
-            .args(["--get", &format!("credential.{base}.useHttpPath")])
+            .args(["--get", &format!("credential.{base}/sub.useHttpPath")])
             .output()
             .expect("git runs");
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
@@ -582,7 +591,7 @@ fn saving_an_instance_beside_one_set_up_for_git_keeps_git_answered() {
     std::fs::write(dir.path().join("hosts.toml"), format!("{saved}{sub}")).unwrap();
     let out = gea().args(["auth", "status"]).output().expect("runs");
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains(&format!("git asks gea about {base} without")), "{said}");
+    assert!(said.contains(&format!("git asks gea about {base}/sub without")), "{said}");
     std::fs::write(dir.path().join("hosts.toml"), saved).unwrap();
 
     // A dry run of the login is refused before anything, git's configuration included.
@@ -702,7 +711,7 @@ fn the_path_is_sent_only_where_gea_answers_git() {
         }
     });
     let name = base.trim_start_matches("http://").to_owned();
-    let key = format!("credential.{base}.useHttpPath");
+    let key = format!("credential.{base}/sub.useHttpPath");
     let git_in = |dir: &std::path::Path, home: &std::path::Path, args: &[&str]| {
         let out = std::process::Command::new("git")
             .args(args)
@@ -797,7 +806,7 @@ fn a_missing_path_is_said_beside_the_helper_check_and_read_as_git_reads_it() {
     assert!(said.contains("not an executable file"), "{said}");
     assert!(said.contains("without the repository's path"), "{said}");
 
-    set(&format!("credential.{base}.useHttpPath"), "yes");
+    set(&format!("credential.{base}/sub.useHttpPath"), "yes");
     for args in [&["doctor"][..], &["auth", "status"]] {
         let said = gea(args);
         assert!(!said.contains("without the repository's path"), "{args:?}: {said}");

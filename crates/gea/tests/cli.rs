@@ -912,10 +912,10 @@ fn the_credential_helper_reads_git_s_host_as_a_saved_host() {
             "{request}: {said}"
         );
     }
-    // Without a path, `bücher.example` is either of two saved instances, and neither is answered.
-    for request in
-        ["host=bücher.example\n", "host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"]
-    {
+    // Without a path, `bücher.example` is the instance at its root; 127.0.0.1:3000 has none.
+    let said = get("protocol=https\nhost=bücher.example\n\n");
+    assert!(said.contains("username=root\npassword=root-token\n"), "{said}");
+    for request in ["host=0x7f.1:3000\n", "host=127.0.0.1:3000\npath=o/r.git\n"] {
         assert_eq!(get(&format!("protocol=https\n{request}\n")), "", "{request}");
     }
 }

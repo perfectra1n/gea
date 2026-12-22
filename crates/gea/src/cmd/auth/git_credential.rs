@@ -256,15 +256,23 @@ fn lookup(
     // Every saved host on git's `host=` is a candidate, a root install among them, so a host
     // that matches nothing here is not saved. One saved under two names is answered with nothing,
     // and the reason goes to stderr, where the user sees why git is asking for a password.
-    // Several instances on one address are told apart by the path alone, which git sends only
-    // when `auth setup-git` asked it to: without one, this could be about any of them.
-    let sharing =
-        setup.hosts.hosts().iter().filter(|h| h.name.same_host(host, HostPart::Authority)).count();
-    if split_segments(path).is_empty() && sharing > 1 {
+    // Several instances on one address are told apart by the path, which git sends only when
+    // `auth setup-git` asked it to, and it always asked for an instance under a prefix. So git
+    // naming no path is asking about the one at the root of the address, when one is saved; with
+    // none there it could be about any of them, and nothing is answered.
+    let sharing: Vec<_> = setup
+        .hosts
+        .hosts()
+        .iter()
+        .filter(|h| h.name.same_host(host, HostPart::Authority))
+        .collect();
+    let root_saved = sharing.iter().any(|h| h.name.as_read().subpath().is_empty());
+    if split_segments(path).is_empty() && sharing.len() > 1 && !root_saved {
         say(
             format!(
-                "more than one instance gea knows is on {host}, and git did not say which it is \
-                 asking about; run `gea auth setup-git --host HOST` for each one you use there"
+                "more than one instance gea knows is on {host}, none at its root, and git did \
+                 not say which it is asking about; run `gea auth setup-git --host HOST` for \
+                 each one you use there"
             ),
             Remedy::None,
         );
