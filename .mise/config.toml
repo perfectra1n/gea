@@ -1015,9 +1015,17 @@ mkdir -p "$out"
 # on every platform. This also keeps the build matrix from ever needing to RUN
 # the binary it just produced, which it could not do for x86_64-apple-darwin
 # (built on an arm64 runner) or for either musl target on a glibc runner.
+# Run as a bare `gea` found on PATH, so the PowerShell script names no path from this machine
+# (it calls the program it was written by, as clap's does).
+cargo build --locked -q -p gea
+bin="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)"
 for shell in bash zsh fish powershell elvish; do
-  cargo run --locked -q -p gea -- completion "$shell" > "$out/gea.$shell"
+  PATH="$bin:$PATH" gea completion "$shell" > "$out/gea.$shell"
 done
+if grep -q "program = '/" "$out/gea.powershell"; then
+  echo "error: the PowerShell script names a path from this machine" >&2
+  exit 1
+fi
 ls -la "$out"
 '''
 

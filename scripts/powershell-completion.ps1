@@ -102,6 +102,23 @@ $out = @(pwsh -NoProfile -NonInteractive -Command $strict 2>&1 | ForEach-Object 
 Check 'completion completes under strict mode with no last exit code' (@($out | Where-Object { $_ -match '^found=.*\bissue\b' }).Count -eq 1) "$out"
 Check 'completion leaves no last exit code where there was none' (@($out | Where-Object { $_ -eq 'left=False' }).Count -eq 1) "$out"
 
+# Registered from a gea that is not on PATH, in a directory with a space in its name: the
+# script calls that gea, not whichever `gea` PATH finds (here, none).
+$elsewhere = Join-Path $config 'my bin'
+New-Item -ItemType Directory -Path $elsewhere | Out-Null
+Copy-Item (Get-Command gea -CommandType Application).Source (Join-Path $elsewhere 'gea')
+$offPath = @'
+param($gea)
+$env:PATH = '/usr/bin:/bin'
+& $gea completion powershell | Out-String | Invoke-Expression
+$r = TabExpansion2 -inputScript 'gea iss' -cursorColumn 7
+"found=" + (@($r.CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' ')
+'@
+$script = Join-Path $config 'off-path.ps1'
+Set-Content -Path $script -Value $offPath
+$out = @(pwsh -NoProfile -NonInteractive -File $script (Join-Path $elsewhere 'gea') 2>&1 | ForEach-Object { "$_" })
+Check 'a gea registered from off PATH completes through itself' (@($out | Where-Object { $_ -match '^found=.*\bissue\b' }).Count -eq 1) "$out"
+
 # (b) Nothing on the line runs. clap's script rebuilt the line and ran it through
 # Invoke-Expression, so a redirect truncated the file and a subexpression ran.
 Set-Content -Path keep.txt -Value 'precious'
@@ -226,9 +243,12 @@ $null = Wait-Job $server -Timeout 10
 Remove-Job $server -Force -ErrorAction Ignore
 
 # An empty line in gea's answer is no candidate, and the rest are still offered.
+# Registered as a gea on PATH writes it, so the stand-in function below is the gea it calls.
+(gea completion powershell | Out-String) -replace "\`$program = '[^']*'", "`$program = 'gea'" | Invoke-Expression
 function global:gea { ''; "fake`thelp" }
 $fake = Complete 'gea x'
 Remove-Item Function:\gea
+gea completion powershell | Out-String | Invoke-Expression
 Check 'an empty answer line is skipped, not an error' ($fake -contains 'fake') "$fake"
 
 Check 'nothing was left set after all of it' (($null -eq $env:GEA_COMPLETE) -and ($null -eq $env:_GEA_COMP_WORDS))

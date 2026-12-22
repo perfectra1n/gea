@@ -155,6 +155,15 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// The script that calls back into `gea` by name (found on `PATH`, so a script generated once
 /// and shipped in a release archive works wherever gea is installed), ending with [`marker`].
 pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    write_dynamic_for(shell, &completer_program(), out)
+}
+
+/// [`write_dynamic`], with the PowerShell script calling `program` (see [`powershell_script`]).
+fn write_dynamic_for(
+    shell: Shell,
+    program: &str,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
     let mut script = Vec::new();
     shell.env_completer().write_registration(VAR, "gea", "gea", "gea", &mut script)?;
     let script = String::from_utf8_lossy(&script);
@@ -165,7 +174,7 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
         Shell::Bash => out.write_all(script.replace(BASH_ANCHOR, BASH_LINE).as_bytes())?,
         // clap's PowerShell script runs `Invoke-Expression` over the line, which runs what is
         // on it; gea's takes the words as text instead (see [`POWERSHELL`]).
-        Shell::PowerShell => out.write_all(POWERSHELL.as_bytes())?,
+        Shell::PowerShell => out.write_all(powershell_script(program).as_bytes())?,
         Shell::Zsh | Shell::Fish | Shell::Elvish => {
             out.write_all(script.as_bytes())?;
         }
@@ -178,6 +187,29 @@ pub fn write_dynamic(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Res
         writeln!(out, "{ZSH_AUTOLOAD}")?;
     }
     writeln!(out, "{}", marker(Kind::Dynamic))
+}
+
+/// The program the PowerShell script calls to complete, as clap's registration names it: the one
+/// gea was run as (`argv[0]`), made absolute when it names a directory, so a gea run from a path
+/// that is not on `PATH` is the one that completes; a bare name is looked up on `PATH`. The
+/// release archives' scripts are written by a `gea` found on `PATH`, so they name no path.
+fn completer_program() -> String {
+    let Some(argv0) = std::env::args_os().next() else { return "gea".to_owned() };
+    let path = std::path::PathBuf::from(argv0);
+    let path = if path.components().count() > 1 && path.is_relative() {
+        std::env::current_dir().map_or(path.clone(), |d| d.join(&path))
+    } else {
+        path
+    };
+    path.to_string_lossy().into_owned()
+}
+
+/// [`POWERSHELL`] calling `program`, quoted as PowerShell reads a single-quoted string. A path
+/// that is gone by the time of a TAB (gea moved, or upgraded elsewhere) falls back to the `gea`
+/// on `PATH`.
+pub fn powershell_script(program: &str) -> String {
+    let quoted = format!("'{}'", program.replace('\'', "''"));
+    POWERSHELL.replace("$program = 'gea'", &format!("$program = {quoted}"))
 }
 
 /// gea's PowerShell registration, in place of clap's, which ran `Invoke-Expression` over the
@@ -237,13 +269,16 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     # Legacy argument passing) drops an empty argument to a native command. Running gea sets
     # $LASTEXITCODE, which is put back as it was, or removed if there was none (read so that
     # strict mode does not throw on one that is not there).
+    # The gea that wrote this script, or the one on PATH once that is gone.
+    $program = 'gea'
+    if ($program -ne 'gea' -and -not (Test-Path -LiteralPath $program -PathType Leaf)) { $program = 'gea' }
     $hadCode = Test-Path Variable:global:LASTEXITCODE
     $code = if ($hadCode) { (Get-Variable -Scope Global -Name LASTEXITCODE).Value }
     $before = $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS
     try {
         $env:GEA_COMPLETE = 'powershell'
         $env:_GEA_COMP_WORDS = $words -join [char]31
-        $results = @(& gea -- gea 2>$null)
+        $results = @(& $program -- gea 2>$null)
         foreach ($line in $results) {
             $value, $help = "$line" -split "`t", 2
             if (-not $value) { continue }
@@ -445,7 +480,8 @@ mod tests {
     fn script(shell: Shell, dynamic: bool) -> String {
         let mut buf = Vec::new();
         match dynamic {
-            true => write_dynamic(shell, &mut buf).unwrap(),
+            // As the release archives' scripts are written: by a `gea` found on PATH.
+            true => write_dynamic_for(shell, "gea", &mut buf).unwrap(),
             false => write_static(shell, &mut buf).unwrap(),
         }
         String::from_utf8(buf).expect("scripts are UTF-8")
@@ -553,6 +589,19 @@ mod tests {
     /// script. gea's own script takes the words from the parsed command's elements as text,
     /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
     /// evaluates the line.
+    /// Bug this prevents: the PowerShell script calling whichever `gea` is on `PATH` (or none),
+    /// rather than the gea that wrote it, as clap's script does: a gea run from a directory not
+    /// on `PATH` completed nothing, or through another version.
+    #[test]
+    fn the_powershell_script_calls_the_gea_that_wrote_it() {
+        let ps = powershell_script("/opt/my gea's/gea");
+        assert!(ps.contains("$program = '/opt/my gea''s/gea'"), "{ps}");
+        assert!(ps.contains("& $program -- gea"), "{ps}");
+        assert!(ps.contains("-CommandName gea "), "{ps}");
+        // Written by a `gea` found on PATH (the release archives' scripts), it names no path.
+        assert!(powershell_script("gea").contains("$program = 'gea'"));
+    }
+
     #[test]
     fn no_completion_script_evaluates_the_line() {
         let ps = script(Shell::PowerShell, true);
