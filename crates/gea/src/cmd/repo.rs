@@ -231,6 +231,8 @@ pub fn remote_for(rt: &Runtime, slug: &RepoSlug) -> Result<Option<String>> {
 
 /// [`remote_for`] against an explicit git and host, so it can be tested without a runtime.
 ///
+/// A remote names the repository by its fetch URL, never its push URL.
+///
 /// When several remotes name the repository, the current branch's upstream wins over the first
 /// one `git remote -v` lists. That order is alphabetical, and an `aaa` remote fetched once and
 /// forgotten would otherwise be chosen over the `origin` the user pulls through — and its stale
@@ -253,7 +255,10 @@ pub(crate) fn remote_in(
     let matching: Vec<String> = git
         .remotes()?
         .into_iter()
-        .filter(|remote| remote.urls().any(names_it))
+        // The fetch URL alone: every caller fetches through the remote it gets (a pull
+        // request's head, a base to sync from), and a remote that only pushes here
+        // (`remote.<name>.pushurl`) fetches from another repository.
+        .filter(|remote| remote.fetch.as_deref().is_some_and(names_it))
         .map(|remote| remote.name)
         .collect();
     if matching.len() > 1
@@ -558,6 +563,27 @@ mod tests {
             .with_branch("topic")
             .with_config("branch.topic.remote", "origin");
         assert_eq!(remote_in(&git, target(&host()), &slug).unwrap().as_deref(), Some("origin"));
+    }
+
+    /// Bug this prevents: a remote that fetches from another repository and only pushes to this
+    /// one (`remote.<name>.pushurl`) taken for this repository's remote, so `pr checkout 7`
+    /// fetched `refs/pull/7/head` from the other repository and checked out *its* #7. Every caller
+    /// fetches through the remote it gets, so only the fetch URL names the repository.
+    #[test]
+    fn a_remote_that_only_pushes_to_the_repository_is_not_its_remote() {
+        let slug: RepoSlug = "me/proj".parse().unwrap();
+        let git = gitea_core::context::git::FakeGit::repo().with_split_remote(
+            "mirror",
+            "https://git.example.com/someone/else.git",
+            "https://git.example.com/me/proj.git",
+        );
+        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap(), None);
+        let git = git.with_split_remote(
+            "upstream",
+            "https://git.example.com/me/proj.git",
+            "https://git.example.com/me/fork.git",
+        );
+        assert_eq!(remote_in(&git, target(&host()), &slug).unwrap().as_deref(), Some("upstream"));
     }
 
     /// An upstream that is some *other* repository — the fork a topic branch is pushed to —
