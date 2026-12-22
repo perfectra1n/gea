@@ -1103,18 +1103,33 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
 }
 
 /// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`, which may hold
-/// a `:` or an `@` (`Publish: @acme/widgets`). Refused here only when written as a URL, which
-/// would be matched by its last segment, or when a file (which is sent as typed when it cannot
-/// be read) surely holds a password ([`gitea_core::types::carries_credentials`]). A display name
-/// that looks like an address is compared with the repository's names first, in
-/// [`resolve_file`], and refused there only when none is it.
+/// a `:` or an `@` (`Publish: @acme/widgets`), and may mention a URL, a plain login in it
+/// included (`Mirror to https://git@github.com/acme/x`). Refused here only when written as a
+/// URL, punctuation around it aside, which would be matched by its last segment; when it holds
+/// a URL with a password; or when a file (which is sent as typed when it cannot be read) holds
+/// a URL with any userinfo, or surely a password ([`gitea_core::types::carries_credentials`]).
+/// A display name that looks like an address is compared with the repository's names first,
+/// in [`resolve_file`], and refused there only when none is it.
 pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
-    if gitea_core::types::written_as_address(raw)
-        || (looks_like_file(raw) && gitea_core::types::carries_credentials(raw))
+    if gitea_core::types::written_as_url(gitea_core::types::unwrapped(raw))
+        || holds_a_password_url(raw)
+        || (looks_like_file(raw)
+            && (gitea_core::types::written_as_address(raw)
+                || gitea_core::types::carries_credentials(raw)))
     {
         return Err(address_refused(raw));
     }
     Ok(raw.to_owned())
+}
+
+/// Whether a URL anywhere in `raw` has a password in its userinfo (`https://ada:s3cret@…`): a
+/// user name alone (`https://git@…`) is a login, which hides nothing.
+fn holds_a_password_url(raw: &str) -> bool {
+    raw.match_indices("://").any(|(i, _)| {
+        let authority = raw[i + 3..].split(['/', '?', '#']).next().unwrap_or_default();
+        let authority = authority.split(char::is_whitespace).next().unwrap_or_default();
+        authority.rsplit_once('@').is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    })
 }
 
 /// A workflow *file* as `gea ci -W` takes it, matched against runs here and never compared
@@ -1666,6 +1681,11 @@ mod tests {
             "ada:pw@localhost/o/r/ci.yml",
             "git+ssh://forge.test/o/r",
             "//forge.test/o/r/ci.yml",
+            // Wrapped in punctuation, a URL all the same; and a URL with a password anywhere.
+            "<https://forge.test/o/r/ci.yml>",
+            "Mirror to https://ada:s3cret@forge.test/acme/x",
+            // A file is sent as typed when it cannot be read, so a user in a URL in it is too.
+            "x=https://TOKEN@forge.test/o/r/ci.yml",
         ] {
             let e = workflow_arg(raw).unwrap_err().to_string();
             let shown = !e.contains("s3cret") && !e.contains("p@ss");
@@ -1674,6 +1694,8 @@ mod tests {
         for ok in [
             // A workflow's name may mention a URL; only a value that is one is refused.
             "Mirror to https://github.com/acme/x",
+            // A plain login in a URL the name mentions holds no password.
+            "Mirror to https://git@github.com/acme/x",
             "deploy@prod.yml",
             ".gitea/workflows/ci.yml",
             "CI: lint",
