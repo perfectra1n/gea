@@ -159,7 +159,7 @@ pub struct StatusArgs {
     #[arg(long)]
     pub all: bool,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_file_arg)]
     pub workflow: Option<String>,
 }
 
@@ -175,7 +175,7 @@ pub struct LogsArgs {
     #[arg(short = 'j', long, value_name = "ID|NAME")]
     pub job: Option<JobRef>,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_file_arg)]
     pub workflow: Option<String>,
     #[command(flatten)]
     pub shape: crate::cmd::run::LogShape,
@@ -194,7 +194,7 @@ pub struct WatchArgs {
           value_parser = clap::value_parser!(u64).range(0..=86400))]
     pub appear_timeout: u64,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_file_arg)]
     pub workflow: Option<String>,
 }
 
@@ -204,7 +204,7 @@ pub struct RerunArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<Target>,
     /// Only runs of this workflow file, e.g. `ci.yml`
-    #[arg(short = 'W', long, value_name = "FILE")]
+    #[arg(short = 'W', long, value_name = "FILE", value_parser = crate::cmd::workflow::workflow_file_arg)]
     pub workflow: Option<String>,
 }
 
@@ -323,7 +323,7 @@ pub(crate) fn repo_flag(
     globals: &GlobalOpts,
     follow_up: FollowUp,
 ) -> Option<RepoRef> {
-    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_url);
+    let is_url = resolved.selector.as_deref().is_some_and(gitea_core::types::written_as_address);
     let named = globals.repo.is_some() || globals.host.is_some();
     let carried = match follow_up {
         FollowUp::Ci => named && !is_url,

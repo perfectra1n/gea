@@ -22,7 +22,7 @@
 //! classification lives in exactly one function here.
 
 use crate::output::table::Cell;
-use std::io::{IsTerminal, Write as _};
+use std::io::Write as _;
 
 use gitea_core::config::{Config, Prompt};
 use gitea_core::context::GitCtx;
@@ -137,7 +137,7 @@ pub fn prompting_disabled() -> bool {
 
 /// Both streams are terminals. See the module docs for why both.
 pub fn streams_are_terminals() -> bool {
-    std::io::stdin().is_terminal() && crate::output::tty::stdout_is_terminal()
+    crate::output::tty::stdin_is_terminal() && crate::output::tty::stdout_is_terminal()
 }
 
 /// The gate, for a command that has no [`Config`] to hand (`auth login` runs before one exists
@@ -415,7 +415,11 @@ fn editor_stdio(
     ))
 }
 
-fn controlling_tty() -> Option<std::fs::File> {
+pub(crate) fn controlling_tty() -> Option<std::fs::File> {
+    // Never in a unit test, as no real stream is a terminal there (see `output::tty`).
+    if cfg!(test) {
+        return None;
+    }
     std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()
 }
 
@@ -497,7 +501,7 @@ fn split_windows_command(s: &str) -> Vec<String> {
 fn edit_text(editor: &Editor, seed: &str, ext: Ext) -> Result<String> {
     editor_allowed()?;
     let stdio = editor_stdio(
-        std::io::stdin().is_terminal(),
+        crate::output::tty::stdin_is_terminal(),
         crate::output::tty::stdout_is_terminal(),
         controlling_tty,
         editor.source(),
@@ -1018,8 +1022,8 @@ fn asked(how: &SecretAsk<'_>, secret: &mut dyn FnMut(&str) -> Result<String>) ->
 /// A usage error saying `missing` when stdin is a terminal, so nobody is left waiting on a read
 /// that only Ctrl-D would end.
 pub fn piped_bytes(missing: &str, shape: Shape) -> Result<Vec<u8>> {
-    let stdin = std::io::stdin();
-    piped_from(stdin.is_terminal(), &mut stdin.lock(), missing, shape)
+    let stdin = crate::output::tty::stdin();
+    piped_from(crate::output::tty::stdin_is_terminal(), &mut stdin.lock(), missing, shape)
 }
 
 /// [`piped_bytes`], with the terminal test and the stream as parameters, for tests.
@@ -1537,13 +1541,18 @@ mod tests {
                     continue;
                 }
                 let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
-                if !rel.ends_with(".rs") || MAY_READ_STDIN.contains(&rel.as_str()) {
+                if !rel.ends_with(".rs") || rel == "output/tty.rs" {
                     continue;
                 }
+                let owner = MAY_READ_STDIN.contains(&rel.as_str());
                 let text = std::fs::read_to_string(&path).unwrap();
                 for (n, line) in text.lines().enumerate() {
                     let code = line.split("//").next().unwrap_or("");
-                    if code.contains("io::stdin()") {
+                    // The process's stdin is taken only through `output::tty::stdin`, which a
+                    // unit test reads nothing from; see `a_unit_test_never_sees_a_terminal`.
+                    // Spelt in halves so this line is not an offender itself.
+                    let (real, ours) = (concat!("io::", "stdin()"), concat!("tty::", "stdin()"));
+                    if code.contains(real) || (!owner && code.contains(ours)) {
                         offenders.push(format!("{rel}:{}: {}", n + 1, line.trim()));
                     }
                 }

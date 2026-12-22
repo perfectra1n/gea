@@ -162,7 +162,7 @@ impl BodyOpts {
             file: self.body_file.as_deref(),
             names: BodyNames { text: "--body", file: "--body-file", what: "body" },
         };
-        if let Some(text) = given.read(&mut std::io::stdin())? {
+        if let Some(text) = given.read(&mut crate::output::tty::stdin())? {
             return Ok(Some(Text::Given(text)));
         }
         if self.editor {
@@ -219,7 +219,7 @@ impl BodySource<'_> {
 
     /// [`BodySource::read`] from the process's stdin.
     pub fn read_stdin(&self) -> Result<Option<String>> {
-        self.read(&mut std::io::stdin())
+        self.read(&mut crate::output::tty::stdin())
     }
 }
 

@@ -84,8 +84,19 @@ pub struct Api {
     client: Client,
 }
 
+/// Hand the specification's route templates to the error classifier, so a 404 names its missing
+/// thing from the route it matched, exactly, rather than from the words of its path. Once per
+/// process; later calls do nothing. [`Api::new`] calls it; a caller that sends through a bare
+/// [`Client`] calls it too.
+pub fn register_routes() {
+    gitea_core::error::classify::register_routes(
+        meta::OPS.iter().map(|op| (op.method, op.path, op.body.is_some())),
+    );
+}
+
 impl Api {
     pub fn new(client: Client) -> Self {
+        register_routes();
         Self { client }
     }
 
@@ -181,4 +192,31 @@ pub(crate) fn page_request(mut req: Request, paging: Paging) -> Request {
         req.set_query("limit", n.max(1));
     }
     req
+}
+
+#[cfg(test)]
+mod route_tests {
+    use gitea_core::error::ErrorKind;
+    use gitea_core::error::classify::{ClassifyCtx, RepoProbe, classify};
+
+    /// Bug this prevents: `/pulls/5.diff` matching `/pulls/{index}` and `/pulls/{index}.{diffType}`
+    /// equally, so which named it depended on the order the routes were registered in. With the
+    /// client's own order, the diff route wins.
+    #[test]
+    fn a_diff_route_beats_the_plain_one_in_the_clients_own_order() {
+        super::register_routes();
+        let path = "/api/v1/repos/o/r/pulls/5.diff";
+        let ctx = ClassifyCtx {
+            host: "h".into(),
+            method: "GET".into(),
+            path: path.into(),
+            repo_probe: RepoProbe::Exists,
+            ..ClassifyCtx::default()
+        };
+        let headers = reqwest::header::HeaderMap::new();
+        match classify(404, &headers, b"{}", &ctx) {
+            ErrorKind::ResourceNotFound { id, .. } => assert_eq!(id, "5"),
+            other => panic!("{other:?}"),
+        }
+    }
 }

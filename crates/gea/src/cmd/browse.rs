@@ -209,16 +209,40 @@ impl FromStr for Target {
                 "an empty target names nothing; pass a number, a commit id or a path, or none",
             ));
         }
+        // An address is already a page: read as a path in the repository, it would be printed
+        // inside another one, password and all. Named masked.
+        if gitea_core::types::written_as_address(s) {
+            return Err(Refusal::new(format!(
+                "{} is an address, not a page of this repository; open it as it is, or name a \
+                 number, a commit id or a path",
+                gitea_core::types::masked(s)
+            )));
+        }
+        // `USER:PASS@HOST/path`, a sure credential or one with any host (one word included):
+        // rare enough in a repository's path to refuse, with the way to name such a path
+        // anyway: a leading `/`, which reads it from the repository's root wherever the shell
+        // is (a leading `./` reads it from the shell's directory, and is taken too). A path may
+        // hold `:` and `@` otherwise (`docs/a:b@c/d.md`).
+        if !s.starts_with('/')
+            && !s.starts_with("./")
+            && (gitea_core::types::carries_credentials(gitea_core::types::unwrapped(s))
+                || gitea_core::types::credentials_before_a_path(s))
+        {
+            return Err(Refusal::new(format!(
+                "{} is an address, not a page of this repository; open it as it is, or name a \
+                 number, a commit id or a path (a path from the repository's root that reads \
+                 like this is written with a leading /)",
+                gitea_core::types::masked(s)
+            )));
+        }
         // `#42` is the issue, as everywhere else in gea.
         let digits = s.strip_prefix('#').unwrap_or(s);
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            let n: IssueIndex = digits
-                .parse()
-                .map_err(|_| Refusal::new(format!("{s} is too large to be an issue number")))?;
-            if n.get() == 0 {
-                return Err(Refusal::new("issues are numbered from 1, so 0 names none"));
-            }
-            return Ok(Self::Number(n));
+            // The number's own reason when it is none: zero, or too large.
+            return s
+                .parse::<IssueIndex>()
+                .map(Self::Number)
+                .map_err(|e| Refusal::new(e.to_string()));
         }
         if AbbrevSha::looks_like(s)
             && let Ok(sha) = s.parse()
@@ -547,6 +571,47 @@ mod tests {
         assert_eq!("#42".parse::<Target>().unwrap(), Target::Number(IssueIndex::new(42)));
         assert!("0".parse::<Target>().is_err());
         assert!("#0".parse::<Target>().is_err());
+        // Bug this prevents: an address read as a path in the repository, so `browse -n URL`
+        // printed a page whose path held the address's password.
+        for url in [
+            "https://ada:s3cret@forge.test/o/r",
+            "//ada:s3cret@forge.test/o/r",
+            "ada:s3cret@forge.test/o/r",
+            "ada:p@ss@forge.test/o/r",
+        ] {
+            let e = url.parse::<Target>().unwrap_err().to_string();
+            assert!(e.contains("not a page"), "{e}");
+            assert!(!e.contains("s3cret") && !e.contains("p@ss"), "{e}");
+        }
+        assert!(matches!("docs/a@b.md".parse::<Target>(), Ok(Target::Path { .. })));
+        // A path has no `:` but a :LINE on the end.
+        assert!(matches!(
+            "src/main.rs:120".parse::<Target>(),
+            Ok(Target::Path { line: Some(120), .. })
+        ));
+        // A `:` in a path is a path's, unless the whole looks like an address.
+        assert!(matches!(
+            "notes/2024-01-01T10:30.md".parse::<Target>(),
+            Ok(Target::Path { line: None, .. })
+        ));
+        assert!(matches!("a:b/c.rs".parse::<Target>(), Ok(Target::Path { .. })));
+        assert!(matches!("docs/a:b@c/d.md".parse::<Target>(), Ok(Target::Path { .. })));
+        // A one-word host before a path too: a browse target is a path in the repository, and
+        // a `USER:PASS@` in front of one is not, unless written as one, with a leading `./`.
+        let e = "ada:s3cret@gitea/o/r".parse::<super::Target>().unwrap_err().to_string();
+        assert!(e.contains("leading /") && !e.contains("s3cret"), "{e}");
+        assert!(matches!("/ada:s3cret@gitea/o/r".parse::<Target>(), Ok(Target::Path { .. })));
+        for refused in [
+            "ada:s3cret@forge.test:3000/o/r",
+            "ada:s3cret@10.0.0.1/o/r",
+            "ada:s3cret@forge.test/o/r/@x",
+        ] {
+            let e = refused.parse::<Target>().unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        // A number that is none says why, in the number's own words.
+        let e = "0".parse::<Target>().unwrap_err().to_string();
+        assert!(e.contains("numbered from 1") && e.contains("is not an issue"), "{e}");
     }
 
     #[test]
@@ -881,6 +946,16 @@ mod output_contract {
             result.unwrap_or_else(|e| panic!("{target}: {e}"));
             assert_eq!(printed, opened, "{target}");
         }
+        // The way out the address refusal names opens the root-level path from here too.
+        let e = "ada:s3cret@gitea/o/r".parse::<super::Target>().unwrap_err().to_string();
+        assert!(e.contains("leading /") && !e.contains("s3cret"), "{e}");
+        let (result, printed) = t::run_captured(
+            &["browse", "-n", "/ada:s3cret@gitea/o/r"],
+            Arc::new(t::transport()),
+            in_docs,
+        );
+        result.unwrap();
+        assert!(printed.starts_with(&format!("{tree}/ada")), "{printed}");
         let (result, _) =
             t::run_captured(&["browse", "-n", "../.."], Arc::new(t::transport()), in_docs);
         let e = result.expect_err("climbs above the root");

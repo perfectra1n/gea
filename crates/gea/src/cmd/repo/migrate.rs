@@ -212,8 +212,9 @@ pub(crate) fn validate(args: &Args) -> Result<Target> {
         }
         Some(arg) => arg.parse::<RepoSlug>().map(|slug| Target::from(&slug)).map_err(|_| {
             usage(format!(
-                "{arg:?} is not a repository to import into; write OWNER/NAME, or a bare NAME in \
-                 your account"
+                "{:?} is not a repository to import into; write OWNER/NAME, or a bare NAME in \
+                 your account",
+                gitea_core::types::masked(arg)
             ))
         }),
         None => match (args.url.repo_name(), args.url.last_segment()) {
@@ -694,6 +695,11 @@ mod tests {
         }
         let (e, requests) = refused(&["https://h/o/p", "a/b/c", "--auth-user", "me"]);
         assert_eq!((e.exit_code(), requests), (2, 0), "{e}");
+        // Bug this prevents: an address given as the target named back, password and all.
+        for target in ["https://ada:s3cret@forge.test/o/r", "ada:s3cret@forge.test/o/r"] {
+            let e = validate(&parse(&["https://h/o/p", target]).unwrap()).unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     #[test]

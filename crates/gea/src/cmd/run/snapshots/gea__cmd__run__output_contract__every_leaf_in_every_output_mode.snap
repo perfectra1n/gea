@@ -1,6 +1,6 @@
 ---
-source: crates/gea/src/cmd/run.rs
-assertion_line: 2011
+source: crates/gea/src/cmd/run/mod.rs
+assertion_line: 485
 expression: "t::output_report(&runs, &Arc::new(fake), t::checkout)"
 ---
 $ gea run list
@@ -113,7 +113,7 @@ $ gea run jobs 7 --json id,name
 -> ok
 
 $ gea run artifacts
-5	dist	2.0 KiB	7		
+5	dist	2 KiB	7		
 -> ok
 
 $ gea run artifacts --jq .[].name

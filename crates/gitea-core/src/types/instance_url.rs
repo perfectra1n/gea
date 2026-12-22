@@ -16,13 +16,361 @@ use crate::http::redact;
 use crate::types::RepoSlug;
 use crate::types::TypedUrl;
 
-/// Whether `raw` is written as a URL: it has a scheme (`https://…`) or is scheme-relative
-/// (`//host/…`), whitespace around it aside. Such a value is never a branch, a name or an id
+/// Whether `raw` is written as a URL: it starts with a scheme (`https://…`) or is
+/// scheme-relative (`//host/…`), whitespace around it aside. Text that only mentions a URL
+/// further in (`Mirror to https://…`) is not. Such a value is never a branch, a name or an id
 /// (git refuses `:` and `//` in a ref name), so it is read as a URL, and its credentials are
 /// masked wherever it is kept or quoted.
 pub fn written_as_url(raw: &str) -> bool {
     let raw = raw.trim();
-    raw.contains("://") || raw.starts_with("//")
+    if raw.starts_with("//") {
+        return true;
+    }
+    // A scheme (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) and its `://`, from
+    // the start: free text that mentions a URL further in is not one.
+    raw.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
+/// Whether `raw` surely is `USER:PASS@HOST…` with no scheme: the one test a refusal may rest
+/// on, where [`masked`] is the broad one display uses.
+///
+/// True only when, at some `@`, what comes before is a user name (or none, as a token is
+/// often written) and a non-empty password with no whitespace or `/` in either, and what comes
+/// after is a real host — a dotted name ending in an alphabetic top-level domain or an IP
+/// address followed by a `/` path, a name or address with a `:PORT`, or a one-word host
+/// (`localhost`, `gitea`) followed by at least an OWNER/NAME path. A bare `@host.tld` with
+/// nothing after it, or a one-word host with one segment after it (`alice:deps@v2/bump`), is as
+/// much a name, and is only masked.
+pub fn carries_credentials(raw: &str) -> bool {
+    credentials(raw, Sureness::Carried)
+}
+
+/// [`carries_credentials`] without its one-word-host reading: a host that is surely one (a
+/// dotted name ending in a top-level domain, an IP address, `localhost`, or any with a
+/// `:PORT`). What a selector, which may be a fork's branch, is refused on; a one-word host
+/// before OWNER/NAME (`alice:deps@scope/pkg/v2`) may be such a branch, and is only masked.
+pub fn surely_carries_credentials(raw: &str) -> bool {
+    credentials(raw, Sureness::Sure)
+}
+
+/// How sure a credential must be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sureness {
+    /// A sure host only.
+    Sure,
+    /// A one-word host before OWNER/NAME as well.
+    Carried,
+}
+
+/// The one test behind [`carries_credentials`] and [`surely_carries_credentials`].
+fn credentials(raw: &str, how: Sureness) -> bool {
+    let raw = raw.trim();
+    // Every `@`, not only the last: one further on (`…/o/r/@x`) does not hide those before it.
+    raw.match_indices('@').any(|(at, _)| {
+        let (userinfo, rest) = (&raw[..at], &raw[at + 1..]);
+        let Some((user, password)) = userinfo.split_once(':') else { return false };
+        // A user name of RFC 3986's userinfo characters (unreserved, sub-delims, `%` escapes),
+        // or none, a token's usual shape (`:TOKEN@host/…`).
+        let plausible = |u: &str| {
+            u.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'.' | b'-'
+                            | b'_'
+                            | b'~'
+                            | b'%'
+                            | b'!'
+                            | b'$'
+                            | b'&'
+                            | b'\''
+                            | b'('
+                            | b')'
+                            | b'*'
+                            | b'+'
+                            | b','
+                            | b';'
+                            | b'='
+                    )
+            })
+        };
+        if !plausible(user)
+            || password.is_empty()
+            || userinfo.chars().any(|c| c.is_whitespace() || c == '/')
+        {
+            return false;
+        }
+        // A host then a path, or a host with a port: a bare `@host.tld` is as much a name
+        // (`notify:team@example.com`, `alice:update@package.json`), and is only masked.
+        let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+        if real_host(authority, rest.contains('/')) || authority == "localhost" {
+            return true;
+        }
+        // Or, carried, a one-word host (`gitea`) before an OWNER/NAME path, which is how a
+        // clone address reads; one segment after it (`alice:deps@v2/bump`) is a branch's name.
+        how == Sureness::Carried
+            && !authority.is_empty()
+            && authority.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && path.split('/').filter(|s| !s.is_empty()).count() >= 2
+    })
+}
+
+/// Whether `raw`, read without the punctuation around it, is written as a URL, or holds a URL
+/// with a userinfo anywhere (`x=https://a:b@h/o`): what an argument parser refuses rather than
+/// keep as a name and send.
+pub fn written_as_address(raw: &str) -> bool {
+    if written_as_url(unwrapped(raw)) {
+        return true;
+    }
+    raw.match_indices("://").any(|(i, _)| {
+        raw[i + 3..].split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@'))
+    })
+}
+
+/// `raw` without the whitespace and punctuation wrapping it (a `:` before an `@` kept, an empty
+/// user's).
+pub fn unwrapped(raw: &str) -> &str {
+    let start = credentials_start(raw);
+    let end = raw.trim_end_matches(|c: char| c.is_whitespace() || WRAPPING.contains(&c)).len();
+    &raw[start..end.max(start)]
+}
+
+/// Whether `authority` is surely a host, with `path` after it or not: a dotted name ending in an
+/// alphabetic top-level domain or an IPv4 address, with a path after it; or a name, address or
+/// `[…]` IPv6 address with a `:PORT`, a bracketed one with a path too.
+fn real_host(authority: &str, path: bool) -> bool {
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split_once(']').is_some_and(|(inside, after)| {
+            let port = after.strip_prefix(':').is_some_and(digits);
+            !inside.is_empty() && (port || (path && after.is_empty()))
+        });
+    }
+    let name = |h: &str| {
+        !h.is_empty()
+            && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    let labels: Vec<&str> = authority.split('.').collect();
+    let ipv4 = labels.len() == 4 && labels.iter().all(|l| digits(l) && l.len() <= 3);
+    let tld = labels.len() > 1
+        && labels.iter().all(|l| !l.is_empty())
+        && labels
+            .last()
+            .is_some_and(|l| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic()));
+    match authority.rsplit_once(':') {
+        Some((host, port)) => name(host) && digits(port),
+        None => path && name(authority) && (ipv4 || tld),
+    }
+}
+
+/// Whether `raw` reads, broadly, as credentials then a host then a repository's path:
+/// `USER:PASS@HOST/OWNER/NAME…`, whatever the password holds (`pa/ss`) and whatever the host
+/// (`gitea`, one word). Broader than [`carries_credentials`], for `--head` alone, where a branch
+/// holding `@host/owner/name` after `user:pass` is vanishingly rare; `alice:deps@v2/bump`, with
+/// one segment after its `@`, is still a branch.
+pub fn credentials_before_a_repository(raw: &str) -> bool {
+    let raw = raw.trim();
+    // Every `@` with a `:` before it, the password's own `@`s allowed.
+    raw.match_indices('@').map(|(i, _)| i).filter(|&i| raw[..i].contains(':')).any(|i| {
+        let after = &raw[i + 1..];
+        let Some((authority, path)) = after.split_once('/') else { return false };
+        // A userinfo with a `/` in it is a path's as often as a password's
+        // (`alice:deps/@types/node/v20`): only a real host after it makes it an address
+        // (`ada:pa/ss@forge.test/o/r`).
+        let slashed = raw[..i].split_once(':').is_some_and(|(_, password)| password.contains('/'));
+        let host_ok = if slashed { real_host(authority, true) } else { host(authority, true) };
+        host_ok && path.split('/').filter(|s| !s.is_empty()).count() >= 2
+    })
+}
+
+/// Whether `raw` reads as credentials, a host and a path: `USER:PASS@HOST/…`, the user a name,
+/// the host any (`gitea`, one word, included). Broader than [`carries_credentials`], for a
+/// browse target alone, which is a path in a repository, where that shape is rare enough to
+/// refuse with a way to write the path anyway.
+pub fn credentials_before_a_path(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.match_indices('@').map(|(i, _)| i).any(|i| {
+        let Some((user, _)) = raw[..i].split_once(':') else { return false };
+        let name =
+            user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        let Some((authority, path)) = raw[i + 1..].split_once('/') else { return false };
+        name && !raw[..i].contains(char::is_whitespace) && host(authority, true) && !path.is_empty()
+    })
+}
+
+/// Where the credentials of `word` end, read broadly for display: the last `@` with a `:`
+/// somewhere before it and a host after it — a dotted name, a `[…]` IPv6 address, a name with a
+/// `:PORT`, or a one-word name with a path after it. Every `@` is looked at, so a password
+/// holding one, or a path holding one after the host, is still found. A guess for masking only:
+/// hiding a name that was not a credential costs nothing, and no command is refused by it.
+fn credentials_end(word: &str) -> Option<usize> {
+    // A userinfo holds no whitespace: `Publish: @acme/widgets` is a name.
+    let userinfo = |i: usize| word[..i].contains(':') && !word[..i].contains(char::is_whitespace);
+    word.match_indices('@').map(|(i, _)| i).filter(|&i| userinfo(i)).rfind(|&i| {
+        let after = &word[i + 1..];
+        let (authority, path) = after.split_once('/').map_or((after, false), |(a, _)| (a, true));
+        host(authority, path)
+    })
+}
+
+/// Whether `authority` is a host [`credentials_end`] takes, with or without a path after it.
+fn host(authority: &str, path: bool) -> bool {
+    let name = |h: &str| {
+        !h.is_empty()
+            && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split_once(']').is_some_and(|(inside, after)| {
+            !inside.is_empty() && (after.is_empty() || after.strip_prefix(':').is_some_and(digits))
+        });
+    }
+    match authority.rsplit_once(':') {
+        Some((h, port)) => name(h) && digits(port),
+        // With nothing after it, a dotted name is a host only when it ends in a top-level
+        // domain (`forge.test`), so `bump-node@v20.x` stays a name.
+        None => {
+            let tld = authority.rsplit_once('.').is_some_and(|(rest, last)| {
+                !rest.is_empty() && last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+            let ipv4 = {
+                let labels: Vec<&str> = authority.split('.').collect();
+                labels.len() == 4 && labels.iter().all(|l| digits(l))
+            };
+            // A bare address, or one word (`gitea`), with nothing after it too: masking only
+            // hides text, so it may hide a name.
+            name(authority) && (path || tld || ipv4 || !authority.contains('.'))
+        }
+    }
+}
+
+/// Whether `s` is one or more ASCII digits.
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Punctuation a word may be wrapped in, which is not part of it.
+const WRAPPING: &[char] =
+    &['(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '.', ':', '!', '?', '"', '\'', '`'];
+
+/// `raw` as gea shows a typed value: an address masked, whether written with a scheme
+/// ([`redact::typed`]) or as `USER:PASS@HOST/…` with none (everything up to the end of its
+/// credentials hidden), and anything else as typed. Broad on purpose: it only ever hides text.
+pub fn masked(raw: &str) -> String {
+    by_word(raw, masked_word)
+}
+
+/// `raw` with `each` applied to every whitespace-separated word, the whitespace kept: a value of
+/// several words (`Deploy ada:s3cret@forge.test/o/r`) is masked word by word, as a userinfo holds
+/// no whitespace.
+fn by_word(raw: &str, each: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut word = String::new();
+    for c in raw.chars() {
+        if c.is_whitespace() {
+            if !word.is_empty() {
+                out.push_str(&each(&std::mem::take(&mut word)));
+            }
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        out.push_str(&each(&word));
+    }
+    out
+}
+
+/// One word of [`masked`].
+fn masked_word(raw: &str) -> String {
+    let wrapping = |c: char| c.is_whitespace() || WRAPPING.contains(&c);
+    let start = credentials_start(raw);
+    let end = raw.trim_end_matches(wrapping).len().max(start);
+    let (lead, core, trail) = (&raw[..start], &raw[start..end], &raw[end..]);
+    if written_as_url(core) {
+        return format!("{lead}{}{trail}", redact::typed(core));
+    }
+    if let Some(at) = credentials_end(core) {
+        return format!("{lead}<redacted>{}{trail}", &core[at..]);
+    }
+    raw.to_owned()
+}
+
+/// Where a word's own text starts, past the punctuation wrapping it: but never past a `:` with
+/// an `@` after it, which is an empty user's (`:TOKEN@host`, `:!TOKEN@host`), not wrapping.
+fn credentials_start(raw: &str) -> usize {
+    let wrapping = |c: char| c.is_whitespace() || WRAPPING.contains(&c);
+    raw.char_indices()
+        .find(|&(i, c)| !wrapping(c) || (c == ':' && raw[i..].contains('@')))
+        .map_or(raw.len(), |(i, _)| i)
+}
+
+/// `chunk` (text between whitespace) with any credentials in it masked as one token, from the
+/// start of its userinfo to the last `@` a host follows, whatever the password holds: a quote
+/// in it does not split it before it is masked.
+fn masked_chunk(chunk: &str) -> String {
+    let start = credentials_start(chunk);
+    // A URL is the URL masking's ([`redact::urls_in_text`]): read here, its scheme would be a
+    // user and its host a password.
+    if written_as_url(&chunk[start..]) {
+        return chunk.to_owned();
+    }
+    match credentials_end(&chunk[start..]) {
+        Some(at) => format!("{}<redacted>{}", &chunk[..start], &chunk[start + at..]),
+        None => chunk.to_owned(),
+    }
+}
+
+/// `raw` as a value a user typed is echoed back in a label or a hint: a URL masked as a URL is,
+/// one that surely carries credentials ([`carries_credentials`]) masked, and anything else as
+/// typed, so a branch display masking would hide (`alice:deps@v2/bump`) can be pasted back.
+pub fn echoed(raw: &str) -> String {
+    by_word(raw, |word| {
+        // A URL anywhere in the word, punctuation around it or `x=` before it.
+        if word.contains("://") {
+            return redact::urls_in_text(word).into_owned();
+        }
+        // The credentials test reads the word without the punctuation wrapping it.
+        let wrapping = |c: char| WRAPPING.contains(&c);
+        let start = credentials_start(word);
+        let core = word[start..].trim_end_matches(wrapping);
+        if carries_credentials(core) { masked_word(word) } else { word.to_owned() }
+    })
+}
+
+/// `text` with every address it quotes masked: a `scheme://` one wherever it stands
+/// ([`redact::urls_in_text`]), and each word (split at whitespace and quotes) [`masked`] would
+/// mask. Everything else is left byte for byte.
+pub fn masked_text(text: &str) -> String {
+    let text = redact::urls_in_text(text);
+    // Credentials first, each whitespace-separated token whole, then each word.
+    let mut whole = String::with_capacity(text.len());
+    let mut chunk = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            whole.push_str(&masked_chunk(&std::mem::take(&mut chunk)));
+            whole.push(c);
+        } else {
+            chunk.push(c);
+        }
+    }
+    whole.push_str(&masked_chunk(&chunk));
+    let text = whole;
+    let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    for c in text.chars() {
+        if separator(c) {
+            out.push_str(&masked(&std::mem::take(&mut word)));
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    out.push_str(&masked(&word));
+    out
 }
 
 /// A page on some Gitea instance: `https://host[/subpath]/owner/name/<marker>/<rest>`.
@@ -195,6 +543,190 @@ pub fn refuse_plain_http(typed: &str, named: &str, web_base: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: free text that mentions a URL (a workflow named `Mirror to
+    /// https://github.com/acme/x`) read as one. Only a value that starts with a scheme's `://`, or
+    /// with `//`, is written as a URL.
+    #[test]
+    fn a_value_is_written_as_a_url_only_from_its_start() {
+        for url in ["https://h/o/r", "git+ssh://h/o/r", "//h/o/r", "  HTTP://h", "a1.b-c+d://x"] {
+            assert!(written_as_url(url), "{url:?}");
+        }
+        for text in
+            ["Mirror to https://github.com/acme/x", "1http://x", "://x", "/o/r/pulls/1", "a b://x"]
+        {
+            assert!(!written_as_url(text), "{text:?}");
+        }
+        // A userinfo holds no `/`: an `@` after one is a path's.
+        assert!(!credentials_before_a_repository("alice:deps/@types/node/v20"));
+        assert!(credentials_before_a_repository("ada:s3cret@gitea/o/r"));
+    }
+
+    /// The strict test a refusal may rest on: only what is surely `USER:PASS@HOST…`.
+    #[test]
+    fn only_a_sure_credential_is_one() {
+        for yes in [
+            "ada:s3cret@forge.test/o/r",
+            "ada:s3cret@forge.test:3000/o/r",
+            "ada:s3cret@10.0.0.1/o/r",
+            "ada:p@ss@forge.test/o/r",
+            "ada:s3cret@[::1]:3000/o",
+            ":t0ken@forge.test/o/r",
+            "ada:s3cret@forge.test:3000",
+            // An `@` further on does not hide the credentials before it.
+            "ada:s3cret@forge.test/o/r/@x",
+            // `_` in a host's label, as a container's name has it.
+            "ada:s3cret@gitea_web:3000/o/r",
+            "ada:s3cret@git_host.example.com/o/r",
+            // A one-word host before an OWNER/NAME path, `localhost` among them.
+            "ada:pw@localhost/o/r",
+            "ada:s3cret@gitea/o/r",
+        ] {
+            assert!(carries_credentials(yes), "{yes:?}");
+            assert!(!echoed(yes).contains("s3cret") && !echoed(yes).contains(":pw@"), "{yes:?}");
+            assert!(!masked(yes).contains("s3cret"), "{yes:?}");
+        }
+        for no in [
+            "Publish: @acme/widgets",
+            "alice:deps@v2/bump",
+            "docs/a:b@c/d.md",
+            "ada:bump-node@v20.x",
+            "fix@v2",
+            "a:b",
+            "ada:@forge.test/o",
+            // Nothing after the host: a branch or a name as much as an address.
+            "alice:bump@1.2.3.4",
+            "alice:update@package.json",
+            "notify:team@example.com",
+            "ada:s3cret@forge.test",
+        ] {
+            assert!(!carries_credentials(no), "{no:?}");
+        }
+        // An empty user is still a credential, and masked.
+        let shown = masked_text("push to :t0ken@forge.test/o/r now");
+        assert!(!shown.contains("t0ken"), "{shown}");
+        // Masked across the whole token: a quote in the password, punctuation after an empty
+        // user.
+        for text in [
+            "\"ada:pa'ss@forge.test/o/r\"",
+            "push :!t0ken@forge.test/o/r",
+            "(:'t0ken@forge.test/o/r)",
+        ] {
+            let shown = masked_text(text);
+            assert!(!shown.contains("pa'ss") && !shown.contains("t0ken"), "{text}: {shown}");
+        }
+        assert!(!masked(":!t0ken@forge.test/o/r").contains("t0ken"));
+        // A userinfo holds no whitespace: a name with a space before its `@` is a name.
+        assert_eq!(masked("Publish: @acme/widgets"), "Publish: @acme/widgets");
+        // A value of several words is masked word by word, echoed alike.
+        for shown in
+            [masked("Deploy ada:s3cret@forge.test/o/r"), echoed("Deploy ada:s3cret@forge.test/o/r")]
+        {
+            assert!(!shown.contains("s3cret") && shown.starts_with("Deploy "), "{shown}");
+        }
+        assert_eq!(echoed("Publish: @acme/widgets"), "Publish: @acme/widgets");
+        // A URL wrapped in punctuation, or behind `x=`, is masked when echoed too.
+        for wrapped in [
+            "<https://ada:s3cret@forge.test/o/r>",
+            "(https://ada:s3cret@forge.test/o/r)",
+            "x=https://ada:s3cret@forge.test/o/r",
+            "(ada:s3cret@forge.test/o/r)",
+        ] {
+            assert!(!echoed(wrapped).contains("s3cret"), "{wrapped}: {}", echoed(wrapped));
+        }
+        assert_eq!(masked("CI: deploy@eu/prod"), "CI: deploy@eu/prod");
+        // A URL is left to the URL masking, which keeps its scheme (and reads an `@` anywhere
+        // in it as possibly ending a userinfo, so it hides what is before one, by design);
+        // this masking no longer reads the scheme as a user and drops it.
+        let shown = masked_text("see https://forge.test:3000/o/r/src/@types/x");
+        assert!(shown.starts_with("see https://"), "{shown}");
+        assert_eq!(
+            masked_text("see https://forge.test:3000/o/r"),
+            "see https://forge.test:3000/o/r"
+        );
+        let shown = masked_text("see https://ada:pw@forge.test/o/r");
+        assert!(shown.contains("https://") && !shown.contains(":pw"), "{shown}");
+    }
+
+    /// The sure test, which a selector refuses on, against the broad one, which only masks: a
+    /// one-word host before OWNER/NAME may be a fork's branch (`alice:deps@scope/pkg/v2`).
+    #[test]
+    fn a_sure_credential_is_narrower_than_a_carried_one() {
+        for sure in [
+            "ada:s3cret@forge.test/o/r",
+            "ada:s3cret@10.0.0.1/o/r",
+            "ada:pw@localhost/o/r",
+            "ada:s3cret@gitea:3000/o/r",
+            // A user name of RFC 3986's userinfo characters.
+            "bot+ci:tok@forge.test/o/r",
+            "ada%40corp.com:s3cret@forge.test/o/r",
+        ] {
+            assert!(surely_carries_credentials(sure), "{sure}");
+            assert!(carries_credentials(sure), "{sure}");
+        }
+        assert!(!surely_carries_credentials("alice:deps@scope/pkg/v2"));
+        assert!(carries_credentials("alice:deps@scope/pkg/v2"));
+        // An address with a userinfo anywhere in a value, wrapped or not, written as a URL.
+        for wrapped in ["<https://ada:s3cret@forge.test/o/r>", "x=https://a:b@h/o", "(//a:b@h/o)"] {
+            assert!(written_as_address(wrapped), "{wrapped}");
+        }
+        assert!(!written_as_address("Mirror to https://github.com/acme/x"));
+        assert!(written_as_address("https://forge.test/o/r"));
+    }
+
+    /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a
+    /// one-word host counts when a path follows, and a word is read without the punctuation
+    /// around it.
+    #[test]
+    fn display_masking_hides_any_credential_it_might_be() {
+        for (text, secret) in [
+            ("(ada:s3cret@forge.test/o/r),", "s3cret"),
+            ("u:s3cret@localhost/o/r", "s3cret"),
+            ("u:s3cret@host.io/path@v2", "s3cret"),
+            ("ada:p@ss@forge.test/o/r", "p@ss"),
+            ("<u:s3cret@gitea:3000/o>", "s3cret"),
+            ("\"u:s3cret@gitea/o/r\";", "s3cret"),
+        ] {
+            let shown = masked_text(text);
+            assert!(!shown.contains(secret), "{text:?}: {shown}");
+        }
+        for text in ["fix@v2", "a:b", "x@y", "mail me@home"] {
+            assert_eq!(masked_text(text), text);
+        }
+        // A bare address or a one-word host with nothing after it is masked: over-masking only
+        // hides text.
+        // So is `ada:bump-node@v20.x`, which the free-text redaction reads as an address.
+        for text in ["u:pw@10.0.0.1", "u:pw@gitea", "ada:fix@v2", "ada:bump-node@v20.x"] {
+            assert!(
+                !masked_text(text).contains(":pw@")
+                    && !masked_text(text).contains(":fix@")
+                    && !masked_text(text).contains(":bump-node@"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Bug this prevents: `USER:PASS@HOST/…` with no scheme shown with its password.
+    #[test]
+    fn a_credentialed_address_is_masked_in_any_shape() {
+        for raw in [
+            "ada:s3cret@forge.test/o/r",
+            "ada:p@ss@forge.test/o/r",
+            "ada:s3cret@forge.test",
+            "u:s3cret@10.0.0.1/o/r",
+            "u:s3cret@host:3000/o/r",
+            "u:s3cret@[::1]:3000/o",
+            " ada:s3cret@forge.test/o/r ",
+        ] {
+            let shown = masked(raw);
+            assert!(!shown.contains("s3cret") && !shown.contains("p@ss"), "{raw:?}: {shown}");
+            assert!(shown.contains('@'), "{raw:?}: {shown}");
+        }
+        for raw in ["fix@v2", "a:b", "x@y", ""] {
+            assert_eq!(masked(raw), raw);
+        }
+        assert!(!masked("https://ada:s3cret@forge.test/o/r").contains("s3cret"));
+    }
 
     fn host(h: &str) -> HostKey {
         HostKey::parse(h).expect("a host")

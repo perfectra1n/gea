@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use clap::Args as ClapArgs;
 use gitea_client::Api;
 use gitea_core::Result;
+use gitea_core::config::HostKey;
 use gitea_core::context::git::{CloneSpec, GitCtx, PushSpec};
 use gitea_core::context::remote_url::RemoteTarget;
 use gitea_core::dry_run::shell_word;
@@ -27,7 +28,7 @@ use gitea_model::{
 
 use super::migrate;
 use super::protocol::{ProtocolArgs, remote_url};
-use crate::args::{CloneUrl, known_enum};
+use crate::args::{CloneUrl, DefaultOwner, RepoArg, known_enum};
 use crate::cmd::support::follow_ups::FollowUps;
 use crate::cmd::support::resolve::same_name_ci;
 use crate::cmd::support::usage;
@@ -53,9 +54,10 @@ Choose --public or --private, or answer the visibility prompt.
   gea repo create acme/service --private --team developers --label-set Default
   gea repo create svc --private --from-template acme/tmpl --no-copy labels --copy webhooks")]
 pub struct Args {
-    /// `owner/name`, or a bare name in your own account
-    #[arg(value_name = "OWNER/NAME")]
-    pub name: Option<String>,
+    /// `owner/name`, or a bare name in your own account; a URL names its repository on this
+    /// instance
+    #[arg(value_name = "OWNER/NAME", value_parser = repo_name_arg)]
+    pub name: Option<RepoArg>,
 
     /// Anyone can read it
     #[arg(long, conflicts_with = "private")]
@@ -103,8 +105,13 @@ pub struct Args {
 
     /// Create from a template repository. Spelled `--from-template` because `--template` is the
     /// global Go-template flag
-    #[arg(long = "from-template", value_name = "OWNER/NAME", conflicts_with = "mirror_from")]
-    pub from_template: Option<String>,
+    #[arg(
+        long = "from-template",
+        value_name = "OWNER/NAME",
+        conflicts_with = "mirror_from",
+        value_parser = repo_name_arg
+    )]
+    pub from_template: Option<RepoArg>,
 
     /// Create as a pull mirror of this URL. Only possible at creation time — Gitea cannot
     /// convert an existing repository into a pull mirror
@@ -250,7 +257,7 @@ pub fn check(args: &Args) -> Result<()> {
     }
     // A bare NAME settles the owner as you, who cannot grant teams. With no name at all the
     // prompt may still settle an organization, and `team_for` checks the owner it settles.
-    if args.team.is_some() && args.name.as_deref().is_some_and(|name| owner_named(name).is_none()) {
+    if args.team.is_some() && args.name.as_ref().is_some_and(|name| name.owner().is_none()) {
         return Err(team_needs_an_org());
     }
     Ok(())
@@ -304,7 +311,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         // A template's repository takes the template's format, which only the server knows.
         let target = match &args.from_template {
             Some(template) => {
-                let template = template_slug(template)?;
+                let template = template_slug(rt, &api, template).await?;
                 api.repo().get(&template.owner, &template.name).await?.object_format_name
             }
             None => args.object_format.clone().unwrap_or_else(|| local.clone()),
@@ -446,7 +453,7 @@ async fn create(
     }
 
     if let Some(template) = &args.from_template {
-        let template = template_slug(template)?;
+        let template = template_slug(rt, api, template).await?;
         let mut body = GenerateRepoOption {
             name: slug.name.clone(),
             owner: slug.owner.clone(),
@@ -470,15 +477,14 @@ async fn create(
 }
 
 /// `--from-template`'s repository.
-fn template_slug(template: &str) -> Result<RepoSlug> {
-    template
-        .parse::<RepoSlug>()
-        .map_err(|_| usage(format!("--from-template wants owner/name, not {template:?}")))
-}
-
-/// The owner an `owner/name` argument names; `None` for a bare name.
-fn owner_named(arg: &str) -> Option<String> {
-    arg.parse::<RepoSlug>().ok().map(|slug| slug.owner)
+///
+/// `owner/name`, or a URL of a repository on this instance, whose credentials are dropped; a
+/// bare name says nothing about whose template it is, so it is refused.
+async fn template_slug(rt: &Runtime, api: &Api, template: &RepoArg) -> Result<RepoSlug> {
+    if template.owner().is_none() {
+        return Err(usage(format!("--from-template wants owner/name, not {template}")));
+    }
+    template.complete(rt.host(), api, DefaultOwner::Me).await
 }
 
 /// Create from scratch. The owner decides the endpoint: `POST /user/repos` for your own account,
@@ -558,7 +564,7 @@ pub(crate) fn visibility(rt: &Runtime, public: bool, private: bool) -> Result<bo
 /// name is in your account.
 async fn name_for(rt: &Runtime, api: &Api, args: &Args, who: &mut Me) -> Result<RepoSlug> {
     let typed = match (&args.name, &args.source) {
-        (Some(arg), _) => arg.clone(),
+        (Some(arg), _) => return slug_for(rt.host(), api, arg, who).await,
         // `--source .` is the common shape, and `.` has no useful basename, so the *canonical*
         // path is what gets read. Without this the repository would be called ".".
         (None, Some(source)) => match absolute(source).file_name().and_then(|s| s.to_str()) {
@@ -576,15 +582,48 @@ async fn name_for(rt: &Runtime, api: &Api, args: &Args, who: &mut Me) -> Result<
             )?
         }
     };
-    slug_for(api, &typed, who).await
+    slug_for(rt.host(), api, &bare_name(&typed)?, who).await
 }
 
-/// `owner/name` as typed, or a bare name in your account.
-async fn slug_for(api: &Api, typed: &str, who: &mut Me) -> Result<RepoSlug> {
-    match typed.parse::<RepoSlug>() {
-        Ok(slug) => Ok(slug),
-        Err(_) => Ok(RepoSlug::new(who.get(api).await?, typed.trim())),
+/// A name from `--source`'s directory or the prompt: `owner/name`, or a bare name in your
+/// account, which is held to Gitea's rules for a repository's name rather than read for an
+/// address (`widget@2` is a name Gitea refuses, not credentials without a URL).
+fn bare_name(typed: &str) -> Result<RepoArg> {
+    repo_name_arg(typed).map_err(gitea_core::Error::from)
+}
+
+/// A repository argument (the name, `--from-template`): the name of a bare NAME or an
+/// OWNER/NAME held to Gitea's rules for a repository's name, so `widget@2` hears which
+/// characters a name may hold rather than that credentials need a URL; a URL, or anything once
+/// it passes, read as a repository argument is.
+fn repo_name_arg(typed: &str) -> std::result::Result<RepoArg, crate::args::Refusal> {
+    // The name a bare NAME or an OWNER/NAME gives, not a URL's: held to Gitea's rules first, so
+    // `widget@2` and `acme/widget@2` hear what a name may hold.
+    let name = match typed.trim().split_once('/') {
+        _ if gitea_core::types::written_as_url(typed) => None,
+        None => Some(typed.trim()),
+        Some((_, name)) if !name.contains('/') => Some(name),
+        Some(_) => None,
+    };
+    // A clone URL's `.git` is dropped from a name, as the repository argument drops it.
+    if name.is_some_and(|n| !crate::args::url::gitea_repo_name(n.trim_end_matches(".git"))) {
+        return Err(crate::args::Refusal::new(format!(
+            "{typed:?} is not a name Gitea takes for a repository: ASCII letters, digits, `-`, \
+             `_` and `.`, at most 100 bytes, no `..`, not ending .git, .wiki, .rss or .atom"
+        )));
     }
+    typed.parse::<RepoArg>()
+}
+
+/// The repository `typed` names on `host`: `owner/name`, a URL of one on this instance (whose
+/// credentials were dropped when it was read, and never reach the request), or a bare name in
+/// your account.
+async fn slug_for(host: &HostKey, api: &Api, typed: &RepoArg, who: &mut Me) -> Result<RepoSlug> {
+    let me = match typed.owner() {
+        Some(_) => String::new(),
+        None => who.get(api).await?.to_owned(),
+    };
+    typed.complete(host, api, DefaultOwner::Owner(&me)).await
 }
 
 /// `--source` as an absolute path: relative to `--cwd` like every path that names a checkout,
@@ -898,7 +937,9 @@ mod tests {
         let fake = std::sync::Arc::new(fake);
         let api = testing::api(std::sync::Arc::clone(&fake));
         let mut who = Me::default();
-        let typed_at_the_prompt = slug_for(&api, "acme/x", &mut who).await.unwrap();
+        let host = HostKey::parse("forge.test").unwrap();
+        let typed_at_the_prompt =
+            slug_for(&host, &api, &"acme/x".parse().unwrap(), &mut who).await.unwrap();
         let body = repo_option(&parse(&["gea"]), "x", true);
         let made = post(&api, &typed_at_the_prompt, &mut who, &body).await.unwrap();
         assert_eq!(made.full_name, "acme/x");
@@ -911,7 +952,7 @@ mod tests {
             Canned::json(201, r#"{"id":3,"name":"y","full_name":"me/y"}"#),
         ));
         let api2 = testing::api(std::sync::Arc::clone(&fake2));
-        let bare = slug_for(&api2, "y", &mut who).await.unwrap();
+        let bare = slug_for(&host, &api2, &"y".parse().unwrap(), &mut who).await.unwrap();
         post(&api2, &bare, &mut who, &body).await.unwrap();
         assert_eq!(testing::requests(&fake2), ["POST /api/v1/user/repos"]);
     }
@@ -1312,6 +1353,89 @@ mod tests {
         );
         assert!(!said.contains("pass --auth-user or"), "{said}");
         assert!(fake.calls().is_empty());
+    }
+
+    /// Bug this prevents: `repo create https://user:PASSWORD@host/acme/x` posting the whole
+    /// address, password and all, as the new repository's name, and `--from-template` refusing a
+    /// template's URL while printing the password in the refusal. A URL is read as the
+    /// repository it names, on this instance, its credentials dropped and never shown.
+    #[test]
+    fn a_url_names_the_repository_and_its_password_goes_nowhere() {
+        use crate::cmd::support::testing as t;
+        let (result, fake) = created(&["https://me:s3cret@forge.test/acme/x.git", "--private"]);
+        result.unwrap();
+        let body = t::body(&fake, "POST", "/api/v1/orgs/acme/repos");
+        assert_eq!(body["name"], "x");
+        let (result, fake) = created(&[
+            "acme/x",
+            "--private",
+            "--from-template",
+            "https://me:s3cret@forge.test/acme/tmpl",
+        ]);
+        result.unwrap();
+        assert_eq!(t::calls(&fake, "POST", "/api/v1/repos/acme/tmpl/generate").len(), 1);
+        for sent in fake.calls() {
+            let body = sent.body.map(|b| String::from_utf8_lossy(&b).into_owned());
+            assert!(!body.unwrap_or_default().contains("s3cret"), "{}", sent.url);
+        }
+        // Another instance's repository is refused, naming the address without its password.
+        let (result, fake) = created(&[
+            "acme/x",
+            "--private",
+            "--from-template",
+            "https://me:s3cret@other.test/a/t",
+        ]);
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(!e.to_string().contains("s3cret"), "{e}");
+        assert!(
+            t::requests(&fake).iter().all(|r| !r.starts_with("POST")),
+            "{:?}",
+            t::requests(&fake)
+        );
+        let (result, _) = created(&["https://me:s3cret@other.test/acme/x", "--private"]);
+        let e = result.unwrap_err();
+        assert!(!e.to_string().contains("s3cret"), "{e}");
+    }
+
+    /// Bug this prevents: a directory called `widget@2` given to --source, with no name,
+    /// refused as "credentials need a URL" when its name is what Gitea would not take.
+    #[test]
+    fn a_bare_name_gitea_will_not_take_is_refused_by_the_name_rules() {
+        let e = bare_name("widget@2").unwrap_err().to_string();
+        assert!(e.contains("letters, digits") && !e.contains("credentials"), "{e}");
+        assert_eq!(bare_name("widget-2").unwrap().name(), "widget-2");
+        assert_eq!(bare_name("widget.git").unwrap().name(), "widget");
+        assert_eq!(bare_name("acme/widget").unwrap().owner(), Some("acme"));
+        // The argument too.
+        let words: Vec<std::ffi::OsString> =
+            ["gea", "repo", "create", "widget@2"].into_iter().map(Into::into).collect();
+        let Err(crate::exit::Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+            panic!("widget@2 was not refused as gea's usage error");
+        };
+        assert!(e.to_string().contains("letters, digits"), "{e}");
+        // The name part of OWNER/NAME, and --from-template's, the same.
+        for argv in [
+            &["gea", "repo", "create", "acme/widget@2"][..],
+            &["gea", "repo", "create", "x", "--from-template", "acme/t@2"],
+        ] {
+            let words: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            let Err(crate::exit::Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{argv:?} was not refused as gea's usage error");
+            };
+            let said = e.to_string();
+            assert!(said.contains("letters, digits") && !said.contains("credentials"), "{said}");
+        }
+    }
+
+    /// A repository argument quoted in the punctuation a URL was pasted with is refused with its
+    /// password masked.
+    #[test]
+    fn a_wrapped_url_with_credentials_is_refused_masked() {
+        for typed in ["<https://u:s3cret@h.example/o/r>", "\"//u:s3cret@h/o/r\""] {
+            let e = repo_name_arg(typed).unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{typed}: {e}");
+        }
     }
 
     #[test]

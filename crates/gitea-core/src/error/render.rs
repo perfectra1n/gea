@@ -541,6 +541,10 @@ pub fn headline(kind: &ErrorKind) -> String {
             not_found_headline(*kind, id, slug.as_ref(), org.as_deref(), true)
         }
         RouteNotFound { .. } => "API endpoint not found (HTTP 404)".to_owned(),
+        HolderOrRouteNotFound { kind, id, .. } => format!(
+            "{kind} {} not found, or this server has no such endpoint (HTTP 404)",
+            prose_name(id)
+        ),
         Conflict { .. } => "request conflicts with the current state (HTTP 409)".to_owned(),
         Validation { .. } => "the server rejected the values in this request (HTTP 422)".to_owned(),
         QuotaExceeded { .. } => "the storage quota is full (HTTP 413)".to_owned(),
@@ -1178,9 +1182,14 @@ pub fn ci_command(
     host: Option<&str>,
     repo: Option<&RepoSlug>,
 ) -> Command {
+    // A URL quoted in the punctuation it was pasted with (`<https://…>`) is printed as the URL
+    // inside, without its userinfo; text holding one further in, masked.
     let target = target.map(str::trim).filter(|t| !t.is_empty()).map(|t| {
-        if crate::types::written_as_url(t) {
-            crate::http::redact::without_sensitive_params(t)
+        let inside = crate::types::unwrapped(t);
+        if crate::types::written_as_url(inside) {
+            crate::http::redact::without_sensitive_params(inside)
+        } else if crate::types::written_as_address(t) {
+            crate::types::masked_text(t)
         } else {
             t.to_owned()
         }
@@ -2413,6 +2422,29 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             ))
         }
 
+        // As an unprobed repository is: neither reading was checked, so both are named, each
+        // with the way to tell.
+        HolderOrRouteNotFound { kind, id, method, path, instance } => {
+            let root = match kind {
+                Resource::Org => "orgs",
+                Resource::Team => "teams",
+                _ => "users",
+            };
+            a.fact("endpoint", format!("{method} {path}"))
+                .fact(
+                    "instance",
+                    instance.clone().unwrap_or_else(|| "unknown (/version did not answer)".to_owned()),
+                )
+                .todo(Line::text(format!(
+                    "{kind} {id} was not checked: either it does not exist, or this server does not \
+                     have this endpoint."
+                )))
+                .todo(Line::step(1, here(ctx, None, &format!("api {root}/{id}"), None)).and_text(
+                    format!("  (whether {kind} {id} exists)"),
+                ))
+                .todo(Line::note("check whether the server version supports this operation."))
+        }
+
         RouteNotFound { method, path, instance } => a
             // Only when it is not already the `request:` line above; repeating it verbatim makes
             // the reader look for a difference that is not there.
@@ -3511,6 +3543,7 @@ mod tests {
             RepoNotFound { .. } => "RepoNotFound",
             ResourceNotFound { .. } => "ResourceNotFound",
             RouteNotFound { .. } => "RouteNotFound",
+            HolderOrRouteNotFound { .. } => "HolderOrRouteNotFound",
             Conflict { .. } => "Conflict",
             Validation { .. } => "Validation",
             QuotaExceeded { .. } => "QuotaExceeded",
@@ -3932,6 +3965,13 @@ mod tests {
             RouteNotFound {
                 method: "POST".into(),
                 path: "/api/v1/repos/perf3ct/gea/actions/runs/12/rerun".into(),
+                instance: Some("gitea 7.0.0".into()),
+            },
+            HolderOrRouteNotFound {
+                kind: Resource::User,
+                id: "alice".into(),
+                method: "GET".into(),
+                path: "/api/v1/users/alice/heatmap".into(),
                 instance: Some("gitea 7.0.0".into()),
             },
             Conflict {
@@ -6363,6 +6403,16 @@ mod tests {
                 "{host:?} {repo:?}"
             );
         }
+    }
+
+    /// A target quoted in the punctuation a URL was pasted with is printed as the URL inside,
+    /// without its userinfo: a pasteable command never carries the password.
+    #[test]
+    fn a_wrapped_url_target_is_printed_as_the_url_without_its_password() {
+        let printed =
+            ci_command("logs", Some("<https://u:s3cret@h.example/o/r/actions/runs/5>"), None, None)
+                .to_string();
+        assert_eq!(printed, "gea ci logs https://h.example/o/r/actions/runs/5");
     }
 
     /// Bug this prevents: an operand the user named that starts with `-` (a milestone `-rc1`, a

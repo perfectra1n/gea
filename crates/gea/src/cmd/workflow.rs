@@ -134,7 +134,7 @@ pub struct ListArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ViewArgs {
     /// The workflow: its file (`ci.yml`), its path, or its `name:`
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", value_parser = workflow_arg)]
     pub file: String,
     /// Print the file itself instead of a summary
     #[arg(long)]
@@ -150,7 +150,7 @@ pub struct ViewArgs {
 #[derive(Debug, ClapArgs)]
 pub struct RunArgs {
     /// The workflow: its file (`ci.yml`), its path, or its `name:`
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", value_parser = workflow_arg)]
     pub file: String,
     /// The ref to run on; defaults to the checked-out branch, else the default branch
     #[arg(short = 'r', long = "ref", value_name = "REF")]
@@ -179,7 +179,7 @@ pub struct RunArgs {
 #[derive(Debug, ClapArgs)]
 pub struct ToggleArgs {
     /// The workflow: its file (`ci.yml`), its path, or its `name:`
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", value_parser = workflow_arg)]
     pub file: String,
 }
 
@@ -744,7 +744,7 @@ fn collect_inputs(args: &RunArgs) -> Result<BTreeMap<String, String>> {
         }
     }
 
-    let parsed = fields::parse(&specs, &mut std::io::stdin())?;
+    let parsed = fields::parse(&specs, &mut crate::output::tty::stdin())?;
     for field in parsed {
         if field.key.ends_with("[]") || field.key.contains('.') {
             return Err(support::usage(format!(
@@ -990,7 +990,9 @@ pub(crate) async fn resolve_file(
     let not_found = || {
         Error::new(ErrorKind::ResourceNotFound {
             kind: Resource::Workflow,
-            id: given.to_owned(),
+            // As typed, masked only if it surely carries credentials: a display name may be
+            // anything, and one that cannot be told from a name is shown as it is.
+            id: gitea_core::types::echoed(given),
             slug: Some(slug.clone()),
             org: None,
             // Discovered locally: there was no server reply to quote.
@@ -1003,12 +1005,31 @@ pub(crate) async fn resolve_file(
     let parsed = read_all(api, slug, &files, git_ref).await?;
     let named: Vec<(String, &ContentsResponse)> =
         files.iter().zip(&parsed).map(|(e, p)| (p.display_name(&e.path), e)).collect();
+    // A name that looks like an address with a password is the workflow of that name, when one
+    // has it exactly; otherwise it is refused as the address it looks like, before it is quoted
+    // or matched loosely.
+    if gitea_core::types::carries_credentials(given) {
+        // Ignoring case, as any name is matched; more than one is refused, as `pick` refuses.
+        let hits: Vec<&(String, &ContentsResponse)> =
+            named.iter().filter(|(name, _)| name.eq_ignore_ascii_case(given)).collect();
+        return match hits.as_slice() {
+            [(_, entry)] => Ok((*entry).clone()),
+            [] => Err(address_refused(given).into()),
+            _ => Err(support::usage(format!(
+                "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
+                hits.len(),
+                gitea_core::types::echoed(given),
+                hits.iter().map(|(_, e)| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
+            ))),
+        };
+    }
     match support::resolve::pick(&named, given, |(name, _)| name, Matching::IgnoreCase) {
         Ok((_, entry)) => Ok((*entry).clone()),
         Err(Miss::None { .. }) => Err(not_found()),
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
-            "{} workflows in {slug} are named {given:?} ({}); pass the file name instead",
+            "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
             hits.len(),
+            gitea_core::types::echoed(given),
             hits.iter()
                 .map(|(name, e)| format!("{} ({})", defang_line(name), defang_line(&e.name)))
                 .collect::<Vec<_>>()
@@ -1079,6 +1100,40 @@ fn best_effort(given: &str, found: Result<ContentsResponse>) -> Result<Option<Co
         // A file that could not be read is sent as typed: the server knows removed files too.
         Err(_) => Ok(None),
     }
+}
+
+/// A workflow as typed: its file (`ci.yml`), its path, or its display `name:`, which may hold
+/// a `:` or an `@` (`Publish: @acme/widgets`). Refused here only when written as a URL, which
+/// would be matched by its last segment, or when a file (which is sent as typed when it cannot
+/// be read) surely holds a password ([`gitea_core::types::carries_credentials`]). A display name
+/// that looks like an address is compared with the repository's names first, in
+/// [`resolve_file`], and refused there only when none is it.
+pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
+    if gitea_core::types::written_as_address(raw)
+        || (looks_like_file(raw) && gitea_core::types::carries_credentials(raw))
+    {
+        return Err(address_refused(raw));
+    }
+    Ok(raw.to_owned())
+}
+
+/// A workflow *file* as `gea ci -W` takes it, matched against runs here and never compared
+/// with names: a URL, or anything that surely holds a password, is refused outright.
+pub(crate) fn workflow_file_arg(raw: &str) -> std::result::Result<String, crate::args::Refusal> {
+    if gitea_core::types::written_as_address(raw)
+        || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(raw))
+    {
+        return Err(address_refused(raw));
+    }
+    Ok(raw.to_owned())
+}
+
+/// The refusal of a workflow argument that is an address, which names the way that works.
+fn address_refused(raw: &str) -> crate::args::Refusal {
+    crate::args::Refusal::new(format!(
+        "{} is an address, not a workflow; name its file name (ci.yml) or its path",
+        gitea_core::types::masked(raw)
+    ))
 }
 
 /// Whether a workflow argument is a file (`ci.yml`, `.gitea/workflows/ci.yml`) rather than a
@@ -1187,7 +1242,7 @@ fn join(values: &[String]) -> String {
 
 fn read_input(source: &str) -> Result<Vec<u8>> {
     if source == "-" {
-        return support::read_stdin_bytes("--input -", &mut std::io::stdin());
+        return support::read_stdin_bytes("--input -", &mut crate::output::tty::stdin());
     }
     std::fs::read(source).map_err(|e| support::usage(format!("--input {source}: {e}")))
 }
@@ -1587,6 +1642,101 @@ mod tests {
         assert_eq!(best_effort("Deploy", Err(err)).unwrap_err().exit_code(), 5);
         let gone = resolve_file(&api, &slug, "gone.yml", None).await;
         assert!(best_effort("gone.yml", gone).unwrap().is_none(), "a file is sent as typed");
+        // A workflow's name is named as typed in the not-found, a `: @` in it included.
+        let err = resolve_file(&api, &slug, "Publish: @acme/widgets", None).await.unwrap_err();
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(shown.contains("Publish: @acme/widgets"), "{shown}");
+        // A display name that is an address is named masked in the not-found.
+        let err = resolve_file(&api, &slug, "ada:p@ss@forge.test/o/r", None).await.unwrap_err();
+        let shown =
+            gitea_core::error::render::render(&err, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("p@ss"), "{shown}");
+    }
+
+    /// Bug this prevents: an address given as a workflow matched by its last segment (so
+    /// `…/o/r/ci.yml` on any repository was this one's `ci.yml`), or named, password and all,
+    /// in the not-found that answered it. Every workflow argument refuses an address, masked.
+    #[test]
+    fn an_address_is_no_workflow_and_its_password_is_not_shown() {
+        // A URL is refused, and a file that looks like an address with a password (sent as
+        // typed when it cannot be read); a name is compared first (see below).
+        for raw in [
+            "ada:s3cret@forge.test/o/r/ci.yml",
+            "ada:pw@localhost/o/r/ci.yml",
+            "git+ssh://forge.test/o/r",
+            "//forge.test/o/r/ci.yml",
+        ] {
+            let e = workflow_arg(raw).unwrap_err().to_string();
+            let shown = !e.contains("s3cret") && !e.contains("p@ss");
+            assert!(e.contains("not a workflow") && shown, "{e}");
+        }
+        for ok in [
+            // A workflow's name may mention a URL; only a value that is one is refused.
+            "Mirror to https://github.com/acme/x",
+            "deploy@prod.yml",
+            ".gitea/workflows/ci.yml",
+            "CI: lint",
+            "x:y.yaml",
+            "Publish: @acme/widgets",
+        ] {
+            assert_eq!(workflow_arg(ok).unwrap(), ok);
+        }
+        let url = "https://ada:s3cret@forge.test/o/r/ci.yml";
+        for argv in [
+            &["workflow", "view", url][..],
+            &["workflow", "enable", url],
+            &["workflow", "run", url],
+            &["run", "list", "-W", url],
+            &["ci", "-W", url],
+        ] {
+            let words: Vec<std::ffi::OsString> =
+                std::iter::once("gea").chain(argv.iter().copied()).map(Into::into).collect();
+            let Err(crate::exit::Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{argv:?} was not refused as gea's usage error");
+            };
+            assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
+            assert!(e.to_string().contains("not a workflow"), "{argv:?}: {e}");
+            assert!(!e.to_string().contains("s3cret"), "{argv:?}: {e}");
+        }
+    }
+
+    /// Bug this prevents: a workflow whose `name:` looks like an address with a password
+    /// (`docker:latest@ghcr.io/acme/app`) refused before its name was ever compared. A name
+    /// the repository has is that workflow; one it does not have is refused as the address it
+    /// looks like, pointing at the file name, which always works.
+    #[tokio::test]
+    async fn a_workflow_named_like_an_address_is_found_by_its_name() {
+        let get = || "GET".parse().unwrap();
+        let fake = Arc::new(
+            FakeTransport::new()
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/contents/.gitea/workflows",
+                    Canned::json(
+                        200,
+                        r#"[{"name":"app.yml","path":".gitea/workflows/app.yml","type":"file"}]"#,
+                    ),
+                )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/app.yml",
+                    Canned::text(200, "name: docker:latest@ghcr.io/acme/app\non: push\n"),
+                )
+                .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
+        );
+        let api = api_for(fake);
+        let slug = RepoSlug::new("o", "r");
+        let name = "docker:latest@ghcr.io/acme/app";
+        assert_eq!(workflow_arg(name).unwrap(), name, "a name is compared before it is refused");
+        assert_eq!(resolve_file(&api, &slug, name, None).await.unwrap().name, "app.yml");
+        // Ignoring case, as any name is matched.
+        let upper = "Docker:Latest@ghcr.io/acme/app";
+        assert_eq!(resolve_file(&api, &slug, upper, None).await.unwrap().name, "app.yml");
+        let e = resolve_file(&api, &slug, "ada:s3cret@forge.test/o/r", None).await.unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        let said = e.to_string();
+        assert!(said.contains("file name") && !said.contains("s3cret"), "{said}");
     }
 
     #[tokio::test]

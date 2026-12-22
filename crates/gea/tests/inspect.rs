@@ -544,14 +544,16 @@ fn doctor_tells_a_current_completion_script_from_a_stale_one() {
     );
 }
 
-/// One slow request costs only its own candidates: the branches that answered at once are
-/// offered, the tags still on their way when the deadline passes are not.
+/// A request still on its way when the deadline passes is left behind: the completion ends
+/// without the tags, which answer only long after any run of it has.
 ///
-/// No wall-clock budget is asserted: on a loaded machine the run itself is slow, and the tags
-/// answer only well after completion's deadline, so a completion that waited for them would
-/// offer `slow-tag`, which is what is asserted.
+/// Only that direction is asserted here, as it holds however loaded the machine: whether the
+/// branches that answer at once make it in depends on this process being scheduled within the
+/// deadline, which a busy machine does not promise. That half is
+/// `completion::api::tests::each_request_answers_on_its_own_as_it_arrives`, which needs no
+/// clock.
 #[test]
-fn a_slow_request_loses_only_its_own_candidates() {
+fn a_slow_request_is_left_behind_at_the_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start_slow(
         &[
@@ -559,14 +561,26 @@ fn a_slow_request_loses_only_its_own_candidates() {
             ("/api/v1/repos/o/r/tags", 200, r#"[{"name":"slow-tag"}]"#),
         ],
         &["/api/v1/repos/o/r/tags"],
-        Duration::from_secs(8),
+        // Longer than any run of the completion, however slow: the stub thread dies with the
+        // test process.
+        Duration::from_secs(3_600),
     );
     write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
     let repo = checkout(dir.path(), &stub);
-    let out = tab(dir.path(), &repo, &["gea", "commit", "view", ""]);
-    let found = text(&out.stdout);
-    assert!(found.lines().any(|l| l == "fast-branch"), "{found}");
-    assert!(!found.contains("slow-tag"), "{found}");
+    // The fast branches are offered, given a few tries: a loaded machine may miss the deadline
+    // once, but a completion that offers nothing misses it every time.
+    let mut offered = false;
+    for _ in 0..5 {
+        let out = tab(dir.path(), &repo, &["gea", "commit", "view", ""]);
+        let found = text(&out.stdout);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!found.contains("slow-tag"), "{found}");
+        if found.lines().any(|l| l == "fast-branch") {
+            offered = true;
+            break;
+        }
+    }
+    assert!(offered, "the branches that answered at once were never offered");
 }
 
 /// Bug this prevents: every TAB reading the keyring (a D-Bus round trip, perhaps a dialog) on a

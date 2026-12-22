@@ -97,7 +97,7 @@ pub fn run(globals: &GlobalOpts, args: &ApiArgs, matches: &ArgMatches) -> Result
     // runtime is built, so a mistyped `--jq`, a field written without an `=`, or a bare `--json`
     // is a usage error rather than `no Gitea host is set up yet`. Reporting a configuration
     // problem for a typo sends the user to fix the wrong thing.
-    let mut stdin = std::io::stdin();
+    let mut stdin = crate::output::tty::stdin();
     let parsed = fields::parse(&ordered_fields(args, matches), &mut stdin)?;
     let method = method(args, globals)?;
     let parts = compile_output(globals)?;
@@ -162,7 +162,7 @@ async fn execute(
     }
 
     req.body = match (&args.input, parsed.is_empty(), fields_to_query) {
-        (Some(source), _, _) => Body::Json(read_input(source, &mut std::io::stdin())?),
+        (Some(source), _, _) => Body::Json(read_input(source, &mut crate::output::tty::stdin())?),
         (None, false, false) => {
             let body = fields::to_body(parsed)?;
             serde_json::to_vec(&body)
@@ -485,13 +485,15 @@ fn as_sent(path: &str) -> Result<String> {
 /// before anything is sent, and quoted with its credentials masked.
 fn refuse_a_url(endpoint: &str) -> Result<()> {
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
-    if !gitea_core::types::written_as_url(path) {
+    // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
+    // anywhere after a `://`, as every argument parser reads an address.
+    if !gitea_core::types::written_as_address(path) {
         return Ok(());
     }
     Err(usage(format!(
         "{:?} is a URL, and `gea api` takes a path on the instance, such as `gea api user` or \
          `gea api repos/{{owner}}/{{repo}}`; pick the instance with --host",
-        redact::typed(endpoint)
+        gitea_core::types::masked_text(&redact::typed(endpoint))
     )))
 }
 
@@ -701,6 +703,10 @@ mod tests {
             "https://user:pass@h/api/v1/user",
             "//user:pass@h/api/v1/user",
             " //user:pass@h/user?x=1",
+            // Wrapped in the punctuation it was quoted in, it is a URL all the same.
+            "<https://user:pass@forge.test/api/v1/user>",
+            "(https://user:pass@h/user)",
+            "\"//user:pass@h/user\"",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");

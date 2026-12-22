@@ -461,7 +461,7 @@ async fn create(cx: &mut Cx, a: &CreateArgs) -> Result<()> {
 
     let mut notes =
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
-            .read(&mut std::io::stdin())?
+            .read(&mut crate::output::tty::stdin())?
             .unwrap_or_default();
 
     if a.generate_notes {
@@ -637,7 +637,7 @@ fn view_text(term: &Term, release: &Release) -> String {
 async fn edit(cx: &mut Cx, a: &EditArgs) -> Result<()> {
     let notes =
         BodySource { text: a.notes.as_deref(), file: a.notes_file.as_deref(), names: NOTES }
-            .read(&mut std::io::stdin())?;
+            .read(&mut crate::output::tty::stdin())?;
 
     let mut patch = ReleasePatch {
         tag_name: a.new_tag.clone(),
@@ -2388,7 +2388,7 @@ mod tests {
         assert_eq!(upload.method.as_str(), "POST");
         assert!(upload.url.ends_with("/releases/<new release>/assets"), "{}", upload.url);
         let WithheldBody::Described(text) = &upload.body else { panic!("{:?}", upload.body) };
-        assert!(text.starts_with("a.tgz (2.0 KiB)"), "{text}");
+        assert!(text.starts_with("a.tgz (2 KiB)"), "{text}");
     }
 
     /// The commands a release error suggests reach this repository wherever they are pasted.

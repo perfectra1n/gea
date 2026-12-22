@@ -92,7 +92,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
     // would go is worked out from the configuration and the checkout alone.
     if let Some(dry_run) = crate::session::dry_run() {
         let place = crate::runtime::Located::find(globals, needs_context(op));
-        let plan = gea_raw::bind(op, m, place.repo.as_ref(), &mut std::io::stdin())?;
+        let plan = gea_raw::bind(op, m, place.repo.as_ref(), &mut crate::output::tty::stdin())?;
         dry_run.log().withhold(plan.withheld(place.api_base.as_deref().unwrap_or("")));
         return Ok(());
     }
@@ -107,7 +107,7 @@ pub fn run(globals: &GlobalOpts, op: &'static OpMeta, m: &ArgMatches) -> Result<
         let slug: Option<RepoSlug> =
             if needs_context(op) { rt.repo(globals).ok().map(|c| c.slug.clone()) } else { None };
 
-        let plan = gea_raw::bind(op, m, slug.as_ref(), &mut std::io::stdin())?;
+        let plan = gea_raw::bind(op, m, slug.as_ref(), &mut crate::output::tty::stdin())?;
         execute(&rt, globals, &plan, selected.as_deref()).await
     })
 }

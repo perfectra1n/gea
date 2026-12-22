@@ -63,6 +63,7 @@ ResourceNotFound             5
 ResourceNotFound             5
 ResourceNotFound             5
 RouteNotFound                5
+HolderOrRouteNotFound        5
 Conflict                     1
 Validation                   1
 Validation                   1

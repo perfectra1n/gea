@@ -10,7 +10,7 @@
 //!    purpose. Combined with restoring `SIGPIPE` in `main`, this is what makes that idiom
 //!    silent instead of a panic and a non-zero status.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anstyle::{AnsiColor, Style};
@@ -48,7 +48,7 @@ impl From<Error> for Fail {
 /// Whether to colour diagnostics, decided from **stderr** rather than stdout: that is where
 /// they go, and `gea … | jq` should still get a coloured error.
 pub fn color() -> render::Color {
-    render::Color::from_tty(io::stderr().is_terminal())
+    render::Color::from_tty(crate::output::tty::stderr_is_terminal())
 }
 
 /// Print whatever went wrong, drain the compatibility notes, and produce the process's status.
@@ -130,7 +130,7 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
         Err(Fail::Run(e)) if is_broken_pipe(&e) => Settled::Quiet(0),
         // The dry run reached a write and stopped there; the report is the output.
         Err(Fail::Run(e)) if dry_run && gitea_core::dry_run::withheld(&e) => {
-            if io::stderr().is_terminal() {
+            if crate::output::tty::stderr_is_terminal() {
                 // Not "nothing was sent": the reads were, and so was any OAuth token refresh or
                 // web sign-in the reads needed.
                 let _ = writeln!(io::stderr(), "Dry run: no write was sent.");
@@ -150,7 +150,13 @@ fn settle(result: Result<(), Fail>, dry_run: bool) -> Settled {
 fn print_failure(failure: &Printed, format: ErrorFormat, color: render::Color) -> u8 {
     match (failure, format) {
         (Printed::Clap(e), ErrorFormat::Text) => {
-            let _ = e.print();
+            if clap_text(e) == e.render().to_string() {
+                let _ = e.print();
+            } else {
+                // Masked, its styling kept; anstream drops the colours where stderr has none.
+                let mut err = anstream::stderr();
+                let _ = write!(err, "{}", clap_styled(e));
+            }
             2
         }
         (Printed::Clap(e), ErrorFormat::Json) => {
@@ -266,9 +272,57 @@ pub fn error_json(e: &Error) -> serde_json::Value {
     serde_json::json!({ "error": body })
 }
 
+/// clap's own refusal as plain text, any address it quotes from the command line masked: an
+/// unexpected argument or subcommand is quoted back as typed, password and all.
+fn clap_text(e: &clap::Error) -> String {
+    mask_addresses(&e.render().to_string())
+}
+
+/// `text` with every address in it masked: a `scheme://` one, a scheme-relative `//host/…` one,
+/// and a `user:password@host` with no scheme, each token as gea masks what was typed
+/// ([`gitea_core::http::redact::typed`]). Anything else, `a:b` and `x@y` included, is left as it is.
+fn mask_addresses(text: &str) -> String {
+    gitea_core::types::masked_text(text)
+}
+
+/// clap's own refusal styled as clap styles it, with each word [`clap_text`] masks masked in
+/// place, so only the address changes and the colours stay. Should a word be split by styling
+/// so that it cannot be found, the plain masked text is answered instead: never the password.
+fn clap_styled(e: &clap::Error) -> String {
+    let plain = e.render().to_string();
+    let mut styled = e.render().ansi().to_string();
+    let separator = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`');
+    for word in plain.split(separator).filter(|w| !w.is_empty()) {
+        let shown = mask_addresses(word);
+        if shown != word {
+            styled = styled.replace(word, &shown);
+        }
+    }
+    let masked = clap_text(e);
+    if strip_ansi(&styled) == masked { styled } else { masked }
+}
+
+/// `s` without its ANSI escape sequences (`ESC [ … letter`).
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The same shape for clap's own refusals, which are always usage errors.
 fn clap_json(e: &clap::Error) -> serde_json::Value {
-    let text = e.render().to_string();
+    let text = clap_text(e);
     let message = text.lines().next().unwrap_or_default().trim_start_matches("error: ").to_owned();
     serde_json::json!({ "error": {
         "code": 2,
@@ -431,6 +485,62 @@ mod tests {
     use gitea_core::error::usage;
 
     use super::*;
+
+    /// Bug this prevents: clap's own refusal quoting what was typed, so `gea ci view
+    /// https://user:PASSWORD@host/…` printed the password back. clap's text, in either error
+    /// format, names an address masked.
+    #[test]
+    fn clap_names_an_address_without_its_password() {
+        let words: Vec<std::ffi::OsString> =
+            ["gea", "ci", "view", "https://ada:s3cret@forge.test/o/r/actions/runs/7"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else {
+            panic!("not clap's own refusal");
+        };
+        let text = clap_text(&e);
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(text.contains("forge.test"), "{text}");
+        let json = clap_json(&e).to_string();
+        assert!(!json.contains("s3cret"), "{json}");
+        // Scheme-relative, and a userinfo with no scheme at all, the same.
+        for typed in [
+            "//ada:s3cret@forge.test/o/r/actions/runs/7",
+            "ada:s3cret@forge.test/o/r",
+            "ada:p@ss@forge.test/o/r",
+        ] {
+            let words: Vec<std::ffi::OsString> =
+                ["gea", "ci", "view", typed].into_iter().map(Into::into).collect();
+            let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{typed}: not clap's own refusal");
+            };
+            let text = clap_text(&e);
+            assert!(!text.contains("s3cret") && !text.contains("p@ss"), "{text}");
+            assert!(text.contains("forge.test"), "{text}");
+            // Up to the last `@`: a password may hold one.
+            assert!(!text.contains("ss@forge.test"), "{text}");
+        }
+        // `fix@v2` is no address; `ada:fix@v2` may hide one, and over-masking only hides text.
+        assert_eq!(mask_addresses("'fix@v2' 'a:b'"), "'fix@v2' 'a:b'");
+        // Masked in the styled rendering too, its colours kept.
+        let words: Vec<std::ffi::OsString> = ["gea", "ci", "view", "ada:s3cret@forge.test/o/r"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else { panic!() };
+        let styled = clap_styled(&e);
+        assert!(!styled.contains("s3cret"), "{styled}");
+        assert_eq!(strip_ansi(&styled), clap_text(&e), "only the address changed");
+        if e.render().ansi().to_string().contains('\u{1b}') {
+            assert!(styled.contains('\u{1b}'), "the colours were dropped: {styled}");
+        }
+        // Text that only looks a little like an address is left alone.
+        assert_eq!(
+            mask_addresses("error: unexpected 'a:b' and 'x@y'"),
+            "error: unexpected 'a:b' and 'x@y'"
+        );
+    }
 
     /// Bug this prevents: a warning whose kind is told by its headline alone losing the
     /// command's hint, when the hint held the one useful detail.

@@ -7,7 +7,6 @@
 //! clap's own parsers refuses (a number, a path, a boolean, one of a closed set) is reworded as a
 //! refusal too, by [`Refusal::of_clap`], naming the argument and what it takes.
 
-use std::borrow::Cow;
 use std::fmt;
 use std::num::{IntErrorKind, ParseFloatError, ParseIntError};
 use std::str::FromStr;
@@ -23,14 +22,20 @@ use gitea_core::{Error, ErrorKind};
 pub struct Refusal(String);
 
 impl Refusal {
-    /// A refusal with this message, with the credentials of any URL it quotes masked: the one
-    /// way a refusal is made, so none can echo a password back.
+    /// A refusal with this message, every address it quotes masked broadly
+    /// ([`gitea_core::types::masked_text`]), so none can echo a password back. The way a refusal
+    /// is made everywhere but in an argument parser that must quote a name as typed, which uses
+    /// [`Refusal::echoing`].
     pub fn new(message: impl Into<String>) -> Self {
-        let message = message.into();
-        match redact::urls_in_text(&message) {
-            Cow::Borrowed(_) => Self(message),
-            Cow::Owned(masked) => Self(masked),
-        }
+        Self(gitea_core::types::masked_text(&message.into()))
+    }
+
+    /// A refusal with this message passed through [`gitea_core::types::echoed`], which masks
+    /// what surely carries credentials (a URL, `USER:PASS@HOST/…`) and keeps the rest as typed:
+    /// masked broadly, as [`Refusal::new`] masks, a name such as `alice:deps@v2/bump~` would be
+    /// hidden from the person who has to fix it. Only the argument parsers quote a name so.
+    pub(in crate::args) fn echoing(message: impl Into<String>) -> Self {
+        Self(gitea_core::types::echoed(&message.into()))
     }
 
     /// The refusal behind a clap error, when a value parser of ours is what clap is reporting.
@@ -177,6 +182,30 @@ impl From<Error> for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a refusal that quotes `USER:PASS@HOST/…`, written with no scheme,
+    /// printing the password, where one with a scheme was masked.
+    #[test]
+    fn a_refusal_masks_an_address_written_without_a_scheme() {
+        let said =
+            Refusal::new("\"ada:p@ss@forge.test/o/r\" is not an owner/name pair").to_string();
+        assert!(!said.contains("p@ss") && said.contains("forge.test/o/r"), "{said}");
+        let plain = "\"fix@v2\" and a:b";
+        assert_eq!(Refusal::new(plain).to_string(), plain);
+    }
+
+    /// Bug this prevents: a refusal built with [`Refusal::echoing`] printing whatever it was
+    /// handed, a password included, when a caller forgot to echo its value first. It masks what
+    /// surely carries credentials itself, and keeps a name display masking would hide.
+    #[test]
+    fn an_echoing_refusal_masks_what_surely_carries_credentials() {
+        let said = Refusal::echoing("ada:s3cret@forge.test/o/r is not a branch").to_string();
+        assert!(!said.contains("s3cret") && said.contains("forge.test/o/r"), "{said}");
+        let said = Refusal::echoing("\"https://u:s3cret@h/o\" is not a branch").to_string();
+        assert!(!said.contains("s3cret"), "{said}");
+        let kept = "alice:deps@v2/bump~ is not a branch";
+        assert_eq!(Refusal::echoing(kept).to_string(), kept);
+    }
 
     fn refuse(_: &str) -> Result<String, Refusal> {
         Err(Refusal::new("write it as YYYY-MM-DD"))

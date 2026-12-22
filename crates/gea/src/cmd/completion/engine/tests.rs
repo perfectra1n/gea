@@ -292,17 +292,35 @@ fn an_owner_argument_completes_organizations() {
 fn nothing_to_ask_reads_no_credential() {
     let fake = silent();
     let not_a_repo = gitea_core::context::git::FakeGit::not_a_repo;
-    let before = crate::runtime::testing::runtimes_built();
+    let before = crate::runtime::testing::runtimes_built_on(&fake);
     tab_with(Shell::Fish, &["gea", "issue", "view", ""], &fake, not_a_repo);
     assert_eq!(
-        crate::runtime::testing::runtimes_built(),
+        crate::runtime::testing::runtimes_built_on(&fake),
         before,
         "a runtime (and so the credential) was built for a line with nothing to ask"
     );
     assert!(fake.calls().is_empty());
     // In a checkout there is something to ask, and a runtime is built: the test can tell.
     tab_with(Shell::Fish, &["gea", "issue", "view", ""], &fake, t::checkout);
-    assert!(crate::runtime::testing::runtimes_built() > before);
+    assert!(crate::runtime::testing::runtimes_built_on(&fake) > before);
+}
+
+/// Bug this prevents: a runtime built on a thread that installed the seam itself, rather than
+/// through a snapshot of the test's, going uncounted, so a test that none was built passed
+/// whatever happened there. The count is the transport's, whichever thread built with it.
+#[test]
+fn a_runtime_built_on_any_thread_with_the_transport_is_counted() {
+    let fake = silent();
+    let before = crate::runtime::testing::runtimes_built_on(&fake);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            seam::install(seam::Seam { transport: fake.clone(), git: t::checkout });
+            let built = crate::runtime::Runtime::new(&crate::global::GlobalOpts::default());
+            seam::clear();
+            built.map(drop).expect("a seam runtime");
+        });
+    });
+    assert_eq!(crate::runtime::testing::runtimes_built_on(&fake), before + 1);
 }
 
 #[test]

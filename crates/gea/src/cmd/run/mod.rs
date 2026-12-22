@@ -179,7 +179,7 @@ pub struct ListArgs {
     #[arg(short = 'L', value_name = "N")]
     pub limit: Option<usize>,
     /// Only runs of this workflow: its file (`ci.yml`) or its `name:`
-    #[arg(short = 'W', long, value_name = "WORKFLOW")]
+    #[arg(short = 'W', long, value_name = "WORKFLOW", value_parser = crate::cmd::workflow::workflow_arg)]
     pub workflow: Option<String>,
     /// Only runs with this status or conclusion; several (`-s failure,cancelled`) match any
     #[arg(short = 's', long, value_name = "STATUS", value_enum, value_delimiter = ',')]

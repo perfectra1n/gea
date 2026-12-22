@@ -570,7 +570,7 @@ pub struct EditArgs {
     pub body: BodyOpts,
 
     /// Retarget the pull request at this branch
-    #[arg(short = 'B', long, value_name = "BRANCH")]
+    #[arg(short = 'B', long, value_name = "BRANCH", value_parser = crate::args::refname::branch)]
     pub base: Option<String>,
 
     /// Let the base repository's maintainers push to the head branch

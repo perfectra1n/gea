@@ -16,7 +16,6 @@ use clap::Args as ClapArgs;
 use futures::TryStreamExt;
 use gitea_client::Api;
 use gitea_core::Result;
-use gitea_core::error::NotFound;
 use gitea_model::Repository;
 
 use crate::args::{RepoKindArgs, UserArg, Visibility, VisibilityArgs};
@@ -293,15 +292,13 @@ async fn fetch(
         (Source::Owned, Some(owner)) => {
             // `/users/{name}/repos` answers for organizations too on most instances, because an
             // organization *is* a user row. Where it does not, the fallback is the org endpoint —
-            // tried only after a 404, so the ordinary case still costs one request.
+            // tried only after a 404, so the ordinary case still costs one request. Any 404: the
+            // user route missing (an organization found by the holder's probe is a user row, so
+            // its 404 reads as a missing route, or as either when the probe could not tell) is
+            // the case the fallback is for.
             let query = gitea_client::query::UserListReposQuery::default();
             match collect(api.user().list_repos(owner, &query), args, window).await {
-                Err(e)
-                    if matches!(
-                        e.not_found(),
-                        Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository)
-                    ) =>
-                {
+                Err(e) if e.not_found().is_some() => {
                     let query = gitea_client::query::OrgListReposQuery::default();
                     collect(api.org().list_repos(owner, &query), args, window).await
                 }
@@ -456,6 +453,90 @@ mod tests {
             archived,
             topics: vec!["cli".to_owned()],
             ..Repository::default()
+        }
+    }
+
+    /// Bug this prevents: `gea repo list acme`, an organization, no longer falling back to its
+    /// organization route: the user route 404s, the probe of `/users/acme` finds it (an
+    /// organization is a user row), and the 404 then reads as a missing route, which the
+    /// fallback did not take.
+    #[test]
+    fn an_organization_falls_back_to_its_own_route() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::http::transport::Canned;
+        for probe in [Canned::json(200, r#"{"id":3,"login":"acme"}"#), Canned::json(403, "{}")] {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/users/acme/repos",
+                Canned::json(404, r#"{"message":"not found"}"#),
+            );
+            let fake = t::on(fake, "GET", "/api/v1/users/acme", probe);
+            let fake = t::on_fn(fake, "GET", "/api/v1/orgs/acme/repos", |c| {
+                t::paged(c, r#"[{"full_name":"acme/widget"}]"#)
+            });
+            let fake = Arc::new(fake);
+            let (result, out) = t::run_captured(
+                &["repo", "list", "acme", "--json", "full_name"],
+                Arc::clone(&fake),
+                t::checkout,
+            );
+            result.unwrap();
+            assert!(out.contains("acme/widget"), "{out}");
+        }
+    }
+
+    /// The same through the client every command builds (`runtime::client_builder`), whose
+    /// 404 probe is on, as the test seam's is not: the probe of `/users/acme` runs, its 200 makes
+    /// the user route's 404 a missing route, its 403 makes it either, and the listing falls back
+    /// to the organization's route each time.
+    #[tokio::test]
+    async fn the_real_client_probes_the_holder_and_still_falls_back() {
+        use crate::cmd::support::testing as t;
+        use gitea_core::error::ErrorKind;
+        use gitea_core::http::transport::Canned;
+        use gitea_core::http::{Auth, RetryPolicy};
+        for (probe, want_route) in [
+            (Canned::json(200, r#"{"id":3,"login":"acme"}"#), true),
+            (Canned::json(403, "{}"), false),
+        ] {
+            let fake = t::on(
+                t::transport(),
+                "GET",
+                "/api/v1/users/acme/repos",
+                Canned::json(404, r#"{"message":"not found"}"#),
+            );
+            let fake = t::on(fake, "GET", "/api/v1/users/acme", probe);
+            let fake = Arc::new(t::on_fn(fake, "GET", "/api/v1/orgs/acme/repos", |c| {
+                t::paged(c, r#"[{"full_name":"acme/widget"}]"#)
+            }));
+            let client = crate::runtime::client_builder(
+                t::BASE,
+                gitea_core::http::Credentials::new(Auth::token("t")),
+                &gitea_core::http::Connection::default(),
+            )
+            .transport(Arc::clone(&fake) as Arc<dyn gitea_core::http::Transport>)
+            .retry(RetryPolicy::none())
+            .build()
+            .unwrap();
+            let api = Api::new(client);
+            let q = gitea_client::query::UserListReposQuery::default();
+            let e = futures::TryStreamExt::try_collect::<Vec<_>>(api.user().list_repos("acme", &q))
+                .await
+                .unwrap_err();
+            assert_eq!(fake.calls_to(&"GET".parse().unwrap(), "/api/v1/users/acme").len(), 1);
+            if want_route {
+                assert!(matches!(e.kind(), ErrorKind::RouteNotFound { .. }), "{:?}", e.kind());
+            } else {
+                let either = matches!(e.kind(), ErrorKind::HolderOrRouteNotFound { .. });
+                assert!(either, "{:?}", e.kind());
+            }
+            let window = support::Window::new(None, &crate::global::GlobalOpts::default());
+            let found = fetch(&api, Some("acme"), &args(&["t"]), window).await.unwrap();
+            assert_eq!(
+                found.iter().map(|r| r.full_name.as_str()).collect::<Vec<_>>(),
+                ["acme/widget"]
+            );
         }
     }
 

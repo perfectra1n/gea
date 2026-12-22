@@ -1412,6 +1412,8 @@ pub fn upkeep_client_builder(
     creds: impl Into<HttpCredentials>,
     conn: &Connection,
 ) -> ClientBuilder {
+    // Every client of gea's starts here, so its 404s are named by the specification's routes.
+    gitea_client::register_routes();
     let roots = known_roots();
     Client::builder(url, creds)
         .user_agent(user_agent())
@@ -1480,13 +1482,28 @@ pub mod testing {
         static WARNINGS: RefCell<Vec<Error>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// How many seam runtimes this process has built, on any thread: for a test that a code path
-    /// built none (each test is its own process under nextest).
-    pub fn runtimes_built() -> usize {
-        BUILT.load(std::sync::atomic::Ordering::SeqCst)
+    /// How many seam runtimes have been built with `transport`, on any thread: for a test that a
+    /// code path built none. Keyed by the test's own transport, so it is the test's count under
+    /// `cargo test`, where every test shares one process and builds runtimes at the same time,
+    /// whichever thread built one and however it came by the seam.
+    pub fn runtimes_built_on<T: ?Sized>(transport: &Arc<T>) -> usize {
+        let key = Arc::as_ptr(transport).cast::<()>() as usize;
+        let built = BUILT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        built.iter().find(|(k, _)| *k == key).map_or(0, |(_, n)| *n)
     }
 
-    static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Runtimes built, by the address of the transport they were built with.
+    static BUILT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Count a runtime built with `transport`.
+    fn count_built(transport: &Arc<dyn Transport>) {
+        let key = Arc::as_ptr(transport).cast::<()>() as usize;
+        let mut built = BUILT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match built.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => *n += 1,
+            None => built.push((key, 1)),
+        }
+    }
 
     /// Have the next runtime this thread builds keep `warning`, as a runtime that only looks
     /// keeps what it would have printed.
@@ -1668,7 +1685,7 @@ pub mod testing {
     }
 
     pub(super) fn runtime(seam: Seam) -> Result<Runtime> {
-        BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        count_built(&seam.transport);
         let (config, hosts) = config()?;
         let host =
             hosts.active()?.cloned().ok_or_else(|| Error::new(ErrorKind::NoHostConfigured))?;

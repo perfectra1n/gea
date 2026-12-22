@@ -362,6 +362,8 @@ fn tracks_the_head(clone: Clone<'_>, local: &LocalBranch, pr: &PullRequest) -> b
 /// the hint. The hint claims only what was checked: when the scan stopped at [`BRANCH_SCAN`]
 /// pull requests, an older one may still have the branch as its head.
 fn no_pull_request_for(slug: &RepoSlug, branch: &str, capped: bool) -> Error {
+    // Shown as typed, but masked when it surely holds a password.
+    let branch = gitea_core::types::echoed(branch);
     let hint = if capped {
         format!(
             "none of the {BRANCH_SCAN} most recent pull requests in {slug} has {branch} as its \
@@ -372,7 +374,7 @@ fn no_pull_request_for(slug: &RepoSlug, branch: &str, capped: bool) -> Error {
     };
     Error::new(ErrorKind::ResourceNotFound {
         kind: Resource::PullRequest,
-        id: branch.to_owned(),
+        id: branch,
         slug: Some(slug.clone()),
         org: None,
         // Discovered locally: the listing succeeded and nothing in it matched.
@@ -569,6 +571,29 @@ pub fn detail(pr: &PullRequest, term: &Term, body: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Bug this prevents: a branch whose name holds an address shown with its password in the
+    /// not-found that answers it.
+    #[test]
+    fn a_missing_branchs_pull_request_is_named_masked() {
+        let slug = gitea_core::types::RepoSlug::new("o", "r");
+        for capped in [false, true] {
+            let e = super::no_pull_request_for(&slug, "ada:s3cret@forge.test/o/r", capped);
+            let shown =
+                gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+            assert!(!shown.contains("s3cret"), "{shown}");
+            // A name that cannot be told from a branch is shown as typed.
+            let e =
+                super::no_pull_request_for(&slug, "(https://ada:s3cret@forge.test/o/r)", capped);
+            let shown =
+                gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+            assert!(!shown.contains("s3cret"), "{shown}");
+            let e = super::no_pull_request_for(&slug, "alice:deps@v2/bump", capped);
+            let shown =
+                gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+            assert!(shown.contains("alice:deps@v2/bump"), "{shown}");
+        }
+    }
     use gitea_core::error::NotFound;
 
     /// A fork's pull request checked out as `pr/7`, its head `patch-1` in `alice/r`.
@@ -907,6 +932,25 @@ mod tests {
         assert_eq!(out.trim(), r#"{"number":3}"#);
     }
 
+    /// Bug this prevents: a branch whose name display masking hides (`deps@v2/bump`, under
+    /// the owner `alice`) looked up by its masked text, so its pull request was never found.
+    #[test]
+    fn a_branch_masked_for_display_is_looked_up_as_typed() {
+        use std::sync::Arc;
+
+        use crate::cmd::support::testing;
+
+        let listed = format!("[{}]", forks_pr("deps@v2/bump", "9999"));
+        let fake =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", move |c| {
+                testing::paged(c, &listed)
+            });
+        let argv = ["pr", "view", "alice:deps@v2/bump", "--json", "number"];
+        let (result, out) = testing::run_captured(&argv, Arc::new(fake), testing::checkout);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":3}"#);
+    }
+
     /// Bug this prevents: `git remote add upstream <url>` in the hint for a checkout with no
     /// remote for the repository, which a shell reads as a redirect. The repository's clone URL
     /// is filled in; with none known, a bare word stands for it.
@@ -1093,7 +1137,7 @@ mod tests {
         }
 
         let url = "https://user:pass@forge.test/o/r/pulls/1";
-        let selector: PrSelector = url.parse().expect("infallible");
+        let selector: PrSelector = url.parse().expect("a URL selector");
         quiet(&selector.to_string(), url);
         quiet(&format!("{selector:?}"), url);
         let repo: RepoArg = "https://user:pass@h/o/r".parse().expect("a repository");

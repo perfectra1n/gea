@@ -1,20 +1,20 @@
 //! How a pull request is named on the command line.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
 
-use gitea_core::http::redact;
+use gitea_core::types::InstanceUrl;
 use gitea_core::types::ids::IssueIndex;
-use gitea_core::types::{InstanceUrl, written_as_url};
 
 /// A pull request as the user named it: a number, a URL, or a branch.
 ///
-/// Every `gea pr` positional takes one, and `gea ci` takes one inside its own target. Parsing
-/// never fails: a value that is neither a number nor a pull request URL is a branch name, and
-/// whether that branch has a pull request is the server's question. The text is kept as typed,
-/// because the commands that echo a selector back (a hint, a "these disagree" refusal) must echo
-/// what the user wrote, except for a URL's credentials, which are masked before it is kept.
+/// Every `gea pr` positional takes one, and `gea ci` takes one inside its own target. A value
+/// that is neither a number nor a pull request URL is a branch name, and whether that branch has
+/// a pull request is the server's question. Parsing refuses two things: a value written as a
+/// number that is none (`0`, `-3`, too large), and an address that names no pull request or
+/// surely carries credentials (an issue's URL, `USER:PASS@HOST/…`). The text echoed back (a
+/// hint, a "these disagree" refusal) is the value as typed, a URL's credentials masked
+/// ([`gitea_core::types::echoed`]), so it can be pasted back; a branch is looked up as typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrSelector {
     typed: String,
@@ -53,21 +53,55 @@ impl PrSelector {
 }
 
 impl FromStr for PrSelector {
-    type Err = Infallible;
+    type Err = super::Refusal;
 
-    /// A URL first, then a number (`#` allowed), and anything else is a branch.
+    /// A pull request URL first, then a number (`#` allowed), and anything else is a branch.
+    /// Two things are refused rather than looked up as a branch: a value written as a number
+    /// that is not one (`0`, `-3`, too large), with the number's own reason; and an address that
+    /// names no pull request (an issue's URL, a repository's, `USER:PASS@HOST/…`), named masked.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // A value with a scheme or a leading `//` is a URL, never a branch (git refuses `:` and
-        // `//` in a branch name), so its credentials are masked wherever it is kept.
-        let typed = if written_as_url(s) { redact::typed(s) } else { s.to_owned() };
+        // Only the echo is masked; a branch is looked up as typed.
+        let mut typed = gitea_core::types::echoed(s);
+        // A URL quoted in the punctuation it was pasted with (`<https://…/pulls/42>`) is the URL
+        // inside, and is kept without the punctuation.
+        let inside = gitea_core::types::unwrapped(s);
         let named = if let Some(url) = Self::parse_url(s) {
             PrRef::Url(url)
+        } else if let Some(url) = Self::parse_url(inside).filter(|_| inside != s.trim()) {
+            typed = gitea_core::types::echoed(inside);
+            PrRef::Url(url)
+        } else if gitea_core::types::written_as_address(s)
+            || gitea_core::types::surely_carries_credentials(gitea_core::types::unwrapped(s))
+        {
+            return Err(super::Refusal::new(format!(
+                "{typed} is not a pull request: an address names one only as \
+                 https://HOST/OWNER/NAME/pulls/N; pass that, its number, or its branch"
+            )));
         } else if let Ok(index) = s.parse::<IssueIndex>() {
             PrRef::Number(index)
+        } else if written_as_number(s) {
+            let e = s.parse::<IssueIndex>().err().map(|e| e.to_string()).unwrap_or_default();
+            return Err(super::Refusal::new(e));
         } else {
-            PrRef::Branch(typed.clone())
+            // The name as typed, for the lookup; only its echo is masked.
+            PrRef::Branch(s.to_owned())
         };
         Ok(Self { typed, named })
+    }
+}
+
+/// Written as a number, to be read as one or refused with the number's own reason: all ASCII
+/// digits after one `#`, `-` or `+` (`+3` is not how a number is written), or bare digits that
+/// fit a number (`0` among them). Bare digits too long for a number are a branch's name (a
+/// timestamp), and are looked up as one.
+pub(crate) fn written_as_number(s: &str) -> bool {
+    let t = s.trim();
+    let all_digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+    match t.strip_prefix(['#', '-', '+']) {
+        Some(digits) => all_digits(digits),
+        // Bare digits are a number when they fit one (zero included, to be refused); too long
+        // for one (a timestamp), they are a name.
+        None => all_digits(t) && t.parse::<i64>().is_ok(),
     }
 }
 
@@ -84,9 +118,77 @@ mod tests {
     use gitea_core::types::RepoSlug;
 
     fn named(s: &str) -> PrRef {
-        let Ok(sel) = s.parse::<PrSelector>();
+        let sel = s.parse::<PrSelector>().expect("a selector");
         assert_eq!(sel.as_str(), s, "the selector keeps its text as typed");
         sel.named
+    }
+
+    /// Bug this prevents: a pull request URL quoted in the punctuation it was pasted with
+    /// (`<https://…/pulls/42>`) refused with advice to pass exactly that URL. It is the URL
+    /// inside, kept without the punctuation (and its password masked).
+    #[test]
+    fn a_wrapped_pull_request_url_is_the_url_inside() {
+        for (raw, kept) in [
+            ("<https://forge.test/o/r/pulls/42>", "https://forge.test/o/r/pulls/42"),
+            ("(//forge.test/o/r/pulls/42),", "//forge.test/o/r/pulls/42"),
+            (
+                "\"https://u:s3cret@forge.test/o/r/pulls/42\"",
+                "https://<redacted>@forge.test/o/r/pulls/42",
+            ),
+        ] {
+            let sel = raw.parse::<PrSelector>().unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert!(matches!(sel.named, PrRef::Url(_)), "{raw}: {sel:?}");
+            assert_eq!(sel.as_str(), kept, "{raw}");
+        }
+    }
+
+    /// Bug this prevents: `pr view 0`, `-3` or a number too large looked up as a branch of that
+    /// name, which no one meant, rather than refused as the number it was written as.
+    #[test]
+    fn a_number_that_is_none_is_refused_not_taken_for_a_branch() {
+        for s in ["0", "#0", "-3", "#99999999999999999999"] {
+            assert!(s.parse::<PrSelector>().is_err(), "{s:?} was accepted");
+        }
+        let e = "0".parse::<PrSelector>().unwrap_err().to_string();
+        assert!(e.contains("numbered from 1"), "{e}");
+        assert_eq!(named("##3"), PrRef::Branch("##3".to_owned()));
+        // Bare digits, `#N`, `-N` and `+N` read as numbers.
+        assert!("+3".parse::<PrSelector>().is_err(), "+3 is written as a number");
+        // Bare digits too long for a number are a branch's name, a timestamp say.
+        assert_eq!(named("20261222093000123456"), PrRef::Branch("20261222093000123456".to_owned()));
+        assert_eq!(named("fix-3"), PrRef::Branch("fix-3".to_owned()));
+    }
+
+    /// Bug this prevents: a selector echoed back with the password of an address written with
+    /// no scheme, which a branch name may well be.
+    #[test]
+    fn a_selector_is_echoed_masked() {
+        // A one-word host before OWNER/NAME may be a fork's branch: looked up as typed, echoed
+        // masked.
+        let sel = "alice:deps@scope/pkg/v2".parse::<PrSelector>().unwrap();
+        assert_eq!(sel.named(), &PrRef::Branch("alice:deps@scope/pkg/v2".to_owned()));
+        assert!(!sel.as_str().contains("alice:deps@"), "{}", sel.as_str());
+        // A URL in punctuation is refused, never looked up with its password.
+        assert!("<https://ada:s3cret@forge.test/o/r>".parse::<PrSelector>().is_err());
+        assert!("ada:pw@localhost/o/r".parse::<PrSelector>().is_err());
+        // A branch is echoed as typed, so a hint built from it pastes back; a URL's password
+        // is masked.
+        let sel = "alice:deps@v2/bump".parse::<PrSelector>().unwrap();
+        assert_eq!(sel.as_str(), "alice:deps@v2/bump");
+        let sel = "https://ada:s3cret@forge.test/o/r/pulls/3".parse::<PrSelector>().unwrap();
+        assert!(!sel.as_str().contains("s3cret"), "{}", sel.as_str());
+        assert!("ada:s3cret@forge.test/o/r/@x".parse::<PrSelector>().is_err());
+        // An address that names no pull request is no branch: refused, and named masked.
+        for raw in [
+            "https://ada:s3cret@forge.test/o/r/issues/5",
+            "https://forge.test/o/r",
+            "ada:s3cret@forge.test/o/r",
+        ] {
+            let e = raw.parse::<PrSelector>().unwrap_err().to_string();
+            assert!(e.contains("not a pull request") && !e.contains("s3cret"), "{raw}: {e}");
+        }
+        let e = "0".parse::<PrSelector>().unwrap_err().to_string();
+        assert_eq!(e.matches("numbered from 1").count(), 1, "{e}");
     }
 
     #[test]
@@ -103,8 +205,6 @@ mod tests {
         assert_eq!(url("https://h:3000/sub/o/r/pulls/12", "h:3000/sub"), want);
         assert_eq!(url("/o/r/pull/12", "h"), want);
         assert_eq!(named("feature/x"), PrRef::Branch("feature/x".to_owned()));
-        // A URL that names no pull request is somebody's branch name, not an error.
-        assert_eq!(named("https://h/o/r"), PrRef::Branch("https://h/o/r".to_owned()));
     }
 
     #[test]

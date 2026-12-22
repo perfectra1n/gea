@@ -309,7 +309,7 @@ async fn compose(cx: &mut Cx, a: &CreateArgs, saved: Option<Draft>) -> Result<Dr
         file: a.body_file.as_deref(),
         names: support::editor::BODY,
     })
-    .read(&mut std::io::stdin())?
+    .read(&mut crate::output::tty::stdin())?
     {
         draft.body = body;
     }
@@ -1016,7 +1016,7 @@ async fn edit_text(
         file: a.body_file.as_deref(),
         names: support::editor::BODY,
     };
-    if let Some(body) = flags.read(&mut std::io::stdin())? {
+    if let Some(body) = flags.read(&mut crate::output::tty::stdin())? {
         patch.body = Some(body);
     }
     if a.editor {

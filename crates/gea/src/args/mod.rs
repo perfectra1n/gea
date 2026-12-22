@@ -273,6 +273,17 @@ mod tests {
             "99999999999999999999999",
             "ggg",
             "@",
+            // Text that is not ASCII, at the start, in the middle and at the end of a value: a
+            // parser that slices by byte offset panics on one of these instead of refusing it.
+            "1\u{a0}h",
+            "\u{a0}",
+            "é",
+            "1é",
+            "é1",
+            "#\u{a0}1",
+            "1h\u{2009}25m",
+            "日本/語",
+            "10\u{a0}GiB",
         ]
         .into_iter()
         .map(Into::into)

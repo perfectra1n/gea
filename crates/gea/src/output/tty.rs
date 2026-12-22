@@ -175,11 +175,64 @@ pub mod testing {
     }
 }
 
+/// The process's stdin, for the commands that read a value or a body from it: the one place
+/// gea takes hold of it, so a unit test reads nothing from it, as it would from `/dev/null`
+/// under nextest. Under `cargo test` run from a terminal it is that terminal, and a test that
+/// reached a read of it (a password, a body) waited for ever on a keyboard nobody was at.
+pub fn stdin() -> Input {
+    if cfg!(test) { Input::Empty(std::io::empty()) } else { Input::Process(std::io::stdin()) }
+}
+
+/// What [`stdin`] reads: the process's stdin, or nothing at all in a unit test.
+pub enum Input {
+    Process(std::io::Stdin),
+    Empty(std::io::Empty),
+}
+
+impl Input {
+    /// A buffered reader over it, sharing stdin's own buffer, so a line read here leaves the
+    /// rest for whatever reads stdin next.
+    pub fn lock(&self) -> Box<dyn std::io::BufRead + '_> {
+        match self {
+            Input::Process(stdin) => Box::new(stdin.lock()),
+            Input::Empty(_) => Box::new(std::io::empty()),
+        }
+    }
+}
+
+impl std::io::Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Input::Process(stdin) => stdin.read(buf),
+            Input::Empty(empty) => empty.read(buf),
+        }
+    }
+}
+
+/// Whether the process's stdin is a terminal: the half of the prompt gate that is not output.
+pub fn stdin_is_terminal() -> bool {
+    real_terminal(|| std::io::stdin().is_terminal())
+}
+
+/// Whether the process's stderr is a terminal, where diagnostics go.
+pub fn stderr_is_terminal() -> bool {
+    real_terminal(|| std::io::stderr().is_terminal())
+}
+
 fn is_terminal(stream: Stream) -> bool {
-    match stream {
+    real_terminal(|| match stream {
         Stream::Stdout => std::io::stdout().is_terminal(),
         Stream::Stderr => std::io::stderr().is_terminal(),
-    }
+    })
+}
+
+/// The one place a real stream's terminal-ness is read. Never a terminal in a unit test: nobody
+/// is at the keyboard there, whichever runner started it. nextest hands each test `/dev/null`
+/// and pipes, but `cargo test` run from a terminal hands them that terminal, and a confirmation
+/// test then asked its question and waited for ever. A test that wants a terminal describes one
+/// ([`Term::detect_with`], the interaction tests' own seams) instead of inheriting the runner's.
+fn real_terminal(is: impl FnOnce() -> bool) -> bool {
+    !cfg!(test) && is()
 }
 
 impl Term {
@@ -316,6 +369,10 @@ fn columns_env(env: &dyn Env) -> Option<usize> {
 }
 
 fn real_width(stream: Stream) -> Option<usize> {
+    // As [`real_terminal`]: a unit test's width is the one it describes, not its runner's window.
+    if cfg!(test) {
+        return None;
+    }
     let size = match stream {
         Stream::Stdout => terminal_size::terminal_size(),
         // `terminal_size`'s own order with stdout skipped: stderr, then stdin.
@@ -368,6 +425,99 @@ mod tests {
         assert!(!dir.path().join("missing").exists(), "the check creates nothing");
         #[cfg(unix)]
         assert!(!path_is_terminal(std::path::Path::new("/dev/null")));
+    }
+
+    /// Bug this prevents: `cargo test` run from a terminal (rather than nextest, which gives each
+    /// test `/dev/null` and pipes) hanging for good. Every confirmation test found a terminal on
+    /// both streams, so asked its question and waited on a keyboard nobody was at; the rendering
+    /// tests drew for a terminal and failed their snapshots. The test runs itself again with a
+    /// pseudo-terminal as stdin, stdout and stderr, and the child asserts that no gate saw one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_unit_test_never_sees_a_terminal_even_run_on_one() {
+        const CHILD: &str = "GEA_TEST_ON_A_TERMINAL";
+        // The variables that force a terminal or colours whatever the streams are.
+        const FORCING: &[&str] =
+            &["GEA_FORCE_TTY", "GH_FORCE_TTY", "CLICOLOR_FORCE", "FORCE_COLOR"];
+        const NAME: &str = "output::tty::tests::a_unit_test_never_sees_a_terminal_even_run_on_one";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(!crate::cmd::support::interact::streams_are_terminals());
+            assert!(!stdout_is_terminal());
+            assert!(!stdin_is_terminal());
+            assert!(!stderr_is_terminal());
+            assert!(!Term::detect().tty);
+            // Nor opens the controlling terminal for an editor.
+            assert!(crate::cmd::support::interact::controlling_tty().is_none());
+            // And reads nothing from it, as from `/dev/null`, rather than wait on the keyboard.
+            let mut read = Vec::new();
+            std::io::Read::read_to_end(&mut stdin(), &mut read).expect("stdin reads");
+            assert!(read.is_empty());
+            return;
+        }
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        // A sandbox without pseudo-terminals cannot run this; that is no failure of gea's.
+        let opened = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).and_then(|master| {
+            grantpt(&master)?;
+            unlockpt(&master)?;
+            let name = ptsname(&master, Vec::new())?;
+            Ok((master, name))
+        });
+        let Ok((master, name)) = opened else {
+            eprintln!("skipped: no pseudo-terminal could be opened here");
+            return;
+        };
+        let Ok(path) = name.into_string() else {
+            eprintln!("skipped: the pseudo-terminal's name is not UTF-8");
+            return;
+        };
+        let open = || std::fs::OpenOptions::new().read(true).write(true).open(&path);
+        let (Ok(stdin), Ok(stdout), Ok(stderr)) = (open(), open(), open()) else {
+            eprintln!("skipped: the terminal side of the pseudo-terminal could not be opened");
+            return;
+        };
+        // Whatever the child writes is read off the master, so it never fills the terminal's
+        // buffer and stalls; the thread ends when the last terminal side closes.
+        let mut master = std::fs::File::from(master);
+        let drain = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut master, &mut said);
+            String::from_utf8_lossy(&said).into_owned()
+        });
+        let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+        command.args(["--exact", NAME, "--test-threads=1", "--quiet"]).env(CHILD, "1");
+        // What the runner's environment would force is no part of what this tests.
+        for forcing in FORCING {
+            command.env_remove(forcing);
+        }
+        for forcing in FORCING {
+            assert!(
+                command.get_envs().any(|(k, v)| k == *forcing && v.is_none()),
+                "the child inherits {forcing}"
+            );
+        }
+        let mut child =
+            command.stdin(stdin).stdout(stdout).stderr(stderr).spawn().expect("the child test ran");
+        // The command holds this side's copies of the terminal; the master reads end of file only
+        // once they are closed.
+        drop(command);
+        // A child waiting on the terminal is the bug, so it is given a deadline, not for ever.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("the child's status") {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the child test waited on the terminal");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "a gate saw the terminal: {status}");
+        // The child's terminal sides are closed with it, so the master reads end of file (or
+        // EIO, as Linux answers a pty with no other side) and the thread is done.
+        let said = drain.join().unwrap_or_default();
+        // The child ran this test, not none: an `--exact` name that matched nothing would pass.
+        assert!(said.contains("1 passed"), "the child ran no test: {said}");
     }
 
     /// Bug this prevents: treating `GEA_FORCE_TTY=100` as merely "force" and then padding

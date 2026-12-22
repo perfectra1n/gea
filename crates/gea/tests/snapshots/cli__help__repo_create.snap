@@ -8,7 +8,8 @@ Usage: gea repo create [OPTIONS] [OWNER/NAME]
 
 Arguments:
   [OWNER/NAME]
-          `owner/name`, or a bare name in your own account
+          `owner/name`, or a bare name in your own account; a URL names its repository on this
+          instance
 
 Options:
       --public

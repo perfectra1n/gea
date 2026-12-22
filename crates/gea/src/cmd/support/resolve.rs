@@ -908,13 +908,15 @@ pub fn repo_for_url(
 pub async fn branch_tip(api: &Api, slug: &RepoSlug, branch: &str) -> Result<CommitSha> {
     let found = match api.repo().get_branch(&slug.owner, &slug.name, branch).await {
         Ok(b) => b,
-        Err(e) if e.answered_not_found() => return Err(not_found(Resource::Branch, branch, slug)),
+        Err(e) if e.answered_not_found() => {
+            return Err(not_found(Resource::Branch, gitea_core::types::echoed(branch), slug));
+        }
         Err(e) => return Err(e),
     };
     found
         .commit
         .and_then(|c| c.id.parse::<CommitSha>().ok())
-        .ok_or_else(|| not_found(Resource::Branch, branch, slug))
+        .ok_or_else(|| not_found(Resource::Branch, gitea_core::types::echoed(branch), slug))
 }
 
 /// Say so on stderr when the checkout's `HEAD` is not `server`, the server's tip of `branch`.

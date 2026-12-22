@@ -168,8 +168,15 @@ pub struct ClassifyCtx {
     /// From `/version`, for a `RouteNotFound` message. Display only.
     pub instance: Option<String>,
     pub repo_probe: RepoProbe,
+    /// What the probe of the user, organization or team a 404's route goes past found
+    /// ([`holder_probe_target`]); `NotAttempted` names the route, never the holder.
+    pub holder_probe: RepoProbe,
     /// What was being uploaded, for a `413`.
     pub uploading: Option<String>,
+    /// The route table to name a missing thing by; `None` is the one the client registered
+    /// ([`register_routes`]). A test passes its own, so what it classifies never depends on
+    /// what else in the process registered first.
+    pub routes: Option<&'static RouteTable>,
 }
 
 impl ClassifyCtx {
@@ -474,7 +481,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8], ctx: &ClassifyCtx
                     instance: ctx.instance.clone(),
                 }
             } else {
-                let (kind, id) = named_resource(&path);
+                let (kind, id) = named_resource(routes_of(ctx), &path);
                 ErrorKind::StateConflict {
                     resource: (!id.is_empty()).then(|| format!("{kind} {id}")),
                     // A 405 never states the state; the message does, in prose.
@@ -540,11 +547,10 @@ fn validation_message(sb: &ServerBody, msg: &str) -> Option<String> {
 ///
 /// The same walk [`classify_404`] uses to name a missing object, reused to name the object an
 /// operation was refused on. Returns an empty id when the path names no identifiable thing.
-fn named_resource(path: &str) -> (Resource, String) {
+fn named_resource(routes: Option<&RouteTable>, path: &str) -> (Resource, String) {
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    let tail =
-        if segs.first() == Some(&"repos") && segs.len() >= 3 { &segs[3..] } else { &segs[..] };
-    resource_of(tail)
+    let (kind, id, _) = name_path(routes, &segs, "GET");
+    (kind, id)
 }
 
 /// The `server says:` line for a 404, or `None` when the body only restated the status.
@@ -654,7 +660,7 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
             // would be wrong in the other direction, since both the repository and the endpoint
             // demonstrably exist.
             RepoProbe::Exists => {
-                let (kind, id) = resource_of(&segs[3..]);
+                let (kind, id, _) = name_path(routes_of(ctx), &segs, &ctx.method);
                 ErrorKind::ResourceNotFound {
                     kind,
                     id,
@@ -688,7 +694,43 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
         };
     }
 
-    let (kind, id) = resource_of(&segs[1..]);
+    // The root is a collection itself (`/users/{username}`, `/orgs/{org}`), so it is walked too.
+    // A known root alone (`/settings`, `/repos`) names nothing: its route is what is missing.
+    let mut holder_at = None;
+    let (kind, id, org) = match segs.as_slice() {
+        [_] => (UNNAMED, String::new(), None),
+        _ => {
+            let (kind, id, org, at) = name_path_at(routes_of(ctx), &segs, &ctx.method);
+            holder_at = at;
+            (kind, id, org)
+        }
+    };
+    // A route past a user, an organization or a team that names the holder itself: only its own
+    // probe can tell a missing holder from a sub-route this Gitea does not have, as the
+    // repository's probe does for a repository. Found, or not asked, the route is missing.
+    if names_its_holder(&segs, holder_at) {
+        match ctx.holder_probe {
+            RepoProbe::Missing => {}
+            // Found: the holder is there, so the route is what this Gitea lacks.
+            RepoProbe::Exists => {
+                return ErrorKind::RouteNotFound {
+                    method: ctx.method.clone(),
+                    path: path.to_owned(),
+                    instance: ctx.instance.clone(),
+                };
+            }
+            // Not checked (a 403, a redirect, a failure, or no probe): either, and said so.
+            RepoProbe::NotAttempted => {
+                return ErrorKind::HolderOrRouteNotFound {
+                    kind,
+                    id,
+                    method: ctx.method.clone(),
+                    path: path.to_owned(),
+                    instance: ctx.instance.clone(),
+                };
+            }
+        }
+    }
     if id.is_empty() {
         // A known root with no identifier in it — `/notifications`, say. Nothing was named, so
         // nothing can be missing; the endpoint must be. (The repository branch above cannot use
@@ -700,7 +742,8 @@ fn classify_404(sb: &ServerBody, path: &str, ctx: &ClassifyCtx) -> ErrorKind {
             instance: ctx.instance.clone(),
         };
     }
-    ErrorKind::ResourceNotFound { kind, id, slug: None, org: None, server_message }
+    // Something an organization holds is missing *in* it: "there is no team devs in acme".
+    ErrorKind::ResourceNotFound { kind, id, slug: None, org, server_message }
 }
 
 /// Top-level API path segments that exist in the Gitea spec.
@@ -714,6 +757,7 @@ const KNOWN_ROOTS: &[&str] = &[
     "admin",
     "gitignore",
     "issues",
+    "label",
     "label_templates",
     "labels",
     "licenses",
@@ -754,51 +798,118 @@ enum IdShape {
     Segment,
     /// Everything that is left: `{filepath}`, `{ref}`.
     Path,
+    /// No identifier follows: the segment after it is a route word. `/wiki/page/{pageName}`
+    /// and `/wiki/pages`, where reading `page` as the page's name told a user their missing
+    /// page was called "page".
+    Section,
 }
 
 /// Human names for collection segments, so `ResourceNotFound` can say "pull request #4212"
 /// instead of "pulls 4212".
+///
+/// Every literal segment of the specification that a placeholder follows is here, so no route
+/// names its missing thing "resource"; the test that walks every route of the spec holds that.
 const KINDS: &[(&str, Resource, IdShape)] = &[
+    ("archive", Resource::Other("archive"), IdShape::Path),
+    ("artifacts", Resource::Other("artifact"), IdShape::Segment),
     ("assets", Resource::Asset, IdShape::Segment),
+    ("assignees", Resource::User, IdShape::Segment),
     ("attachments", Resource::Attachment, IdShape::Segment),
+    ("blobs", Resource::Other("git blob"), IdShape::Segment),
+    ("blocks", Resource::User, IdShape::Segment),
     ("branch_protections", Resource::BranchProtection, IdShape::Segment),
     ("branches", Resource::Branch, IdShape::Segment),
     ("collaborators", Resource::Collaborator, IdShape::Segment),
+    ("columns", Resource::Other("project column"), IdShape::Segment),
     ("comments", Resource::Comment, IdShape::Segment),
     ("commits", Resource::Commit, IdShape::Segment),
-    // `/repos/{owner}/{repo}/contents/{filepath}` and its three siblings, all terminal.
+    ("dependencies", Resource::Issue, IdShape::Segment),
+    ("compare", Resource::Other("comparison"), IdShape::Path),
+    // `/repos/{owner}/{repo}/contents/{filepath}` and its siblings, all terminal.
     ("contents", Resource::File, IdShape::Path),
+    ("contents-ext", Resource::File, IdShape::Path),
+    ("cron", Resource::Other("cron task"), IdShape::Segment),
     ("editorconfig", Resource::File, IdShape::Path),
+    ("following", Resource::User, IdShape::Segment),
     ("gpg_keys", Resource::GpgKey, IdShape::Segment),
     ("hooks", Resource::Webhook, IdShape::Segment),
     ("issues", Resource::Issue, IdShape::Segment),
     ("jobs", Resource::Job, IdShape::Segment),
     ("keys", Resource::Key, IdShape::Segment),
     ("labels", Resource::Label, IdShape::Segment),
+    ("licenses", Resource::Other("license"), IdShape::Segment),
     ("media", Resource::File, IdShape::Path),
     ("members", Resource::Member, IdShape::Segment),
     ("milestones", Resource::Milestone, IdShape::Segment),
+    ("notes", Resource::Other("git note"), IdShape::Segment),
+    ("oauth2", Resource::Other("OAuth2 application"), IdShape::Segment),
+    ("org", Resource::Org, IdShape::Segment),
     ("orgs", Resource::Org, IdShape::Segment),
     ("packages", Resource::Package, IdShape::Segment),
+    ("page", Resource::WikiPage, IdShape::Segment),
+    ("projects", Resource::Other("project"), IdShape::Segment),
+    ("public_members", Resource::Member, IdShape::Segment),
     ("pulls", Resource::PullRequest, IdShape::Segment),
+    ("push_mirrors", Resource::PushMirror, IdShape::Segment),
     ("raw", Resource::File, IdShape::Path),
     // `/repos/{owner}/{repo}/git/refs/{ref}`: `refs/heads/main` is three segments, one ref.
     ("refs", Resource::Ref, IdShape::Path),
     ("releases", Resource::Release, IdShape::Segment),
+    ("requested_reviewers", Resource::User, IdShape::Segment),
+    ("repositories", Resource::Other("repository"), IdShape::Segment),
     ("reviews", Resource::Review, IdShape::Segment),
+    ("revisions", Resource::WikiPage, IdShape::Segment),
     ("runners", Resource::Runner, IdShape::Segment),
     ("runs", Resource::WorkflowRun, IdShape::Segment),
     ("secrets", Resource::Secret, IdShape::Segment),
+    ("statuses", Resource::Commit, IdShape::Segment),
+    ("subscriptions", Resource::User, IdShape::Segment),
     ("tag_protections", Resource::TagProtection, IdShape::Segment),
     ("tags", Resource::Tag, IdShape::Segment),
     ("teams", Resource::Team, IdShape::Segment),
+    ("templates", Resource::Other("template"), IdShape::Segment),
+    ("threads", Resource::Other("notification thread"), IdShape::Segment),
     ("times", Resource::TrackedTime, IdShape::Segment),
+    ("tokens", Resource::Token, IdShape::Segment),
     ("topics", Resource::Topic, IdShape::Segment),
+    ("trees", Resource::Other("git tree"), IdShape::Segment),
     ("users", Resource::User, IdShape::Segment),
     ("variables", Resource::Variable, IdShape::Segment),
-    ("wiki", Resource::WikiPage, IdShape::Segment),
+    ("wiki", Resource::WikiPage, IdShape::Section),
     ("workflows", Resource::Workflow, IdShape::Segment),
 ];
+
+/// A word that follows a collection where an identifier could, and is route rather than name:
+/// a nested collection (`/issues/comments`, `/releases/tags`) or a fixed route
+/// (`/releases/latest`, `/teams/search`). Only the pair counts: a branch may well be called
+/// `latest` or `notes`. Every such pair the specification has is here, which a test holds.
+const NESTED: &[(&str, &str)] = &[
+    ("branch_protections", "priority"),
+    ("columns", "move"),
+    ("hooks", "git"),
+    ("issues", "comments"),
+    ("issues", "search"),
+    ("issues", "pinned"),
+    ("keys", "tokens"),
+    ("pulls", "comments"),
+    ("pulls", "pinned"),
+    ("releases", "latest"),
+    ("releases", "tags"),
+    ("runners", "registration-token"),
+    ("subscriptions", "check"),
+    ("teams", "search"),
+    ("topics", "search"),
+    ("users", "search"),
+];
+
+/// Route words naming a feature an instance or a holder may have switched off, under which a
+/// 404 says nothing of the holder: `/orgs/acme/actions/variables` with Actions off.
+const FEATURES: &[&str] = &["actions"];
+
+/// Literals before a parameter that is a position in the thing before it, not a thing of its
+/// own: `/runs/{run}/attempts/{attempt}` names the run, `/issues/{index}/pin/{position}` the
+/// issue.
+const POSITIONS: &[&str] = &["attempts", "pin"];
 
 /// What a path names when none of its segments is a collection this module knows.
 const UNNAMED: Resource = Resource::Other("resource");
@@ -807,46 +918,401 @@ fn kind_of(seg: &str) -> Option<(Resource, IdShape)> {
     KINDS.iter().find(|(k, _, _)| *k == seg).map(|(_, name, shape)| (*name, *shape))
 }
 
-/// Name the most specific `(collection, identifier)` pair in a path tail.
+/// Name the most specific `(collection, identifier)` pair in a path tail, by its words alone:
+/// the fallback for a path no route template of the specification matches ([`spec_named`]).
 ///
 /// The *last* pair wins, because paths nest from general to specific:
-/// `/issues/5/comments/91` is a missing comment, not a missing issue. When the tail ends on a
-/// collection with nothing after it, the identifier is empty and the caller decides what that
-/// means.
+/// `/issues/5/comments/91` is a missing comment, not a missing issue. The segment after a
+/// collection is its identifier, whatever it says (`/branches/notes` is the branch `notes`),
+/// unless the pair is a nesting of the specification's ([`NESTED`]). A tail that ends on a
+/// collection, for a read (`holder`), names the thing that holds it, when one is named:
+/// `GET /issues/5/comments` 404s because issue 5 does. For a write it names the collection with
+/// an empty identifier, which the caller reads as "referenced resource not found": a
+/// `POST /issues/5/comments` may 404 for what its body names. With nothing named at all
+/// (`POST /pulls`) the identifier is empty too; with no collection this module knows, the last
+/// segment is named.
 ///
 /// An [`IdShape::Path`] collection takes the **whole** remaining tail as its identifier, because
 /// its spec parameter is path-like and terminal — see [`IdShape`]. Taking one segment there
 /// reported `file: src` for `/repos/o/r/contents/src/main.rs`, naming a directory that was never
 /// what 404'd, with the rest of the identifier sitting unused two elements away.
-fn resource_of(tail: &[&str]) -> (Resource, String) {
+fn resource_of(tail: &[&str], holder: bool) -> (Resource, String) {
     let mut best: (Resource, String) = (UNNAMED, String::new());
     let mut i = 0;
     while i < tail.len() {
-        if let Some((kind, shape)) = kind_of(tail[i]) {
-            if shape == IdShape::Path {
-                // Terminal by construction, so nothing after this can be a nested collection and
-                // there is nothing to keep walking for.
-                return (kind, tail[i + 1..].join("/"));
-            }
-            let id = tail.get(i + 1).copied().unwrap_or("");
-            // The next segment is another collection (`/issues/5/comments`), so this level has
-            // no identifier of its own here.
-            if !id.is_empty() && kind_of(id).is_none() {
+        let Some((kind, shape)) = kind_of(tail[i]) else {
+            i += 1;
+            continue;
+        };
+        match (shape, tail.get(i + 1).copied()) {
+            // Terminal by construction: nothing after this can be a nested collection.
+            (IdShape::Path, _) => return (kind, tail[i + 1..].join("/")),
+            (IdShape::Segment, Some(id)) if !id.is_empty() && !NESTED.contains(&(tail[i], id)) => {
                 best = (kind, id.to_owned());
                 i += 2;
                 continue;
             }
-            best = (kind, id.to_owned());
+            // A collection the tail ends on, for a write: what its body names may be what is
+            // missing, so the holder is not blamed.
+            (IdShape::Segment, None) if !holder => best = (kind, String::new()),
+            // A section word, a nesting, or a collection a read ends on: the thing holding it
+            // is still what the path names, if one was named.
+            _ if best.1.is_empty() => best = (kind, String::new()),
+            _ => {}
         }
         i += 1;
     }
-    if best.1.is_empty() && best.0 == UNNAMED {
-        // No recognised collection at all: name the last segment, which is usually the thing.
-        if let Some(last) = tail.last() {
-            best = (UNNAMED, (*last).to_owned());
-        }
+    // An attachment on an issue or a comment is addressed through `assets` as a release's is.
+    if best.0 == Resource::Asset && !tail.contains(&"releases") {
+        best.0 = Resource::Attachment;
+    }
+    // No collection this module knows: name the last segment, which is usually the thing.
+    if best == (UNNAMED, String::new())
+        && let Some(last) = tail.last()
+    {
+        best.1 = (*last).to_owned();
     }
     best
+}
+
+// ------------------------------------------------------------------ the specification's routes
+
+/// The route templates of a specification (`/repos/{owner}/{repo}/wiki/page/{pageName}`).
+/// With them, a path is named exactly: which segments are parameters, and which parameter each
+/// is, is read off the template it matches, and no word of a value is ever taken for a word of
+/// the route.
+#[derive(Debug, Default)]
+pub struct RouteTable {
+    templates: Vec<Template>,
+}
+
+/// One operation of a specification: its method, its path template, and whether it takes a
+/// request body.
+pub type RouteOp = (&'static str, &'static str, bool);
+
+impl RouteTable {
+    /// The table of `ops`, one template per path, each knowing the methods that take a body.
+    pub fn new(ops: impl IntoIterator<Item = RouteOp>) -> Self {
+        let mut templates: Vec<Template> = Vec::new();
+        for (method, path, body) in ops {
+            let at = match templates.iter().position(|t| t.path == path) {
+                Some(at) => at,
+                None => {
+                    templates.push(Template::parse(path));
+                    templates.len() - 1
+                }
+            };
+            if body {
+                templates[at].bodies.push(method);
+            }
+        }
+        Self { templates }
+    }
+}
+
+/// The table the client registers ([`register_routes`]): what [`classify`] uses when its
+/// [`ClassifyCtx::routes`] names none.
+static ROUTES: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+
+/// Register the specification's route templates, which the classifier then names a missing
+/// thing by. The first registration wins; without one, paths are named by their words.
+pub fn register_routes(ops: impl IntoIterator<Item = RouteOp>) {
+    let _ = ROUTES.get_or_init(|| RouteTable::new(ops));
+}
+
+/// The routes `ctx` names, else the registered ones.
+fn routes_of(ctx: &ClassifyCtx) -> Option<&'static RouteTable> {
+    ctx.routes.or_else(|| ROUTES.get())
+}
+
+/// The path parameters whose values are paths themselves, sent unencoded
+/// ([`crate::http::encode`]): as the last segment of a template, one takes every segment left.
+const PATH_PARAMS: &[&str] = &["filepath", "treePath", "ref", "path", "filename"];
+
+/// The suffixes `{x}.{diffType}` takes.
+const DIFF_TYPES: &[&str] = &["diff", "patch"];
+
+/// One route template, split into its segments.
+#[derive(Debug)]
+struct Template {
+    /// The template as written, which the table groups operations by.
+    path: &'static str,
+    segs: Vec<TemplateSeg>,
+    /// The methods whose operation on this path takes a request body.
+    bodies: Vec<&'static str>,
+}
+
+#[derive(Debug)]
+enum TemplateSeg {
+    Literal(&'static str),
+    /// `{name}`.
+    Param(&'static str),
+    /// `{name}.{diffType}`: the value is `x.diff` or `x.patch`, and `x` is the parameter.
+    Diff(&'static str),
+}
+
+impl Template {
+    fn parse(template: &'static str) -> Self {
+        let segs = template
+            .trim_matches('/')
+            .split('/')
+            .map(|seg| match seg.strip_prefix('{') {
+                Some(rest) => match rest.split_once("}.{") {
+                    Some((name, _)) => TemplateSeg::Diff(name),
+                    None => TemplateSeg::Param(rest.trim_end_matches('}')),
+                },
+                None => TemplateSeg::Literal(seg),
+            })
+            .collect();
+        Self { path: template, segs, bodies: Vec::new() }
+    }
+
+    /// Whether `method` on this path takes a request body.
+    fn takes_body(&self, method: &str) -> bool {
+        self.bodies.iter().any(|m| m.eq_ignore_ascii_case(method))
+    }
+
+    /// The literal at segment `at`, if that segment is one.
+    fn literal(&self, at: usize) -> Option<&'static str> {
+        match self.segs.get(at) {
+            Some(TemplateSeg::Literal(word)) => Some(word),
+            _ => None,
+        }
+    }
+
+    /// How specific each segment is, left to right, as the router weighs it: a literal above a
+    /// `{x}.{diffType}` (which holds a literal `.`), above a plain parameter.
+    fn specificity(&self) -> Vec<u8> {
+        self.segs
+            .iter()
+            .map(|s| match s {
+                TemplateSeg::Literal(_) => 2,
+                TemplateSeg::Diff(_) => 1,
+                TemplateSeg::Param(_) => 0,
+            })
+            .collect()
+    }
+
+    /// The parameters of `path` if it matches: `(name, value, the literal before it)` each, and
+    /// how many literals matched, which ranks a match against another.
+    fn matches<'p>(&self, path: &[&'p str]) -> Option<(Vec<Matched<'p>>, usize)> {
+        let mut params = Vec::new();
+        let mut literals = 0;
+        let mut at = 0;
+        for (i, seg) in self.segs.iter().enumerate() {
+            let value = *path.get(at)?;
+            let before = match i.checked_sub(1).map(|b| &self.segs[b]) {
+                Some(TemplateSeg::Literal(word)) => Some(*word),
+                _ => None,
+            };
+            match seg {
+                TemplateSeg::Literal(word) if *word == value => literals += 1,
+                TemplateSeg::Literal(_) => return None,
+                TemplateSeg::Param(name)
+                    if i + 1 == self.segs.len() && PATH_PARAMS.contains(name) =>
+                {
+                    params.push(Matched { name, value: path[at..].join("/"), before, at });
+                    return Some((params, literals));
+                }
+                TemplateSeg::Param(name) => {
+                    params.push(Matched { name, value: value.to_owned(), before, at });
+                }
+                TemplateSeg::Diff(name) => {
+                    let (x, suffix) = value.rsplit_once('.')?;
+                    if x.is_empty() || !DIFF_TYPES.contains(&suffix) {
+                        return None;
+                    }
+                    params.push(Matched { name, value: x.to_owned(), before, at });
+                }
+            }
+            at += 1;
+        }
+        (at == path.len()).then_some((params, literals))
+    }
+}
+
+/// The template among `templates` that `segs` matches, as the router picks it: at the first
+/// segment where two differ, a literal wins over a parameter (and `{x}.{diffType}` over a plain
+/// one), so the earlier literal wins, whatever order the templates are in.
+fn best_match<'t, 'p>(
+    templates: impl Iterator<Item = &'t Template>,
+    segs: &[&'p str],
+) -> Option<(&'t Template, Vec<Matched<'p>>)> {
+    templates
+        .filter_map(|t| t.matches(segs).map(|(params, _)| (t, params)))
+        .max_by(|(a, _), (b, _)| a.specificity().cmp(&b.specificity()))
+}
+
+/// A parameter a path filled.
+#[derive(Debug)]
+struct Matched<'p> {
+    name: &'static str,
+    value: String,
+    /// The literal segment just before it in the template, when there is one.
+    before: Option<&'p str>,
+    /// Its segment's position in the path.
+    at: usize,
+}
+
+/// Kinds named by the literal before a parameter in the routes [`KINDS`] has no word for.
+const ROUTE_KINDS: &[(&str, Resource)] = &[
+    ("git", Resource::Other("git hook")),
+    ("link", Resource::Other("repository")),
+    ("repos", Resource::Other("repository")),
+    ("starred", Resource::Other("repository")),
+    ("unadopted", Resource::Other("unadopted repository")),
+];
+
+/// What a parameter names when no literal before it says.
+const PARAM_KINDS: &[(&str, Resource)] = &[
+    ("org", Resource::Org),
+    ("owner", Resource::User),
+    ("username", Resource::User),
+    ("user", Resource::User),
+    ("pageName", Resource::WikiPage),
+];
+
+/// `(kind, identifier, organization)` for `segs`, a whole API path, read off the template it
+/// matches; `None` when no template is registered or none matches. A route whose parameters
+/// are all its repository's names no identifier.
+///
+/// The thing named is the last run of adjacent parameters: `/issues/{index}/comments` is the
+/// issue, `/packages/{owner}/{type}/{name}/{version}` the package version. Its kind is the
+/// literal's before that run, or the first parameter's own.
+fn spec_named(
+    routes: Option<&RouteTable>,
+    segs: &[&str],
+    method: &str,
+) -> Option<(Resource, String, Option<String>, Option<usize>)> {
+    let (template, params) = best_match(routes?.templates.iter(), segs)?;
+    let root = template.literal(0);
+    let repo_names = usize::from(root == Some("repos")) * 2;
+    let params = params.get(repo_names.min(params.len())..).unwrap_or_default();
+    // The last run: from the last parameter with a literal before it (one that is not a
+    // position in its holder) up to the next such literal.
+    let starts = |p: &Matched<'_>| p.before.is_some_and(|w| !POSITIONS.contains(&w));
+    let Some(start) = params.iter().rposition(starts).or(params.len().checked_sub(1)) else {
+        // The route's own words name the collection, never a value: a repository may be
+        // called `issues`.
+        let kind = template
+            .segs
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                TemplateSeg::Literal(word) => kind_of(word),
+                _ => None,
+            })
+            .map_or(UNNAMED, |(k, _)| k);
+        return Some((kind, String::new(), None, None));
+    };
+    let end = params[start + 1..]
+        .iter()
+        .position(|p| p.before.is_some())
+        .map_or(params.len(), |n| start + 1 + n);
+    let run = &params[start..end];
+    let first = &run[0];
+    // A path that goes on past the run to a collection need not mean the holder is gone: a
+    // create under it (`POST /pulls/5/reviews`) 404s for what its body names, and a route two
+    // words deep (`/orgs/acme/actions/variables`) for a feature turned off. Only a read of a
+    // holder's own list, which exists whenever the holder does, names the holder.
+    let trailing: Vec<&str> = template
+        .segs
+        .iter()
+        .rev()
+        .map_while(|s| match s {
+            TemplateSeg::Literal(word) => Some(*word),
+            _ => None,
+        })
+        .collect();
+    if let Some(last) = trailing.first() {
+        // `blocks` and `dependencies` under an issue are issues, whatever `blocks` is elsewhere.
+        let under_an_issue =
+            template.segs.iter().any(|s| matches!(s, TemplateSeg::Literal("issues")));
+        let collection = match *last {
+            "blocks" | "dependencies" if under_an_issue => Some(Resource::Issue),
+            _ => kind_of(last).map(|(k, _)| k),
+        };
+        // A feature the instance or the holder may have switched off: its routes 404 whole.
+        let feature = trailing.iter().any(|w| FEATURES.contains(w));
+        // A write with a body to a repository's collection, whatever its method (a DELETE of a
+        // dependency carries the issue it names): what the body names may be what is missing,
+        // so the holder is not blamed. One without a body names the holder as a read does.
+        let repo_write =
+            root == Some("repos") && template.takes_body(method) && collection.is_some();
+        if feature || repo_write {
+            return Some((collection.unwrap_or(UNNAMED), String::new(), None, None));
+        }
+    }
+    // Something an organization holds is missing *in* it: "there is no team devs in acme".
+    let org = (root == Some("orgs") && first.name != "org").then(|| segs[1].to_owned());
+    let by_word = first.before.and_then(|w| {
+        kind_of(w)
+            .map(|(k, _)| k)
+            .or_else(|| ROUTE_KINDS.iter().find(|(r, _)| *r == w).map(|(_, k)| *k))
+    });
+    let by_name = PARAM_KINDS.iter().find(|(n, _)| *n == first.name).map(|(_, k)| *k);
+    let mut kind = match (by_word, first.name) {
+        // `/times/{user}`, `/subscriptions/{user}`: the person, not their entries.
+        (Some(k), "user") if !matches!(k, Resource::Member | Resource::Collaborator) => {
+            Resource::User
+        }
+        (Some(k), _) => k,
+        (None, _) => by_name.unwrap_or(UNNAMED),
+    };
+    // The route's word, not a name: a repository may be called `releases`.
+    if kind == Resource::Asset
+        && !template.segs.iter().any(|s| matches!(s, TemplateSeg::Literal("releases")))
+    {
+        kind = Resource::Attachment;
+    }
+    // `/packages/{owner}`: the owner whose packages these are.
+    if kind == Resource::Package && run.len() == 1 {
+        kind = Resource::User;
+    }
+    let values: Vec<&str> = run.iter().map(|p| p.value.as_str()).collect();
+    let id = match (run.iter().map(|p| p.name).collect::<Vec<_>>().as_slice(), values.as_slice()) {
+        (["base", "head"], [base, head]) => format!("{base}...{head}"),
+        // A package is `type/name[/version]` of its owner.
+        (["owner", "type", ..], [_, rest @ ..]) if kind == Resource::Package => rest.join("/"),
+        _ => values.join("/"),
+    };
+    Some((kind, id, org, Some(first.at)))
+}
+
+/// [`spec_named`], else [`resource_of`] over the path's words: the repository's own segments
+/// left out of a repository path, a root such as `users` walked like any collection.
+fn name_path(
+    routes: Option<&RouteTable>,
+    segs: &[&str],
+    method: &str,
+) -> (Resource, String, Option<String>) {
+    let (kind, id, org, _) = name_path_at(routes, segs, method);
+    (kind, id, org)
+}
+
+/// [`name_path`], with the path position of the parameter the identifier came from, when it
+/// came from one: what tells the holder (`/users/{alice}/…`) from a value that equals it
+/// (`/users/alice/following/{alice}`).
+fn name_path_at(
+    routes: Option<&RouteTable>,
+    segs: &[&str],
+    method: &str,
+) -> (Resource, String, Option<String>, Option<usize>) {
+    if let Some(named) = spec_named(routes, segs, method) {
+        return named;
+    }
+    let repo = segs.first() == Some(&"repos") && segs.len() >= 3;
+    // A read or a DELETE names the holder, as `spec_named` reads them; a body-carrying write to
+    // a repository's collection does not (and outside a repository, it does, as there).
+    let holder = !repo || !matches!(method, "POST" | "PUT" | "PATCH");
+    let (kind, id) = resource_of(if repo { &segs[3..] } else { segs }, holder);
+    let org = match segs {
+        ["orgs", org, _, ..] if kind != Resource::Org => Some((*org).to_owned()),
+        _ => None,
+    };
+    // By words alone, the position is a guess: the second segment when the value is its.
+    let at = (segs.get(1) == Some(&id.as_str())).then_some(1);
+    (kind, id, org, at)
 }
 
 /// `owner/name` from a repository path, or `None` when the path is not repository-scoped.
@@ -863,6 +1329,46 @@ pub fn repo_slug_of(path: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The roots whose second segment is a holder a 404 under it may be about: a user, an
+/// organization, a team. Probed as a repository is ([`holder_probe_target`]).
+const HOLDERS: &[&str] = &["users", "orgs", "teams"];
+
+/// The holder a 404 under a user's, an organization's or a team's route warrants probing:
+/// `/users/{u}`, `/orgs/{o}` or `/teams/{id}`, for a path that goes on past it and whose 404
+/// would name the holder ([`names_holder`]). A path that ends on the holder needs none: the
+/// request was the probe; nor one whose 404 names something else (a member, a hook).
+pub fn holder_probe_target(status: u16, path: &str, method: &str) -> Option<String> {
+    if status != 404 || !names_holder(path, method) {
+        return None;
+    }
+    let p = api_path(path);
+    let segs: Vec<&str> = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    Some(format!("/{}/{}", segs[0], segs[1]))
+}
+
+/// Whether a 404 on `path` for `method` would name its user, organization or team holder,
+/// by the registered routes: what [`holder_probe_target`] probes for.
+pub fn names_holder(path: &str, method: &str) -> bool {
+    names_holder_in(ROUTES.get(), path, method)
+}
+
+/// [`names_holder`] by `routes`.
+fn names_holder_in(routes: Option<&RouteTable>, path: &str, method: &str) -> bool {
+    let p = api_path(path);
+    let segs: Vec<&str> = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 3 {
+        return false;
+    }
+    let (_, _, _, at) = name_path_at(routes, &segs, method);
+    names_its_holder(&segs, at)
+}
+
+/// Whether `id`, what a 404 on `segs` names, is the user, organization or team the path goes
+/// on past.
+fn names_its_holder(segs: &[&str], at: Option<usize>) -> bool {
+    segs.len() > 2 && HOLDERS.contains(&segs[0]) && at == Some(1)
 }
 
 /// Whether a 404 on this path warrants the one cheap `GET /repos/{owner}/{repo}` probe.
@@ -960,6 +1466,11 @@ fn mentions_two_factor(msg: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// [`resource_of`] for a read.
+    fn resource_of_get(tail: &[&str]) -> (Resource, String) {
+        resource_of(tail, true)
+    }
+
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
         for (k, v) in pairs {
@@ -977,6 +1488,7 @@ mod tests {
 
     fn ctx() -> ClassifyCtx {
         ClassifyCtx {
+            routes: Some(spec_table()),
             host: "git.example.org".into(),
             method: "GET".into(),
             path: "/api/v1/repos/perf3ct/gea/pulls/4212".into(),
@@ -1426,16 +1938,402 @@ mod tests {
     #[test]
     fn the_most_specific_resource_in_the_path_is_named() {
         assert_eq!(
-            resource_of(&["issues", "5", "comments", "91"]),
+            resource_of_get(&["issues", "5", "comments", "91"]),
             (Resource::Comment, "91".to_owned())
         );
-        assert_eq!(resource_of(&["pulls", "4212"]), (Resource::PullRequest, "4212".to_owned()));
-        assert_eq!(resource_of(&["releases", "tags", "v1.0"]), (Resource::Tag, "v1.0".to_owned()));
+        assert_eq!(resource_of_get(&["pulls", "4212"]), (Resource::PullRequest, "4212".to_owned()));
         assert_eq!(
-            resource_of(&["contents", "src/main.rs"]),
+            resource_of_get(&["releases", "tags", "v1.0"]),
+            (Resource::Tag, "v1.0".to_owned())
+        );
+        assert_eq!(
+            resource_of_get(&["contents", "src/main.rs"]),
             (Resource::File, "src/main.rs".to_owned())
         );
-        assert_eq!(resource_of(&["issues", "5", "comments"]), (Resource::Comment, String::new()));
+        // A read ending on a collection names what holds it: `GET /issues/5/comments` 404s
+        // because issue 5 does not exist. A top-level collection still names nothing.
+        assert_eq!(
+            resource_of_get(&["issues", "5", "comments"]),
+            (Resource::Issue, "5".to_owned())
+        );
+        assert_eq!(resource_of_get(&["pulls"]), (Resource::PullRequest, String::new()));
+        // Nothing the walk knows: the last segment, which is usually the thing.
+        assert_eq!(resource_of_get(&["frobnicate", "x"]), (UNNAMED, "x".to_owned()));
+    }
+
+    /// The vendored specification's route templates, registered as the client registers them.
+    fn spec_routes() -> &'static [&'static str] {
+        static SPEC: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/gitea-v28.4.0.json");
+            let text = std::fs::read_to_string(path).expect("the vendored specification");
+            let spec: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            spec["paths"]
+                .as_object()
+                .expect("paths")
+                .keys()
+                .map(|k| &*Box::leak(k.clone().into_boxed_str()))
+                .collect()
+        })
+    }
+
+    /// Every operation of the vendored specification: its method, path and whether it takes a
+    /// body (a parameter `in: body`), as the client registers them from `meta::OPS`.
+    fn spec_ops() -> Vec<RouteOp> {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/gitea-v28.4.0.json");
+        let text = std::fs::read_to_string(path).expect("the vendored specification");
+        let spec: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let mut ops = Vec::new();
+        for (route, methods) in spec["paths"].as_object().expect("paths") {
+            let route: &'static str = Box::leak(route.clone().into_boxed_str());
+            for (method, op) in methods.as_object().into_iter().flatten() {
+                if !["get", "post", "put", "patch", "delete"].contains(&method.as_str()) {
+                    continue;
+                }
+                let body = op["parameters"]
+                    .as_array()
+                    .is_some_and(|ps| ps.iter().any(|p| p["in"] == "body"));
+                let method: &'static str = Box::leak(method.to_ascii_uppercase().into_boxed_str());
+                ops.push((method, route, body));
+            }
+        }
+        ops
+    }
+
+    /// The vendored specification's routes as a table, for a [`ClassifyCtx`] to carry.
+    fn spec_table() -> &'static RouteTable {
+        static TABLE: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| RouteTable::new(spec_ops()))
+    }
+
+    /// The thing a 404 on `path` names, with the specification's routes registered.
+    fn named(path: &str) -> (Resource, String, Option<String>) {
+        named_by("GET", path)
+    }
+
+    /// [`named`] for a request with `method`.
+    fn named_by(method: &str, path: &str) -> (Resource, String, Option<String>) {
+        spec_routes();
+        let mut c = ctx();
+        c.method = method.into();
+        c.path = path.into();
+        c.repo_probe = RepoProbe::Exists;
+        // The holder's probe found it gone, as the repository's would: what a route past it
+        // names then is the holder.
+        c.holder_probe = RepoProbe::Missing;
+        match classify_404(&ServerBody::default(), path, &c) {
+            ErrorKind::ResourceNotFound { kind, id, org, .. } => (kind, id, org),
+            ErrorKind::RouteNotFound { .. } => (UNNAMED, "<route>".to_owned(), None),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    /// Bug this prevents: an older Gitea without a user's, an organization's or a team's
+    /// sub-route answering 404, reported as "there is no user alice" though alice is there.
+    /// The holder is named missing only once its own probe says so; found, or not asked, the
+    /// route is what is missing. A route that ends on the holder needs no probe.
+    #[test]
+    fn a_holder_is_named_missing_only_once_its_probe_says_so() {
+        let classify_with = |method: &str, path: &str, probe: RepoProbe| {
+            let mut c = ctx();
+            c.method = method.into();
+            c.path = path.into();
+            c.holder_probe = probe;
+            match classify_404(&ServerBody::default(), path, &c) {
+                ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
+                ErrorKind::RouteNotFound { .. } => (UNNAMED, "<route>".to_owned()),
+                ErrorKind::HolderOrRouteNotFound { kind, .. } => (kind, "<either>".to_owned()),
+                other => panic!("{path}: {other:?}"),
+            }
+        };
+        // A user following a user of the same name names the one followed, not the holder.
+        assert!(!names_holder_in(Some(spec_table()), "/users/alice/following/alice", "GET"));
+        assert_eq!(
+            classify_with("GET", "/users/alice/following/alice", RepoProbe::Exists),
+            (Resource::User, "alice".to_owned())
+        );
+        // A holder is probed only when what the route would name is the holder.
+        for (method, path) in [
+            ("DELETE", "/orgs/acme/members/bob"),
+            ("GET", "/orgs/acme/hooks/3"),
+            ("GET", "/teams/7/repos/o/r"),
+            ("GET", "/orgs/acme/actions/variables"),
+            ("GET", "/users/alice"),
+        ] {
+            assert!(!names_holder_in(Some(spec_table()), path, method), "{method} {path}");
+        }
+        for (method, path, kind, id) in [
+            ("GET", "/users/alice/activities/feeds", Resource::User, "alice"),
+            ("GET", "/teams/7/activities/feeds", Resource::Team, "7"),
+            ("POST", "/orgs/acmee/teams", Resource::Org, "acmee"),
+        ] {
+            let missing = classify_with(method, path, RepoProbe::Missing);
+            assert_eq!(missing, (kind, id.to_owned()), "{path}");
+            let (_, found) = classify_with(method, path, RepoProbe::Exists);
+            assert_eq!(found, "<route>", "{path} with its holder found");
+            // Not asked (a 403, a redirect, a failure): either, and said so.
+            let (_, unprobed) = classify_with(method, path, RepoProbe::NotAttempted);
+            assert_eq!(unprobed, "<either>", "{path} with its holder not checked");
+            assert!(names_holder_in(Some(spec_table()), path, method), "{method} {path}");
+        }
+        assert_eq!(
+            classify_with("GET", "/users/alice", RepoProbe::NotAttempted),
+            (Resource::User, "alice".to_owned())
+        );
+        assert_eq!(
+            holder_probe_target(404, "/api/v1/users/alice/activities/feeds", "GET").as_deref(),
+            Some("/users/alice")
+        );
+        assert_eq!(
+            holder_probe_target(404, "/api/v1/orgs/acme/teams", "POST").as_deref(),
+            Some("/orgs/acme")
+        );
+        assert_eq!(holder_probe_target(404, "/api/v1/users/alice", "GET"), None);
+        assert_eq!(holder_probe_target(500, "/api/v1/users/alice/feeds", "GET"), None);
+        assert_eq!(holder_probe_target(404, "/api/v1/orgs/acme/hooks/3", "GET"), None);
+        // A path of one word, a known root alone, names nothing: the route is missing.
+        assert_eq!(classify_with("GET", "/settings", RepoProbe::NotAttempted).1, "<route>");
+        assert_eq!(classify_with("GET", "/repos", RepoProbe::NotAttempted).1, "<route>");
+    }
+
+    /// Bug this prevents: a route a word or two past its holder reported as a missing route or
+    /// "resource", when only the holder can be what is missing: a stopwatch on issue 5, a
+    /// subscription check, a user's or a team's feed; and a write to an organization's teams,
+    /// hooks or labels, whose organization is what is gone.
+    #[test]
+    fn a_route_past_its_holder_names_the_holder_unless_it_is_a_feature() {
+        for (method, path, kind, id) in [
+            ("POST", "/repos/o/r/issues/5/stopwatch/start", Resource::Issue, "5"),
+            ("POST", "/repos/o/r/issues/5/stopwatch/stop", Resource::Issue, "5"),
+            ("DELETE", "/repos/o/r/issues/5/stopwatch/delete", Resource::Issue, "5"),
+            ("GET", "/repos/o/r/issues/5/subscriptions/check", Resource::Issue, "5"),
+            ("GET", "/users/alice/activities/feeds", Resource::User, "alice"),
+            ("GET", "/teams/7/activities/feeds", Resource::Team, "7"),
+            ("POST", "/orgs/acmee/teams", Resource::Org, "acmee"),
+            ("POST", "/orgs/acmee/hooks", Resource::Org, "acmee"),
+            ("POST", "/orgs/acmee/labels", Resource::Org, "acmee"),
+        ] {
+            let (k, i, _) = named_by(method, path);
+            assert_eq!((k, i.as_str()), (kind, id), "{method} {path}");
+        }
+    }
+
+    /// Bug this prevents: a 404 on a collection under a holder blamed on the holder when the
+    /// holder need not be gone. `/orgs/acme/actions/variables` 404s when Actions is off, and
+    /// `POST /pulls/5/reviews` when something the review names is missing; only a read of a
+    /// holder's own list, which exists whenever the holder does, names it.
+    #[test]
+    fn a_collection_under_a_holder_does_not_blame_the_holder() {
+        assert_eq!(named("/orgs/acme/actions/variables").1, "<route>");
+        let (_, id, _) = named_by("POST", "/repos/o/r/pulls/5/reviews");
+        assert_eq!(id, "", "the collection, not pull request 5");
+        assert_eq!(named("/orgs/acme/members"), (Resource::Org, "acme".to_owned(), None));
+        assert_eq!(named("/repos/o/r/issues/5/comments").1, "5");
+        // A write without a body names the holder as a read does: nothing else could be missing.
+        assert_eq!(named_by("DELETE", "/repos/o/r/issues/5/labels").1, "5");
+        assert_eq!(named_by("DELETE", "/repos/o/r/issues/5/times").1, "5");
+        // One with a body, of whatever method, may 404 for what the body names.
+        for (method, path) in [
+            ("DELETE", "/repos/o/r/issues/5/dependencies"),
+            ("POST", "/repos/o/r/issues/5/dependencies"),
+            ("DELETE", "/repos/o/r/issues/5/blocks"),
+            ("POST", "/repos/o/r/issues/5/assignees"),
+            ("DELETE", "/repos/o/r/pulls/5/requested_reviewers"),
+        ] {
+            assert_eq!(named_by(method, path).1, "", "{method} {path}");
+        }
+        // `blocks` under an issue is issues, not the user blocks of `/user/blocks`.
+        assert_eq!(named_by("POST", "/repos/o/r/issues/5/blocks").0, Resource::Issue);
+        assert_eq!(named_by("POST", "/repos/o/r/issues/5/dependencies").0, Resource::Issue);
+        assert_eq!(named("/user/blocks/alice").0, Resource::User);
+        // An action on the holder is still about it.
+        assert_eq!(named_by("POST", "/repos/o/r/pulls/5/merge").1, "5");
+        // And by the words alone, for a path no route matches.
+        assert_eq!(
+            resource_of(&["pulls", "5", "reviews"], false),
+            (Resource::Review, String::new())
+        );
+        assert_eq!(resource_of(&["pulls", "5", "reviews"], true).1, "5");
+        // A DELETE with no route matched names the holder too.
+        static NONE: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+        let words = Some(NONE.get_or_init(RouteTable::default));
+        assert_eq!(
+            name_path(words, &["repos", "o", "r", "pulls", "5", "reviews"], "DELETE").1,
+            "5"
+        );
+    }
+
+    /// Bug this prevents: what a test classifies depending on which test registered routes
+    /// first. The table is the context's: the same path names one thing with the
+    /// specification's routes and another by its words alone, whatever the process holds.
+    #[test]
+    fn the_route_table_is_the_contexts_not_the_processs() {
+        static NONE: std::sync::OnceLock<RouteTable> = std::sync::OnceLock::new();
+        let mut c = ctx();
+        c.path = "/api/v1/repos/o/r/hooks/git/pre-receive".into();
+        c.repo_probe = RepoProbe::Exists;
+        let name = |c: &ClassifyCtx| match classify(404, &json(), b"{}", c) {
+            ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(name(&c), (Resource::Other("git hook"), "pre-receive".to_owned()));
+        c.routes = Some(NONE.get_or_init(RouteTable::default));
+        assert_eq!(name(&c).0, Resource::Webhook, "by the words alone");
+    }
+
+    /// The route a path matches is the router's: the template whose literal comes first, left
+    /// to right, whatever order the routes were registered in.
+    #[test]
+    fn ties_go_to_the_earlier_literal_as_the_router_breaks_them() {
+        let templates = [Template::parse("/a/b/{y}"), Template::parse("/a/{x}/c")];
+        let segs = ["a", "b", "c"];
+        let best = best_match(templates.iter(), &segs).map(|(t, _)| t as *const Template);
+        assert_eq!(best, Some(&templates[0] as *const Template));
+        let flipped = [Template::parse("/a/{x}/c"), Template::parse("/a/b/{y}")];
+        let best = best_match(flipped.iter(), &segs).map(|(t, _)| t as *const Template);
+        assert_eq!(best, Some(&flipped[1] as *const Template));
+    }
+
+    /// A repository called `releases` does not make an issue's attachment a release's.
+    #[test]
+    fn the_route_not_the_names_tells_an_attachment_from_a_release_asset() {
+        let (kind, ..) = named("/repos/o/releases/issues/comments/3/assets/9");
+        assert_eq!(kind, Resource::Attachment);
+        let (kind, ..) = named("/repos/o/r/releases/3/assets/9");
+        assert_eq!(kind, Resource::Asset);
+    }
+
+    /// Bug this prevents: a value that is also a route word taken for the route. The branch
+    /// `notes` is not a git note, the user `org` not an organization, the file
+    /// `a/repos/b/c` not a repository, and `main...feature/x` one comparison.
+    #[test]
+    fn a_value_is_never_read_as_a_word_of_the_route() {
+        let check = |path: &str, kind: Resource, id: &str| {
+            let (k, i, _) = named(path);
+            assert_eq!((k, i.as_str()), (kind, id), "{path}");
+        };
+        check("/repos/o/r/branches/notes", Resource::Branch, "notes");
+        check("/users/org", Resource::User, "org");
+        check("/users/teams", Resource::User, "teams");
+        check("/repos/o/r/contents/a/repos/b/c", Resource::File, "a/repos/b/c");
+        check(
+            "/repos/o/r/compare/main...feature/x",
+            Resource::Other("comparison"),
+            "main...feature/x",
+        );
+        check("/repos/o/r/pulls/5.diff", Resource::PullRequest, "5");
+        check("/repos/o/r/pulls/main/feature", Resource::PullRequest, "main...feature");
+        check("/repos/o/r/issues/5/comments", Resource::Issue, "5");
+        check("/repos/o/r/hooks/git/pre-receive", Resource::Other("git hook"), "pre-receive");
+        // A repository called `issues` is no issue: the kind is the route's, never the names'.
+        assert_ne!(named("/repos/o/issues/languages").0, Resource::Issue);
+        assert_eq!(named("/orgs/acme/hooks/3").2.as_deref(), Some("acme"));
+        assert_eq!(named("/orgs/acme/teams").2, None);
+        // The same by words alone, for a path no template matches.
+        assert_eq!(resource_of_get(&["branches", "notes"]), (Resource::Branch, "notes".to_owned()));
+        assert_eq!(resource_of_get(&["users", "org"]), (Resource::User, "org".to_owned()));
+        assert_eq!(
+            resource_of_get(&["compare", "main...feature", "x"]),
+            (Resource::Other("comparison"), "main...feature/x".to_owned())
+        );
+    }
+
+    /// The word walk's nestings are the specification's: every literal that follows a
+    /// collection word in some route is in [`NESTED`], so the fallback reads none of them as an
+    /// identifier.
+    #[test]
+    fn every_nesting_of_the_spec_is_known_to_the_word_walk() {
+        let mut missing = Vec::new();
+        for route in spec_routes() {
+            let segs: Vec<&str> = route.trim_matches('/').split('/').collect();
+            for pair in segs.windows(2) {
+                let [word, next] = pair else { continue };
+                let collection = kind_of(word).is_some_and(|(_, shape)| shape == IdShape::Segment);
+                if collection && !next.contains('{') && !NESTED.contains(&(*word, *next)) {
+                    missing.push(format!("{route}: ({word}, {next})"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "nestings the word walk would misread:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// Bug this prevents: a 404 naming a route word, or nothing better than "resource", as the
+    /// missing thing: `wiki page "page"` for `/wiki/page/Home`, `there is no resource alice` for
+    /// `/users/alice`, `resource "<name>"` for a push mirror, a package or a notification
+    /// thread. Every route of the specification is classified with a distinct value in each
+    /// placeholder: the kind is never "resource", the identifier is never a word of the route,
+    /// and a route ending on a placeholder names that placeholder's value.
+    #[test]
+    fn every_route_of_the_spec_names_what_is_missing() {
+        let routes = spec_routes();
+        let mut offenders = Vec::new();
+        for route in routes.iter().filter(|r| r.contains('{')) {
+            // `{index}` becomes `v-index`, which no route word is.
+            let filled = route.replace("{diffType}", "diff").replace('{', "v-").replace('}', "");
+            let segs: Vec<&str> = filled.trim_matches('/').split('/').collect();
+            let words: Vec<&str> =
+                route.trim_matches('/').split('/').filter(|s| !s.contains('{')).collect();
+            let mut c = ctx();
+            c.path = filled.clone();
+            c.repo_probe = RepoProbe::Exists;
+            c.holder_probe = RepoProbe::Missing;
+            let last = segs.last().copied().unwrap_or_default();
+            // A route under a feature past its last parameter reads as its collection: the
+            // holder need not be what is missing.
+            let deep = !last.starts_with("v-")
+                && route
+                    .rsplit('/')
+                    .take_while(|w| !w.contains('{'))
+                    .any(|w| FEATURES.contains(&w));
+            let (kind, id) = match classify_404(&ServerBody::default(), &filled, &c) {
+                ErrorKind::RouteNotFound { .. } if deep => continue,
+                ErrorKind::ResourceNotFound { id, .. } if deep && id.is_empty() => continue,
+                ErrorKind::ResourceNotFound { kind, id, .. } => (kind, id),
+                // `/repos/{owner}/{repo}` itself, the one route that is the repository.
+                ErrorKind::RepoNotFound { .. } if segs.len() == 3 => continue,
+                other => {
+                    offenders.push(format!("{route}: {other:?}"));
+                    continue;
+                }
+            };
+            let inner = if segs[0] == "repos" { &segs[3..] } else { &segs[..] };
+            let named_a_placeholder = inner.iter().any(|s| s.starts_with("v-"));
+            if kind == UNNAMED && named_a_placeholder {
+                offenders.push(format!("{route}: named \"resource\""));
+            }
+            if words.iter().any(|w| id.split(['/', '.']).any(|piece| piece == *w)) {
+                offenders.push(format!("{route}: names the route word in {id:?} as {kind}"));
+            }
+            if last.starts_with("v-") && !id.contains(last.split('.').next().unwrap_or(last)) {
+                // Positions and attempts name what they are a position or attempt of.
+                const OF_THEIR_HOLDER: &[&str] = &["v-position", "v-attempt"];
+                if !OF_THEIR_HOLDER.contains(&last) {
+                    offenders.push(format!("{route}: {kind} {id:?} is not {last}"));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "routes misnamed on a 404:\n{}", offenders.join("\n"));
+    }
+
+    /// The wiki's own routes, through the renderer: the headline names the page.
+    #[test]
+    fn a_missing_wiki_page_is_named_in_the_headline() {
+        let mut c = ctx();
+        c.repo_probe = RepoProbe::Exists;
+        c.path = "/api/v1/repos/perf3ct/gea/wiki/page/Release-Process".into();
+        let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
+        assert!(text.contains("there is no wiki page Release-Process"), "{text}");
+        c.path = "/api/v1/users/alice".into();
+        let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
+        assert!(text.contains("there is no user alice"), "{text}");
+        c.path = "/api/v1/orgs/acme/teams".into();
+        c.holder_probe = RepoProbe::Missing;
+        let text = rendered(404, &json(), br#"{"message":"Not Found"}"#, &c);
+        assert!(text.contains("there is no organization acme"), "{text}");
     }
 
     /// Bug this prevents: `GET /repos/o/r/contents/src/main.rs` reported as `file: src`. A URL
@@ -1444,35 +2342,35 @@ mod tests {
     #[test]
     fn a_path_like_identifier_keeps_every_segment_of_itself() {
         assert_eq!(
-            resource_of(&["contents", "src", "main.rs"]),
+            resource_of_get(&["contents", "src", "main.rs"]),
             (Resource::File, "src/main.rs".to_owned())
         );
         assert_eq!(
-            resource_of(&["raw", "docs", "guide", "index.md"]),
+            resource_of_get(&["raw", "docs", "guide", "index.md"]),
             (Resource::File, "docs/guide/index.md".to_owned())
         );
         assert_eq!(
-            resource_of(&["media", "img", "logo.png"]),
+            resource_of_get(&["media", "img", "logo.png"]),
             (Resource::File, "img/logo.png".to_owned())
         );
         assert_eq!(
-            resource_of(&["editorconfig", "src", "lib.rs"]),
+            resource_of_get(&["editorconfig", "src", "lib.rs"]),
             (Resource::File, "src/lib.rs".to_owned())
         );
         // `git/refs/{ref}`: `refs/heads/feature/x` is four segments and one ref.
         assert_eq!(
-            resource_of(&["git", "refs", "refs", "heads", "feature", "x"]),
+            resource_of_get(&["git", "refs", "refs", "heads", "feature", "x"]),
             (Resource::Ref, "refs/heads/feature/x".to_owned())
         );
         // Ending on the collection still yields no identifier, which the caller reads as "the
         // path named nothing".
-        assert_eq!(resource_of(&["contents"]), (Resource::File, String::new()));
+        assert_eq!(resource_of_get(&["contents"]), (Resource::File, String::new()));
 
         // And the qualifier that keeps this safe: `commits` is *not* path-like, because its
         // path-like `{ref}` is followed by more route. Swallowing the tail there would report a
         // missing commit called `abc123/status`.
         assert_eq!(
-            resource_of(&["commits", "abc123", "status"]),
+            resource_of_get(&["commits", "abc123", "status"]),
             (Resource::Commit, "abc123".to_owned())
         );
     }

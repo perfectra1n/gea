@@ -255,6 +255,23 @@ mod tests {
         assert_eq!(parse_go("99999999999999999w"), Err(DurationError::TooLong));
     }
 
+    /// Bug this prevents: a parser slicing by byte offset panicking on a space or a unit that
+    /// is not ASCII, `1\u{a0}h` say, instead of refusing it. Every multibyte character at every
+    /// position.
+    #[test]
+    fn text_that_is_not_ascii_never_panics_at_any_position() {
+        for c in ['\u{a0}', '\u{2009}', 'é', 'µ', '日', '\u{1f600}'] {
+            for (at, _) in "12h30m".char_indices().chain([(6, ' ')]) {
+                let mut text = "12h30m".to_owned();
+                text.insert(at, c);
+                // Whitespace between parts is allowed, so some of these parse: what none of them
+                // may do is panic.
+                let _ = parse_go(&text);
+            }
+        }
+        assert_eq!(parse_go("1\u{a0}h"), Err(DurationError::UnknownUnit("\u{a0}".into())));
+    }
+
     /// Bug this prevents: `http_timeout = 30` read as thirty of some unit nobody chose, or `0`
     /// read as "time out at once".
     #[test]
