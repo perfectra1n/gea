@@ -325,7 +325,10 @@ async fn paginated(
         ));
     }
 
-    let walked = paginate::walk(rt.client(), req, globals.limit).await?;
+    // Through the same client as one request: a milestone `DELETE` is sent once, never again
+    // after an answer that was lost.
+    let client = crate::cmd::support::client_for(rt.client(), req);
+    let walked = paginate::walk(&client, req, globals.limit).await?;
     rt.trace(&format!(
         "paginate: {} item(s) over {} page(s); stopped because {}",
         walked.items,
@@ -692,6 +695,45 @@ mod tests {
         let m = Harness::command().try_get_matches_from(words).unwrap_or_else(|e| panic!("{e}"));
         let h = Harness::from_arg_matches(&m).unwrap();
         (h.api, m)
+    }
+
+    /// Bug this prevents: `gea api -X DELETE repos/o/r/milestones/7 --paginate` sent again after
+    /// a `502` that came after the delete, as the single request is not: the retry reaches
+    /// Gitea's fallback from an id to a title, and deletes the milestone titled `7`. Sent once,
+    /// with `--paginate` or without.
+    #[test]
+    fn a_milestone_delete_is_sent_once_paginated_or_not() {
+        use gitea_core::http::RetryPolicy;
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        for argv in [
+            &["api", "-X", "DELETE", "repos/o/r/milestones/7"][..],
+            &["api", "-X", "DELETE", "repos/o/r/milestones/7", "--paginate"][..],
+        ] {
+            let fake = testing::transport()
+                .on(
+                    gitea_core::http::Method::GET,
+                    "/api/v1/settings/api",
+                    Canned::json(200, r#"{"max_response_items":50}"#),
+                )
+                .on_sequence(
+                    gitea_core::http::Method::DELETE,
+                    "/api/v1/repos/o/r/milestones/7",
+                    vec![Canned::new(502), Canned::new(204)],
+                );
+            let fake = std::sync::Arc::new(fake);
+            crate::runtime::testing::retry(RetryPolicy {
+                base: std::time::Duration::ZERO,
+                jitter: 0.0,
+                ..RetryPolicy::default()
+            });
+            let result = testing::run_argv(argv, fake.clone(), testing::checkout);
+            assert!(result.is_err(), "{argv:?}: the 502 is the answer");
+            let deletes = testing::calls(&fake, "DELETE", "/api/v1/repos/o/r/milestones/7");
+            assert_eq!(deletes.len(), 1, "{argv:?}");
+        }
     }
 
     /// Bug this prevents: `gea api https://user:pass@host/api/v1/user` sent as the path

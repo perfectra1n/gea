@@ -262,6 +262,11 @@ impl Action<'_> {
     }
 }
 
+/// Whether [`confirm`] answers yes without asking: `--yes`, or a dry run.
+pub fn answered_without_asking(yes: YesArg) -> bool {
+    yes.given() || crate::session::previews_writes()
+}
+
 /// The one confirmation, for every destructive command.
 ///
 /// `--yes` skips it. When there is nobody to ask — `--no-input`, `GEA_PROMPT_DISABLED`,
@@ -272,7 +277,7 @@ impl Action<'_> {
 /// A dry run is answered yes without asking: nothing it confirms will be sent, and the point of
 /// the preview is to show the request the confirmation guards.
 pub fn confirm(yes: YesArg, action: Action<'_>) -> Result<()> {
-    if yes.given() || crate::session::previews_writes() {
+    if answered_without_asking(yes) {
         return Ok(());
     }
     if !prompting(None).allowed() {

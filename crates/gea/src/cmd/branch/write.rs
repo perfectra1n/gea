@@ -56,9 +56,9 @@ pub struct RenameArgs {
 /// `long_about` on this struct.
 pub const DELETE_LONG_ABOUT: &str = "\
 Delete branches on the server. Every branch is checked before any is deleted, and the default
-branch is refused, as is one an open pull request is based on or has as its head: Gitea
-closes those. --force deletes it even though open pull requests use it, and they will be
-closed.
+branch is refused, as is one an open pull request is based on or has as its head, in this
+repository or across its fork network: Gitea closes those. --force deletes it even though
+open pull requests use it, and they will be closed.
 
   gea branch delete old-feature
   gea branch delete old-a old-b --yes";
@@ -189,10 +189,13 @@ pub async fn delete(
                 .await
                 .map_err(|e| resolve::retarget_missing(e, Resource::Branch, b, &slug))?;
             // Gitea closes every open pull request based on a branch it deletes, and the ones
-            // whose head it is: `--force` is the only way past them.
+            // whose head it is, wherever their base: `--force` is the only way past them.
             if !globals.force {
-                let used =
-                    crate::cmd::pr::cleanup::branch_used_by(&api, &slug, b.as_str(), None).await?;
+                use crate::cmd::pr::cleanup;
+                let mut network = cleanup::Network::new(rt.is_debug());
+                let used = cleanup::used_by(&api, &slug, b.as_str(), None, &mut network).await;
+                network.tell(support::warn);
+                let used = used.map_err(|u| u.into_error(b.as_str()))?;
                 if !used.is_empty() {
                     return Err(in_use(b.as_str(), rt.host(), &slug, &used));
                 }
@@ -234,6 +237,16 @@ mod tests {
     use gitea_core::context::git::FakeGit;
 
     use super::*;
+
+    /// `branch delete --help` is wrapped as the help around it is: no line past the width of
+    /// its first.
+    #[test]
+    fn the_delete_help_is_wrapped_to_the_width_of_the_rest() {
+        let width = DELETE_LONG_ABOUT.lines().next().map_or(0, str::len);
+        for line in DELETE_LONG_ABOUT.lines() {
+            assert!(line.len() <= width, "{} columns: {line}", line.len());
+        }
+    }
 
     fn found_through(remote: &str) -> RepoSource {
         RepoSource::Remote { remote: remote.to_owned(), score: 3 }

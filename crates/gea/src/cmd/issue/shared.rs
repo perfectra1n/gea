@@ -203,6 +203,15 @@ impl IssuePatch {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The patch as applied: without the fields the answer showed `ignored`.
+    pub fn without(&self, ignored: Ignored) -> Self {
+        Self {
+            assignees: self.assignees.clone().filter(|_| !ignored.assignees),
+            milestone: self.milestone.filter(|_| !ignored.milestone),
+            ..self.clone()
+        }
+    }
 }
 
 /// A partial `PATCH /repos/{o}/{r}/milestones/{id}` body.
@@ -517,8 +526,17 @@ pub struct Asked<'a> {
     pub labels: Option<(&'a [i64], &'static str)>,
 }
 
+/// The fields of a create or `PATCH` whose answer does not carry them as sent:
+/// [`Asked::ignored`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ignored {
+    pub assignees: bool,
+    pub milestone: bool,
+    pub labels: bool,
+}
+
 impl Asked<'_> {
-    /// The flags among these whose field the answer does not carry as sent.
+    /// The fields among these the answer does not carry as sent.
     ///
     /// Gitea answers a create or an edit by an issue's own author who may not write to the
     /// repository with a success, having skipped the assignees, the milestone and (on a create)
@@ -529,33 +547,37 @@ impl Asked<'_> {
         assignees: &[gitea_model::User],
         milestone: Option<&Milestone>,
         labels: &[Label],
-    ) -> Vec<&'static str> {
-        let mut flags = Vec::new();
-        if let Some((sent, flag)) = self.assignees {
+    ) -> Ignored {
+        let assignees = self.assignees.is_some_and(|(sent, _)| {
             let mut want: Vec<String> = sent.iter().map(|l| l.to_lowercase()).collect();
             let mut got: Vec<String> = assignees.iter().map(|u| u.login.to_lowercase()).collect();
             want.sort_unstable();
             want.dedup();
             got.sort_unstable();
             got.dedup();
-            if want != got {
-                flags.push(flag);
-            }
-        }
-        if let Some((sent, flag)) = self.milestone
-            && milestone.map_or(0, |m| m.id.get()) != sent
-            && self.moved_by_another(milestone).is_none()
-        {
-            flags.push(flag);
-        }
+            want != got
+        });
+        let moved = self.moved_by_another(milestone).is_some();
+        let milestone = self
+            .milestone
+            .is_some_and(|(sent, _)| milestone.map_or(0, |m| m.id.get()) != sent && !moved);
         // None of them, not some: of two exclusive labels of one scope Gitea keeps one.
-        if let Some((sent, flag)) = self.labels
-            && !sent.is_empty()
-            && sent.iter().all(|id| labels.iter().all(|l| l.id.get() != *id))
-        {
-            flags.push(flag);
-        }
-        flags
+        let labels = self.labels.is_some_and(|(sent, _)| {
+            !sent.is_empty() && sent.iter().all(|id| labels.iter().all(|l| l.id.get() != *id))
+        });
+        Ignored { assignees, milestone, labels }
+    }
+
+    /// The flags that asked for the fields `ignored`, in the order of the fields.
+    fn flags(&self, ignored: Ignored) -> Vec<&'static str> {
+        [
+            self.assignees.map(|(_, f)| f).filter(|_| ignored.assignees),
+            self.milestone.map(|(_, f)| f).filter(|_| ignored.milestone),
+            self.labels.map(|(_, f)| f).filter(|_| ignored.labels),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// The answer in a milestone that is neither the one asked for nor the one it was in: so
@@ -572,20 +594,22 @@ impl Asked<'_> {
         })
     }
 
-    /// Record in `steps` the flags the answer shows were ignored, if any.
+    /// Record in `steps` the flags the answer shows were ignored, if any, and answer which
+    /// fields they were: what the write did not apply.
     pub fn check(
         &self,
         steps: &mut follow_ups::FollowUps,
         assignees: &[gitea_model::User],
         milestone: Option<&Milestone>,
         labels: &[Label],
-    ) {
+    ) -> Ignored {
         if let Some(moved) = self.moved_by_another(milestone) {
             steps.ignored("change the milestone".to_owned(), &moved);
         }
-        let flags = self.ignored(assignees, milestone, labels);
+        let ignored = self.ignored(assignees, milestone, labels);
+        let flags = self.flags(ignored);
         if flags.is_empty() {
-            return;
+            return ignored;
         }
         let flags = flags.join(", ");
         steps.ignored(
@@ -594,6 +618,7 @@ impl Asked<'_> {
                 "the server ignored {flags}: setting them needs write access to the repository"
             ),
         );
+        ignored
     }
 }
 
@@ -721,7 +746,8 @@ async fn add_labels(
     api.client().json(Request::post(path).json_body(&body)?.scope("write:issue")).await
 }
 
-/// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`.
+/// `PATCH /repos/{owner}/{repo}/milestones/{id}` of `existing` with `patch`. An answer for
+/// another milestone ([`same_milestone`]) is refused.
 ///
 /// A patch that leaves the due date alone does not send it: Gitea 28 keeps a due date a `PATCH`
 /// does not name. Gitea up to 1.26 sets it from every `PATCH`
@@ -743,11 +769,53 @@ pub async fn patch_milestone(
     };
     let answered: Milestone =
         cx.api.client().json(Request::patch(path.clone()).json_body(patch)?).await?;
+    same_milestone(existing, &answered, Changed::Yes)?;
     let (Some(had), None) = (had, answered.due_on) else {
         return Ok(answered);
     };
     let restore = MilestonePatch { due_on: Some(had.as_written()), ..MilestonePatch::default() };
-    cx.api.client().json(Request::patch(path).json_body(&restore)?).await
+    let restored: Milestone =
+        cx.api.client().json(Request::patch(path).json_body(&restore)?).await?;
+    same_milestone(existing, &restored, Changed::Yes)?;
+    Ok(restored)
+}
+
+/// Whether the request [`same_milestone`] checks the answer of changed what it reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Changed {
+    /// A read.
+    No,
+    /// A write: the milestone answered is the one it changed.
+    Yes,
+}
+
+/// Refuse `answered`, the server's answer for `existing` by its id, when it is another
+/// milestone: Gitea 28's route reads `{id}` as a title when no milestone has that id, so with
+/// `existing` gone, a milestone titled like its id answers in its place. A write has changed
+/// that one, which is said.
+fn same_milestone(existing: &Milestone, answered: &Milestone, changed: Changed) -> Result<()> {
+    if answered.id == existing.id {
+        return Ok(());
+    }
+    let instead = match changed {
+        Changed::No => String::new(),
+        Changed::Yes => format!(
+            ", and the change went to that one instead: milestone {} (id {})",
+            crate::output::table::defang_quoted_prose(&answered.title),
+            answered.id
+        ),
+    };
+    Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+        resource: Some(format!(
+            "milestone {}",
+            crate::output::table::defang_quoted_prose(&existing.title)
+        )),
+        state: Some("gone".to_owned()),
+        server_message: format!(
+            "milestone {} is no longer there; its id answered with another milestone{instead}",
+            existing.id
+        ),
+    }))
 }
 
 /// `existing`'s due date as the server has it now, by id: what tells a due date this `PATCH`
@@ -765,19 +833,7 @@ async fn due_on_now(
     path: &str,
 ) -> Result<Option<gitea_core::types::Timestamp>> {
     let now: Milestone = cx.api.client().json(Request::get(path.to_owned())).await?;
-    if now.id != existing.id {
-        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
-            resource: Some(format!(
-                "milestone {}",
-                crate::output::table::defang_quoted_prose(&existing.title)
-            )),
-            state: Some("gone".to_owned()),
-            server_message: format!(
-                "milestone {} is no longer there; its id answered with another milestone",
-                existing.id
-            ),
-        }));
-    }
+    same_milestone(existing, &now, Changed::No)?;
     Ok(now.due_on.filter(|at| !at.is_unset()))
 }
 

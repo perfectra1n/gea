@@ -243,6 +243,65 @@ fn delete_refuses_a_branch_open_pull_requests_use_unless_forced() {
     assert_eq!(writes(&fake), ["DELETE /api/v1/repos/o/r/branches/feature"]);
 }
 
+/// `me/old`, the fork `me/new` (id 7) asked for by the name it had before a rename, a fork of
+/// `p/mid` (a fork of `p/root`, whose other fork is `s/sib`): its branch `topic`, and its
+/// network's open pull requests, `mid`, `root` and `sib`, each by a listing of its own.
+fn renamed_fork(mid: &'static str, root: &'static str, sib: &'static str) -> Arc<FakeTransport> {
+    let me = r#"{"id":7,"full_name":"me/new","default_branch":"main","fork":true,"forks_count":0,"parent":{"id":2,"full_name":"p/mid"}}"#;
+    let fake = t::on(t::transport(), "GET", "/api/v1/repos/me/old", Canned::json(200, me));
+    let fake = t::on(
+        fake,
+        "GET",
+        "/api/v1/repos/me/old/branches/topic",
+        Canned::json(200, branch("topic", false)),
+    );
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/me/old/pulls", |c| t::paged(c, "[]"));
+    let fake = t::on(fake, "DELETE", "/api/v1/repos/me/old/branches/topic", t::empty());
+    let mid_repo = r#"{"id":2,"full_name":"p/mid","fork":true,"forks_count":1,"parent":{"id":1,"full_name":"p/root"}}"#;
+    let fake = t::on(fake, "GET", "/api/v1/repos/p/mid", Canned::json(200, mid_repo));
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/p/mid/forks", |c| {
+        t::paged(c, r#"[{"id":7,"full_name":"me/new","forks_count":0}]"#)
+    });
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/p/mid/pulls", move |c| t::paged(c, mid));
+    let root_repo = r#"{"id":1,"full_name":"p/root","forks_count":2}"#;
+    let fake = t::on(fake, "GET", "/api/v1/repos/p/root", Canned::json(200, root_repo));
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/p/root/forks", |c| {
+        t::paged(
+            c,
+            r#"[{"id":2,"full_name":"p/mid","forks_count":1},{"id":3,"full_name":"s/sib","forks_count":0}]"#,
+        )
+    });
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/p/root/pulls", move |c| t::paged(c, root));
+    let fake = t::on_fn(fake, "GET", "/api/v1/repos/s/sib/pulls", move |c| t::paged(c, sib));
+    Arc::new(server_from(fake))
+}
+
+/// An open pull request 9 from `me/new`'s `topic`, as its own base repository names it.
+const FROM_RENAMED_FORK: &str = r#"[{"id":90,"number":9,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":7,"repo":{"id":7,"full_name":"me/new"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"p/root"}}}]"#;
+
+/// Bug this prevents: `branch delete topic -R me/old`, a fork asked for by its name before a
+/// rename, deleting the branch an open pull request comes from, which Gitea then closes. Only
+/// the direct parent was looked into, by the name typed; the whole fork network is (its parents
+/// up to the root, and their forks), matching the head by the fork's id as read.
+#[test]
+fn delete_refuses_a_branch_a_pull_request_across_the_fork_network_comes_from() {
+    let argv = ["branch", "delete", "topic", "--yes", "-R", "me/old"];
+    for (fake, from) in [
+        (renamed_fork(FROM_RENAMED_FORK, "[]", "[]"), "p/mid#9"),
+        (renamed_fork("[]", FROM_RENAMED_FORK, "[]"), "p/root#9"),
+        (renamed_fork("[]", "[]", FROM_RENAMED_FORK), "s/sib#9"),
+    ] {
+        let (result, _) = t::run_captured(&argv, fake.clone(), t::checkout);
+        let err = result.expect_err(from);
+        assert!(err.to_string().contains(&format!("{from} (its head)")), "{err}");
+        assert!(writes(&fake).is_empty(), "{:?}", writes(&fake));
+    }
+    let free = renamed_fork("[]", "[]", "[]");
+    let (result, _) = t::run_captured(&argv, free.clone(), t::checkout);
+    result.unwrap();
+    assert_eq!(writes(&free), ["DELETE /api/v1/repos/me/old/branches/topic"]);
+}
+
 /// Bug this prevents: `branch delete` failing outright in a repository whose pull requests are
 /// turned off, where listing them is a 404. With no pull requests, none uses the branch.
 #[test]

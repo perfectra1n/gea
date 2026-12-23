@@ -397,73 +397,8 @@ pub fn add_remote(pr: &PullRequest) -> String {
     support::git_hint(&["remote", "add", "upstream", url])
 }
 
-/// Whether the pull request arrived over AGit, with no branch in any repository.
-///
-/// Gitea's API has no field for this. What it does is blank the head's `label` (the branch
-/// name) for an AGit pull request and point `ref` at `refs/pull/<n>/head`; an ordinary pull
-/// request whose branch was since deleted keeps its `label`, which is what tells the two apart.
-pub fn is_agit(pr: &PullRequest) -> bool {
-    pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
-}
-
-/// The repository a side of a pull request (its head or base) is in, as the pull request says:
-/// its id, where known, and its full name.
-fn repo_of(side: &gitea_model::PrBranchInfo) -> (Option<i64>, Option<&str>) {
-    let repo = side.repo.as_ref();
-    // Only ids above 0 are ids: Gitea says -1 for a head repository that is gone.
-    let id = Some(side.repo_id)
-        .filter(|id| *id > 0)
-        .or_else(|| repo.map(|r| r.id.get()).filter(|id| *id > 0));
-    let name = repo.map(|r| r.full_name.as_str()).filter(|n| !n.is_empty());
-    (id, name)
-}
-
-/// Whether two sides of pull requests are in one repository, by what they say: by id where
-/// both are known, else by full name; `None` when they do not say enough to tell.
-pub fn same_repo(a: &gitea_model::PrBranchInfo, b: &gitea_model::PrBranchInfo) -> Option<bool> {
-    match (repo_of(a), repo_of(b)) {
-        ((Some(x), _), (Some(y), _)) => Some(x == y),
-        ((_, Some(x)), (_, Some(y))) => Some(x.eq_ignore_ascii_case(y)),
-        _ => None,
-    }
-}
-
-/// Whether the pull request comes from its own base repository (`slug`, as it was found): "is
-/// this pull request from the repository itself?". By what the pull request says of its head
-/// and base, not by the name typed (`-R`, a remote): a renamed or redirected repository is still
-/// itself. The name typed only when the pull request says neither.
-///
-/// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
-/// fork is foreign, the conservative direction for every caller — configuring a push, or
-/// deleting a branch.
-pub fn head_is_base(slug: &RepoSlug, pr: &PullRequest) -> bool {
-    if is_agit(pr) {
-        return false;
-    }
-    let Some((head, head_repo)) = pr.head.as_ref().and_then(|h| Some((h, h.repo.as_ref()?))) else {
-        return false;
-    };
-    pr.base
-        .as_ref()
-        .and_then(|base| same_repo(head, base))
-        .unwrap_or_else(|| slug.is_full_name(&head_repo.full_name))
-}
-
-/// Whether the pull request comes from `repo`, a repository other than (or not known to be) its
-/// own base: "does this pull request come from repository X?", as a parent's pull request from a
-/// fork's branch. By id where both are known, else by full name against `repo`'s canonical one.
-pub fn head_repo_is(pr: &PullRequest, repo: &gitea_model::Repository) -> bool {
-    if is_agit(pr) {
-        return false;
-    }
-    let Some(head) = pr.head.as_ref().filter(|h| h.repo.is_some()) else { return false };
-    let (head_id, head_name) = repo_of(head);
-    let id = Some(repo.id.get()).filter(|id| *id > 0);
-    match (head_id, id) {
-        (Some(h), Some(r)) => h == r,
-        _ => head_name.is_some_and(|h| h.eq_ignore_ascii_case(&repo.full_name)),
-    }
-}
+// Whose a pull request's sides are: shared with the branch scan in `support::resolve`.
+pub use crate::cmd::support::resolve::{head_from, head_is_base, is_agit, same_repo};
 
 // -------------------------------------------------------------------------------------- vocabulary
 

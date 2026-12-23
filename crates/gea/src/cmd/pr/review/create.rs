@@ -357,12 +357,11 @@ async fn send(
             },
         };
         // Whatever is to be asked, asked once, together. A head that could not be read again
-        // is asked about: what it is compared with is unknown.
+        // is asked about: what it is compared with is unknown (why, `head_now` said aside).
         let mut asks: Vec<String> = Vec::new();
         if head_unknown {
             asks.push(format!(
-                "#{}'s head could not be read again, so whether it moved while this review was \
-                 written is not known.",
+                "Whether #{}'s head moved while this review was written is not known.",
                 found.pr.number
             ));
         }
@@ -477,6 +476,32 @@ async fn send(
                  run it again",
                 found.pr.number
             )));
+        }
+        // The head too, once asked about: what was answered (or, under --yes, accepted) is the
+        // head as read before the question, and a push since would have the review land on code
+        // the answer never saw.
+        if !asks.is_empty() && !fresh.is_empty() {
+            let during = match interact::answered_without_asking(args.yes) {
+                true => "while this review was being sent",
+                false => "while the question was open",
+            };
+            let n = found.pr.number;
+            // Unreadable, `head_now` has said why aside: only what it leaves unknown is said.
+            let moved = match head_now((api, found), ref_state).await? {
+                Some(again) if again == fresh => None,
+                Some(again) => Some(format!(
+                    "#{n}'s head moved to {} {during}",
+                    again.chars().take(7).collect::<String>()
+                )),
+                None => Some(format!("whether #{n}'s head moved {during} is not known")),
+            };
+            if let Some(moved) = moved {
+                return Err(Error::new(ErrorKind::StateConflict {
+                    resource: Some(format!("pull request #{n}")),
+                    state: Some("moved".to_owned()),
+                    server_message: format!("{moved}; nothing was sent, so run it again"),
+                }));
+            }
         }
         // Without a login, nothing of a draft in view is reused, its commit neither: only a commit
         // asked for (or an editor review's) is sent. With none, Gitea fills in its pull ref's
@@ -3598,6 +3623,55 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: the head read for the question, then not again once it was
+    /// answered, so a push while "Send it anyway?" was open had the review filed with its
+    /// comments on lines nobody was asked about. Read again after the answer: moved, or
+    /// unreadable, nothing is sent.
+    #[test]
+    fn a_head_that_moves_while_the_question_is_open_is_refused() {
+        let me = || Canned::json(200, r#"{"login":"me"}"#);
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "-c",
+            "-b",
+            "x",
+            "--line",
+            "README.md:1=x",
+            "--yes",
+        ];
+        // Read at the start (abc), for the question (n3w), and after it is answered.
+        let later = |third: fn() -> Canned| {
+            move |i: usize| match i {
+                0 => pull_ref("abc"),
+                1 => pull_ref("n3w"),
+                _ => third(),
+            }
+        };
+        let boom = || Canned::json(500, r#"{"message":"boom"}"#);
+        for (third, said) in [
+            (later(|| pull_ref("n4w")), "#42's head moved to n4w while this review was being sent"),
+            // Why it could not be read is said aside; the refusal says only what is unknown.
+            (later(boom), "whether #42's head moved while this review was being sent is not known"),
+        ] {
+            let fake = ref_moving_fake(third, me(), "[]");
+            let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+            // A race, not a misuse: the state it found. Under --yes no question was shown.
+            let ErrorKind::StateConflict { server_message, .. } = e.kind() else { panic!("{e:?}") };
+            assert!(server_message.contains(said), "{server_message}");
+            assert!(!server_message.contains("could not be read again"), "{server_message}");
+            assert!(server_message.contains("; nothing was sent"), "{server_message}");
+            assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        }
+        // Where it was when asked about: sent.
+        let fake = ref_moving_fake(later(|| pull_ref("n3w")), me(), "[]");
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
+        assert_eq!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").len(), 1);
+    }
+
     /// The head is read again only when something is compared with it.
     #[test]
     fn the_head_is_read_again_only_when_needed() {
@@ -3643,10 +3717,9 @@ mod tests {
             result = Some(testing::run_argv(&argv, fake.clone(), testing::checkout))
         });
         let e = result.expect("ran").unwrap_err();
-        assert!(
-            e.to_string().contains("could not be read again") && e.to_string().contains("--yes"),
-            "{e}"
-        );
+        assert!(e.to_string().contains("is not known") && e.to_string().contains("--yes"), "{e}");
+        // Why it could not be read is said aside, once; the question does not say it again.
+        assert!(!e.to_string().contains("could not be read again"), "{e}");
         assert!(said.iter().any(|s| s.contains("could not be read again")), "{said:?}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
         argv.push("--yes");

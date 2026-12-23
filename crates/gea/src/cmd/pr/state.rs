@@ -312,9 +312,9 @@ async fn delete_head_branch(
         return Ok(());
     }
     let branch = &head.r#ref;
-    let (kept, elsewhere) = kept(api, slug, pr, branch, (since, walked)).await;
-    if let Some(elsewhere) = &elsewhere {
-        elsewhere.tell(rt.is_debug(), |line| support::note(rt.term(), line));
+    let (kept, notes) = kept(api, slug, pr, branch, (since, walked)).await;
+    if let Some(notes) = &notes {
+        notes.tell(rt.is_debug(), |line| support::note(rt.term(), line));
     }
     let said = match kept {
         Some(why) => why,
@@ -329,52 +329,65 @@ async fn delete_head_branch(
 }
 
 /// Why `branch`, the head of `pr`, is not to be deleted, said as a note (`None` to delete it),
-/// and what [`pulls_from`] found elsewhere, for its notes. It is kept when its tip, or this
-/// repository's open pull requests, cannot be read, when it has moved past a pull request
-/// closed earlier, when another open pull request here uses it, when an open pull request in
-/// another repository comes from it, and when a parent, or a parent's open pull requests,
-/// cannot be read. A sibling that cannot be read, or forks too many to read, are notes only:
-/// `-d` is a convenience, a lost branch is not, but a popular upstream must still have one.
+/// and what [`pulls_from`] did not look into, to say once. It is kept when its tip cannot be
+/// read, when it has moved past a pull request closed earlier, and when
+/// [`super::cleanup::used_by`] finds another open pull request using it (here, or in another
+/// repository it comes from) or cannot tell: this repository's open pull requests, a parent, or
+/// a parent's open pull requests unread. A sibling that cannot be read, or forks too many to
+/// read, are notes only: `-d` is a convenience, a lost branch is not, but a popular upstream
+/// must still have one.
 async fn kept(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
     (since, walked): (Since, &mut Walked),
-) -> (Option<String>, Option<Elsewhere>) {
+) -> (Option<String>, Option<Notes>) {
     if let Some(why) = kept_here(api, slug, pr, branch, since).await {
         return (Some(why), None);
     }
-    // Walked already for another pull request from this branch: its answer, said once.
+    // Walked already for another pull request from this branch: its network, refreshed.
     let key = format!("{}\0{branch}", slug.to_string().to_lowercase());
-    if let Some(why) = walked.0.get(&key) {
-        return (why.clone(), None);
-    }
-    // A pull request from this branch into another repository: Gitea closes every open one
-    // whose head is this repository's branch, wherever its base is
-    // (`AdjustPullsCausedByBranchDeleted`).
-    let elsewhere = pulls_from(api, slug, branch).await;
-    let why = if !elsewhere.from.is_empty() {
-        let from: Vec<String> =
-            elsewhere.from.iter().map(|(repo, n)| format!("{repo}#{n}")).collect();
-        Some(format!("kept branch {branch}: open pull request {} comes from it", from.join(", ")))
-    } else {
-        elsewhere
-            .unread_parent
-            .as_ref()
-            .map(|(what, e)| format!("kept branch {branch}: {what} ({e})"))
+    let network = walked.0.entry(key).or_default();
+    let used = super::cleanup::used_by(api, slug, branch, Some(pr), network).await;
+    let notes = network.untold();
+    let why = match used {
+        Ok(used) => in_use(branch, &used),
+        Err(unchecked) => Some(unchecked.kept(branch)),
     };
-    walked.0.insert(key, why.clone());
-    (why, Some(elsewhere))
+    (why, notes)
 }
 
-/// What `pr close -d` found of the other repositories for each repository and branch it has
-/// looked at in this run (why it keeps the branch, or `None`), so the walk is made once.
-#[derive(Debug, Default)]
-struct Walked(std::collections::BTreeMap<String, Option<String>>);
+/// The note for `branch` kept for the open pull requests `used` uses it, or `None` when none
+/// does. The pull request being closed, found open again, is not another user.
+fn in_use(branch: &str, used: &[super::cleanup::UsedBy]) -> Option<String> {
+    use super::cleanup::Use;
+    let here: Vec<String> = used
+        .iter()
+        .filter(|u| u.repo.is_none() && u.how != Use::Reopened)
+        .map(|u| format!("#{}", u.number))
+        .collect();
+    let there: Vec<String> = used
+        .iter()
+        .filter_map(|u| u.repo.as_ref().map(|repo| format!("{repo}#{}", u.number)))
+        .collect();
+    let mut said = Vec::new();
+    if !here.is_empty() {
+        said.push(format!("open pull request {} still uses it", here.join(", ")));
+    }
+    if !there.is_empty() {
+        said.push(format!("open pull request {} comes from it", there.join(", ")));
+    }
+    (!said.is_empty()).then(|| format!("kept branch {branch}: {}", said.join(", and ")))
+}
 
-/// Why `branch` is kept for what is in `slug` itself: its tip unreadable or moved past the pull
-/// request, or another open pull request here using it.
+/// What `pr close -d` found of the fork network of each repository and branch it has looked
+/// at in this run, so the walk is made once.
+#[derive(Debug, Default)]
+struct Walked(std::collections::BTreeMap<String, super::cleanup::Network>);
+
+/// Why `branch` is kept for its own state: its tip unreadable, or moved past the pull request
+/// closed earlier.
 async fn kept_here(
     api: &Api,
     slug: &RepoSlug,
@@ -382,8 +395,6 @@ async fn kept_here(
     branch: &str,
     since: Since,
 ) -> Option<String> {
-    use futures::TryStreamExt;
-
     let (o, r) = (&slug.owner, &slug.name);
     let tip = match api.repo().get_branch(o, r, branch).await {
         Ok(found) => match found.commit {
@@ -411,55 +422,6 @@ async fn kept_here(
             ));
         }
     }
-    let query = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state(crate::args::StateFilter::Open.as_query());
-    let open: Vec<PullRequest> =
-        match api.repo().list_pull_requests(o, r, &query).try_collect().await {
-            Ok(open) => open,
-            Err(e) => {
-                return Some(format!(
-                    "kept branch {branch}: its open pull requests could not be read ({e})"
-                ));
-            }
-        };
-    // A side in this repository: by what the pull requests say (`pr` is in it: its base), the
-    // name typed only when they do not; a renamed or redirected repository is still itself.
-    // This repository as read (its id), for a side whose base says nothing of it.
-    let this = match api.repo().get(o, r).await {
-        Ok(repo) => repo,
-        Err(e) => return Some(format!("kept branch {branch}: {slug} could not be read ({e})")),
-    };
-    let by_id = |b: &gitea_model::PrBranchInfo| {
-        let side = Some(b.repo_id)
-            .filter(|id| *id > 0)
-            .or_else(|| b.repo.as_ref().map(|r| r.id.get()).filter(|id| *id > 0));
-        let here = Some(this.id.get()).filter(|id| *id > 0);
-        side.zip(here).map(|(a, b)| a == b)
-    };
-    let here = |b: &gitea_model::PrBranchInfo| {
-        pr.base
-            .as_ref()
-            .and_then(|base| super::common::same_repo(b, base))
-            .or_else(|| by_id(b))
-            .unwrap_or_else(|| {
-                b.repo.as_ref().is_none_or(|repo| slug.is_full_name(&repo.full_name))
-            })
-    };
-    let uses = |side: Option<&gitea_model::PrBranchInfo>| {
-        side.is_some_and(|b| b.r#ref == branch && here(b))
-    };
-    let users: Vec<String> = open
-        .iter()
-        .filter(|other| other.number != pr.number)
-        .filter(|other| uses(other.head.as_ref()) || uses(other.base.as_ref()))
-        .map(|other| format!("#{}", other.number))
-        .collect();
-    if !users.is_empty() {
-        return Some(format!(
-            "kept branch {branch}: open pull request {} still uses it",
-            users.join(", ")
-        ));
-    }
     None
 }
 
@@ -474,29 +436,47 @@ const PARALLEL_READS: usize = 4;
 /// the branch without one being found, and the notes about what was not looked into.
 #[derive(Debug, Default)]
 pub(super) struct Elsewhere {
-    /// Each by repository (`owner/name`) and number.
-    pub from: Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>,
+    /// Each with the repository (`owner/name`) it was listed in.
+    pub from: Vec<PullElsewhere>,
     /// A parent that could not be read, or whose open pull requests could not be (not a `404`):
     /// the likely place for a pull request from the branch, so it keeps the branch. What failed,
     /// and the error.
     pub unread_parent: Option<(String, gitea_core::Error)>,
+    /// What was not looked into, to say once.
+    pub notes: Notes,
+    /// The parents read, up to the root: the places [`refresh_parents`] reads again.
+    pub parents: Vec<RepoSlug>,
+    /// The repository whose branch it is, as its own read named it (by id, so a pull request
+    /// from it is found under a name it was renamed to); named by `slug` alone when unread.
+    pub this: gitea_model::Repository,
+}
+
+/// An open pull request in another repository whose head is the branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PullElsewhere {
+    /// The repository it was listed in, as named there.
+    pub repo: RepoSlug,
+    pub number: gitea_core::types::ids::IssueIndex,
+    /// Its id across the server, which says it is one pull request whichever name its
+    /// repository was reached by.
+    pub id: gitea_core::types::ids::PullRequestId,
+}
+
+/// What [`pulls_from`] did not look into, said as notes: they keep nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Notes {
     /// What else could not be looked into (a sibling fork, a list of forks too long to read in
     /// a fork), for a note; it does not keep the branch.
     pub note: Option<String>,
-    /// The parents read, up to the root: the places [`refresh_parents`] reads again.
-    pub parents: Vec<RepoSlug>,
     /// The same for a repository that is no fork, whose forks are the only place a pull request
     /// from it into another repository can be, and rarely is: said under `--debug` only, as it
     /// would be on every delete in a popular repository.
     pub debug_note: Option<String>,
-    /// The repository whose branch it is, as its own read named it (by id, so a pull request
-    /// from it is found under a name it was renamed to); named by `slug` alone when unread.
-    this: gitea_model::Repository,
 }
 
-impl Elsewhere {
-    /// Say the notes: [`Elsewhere::note`] with `say`, and [`Elsewhere::debug_note`] with `say`
-    /// too when `debug`.
+impl Notes {
+    /// Say the notes: [`Notes::note`] with `say`, and [`Notes::debug_note`] with `say` too when
+    /// `debug`.
     pub fn tell(&self, debug: bool, say: impl Fn(&str)) {
         if let Some(note) = &self.note {
             say(&crate::output::table::defang_line(note));
@@ -514,7 +494,7 @@ async fn from_branch(
     this: &gitea_model::Repository,
     branch: &str,
     place: &RepoSlug,
-) -> Result<Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>> {
+) -> Result<Vec<PullElsewhere>> {
     use futures::TryStreamExt;
 
     let query = gitea_client::query::RepoListPullRequestsQuery::default()
@@ -541,19 +521,30 @@ async fn from_branch(
     Ok(open
         .iter()
         .filter(|pr| {
+            // A head that says too little to tell whose it is counts: deleting the branch under
+            // it would close it.
             pr.head.as_ref().is_some_and(|h| h.r#ref == branch)
-                && super::common::head_repo_is(pr, this)
+                && super::common::head_from(pr, this).unwrap_or(true)
         })
-        .map(|pr| (place.clone(), pr.number))
+        .map(|pr| PullElsewhere { repo: place.clone(), number: pr.number, id: pr.id })
         .collect())
 }
 
 /// `known`, what [`pulls_from`] found a while ago, with the parents' open pull requests read
 /// again: where a pull request from the branch is likely to have been opened meanwhile. The
-/// siblings are taken as they were.
-pub(super) async fn refresh_parents(api: &Api, branch: &str, mut known: Elsewhere) -> Elsewhere {
+/// siblings are taken as they were. When a parent, or `slug` itself, could not be read then,
+/// the walk is made again: what it would have found is not known.
+pub(super) async fn refresh_parents(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    mut known: Elsewhere,
+) -> Elsewhere {
+    if known.unread_parent.is_some() {
+        return pulls_from(api, slug, branch).await;
+    }
     let parents = known.parents.clone();
-    known.from.retain(|(repo, _)| parents.iter().all(|p| !p.same_repo(repo)));
+    known.from.retain(|found| parents.iter().all(|p| !p.same_repo(&found.repo)));
     use futures::StreamExt;
     let this = &known.this;
     let read: Vec<(&RepoSlug, Result<_>)> = futures::stream::iter(&parents)
@@ -717,13 +708,13 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
         }
     }
     out.parents = parents;
-    out.debug_note = (!quiet.is_empty()).then(|| {
+    out.notes.debug_note = (!quiet.is_empty()).then(|| {
         format!(
             "not looked into for an open pull request from branch {branch}: {}",
             quiet.join("; ")
         )
     });
-    out.note = (!unread.is_empty()).then(|| {
+    out.notes.note = (!unread.is_empty()).then(|| {
         format!(
             "not looked into for an open pull request from branch {branch}, which deleting it \
              would close: {}",
@@ -1138,6 +1129,8 @@ async fn edit(
 
     let index = found.index();
     let patched_nothing = body.is_empty();
+    // The fields sent, to tell what was applied once the answer shows what was ignored.
+    let sent_keys: Vec<String> = body.keys().cloned().collect();
     let (mut updated, what) = if patched_nothing {
         (found.pr.clone(), format!("pull request #{this} was found"))
     } else {
@@ -1195,8 +1188,18 @@ async fn edit(
     let milestone = sent_milestone.filter(|id| *id != 0 || (cleared && read_again));
     let before = found.pr.milestone.as_ref().map_or(0, |m| m.id.get());
     let sent = sent_fields(args, sent_assignees.as_deref(), (milestone, Some(before)));
-    sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
-    let changed = !patched_nothing || steps.did_any();
+    let ignored =
+        sent.check(&mut steps, &updated.assignees, updated.milestone.as_ref(), &updated.labels);
+    // What was applied: the fields sent but those the answer shows ignored, or a step.
+    let applied = sent_keys.iter().any(|key| match key.as_str() {
+        "assignees" => !ignored.assignees,
+        "milestone" => !ignored.milestone,
+        _ => true,
+    });
+    let changed = applied || steps.did_any();
+    if !changed {
+        steps.retitle(format!("pull request #{this} was found"));
+    }
     Ok((updated, notes, steps, changed))
 }
 
@@ -1287,6 +1290,27 @@ mod tests {
         other: Option<(&str, &str)>,
         repo: &str,
     ) -> gitea_core::http::FakeTransport {
+        closable_answering(tip, other, gitea_core::http::transport::Canned::json(200, repo))
+    }
+
+    /// [`closable_fake`], with `GET /repos/o/r` answered by `repo`, whatever it is.
+    fn closable_answering(
+        tip: Option<&str>,
+        other: Option<(&str, &str)>,
+        repo: gitea_core::http::transport::Canned,
+    ) -> gitea_core::http::FakeTransport {
+        closable_routed(tip, other, move |_| repo.clone())
+    }
+
+    /// [`closable_answering`], with each `GET /repos/o/r` answered by `repo` as it is asked.
+    fn closable_routed(
+        tip: Option<&str>,
+        other: Option<(&str, &str)>,
+        repo: impl Fn(&gitea_core::http::transport::RecordedCall) -> gitea_core::http::transport::Canned
+        + Send
+        + Sync
+        + 'static,
+    ) -> gitea_core::http::FakeTransport {
         use gitea_core::http::transport::Canned;
 
         use crate::cmd::support::testing;
@@ -1337,7 +1361,7 @@ mod tests {
             let pull_ref = format!("/api/v1/repos/o/r/git/refs/pull/{n}/head");
             fake = testing::on(fake, "GET", &pull_ref, Canned::json(200, frozen));
         }
-        testing::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, repo))
+        testing::on_fn(fake, "GET", "/api/v1/repos/o/r", repo)
     }
 
     /// Decision #29: `pr close 5 6` closes both, one `PATCH` each, as `pr reopen 9 10` reopens.
@@ -1468,8 +1492,12 @@ mod tests {
     }
 
     /// [`kept_b9`], with all that was found elsewhere.
-    fn kept_b9_all(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<Elsewhere>) {
-        let api = crate::cmd::support::testing::api(std::sync::Arc::new(fake));
+    fn kept_b9_all(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<Notes>) {
+        kept_b9_over(crate::cmd::support::testing::api(std::sync::Arc::new(fake)))
+    }
+
+    /// [`kept_b9_all`] over `api`.
+    fn kept_b9_over(api: Api) -> (Option<String>, Option<Notes>) {
         let pr: PullRequest = serde_json::from_str(
             r#"{"number":9,"head":{"ref":"b9","sha":"abc","repo":{"full_name":"o/r"}}}"#,
         )
@@ -1637,6 +1665,114 @@ mod tests {
         .await
         .0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
+    }
+
+    /// Bug this prevents: `pr close 9 -d` keeping the branch for "o/r could not be read" when
+    /// open pull request #6 uses it: the repository was read before its users were looked at,
+    /// and a failed read hid them. Users found are said; the read's failure keeps the branch
+    /// only when none is.
+    #[test]
+    fn a_failed_read_of_the_repository_hides_no_user_of_the_branch() {
+        for other in [Some(("b6", "b9")), None] {
+            for (how, api, _) in unreadable_repo(other) {
+                let why = kept_b9_over(api).0.unwrap_or_else(|| panic!("{how}: deleted"));
+                let said = match other {
+                    Some(_) => "open pull request #6 still uses it",
+                    // With no user, the failed read keeps it, saying so.
+                    None => "o/r could not be read",
+                };
+                assert!(why.contains(said), "{how}: {why}");
+            }
+        }
+    }
+
+    /// [`closable_with`] (`other` as there) with `GET /repos/o/r` failing each way a read can:
+    /// a `500`, a `502` (which a retry policy treats as an outage), a `401`, and a timeout with
+    /// no status at all. Each named, with its client and its fake.
+    fn unreadable_repo(
+        other: Option<(&str, &str)>,
+    ) -> Vec<(&'static str, Api, std::sync::Arc<gitea_core::http::FakeTransport>)> {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let status = |code: u16| Canned::json(code, r#"{"message":"boom"}"#);
+        let mut each = Vec::new();
+        for (how, code) in [("a 500", 500), ("a 502", 502), ("a 401", 401)] {
+            let fake = std::sync::Arc::new(closable_answering(Some("abc"), other, status(code)));
+            each.push((how, testing::api(fake.clone()), fake));
+        }
+        let fake = std::sync::Arc::new(closable_answering(Some("abc"), other, status(200)));
+        let timing_out = testing::TimesOut { fake: fake.clone(), path: "/api/v1/repos/o/r" };
+        each.push(("a timeout", testing::api_over(std::sync::Arc::new(timing_out)), fake));
+        each
+    }
+
+    /// Bug this prevents: `pr close 5 6 -d`, both from `b9`, with `o/r` unreadable: the first
+    /// kept the branch, and the second, taking the network as walked for the first without what
+    /// could not be read, deleted it. What could not be read stays, and is read again.
+    #[test]
+    fn an_unread_network_keeps_the_branch_for_every_pull_request_from_it() {
+        let pr = |n: i64| -> PullRequest {
+            serde_json::from_str(&format!(
+                r#"{{"id":{n}0,"number":{n},"head":{{"ref":"b9","sha":"abc","repo":{{"full_name":"o/r"}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let slug = RepoSlug::new("o", "r");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (how, api, fake) in unreadable_repo(None) {
+            let mut walked = Walked::default();
+            for n in [9, 10] {
+                let why =
+                    rt.block_on(kept(&api, &slug, &pr(n), "b9", (Since::JustClosed, &mut walked)));
+                let why = why.0.unwrap_or_else(|| panic!("{how}, #{n}: deleted"));
+                assert!(why.contains("o/r could not be read"), "{how}, #{n}: {why}");
+            }
+            // Read again for the second: it may answer now. (A timeout is never recorded.)
+            if how != "a timeout" {
+                let reads = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/o/r");
+                assert_eq!(reads.len(), 2, "{how}");
+            }
+        }
+    }
+
+    /// Bug this prevents: a walk made again, after `o/r` could not be read for the first pull
+    /// request from `b9`, saying nothing of what it did not look into, as the first walk's
+    /// (empty) notes had been said. Each walk's notes are said once.
+    #[test]
+    fn a_walk_made_again_says_what_it_did_not_look_into() {
+        use gitea_core::http::transport::Canned;
+
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let fake = closable_routed(Some("abc"), None, move |_| {
+            match reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Canned::json(500, r#"{"message":"boom"}"#),
+                _ => Canned::json(200, r#"{"full_name":"o/r","fork":false,"forks_count":1}"#),
+            }
+        });
+        let fake = crate::cmd::support::testing::on(
+            fake,
+            "GET",
+            "/api/v1/repos/o/r/forks",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        );
+        let api = crate::cmd::support::testing::api(std::sync::Arc::new(fake));
+        let pr = |n: i64| -> PullRequest {
+            serde_json::from_str(&format!(
+                r#"{{"id":{n}0,"number":{n},"head":{{"ref":"b9","sha":"abc","repo":{{"full_name":"o/r"}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let slug = RepoSlug::new("o", "r");
+        let mut walked = Walked::default();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let first = rt.block_on(kept(&api, &slug, &pr(9), "b9", (Since::JustClosed, &mut walked)));
+        assert!(first.0.is_some_and(|w| w.contains("could not be read")));
+        let second =
+            rt.block_on(kept(&api, &slug, &pr(10), "b9", (Since::JustClosed, &mut walked)));
+        let notes = second.1.expect("the second walk's notes");
+        assert!(notes.debug_note.is_some_and(|n| n.contains("the forks of o/r")));
     }
 
     /// A network larger than the walk reads is not guessed at: the branch is kept, saying why.
@@ -1908,6 +2044,24 @@ mod tests {
         };
         let sent = serde_json::to_value(&model).expect("serialisable");
         assert_eq!(sent, serde_json::json!({"title": "new title"}));
+    }
+
+    /// Bug this prevents: "Updated pull request #5" over an edit whose every field the server
+    /// ignored (an author without write access, only `--add-assignee` sent): nothing was
+    /// applied, so it is found, as it was, and the command fails naming the flag.
+    #[test]
+    fn an_edit_whose_every_field_the_server_ignored_says_found() {
+        use crate::cmd::support::testing;
+
+        let fake = closable();
+        let argv = ["pr", "edit", "5", "--add-assignee", "alice", "-R", "o/r"];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        let gitea_core::ErrorKind::PartlyDone { what, failed, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        // Said as the note's verb is: "Found #5", from the same judgement.
+        assert_eq!(what, "pull request #5 was found");
+        assert!(failed[0].0.contains("--add-assignee"), "{failed:?}");
     }
 
     /// Bug this prevents: `--add-label bug --remove-label bug` meaning "add" here and "remove"
