@@ -535,7 +535,6 @@ fn output_within(
     mut cmd: Command,
     limit: Option<std::time::Duration>,
 ) -> std::io::Result<std::process::Output> {
-    use std::io::Read as _;
     let Some(limit) = limit else { return cmd.output() };
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -547,13 +546,8 @@ fn output_within(
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let filled = std::sync::Arc::clone(&buf);
         std::thread::spawn(move || {
-            if let Some(mut pipe) = pipe {
-                let mut chunk = [0u8; 8192];
-                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                    if let Ok(mut b) = filled.lock() {
-                        b.extend_from_slice(&chunk[..n]);
-                    }
-                }
+            if let Some(pipe) = pipe {
+                read_into(pipe, &filled);
             }
             let _ = tx.send(());
         });
@@ -600,6 +594,24 @@ fn output_within(
     let stdout = take(&stdout);
     let stderr = take(&stderr);
     Ok(std::process::Output { status, stdout, stderr })
+}
+
+/// Read `pipe` to its end into `buf`, chunk by chunk, so what has arrived is there whenever it is
+/// taken; a read a signal interrupted is tried again.
+fn read_into(mut pipe: impl std::io::Read, buf: &std::sync::Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                if let Ok(mut b) = buf.lock() {
+                    b.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// How long the output of a git that has exited is waited for, once it has: what is left in
@@ -670,6 +682,30 @@ mod tests {
         assert!(command.contains("slow"), "{command}");
         assert!(stderr.contains("stopped"), "{stderr}");
         assert_eq!(*status, None);
+    }
+
+    /// Bug this prevents: git's output cut short at a read a signal interrupted, which is not
+    /// the end of it: such a read is tried again.
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        struct Flaky(Vec<std::io::Result<&'static [u8]>>);
+        impl std::io::Read for Flaky {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.pop() {
+                    None => Ok(0),
+                    Some(Err(e)) => Err(e),
+                    Some(Ok(bytes)) => {
+                        out[..bytes.len()].copy_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                }
+            }
+        }
+        let interrupted = || std::io::Error::from(std::io::ErrorKind::Interrupted);
+        let pipe = Flaky(vec![Ok(b"rest"), Err(interrupted()), Ok(b"start ")]);
+        let buf = std::sync::Mutex::new(Vec::new());
+        read_into(pipe, &buf);
+        assert_eq!(buf.into_inner().unwrap(), b"start rest");
     }
 
     /// Bug this prevents: what git wrote lost because something it started still held the pipe
