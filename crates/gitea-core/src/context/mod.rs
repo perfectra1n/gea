@@ -175,11 +175,14 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
         }
         let mut matched = None;
         let mut on_several = None;
+        // Any URL of the remote that names an instance plainly makes it plain (no tie), every
+        // URL looked at first.
+        let mut plain_too = false;
         for url in remote.urls() {
             match remote_url::resolve(url, &keys) {
                 // Past the first plain remote, a same-ranked one is looked at only for whether
                 // it ties: its host is never the answer, so nothing about it can fail the command.
-                Resolution::Matched { .. } if plain.is_some() => break,
+                Resolution::Matched { .. } if plain.is_some() => plain_too = true,
                 Resolution::Matched { host, .. } => {
                     hosts.over_https_only(url, host)?;
                     matched = Some(hosts.lookup_seen(host.as_str())?);
@@ -195,8 +198,8 @@ pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostK
             (Some(host), _) => {
                 plain.get_or_insert((score, host));
             }
-            (None, Some(e)) => return Err(e),
-            (None, None) => {}
+            (None, Some(e)) if !plain_too => return Err(e),
+            (None, _) => {}
         }
     }
     Ok(plain.map(|(_, host)| host))
@@ -1126,6 +1129,14 @@ mod tests {
         let git = FakeGit::repo()
             .with_remote("alpha", "https://h.example:3000/o/r.git")
             .with_remote("beta", "https://x.example/o/r.git");
+        let host = host_from_remotes(&hosts, &git).unwrap();
+        assert_eq!(host.as_ref().map(HostKey::as_str), Some("h.example:3000"));
+        // Bug this prevents: a same-ranked remote whose SSH fetch URL is on either instance but
+        // whose push URL names one plainly taken for a tie: one plain URL makes it plain.
+        let hosts = hosts_with(&["https://h.example:3000", "https://h.example:4000"]);
+        let git = FakeGit::repo()
+            .with_remote("alpha", "https://h.example:3000/o/r.git")
+            .with_split_remote("beta", "git@h.example:o/r.git", "https://h.example:4000/o/r.git");
         let host = host_from_remotes(&hosts, &git).unwrap();
         assert_eq!(host.as_ref().map(HostKey::as_str), Some("h.example:3000"));
     }
