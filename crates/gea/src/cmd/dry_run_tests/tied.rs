@@ -30,6 +30,11 @@ const PATHS: &[&[&str]] = &[
     // Reads that take a typed `-R` as it is, rather than resolving it.
     &["search", "issues", "bug", "-R", "o/r"],
     &["notification", "list", "-R", "o/r"],
+    // Repositories named without their host for another purpose: a template, a label source, a
+    // repository to make.
+    &["repo", "create", "new", "--from-template", "o/r", "--private"],
+    &["repo", "create", "o/new", "--private"],
+    &["label", "clone", "o/r", "--org", "acme"],
 ];
 
 /// Whether `call` (`METHOD /path`) is about one repository.

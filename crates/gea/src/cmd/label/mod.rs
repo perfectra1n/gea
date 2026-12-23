@@ -289,7 +289,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             Cmd::Edit(a) => edit(cx, &scope, a).await,
             Cmd::Delete(a) => delete(cx, &scope, a).await,
             Cmd::Clone(a) => {
-                let source = source_of(cx, rt.host(), &scope, a).await?;
+                // A source named without its host is on this runtime's, which must be no guess.
+                let host = rt.certain_host(globals, a.source.host())?;
+                let source = source_of(cx, host, &scope, a).await?;
                 clone_from(cx, &scope, &source, a).await
             }
             Cmd::Export(_) => export(cx, &scope).await,
