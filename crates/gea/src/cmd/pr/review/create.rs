@@ -710,7 +710,29 @@ fn note_unchecked(found: &common::Found, unchecked: &Unchecked, missing: bool, d
 /// while a branch may move on.
 fn follows_branch(found: &common::Found) -> bool {
     let open = found.pr.state == gitea_model::StateType::Open && !found.pr.merged;
-    open && (common::is_agit(&found.pr) || common::head_in_repo(&found.slug, &found.pr))
+    open && (common::is_agit(&found.pr) || head_is_base(found))
+}
+
+/// Whether the pull request's head branch is in its base repository, by what the pull request
+/// says of both, not by the name typed (`-R`, a remote): a renamed or redirected repository is
+/// still itself. By id where both are known, else by full name; the typed name last.
+fn head_is_base(found: &common::Found) -> bool {
+    let (Some(head), Some(base)) = (found.pr.head.as_ref(), found.pr.base.as_ref()) else {
+        return common::head_in_repo(&found.slug, &found.pr);
+    };
+    let id = |b: &gitea_model::PrBranchInfo| {
+        let from_repo = b.repo.as_ref().map(|r| r.id.get()).filter(|id| *id != 0);
+        Some(b.repo_id).filter(|id| *id != 0).or(from_repo)
+    };
+    if let (Some(h), Some(b)) = (id(head), id(base)) {
+        return h == b;
+    }
+    match (head.repo.as_ref(), base.repo.as_ref()) {
+        (Some(h), Some(b)) if !b.full_name.is_empty() => {
+            h.full_name.eq_ignore_ascii_case(&b.full_name)
+        }
+        _ => common::head_in_repo(&found.slug, &found.pr),
+    }
 }
 
 /// The head to compare a commit with, read afresh: the pull ref; with none, the pull request
@@ -3449,6 +3471,38 @@ mod tests {
         result.expect("ran").expect("not refused");
         let note = said.iter().find(|s| s.contains("diff")).unwrap_or_else(|| panic!("{said:?}"));
         assert!(!note.contains("of that ref"), "{note}");
+    }
+
+    /// Bug this prevents: a pull request from the repository itself, reached under another name
+    /// (a renamed or redirected repository, as typed with -R), taken for a fork because its head
+    /// repository's name differed from the one typed: the head and base repositories are compared.
+    #[tokio::test]
+    async fn a_renamed_repository_is_not_taken_for_a_fork() {
+        let mut at = found();
+        let repo = gitea_model::Repository {
+            full_name: "o/renamed".to_owned(),
+            id: gitea_core::types::ids::RepoId::new(5),
+            ..Default::default()
+        };
+        at.pr.head = Some(gitea_model::PrBranchInfo {
+            sha: "a".repeat(40),
+            r#ref: "feature".to_owned(),
+            label: "feature".to_owned(),
+            repo_id: 5,
+            repo: Some(repo.clone()),
+        });
+        at.pr.base =
+            Some(gitea_model::PrBranchInfo { repo_id: 5, repo: Some(repo), ..Default::default() });
+        let e = comments_on_diff(
+            &refused_fork_api(&"b".repeat(40)),
+            &at,
+            &Interact::for_test("false"),
+            &Unchecked::default(),
+            |_| None,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("moved"), "{e}");
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
