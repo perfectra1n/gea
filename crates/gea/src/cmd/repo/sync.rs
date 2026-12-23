@@ -489,6 +489,9 @@ mod tests {
         let said = e.to_string();
         assert!(said.contains(&format!("now conflicts in {name}")), "named as it is: {said}");
         assert!(said.contains("git stash list"), "{said}");
+        // Bug this prevents: `git reset --hard` advised, which keeps the branch moved and puts
+        // the changes back onto what clashed with them. `ORIG_HEAD` is where it was before.
+        assert!(said.contains("`git reset --hard ORIG_HEAD` and `git stash pop`"), "{said}");
     }
 
     fn resp(t: &str) -> MergeUpstreamResponse {

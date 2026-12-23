@@ -156,8 +156,9 @@ pub fn refuse_conflicts_left(git: &dyn GitCtx, branch: &str) -> Result<()> {
     Err(super::usage(defang_line(&format!(
         "{branch} was moved, but the uncommitted changes git put back afterwards \
          (merge.autoStash) clash with it, and are now conflicts in {}; they are kept in \
-         `git stash list` too. Resolve them and `git stash drop`, or `git reset --hard` and \
-         `git stash pop` to have them back as they were",
+         `git stash list` too. Resolve them and `git stash drop`; or put the branch back where it \
+         was with `git reset --hard ORIG_HEAD` and `git stash pop` to have them back as they \
+         were",
         files.join(", ")
     ))))
 }
