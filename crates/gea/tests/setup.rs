@@ -2137,3 +2137,61 @@ fn a_new_host_that_moves_onto_a_saved_one_is_not_saved_twice() {
     let saved = std::fs::read_to_string(dir.path().join("hosts.toml")).unwrap();
     assert_eq!(saved.matches("[[hosts]]").count(), 1, "{saved}");
 }
+
+/// A saved `http://` host on `localhost:{port}` (the test CA's) logged in to again, which finds
+/// it moved to https; with `env` set for git, `HOME` at `dir`. The login's stderr.
+fn relogin_after_the_move(dir: &Path, port: u16, env: &[(&str, std::path::PathBuf)]) -> String {
+    let ca = tls_fixture("ca.pem").to_str().unwrap().to_owned();
+    write_hosts_toml(
+        dir,
+        &format!(
+            "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"http://localhost:{port}\"\n\
+             ca_file = \"{ca}\"\nactive_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n\
+             token = \"old\"\n"
+        ),
+    );
+    let mut c = cmd(dir);
+    c.env("HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG_GLOBAL");
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let out = c
+        .args(["auth", "login", "--host", &format!("http://localhost:{port}"), "--with-token"])
+        .write_stdin("new\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+    stderr
+}
+
+/// `git config --file file args…`, its stdout.
+fn git_file(file: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(file)
+        .args(args)
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Bug this prevents: gea's helper for a moved host set in git's XDG file
+/// (`~/.config/git/config`), read as global but not written by `--global`, marked as moved
+/// though it stayed at the old address.
+#[test]
+fn a_helper_in_gits_xdg_file_is_moved_in_that_file() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("git")).unwrap();
+    let file = xdg.join("git/config");
+    // `--global` writes `~/.gitconfig` once it exists, though it reads both.
+    git_file(&dir.path().join(".gitconfig"), &["user.name", "me"]);
+    let old = format!("credential.http://localhost:{port}.helper");
+    git_file(&file, &["--add", &old, "!/usr/local/bin/gea auth git-credential"]);
+    let stderr = relogin_after_the_move(dir.path(), port, &[("XDG_CONFIG_HOME", xdg.clone())]);
+    let new = format!("credential.https://localhost:{port}.helper");
+    assert!(git_file(&file, &["--get-all", &new]).contains("auth git-credential"), "{stderr}");
+    assert_eq!(git_file(&file, &["--get-all", &old]), "", "{stderr}");
+}
