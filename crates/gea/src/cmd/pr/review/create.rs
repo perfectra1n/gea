@@ -349,12 +349,23 @@ async fn send(
         let compares = !comments.is_empty()
             || (unknown && sends_nothing)
             || (ref_state == RefState::Follows && unpinned);
-        let fresh = match (compares, ref_state) {
-            (false, _) | (_, RefState::Unchecked) => String::new(),
-            (true, state) => head_now(rt, (api, found), state, head.as_deref()).await?,
+        let (fresh, head_unknown) = match (compares, ref_state) {
+            (false, _) | (_, RefState::Unchecked) => (String::new(), false),
+            (true, state) => match head_now((api, found), state).await? {
+                Some(now) => (now, false),
+                None => (String::new(), true),
+            },
         };
-        // Whatever is to be asked, asked once, together.
+        // Whatever is to be asked, asked once, together. A head that could not be read again
+        // is asked about: what it is compared with is unknown.
         let mut asks: Vec<String> = Vec::new();
+        if head_unknown {
+            asks.push(format!(
+                "#{}'s head could not be read again, so whether it moved while this review was \
+                 written is not known.",
+                found.pr.number
+            ));
+        }
         if let Some(draft) = &draft {
             // Untouched, as a saved editor or a file gives it back: trailing space aside.
             let same_body = body.trim_end() == draft.body.trim_end();
@@ -388,7 +399,8 @@ async fn send(
                 // The head as it is now, after any editor or prompt: what Gitea fills in, as far
                 // as can be told (with the ref unreadable, nothing can).
                 None if event == ReviewStateType::Pending => {
-                    let now = (ref_state == RefState::Read).then(|| fresh.clone());
+                    let readable = matches!(ref_state, RefState::Read | RefState::Follows);
+                    let now = readable.then(|| fresh.clone());
                     Some(("the current head".to_owned(), now.filter(|h| !h.is_empty())))
                 }
                 None => None,
@@ -402,9 +414,9 @@ async fn send(
                     found.pr.number
                 ));
             }
-            if let Some(pinned) =
-                named.as_deref().or(head.as_deref()).filter(|_| !comments.is_empty())
-            {
+            // Only the commit actually sent pins it: nothing of a draft is reused, and with none
+            // asked for the head read at the start is not sent either.
+            if let Some(pinned) = sends.filter(|_| !comments.is_empty()) {
                 asks.extend(on_head_question((None, pinned), (&fresh, ref_state), found));
             }
         } else if let Some(pinned) =
@@ -716,29 +728,7 @@ fn note_unchecked(found: &common::Found, unchecked: &Unchecked, missing: bool, d
 /// while a branch may move on.
 fn follows_branch(found: &common::Found) -> bool {
     let open = found.pr.state == gitea_model::StateType::Open && !found.pr.merged;
-    open && (common::is_agit(&found.pr) || head_is_base(found))
-}
-
-/// Whether the pull request's head branch is in its base repository, by what the pull request
-/// says of both, not by the name typed (`-R`, a remote): a renamed or redirected repository is
-/// still itself. By id where both are known, else by full name; the typed name last.
-fn head_is_base(found: &common::Found) -> bool {
-    let (Some(head), Some(base)) = (found.pr.head.as_ref(), found.pr.base.as_ref()) else {
-        return common::head_in_repo(&found.slug, &found.pr);
-    };
-    let id = |b: &gitea_model::PrBranchInfo| {
-        let from_repo = b.repo.as_ref().map(|r| r.id.get()).filter(|id| *id != 0);
-        Some(b.repo_id).filter(|id| *id != 0).or(from_repo)
-    };
-    if let (Some(h), Some(b)) = (id(head), id(base)) {
-        return h == b;
-    }
-    match (head.repo.as_ref(), base.repo.as_ref()) {
-        (Some(h), Some(b)) if !b.full_name.is_empty() => {
-            h.full_name.eq_ignore_ascii_case(&b.full_name)
-        }
-        _ => common::head_in_repo(&found.slug, &found.pr),
-    }
+    open && (common::is_agit(&found.pr) || common::head_in_repo(&found.slug, &found.pr))
 }
 
 /// The head to compare a commit with, read afresh: the pull ref; with none, the pull request
@@ -770,38 +760,29 @@ async fn reported_head_now(api: &Api, found: &common::Found) -> Result<Option<St
 }
 
 /// The head to compare a commit with, as it is now: with the ref readable (`RefState::Read`),
-/// the ref read again; without, `head.sha` where it follows the ref, read again. Should the read
-/// fail (other than by a refusal, which `pull_ref` takes as no ref), the head as first read,
-/// `head`, said under `--debug`: a second look is no reason to abandon the review.
-async fn head_now(
-    rt: &Runtime,
-    (api, found): (&Api, &common::Found),
-    state: RefState,
-    head: Option<&str>,
-) -> Result<String> {
+/// the ref read again; without, `head.sha` where it follows the ref, read again. `None` when it
+/// cannot be read again (the read failed, or the ref is gone): whether it moved is then unknown,
+/// which is said, never taken for "nothing moved".
+async fn head_now((api, found): (&Api, &common::Found), state: RefState) -> Result<Option<String>> {
     let read = match state {
         RefState::Read => pull_ref(api, found).await.map(|r| match r {
             PullRef::At(sha) => Some(sha),
             PullRef::Missing | PullRef::Refused => None,
         }),
         RefState::Follows => reported_head_now(api, found).await,
-        RefState::Unchecked => return Ok(String::new()),
+        RefState::Unchecked => return Ok(None),
     };
-    let now = match read {
-        Ok(now) => now,
+    let why = match read {
+        Ok(Some(now)) => return Ok(Some(now)),
         Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
-        Err(e) => {
-            rt.trace(&format!("#{}'s head not read again ({e}); as first read", found.pr.number));
-            None
-        }
+        Err(e) => e.to_string(),
+        Ok(None) => "it is no longer there".to_owned(),
     };
-    let first =
-        || head.map(str::to_owned).or_else(|| found.pr.head.as_ref().map(|h| h.sha.clone()));
-    Ok(match state {
-        RefState::Follows => now.or_else(first),
-        _ => now.or_else(|| head.map(str::to_owned)),
-    }
-    .unwrap_or_default())
+    support::aside(&defang_line(&format!(
+        "#{}'s head could not be read again ({why}), so whether it moved is not known",
+        found.pr.number
+    )));
+    Ok(None)
 }
 
 /// [`moved_draft_question`] for inline comments on `pinned`, compared with `seen`; with nothing
@@ -3611,12 +3592,9 @@ mod tests {
         }
     }
 
-    /// Bug this prevents: the pull ref read again for every review, whether a comparison needed
-    /// it or not, and a failure of that second read (a server error) abandoned the review. It is
-    /// read only for a comparison, and an error other than a refusal falls back to the head read
-    /// at the start.
+    /// The head is read again only when something is compared with it.
     #[test]
-    fn the_head_is_read_again_only_when_needed_and_a_failure_falls_back() {
+    fn the_head_is_read_again_only_when_needed() {
         let me = || Canned::json(200, r#"{"login":"me"}"#);
         let fake = ref_moving_fake(|_| pull_ref("abc"), me(), "[]");
         testing::run_argv(
@@ -3629,14 +3607,20 @@ mod tests {
             testing::calls(&fake, "GET", "/api/v1/repos/o/r/git/refs/pull/42/head").len(),
             1
         );
+    }
 
+    /// Bug this prevents: a failure to read the head again (a server error) taken as "nothing
+    /// moved", the head as first read standing in, silently. Whether it moved is unknown: said,
+    /// and asked about (`--yes` off a terminal).
+    #[test]
+    fn a_head_that_cannot_be_read_again_is_asked_about() {
+        let me = || Canned::json(200, r#"{"login":"me"}"#);
         let mine = r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"abc","comments_count":1,"user":{"login":"me"}}]"#;
         let boom = |i: usize| match i {
             0 => pull_ref("abc"),
             _ => Canned::json(500, r#"{"message":"boom"}"#),
         };
-        let fake = ref_moving_fake(boom, me(), mine);
-        let argv = [
+        let mut argv = vec![
             "pr",
             "review",
             "42",
@@ -3647,8 +3631,60 @@ mod tests {
             "README.md:1=x",
             "--no-input",
         ];
+        let fake = ref_moving_fake(boom, me(), mine);
+        let mut result = None;
+        let said = testing::asides(|| {
+            result = Some(testing::run_argv(&argv, fake.clone(), testing::checkout))
+        });
+        let e = result.expect("ran").unwrap_err();
+        assert!(
+            e.to_string().contains("could not be read again") && e.to_string().contains("--yes"),
+            "{e}"
+        );
+        assert!(said.iter().any(|s| s.contains("could not be read again")), "{said:?}");
+        assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+        argv.push("--yes");
+        let fake = ref_moving_fake(boom, me(), mine);
         testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
         assert_eq!(sent(&fake)["commit_id"], "abc");
+    }
+
+    /// Bug this prevents: without a login, a review sending no commit asked about its comments as
+    /// if it were pinned to the head read at the start, a pin it does not have.
+    #[test]
+    fn with_no_login_no_question_is_asked_about_a_pin_not_sent() {
+        let theirs = r#"[{"id":7,"state":"PENDING","body":"theirs","commit_id":"abc","user":{"login":"someone"}}]"#;
+        let fake = ref_moving_fake(
+            |i| pull_ref(if i < 1 { "abc" } else { "n3w" }),
+            no_read_user(),
+            theirs,
+        );
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "-b",
+            "x",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert!(!e.to_string().contains("pinned to"), "{e}");
+    }
+
+    /// Bug this prevents: without a login and without a readable ref, an open pull request from
+    /// the repository itself asked whether Gitea would move a draft to its head even when the
+    /// draft was there already: `head.sha` (which follows the ref) tells.
+    #[test]
+    fn with_no_login_a_following_head_tells_whether_a_draft_would_move() {
+        let theirs = r#"[{"id":7,"state":"PENDING","body":"theirs","commit_id":"abc","user":{"login":"someone"}}]"#;
+        let fake = same_repo_with(("abc", "abc"), refused_ref(), no_read_user(), theirs);
+        let argv = ["pr", "review", "42", "-R", "o/r", "--pending", "-b", "x", "--no-input"];
+        testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap();
     }
 
     /// Bug this prevents: without a login, the head was read once more for the question about
