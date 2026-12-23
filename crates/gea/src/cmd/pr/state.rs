@@ -2606,7 +2606,8 @@ mod tests {
 
     /// Bug this prevents: `pr edit -m 1.0` answered with the pull request in a third milestone,
     /// put there by somebody else at the same moment, reported as needing write access. It is
-    /// said as what it is, naming where the pull request is now.
+    /// said as what it is, naming where the pull request is now. And with nothing else asked,
+    /// nothing was applied: the pull request is found, not updated.
     #[test]
     fn a_milestone_somebody_else_chose_is_named() {
         use std::sync::Arc;
@@ -2637,8 +2638,11 @@ mod tests {
             Canned::json(201, moved),
         ));
         let argv = ["pr", "edit", "7", "-m", "1.0", "-R", "o/r"];
-        let e = testing::run_argv(&argv, fake, testing::checkout).unwrap_err();
-        let ErrorKind::PartlyDone { failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, failed, .. } = e.kind() else { panic!("{:?}", e.kind()) };
+        assert_eq!(what, "pull request #7 was found");
+        assert!(!out.contains("Updated"), "{out}");
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0].0, "change the milestone");
         assert!(failed[0].1.reason.contains(r#"now in milestone "3.0""#), "{failed:?}");

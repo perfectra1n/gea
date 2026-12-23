@@ -557,10 +557,10 @@ impl Asked<'_> {
             got.dedup();
             want != got
         });
-        let moved = self.moved_by_another(milestone).is_some();
-        let milestone = self
-            .milestone
-            .is_some_and(|(sent, _)| milestone.map_or(0, |m| m.id.get()) != sent && !moved);
+        // In a third milestone (somebody else's change, [`Asked::moved_by_another`]) is not
+        // applied either: it is only not the server ignoring the flag, which `check` says.
+        let milestone =
+            self.milestone.is_some_and(|(sent, _)| milestone.map_or(0, |m| m.id.get()) != sent);
         // None of them, not some: of two exclusive labels of one scope Gitea keeps one.
         let labels = self.labels.is_some_and(|(sent, _)| {
             !sent.is_empty() && sent.iter().all(|id| labels.iter().all(|l| l.id.get() != *id))
@@ -603,11 +603,14 @@ impl Asked<'_> {
         milestone: Option<&Milestone>,
         labels: &[Label],
     ) -> Ignored {
-        if let Some(moved) = self.moved_by_another(milestone) {
-            steps.ignored("change the milestone".to_owned(), &moved);
+        let moved = self.moved_by_another(milestone);
+        if let Some(moved) = &moved {
+            steps.ignored("change the milestone".to_owned(), moved);
         }
         let ignored = self.ignored(assignees, milestone, labels);
-        let flags = self.flags(ignored);
+        // A milestone somebody else changed is said above, not as one the server ignored.
+        let flags =
+            self.flags(Ignored { milestone: ignored.milestone && moved.is_none(), ..ignored });
         if flags.is_empty() {
             return ignored;
         }
