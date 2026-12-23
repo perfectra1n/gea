@@ -829,8 +829,9 @@ fn same_file(origin: &str) -> String {
 /// Move `credential.<from>` to `credential.<to>` in one git configuration file, through `file`
 /// (`git config --file <it>` with the arguments given): renamed whole, or, where the file
 /// already has a section for `to` (written so, or with a slash at its end, which git matches as
-/// the same address), gea's own helper and `useHttpPath` alone moved into it, so the old
-/// section's empty reset never comes after the helpers set there.
+/// the same address), gea's own helper (unless there already) and `useHttpPath` alone moved into
+/// it, so the old section's empty reset never comes after the helpers set there. A write that
+/// fails partway takes back what it added, so the file is left as it was found.
 fn move_in_file(
     file: &dyn Fn(&[&str]) -> std::result::Result<String, String>,
     from: &str,
@@ -845,12 +846,32 @@ fn move_in_file(
         return file(&["--rename-section", &old, &format!("credential.{to}")]).map(drop);
     };
     let new = format!("credential.{there}");
+    let have = file(&["--get-all", &format!("{new}.helper")]).unwrap_or_default();
+    let mut added: Vec<String> = Vec::new();
+    let undo = |added: &[String]| {
+        for value in added {
+            let _ = file(&["--unset-all", &format!("{new}.helper"), &exactly(value)]);
+        }
+    };
     let helpers = file(&["--get-all", &format!("{old}.helper")]).unwrap_or_default();
     for value in helpers.lines().map(str::trim).filter(|v| gea_helper_path(v).is_some()) {
-        file(&["--add", &format!("{new}.helper"), value])?;
+        if have.lines().any(|h| h.trim() == value) || added.iter().any(|a| a == value) {
+            continue;
+        }
+        if let Err(e) = file(&["--add", &format!("{new}.helper"), value]) {
+            undo(&added);
+            return Err(e);
+        }
+        added.push(value.to_owned());
     }
-    if let Ok(sent) = file(&["--get", &format!("{old}.useHttpPath")]) {
-        file(&[&format!("{new}.useHttpPath"), sent.trim()])?;
+    // git reads the last of several `useHttpPath` values: that one is kept.
+    if let Ok(sent) = file(&["--get-all", &format!("{old}.useHttpPath")]) {
+        if let Some(last) = sent.lines().map(str::trim).rfind(|v| !v.is_empty())
+            && let Err(e) = file(&["--replace-all", &format!("{new}.useHttpPath"), last])
+        {
+            undo(&added);
+            return Err(e);
+        }
         let _ = file(&["--unset-all", &format!("{old}.useHttpPath")]);
     }
     let _ = file(&["--unset-all", &format!("{old}.helper"), ANY_GEA]);
@@ -1649,5 +1670,34 @@ mod tests {
                 && w.contains("gea auth setup-git --host")
         });
         assert!(told, "{said:?}");
+    }
+
+    /// Bug this prevents: a move into a section already there that failed partway leaving gea's
+    /// helper added to the new section and still in the old one. What was added is taken back.
+    #[test]
+    fn a_move_that_fails_partway_takes_back_what_it_added() {
+        let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let file = |args: &[&str]| -> std::result::Result<String, String> {
+            calls.borrow_mut().push(args.iter().map(|a| (*a).to_owned()).collect());
+            match args {
+                ["--get-regexp", ..] => Ok("credential.https://h.helper store\n".to_owned()),
+                ["--get-all", key] if key.ends_with(".helper") && key.contains("http://h") => {
+                    Ok(format!("\n{GEA_HELPER}\n"))
+                }
+                ["--get-all", key] if key.ends_with(".helper") => Ok("store\n".to_owned()),
+                ["--get-all", key] if key.ends_with(".useHttpPath") => Ok("true\n".to_owned()),
+                ["--replace-all", ..] => Err("error: could not lock config file".to_owned()),
+                _ => Ok(String::new()),
+            }
+        };
+        let e = move_in_file(&file, "http://h", "https://h").expect_err("refused partway");
+        assert!(e.contains("could not lock"), "{e}");
+        let calls = calls.into_inner();
+        let added = calls.iter().any(|c| c.first().is_some_and(|a| a == "--add"));
+        let taken_back = calls.iter().any(|c| {
+            c.first().is_some_and(|a| a == "--unset-all")
+                && c.get(1).is_some_and(|k| k == "credential.https://h.helper")
+        });
+        assert!(added && taken_back, "{calls:?}");
     }
 }

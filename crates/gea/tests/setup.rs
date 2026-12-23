@@ -2230,7 +2230,7 @@ fn a_moved_helper_does_not_turn_off_one_already_set_for_the_new_address() {
 
 /// Bug this prevents: a `credential.<new>/` section (the address with a trailing slash, which git
 /// matches as the same) not found, so the old section was renamed after it, its `helper = ""`
-/// turning off the helpers set there.
+/// turning off the helpers set there; and gea's helper added again where it was already.
 #[test]
 fn a_section_for_the_new_address_is_found_however_spelled_and_not_doubled() {
     let (port, _) = moved_to_tls("me");
@@ -2243,6 +2243,7 @@ fn a_section_for_the_new_address_is_found_however_spelled_and_not_doubled() {
         format!("credential.https://localhost:{port}.helper"),
     );
     git_file(&file, &["--add", &slashed, "store"]);
+    git_file(&file, &["--add", &slashed, gea]);
     git_file(&file, &["--add", &old, ""]);
     git_file(&file, &["--add", &old, gea]);
     let stderr = relogin_after_the_move(dir.path(), port, &[("GIT_CONFIG_GLOBAL", file.clone())]);
