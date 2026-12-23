@@ -727,9 +727,18 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
             continue;
         }
         let (old, new) = (format!("credential.{from}"), format!("credential.{to}"));
-        let renamed =
-            git.try_run(&["config", flag, "--rename-section", &old, &new]).is_ok_and(|out| out.ok);
-        if !renamed {
+        let renamed = git.try_run(&["config", flag, "--rename-section", &old, &new]);
+        if let Some(why) = match &renamed {
+            Ok(out) if out.ok => None,
+            Ok(out) => Some(gitea_core::http::redact::urls_in_text(out.stderr.trim()).into_owned()),
+            Err(e) => Some(e.to_string()),
+        } {
+            let files: Vec<&str> = here.iter().map(|(_, o)| o.as_str()).collect();
+            support::warn(&format!(
+                "warning: git could not move {what} ({}): {why}; run `{setup_git}`",
+                files.join(", ")
+            ));
+            moved.extend(here);
             continue;
         }
         moved.extend(here);
@@ -1482,5 +1491,24 @@ mod tests {
             .with_response(GitOutput::failure(129, "error: unknown option `show-origin'"));
         let (_, said) = moved_with(&git);
         assert!(said.iter().any(|w| w.contains("gea auth setup-git --host")), "{said:?}");
+    }
+
+    /// Bug this prevents: a `--rename-section` git refused in the global file left unsaid.
+    #[test]
+    fn a_refused_rename_is_said_with_the_file_and_gits_words() {
+        use gitea_core::context::git::{FakeGit, GitOutput};
+        let global = "file:/home/u/.gitconfig";
+        let git = FakeGit::repo()
+            .with_response(
+                GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
+            )
+            .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
+            .with_response(GitOutput::failure(255, "error: could not lock config file"))
+            .with_response(GitOutput::failure(1, ""));
+        let (_, said) = moved_with(&git);
+        let told = said
+            .iter()
+            .any(|w| w.contains("/home/u/.gitconfig") && w.contains("could not lock config file"));
+        assert!(told, "{said:?}");
     }
 }
