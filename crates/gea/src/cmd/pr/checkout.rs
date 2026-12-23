@@ -396,6 +396,9 @@ enum Placed {
     /// path (this one or another), checked out or held by a rebase or bisect, and moving it
     /// would move that work tree under it.
     Detached(std::path::PathBuf),
+    /// Detached the same, `branch` held by a rebase or bisect stopped in the worktree this ran
+    /// in.
+    HeldHere,
 }
 
 /// The note for the worktree [`into_worktree`] placed at `path` for #`index`.
@@ -407,6 +410,11 @@ fn placed_note(index: impl std::fmt::Display, path: &str, branch: &str, placed: 
              {branch} is in use in the worktree at {} (checked out, or held by a rebase or \
              bisect)",
             at.display()
+        ),
+        Placed::HeldHere => format!(
+            "worktree for #{index} at {path}, detached at the pull request's head, because \
+             {branch} is held by a rebase or bisect stopped in this worktree; finish or abort it \
+             here to move {branch} itself"
         ),
     }
 }
@@ -439,10 +447,11 @@ fn into_worktree(
         ))));
     }
     if let Some(at) = git.branch_in_use(branch)? {
+        let here = held_here(git, branch, &at);
         let pull_ref = format!("refs/pull/{}/head", pr.number.get());
         let head = fetch_head_commit(git, remote, &pull_ref, pr, again)?;
         git.worktree_add(Path::new(path), &head, true)?;
-        return Ok(Placed::Detached(at));
+        return Ok(if here { Placed::HeldHere } else { Placed::Detached(at) });
     }
     let before = git.ref_id(&format!("refs/heads/{branch}"))?;
     update_branch(git, remote, pr, branch, force, again)?;
@@ -644,6 +653,14 @@ fn refuse_checked_out_elsewhere(git: &dyn GitCtx, branch: &str, index: i64) -> R
          or into a new worktree with `--worktree PATH`",
         path.display()
     ))))
+}
+
+/// Whether `branch`, in use in the worktree at `at`, is held there by a rebase or bisect in the
+/// worktree `git` works in: `at` is this one, and `branch` is not what it has checked out.
+/// Only the note's wording hangs on it: when the branch checked out here cannot be read, it is
+/// not held here, and the command never fails over it.
+fn held_here(git: &dyn GitCtx, branch: &str, at: &Path) -> bool {
+    is_this_worktree(git, at) && git.current_branch().is_ok_and(|on| on.as_deref() != Some(branch))
 }
 
 /// Whether `path`, a worktree `git worktree list` named, is the one `git` works in.
@@ -1628,6 +1645,63 @@ mod tests {
         assert!(said.contains("`--worktree PATH`"), "{said}");
         assert!(!said.contains("--detach") && !said.contains("-b "), "{said}");
         crate::cmd::support::testing::assert_pasteable(&said);
+        // Bug this prevents: `--worktree` from here, made detached, saying the branch is in use
+        // "in the worktree at <here>", as if it were another one. Held here: finish it here.
+        let at = here.branch_in_use("feature").unwrap().expect("in use");
+        assert!(held_here(&here, "feature", &at), "the rebase is here");
+        assert!(!held_here(&git, "feature", &at), "elsewhere from main");
+        let said = placed_note(42, "../review", "feature", &Placed::HeldHere);
+        assert!(said.contains("stopped in this worktree; finish or abort it here"), "{said}");
+        assert!(!said.contains("in the worktree at"), "{said}");
+    }
+
+    /// [`FakeGit`] whose current branch cannot be read.
+    struct NoBranch(gitea_core::context::git::FakeGit);
+
+    impl GitCtx for NoBranch {
+        fn exec(
+            &self,
+            argv: &[std::ffi::OsString],
+            io: gitea_core::context::git::GitIo,
+        ) -> gitea_core::Result<gitea_core::context::git::GitOutput> {
+            self.0.exec(argv, io)
+        }
+        fn git_dir(&self) -> gitea_core::Result<Option<std::path::PathBuf>> {
+            self.0.git_dir()
+        }
+        fn remotes(&self) -> gitea_core::Result<Vec<gitea_core::context::git::Remote>> {
+            self.0.remotes()
+        }
+        fn config_get(&self, key: &str) -> gitea_core::Result<Option<String>> {
+            self.0.config_get(key)
+        }
+        fn config_get_regexp(&self, pattern: &str) -> gitea_core::Result<Vec<(String, String)>> {
+            self.0.config_get_regexp(pattern)
+        }
+        fn config_set_local(&self, key: &str, value: &str) -> gitea_core::Result<()> {
+            self.0.config_set_local(key, value)
+        }
+        fn config_unset_local(&self, key: &str) -> gitea_core::Result<()> {
+            self.0.config_unset_local(key)
+        }
+        fn current_branch(&self) -> gitea_core::Result<Option<String>> {
+            Err(gitea_core::Error::new(gitea_core::ErrorKind::GitFailed {
+                command: "git symbolic-ref HEAD".into(),
+                stderr: "fatal: unable to read HEAD".into(),
+                status: Some(128),
+            }))
+        }
+        fn remote_head(&self, remote: &str) -> gitea_core::Result<Option<String>> {
+            self.0.remote_head(remote)
+        }
+    }
+
+    /// Bug this prevents: `--worktree` failing over the wording of its note, when the branch of
+    /// the worktree it ran in could not be read. Not held here, then; the worktree is made.
+    #[test]
+    fn an_unreadable_current_branch_is_not_held_here() {
+        let git = NoBranch(gitea_core::context::git::FakeGit::repo());
+        assert!(!held_here(&git, "feature", Path::new("/fake/repo")));
     }
 
     /// On `feature`, which has commits its pull request's head `fresh` does not.
