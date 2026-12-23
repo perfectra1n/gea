@@ -372,6 +372,10 @@ impl<G: GitCtx> GitCtx for DryRunGit<G> {
         self.inner.git_version()
     }
 
+    fn named_common_dir(&self) -> Option<PathBuf> {
+        self.inner.named_common_dir()
+    }
+
     fn remotes(&self) -> Result<Vec<Remote>> {
         self.inner.remotes()
     }

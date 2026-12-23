@@ -194,6 +194,13 @@ pub trait GitCtx {
     /// `git remote set-head`.
     fn remote_head(&self, remote: &str) -> Result<Option<String>>;
 
+    /// The common git directory the environment names (`GIT_COMMON_DIR`) to the git this runs,
+    /// absolute, if it passes one on: what a git older than 2.31 honours but cannot report.
+    /// `None` unless an implementation runs git with an environment of its own.
+    fn named_common_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// The git release underneath, from `git version`; `None` when the answer does not parse.
     /// Asked only by what adapts to an older git (a dry run's `fetch` and `status`).
     fn git_version(&self) -> Option<GitVersion> {
@@ -587,11 +594,10 @@ pub trait GitCtx {
         if asked.ok && Path::new(answer).is_absolute() {
             return Ok(PathBuf::from(answer));
         }
-        // An older git: `GIT_COMMON_DIR` named, then the git directory's `commondir` file.
+        // An older git: the `GIT_COMMON_DIR` it is given, then the git directory's `commondir`.
         let dir = PathBuf::from(self.stdout_of(&["rev-parse", "--absolute-git-dir"])?);
-        if let Some(named) = std::env::var_os("GIT_COMMON_DIR").filter(|d| !d.is_empty()) {
-            let named = PathBuf::from(named);
-            return Ok(std::env::current_dir().map(|cwd| cwd.join(&named)).unwrap_or(named));
+        if let Some(named) = self.named_common_dir() {
+            return Ok(named);
         }
         Ok(match std::fs::read_to_string(dir.join("commondir")) {
             Ok(common) => lexical_join(&dir, common.trim_end_matches(['\n', '\r'])),

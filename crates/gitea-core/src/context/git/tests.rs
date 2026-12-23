@@ -609,3 +609,82 @@ fn the_common_git_dir_honours_the_environment() {
     let canonical = |p: &std::path::Path| p.canonicalize().unwrap();
     assert_eq!(canonical(&git.common_git_dir().unwrap()), canonical(&main.join(".git")));
 }
+
+/// A git older than 2.31, which cannot answer `rev-parse --path-format=absolute`: the rest is
+/// the real git `inner` runs.
+struct OldGit(super::GitCli);
+
+impl GitCtx for OldGit {
+    fn exec(&self, argv: &[std::ffi::OsString], io: GitIo) -> crate::Result<GitOutput> {
+        if argv.iter().any(|a| a == "--path-format=absolute") {
+            return Ok(GitOutput::success().with_stdout("--path-format=absolute\n.git\n"));
+        }
+        self.0.exec(argv, io)
+    }
+    fn git_dir(&self) -> crate::Result<Option<PathBuf>> {
+        self.0.git_dir()
+    }
+    fn remotes(&self) -> crate::Result<Vec<Remote>> {
+        self.0.remotes()
+    }
+    fn config_get(&self, key: &str) -> crate::Result<Option<String>> {
+        self.0.config_get(key)
+    }
+    fn config_get_regexp(&self, pattern: &str) -> crate::Result<Vec<(String, String)>> {
+        self.0.config_get_regexp(pattern)
+    }
+    fn config_set_local(&self, key: &str, value: &str) -> crate::Result<()> {
+        self.0.config_set_local(key, value)
+    }
+    fn config_unset_local(&self, key: &str) -> crate::Result<()> {
+        self.0.config_unset_local(key)
+    }
+    fn current_branch(&self) -> crate::Result<Option<String>> {
+        self.0.current_branch()
+    }
+    fn remote_head(&self, remote: &str) -> crate::Result<Option<String>> {
+        self.0.remote_head(remote)
+    }
+    fn named_common_dir(&self) -> Option<PathBuf> {
+        self.0.named_common_dir()
+    }
+}
+
+/// Bug this prevents: on a git older than 2.31, the common git directory taken from gea's own
+/// `GIT_COMMON_DIR`, whether or not the git asked was given it (one run in a directory of gea's
+/// choosing is not), and a relative one joined to gea's directory rather than git's. Only what
+/// git is given counts.
+#[test]
+fn an_older_git_honours_only_the_common_dir_it_is_given() {
+    let scratch = tempfile::tempdir().unwrap();
+    let main = scratch.path().join("m");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .arg(&main)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let own = scratch.path().join("own");
+    let work = scratch.path().join("work");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let canonical = |p: &std::path::Path| p.canonicalize().unwrap();
+    // Given to git (no directory of gea's choosing): honoured.
+    let given = super::GitCli::new()
+        .with_inherited_env("GIT_DIR", &own)
+        .with_inherited_env("GIT_COMMON_DIR", main.join(".git"))
+        .with_inherited_env("GIT_WORK_TREE", &work);
+    assert_eq!(canonical(&OldGit(given).common_git_dir().unwrap()), canonical(&main.join(".git")));
+    // Run in a directory, git is not given it: the directory's own repository.
+    let elsewhere = super::GitCli::in_dir(&main).with_inherited_env("GIT_COMMON_DIR", &own);
+    assert_eq!(super::GitCli::in_dir(&main).named_common_dir(), None);
+    assert_eq!(elsewhere.named_common_dir(), None);
+    assert_eq!(
+        canonical(&OldGit(elsewhere).common_git_dir().unwrap()),
+        canonical(&main.join(".git"))
+    );
+}

@@ -294,6 +294,26 @@ fn target(argv: &[OsString]) -> Option<&str> {
 impl GitCtx for GitCli {
     /// Asked of the `git` on `PATH` once per process, and remembered: it is the same program
     /// for every checkout, and a dry run may build many contexts.
+    /// Given to git only where it runs in gea's own directory ([`find_repository_from_dir`]
+    /// removes it elsewhere): one [`GitCli::with_inherited_env`] names, else gea's own, relative
+    /// to where git runs.
+    fn named_common_dir(&self) -> Option<PathBuf> {
+        if self.cwd.is_some() {
+            return None;
+        }
+        let named = self
+            .inherited
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "GIT_COMMON_DIR")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var_os("GIT_COMMON_DIR"))
+            .filter(|d| !d.is_empty())?;
+        let named = PathBuf::from(named);
+        let base = self.dir().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+        Some(base.map_or_else(|| named.clone(), |base| base.join(&named)))
+    }
+
     fn git_version(&self) -> Option<super::GitVersion> {
         static VERSION: std::sync::OnceLock<Option<super::GitVersion>> = std::sync::OnceLock::new();
         *VERSION.get_or_init(|| {
