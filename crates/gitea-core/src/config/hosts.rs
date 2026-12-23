@@ -212,6 +212,47 @@ impl HostKey {
     }
 }
 
+/// Has `merged`'s `active` name a host it saves: this run's choice of a host another gea removed
+/// meanwhile (`auth switch b` racing `auth logout --host b`) would leave a file naming a host it
+/// does not have. The host the other gea left active (`theirs`) is kept when it is saved, else
+/// the first host left, and it is said.
+fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) {
+    let names: Vec<String> = merged
+        .get("hosts")
+        .and_then(toml::Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(|h| h.get("name").and_then(toml::Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let saved = |active: &str| {
+        names.iter().any(|n| n == active || HostKey::saved(n).same_host(active, HostPart::Site))
+    };
+    let Some(active) = merged.get("active").and_then(toml::Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    if saved(&active) {
+        return;
+    }
+    let instead = theirs.filter(|t| saved(t)).map(str::to_owned).or_else(|| names.first().cloned());
+    let now = match &instead {
+        Some(name) => {
+            merged.insert("active".to_owned(), toml::Value::String(name.clone()));
+            format!("the active host stays {name}")
+        }
+        None => {
+            merged.remove("active");
+            "no host is active".to_owned()
+        }
+    };
+    // raw on purpose: the names hosts.toml saves, which the user gave
+    super::save_note(&format!(
+        "warning: {active} was not made the active host: another gea removed it meanwhile; {now}"
+    ));
+}
+
 /// Two entries of `hosts.toml` breaking a rule every change keeps alone, for
 /// [`Hosts::keeps_its_rules`].
 enum Clash {
@@ -973,8 +1014,11 @@ impl Hosts {
                 let (loaded, saved) = (as_saved(&self.base)?, as_saved(&theirs)?);
                 let mut base = self.base.clone();
                 self.forget_logged_in(&mut base, &theirs);
+                let theirs_active = theirs.get("active").and_then(toml::Value::as_str);
+                let theirs_active = theirs_active.map(str::to_owned);
                 let (mut merged, gone) = super::save::merged(&base, &ours, theirs);
                 self.bring_back_logged_in(&mut merged, &ours);
+                keep_active_saved(&mut merged, theirs_active.as_deref());
                 // A change to what another gea removed meanwhile stays out with it, and is said.
                 for what in gone.iter().filter(|g| !self.brought_back(g)) {
                     super::save_note(&format!(
@@ -3436,6 +3480,33 @@ kind = "pat"
         let e = h.save().unwrap_err().to_string();
         assert!(e.contains("a.example") && e.contains("b.example") && e.contains("forge"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    /// Bug this prevents: `auth switch b` racing `auth logout --host b` in another gea, the merge
+    /// keeping this run's `active = b` with `b` gone, so every later command failed on a file
+    /// naming a host it does not have. The host the other gea left active stays, and it is said.
+    #[test]
+    fn a_merge_never_leaves_active_naming_a_host_that_is_gone() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        h.add_host("https://b.example").unwrap();
+        let (a, b) = (HostKey::parse("a.example").unwrap(), HostKey::parse("b.example").unwrap());
+        h.set_active(&a).unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.remove_host(&b);
+        other.save().unwrap();
+        h.set_active(&b).unwrap();
+        h.save().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        assert_eq!(saved.active().unwrap(), Some(&a));
+        let said = SAID.lock().unwrap().join("\n");
+        assert!(said.contains("b.example") && said.contains("a.example"), "{said}");
     }
 
     /// Bug this prevents: a file that already broke a rule (one alias on two instances, two
