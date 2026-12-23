@@ -222,14 +222,16 @@ fn completer_program() -> String {
 /// The path goes in base64, decoded when the script runs, so nothing in it (a quote of any of
 /// the kinds PowerShell ends a string at, a `$`) can be read as code.
 pub fn powershell_script(program: &str) -> String {
-    if program == "gea" {
-        return POWERSHELL.to_owned();
-    }
-    let decoded = format!(
-        "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))",
-        base64(program.as_bytes())
-    );
-    POWERSHELL.replace("$program = 'gea'", &format!("$program = {decoded}"))
+    let named = if program == "gea" {
+        "'gea'".to_owned()
+    } else {
+        format!(
+            "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))",
+            base64(program.as_bytes())
+        )
+    };
+    // The one line that names it, by its own placeholder: the fallback to `gea` is left alone.
+    POWERSHELL.replace("$program = @PROGRAM@", &format!("$program = {named}"))
 }
 
 /// `bytes` in standard base64, with padding.
@@ -307,7 +309,7 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     # $LASTEXITCODE, which is put back as it was, or removed if there was none (read so that
     # strict mode does not throw on one that is not there).
     # The gea that wrote this script, or the one on PATH once that is gone.
-    $program = 'gea'
+    $program = @PROGRAM@
     if ($program -ne 'gea' -and -not (Test-Path -LiteralPath $program -PathType Leaf)) { $program = 'gea' }
     $hadCode = Test-Path Variable:global:LASTEXITCODE
     $code = if ($hadCode) { (Get-Variable -Scope Global -Name LASTEXITCODE).Value }
@@ -689,6 +691,9 @@ mod tests {
         assert!(ps.contains("-CommandName gea "), "{ps}");
         // Written by a `gea` found on PATH (the release archives' scripts), it names no path.
         assert!(powershell_script("gea").contains("$program = 'gea'"));
+        // Bug this prevents: the fallback, for when that path is gone, rewritten to the same
+        // path, so a moved gea completed nothing instead of using the one on PATH.
+        assert!(ps.contains("-PathType Leaf)) { $program = 'gea' }"), "{ps}");
     }
 
     /// Bug this prevents: a line the user changed inside a script, rather than added after its
