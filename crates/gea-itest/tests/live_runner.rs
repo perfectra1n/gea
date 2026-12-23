@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use gea_itest::runner::{echo_unseen, fail_after, unique_marker, workflow_yaml};
+use gea_itest::runner::{SETTLE_DEADLINE, echo_unseen, fail_after, unique_marker, workflow_yaml};
 use gea_itest::{TestRepo, commit_and_push, cover, git, instance_or_skip, runner_or_skip};
 
 /// Measured at ~3 s from push to `completed` on a warm runner; the rest is headroom for a loaded
@@ -70,7 +70,7 @@ fn a_run_with_a_passing_and_a_failing_job_reports_each_outcome_and_only_the_fail
     assert_eq!(runs[0]["event"], "push", "{runs:?}");
     // A run reads completed before its logs are all uploaded: waited for, out of band, before
     // anything is asserted on them.
-    repo.wait_for_logs(&id, &[&marker_ok, &marker_bad], RUN_DEADLINE)
+    repo.wait_for_logs(&id, &[&marker_ok, &marker_bad], SETTLE_DEADLINE)
         .unwrap_or_else(|e| panic!("{e}\nrunner logs:\n{}", _runner.logs()));
 
     let view = inst

@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gea_itest::runner::{echo_unseen, fail_after, unique_marker, workflow_yaml};
+use gea_itest::runner::{SETTLE_DEADLINE, echo_unseen, fail_after, unique_marker, workflow_yaml};
 use gea_itest::{
     Instance, TestRepo, commit_and_push, cover, git, instance_or_skip, runner_or_skip,
 };
@@ -86,7 +86,7 @@ impl Pushed {
     ) {
         let jobs: usize = runs.iter().map(|run| self.jobs(id_of(run)).len()).sum();
         let mut seen = String::new();
-        let statuses = gea_itest::eventually(RUN_DEADLINE, || {
+        let statuses = gea_itest::eventually(SETTLE_DEADLINE, || {
             let (code, body) = self.repo.api("GET", &format!("commits/{}/status", self.sha), None);
             let v: Value = serde_json::from_str(&body).unwrap_or_default();
             let all = v["statuses"].as_array().cloned().unwrap_or_default();
@@ -101,7 +101,7 @@ impl Pushed {
             runner.logs()
         );
         let mut missing: Vec<&str> = markers.to_vec();
-        let logged = gea_itest::eventually(RUN_DEADLINE, || {
+        let logged = gea_itest::eventually(SETTLE_DEADLINE, || {
             let logs: Vec<String> = runs
                 .iter()
                 .flat_map(|run| self.jobs(id_of(run)))
@@ -274,7 +274,7 @@ fn a_failed_push_run_is_reported_logged_and_rerun_through_gea_ci() {
 
     // The server really started the failed job again: a new attempt, or the job is no longer the
     // finished one we read before. Polled, because a fast runner can finish the rerun at once.
-    let deadline = Instant::now() + RUN_DEADLINE;
+    let deadline = Instant::now() + SETTLE_DEADLINE;
     loop {
         let run = p.run(id);
         let attempt_now = run["run_attempt"].as_i64();
@@ -816,7 +816,7 @@ fn raw_rerun_attempt_and_job_operations_work_on_an_executed_run() {
     // route only knows the current attempt's jobs, so `bad`'s id is read again in between.
     let attempt_of = |p: &Pushed| p.run(id)["run_attempt"].as_i64().unwrap_or(0);
     let wait_new_attempt = |p: &Pushed, last: i64, what: &str| {
-        let deadline = Instant::now() + RUN_DEADLINE;
+        let deadline = Instant::now() + SETTLE_DEADLINE;
         while attempt_of(p) <= last {
             assert!(
                 Instant::now() < deadline,
@@ -847,7 +847,7 @@ fn raw_rerun_attempt_and_job_operations_work_on_an_executed_run() {
 }
 
 /// Poll a run out of band until `done` accepts it, panicking with the last state and the
-/// runner's logs when it never does.
+/// runner's logs when it never does within [`SETTLE_DEADLINE`].
 fn wait_run(
     p: &Pushed,
     id: i64,
@@ -862,7 +862,7 @@ fn wait_run(
             return run;
         }
         assert!(
-            started.elapsed() < RUN_DEADLINE,
+            started.elapsed() < SETTLE_DEADLINE,
             "run {id} never {what}; last seen: {run}\nrunner logs:\n{}",
             runner.logs()
         );
@@ -881,13 +881,24 @@ fn first_run(p: &Pushed, runner: &gea_itest::runner::RunnerGuard<'_>) -> i64 {
             return id_of(run);
         }
         assert!(
-            started.elapsed() < RUN_DEADLINE,
+            started.elapsed() < SETTLE_DEADLINE,
             "no run appeared for {}\nrunner logs:\n{}",
             p.sha,
             runner.logs()
         );
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// The id of the first run on the pushed commit, once the runner is executing its job.
+///
+/// A run cancelled before then races with the runner taking it up: cancelled while it waited, its
+/// job could still be handed out, and then ran for as long as it sleeps. Cancelled while it runs,
+/// it is stopped.
+fn running_run(p: &Pushed, runner: &gea_itest::runner::RunnerGuard<'_>) -> i64 {
+    let id = first_run(p, runner);
+    wait_run(p, id, runner, "started", |r| r["status"] == "in_progress");
+    id
 }
 
 /// Bug this prevents: Gitea 28's whole-run controls reaching the wrong route or decoding the
@@ -937,7 +948,7 @@ fn whole_run_controls_cancel_force_cancel_approve_and_download_logs() {
         [("run-cancel", "cancel-workflow-run"), ("run-force", "force-cancel-workflow-run")]
     {
         let slow = Pushed::new(inst, prefix, "feature-slow", "[push]", &[("slow", "sleep 600")]);
-        let id = first_run(&slow, runner);
+        let id = running_run(&slow, runner);
         let run = id.to_string();
         inst.gea(["raw", "repo", command, &slow.repo.owner, &slow.repo.name, &run])
             .assert_ok(&format!("gea raw repo {command}"));
@@ -1011,7 +1022,7 @@ fn run_cancel_stops_a_sleeping_run_and_hard_cancel_does_too() {
     for (prefix, hard) in [("run-cancel-soft", false), ("run-cancel-hard", true)] {
         let slow = Pushed::new(inst, prefix, "main", "[push]", &[("slow", "sleep 600")]);
         let slug = slow.slug();
-        let id = first_run(&slow, runner);
+        let id = running_run(&slow, runner);
         let run = id.to_string();
         let mut argv = vec!["run", "cancel", run.as_str(), "-R", &slug, "--json", "id"];
         if hard {
@@ -1040,7 +1051,7 @@ fn run_watch_times_out_on_a_sleeping_run_and_expect_head_guards_the_commit() {
     cover!(porcelain: ["run watch", "run view"], hits: ["GetWorkflowRun"]);
     let slow = Pushed::new(inst, "run-watch-timeout", "main", "[push]", &[("slow", "sleep 600")]);
     let slug = slow.slug();
-    let id = first_run(&slow, runner);
+    let id = running_run(&slow, runner);
     let run = id.to_string();
 
     let started = Instant::now();
@@ -1103,7 +1114,7 @@ fn run_logs_follow_prints_a_running_jobs_output_as_it_arrives() {
     refused.assert_code(2, "--follow under --dry-run").assert_says("--follow");
 
     let slow = Pushed::new(inst, "run-follow-slow", "main", "[push]", &[("slow", "sleep 600")]);
-    let slow_id = first_run(&slow, runner);
+    let slow_id = running_run(&slow, runner);
     let run = slow_id.to_string();
     let waited = inst.gea(["run", "logs", &run, "--follow", "--timeout", "2s", "-R", &slow.slug()]);
     waited.assert_code(8, "run logs --follow --timeout");
