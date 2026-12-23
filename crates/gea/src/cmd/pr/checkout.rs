@@ -223,10 +223,17 @@ fn worktree_heads(git: &dyn GitCtx) -> Option<Vec<(PathBuf, String)>> {
     Some(heads)
 }
 
-/// Whether a worktree's HEAD, `head`, holds the commit `at`: on it or past it. When git cannot
-/// tell, it does: a record kept by mistake only keeps a commit the server has.
+/// Whether a worktree's HEAD, `head`, holds the commit `at`: on it or past it. Only
+/// `merge-base`'s exit 1 says no; when git cannot tell (a commit it lacks, exit 128), it does: a
+/// record kept by mistake only keeps a commit the server has.
 fn holds(git: &dyn GitCtx, head: &str, at: &str) -> bool {
-    head == at || git.is_ancestor(at, head).unwrap_or(true)
+    if head == at {
+        return true;
+    }
+    let mut args = vec!["merge-base", "--is-ancestor"];
+    args.extend(git.end_of_options());
+    args.extend([at, head]);
+    !matches!(git.try_run(&args), Ok(out) if out.code == Some(1))
 }
 
 /// Forget `stood_on`, the [`DETACHED`] records this work tree's HEAD was on before a checkout moved
@@ -1048,6 +1055,11 @@ mod tests {
         forget_detached(&git, 5);
         let records = sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]);
         assert_eq!(records, "", "main holds #5's commit by itself");
+        // Bug this prevents: git failing to tell (a commit it lacks, exit 128) read as "not an
+        // ancestor", and the record forgotten. Only exit 1 says no.
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        assert!(holds(&git, missing, &head), "git could not tell");
+        assert!(!holds(&git, &sh(&["rev-parse", "HEAD~1"]), &head), "not an ancestor");
     }
 
     /// Bug this prevents, with real git: `pr checkout -f` over a local branch with commits held
