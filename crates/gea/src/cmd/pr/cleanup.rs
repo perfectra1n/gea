@@ -890,7 +890,12 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
     match git.merge_ff_only(&tip) {
         Ok(true) => match support::refuse_conflicts_left(git, base) {
             Ok(()) => FastForward::Done,
-            Err(e) => FastForward::Conflicts(e.to_string()),
+            Err(e) => FastForward::Conflicts(match e.kind() {
+                gitea_core::ErrorKind::StateConflict { server_message, .. } => {
+                    server_message.clone()
+                }
+                _ => e.to_string(),
+            }),
         },
         Ok(false) => FastForward::Failed,
         Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),

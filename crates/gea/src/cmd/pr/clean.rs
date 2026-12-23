@@ -146,7 +146,7 @@ async fn tidy(
                     // once the rest is cleaned up.
                     FastForward::Conflicts(said) => {
                         support::warn(&conflicts_warning(base, &said));
-                        conflicts = Some(said);
+                        conflicts = Some(base.clone());
                         format!("switched to {base}, but its fast-forward left conflicts")
                     }
                 };
@@ -188,8 +188,16 @@ async fn tidy(
         };
         support::note(term, &defang_line(&said));
     }
+    // Done, but in conflict (exit 1); what and how to recover is in the warning already said.
     match left_in_conflict {
-        Some(said) => Err(usage(said)),
+        Some(base) => Err(Error::new(ErrorKind::StateConflict {
+            resource: Some(defang_line(&format!("branch {base}"))),
+            state: Some("in conflict".to_owned()),
+            server_message: defang_line(&format!(
+                "#{n} is cleaned up, but fast-forwarding {base} left the uncommitted changes in \
+                 conflict: see the warning above"
+            )),
+        })),
         None => Ok(()),
     }
 }
@@ -671,6 +679,26 @@ mod tests {
             "{lines}"
         );
         assert!(deleted(&git, "topic"));
+    }
+
+    /// Bug this prevents: a clean whose base fast-forward left autostash conflicts exiting 2,
+    /// as a usage error, though it did what it was asked, and repeating the warning's whole text.
+    /// It exits 1, done but in conflict, pointing at the warning.
+    #[tokio::test]
+    async fn a_clean_that_left_conflicts_exits_one() {
+        let git = merged_checkout()
+            .with_advertised("refs/heads/main", "basetip")
+            .with_rev("basetip^{commit}")
+            .with_branch("topic")
+            .with_rev("refs/heads/topic")
+            .with_ancestor("refs/heads/topic", HEAD)
+            .with_status("UU f.txt");
+        let e = clean(&git, &server(), &found("o/r", "closed"), Match::Name).await.unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(!shown.contains("git stash list"), "said once, in the warning: {shown}");
+        assert!(shown.contains("the warning above"), "{shown}");
+        assert!(deleted(&git, "topic"), "the clean itself was done");
     }
 
     /// Bug this prevents: switching to the base replacing an ignored file the base tracks, or

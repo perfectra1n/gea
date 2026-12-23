@@ -485,8 +485,12 @@ mod tests {
         std::fs::write(clone.join(name), "mine\n").unwrap();
         let git = GitCli::in_dir(&clone);
         let e = move_branch(&git, "upstream", "main", false).expect_err("conflicts left");
-        assert_ne!(e.exit_code(), 0);
-        let said = e.to_string();
+        // Done, but in conflict: a refusal of the state it left (1), not of the command line (2).
+        assert_eq!(e.exit_code(), 1);
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(said.contains(&format!("now conflicts in {name}")), "named as it is: {said}");
         assert!(said.contains("git stash list"), "{said}");
         // Bug this prevents: `git reset --hard` advised, which keeps the branch moved and puts
