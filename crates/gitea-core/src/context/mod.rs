@@ -99,6 +99,14 @@ fn by_preference(a: &Remote, b: &Remote) -> std::cmp::Ordering {
 /// failing here would break `gea api user` inside an unrelated clone — a GitHub checkout is not
 /// a reason for gea to stop working.
 ///
+/// A `gea-resolved` pin answers first: `base` by its remote's instance, `host/owner/name` by the
+/// host it names (a bare `owner/name` names no host, and the walk goes on). Then the first
+/// remote, in resolution's order, that names one saved instance does. A remote on a hostname
+/// several saved instances share, met before any that names one, is
+/// [`ErrorKind::RemoteOnSeveralHosts`]: it says only that it is one of them, and guessing which
+/// would act on another's repository. A remote written with `https://` for a host saved over
+/// plain http is refused, as [`Hosts::over_https_only`] refuses it.
+///
 /// This reads the tree in the same order as [`resolve_repo`] and honours the same
 /// `gea-resolved` override, so the two always name the same host.
 pub fn host_from_remotes(hosts: &Hosts, git: &dyn GitCtx) -> Result<Option<HostKey>> {

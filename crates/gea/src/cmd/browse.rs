@@ -382,9 +382,9 @@ fn needs_ref(args: &Args) -> bool {
 
 /// Where a path that starts at `.` or `..` starts: the working directory's place in the
 /// checkout (`docs/`), as `git rev-parse --show-prefix` says and as `gh browse` reads it. Empty
-/// — the repository root — for any other target, outside a checkout, and when the repository
-/// was named by `-R` or the environment rather than found from the checkout, where the working
-/// directory is no place in it.
+/// — the repository root — for any other target, and when this is no checkout of the
+/// repository (`here`, the run's one verdict from [`support::resolve::checkout_is_of`]), where
+/// the working directory is no place in it.
 fn working_dir(rt: &Runtime, here: bool, target: Option<&Target>) -> Result<String> {
     let dotted = matches!(target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
     if !dotted || !here {
