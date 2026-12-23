@@ -828,19 +828,23 @@ fn same_file(origin: &str) -> String {
 
 /// Move `credential.<from>` to `credential.<to>` in one git configuration file, through `file`
 /// (`git config --file <it>` with the arguments given): renamed whole, or, where the file
-/// already has a `credential.<to>` section, gea's own helper and `useHttpPath` alone moved into
-/// it, so the old section's empty reset never comes after the helpers set there.
+/// already has a section for `to` (written so, or with a slash at its end, which git matches as
+/// the same address), gea's own helper and `useHttpPath` alone moved into it, so the old
+/// section's empty reset never comes after the helpers set there.
 fn move_in_file(
     file: &dyn Fn(&[&str]) -> std::result::Result<String, String>,
     from: &str,
     to: &str,
 ) -> std::result::Result<(), String> {
-    let (old, new) = (format!("credential.{from}"), format!("credential.{to}"));
-    let already = file(&["--get-regexp", &format!("^{}\\.", exactly_key(&new))])
-        .is_ok_and(|out| !out.trim().is_empty());
-    if !already {
-        return file(&["--rename-section", &old, &new]).map(drop);
-    }
+    let old = format!("credential.{from}");
+    let has_section = |url: &str| {
+        let pattern = format!("^{}\\.", exactly_key(&format!("credential.{url}")));
+        file(&["--get-regexp", &pattern]).is_ok_and(|out| !out.trim().is_empty())
+    };
+    let Some(there) = [to.to_owned(), format!("{to}/")].into_iter().find(|t| has_section(t)) else {
+        return file(&["--rename-section", &old, &format!("credential.{to}")]).map(drop);
+    };
+    let new = format!("credential.{there}");
     let helpers = file(&["--get-all", &format!("{old}.helper")]).unwrap_or_default();
     for value in helpers.lines().map(str::trim).filter(|v| gea_helper_path(v).is_some()) {
         file(&["--add", &format!("{new}.helper"), value])?;
@@ -1600,7 +1604,9 @@ mod tests {
                 GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
             )
             .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
-            // No checkout's file, no `credential.<to>` section yet, and the rename refused.
+            // No checkout's file, no `credential.<to>` section yet (either spelling), and the
+            // rename refused.
+            .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(255, "error: could not lock config file"));
@@ -1622,7 +1628,9 @@ mod tests {
                 GitOutput::success().with_stdout(format!("global\t{global}\t{GEA_HELPER}\n")),
             )
             .with_response(GitOutput::success().with_stdout(format!("{global}\t{GEA_HELPER}\n")))
-            // No checkout's file, no `credential.<to>` section yet, the rename, a refused write.
+            // No checkout's file, no `credential.<to>` section yet (either spelling), the
+            // rename, a refused write.
+            .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::failure(1, ""))
             .with_response(GitOutput::success())
