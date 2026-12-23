@@ -212,6 +212,22 @@ impl HostKey {
     }
 }
 
+/// `url` with the credentials it may hold left out, for an address a remedy names: read around
+/// as [`without_userinfo`] reads it, and where it cannot be (a `/` in the password), everything
+/// up to the last `@` of the address dropped, never a `<redacted>` that names no host.
+fn without_credentials(url: &str) -> String {
+    match without_userinfo(url) {
+        Some(Ok(clean)) => clean,
+        Some(Err(())) => match url.split_once("://") {
+            Some((scheme, rest)) => {
+                format!("{scheme}://{}", rest.rsplit_once('@').map_or(rest, |(_, host)| host))
+            }
+            None => crate::http::redact::url(url).into_owned(),
+        },
+        None => url.to_owned(),
+    }
+}
+
 /// Has `merged`'s `active` name a host it saves: this run's choice of a host another gea removed
 /// meanwhile (`auth switch b` racing `auth logout --host b`) would leave a file naming a host it
 /// does not have. The host the other gea left active (`theirs`) is kept when it is saved, else
@@ -2166,14 +2182,10 @@ impl Hosts {
                     // say all of it (a path it leaves out).
                     crate::error::render::command(
                         "auth login",
-                        Some(&to_https(&match without_userinfo(&h.url) {
-                            Some(Ok(clean)) => clean,
-                            Some(Err(())) => crate::http::redact::url(&h.url).into_owned(),
-                            None => h.url.clone(),
-                        })),
+                        Some(&to_https(&without_credentials(&h.url))),
                         None
                     ),
-                    crate::http::redact::url(&h.url),
+                    without_credentials(&h.url),
                 )))
             }
             found => Ok(found),
@@ -3517,6 +3529,19 @@ kind = "pat"
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
         let said = SAID.lock().unwrap().clone();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// Bug this prevents: the plain-http refusal for a host saved with credentials gea cannot
+    /// read around (a `/` in the password) suggesting `auth login --host 'https://<redacted>@…'`,
+    /// a command that names no host when pasted. The suggestion leaves the credentials out.
+    #[test]
+    fn the_plain_http_remedy_names_no_redacted_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let h =
+            load_text(&dir, "[[hosts]]\nname = \"git.lan\"\nurl = \"http://me:s3/cr3t@git.lan\"\n");
+        let e = h.resolve("https://git.lan").map(|_| ()).expect_err("saved over http").to_string();
+        assert!(e.contains("gea auth login --host https://git.lan"), "{e}");
+        assert!(!e.contains("s3/cr3t"), "{e}");
     }
 
     /// Bug this prevents: `auth switch b` racing `auth logout --host b` in another gea, the merge
