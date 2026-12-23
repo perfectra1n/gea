@@ -1639,9 +1639,16 @@ impl Hosts {
                 // `NAME:` removes a header gea could not read as well as a stored one; any other
                 // value replaces only the header of its own name.
                 let named = value.split_once(':').map_or(value, |(n, _)| n).trim();
-                let held = self.release_held_header(key, named);
-                // `NAME:` with nothing after the first `:`; `x: a:` is a value.
-                let removal = value.split_once(':').is_some_and(|(_, rest)| rest.trim().is_empty());
+                // A value ending in `:` may remove a held header whose name holds one (`x:y:`
+                // removes `x:y`), as `remove_stored` reads it: everything before the last `:`.
+                let whole = value.trim_end().strip_suffix(':').map(str::trim);
+                let held_whole =
+                    whole.is_some_and(|w| w != named && self.release_held_header(key, w));
+                let held = held_whole || self.release_held_header(key, named);
+                // `NAME:` with nothing after the first `:`; `x: a:` is a value, unless it removed
+                // a held header of that whole name.
+                let removal = held_whole
+                    || value.split_once(':').is_some_and(|(_, rest)| rest.trim().is_empty());
                 if settings.headers.remove_stored(value).is_none() && !(held && removal) {
                     settings.headers.set(value.parse::<HeaderSpec>()?);
                 }
@@ -4231,6 +4238,24 @@ kind = "pat"
             ["not configurable authorization", "not configurable x ok", "again headers"]
         );
         builds(&h).unwrap();
+    }
+
+    /// Bug this prevents: the remedy for a header whose name holds a `:` (`config set headers
+    /// x:y:`, as the warning says) read as the header `x` set to `y:`, adding one and removing
+    /// nothing. A value ending in `:` removes everything before that last `:`.
+    #[test]
+    fn a_held_header_with_a_colon_in_its_name_is_removed_as_the_remedy_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = HostKey::parse("git.example.org").unwrap();
+        let text = V026.replace(
+            "credential_store = \"file\"\n",
+            "credential_store = \"file\"\n\n[hosts.headers]\n\"x:y\" = \"v\"\n",
+        );
+        let mut h = load_text(&dir, &text);
+        h.instance_set(&key, InstanceKey::Headers, "x:y:", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert!(!saved.contains("x:y") && !saved.contains("[hosts.headers]"), "{saved}");
     }
 
     #[test]
