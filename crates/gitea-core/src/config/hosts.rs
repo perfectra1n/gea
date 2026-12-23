@@ -947,11 +947,20 @@ impl Hosts {
         let theirs = match &now {
             _ if now == self.read_text => None,
             None => Some(toml::Table::new()),
-            // One that does not read as TOML any more is no one's to merge with.
-            // Read as a load reads it, as `base` and `ours` were.
-            Some(text) => {
-                Self::read(&self.path, Some(text.clone())).and_then(|h| h.table_now()).ok()
-            }
+            // Read as a load reads it, as `base` and `ours` were. One that does not read any
+            // more (another program's edit) is left as it is: written over, what it holds would
+            // be lost, so the save is refused, saying why it does not read.
+            Some(text) => Some(
+                Self::read(&self.path, Some(text.clone())).and_then(|h| h.table_now()).map_err(
+                    |e| {
+                        usage(format!(
+                            "not saved: hosts.toml changed since gea read it, and {}; fix it, \
+                             then run this again",
+                            crate::error::render::error_headline(&e)
+                        ))
+                    },
+                )?,
+            ),
         };
         let merged = theirs.is_some();
         let (text, notes) = match theirs {
@@ -3455,6 +3464,24 @@ kind = "pat"
             let saved = std::fs::read_to_string(&path).unwrap();
             assert!(saved.contains("c.example") && saved.contains("d.example"), "{saved}");
         }
+    }
+
+    /// Bug this prevents: a `hosts.toml` another program left unreadable meanwhile overwritten
+    /// by a save, losing whatever it held. The save is refused, naming why the file does not
+    /// read, and the file is left as it is.
+    #[test]
+    fn a_save_leaves_a_file_that_no_longer_reads_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        std::fs::write(&path, "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n")
+            .unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let broken = "[[hosts]\nname = \"a.example\"\n";
+        std::fs::write(&path, broken).unwrap();
+        h.add_host("https://b.example").unwrap();
+        let e = h.save().expect_err("the file does not read").to_string();
+        assert!(e.contains(&path.display().to_string()) && e.contains("not valid TOML"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
 
     /// Bug this prevents: a login's save refused for an alias another gea set meanwhile, leaving
