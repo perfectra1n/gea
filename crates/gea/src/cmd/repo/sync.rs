@@ -243,9 +243,11 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     if !force {
         return Err(usage(format!(
             "{branch} cannot be fast-forwarded to {target}: it has commits {target} does not.\n\
-             pass -f to reset {branch} to {target} and lose them, or rebase them yourself with \
-             `{}`",
-            support::git_hint(&["rebase", &target])
+             rebase them yourself with `{}`, or pass -f to reset {branch} to {target}: -f gives \
+             up only commits a remote already has, and those only this clone has must be pushed \
+             or kept on another branch (`{}`) first",
+            support::git_hint(&["rebase", &target]),
+            support::git_hint(&["branch", "NAME", branch])
         )));
     }
     // `-f` moves the branch off commits it has; never off ones that exist nowhere else.
@@ -375,6 +377,22 @@ mod tests {
         assert!(sh(&clone, &["update-ref", "refs/remotes/fork/topic", "topic"]));
         update_elsewhere(&git, "upstream", "topic", true).expect("nothing only here");
         assert_ne!(tip("topic"), topic);
+    }
+
+    /// Bug this prevents: the refusal of a diverged sync saying `-f` resets the branch "and
+    /// loses" its commits, though `-f` gives up only commits a remote already has and refuses
+    /// over the rest. It says so, and that commits only this clone has are pushed or kept on a
+    /// branch first.
+    #[test]
+    fn the_diverged_refusal_says_what_f_gives_up() {
+        use gitea_core::context::git::GitCli;
+        let (_scratch, clone) = ahead_of_upstream();
+        let said = move_branch(&GitCli::in_dir(&clone), "upstream", "main", false)
+            .expect_err("diverged")
+            .to_string();
+        assert!(said.contains("-f gives up only commits a remote already has"), "{said}");
+        assert!(said.contains("git branch NAME"), "{said}");
+        assert!(!said.contains("and lose them"), "{said}");
     }
 
     /// Bug this prevents: the refusal's own advice (`git branch NAME refs/heads/topic`) not
