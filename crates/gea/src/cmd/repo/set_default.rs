@@ -166,9 +166,23 @@ fn unset(rt: &Runtime) -> Result<()> {
 fn pin(git: &dyn gitea_core::context::GitCtx, remote: &str, value: &str) -> Result<()> {
     let mine = resolved_key(remote);
     git.config_set_local(&mine, value)?;
-    for (key, _) in git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))? {
+    let pins = format!(r"^remote\..*\.{RESOLVED_SUFFIX}$");
+    for (key, _) in git.config_get_regexp(&pins)? {
         if key != mine {
             git.config_unset_local(&key)?;
+        }
+    }
+    // A pin set outside the checkout (the global or system git config) is no `--local` unset's
+    // to clear, and still wins where its remote ranks higher: said, naming it.
+    for (key, _) in git.config_get_regexp(&pins)? {
+        if key != mine {
+            // A remote's name is the checkout's to choose: shown defanged.
+            let key = crate::output::table::defang_line(&key);
+            crate::cmd::support::warn(&format!(
+                "warning: {key} is set outside this checkout's own git config, where `repo \
+                 set-default` cannot clear it, and still applies to its remote; unset it there \
+                 (`git config --global --unset {key}`)"
+            ));
         }
     }
     Ok(())

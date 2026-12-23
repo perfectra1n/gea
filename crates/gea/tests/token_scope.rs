@@ -1455,6 +1455,7 @@ fn the_callers_repository_is_left_alone() {
         "local_pull_requests_take_the_checkouts_own_repository_however_named",
         "a_pin_marks_the_remote_that_names_the_repository_on_its_host",
         "a_pin_records_no_host_the_environment_named",
+        "a_pin_set_outside_the_checkout_is_said_to_still_apply",
         "a_pin_with_a_host_agrees_with_host_and_its_scheme",
         "a_pin_with_its_host_settles_a_tied_checkout_for_either_instance",
         "a_run_url_needs_no_checkout_that_resolves",
@@ -1874,6 +1875,44 @@ fn local_pull_requests_take_the_checkouts_own_repository_however_named() {
     let out = run("other/repo");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--local"));
+}
+
+/// Bug this prevents: `repo set-default` clearing the other remotes' pins with `--local` while
+/// one of them was set outside the checkout (in the global git config), which `--local` cannot
+/// clear and which still wins when its remote ranks higher: the new pin said nothing of it. It
+/// is said, naming the key.
+#[test]
+fn a_pin_set_outside_the_checkout_is_said_to_still_apply() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let ok = gea_testenv::git()
+        .args(["config", "--file"])
+        .arg(dir.path().join("gitconfig"))
+        .args(["remote.upstream.gea-resolved", "x/y"])
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let ok = gea_testenv::git()
+        .args(["remote", "add", "upstream", &format!("{base}/x/y.git")])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok);
+    let out = cmd(dir.path())
+        .current_dir(&clone)
+        .args(["--host", &name, "repo", "set-default", "o/r"])
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("remote.upstream.gea-resolved"), "{said}");
 }
 
 /// Bug this prevents: `GEA_USER` set in a CI job whose instance is known only from the
