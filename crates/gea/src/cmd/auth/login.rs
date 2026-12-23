@@ -506,14 +506,7 @@ fn move_to_https(
         let cleared = apply_settings(setup, &moved, args)?;
         return Ok((moved, cleared));
     }
-    if let Some(other) = setup.hosts.saved_at(https, key) {
-        let other = other.name.clone();
-        // raw on purpose: the names hosts.toml saves, which the user gave
-        return Err(support::usage(format!(
-            "the saved host {key} moves to {https}, where the saved host {other} already is: \
-             log in to {other} instead, or remove one of them with `gea auth logout --host`"
-        )));
-    }
+    setup.hosts.refuse_a_move_onto_another(key, https)?;
     if let Some(entry) = setup.hosts.get_mut(key) {
         entry.url = https.to_owned();
     }
