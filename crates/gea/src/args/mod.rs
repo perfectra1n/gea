@@ -137,6 +137,10 @@ mod tests {
             "//ada:s3cret@forge.test/o/r/pulls/1",
             "https://forge.test/o/r/pulls/1#issuecomment-2@x",
             "//ada:my p/ss@forge.test/o/r x://y",
+            // Wherever the `//` stands: after `x=`, mid-text, in punctuation.
+            "x=//ada:my p/ss@h/o",
+            "see //ada:my long s3cret@forge.test/o/r",
+            "o/r:(//ada:my p/ss@h/x)",
         ] {
             let said = [
                 ("pr", text.parse::<super::PrSelector>().err().map(|e| e.to_string())),
@@ -162,8 +166,10 @@ mod tests {
             ];
             for (parser, e) in said {
                 let e = e.unwrap_or_else(|| panic!("{parser} took {text:?}"));
-                assert!(e.contains("it holds an address with an '@'"), "{parser} {text}: {e}");
-                assert!(!e.contains("forge.test"), "{parser} {text}: {e}");
+                assert!(e.contains("holds an address with an '@'"), "{parser} {text}: {e}");
+                for secret in ["forge.test", "my p", "s3cret", "2024", "h/o", "h/x"] {
+                    assert!(!e.contains(secret), "{parser} {text}: {e}");
+                }
             }
         }
     }

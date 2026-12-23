@@ -135,16 +135,14 @@ pub fn written_as_address(raw: &str) -> bool {
     written_as_url(unwrapped(raw)) || holds_unreadable_url(raw)
 }
 
-/// Whether `raw` holds an address with an `@` after its `://` (or after a leading `//`),
-/// anywhere: one an argument parser refuses, and does not quote. Blunt on purpose: such an
-/// address may hide a password in more shapes than any reading tells apart (a space, a `/`, a
-/// `#` in it; a port-like start), so no reading decides, and no masking need be sure.
+/// Whether `raw` holds a `//` and, anywhere after the first, an `@`: an address that may hide a
+/// password, which every argument parser refuses and no refusal quotes. Blunt on purpose, and
+/// read off the whole value, with no scheme, start or query in it: such an address may hide a
+/// password in more shapes than any reading of where it starts tells apart (after `x=`, in
+/// punctuation, mid-text, with a space, a `/`, a `?` or a `#` in it), so no reading decides,
+/// and no masking need be sure.
 pub fn holds_unreadable_url(raw: &str) -> bool {
-    // Both readings, each on its own: a leading `//` with an `@` after it, whatever `://` comes
-    // later; and an `@` after any `://` (after the first is after any).
-    let leading = unwrapped(raw).strip_prefix("//").is_some_and(|rest| rest.contains('@'));
-    let schemed = raw.find("://").is_some_and(|i| raw[i + 3..].contains('@'));
-    leading || schemed
+    raw.find("//").is_some_and(|i| raw[i + 2..].contains('@'))
 }
 
 /// `raw` without the whitespace and punctuation wrapping it (a `:` before an `@` kept, an empty
@@ -780,6 +778,11 @@ mod tests {
             "//ada:my p/ss@forge.test/o/r x://y",
             // An `@` after a later `://`.
             "a://b c https://ada:pw@h/o",
+            // A `//` anywhere, then an `@` anywhere after it.
+            "x=//ada:my p/ss@h/o",
+            "see //ada:my long s3cret@forge.test/o/r",
+            "o/r:(//ada:my p/ss@h/x)",
+            "https://user:p?ss@forge.test/api/v1/user",
         ] {
             assert!(holds_unreadable_url(unsafe_), "{unsafe_}");
             assert!(written_as_address(unsafe_), "{unsafe_}");

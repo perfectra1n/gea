@@ -1860,8 +1860,6 @@ mod tests {
             "Mirror to https://ada:s3cret@forge.test/acme/x",
             "Mirror to https://ghp_s3cretTokenValue0123@github.com/acme/x",
             "Mirror to https://s3cret@github.com/acme/x",
-            // Only an exact match is that workflow.
-            "mirror to //forge.test/@acme.io",
         ] {
             let e = resolve_file(&api, &slug, blunt, None).await.unwrap_err();
             assert_eq!(e.exit_code(), 2, "{e}");
@@ -1913,9 +1911,9 @@ mod tests {
         assert!(!e.contains("acme"), "{e}");
     }
 
-    /// A workflow file with an `@` and a `//` in its path is a file, as any `.yml` is: not
-    /// found when no file is it, sent as typed where a file may be, and never compared with
-    /// every workflow's name, which would read every file.
+    /// A workflow file with an `@` in its path is a file, as any `.yml` is: not found when no
+    /// file is it, sent as typed where a file may be, and never compared with every workflow's
+    /// name, which would read every file. One with a `//` before its `@` is refused unquoted.
     #[tokio::test]
     async fn a_file_with_an_at_and_a_double_slash_is_a_file() {
         let get = || "GET".parse().unwrap();
@@ -1931,7 +1929,11 @@ mod tests {
                 )
                 .fallback(Canned::json(404, r#"{"message":"path does not exist"}"#)),
         );
-        let given = ".gitea/workflows//deploy@v2.yml";
+        // One holding an `@` after a `//` is refused as it is parsed, unquoted, as every
+        // argument holding such an address is.
+        let e = workflow_arg(".gitea/workflows//deploy@v2.yml").unwrap_err().to_string();
+        assert!(e.contains("holds an address with an '@'") && !e.contains("deploy"), "{e}");
+        let given = ".gitea/workflows/deploy@v2.yml";
         assert_eq!(workflow_arg(given).unwrap(), given);
         let e = resolve_file(&api_for(fake.clone()), &RepoSlug::new("o", "r"), given, None)
             .await

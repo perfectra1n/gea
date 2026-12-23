@@ -17,6 +17,11 @@ use gitea_core::error::usage;
 use gitea_core::http::redact;
 use gitea_core::{Error, ErrorKind};
 
+/// What a refusal says in place of a message that would quote an address with an `@` after a
+/// `//` ([`gitea_core::types::holds_unreadable_url`]).
+const UNQUOTABLE: &str = "that value holds an address with an '@', which may hide a password, and is not quoted; \
+     write it without one";
+
 /// Why a value parser refused a value: a usage error's message, naming what to write instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal(String);
@@ -27,7 +32,13 @@ impl Refusal {
     /// is made everywhere but in an argument parser that must quote a name as typed, which uses
     /// [`Refusal::echoing`].
     pub fn new(message: impl Into<String>) -> Self {
-        Self(gitea_core::types::masked_text(&message.into()))
+        let message = message.into();
+        // The chokepoint: a message holding an address with an `@` after a `//` may be quoting
+        // a password no masking can be sure of, so none of it is shown.
+        if gitea_core::types::holds_unreadable_url(&message) {
+            return Self(UNQUOTABLE.to_owned());
+        }
+        Self(gitea_core::types::masked_text(&message))
     }
 
     /// A refusal with this message passed through [`gitea_core::types::echoed`], which masks
@@ -93,10 +104,10 @@ impl Refusal {
                 ))
             });
         if let Some(ours) = Self::in_clap(e) {
-            let leaks =
-                context_str(e, ContextKind::InvalidValue).is_some_and(|v| leaks(&ours.0, v));
+            // Ours never quotes such a value ([`Refusal::new`]); where it said nothing of it
+            // but that, the refusal naming the argument says more.
             return Some(match unquotable {
-                Some(unquotable) if leaks => unquotable,
+                Some(unquotable) if ours.0 == UNQUOTABLE => unquotable,
                 _ => ours.clone(),
             });
         }
@@ -121,22 +132,6 @@ impl Refusal {
             _ => None,
         }
     }
-}
-
-/// Whether `message` shows any part of what may be a password in `value`: the text between its
-/// `://` (or a leading `//`) and its last `@`, each piece of it between spaces and `/`s. A
-/// refusal of ours that masked the value whole shows none, and is kept.
-fn leaks(message: &str, value: &str) -> bool {
-    let start = value.find("://").map(|i| i + 3).or_else(|| {
-        let t = value.trim_start();
-        t.starts_with("//").then(|| value.len() - t.len() + 2)
-    });
-    let Some(start) = start else { return false };
-    let Some(at) = value[start..].rfind('@') else { return false };
-    value[start..start + at]
-        .split(|c: char| c.is_whitespace() || c == '/')
-        .filter(|piece| piece.len() >= 2)
-        .any(|piece| message.contains(piece))
 }
 
 fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {
@@ -278,6 +273,21 @@ mod tests {
         assert!(!said.contains("s3cret"), "{said}");
         let kept = "alice:deps@v2/bump~ is not a branch";
         assert_eq!(Refusal::echoing(kept).to_string(), kept);
+    }
+
+    /// The chokepoint: a refusal whose message holds an address with an `@` after a `//`,
+    /// wherever it came from, shows none of it.
+    #[test]
+    fn no_refusal_quotes_an_address_with_an_at_after_a_double_slash() {
+        for message in [
+            "\"x=//ada:my p/ss@h/o\" is no good",
+            "see //ada:my long s3cret@forge.test/o/r, which is no good",
+        ] {
+            let said = Refusal::new(message).to_string();
+            assert_eq!(said, UNQUOTABLE, "{message}");
+        }
+        let plain = "pass https://host/owner/name.git, or its number";
+        assert_eq!(Refusal::new(plain).to_string(), plain);
     }
 
     fn refuse(_: &str) -> Result<String, Refusal> {
