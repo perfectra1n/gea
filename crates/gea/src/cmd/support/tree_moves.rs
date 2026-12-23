@@ -116,8 +116,12 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
     argv.push(target);
     let out = git.try_run(&argv)?;
     if out.ok {
-        refuse_conflicts_left(git, branch)?;
-        return Ok(Forwarded::Done);
+        // Moved: a conflict check git could not do is said as that, never as the move failing.
+        return match refuse_conflicts_left(git, branch) {
+            Ok(()) => Ok(Forwarded::Done),
+            Err(e) if matches!(e.kind(), gitea_core::ErrorKind::WorkTreeConflict { .. }) => Err(e),
+            Err(e) => Err(unchecked_conflicts(branch, &e)),
+        };
     }
     let failure = || {
         gitea_core::Error::new(gitea_core::error::ErrorKind::GitFailed {
@@ -138,6 +142,19 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
         return Ok(Forwarded::Uncommitted);
     }
     Err(failure())
+}
+
+/// The error for `branch`, moved, whose conflicts [`refuse_conflicts_left`] could not check
+/// (`why`): a work tree's state, unchecked (exit 1), with where to look.
+fn unchecked_conflicts(branch: &str, why: &gitea_core::Error) -> gitea_core::Error {
+    gitea_core::Error::new(gitea_core::ErrorKind::WorkTreeConflict {
+        resource: Some(defang_line(&format!("branch {branch}"))),
+        state: Some("unchecked for conflicts".to_owned()),
+        found: defang_line(&format!(
+            "{branch} was fast-forwarded, but git could not say whether the uncommitted changes \
+             it put back (merge.autoStash) are in conflict ({why}): look with `git status`"
+        )),
+    })
 }
 
 /// After a move git reported as done: the files left in conflict, if any. With
@@ -459,6 +476,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// Bug this prevents: a fast-forward done whose conflict check (`git status`) then failed
+    /// reported as git's failure, as if the branch had not moved. It moved, unchecked: said so,
+    /// with where to look, as a work tree's state (exit 1).
+    #[test]
+    fn a_fast_forward_that_could_not_be_checked_says_it_moved() {
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo().with_failing_status();
+        let e = fast_forward_to(&git, "main", "abc").expect_err("unchecked");
+        assert!(matches!(e.kind(), gitea_core::ErrorKind::WorkTreeConflict { .. }), "{e:?}");
+        assert_eq!(e.exit_code(), 1);
+        let shown = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(
+            shown.contains("main was fast-forwarded") && shown.contains("git status"),
+            "{shown}"
+        );
+    }
 
     /// Bug this prevents: a long nested branch escaped into one leaf past the 255-byte limit on
     /// a file name, so every name failed and the forced reset was refused. The leaf is capped,
