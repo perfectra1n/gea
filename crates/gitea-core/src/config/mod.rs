@@ -463,6 +463,23 @@ fn not_ours(link: &Path, target: &Path) -> Error {
     ))
 }
 
+/// Where a save of the configuration says what it could not save (a change to a host another gea
+/// removed meanwhile): set once by the binary, which prints it as a warning. Unset, nothing is
+/// said.
+static SAVE_NOTE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Has `say` told what a save could not save; the first call wins.
+pub fn on_save_note(say: fn(&str)) {
+    let _ = SAVE_NOTE.set(say);
+}
+
+/// Says `line` where [`on_save_note`] asked, if anywhere.
+pub(crate) fn save_note(line: &str) {
+    if let Some(say) = SAVE_NOTE.get() {
+        say(line);
+    }
+}
+
 /// `path`, or, when it is a symlink, the file it finally points at (a relative link read from
 /// the link's own directory), which need not exist yet. A chain longer than 40 links, as the
 /// kernel counts, is a loop.

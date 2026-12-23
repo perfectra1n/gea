@@ -208,6 +208,8 @@ fn check_output_syntax(globals: &GlobalOpts) -> Result<()> {
 /// Everything that has to hold before a command runs, in one place: the global flags' own
 /// combinations, the leaf's policy for them, and the session they set up.
 pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) -> Result<()> {
+    // What a save of the configuration could not save is said, as every warning is.
+    gitea_core::config::on_save_note(crate::cmd::support::warn);
     check_fields_before_a_dry_run(globals, leaf)?;
     globals.validate(crate::cmd::policy::Effect::of(leaf, leaf_matches, globals))?;
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;

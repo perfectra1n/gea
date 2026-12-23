@@ -921,8 +921,15 @@ impl Hosts {
             Some(theirs) => {
                 let mut base = self.base.clone();
                 self.forget_logged_in(&mut base, &theirs);
-                let (mut merged, _gone) = super::save::merged(&base, &ours, theirs);
+                let (mut merged, gone) = super::save::merged(&base, &ours, theirs);
                 self.bring_back_logged_in(&mut merged, &ours);
+                // A change to what another gea removed meanwhile stays out with it, and is said.
+                for what in gone.iter().filter(|g| !self.brought_back(g)) {
+                    super::save_note(&format!(
+                        "warning: the change to {what} was not saved: another gea logged it out \
+                         or removed it meanwhile"
+                    ));
+                }
                 toml::to_string_pretty(&merged).map_err(serialize)?
             }
         };
@@ -1041,6 +1048,14 @@ impl Hosts {
                 hosts.push(toml::Value::Table(host));
             }
         }
+    }
+
+    /// Whether `gone`, a host or `login on host` the merge left out, is one of this run's logins,
+    /// which [`Hosts::bring_back_logged_in`] puts back.
+    fn brought_back(&self, gone: &str) -> bool {
+        self.logged_in
+            .iter()
+            .any(|(key, user)| gone == key.as_str() || gone == format!("{user} on {key}"))
     }
 
     /// What a save writes: only what came from the file, or was added to it (a host adopted
@@ -3169,6 +3184,35 @@ kind = "pat"
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("new") && saved.contains("b.example"), "{saved}");
         assert!(!saved.contains("stale-session"), "{saved}");
+    }
+
+    /// Bug this prevents: a change to a host another gea removed meanwhile dropped without a
+    /// word, so the command said it was done. The save still leaves the host removed, and says
+    /// the change was not saved, through the note the binary prints.
+    #[test]
+    fn a_change_to_a_host_removed_meanwhile_is_said_not_saved() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let mut h = Hosts::empty_at(&path);
+        h.add_host("https://a.example").unwrap();
+        h.add_host("https://b.example").unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea removes b.
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.remove_host(&HostKey::parse("b.example").unwrap());
+        other.save().unwrap();
+        let b = HostKey::parse("b.example").unwrap();
+        h.instance_set(&b, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        h.save().unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("b.example"));
+        let said = SAID.lock().unwrap().clone();
+        assert!(
+            said.iter().any(|l| l.contains("b.example") && l.contains("not saved")),
+            "{said:?}"
+        );
     }
 
     /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
