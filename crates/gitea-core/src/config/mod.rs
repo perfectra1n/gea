@@ -463,6 +463,15 @@ fn not_ours(link: &Path, target: &Path) -> Error {
     ))
 }
 
+/// The user the environment selects: `GEA_USER`, else `GITEA_USER`, else `gt`'s `GITEA_CLI_USER`,
+/// whichever is set to something, with the name that answered. The one reading of it, for
+/// resolving a repository and for choosing a credential alike.
+pub fn env_user(env: &dyn Env) -> Option<EnvValue> {
+    ["GEA_USER", "GITEA_USER", "GITEA_CLI_USER"]
+        .into_iter()
+        .find_map(|name| env.lookup(name).filter(|v| !v.value.trim().is_empty()))
+}
+
 /// Where a save of the configuration says what it could not save (a change to a host another gea
 /// removed meanwhile): set once by the binary, which prints it as a warning. Unset, nothing is
 /// said.

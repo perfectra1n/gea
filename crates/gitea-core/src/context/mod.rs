@@ -345,8 +345,7 @@ pub fn resolve_repo(
     let login_pref: Option<LoginPref> = opts
         .login
         .map(|u| LoginPref::Named(u.to_owned()))
-        .or_else(|| env.get("GEA_USER").map(LoginPref::FromEnv))
-        .or_else(|| env.get("GITEA_USER").map(LoginPref::FromEnv));
+        .or_else(|| crate::config::env_user(env).map(|v| LoginPref::FromEnv(v.value)));
 
     // ---------------------------------------------------------------- 1. -R/--repo
     if let Some(r) = opts.repo {
@@ -954,6 +953,20 @@ mod tests {
         let opts = ResolveOptions { host: Some("x.example"), ..Default::default() };
         let e = resolve(&git, &hosts, &MapEnv::new(), opts).unwrap_err();
         assert!(!matches!(e.kind(), ErrorKind::RemoteOnSeveralHosts { .. }), "{e}");
+    }
+
+    /// Bug this prevents: resolution reading the environment's user its own way: an empty
+    /// `GEA_USER` taken for a name, and `gt`'s `GITEA_CLI_USER` not read, where the runtime reads
+    /// both as its credential is chosen. One reading serves both.
+    #[test]
+    fn the_environment_user_is_read_as_the_runtime_reads_it() {
+        let mut hosts = hosts_with(&["git.example.org"]);
+        let key = HostKey::parse("git.example.org").unwrap();
+        hosts.add_login(&key, "bob", None, vec![], None).unwrap();
+        let git = FakeGit::repo().with_remote("origin", "https://git.example.org/o/r.git");
+        let env = MapEnv::new().with("GEA_USER", "").with("GITEA_CLI_USER", "bob");
+        let ctx = resolve(&git, &hosts, &env, ResolveOptions::default()).unwrap();
+        assert_eq!(ctx.login.as_deref(), Some("bob"));
     }
 
     #[test]

@@ -183,14 +183,7 @@ impl FromStr for WorkDir {
 /// `GEA_USER` or `GITEA_USER` (or `gt`'s spelling) in `env`, when set to something: the user, and
 /// the variable that answered.
 fn env_user(env: &dyn gitea_core::config::Env) -> Option<(String, String)> {
-    ["GEA_USER", "GITEA_USER"].into_iter().find_map(|name| {
-        // The environment's own lookup names the variable that answered (`gt`'s spelling among
-        // them); one that knows no fallbacks is given gea's.
-        env.lookup(name)
-            .or_else(|| crate::env::lookup(name, |k| env.get(k)))
-            .filter(|v| !v.value.trim().is_empty())
-            .map(|v| (v.value, v.name))
-    })
+    gitea_core::config::env_user(env).map(|v| (v.value, v.name))
 }
 
 /// The login that selects a credential on one host ([`GlobalOpts::login_for`]).
