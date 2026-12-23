@@ -309,7 +309,9 @@ async fn resolve_branch(
         return from_pr(slug.clone(), &pr, selector);
     }
     let sha = match resolve::branch_tip(api, slug, branch).await {
-        Err(e) if fork.is_some() && e.answered_not_found() => {
+        // Any answer the server gives for a name git cannot have (a 404, a 400, a 500) means
+        // only that no such branch is there.
+        Err(e) if fork.is_some() && (e.answered_not_found() || e.ctx.status.is_some()) => {
             return Err(no_fork_pull_request(slug, branch, scan.capped));
         }
         tip => tip?,
@@ -818,7 +820,8 @@ mod tests {
             ),
             "GET",
             "/api/v1/repos/o/r/branches/alice%3AFeature",
-            not_found(),
+            // Whatever the server answers for a branch git cannot have, a 500 included.
+            Canned::json(500, r#"{"message":"invalid branch name"}"#),
         ));
         let api = testing::api(fake);
         let r = resolve_branch(&api, &slug(), "alice:feature", Some("alice:feature".into()))
