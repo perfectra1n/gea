@@ -225,7 +225,11 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
             let new = setup.hosts.keys().len() > saved;
             let (moved_key, more) = move_to_https(&mut setup, &key, &https, new, args)?;
             // name on purpose: both are addresses the user or the instance's own redirect gave
-            support::warn(&format!("note: {url} moves to {https}; logging in there"));
+            support::warn(&format!(
+                "note: {} moves to {}; logging in there",
+                gitea_core::http::redact::url(&url),
+                gitea_core::http::redact::url(&https)
+            ));
             key = moved_key;
             for k in more {
                 if !cleared.contains(&k) {
@@ -506,8 +510,9 @@ fn move_to_https(
             let other = other.name.clone();
             // raw on purpose: the names hosts.toml saves, which the user gave
             return Err(support::usage(format!(
-                "{key} moves to {https}, where the saved host {other} is: log in to {other} \
-                 instead (`gea auth login --host {other}`)"
+                "{key} moves to {}, where the saved host {other} is: log in to {other} \
+                 instead (`gea auth login --host {other}`)",
+                gitea_core::http::redact::url(https)
             )));
         }
         setup.hosts.remove_host(key);

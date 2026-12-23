@@ -907,9 +907,11 @@ impl Hosts {
         match self.saved_at(https, key) {
             // raw on purpose: the names hosts.toml saves, which the user gave
             Some(other) => Err(usage(format!(
-                "the saved host {key} moves to {https}, where the saved host {} already is: log \
+                "the saved host {key} moves to {}, where the saved host {} already is: log \
                  in to {} instead, or remove one of them with `gea auth logout --host`",
-                other.name, other.name
+                crate::http::redact::url(https),
+                other.name,
+                other.name
             ))),
             None => Ok(()),
         }
@@ -2824,6 +2826,20 @@ kind = "pat"
         let mut h = Hosts::load_at(&path).unwrap();
         h.add_host("https://box").expect("box is saved over https already");
         h.add_host("https://git.lan").expect("git.lan is saved over https already");
+        // Bug this prevents: the refusal printing the password a saved address carries.
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"http://me:s3cr3tPw@git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://git.lan\"\n",
+        )
+        .unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let git_lan = HostKey::parse("git.lan").unwrap();
+        let e = h
+            .refuse_a_move_onto_another(&git_lan, "https://me:s3cr3tPw@git.lan")
+            .expect_err("box is there");
+        assert!(!e.to_string().contains("s3cr3tPw"), "{e}");
+        let _ = h.move_to_https("https://git.lan");
     }
 
     fn tls_fixtures() -> &'static Path {
