@@ -2194,6 +2194,15 @@ fn a_helper_in_gits_xdg_file_is_moved_in_that_file() {
     let new = format!("credential.https://localhost:{port}.helper");
     assert!(git_file(&file, &["--get-all", &new]).contains("auth git-credential"), "{stderr}");
     assert_eq!(git_file(&file, &["--get-all", &old]), "", "{stderr}");
+
+    // Bug this prevents: `XDG_CONFIG_HOME` with a trailing slash, for which git names the file
+    // `…/xdg//git/config`, taken for another file than the one gea knows, and left behind.
+    git_file(&file, &["--remove-section", &format!("credential.https://localhost:{port}")]);
+    git_file(&file, &["--add", &old, "!/usr/local/bin/gea auth git-credential"]);
+    let slashed = std::path::PathBuf::from(format!("{}/", xdg.display()));
+    let stderr = relogin_after_the_move(dir.path(), port, &[("XDG_CONFIG_HOME", slashed)]);
+    assert!(git_file(&file, &["--get-all", &new]).contains("auth git-credential"), "{stderr}");
+    assert_eq!(git_file(&file, &["--get-all", &old]), "", "{stderr}");
 }
 
 /// Bug this prevents: a moved host's `credential.<old>` section renamed after a

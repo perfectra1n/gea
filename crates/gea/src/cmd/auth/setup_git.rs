@@ -697,7 +697,9 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
     let setup_git = format!("gea auth setup-git --host {key}");
     // Every gea helper for `from`, in every file git reads (includes too), with where it is:
     // its scope too where git can say (`--show-scope` is git 2.26's), its file in any case.
-    let Some(found) = helpers_with_origin(git, &helper) else {
+    let Some(found) = helpers_with_origin(git, &helper).map(|found| {
+        found.into_iter().map(|(scope, origin)| (scope, same_file(&origin))).collect::<Vec<_>>()
+    }) else {
         support::warn(&format!(
             "warning: git could not say where its credential helper for {shown_from} is set, so \
              gea's was not moved to {shown_to}; run `{setup_git}`"
@@ -705,13 +707,16 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
         return;
     };
     // The files of the scopes `setup-git` writes, as `--global`/`--local` read them (no include).
-    let mut own: Vec<(String, String)> =
-        global_files().into_iter().map(|f| ("global".to_owned(), format!("file:{f}"))).collect();
+    let mut own: Vec<(String, String)> = global_files()
+        .into_iter()
+        .map(|f| ("global".to_owned(), same_file(&format!("file:{f}"))))
+        .collect();
     for (scope, flag) in [("global", "--global"), ("local", "--local")] {
         if let Ok(out) = git.try_run(&["config", flag, "--show-origin", "--get-all", &helper]) {
             for origin in out.stdout.lines().filter_map(|l| l.split('\t').next()) {
-                if !own.iter().any(|(_, o)| o == origin) {
-                    own.push((scope.to_owned(), origin.to_owned()));
+                let origin = same_file(origin);
+                if !own.iter().any(|(_, o)| *o == origin) {
+                    own.push((scope.to_owned(), origin));
                 }
             }
         }
@@ -789,7 +794,10 @@ fn global_files() -> Vec<String> {
     if let Some(file) = env.get("GIT_CONFIG_GLOBAL").filter(|f| !f.is_empty()) {
         return vec![file];
     }
-    let home = env.get("HOME").filter(|h| !h.is_empty());
+    // Windows has no HOME of its own, unless set; git takes USERPROFILE then.
+    let home = env.get("HOME").filter(|h| !h.is_empty()).or_else(|| {
+        cfg!(windows).then(|| env.get("USERPROFILE")).flatten().filter(|h| !h.is_empty())
+    });
     let xdg = env
         .get("XDG_CONFIG_HOME")
         .filter(|x| !x.is_empty())
@@ -802,6 +810,20 @@ fn global_files() -> Vec<String> {
         files.push(format!("{}/git/config", xdg.trim_end_matches('/')));
     }
     files
+}
+
+/// `origin` (`file:<path>`, as `--show-origin` names a file) with each run of `/` in its path one,
+/// as the file system reads it: git names git's XDG file `…//git/config` when
+/// `XDG_CONFIG_HOME` ends with a slash. Anything not a file is as it is.
+fn same_file(origin: &str) -> String {
+    let Some(path) = origin.strip_prefix("file:") else { return origin.to_owned() };
+    let mut out = String::from("file:");
+    for c in path.chars() {
+        if !(c == '/' && out.ends_with('/')) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Move `credential.<from>` to `credential.<to>` in one git configuration file, through `file`
