@@ -481,25 +481,25 @@ async fn send(
         // head as read before the question, and a push since would have the review land on code
         // the answer never saw.
         if !asks.is_empty() && !fresh.is_empty() {
+            let during = match interact::answered_without_asking(args.yes) {
+                true => "while this review was being sent",
+                false => "while the question was open",
+            };
+            let n = found.pr.number;
+            // Unreadable, `head_now` has said why aside: only what it leaves unknown is said.
             let moved = match head_now((api, found), ref_state).await? {
                 Some(again) if again == fresh => None,
-                Some(again) => {
-                    Some(format!("moved to {}", again.chars().take(7).collect::<String>()))
-                }
-                None => Some("could not be read again".to_owned()),
+                Some(again) => Some(format!(
+                    "#{n}'s head moved to {} {during}",
+                    again.chars().take(7).collect::<String>()
+                )),
+                None => Some(format!("whether #{n}'s head moved {during} is not known")),
             };
             if let Some(moved) = moved {
-                let during = match interact::answered_without_asking(args.yes) {
-                    true => "while this review was being sent",
-                    false => "while the question was open",
-                };
                 return Err(Error::new(ErrorKind::StateConflict {
-                    resource: Some(format!("pull request #{}", found.pr.number)),
+                    resource: Some(format!("pull request #{n}")),
                     state: Some("moved".to_owned()),
-                    server_message: format!(
-                        "#{}'s head {moved} {during}; nothing was sent, so run it again",
-                        found.pr.number
-                    ),
+                    server_message: format!("{moved}; nothing was sent, so run it again"),
                 }));
             }
         }
@@ -3652,18 +3652,18 @@ mod tests {
             }
         };
         let boom = || Canned::json(500, r#"{"message":"boom"}"#);
-        for (third, said) in
-            [(later(|| pull_ref("n4w")), "moved to n4w"), (later(boom), "could not be read again")]
-        {
+        for (third, said) in [
+            (later(|| pull_ref("n4w")), "#42's head moved to n4w while this review was being sent"),
+            // Why it could not be read is said aside; the refusal says only what is unknown.
+            (later(boom), "whether #42's head moved while this review was being sent is not known"),
+        ] {
             let fake = ref_moving_fake(third, me(), "[]");
             let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
             // A race, not a misuse: the state it found. Under --yes no question was shown.
             let ErrorKind::StateConflict { server_message, .. } = e.kind() else { panic!("{e:?}") };
             assert!(server_message.contains(said), "{server_message}");
-            assert!(
-                server_message.contains("while this review was being sent; nothing was sent"),
-                "{server_message}"
-            );
+            assert!(!server_message.contains("could not be read again"), "{server_message}");
+            assert!(server_message.contains("; nothing was sent"), "{server_message}");
             assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
         }
         // Where it was when asked about: sent.
