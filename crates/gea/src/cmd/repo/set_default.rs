@@ -160,17 +160,18 @@ fn unset(rt: &Runtime) -> Result<()> {
     Ok(())
 }
 
-/// Pins `value` on `remote`, having cleared every other remote's pin, as `--unset` clears them:
-/// an older pin on a higher-ranked remote would otherwise win over this one.
-fn pin(rt: &Runtime, remote: &str, value: &str) -> Result<()> {
-    let git = rt.git();
+/// Pins `value` on `remote`, then clears every other remote's pin, as `--unset` clears them:
+/// an older pin on a higher-ranked remote would otherwise win over this one. Set first, so a
+/// pin git refuses to write leaves the checkout's old one in place, not none at all.
+fn pin(git: &dyn gitea_core::context::GitCtx, remote: &str, value: &str) -> Result<()> {
     let mine = resolved_key(remote);
+    git.config_set_local(&mine, value)?;
     for (key, _) in git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))? {
         if key != mine {
             git.config_unset_local(&key)?;
         }
     }
-    git.config_set_local(&mine, value)
+    Ok(())
 }
 
 /// Every remote, with the repository its URL names, best-scoring first.
@@ -213,7 +214,7 @@ fn record_on(
     };
     // On that remote itself: another naming the same repository may be the one on several.
     if let Some(c) = candidates.iter().find(|c| plainly_here(c)) {
-        pin(rt, &c.remote, RESOLVED_BASE)?;
+        pin(rt.git(), &c.remote, RESOLVED_BASE)?;
         support::note(
             rt.term(),
             &format!("{host}/{slug} recorded: remote {} is the base repository", c.remote),
@@ -225,7 +226,7 @@ fn record_on(
             "this checkout has no Git remotes. Add one or pass -R {host}/{slug} with each command."
         )));
     };
-    pin(rt, &remote.remote, &format!("{host}/{slug}"))?;
+    pin(rt.git(), &remote.remote, &format!("{host}/{slug}"))?;
     support::note(rt.term(), &format!("{host}/{slug} saved for remote {}", remote.remote));
     Ok(())
 }
@@ -251,7 +252,7 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
             }
             return record_on(rt, candidates, rt.host(), slug);
         }
-        pin(rt, &c.remote, RESOLVED_BASE)?;
+        pin(rt.git(), &c.remote, RESOLVED_BASE)?;
         support::note(
             rt.term(),
             &format!("{slug} recorded: remote {} is the base repository", c.remote),
@@ -264,7 +265,7 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
             "this checkout has no Git remotes. Add one or pass -R {slug} with each command."
         )));
     };
-    pin(rt, &fallback.remote, &slug.to_string())?;
+    pin(rt.git(), &fallback.remote, &slug.to_string())?;
     support::note(
         rt.term(),
         &format!(
@@ -306,7 +307,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.
-        pin(rt, &candidates[0].remote, RESOLVED_NONE)?;
+        pin(rt.git(), &candidates[0].remote, RESOLVED_NONE)?;
         support::note(
             rt.term(),
             &format!(
@@ -330,6 +331,22 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a pin git refused to write (a locked config) leaving the checkout
+    /// with no pin at all, the one it had cleared first. The new pin is set first; only then
+    /// are the others cleared.
+    #[test]
+    fn a_pin_git_refuses_leaves_the_old_one() {
+        use gitea_core::context::git::FakeGit;
+        let git = FakeGit::repo()
+            .with_config("remote.upstream.gea-resolved", "base")
+            .with_refused_config("origin.gea-resolved");
+        assert!(pin(&git, "origin", "o/r").is_err());
+        assert_eq!(
+            git.config_snapshot().get("remote.upstream.gea-resolved").map(String::as_str),
+            Some("base")
+        );
+    }
 
     /// **Security.** Bug this prevents: a picker label built from a remote's name and URL as
     /// git config holds them, so an escape or a zero-width space in either reached the picker,
