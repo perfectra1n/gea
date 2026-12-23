@@ -314,12 +314,18 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
     $hadCode = Test-Path Variable:global:LASTEXITCODE
     $code = if ($hadCode) { (Get-Variable -Scope Global -Name LASTEXITCODE).Value }
     $before = $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS
-    $encoding = [Console]::OutputEncoding
+    # gea writes UTF-8, and PowerShell reads a native command's output in this encoding: set
+    # while gea runs, when it is not UTF-8 already. Where there is no console (PowerShell ISE)
+    # reading or setting it can throw, which must not stop the completion or the restore.
+    $encoding = $null
+    try { $encoding = [Console]::OutputEncoding } catch { }
+    $recode = $null -ne $encoding -and $encoding.WebName -ne 'utf-8'
     try {
         $env:GEA_COMPLETE = 'powershell'
         $env:_GEA_COMP_WORDS = $words -join [char]31
-        # gea writes UTF-8, and PowerShell reads a native command's output in this encoding.
-        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        if ($recode) {
+            try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { $recode = $false }
+        }
         # The marker quoted: a bare -- is PowerShell's own when gea is a script (a .ps1 shim).
         $results = @(& $program '--' gea 2>$null)
         foreach ($line in $results) {
@@ -330,12 +336,15 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
         }
     } catch {
     } finally {
-        [Console]::OutputEncoding = $encoding
+        # The variables first: nothing after them can keep them from being put back.
         $env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before
         if ($hadCode) {
             Set-Variable -Scope Global -Name LASTEXITCODE -Value $code
         } else {
             Remove-Variable -Scope Global -Name LASTEXITCODE -ErrorAction Ignore
+        }
+        if ($recode) {
+            try { [Console]::OutputEncoding = $encoding } catch { }
         }
     }
 }
@@ -749,6 +758,26 @@ mod tests {
     /// script. gea's own script takes the words from the parsed command's elements as text,
     /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
     /// evaluates the line.
+    /// Bug this prevents: setting `[Console]::OutputEncoding` throwing where there is no console
+    /// (PowerShell ISE), in the `finally`, before the variables were put back, so
+    /// `GEA_COMPLETE` stayed set and every later `gea` in the session answered as the completion
+    /// engine. The variables and `$LASTEXITCODE` are put back first, and each change of the
+    /// encoding is tried on its own, only when it is not UTF-8 already.
+    #[test]
+    fn the_powershell_script_restores_its_variables_before_the_encoding() {
+        let ps = script(Shell::PowerShell, true);
+        let finally = &ps[ps.find("} finally {").expect("a finally")..];
+        let restore = finally.find("$env:GEA_COMPLETE, $env:_GEA_COMP_WORDS = $before").unwrap();
+        let code = finally.find("LASTEXITCODE").unwrap();
+        let encoding = finally.find("[Console]::OutputEncoding =").unwrap();
+        assert!(restore < encoding && code < encoding, "{finally}");
+        // Every change of the encoding, setting it and putting it back, in a try of its own.
+        let changes = ps.matches("[Console]::OutputEncoding =").count();
+        let guarded = ps.matches("try { [Console]::OutputEncoding =").count();
+        assert!(changes >= 2 && changes == guarded, "{ps}");
+        assert!(ps.contains("WebName -ne 'utf-8'"), "only when it is not UTF-8: {ps}");
+    }
+
     #[test]
     fn no_completion_script_evaluates_the_line() {
         let ps = script(Shell::PowerShell, true);
