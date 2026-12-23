@@ -121,23 +121,86 @@ impl Status {
     }
 }
 
-/// A remedy a reader can run: a command line, quoted for a shell when it was built, or advice
-/// written as a shell comment (`# …`). Never bare prose, so a script can hand `fix` to a shell
-/// and a person can paste it, and what is pasted either does what it says or nothing.
+/// A remedy a reader can run: command lines, each quoted for a shell when it was built, and
+/// advice, said as a shell comment (`# …`). Never bare prose, so a script can hand `fix` to a
+/// shell and a person can paste it, and what is pasted either does what it says or nothing.
+///
+/// The parts are kept apart, by kind, so the line is always built the same way: the commands
+/// first, run in turn (`a; b`), and all the advice after them in one comment, which can then
+/// comment out nothing but itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fix(String);
+pub struct Fix {
+    steps: Vec<Step>,
+    /// The line, as [`Fix::line`] builds it from `steps`.
+    text: String,
+}
+
+/// One part of a [`Fix`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// A command line, run as it is.
+    Command(String),
+    /// What to do, said rather than run: one line, without its `#`.
+    Advice(String),
+}
 
 impl Fix {
+    fn of(steps: Vec<Step>) -> Self {
+        let text = Self::line(&steps);
+        Self { steps, text }
+    }
+
+    fn command(line: String) -> Self {
+        Self::of(vec![Step::Command(line)])
+    }
+
+    /// The commands joined with `;`, which separates commands in every shell gea writes for
+    /// (PowerShell 5.1, which has no `&&`, included), then the advice in one trailing comment.
+    fn line(steps: &[Step]) -> String {
+        let commands: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Command(c) => Some(c.as_str()),
+                Step::Advice(_) => None,
+            })
+            .collect();
+        let advice: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Advice(a) => Some(a.as_str()),
+                Step::Command(_) => None,
+            })
+            .collect();
+        match (commands.is_empty(), advice.is_empty()) {
+            (_, true) => commands.join("; "),
+            (true, false) => format!("# {}", advice.join("; ")),
+            (false, false) => format!("{} # {}", commands.join("; "), advice.join("; ")),
+        }
+    }
+
+    /// Each command step changed by `f`; advice is left as it is.
+    fn map_commands(self, f: impl Fn(&str) -> String) -> Self {
+        let steps = self
+            .steps
+            .into_iter()
+            .map(|s| match s {
+                Step::Command(c) => Step::Command(f(&c)),
+                advice @ Step::Advice(_) => advice,
+            })
+            .collect();
+        Self::of(steps)
+    }
+
     /// A `gea` command, as every hint gea prints builds one.
     pub fn gea(command: render::Command) -> Self {
-        Self(command.to_string())
+        Self::command(command.to_string())
     }
 
     /// Another program's command (`chmod`, `git`), each word quoted where a shell would split it.
     pub fn shell(words: &[&str]) -> Self {
         let quoted: Vec<String> =
             words.iter().map(|w| gitea_core::dry_run::shell_word(w)).collect();
-        Self(quoted.join(" "))
+        Self::command(quoted.join(" "))
     }
 
     /// Clear the environment variable `var` in the shell the user runs gea from: `unset VAR`,
@@ -148,7 +211,7 @@ impl Fix {
 
     fn unset_on(var: &str, windows: bool) -> Self {
         match windows {
-            true => Self(format!("Remove-Item Env:{var}")),
+            true => Self::command(format!("Remove-Item Env:{var}")),
             false => Self::shell(&["unset", var]),
         }
     }
@@ -157,29 +220,29 @@ impl Fix {
     #[must_use]
     pub fn to_file(self, path: &std::path::Path) -> Self {
         let path = gitea_core::dry_run::shell_word(&path.to_string_lossy());
-        Self(format!("{} > {path}", self.0))
+        self.map_commands(|c| format!("{c} > {path}"))
     }
 
-    /// Several fixes as one command line, run in turn (`a; b`): `;` separates commands in every
-    /// shell gea writes for, PowerShell 5.1 included, which has no `&&`. `None` when there are
-    /// none.
+    /// Several fixes as one: their commands run in turn, and their advice after all of them.
+    /// `None` when there are none.
     pub fn all(fixes: impl IntoIterator<Item = Fix>) -> Option<Self> {
-        let parts: Vec<String> = fixes.into_iter().map(|f| f.0).collect();
-        (!parts.is_empty()).then(|| Self(parts.join("; ")))
+        let steps: Vec<Step> = fixes.into_iter().flat_map(|f| f.steps).collect();
+        (!steps.is_empty()).then(|| Self::of(steps))
     }
 
     /// This PowerShell pipeline's output saved to `path` as UTF-8, which is what the script must
     /// be: `… | Set-Content -Encoding utf8 'path'`. PowerShell 5.1's `>` writes UTF-16.
     #[must_use]
     pub fn to_file_powershell(self, path: &std::path::Path) -> Self {
-        let path = path.to_string_lossy().replace('\'', "''");
-        Self(format!("{} | Set-Content -Encoding utf8 '{path}'", self.0))
+        let path =
+            crate::cmd::completion::engine::powershell_single_quoted(&path.to_string_lossy());
+        self.map_commands(|c| format!("{c} | Set-Content -Encoding utf8 {path}"))
     }
 
     /// A command gea's error renderer already wrote out ([`render::first_remedy`]), kept from
     /// an error that could not be. One that cannot run as it is shown is [advice](Fix::advice).
     pub fn rendered(command: String) -> Self {
-        if runs_as_shown(&command) { Self(command) } else { Self::advice(&command) }
+        if runs_as_shown(&command) { Self::command(command) } else { Self::advice(&command) }
     }
 
     /// The first command of the remedy gea prints for `err`, so a check and a command that fails
@@ -193,11 +256,11 @@ impl Fix {
     /// pasted, so a `fix` is never something that runs other than as meant.
     pub fn advice(text: &str) -> Self {
         let text = text.replace(['\n', '\r'], " ");
-        Self(format!("# {}", text.trim()))
+        Self::of(vec![Step::Advice(text.trim().to_owned())])
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 }
 
@@ -242,7 +305,7 @@ fn names_an_example_host(word: &str) -> bool {
 
 impl std::fmt::Display for Fix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -458,6 +521,26 @@ mod tests {
         // An upper-case word that is a real argument is not a placeholder.
         let api = "gea api -X DELETE repos/o/r/labels/1 --host forge.test";
         assert_eq!(Fix::rendered(api.to_owned()).as_str(), api);
+    }
+
+    /// Bug this prevents: several fixes joined with `;` where one is advice (`# …`), so every
+    /// command after it was commented out with it and did nothing when pasted. Commands come
+    /// first, and the advice after them all, so it comments out only itself.
+    #[test]
+    fn advice_never_comments_out_a_command() {
+        let fix = Fix::all([
+            Fix::advice("gea config set pager VALUE"),
+            Fix::shell(&["chmod", "600", "/h/hosts.toml"]),
+            Fix::advice("set ca_file"),
+            Fix::shell(&["unset", "GEA_TOKEN"]),
+        ])
+        .unwrap();
+        assert_eq!(
+            fix.as_str(),
+            "chmod 600 /h/hosts.toml; unset GEA_TOKEN # gea config set pager VALUE; set ca_file"
+        );
+        let only = Fix::all([Fix::advice("a"), Fix::advice("b")]).unwrap();
+        assert_eq!(only.as_str(), "# a; b");
     }
 
     #[test]
