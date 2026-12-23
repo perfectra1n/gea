@@ -399,7 +399,7 @@ fn server_text_with_escapes_is_defanged_in_help_and_dropped_as_a_value() {
 fn written(shell: Shell, found: &[CompletionCandidate]) -> String {
     let mut out = Vec::new();
     let protocol = Protocol { index: None, ifs: Some("\n".into()), bash: None, powershell: None };
-    write(shell, found, &protocol, &mut out).unwrap();
+    write(shell, found, &protocol, false, &mut out).unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -426,8 +426,8 @@ fn bash_drops_only_what_it_would_split_or_expand() {
         ["größe", "feature/café", "kind:bug", "v1.2.3", "a=b", "x@y", "feature#2", "a~b", "50%"]
     {
         assert!(!splits_or_expands(safe), "{safe} was dropped");
-        assert_eq!(for_shell(Shell::Bash, safe).as_deref(), Some(safe));
-        assert_eq!(for_shell(Shell::Elvish, safe).as_deref(), Some(safe));
+        assert_eq!(for_shell(Shell::Bash, safe, false).as_deref(), Some(safe));
+        assert_eq!(for_shell(Shell::Elvish, safe, false).as_deref(), Some(safe));
     }
     for broken in [
         "good first",
@@ -453,7 +453,7 @@ fn bash_drops_only_what_it_would_split_or_expand() {
         "",
     ] {
         assert!(splits_or_expands(broken), "{broken:?} was kept");
-        assert!(for_shell(Shell::Bash, broken).is_none(), "{broken:?}");
+        assert!(for_shell(Shell::Bash, broken, false).is_none(), "{broken:?}");
     }
 }
 
@@ -967,7 +967,11 @@ fn after_a_double_dash_a_dashed_word_is_a_value() {
 /// fish, as bash's and elvish's are not when the shell would read them as something else.
 #[test]
 fn fish_is_not_offered_a_leading_tilde() {
-    assert_eq!(for_shell(Shell::Fish, "~wip"), None);
-    assert_eq!(for_shell(Shell::Fish, "w~ip").as_deref(), Some("w~ip"));
-    assert_eq!(for_shell(Shell::Zsh, "~wip").as_deref(), Some("~wip"));
+    assert_eq!(for_shell(Shell::Fish, "~wip", false), None);
+    assert_eq!(for_shell(Shell::Fish, "w~ip", false).as_deref(), Some("w~ip"));
+    assert_eq!(for_shell(Shell::Zsh, "~wip", false).as_deref(), Some("~wip"));
+    // A `~` the user typed is theirs: `~/Documents/` completes `~/Doc`.
+    assert_eq!(for_shell(Shell::Fish, "~/Documents/", true).as_deref(), Some("~/Documents/"));
+    assert_eq!(for_shell(Shell::Bash, "~/Documents/", true).as_deref(), Some("~/Documents/"));
+    assert_eq!(for_shell(Shell::Bash, "~/My Docs/", true), None);
 }

@@ -218,14 +218,16 @@ pub fn respond(
     {
         let words: Vec<OsString> = line.iter().map(OsString::from).collect();
         let index = words.len() - 1;
+        let tilde = typed_tilde(&words[index]);
         let found = complete(shell, words, index, cwd);
-        return write(shell, &found, protocol, out);
+        return write(shell, &found, protocol, tilde, out);
     }
     if let (Shell::Bash, Some(line)) = (shell, &protocol.bash) {
         let Read { words, kept } = line.read();
         let index = words.len() - 1;
         let current = words.last().map_or("", String::as_str);
         let typed = current.get(..kept).unwrap_or("").to_owned();
+        let tilde = current.starts_with('~');
         let words = words.into_iter().map(OsString::from).collect();
         let found = complete(shell, words, index, cwd)
             .into_iter()
@@ -234,7 +236,7 @@ pub fn respond(
                 Some(CompletionCandidate::new(value).help(c.get_help().cloned()))
             })
             .collect::<Vec<_>>();
-        return write(shell, &found, protocol, out);
+        return write(shell, &found, protocol, tilde, out);
     }
     let index = match shell {
         Shell::Bash | Shell::Zsh | Shell::Elvish => protocol.index.unwrap_or_default(),
@@ -247,8 +249,15 @@ pub fn respond(
     while words.len() <= index {
         words.push(OsString::new());
     }
+    let tilde = typed_tilde(&words[index]);
     let found = complete(shell, words, index, cwd);
-    write(shell, &found, protocol, out)
+    write(shell, &found, protocol, tilde, out)
+}
+
+/// Whether the word being completed starts with a `~` the user typed (`~/Doc`): a candidate
+/// that keeps it is theirs to have expanded, not a value the shell would misread.
+fn typed_tilde(word: &OsString) -> bool {
+    word.to_str().is_some_and(|w| w.starts_with('~'))
 }
 
 /// The candidates for `words[index]`, shell-agnostic, before any shell drops what it cannot
@@ -305,14 +314,22 @@ fn aliases() -> Vec<CompletionCandidate> {
 /// anything it would not read as one plain word — a space, a `,` (an array), a leading `@`
 /// (splatting), a `$`, a quote — is offered single-quoted, a `'` inside doubled. zsh's and
 /// fish's scripts quote what they insert, fish all but a leading `~`, which is dropped.
-fn for_shell(shell: Shell, value: &str) -> Option<std::borrow::Cow<'_, str>> {
+///
+/// `typed_tilde` is whether the user began the word with `~` themselves (a path from home,
+/// `~/Doc`): then a candidate that keeps that `~` is offered, since expanding it is what they
+/// asked for. A `~` gea would add (a server's label `~wip`) is still not.
+fn for_shell(shell: Shell, value: &str, typed_tilde: bool) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
+    let theirs = typed_tilde && value.starts_with('~');
     match shell {
         // fish escapes what it inserts, but not a leading `~`, which it would then read as a
-        // home directory: such a candidate is not offered.
-        Shell::Fish => (!value.starts_with('~')).then_some(Cow::Borrowed(value)),
+        // home directory: such a candidate is not offered, unless the user typed that `~`.
+        Shell::Fish => (theirs || !value.starts_with('~')).then_some(Cow::Borrowed(value)),
         Shell::Zsh => Some(Cow::Borrowed(value)),
-        Shell::Bash | Shell::Elvish => (!splits_or_expands(value)).then_some(Cow::Borrowed(value)),
+        Shell::Bash | Shell::Elvish => {
+            let rest = if theirs { &value[1..] } else { value };
+            (!rest.is_empty() && !splits_or_expands(rest)).then_some(Cow::Borrowed(value))
+        }
         Shell::PowerShell => Some(powershell_word(value)),
     }
 }
@@ -360,11 +377,12 @@ fn write(
     shell: Shell,
     found: &[CompletionCandidate],
     protocol: &Protocol,
+    typed_tilde: bool,
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
     let ifs = protocol.ifs.as_deref().unwrap_or("\n");
     let kept = found.iter().filter_map(|c| {
-        let value = for_shell(shell, c.get_value().to_str()?)?;
+        let value = for_shell(shell, c.get_value().to_str()?, typed_tilde)?;
         let help =
             c.get_help().map(|h| h.to_string().lines().next().unwrap_or_default().to_owned());
         Some((value, help))

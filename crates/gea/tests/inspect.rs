@@ -533,6 +533,25 @@ fn a_bare_gea_with_the_variable_set_prints_the_script() {
     assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
 }
 
+/// Bug this prevents: fish (and bash) completing nothing for a path the user started with `~/`,
+/// because every candidate starting with `~` was dropped so a server's `~wip` would not be read
+/// as a home directory. A `~` the user typed is theirs: what completes it is offered.
+#[test]
+fn a_path_typed_from_home_completes_in_fish_and_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Documents")).unwrap();
+    for (shell, index) in [("fish", None), ("bash", Some("5")), ("zsh", Some("5"))] {
+        let mut c = cmd(dir.path());
+        c.env("HOME", dir.path()).env("GEA_COMPLETE", shell);
+        if let Some(i) = index {
+            c.env("_CLAP_COMPLETE_INDEX", i);
+        }
+        let out =
+            c.args(["--", "gea", "issue", "attachment", "upload", "1", "~/Doc"]).output().unwrap();
+        assert!(text(&out.stdout).contains("~/Documents/"), "{shell}: {}", text(&out.stdout));
+    }
+}
+
 /// Bug this prevents: the release archives shipping a PowerShell script that calls a path
 /// on the machine that built them. The guard `mise run dist-completions` runs refuses a script
 /// that names any program but the bare `gea`, however the path is written into it.
