@@ -577,9 +577,10 @@ fn the_release_guard_refuses_a_powershell_script_that_names_a_path() {
     let run_guard = |file: &std::path::Path| {
         std::process::Command::new("sh").arg(&guard).arg(file).status().unwrap().success()
     };
-    // Written by the binary named by its path: the script names that path, and is refused.
+    // Written where PATH has no gea: the script names this binary's path, and is refused.
+    let nowhere = std::ffi::OsString::from(dir.path().join("no-bin"));
+    assert!(!run_guard(&write(&gea, &nowhere)), "a script naming a path passed the guard");
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    assert!(!run_guard(&write(&gea, &path_var)), "a script naming a path passed the guard");
     // Written by a bare `gea` found on PATH, as the task writes them: it names none.
     let bin = gea.parent().unwrap().to_path_buf();
     let mut paths = vec![bin];

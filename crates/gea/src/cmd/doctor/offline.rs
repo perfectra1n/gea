@@ -589,15 +589,17 @@ fn same_site(endpoint: &str, host: &str) -> bool {
 /// `completion_with` with no `gea` on `PATH`, for the tests that do not care.
 #[cfg(test)]
 pub fn completion(files: &[(String, PathBuf, Option<String>)], program: &str) -> Check {
-    completion_with(files, program, None)
+    completion_with(files, program, None, None)
 }
 
 /// The installed completion scripts, each judged by its marker: one this version wrote is
-/// current, anything else describes another command tree. `on_path` is the `gea` on `PATH`, which
-/// a PowerShell script that calls a gea by its path should be calling.
+/// current, anything else describes another command tree. A PowerShell script that names a gea
+/// by its path is also said when that file is gone; `exe` (this binary) and `on_path` (the `gea`
+/// on `PATH`) decide what writing it again would name instead.
 pub fn completion_with(
     files: &[(String, PathBuf, Option<String>)],
     program: &str,
+    exe: Option<&Path>,
     on_path: Option<&Path>,
 ) -> Check {
     if files.is_empty() {
@@ -611,20 +613,24 @@ pub fn completion_with(
     let mut problems: Vec<String> = Vec::new();
     let mut fixes: Vec<Fix> = Vec::new();
     for (shell, path, text) in files {
-        let calls_another = text.as_deref().filter(|_| shell == "powershell").and_then(|t| {
-            let named = crate::cmd::completion::embedded_program(t)?;
-            let same = on_path.is_some_and(|p| same_file(Path::new(&named), p));
-            (!same).then_some(named)
-        });
+        // A PowerShell script naming a gea that is gone, and what writing it again would name
+        // instead: said with a fix only when that is something else.
+        let gone = text
+            .as_deref()
+            .filter(|_| shell == "powershell")
+            .and_then(crate::cmd::completion::embedded_program)
+            .filter(|named| !Path::new(named).is_file());
+        if let Some(named) = gone {
+            let instead = crate::cmd::completion::program_for(exe, on_path);
+            problems.push(format!("{} calls {named}, which is not there any more", path.display()));
+            if instead != named {
+                let command = regenerate_fix(program, shell, text.as_deref());
+                fixes.push(command.to_file_powershell(path));
+            }
+            continue;
+        }
         let problem = match text.as_deref() {
             None => format!("cannot read {}", path.display()),
-            // It calls a gea by its path, and PATH has another (or none): say which it calls.
-            Some(t) if calls_another.is_some() && !crate::cmd::completion::edited(t) => format!(
-                "{} calls {}, not the gea on PATH ({})",
-                path.display(),
-                calls_another.as_deref().unwrap_or_default(),
-                on_path.map_or_else(|| "none".to_owned(), |p| p.display().to_string())
-            ),
             Some(t) if crate::cmd::completion::is_current(t) => continue,
             // Someone's own lines are in it: said, with no command that writes over them.
             Some(t) if crate::cmd::completion::edited(t) => {
@@ -990,28 +996,63 @@ mod tests {
         assert!(c.detail.contains("`'/opt/my gea/gea' completion zsh --static`"), "{}", c.detail);
     }
 
-    /// Bug this prevents: a PowerShell script that calls a gea by its path, while the `gea` on
-    /// `PATH` is another one (an upgrade put the new one elsewhere), going unremarked: every TAB
-    /// ran the old binary. Doctor says which it calls, and names the command that writes it
-    /// again for the `gea` on `PATH`.
-    #[test]
-    fn a_powershell_script_calling_another_gea_is_said() {
-        let dir = tempfile::tempdir().unwrap();
-        let on_path = dir.path().join("gea");
-        std::fs::write(&on_path, "").unwrap();
+    /// A current PowerShell script, as `gea completion powershell` writes it naming `program`.
+    fn powershell_naming(program: &str) -> Option<String> {
         let mut text = Vec::new();
         crate::cmd::completion::write_dynamic_for(
             crate::cmd::completion::Shell::PowerShell,
-            "/old/1.0/gea",
+            program,
             &mut text,
         )
         .unwrap();
-        let text = Some(String::from_utf8(text).unwrap());
+        Some(String::from_utf8(text).unwrap())
+    }
+
+    /// Bug this prevents: doctor warning about a PowerShell script that names a gea's path for
+    /// as long as `PATH` held another gea (a shim) or none, with a fix that wrote the same script
+    /// back, so the warning never cleared. A script naming a file that is there is fine,
+    /// whatever `PATH` holds.
+    #[test]
+    fn a_powershell_script_naming_a_gea_that_is_there_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("gea");
+        let shim = dir.path().join("shim-gea");
+        std::fs::write(&named, "").unwrap();
+        std::fs::write(&shim, "").unwrap();
+        let text = powershell_naming(&named.to_string_lossy());
         let path = PathBuf::from("/c/gea.ps1");
-        let c = completion_with(&[("powershell".to_owned(), path, text)], "gea", Some(&on_path));
+        for on_path in [Some(shim.as_path()), None] {
+            let files = [("powershell".to_owned(), path.clone(), text.clone())];
+            let c = completion_with(&files, "gea", Some(&named), on_path);
+            assert_eq!(c.status, super::super::check::Status::Ok, "{on_path:?}: {}", c.detail);
+        }
+    }
+
+    /// Bug this prevents: a PowerShell script naming a gea that has since gone (moved, or an old
+    /// version removed) going unremarked, though its TAB falls back to whatever `PATH` finds.
+    /// Doctor says so, and its fix writes a different script: `gea` when `PATH` has one, this
+    /// binary's path when it has none.
+    #[test]
+    fn a_powershell_script_naming_a_gea_that_is_gone_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("current-gea");
+        let on_path = dir.path().join("gea");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(&on_path, "").unwrap();
+        let text = powershell_naming("/old/1.0/gea");
+        let path = PathBuf::from("/c/gea.ps1");
+        let files = [("powershell".to_owned(), path, text)];
+        let c = completion_with(&files, "gea", Some(&exe), Some(&on_path));
         assert_eq!(c.status, super::super::check::Status::Warning, "{}", c.detail);
         assert!(c.detail.contains("/old/1.0/gea"), "{}", c.detail);
-        assert!(c.fix.is_some_and(|f| f.as_str().starts_with("gea completion powershell")));
+        let fix = c.fix.expect("a fix").to_string();
+        assert!(fix.starts_with("gea completion powershell"), "{fix}");
+        let exe_s = exe.to_string_lossy().into_owned();
+        let c = completion_with(&files, &exe_s, Some(&exe), None);
+        let fix = c.fix.expect("a fix").to_string();
+        let words = [exe_s.as_str(), "completion", "powershell"];
+        assert!(fix.starts_with(&super::super::check::powershell_line(&words)), "{fix}");
+        assert!(fix.starts_with("& "), "{fix}");
     }
 
     /// Bug this prevents: a script this version wrote, with the user's own line added after it,

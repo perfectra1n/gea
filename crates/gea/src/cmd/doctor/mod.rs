@@ -154,6 +154,7 @@ fn collect(
     checks.push(offline::completion_with(
         &machine.completions,
         &program,
+        machine.exe.as_deref(),
         machine.on_path.as_deref(),
     ));
     checks.sort_by_key(|c| c.name);

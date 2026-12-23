@@ -201,42 +201,24 @@ fn finish(body: &[u8], kind: Kind, out: &mut dyn std::io::Write) -> std::io::Res
     writeln!(out, "{}", marker_for(kind, &text))
 }
 
-/// The program the PowerShell script calls to complete, as clap's registration names it: the one
-/// gea was run as (`argv[0]`), made absolute when it names a directory, so a gea run from a path
-/// that is not on `PATH` is the one that completes; a bare name is looked up on `PATH`. The
-/// release archives' scripts are written by a `gea` found on `PATH`, so they name no path.
+/// The program the PowerShell script calls to complete; see [`program_for`]. The release
+/// archives' scripts are written by a `gea` found on `PATH`, so they name no path.
 fn completer_program() -> String {
-    let Some(argv0) = std::env::args_os().next() else { return "gea".to_owned() };
     let exe = std::env::current_exe().ok();
     let on_path =
         crate::cmd::doctor::find_on_path(std::env::var_os("PATH"), std::env::var("PATHEXT").ok());
-    program_for(std::path::Path::new(&argv0), exe.as_deref(), on_path.as_deref())
+    program_for(exe.as_deref(), on_path.as_deref())
 }
 
-/// [`completer_program`], from what it reads: `argv0` as gea was run, the running binary, and
-/// the `gea` `PATH` finds. Plain `gea` when gea was run by that name, or when the `gea` on `PATH`
-/// is this very file (a version manager's bin directory on `PATH`: the script must follow its
-/// upgrades, not stay on this version); the path only when `PATH` would find another, or none.
-fn program_for(
-    argv0: &std::path::Path,
-    exe: Option<&std::path::Path>,
-    on_path: Option<&std::path::Path>,
-) -> String {
-    if argv0.components().count() <= 1 {
-        return "gea".to_owned();
+/// The program a PowerShell completion script calls, from the running binary (`exe`, as the
+/// system reports it) and the `gea` `PATH` finds: plain `gea` whenever `PATH` finds one, whatever
+/// file it is (a version manager's shim, another install), so completion follows what `gea`
+/// means in that shell; this binary's path only when `PATH` has no `gea` at all.
+pub fn program_for(exe: Option<&std::path::Path>, on_path: Option<&std::path::Path>) -> String {
+    match (on_path, exe) {
+        (None, Some(exe)) => exe.to_string_lossy().into_owned(),
+        _ => "gea".to_owned(),
     }
-    let same = |a: &std::path::Path, b: &std::path::Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
-    if let (Some(exe), Some(found)) = (exe, on_path)
-        && same(exe, found)
-    {
-        return "gea".to_owned();
-    }
-    let path = if argv0.is_relative() {
-        std::env::current_dir().map_or(argv0.to_path_buf(), |d| d.join(argv0))
-    } else {
-        argv0.to_path_buf()
-    };
-    path.to_string_lossy().into_owned()
 }
 
 /// The program a PowerShell completion script names, decoded from its base64; `None` for one
@@ -775,24 +757,19 @@ mod tests {
         assert!(ps.contains("-PathType Leaf)) { $program = 'gea' }"), "{ps}");
     }
 
-    /// Bug this prevents: a gea run by its path while that same file is the `gea` on `PATH` (a
-    /// version manager's own bin directory on `PATH`) writing its exact path into the script,
-    /// pinning completion to that one version after the next upgrade. The path is written only
-    /// when the `gea` on `PATH` is another file, or there is none.
+    /// Bug this prevents: a script pinned to one binary's path while a `gea` was on `PATH` (a
+    /// version manager's shim, or another install), so completion stayed on that version after
+    /// an upgrade; and on Windows, `argv[0]` without its `.exe` named a file that never existed.
+    /// With any `gea` on `PATH` the script calls `gea`; only with none does it name this binary,
+    /// as the system reports it, never as it was typed.
     #[test]
-    fn the_program_is_named_only_when_path_would_find_another() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("1.2.3/bin/gea");
-        let other = dir.path().join("other/gea");
-        for f in [&exe, &other] {
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, "").unwrap();
-        }
-        let exe_s = exe.to_string_lossy().into_owned();
-        assert_eq!(program_for(std::path::Path::new("gea"), Some(&exe), Some(&other)), "gea");
-        assert_eq!(program_for(&exe, Some(&exe), Some(&exe)), "gea");
-        assert_eq!(program_for(&exe, Some(&exe), Some(&other)), exe_s);
-        assert_eq!(program_for(&exe, Some(&exe), None), exe_s);
+    fn the_program_is_named_only_when_path_has_no_gea() {
+        let exe = std::path::Path::new("/opt/gea/1.2.3/bin/gea");
+        let shim = std::path::Path::new("/home/u/.local/share/mise/shims/gea");
+        assert_eq!(program_for(Some(exe), Some(shim)), "gea");
+        assert_eq!(program_for(Some(exe), Some(exe)), "gea");
+        assert_eq!(program_for(Some(exe), None), "/opt/gea/1.2.3/bin/gea");
+        assert_eq!(program_for(None, None), "gea");
     }
 
     /// The program a PowerShell script names, read back, for doctor to compare with the `gea`
