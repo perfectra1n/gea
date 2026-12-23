@@ -48,6 +48,8 @@ const PATHS: &[&[&str]] = &[
     // The API, reached through `gea web`, as `gea api` reaches it.
     &["web", "DELETE", "api/v1/repos/o/r"],
     &["web", "/api/v1/repos/o/r/issues"],
+    // A package registry's route names its owner, whose packages a guessed instance may not be.
+    &["web", "DELETE", "api/packages/acme/generic/tool/1.0"],
 ];
 
 /// Whether `call` (`METHOD /path`) is about one repository.

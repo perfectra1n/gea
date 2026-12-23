@@ -586,10 +586,19 @@ fn classify(
     }))
 }
 
-/// Whether `path` is an API route (`api/v1/…`) about one repository, as
-/// [`crate::api::names_repository`] decides it for `gea api`.
+/// Whether `path` is an API route about one repository (`api/v1/…`, as
+/// [`crate::api::names_repository`] decides it for `gea api`) or one owner's packages
+/// (`api/packages/{owner}/…`, a registry's routes).
 fn api_route_names_a_repository(method: &str, path: &str) -> bool {
     let path = path.trim_start_matches('/');
+    let mut segments = path.split(['/', '?', '#']);
+    let (api, packages, owner) = (segments.next(), segments.next(), segments.next());
+    if api.is_some_and(|s| s.eq_ignore_ascii_case("api"))
+        && packages.is_some_and(|s| s.eq_ignore_ascii_case("packages"))
+        && owner.is_some_and(|o| !o.is_empty())
+    {
+        return true;
+    }
     path.get(..7)
         .filter(|p| p.eq_ignore_ascii_case("api/v1/"))
         .and_then(|_| path.get(6..))
