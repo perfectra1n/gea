@@ -504,6 +504,16 @@ impl GitCtx for FakeGit {
                     None => GitOutput::failure(2, format!("error: No such remote '{name}'")),
                 });
             }
+            // Where a fetch through a remote comes from.
+            ["remote", "get-url", name] => {
+                let remotes = self.remotes.borrow();
+                return Ok(match remotes.iter().find(|r| r.name == *name) {
+                    Some(r) => {
+                        GitOutput::success().with_stdout(r.fetch.clone().unwrap_or_default())
+                    }
+                    None => GitOutput::failure(2, format!("error: No such remote '{name}'")),
+                });
+            }
             // No file git was told to look away from.
             ["ls-files", "-v", "-z"] => return Ok(GitOutput::success()),
             // No `pr checkout --detach` records (`refs/gea/pr/*`), and forgetting one succeeds.
