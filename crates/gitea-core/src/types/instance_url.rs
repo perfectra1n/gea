@@ -135,6 +135,12 @@ pub fn written_as_address(raw: &str) -> bool {
     written_as_url(unwrapped(raw)) || url_readings(raw).iter().any(|r| *r != UrlReading::Plain)
 }
 
+/// Whether `raw` holds a URL that cannot be read safely ([`UrlReading::Unreadable`]): one a
+/// refusal does not quote, since no masking can tell where what it hides ends.
+pub fn holds_unreadable_url(raw: &str) -> bool {
+    url_readings(raw).contains(&UrlReading::Unreadable)
+}
+
 /// How one `scheme://…` URL in some text reads, as a browser or a server reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlReading {

@@ -1126,11 +1126,7 @@ pub(crate) fn workflow_arg(raw: &str) -> std::result::Result<String, crate::args
     // A name with no `//` (one that only looks like `USER:PASS@HOST/…`) is compared with the
     // repository's names first instead.
     if raw.contains('@') && raw.contains("//") {
-        return Err(crate::args::Refusal::new(
-            "that value is not a workflow: it holds an address with an '@', which may hide a \
-             password; name the workflow by its file name (ci.yml), which always works, or by its \
-             path",
-        ));
+        return Err(unquoted_refusal());
     }
     Ok(raw.to_owned())
 }
@@ -1146,8 +1142,23 @@ pub(crate) fn workflow_file_arg(raw: &str) -> std::result::Result<String, crate:
     Ok(raw.to_owned())
 }
 
-/// The refusal of a workflow argument that is an address, which names the way that works.
+/// The refusal of a workflow argument holding an address with an `@`, which may hide a
+/// password, naming the way that works. It does not quote the value: what such an address
+/// hides cannot always be told, so no masking of it is sure.
+fn unquoted_refusal() -> crate::args::Refusal {
+    crate::args::Refusal::new(
+        "that value is not a workflow: it holds an address with an '@', which may hide a \
+         password; name the workflow by its file name (ci.yml), which always works, or by its \
+         path",
+    )
+}
+
+/// The refusal of a workflow argument that is an address, which names the way that works:
+/// quoted masked, or not at all when it holds an address no reading can make safe.
 fn address_refused(raw: &str) -> crate::args::Refusal {
+    if gitea_core::types::holds_unreadable_url(raw) {
+        return unquoted_refusal();
+    }
     crate::args::Refusal::new(format!(
         "{} is an address, not a workflow; name the workflow by its file name (ci.yml), which \
          always works, or by its path",
@@ -1762,6 +1773,21 @@ mod tests {
             assert_eq!(e.exit_code(), 2, "{argv:?}: {e}");
             assert!(e.to_string().contains("not a workflow"), "{argv:?}: {e}");
             assert!(!e.to_string().contains("s3cret"), "{argv:?}: {e}");
+        }
+    }
+
+    /// A workflow file that holds an address no reading can make safe is refused without
+    /// quoting it, with the display names' words.
+    #[test]
+    fn an_unreadable_workflow_file_is_refused_unquoted() {
+        for raw in
+            ["x=https://ada:my s3cret@forge.test/o/r/ci.yml", "https://ada:pa/ss@forge.test/ci.yml"]
+        {
+            for e in [workflow_arg(raw).unwrap_err(), workflow_file_arg(raw).unwrap_err()] {
+                let e = e.to_string();
+                assert!(e.starts_with("that value is not a workflow: it holds an address"), "{e}");
+                assert!(!e.contains("forge.test") && !e.contains("s3cret"), "{e}");
+            }
         }
     }
 

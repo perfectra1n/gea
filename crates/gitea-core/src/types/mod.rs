@@ -14,9 +14,9 @@ pub use color::{HexColor, ParseColorError};
 pub use duration::{DurationError, HttpTimeout};
 pub use instance_url::{
     InstanceUrl, OnInstance, UrlReading, carries_credentials, credentials_before_a_path,
-    credentials_before_a_repository, echoed, masked, masked_text, refuse_other_host,
-    refuse_plain_http, surely_carries_credentials, unwrapped, url_readings, written_as_address,
-    written_as_url,
+    credentials_before_a_repository, echoed, holds_unreadable_url, masked, masked_text,
+    refuse_other_host, refuse_plain_http, surely_carries_credentials, unwrapped, url_readings,
+    written_as_address, written_as_url,
 };
 pub use scope::{Access, Scope};
 pub use sha::{AbbrevSha, CommitSha, ParseShaError};

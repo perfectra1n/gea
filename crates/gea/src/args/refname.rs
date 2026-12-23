@@ -67,6 +67,13 @@ pub fn branch(raw: &str) -> Result<String, Refusal> {
 /// (`alice:deps@v2/bump`, `alice:update@package.json`) is taken as written, and shown as typed
 /// ([`gitea_core::types::echoed`]).
 pub fn head_branch(raw: &str) -> Result<String, Refusal> {
+    // An address no reading can make safe is not quoted at all.
+    if gitea_core::types::holds_unreadable_url(raw) {
+        return Err(Refusal::new(
+            "that value is not a branch: it holds an address with an '@', which may hide a \
+             password; --head takes BRANCH, OWNER:BRANCH or OWNER/REPO:BRANCH",
+        ));
+    }
     if gitea_core::types::written_as_address(raw) {
         return Err(Refusal::new(format!(
             "{} is an address, not a branch; --head takes BRANCH, OWNER:BRANCH or \
@@ -172,6 +179,16 @@ mod tests {
         let e = head_branch("ada:pw@localhost").unwrap_err().to_string();
         assert!(e.contains("OWNER/REPO:BRANCH") && !e.contains(":pw@"), "{e}");
         assert_eq!(head_branch("ada/fork:x@localhost").unwrap(), "ada/fork:x@localhost");
+    }
+
+    /// A `--head` that holds an address no reading can make safe is refused without quoting it.
+    #[test]
+    fn an_unreadable_head_is_refused_unquoted() {
+        for raw in ["https://ada:my s3cret@forge.test/o/r", "https://ada:pa/ss@forge.test/o/r"] {
+            let e = head_branch(raw).unwrap_err().to_string();
+            assert!(e.starts_with("that value is not a branch: it holds an address"), "{e}");
+            assert!(!e.contains("forge.test") && !e.contains("s3cret"), "{e}");
+        }
     }
 
     /// `--base` is a ref name as git checks one, and git refuses `:`, so a `user:pass@…` value is
