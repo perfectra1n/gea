@@ -485,6 +485,44 @@ pub fn echo_unseen(marker: &str) -> String {
 }
 
 impl TestRepo<'_> {
+    /// Wait until every one of `markers` is in some job log of run `run` (the raw API's
+    /// `actions/jobs/{id}/logs`), or `timeout` passes.
+    ///
+    /// A run reads `completed` before its logs are all on the server: the runner uploads them
+    /// after it reports the steps' results, so a log read the moment the run completes can lack
+    /// the last lines. A test asserting on a log waits for the lines it asserts on, here, out of
+    /// band, rather than on the clock.
+    pub fn wait_for_logs(
+        &self,
+        run: &str,
+        markers: &[&str],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            let (code, body) = self.api("GET", &format!("actions/runs/{run}/jobs"), None);
+            let mut logs = String::new();
+            if code == 200 {
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                for job in v["jobs"].as_array().cloned().unwrap_or_default() {
+                    let id = job["id"].to_string();
+                    let (code, log) = self.api("GET", &format!("actions/jobs/{id}/logs"), None);
+                    if code == 200 {
+                        logs.push_str(&log);
+                    }
+                }
+            }
+            if markers.iter().all(|m| logs.contains(m)) {
+                return Ok(());
+            }
+            if started.elapsed() > timeout {
+                let missing: Vec<&&str> = markers.iter().filter(|m| !logs.contains(**m)).collect();
+                return Err(format!("run {run}'s logs never held {missing:?}; they held:\n{logs}"));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     /// Wait until at least `at_least` Actions runs exist for `sha` and every one of them is
     /// `completed`, returning them (the API's run objects, newest first).
     ///

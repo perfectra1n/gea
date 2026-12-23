@@ -68,6 +68,10 @@ fn a_run_with_a_passing_and_a_failing_job_reports_each_outcome_and_only_the_fail
     assert_eq!(runs.len(), 1, "one push, one workflow, one run: {runs:?}");
     let id = runs[0]["id"].as_i64().expect("a run id").to_string();
     assert_eq!(runs[0]["event"], "push", "{runs:?}");
+    // A run reads completed before its logs are all uploaded: waited for, out of band, before
+    // anything is asserted on them.
+    repo.wait_for_logs(&id, &[&marker_ok, &marker_bad], RUN_DEADLINE)
+        .unwrap_or_else(|e| panic!("{e}\nrunner logs:\n{}", _runner.logs()));
 
     let view = inst
         .gea(["run", "view", &id, "--json", "status,conclusion", "-R", &slug])
