@@ -407,6 +407,10 @@ fn plan_host(setup: &mut Setup, key: &HostKey, globals: &GlobalOpts) -> Vec<Pend
     let only = globals.login.as_deref();
     // The login the environment selects for every command (`GEA_USER`), said on its row.
     let choice = globals.login_for(common::env(), &setup.hosts, key);
+    // `GEA_USER` naming no login there: passed over, and said, as every command says it.
+    if let Some(note) = &choice.note {
+        crate::cmd::support::warn(note);
+    }
     let env_pick = choice.by.filter(|b| b != "--login").zip(choice.login);
     let Some(entry) = setup.hosts.get(key) else { return Vec::new() };
     // An error here — a CA file that went missing — fails this host's rows, not the others'.

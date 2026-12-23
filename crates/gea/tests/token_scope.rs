@@ -2053,6 +2053,10 @@ fn the_environment_user_selects_the_login_logout_acts_on_and_status_shows() {
     let said = String::from_utf8_lossy(&out.stdout);
     let bob = said.split("account bob").nth(1).unwrap_or_default();
     assert!(bob.contains("Selected by GEA_USER"), "{said}");
+    // Naming nobody saved there, the variable is said to be passed over, as every command says.
+    let out = cmd(dir.path()).env("GEA_USER", "nobody").args(["auth", "status"]).output().unwrap();
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("GEA_USER names nobody"), "{why}");
     let out = cmd(dir.path())
         .env("GEA_USER", "me")
         .args(["auth", "logout", "--host", "127.0.0.1:9", "--yes"])
