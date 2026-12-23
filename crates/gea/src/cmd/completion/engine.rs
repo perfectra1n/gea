@@ -330,6 +330,12 @@ fn for_shell(shell: Shell, value: &str, typed_tilde: bool) -> Option<std::borrow
             let rest = if theirs { &value[1..] } else { value };
             (!rest.is_empty() && !splits_or_expands(rest)).then_some(Cow::Borrowed(value))
         }
+        // PowerShell expands a bare `~/…` for a native command (not on Windows, where it leaves
+        // it as typed), and never a quoted one: a path the user started with `~` is offered bare,
+        // or not at all when what follows would need quoting.
+        Shell::PowerShell if theirs => {
+            matches!(powershell_word(&value[1..]), Cow::Borrowed(_)).then_some(Cow::Borrowed(value))
+        }
         Shell::PowerShell => Some(powershell_word(value)),
     }
 }

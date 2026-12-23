@@ -974,4 +974,9 @@ fn fish_is_not_offered_a_leading_tilde() {
     assert_eq!(for_shell(Shell::Fish, "~/Documents/", true).as_deref(), Some("~/Documents/"));
     assert_eq!(for_shell(Shell::Bash, "~/Documents/", true).as_deref(), Some("~/Documents/"));
     assert_eq!(for_shell(Shell::Bash, "~/My Docs/", true), None);
+    // PowerShell expands a bare `~/…` for a native command, never a quoted one: the `~` and
+    // what follows are left bare, and a path it could only quote is not offered.
+    assert_eq!(for_shell(Shell::PowerShell, "~/Documents/", true).as_deref(), Some("~/Documents/"));
+    assert_eq!(for_shell(Shell::PowerShell, "~/My Docs/", true), None);
+    assert_eq!(for_shell(Shell::PowerShell, "~wip", false).as_deref(), Some("'~wip'"));
 }

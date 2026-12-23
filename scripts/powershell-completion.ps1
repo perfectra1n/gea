@@ -149,6 +149,12 @@ $out = @(pwsh -NoProfile -NonInteractive -File $script $shims 2>&1 | ForEach-Obj
 Check 'gea behind a .ps1 shim completes' (@($out | Where-Object { $_ -match '^Standard=.*\bissue\b' }).Count -eq 1) "$out"
 Check 'gea behind a .ps1 shim completes with Legacy passing' (@($out | Where-Object { $_ -match '^Legacy=.*\bissue\b' }).Count -eq 1) "$out"
 
+# A path the user started with ~ is completed bare, which PowerShell expands for a native
+# command; quoted, it would not be.
+New-Item -ItemType Directory -Path (Join-Path $HOME 'Documents') -Force | Out-Null
+$home_path = Complete 'gea issue attachment upload 1 ~/Doc'
+Check 'a path started with ~ completes bare' ($home_path -contains '~/Documents/') "$home_path"
+
 # (b) Nothing on the line runs. clap's script rebuilt the line and ran it through
 # Invoke-Expression, so a redirect truncated the file and a subexpression ran.
 Set-Content -Path keep.txt -Value 'precious'
