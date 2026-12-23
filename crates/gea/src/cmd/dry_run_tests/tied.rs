@@ -251,6 +251,15 @@ fn a_host_named_in_an_argument_settles_a_guessed_host() {
         let (_, result) = asked(argv, &[]);
         assert!(refused(&result), "{argv:?}: {result:?}");
     }
+    // Bug this prevents: free text that happens to hold an instance's address (a website, a
+    // description, a body) taken for the command naming that instance. Only a target does.
+    for argv in [
+        &["org", "edit", "acme", "--website", "https://forge.test/acme"][..],
+        &["issue", "create", "--title", "t", "--body", "see https://forge.test/o/r/issues/1"],
+    ] {
+        let (calls, result) = asked(argv, &[]);
+        assert!(refused(&result) && calls.is_empty(), "{argv:?}: {result:?} {calls:?}");
+    }
     // The other instance, named so, is never reached through the one in use: the command's own
     // check of the host it names stops it before anything is asked.
     for argv in [

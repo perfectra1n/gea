@@ -215,15 +215,27 @@ pub fn start(globals: &mut GlobalOpts, leaf: &str, leaf_matches: &ArgMatches) ->
     crate::cmd::policy::check(leaf, leaf_matches, globals)?;
     check_output_syntax(globals)?;
     crate::session::begin(globals);
-    crate::session::note_arguments(typed_values(leaf_matches));
+    crate::session::note_arguments(targets(leaf_matches));
     Ok(())
 }
 
-/// Every value the leaf was given, as typed (its positional arguments and its flags' values).
-fn typed_values(matches: &ArgMatches) -> Vec<String> {
+/// The leaf's values that name what it acts on, as typed: a repository (`HOST/owner/name`), a
+/// pull request or a run (a number, or a URL on an instance). Read by the type each was parsed
+/// into, never by the text: free text (a `--website`, a `--body`) naming an instance's address
+/// names no target, and settles nothing.
+fn targets(matches: &ArgMatches) -> Vec<String> {
+    use crate::args::{PrSelector, RepoArg};
+    use crate::cmd::run::run_ref::RunRef;
+    let is_target = |id: &str| {
+        matches.try_get_many::<RepoArg>(id).is_ok()
+            || matches.try_get_many::<PrSelector>(id).is_ok()
+            || matches.try_get_many::<RunRef>(id).is_ok()
+    };
     matches
         .ids()
-        .filter_map(|id| matches.try_get_raw(id.as_str()).ok().flatten())
+        .map(clap::Id::as_str)
+        .filter(|id| is_target(id))
+        .filter_map(|id| matches.try_get_raw(id).ok().flatten())
         .flatten()
         .filter_map(|v| v.to_str().map(str::to_owned))
         .collect()
