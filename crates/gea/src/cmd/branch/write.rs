@@ -57,8 +57,8 @@ pub struct RenameArgs {
 pub const DELETE_LONG_ABOUT: &str = "\
 Delete branches on the server. Every branch is checked before any is deleted, and the default
 branch is refused, as is one an open pull request is based on or has as its head, in this
-repository or across its fork network: Gitea closes those. --force deletes it even though open pull requests use it, and they will be
-closed.
+repository or across its fork network: Gitea closes those. --force deletes it even though
+open pull requests use it, and they will be closed.
 
   gea branch delete old-feature
   gea branch delete old-a old-b --yes";
@@ -237,6 +237,16 @@ mod tests {
     use gitea_core::context::git::FakeGit;
 
     use super::*;
+
+    /// `branch delete --help` is wrapped as the help around it is: no line past the width of
+    /// its first.
+    #[test]
+    fn the_delete_help_is_wrapped_to_the_width_of_the_rest() {
+        let width = DELETE_LONG_ABOUT.lines().next().map_or(0, str::len);
+        for line in DELETE_LONG_ABOUT.lines() {
+            assert!(line.len() <= width, "{} columns: {line}", line.len());
+        }
+    }
 
     fn found_through(remote: &str) -> RepoSource {
         RepoSource::Remote { remote: remote.to_owned(), score: 3 }
