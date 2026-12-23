@@ -223,10 +223,11 @@ pub const KEPT: &str = "refs/gea/kept";
 const KEEP_ATTEMPTS: usize = 100;
 
 /// The `n`th name [`set_aside`] tries for `branch`'s old tip: one path component under [`KEPT`],
-/// so no two branches' can be a ref and a directory of each other (`/` as `%2F`, and `%` as
-/// `%25` so that stays undone), and from the second on, `@n`, which no branch name escapes to.
+/// so no two branches' can be a ref and a directory of each other (`/` as `%2F`, `@` as `%40`,
+/// and `%` as `%25` so those stay undone), and from the second on, `@n`, which no escaped branch
+/// name has.
 fn kept_name(branch: &str, n: usize) -> String {
-    let leaf = branch.replace('%', "%25").replace('/', "%2F");
+    let leaf = branch.replace('%', "%25").replace('/', "%2F").replace('@', "%40");
     if n == 1 { format!("{KEPT}/{leaf}") } else { format!("{KEPT}/{leaf}@{n}") }
 }
 
@@ -386,6 +387,15 @@ mod tests {
     }
 
     use super::*;
+
+    /// Bug this prevents: a branch named `x@2` kept under the very name `x`'s second set-aside
+    /// takes. `@` is escaped (`%40`), so only a suffix has one.
+    #[test]
+    fn a_branch_with_an_at_sign_never_takes_a_suffixed_name() {
+        assert_eq!(kept_name("x@2", 1), "refs/gea/kept/x%402");
+        assert_eq!(kept_name("x", 2), "refs/gea/kept/x@2");
+        assert_eq!(kept_name("a%40/b@c", 3), "refs/gea/kept/a%2540%2Fb%40c@3");
+    }
 
     /// Bug this prevents: kept refs named after the branch path by path, so `feature` kept
     /// first left `feature/x` nowhere to go (git keeps no ref under another), and the forced
