@@ -315,7 +315,7 @@ fn track(
     // Found again by `pr clean`, `pr merge -d` and `pr list --local` whatever it is named and
     // tracks (`pr/N` tracking a `develop` that is the default branch).
     super::cleanup::record_checkout(git, branch, slug, pr.number)?;
-    if common::head_in_repo(slug, pr) {
+    if common::head_is_base(slug, pr) {
         let head = pr.head.as_ref().map(|h| h.r#ref.clone()).unwrap_or_default();
         if !head.is_empty() {
             git.config_set_local(&format!("branch.{branch}.remote"), remote)?;
@@ -633,7 +633,7 @@ pub(crate) fn local_branch(args: &Args, slug: &RepoSlug, pr: &PullRequest) -> St
     let index = pr.number.get();
     match pr.head.as_ref() {
         Some(head)
-            if common::head_in_repo(slug, pr)
+            if common::head_is_base(slug, pr)
                 && !head.r#ref.is_empty()
                 && !head.r#ref.contains('/')
                 && branch_name_problem(&head.r#ref).is_none()
@@ -695,6 +695,28 @@ mod tests {
             }),
             ..PullRequest::default()
         }
+    }
+
+    /// Bug this prevents: a pull request from the repository itself, reached under its old name
+    /// (a renamed or redirected repository, as typed or as a remote has it), taken for a fork: no
+    /// branch named after its head, no `git push` configured. The head and base repositories the
+    /// pull request reports are compared, by id.
+    #[test]
+    fn a_renamed_repository_is_not_taken_for_a_fork() {
+        let repo = Repository {
+            full_name: "them/proj".to_owned(),
+            id: gitea_core::types::ids::RepoId::new(5),
+            ..Repository::default()
+        };
+        let mut renamed = pr("tabs", Some("them/proj"), 0);
+        if let Some(head) = renamed.head.as_mut() {
+            head.repo = Some(repo.clone());
+            head.repo_id = 5;
+        }
+        renamed.base =
+            Some(PrBranchInfo { repo_id: 5, repo: Some(repo), ..PrBranchInfo::default() });
+        let old_name = RepoSlug::new("them", "old-proj");
+        assert_eq!(local_branch(&args(&["gea"]), &old_name, &renamed), "tabs");
     }
 
     /// The repository the pull requests above are into.
@@ -927,10 +949,10 @@ mod tests {
     #[test]
     fn push_configuration_is_only_written_for_a_same_repository_pull_request() {
         let slug = RepoSlug::new("them", "proj");
-        assert!(common::head_in_repo(&slug, &pr("tabs", Some("them/proj"), 0)));
-        assert!(!common::head_in_repo(&slug, &pr("tabs", Some("alice/proj"), 0)), "a fork");
-        assert!(!common::head_in_repo(&slug, &pr("tabs", None, 0)), "a deleted fork");
-        assert!(!common::head_in_repo(&slug, &pr("", None, 1)), "AGit");
+        assert!(common::head_is_base(&slug, &pr("tabs", Some("them/proj"), 0)));
+        assert!(!common::head_is_base(&slug, &pr("tabs", Some("alice/proj"), 0)), "a fork");
+        assert!(!common::head_is_base(&slug, &pr("tabs", None, 0)), "a deleted fork");
+        assert!(!common::head_is_base(&slug, &pr("", None, 1)), "AGit");
     }
 
     /// Bug this prevents: a pull request from the repository itself being taken for a fork
@@ -940,8 +962,8 @@ mod tests {
     #[test]
     fn the_head_repository_is_compared_ignoring_case() {
         let slug = RepoSlug::new("Them", "Proj");
-        assert!(common::head_in_repo(&slug, &pr("tabs", Some("them/proj"), 0)));
-        assert!(!common::head_in_repo(&slug, &pr("tabs", Some("them/proj2"), 0)));
+        assert!(common::head_is_base(&slug, &pr("tabs", Some("them/proj"), 0)));
+        assert!(!common::head_is_base(&slug, &pr("tabs", Some("them/proj2"), 0)));
     }
 
     #[test]

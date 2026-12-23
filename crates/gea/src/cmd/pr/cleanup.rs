@@ -188,7 +188,7 @@ pub fn find_local(git: &dyn GitCtx, found: &common::Found, by: Match) -> Option<
     // Only a head branch in this repository has a local namesake worth pruning by name. For a
     // fork's pull request (or AGit's, which has no branch), a local branch of the same name —
     // `main`, say — is somebody else's work that merely shares the name.
-    if common::head_in_repo(&found.slug, pr) {
+    if common::head_is_base(&found.slug, pr) {
         let branch = head.r#ref.as_str();
         // By name the branch *is* the head's, whatever it tracks: one started from the base
         // (`git checkout -b topic origin/main`) tracks the base and is still the feature branch.
@@ -228,7 +228,7 @@ pub async fn claimed_elsewhere(
     let (Some(name), Some(head)) = (find_local(git, found, by), pr.head.as_ref()) else {
         return Ok(None);
     };
-    if (common::head_in_repo(&found.slug, pr) && head.r#ref == name)
+    if (common::head_is_base(&found.slug, pr) && head.r#ref == name)
         || recorded_for(git, found).as_deref() == Some(name.as_str())
     {
         return Ok(None);
@@ -257,7 +257,7 @@ pub async fn claimed_elsewhere(
         .filter(|other| other.number != n)
         .filter(|other| {
             other.head.as_ref().is_some_and(|h| {
-                (common::head_in_repo(&found.slug, other) && h.r#ref == name)
+                (common::head_is_base(&found.slug, other) && h.r#ref == name)
                     || (!tip.is_empty() && h.sha == tip)
             })
         })
@@ -619,7 +619,7 @@ pub async fn inspect_remote_head(
         return Ok(Stays(RemoteHead::Agit));
     }
     let Some(head) = pr.head.as_ref() else { return Ok(Stays(RemoteHead::NotOurs)) };
-    if !common::head_in_repo(slug, pr) {
+    if !common::head_is_base(slug, pr) {
         return Ok(Stays(RemoteHead::NotOurs));
     }
     let branch = head.r#ref.clone();
@@ -689,7 +689,7 @@ pub async fn branch_used_by(
         for other in open {
             let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
             let headed = other.head.as_ref().is_some_and(|h| h.r#ref == branch)
-                && common::head_in_repo(slug, &other);
+                && common::head_is_base(slug, &other);
             let how = match (based, headed) {
                 _ if Some(other.number) == this => Use::Reopened,
                 (true, _) => Use::Base,
@@ -701,11 +701,12 @@ pub async fn branch_used_by(
         Ok::<_, gitea_core::Error>(used)
     };
     let parents = || async {
-        let parent = match api.repo().get(&slug.owner, &slug.name).await {
-            Ok(repo) => repo.parent.and_then(|p| p.full_name.parse::<RepoSlug>().ok()),
-            Err(e) if e.answered_not_found() => None,
+        let fork = match api.repo().get(&slug.owner, &slug.name).await {
+            Ok(repo) => repo,
+            Err(e) if e.answered_not_found() => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
+        let parent = fork.parent.as_ref().and_then(|p| p.full_name.parse::<RepoSlug>().ok());
         let Some(parent) = parent else { return Ok(Vec::new()) };
         let open = match open_pull_requests(api, &parent).await {
             Ok(open) => open,
@@ -715,8 +716,10 @@ pub async fn branch_used_by(
         Ok(open
             .into_iter()
             .filter(|other| {
+                // A pull request of the parent's: from this repository (by id, or its canonical
+                // name), not from the parent's own branch of the same name.
                 other.head.as_ref().is_some_and(|h| h.r#ref == branch)
-                    && common::head_in_repo(slug, other)
+                    && common::head_repo_is(other, &fork)
             })
             .map(|other| UsedBy {
                 repo: Some(parent.clone()),
@@ -742,12 +745,15 @@ pub async fn fork_head_in_use(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> R
         .into_iter()
         .filter(|other| other.number != pr.number && !common::is_agit(other))
         .filter(|other| {
+            // The same fork: by id first (a renamed fork keeps it), then by name.
             other.head.as_ref().is_some_and(|h| {
                 h.r#ref == head.r#ref
-                    && h.repo
-                        .as_ref()
-                        .and_then(|r| r.full_name.parse::<RepoSlug>().ok())
-                        .is_some_and(|r| r.same_repo(&fork))
+                    && common::same_repo(h, head).unwrap_or_else(|| {
+                        h.repo
+                            .as_ref()
+                            .and_then(|r| r.full_name.parse::<RepoSlug>().ok())
+                            .is_some_and(|r| r.same_repo(&fork))
+                    })
             })
         })
         .map(|other| UsedBy { repo: None, number: other.number, how: Use::Head })
@@ -950,6 +956,72 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
+
+    /// Bug this prevents: another pull request from the same fork branch missed when the fork
+    /// was renamed (the listings name it differently), as forks were matched by full name: they
+    /// are matched by id first.
+    #[tokio::test]
+    async fn a_renamed_forks_branch_is_found_in_use_by_id() {
+        use crate::cmd::support::testing;
+        let open = r#"[{"number":8,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork-old"}},"base":{"ref":"main","sha":"def"}}]"#;
+        let f =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/up/proj/pulls", move |c| {
+                testing::paged(c, open)
+            });
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr: PullRequest = serde_json::from_str(
+            r#"{"number":7,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def"}}"#,
+        )
+        .unwrap();
+        let used = fork_head_in_use(&api, &RepoSlug::new("up", "proj"), &pr).await.unwrap();
+        assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [8]);
+    }
+
+    /// A fork `me/fork` (id 9) of `up/proj` (id 1), its open pull requests none, and the parent's
+    /// `parent_open`: what `in_use_by` reads for `me/fork`'s branch `topic`.
+    async fn used_in_parent(parent_open: &'static str) -> Vec<UsedBy> {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let fork =
+            r#"{"id":9,"full_name":"me/fork","fork":true,"parent":{"id":1,"full_name":"up/proj"}}"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/fork",
+            Canned::json(200, fork),
+        );
+        let f =
+            testing::on_fn(f, "GET", "/api/v1/repos/me/fork/pulls", |c| testing::paged(c, "[]"));
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", move |c| {
+            testing::paged(c, parent_open)
+        });
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
+        in_use_by(&api, &RepoSlug::new("me", "fork"), &pr, "topic").await.unwrap()
+    }
+
+    /// Bug this prevents: a pull request in the parent repository from the fork's branch went
+    /// unseen (it was asked whether its head repository was its own base, the parent), so the
+    /// fork's branch could be deleted under it. Asked whether it comes from the fork: kept.
+    #[tokio::test]
+    async fn a_parent_pull_request_from_the_forks_branch_keeps_it() {
+        let used = used_in_parent(
+            r#"[{"number":7,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#,
+        )
+        .await;
+        assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [7]);
+    }
+
+    /// Bug this prevents, the other way: the parent's own branch of the same name, the head of a
+    /// pull request of its own, taken for the fork's.
+    #[tokio::test]
+    async fn a_parent_pull_request_from_its_own_branch_of_that_name_does_not_keep_the_forks() {
+        let used = used_in_parent(
+            r#"[{"number":8,"state":"open","head":{"ref":"topic","label":"topic","sha":"abc","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#,
+        )
+        .await;
+        assert!(used.is_empty(), "{:?}", used.iter().map(|u| u.number.get()).collect::<Vec<_>>());
+    }
 
     /// Bug this prevents, confirmed with real git: on `topic` with an edit to `docs/x`, `pr
     /// clean` for a pull request based on `docs`, a branch this clone does not have. `git

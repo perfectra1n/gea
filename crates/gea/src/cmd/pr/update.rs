@@ -138,7 +138,7 @@ fn checkout_is_the_head(
     else {
         return false;
     };
-    if common::head_in_repo(&found.slug, &found.pr) && current == head.r#ref {
+    if common::head_is_base(&found.slug, &found.pr) && current == head.r#ref {
         return true;
     }
     git.local_branches().unwrap_or_default().iter().any(|b| {

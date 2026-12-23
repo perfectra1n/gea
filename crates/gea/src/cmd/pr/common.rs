@@ -323,7 +323,7 @@ pub fn heads_branch(
     pr: &PullRequest,
 ) -> bool {
     let Some(head) = pr.head.as_ref() else { return false };
-    if head_in_repo(slug, pr) {
+    if head_is_base(slug, pr) {
         return head.r#ref == branch;
     }
     if branch.contains(':') && head.label == branch {
@@ -406,19 +406,63 @@ pub fn is_agit(pr: &PullRequest) -> bool {
     pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
 }
 
-/// Whether the pull request's head branch lives in `slug`, the repository it targets.
+/// The repository a side of a pull request (its head or base) is in, as the pull request says:
+/// its id, where known, and its full name.
+fn repo_of(side: &gitea_model::PrBranchInfo) -> (Option<i64>, Option<&str>) {
+    let repo = side.repo.as_ref();
+    // Only ids above 0 are ids: Gitea says -1 for a head repository that is gone.
+    let id = Some(side.repo_id)
+        .filter(|id| *id > 0)
+        .or_else(|| repo.map(|r| r.id.get()).filter(|id| *id > 0));
+    let name = repo.map(|r| r.full_name.as_str()).filter(|n| !n.is_empty());
+    (id, name)
+}
+
+/// Whether two sides of pull requests are in one repository, by what they say: by id where
+/// both are known, else by full name; `None` when they do not say enough to tell.
+pub fn same_repo(a: &gitea_model::PrBranchInfo, b: &gitea_model::PrBranchInfo) -> Option<bool> {
+    match (repo_of(a), repo_of(b)) {
+        ((Some(x), _), (Some(y), _)) => Some(x == y),
+        ((_, Some(x)), (_, Some(y))) => Some(x.eq_ignore_ascii_case(y)),
+        _ => None,
+    }
+}
+
+/// Whether the pull request comes from its own base repository (`slug`, as it was found): "is
+/// this pull request from the repository itself?". By what the pull request says of its head
+/// and base, not by the name typed (`-R`, a remote): a renamed or redirected repository is still
+/// itself. The name typed only when the pull request says neither.
 ///
 /// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
 /// fork is foreign, the conservative direction for every caller — configuring a push, or
 /// deleting a branch.
-pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
+pub fn head_is_base(slug: &RepoSlug, pr: &PullRequest) -> bool {
     if is_agit(pr) {
         return false;
     }
-    pr.head
+    let Some((head, head_repo)) = pr.head.as_ref().and_then(|h| Some((h, h.repo.as_ref()?))) else {
+        return false;
+    };
+    pr.base
         .as_ref()
-        .and_then(|h| h.repo.as_ref())
-        .is_some_and(|repo| slug.is_full_name(&repo.full_name))
+        .and_then(|base| same_repo(head, base))
+        .unwrap_or_else(|| slug.is_full_name(&head_repo.full_name))
+}
+
+/// Whether the pull request comes from `repo`, a repository other than (or not known to be) its
+/// own base: "does this pull request come from repository X?", as a parent's pull request from a
+/// fork's branch. By id where both are known, else by full name against `repo`'s canonical one.
+pub fn head_repo_is(pr: &PullRequest, repo: &gitea_model::Repository) -> bool {
+    if is_agit(pr) {
+        return false;
+    }
+    let Some(head) = pr.head.as_ref().filter(|h| h.repo.is_some()) else { return false };
+    let (head_id, head_name) = repo_of(head);
+    let id = Some(repo.id.get()).filter(|id| *id > 0);
+    match (head_id, id) {
+        (Some(h), Some(r)) => h == r,
+        _ => head_name.is_some_and(|h| h.eq_ignore_ascii_case(&repo.full_name)),
+    }
 }
 
 // -------------------------------------------------------------------------------------- vocabulary
@@ -1156,6 +1200,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// Bug this prevents: Gitea's -1 (a deleted head repository) taken for an id, so two sides
+    /// both saying -1 were "one repository" though their names differ: only ids above 0 count.
+    #[test]
+    fn only_positive_repository_ids_count() {
+        let side = |id: i64, name: &str| gitea_model::PrBranchInfo {
+            repo_id: id,
+            repo: Some(gitea_model::Repository {
+                full_name: name.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(same_repo(&side(-1, "o/r"), &side(-1, "o/x")), Some(false));
+        assert_eq!(same_repo(&side(-1, "o/r"), &side(5, "o/r")), Some(true));
+    }
     #[test]
     fn no_match_is_a_not_found_with_exit_code_five() {
         let e = no_pull_request_for(&RepoSlug::new("o", "r"), "nope", false);

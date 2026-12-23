@@ -301,7 +301,7 @@ async fn delete_head_branch(
         support::note(rt.term(), "its head branch is already deleted");
         return Ok(());
     }
-    if !super::common::head_in_repo(slug, pr) {
+    if !super::common::head_is_base(slug, pr) {
         support::note(rt.term(), "the head branch is in another repository, so it was left alone");
         return Ok(());
     }
@@ -367,11 +367,31 @@ async fn kept(
                 ));
             }
         };
+    // A side in this repository: by what the pull requests say (`pr` is in it: its base), the
+    // name typed only when they do not; a renamed or redirected repository is still itself.
+    // This repository as read (its id), for a side whose base says nothing of it.
+    let this = match api.repo().get(o, r).await {
+        Ok(repo) => repo,
+        Err(e) => return Some(format!("kept branch {branch}: {slug} could not be read ({e})")),
+    };
+    let by_id = |b: &gitea_model::PrBranchInfo| {
+        let side = Some(b.repo_id)
+            .filter(|id| *id > 0)
+            .or_else(|| b.repo.as_ref().map(|r| r.id.get()).filter(|id| *id > 0));
+        let here = Some(this.id.get()).filter(|id| *id > 0);
+        side.zip(here).map(|(a, b)| a == b)
+    };
+    let here = |b: &gitea_model::PrBranchInfo| {
+        pr.base
+            .as_ref()
+            .and_then(|base| super::common::same_repo(b, base))
+            .or_else(|| by_id(b))
+            .unwrap_or_else(|| {
+                b.repo.as_ref().is_none_or(|repo| slug.is_full_name(&repo.full_name))
+            })
+    };
     let uses = |side: Option<&gitea_model::PrBranchInfo>| {
-        side.is_some_and(|b| {
-            b.r#ref == branch
-                && b.repo.as_ref().is_none_or(|repo| slug.is_full_name(&repo.full_name))
-        })
+        side.is_some_and(|b| b.r#ref == branch && here(b))
     };
     let users: Vec<String> = open
         .iter()
@@ -386,13 +406,12 @@ async fn kept(
         ));
     }
     // In a fork, a pull request into the parent may come from this branch too.
-    let parent = match api.repo().get(o, r).await {
-        Ok(repo) => repo.parent.map(|p| p.full_name),
-        Err(e) => return Some(format!("kept branch {branch}: {slug} could not be read ({e})")),
-    };
-    let parent = parent?;
+    let parent = this.parent.clone().map(|p| p.full_name)?;
+    // Said as the server named it, made inert; read by its name as given.
+    let shown = crate::output::table::defang_line(&parent);
     let Some((po, pn)) = parent.split_once('/') else {
-        return Some(format!("kept branch {branch}: its parent {parent:?} is not owner/name"));
+        let quoted = crate::output::table::defang_quoted(&parent);
+        return Some(format!("kept branch {branch}: its parent {quoted} is not owner/name"));
     };
     let upstream: Vec<PullRequest> = match api
         .repo()
@@ -403,7 +422,7 @@ async fn kept(
         Ok(open) => open,
         Err(e) => {
             return Some(format!(
-                "kept branch {branch}: the open pull requests of {parent}, which this repository \
+                "kept branch {branch}: the open pull requests of {shown}, which this repository \
                      is a fork of, could not be read ({e})"
             ));
         }
@@ -411,12 +430,10 @@ async fn kept(
     let from_here: Vec<String> = upstream
         .iter()
         .filter(|other| {
-            other.head.as_ref().is_some_and(|h| {
-                h.r#ref == branch
-                    && h.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
-            })
+            other.head.as_ref().is_some_and(|h| h.r#ref == branch)
+                && super::common::head_repo_is(other, &this)
         })
-        .map(|other| format!("{parent}#{}", other.number))
+        .map(|other| format!("{shown}#{}", other.number))
         .collect();
     (!from_here.is_empty()).then(|| {
         format!("kept branch {branch}: open pull request {} comes from it", from_here.join(", "))
@@ -1061,6 +1078,80 @@ mod tests {
                 testing::requests(&fake).into_iter().filter(|r| !r.starts_with("GET")).collect();
             assert_eq!(writes.is_empty(), !deleted, "{writes:?}");
         }
+    }
+
+    /// Bug this prevents: `pr close 9 -d -R o/old`, the repository since renamed `o/r`, deleting
+    /// a branch another open pull request is based on: its users were found by the name typed,
+    /// which the pull requests do not carry. They are found by the repository's id.
+    #[tokio::test]
+    async fn a_renamed_repositorys_branch_users_are_found() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let repo = r#"{"id":5,"full_name":"o/r"}"#;
+        let side = |r: &str| {
+            format!(
+                r#"{{"ref":"{r}","sha":"abc","repo_id":5,"repo":{{"id":5,"full_name":"o/r"}}}}"#
+            )
+        };
+        let open = format!(
+            r#"[{{"number":6,"state":"open","head":{},"base":{}}}]"#,
+            side("b6"),
+            side("b9")
+        );
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/old/branches/b9",
+            Canned::json(200, r#"{"name":"b9","commit":{"id":"abc"}}"#),
+        );
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/o/old/pulls", move |c| {
+            testing::paged(c, &open)
+        });
+        let f = testing::on(f, "GET", "/api/v1/repos/o/old", Canned::json(200, repo));
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr: PullRequest = serde_json::from_str(&format!(
+            r#"{{"number":9,"state":"open","head":{},"base":{}}}"#,
+            side("b9"),
+            side("main")
+        ))
+        .unwrap();
+        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await;
+        assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
+    }
+
+    /// Bug this prevents: with the pull request saying nothing of its base repository, another
+    /// pull request's side was matched by the name typed (`-R o/old`, since renamed): by the
+    /// repository's id, as read, where the side says its id.
+    #[tokio::test]
+    async fn a_side_is_matched_by_the_repositorys_id_when_the_base_says_nothing() {
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let open = r#"[{"number":6,"state":"open","head":{"ref":"b6","sha":"abc","repo_id":5,"repo":{"id":5,"full_name":"o/r"}},"base":{"ref":"b9","sha":"abc","repo_id":5,"repo":{"id":5,"full_name":"o/r"}}}]"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/old/branches/b9",
+            Canned::json(200, r#"{"name":"b9","commit":{"id":"abc"}}"#),
+        );
+        let f =
+            testing::on_fn(f, "GET", "/api/v1/repos/o/old/pulls", move |c| testing::paged(c, open));
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/o/old",
+            Canned::json(200, r#"{"id":5,"full_name":"o/r"}"#),
+        );
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr: PullRequest = serde_json::from_str(
+            r#"{"number":9,"state":"open","head":{"ref":"b9","sha":"abc"},"base":{"ref":"main","sha":"def"}}"#,
+        )
+        .unwrap();
+        let why = kept(&api, &RepoSlug::new("o", "old"), &pr, "b9", Since::JustClosed).await;
+        assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
     }
 
     /// A head whose branch Gitea already deleted reads as `refs/pull/N/head`: nothing is asked
