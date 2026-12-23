@@ -1783,11 +1783,15 @@ pub fn landed_commits(
 /// refused too.
 fn refuse_merges_of_their_own(git: &dyn GitCtx, range: &str) -> Result<()> {
     let merges = git.stdout_of(&["rev-list", "--merges", "--parents", range, "--"])?;
+    // `merge-tree --write-tree`, which tells a merge's own changes, is git 2.38's.
+    let can_tell =
+        git.git_version().is_none_or(|v| v >= gitea_core::context::git::GitVersion(2, 38));
     let mut own: Vec<(String, String)> = Vec::new();
     for line in merges.lines() {
         let ids: Vec<&str> = line.split_whitespace().collect();
         let Some((merge, parents)) = ids.split_first() else { continue };
-        if let [first, second] = parents
+        if can_tell
+            && let [first, second] = parents
             && clean_merge(git, merge, first, second)?
         {
             continue;
@@ -1797,6 +1801,17 @@ fn refuse_merges_of_their_own(git: &dyn GitCtx, range: &str) -> Result<()> {
     }
     if own.is_empty() {
         return Ok(());
+    }
+    if !can_tell {
+        return Err(usage(format!(
+            "the pull request's commits include {} merge commit(s): {}; whether one changed \
+             anything of its own (a resolved conflict) could not be checked, which takes git 2.38 \
+             or later (`merge-tree --write-tree`), and picking the commits around it would leave \
+             such a change out. Backport it by hand (`git cherry-pick -x -m 1 <merge>` takes a \
+             merge's changes along with its side's), or with a newer git",
+            own.len(),
+            support::name_commits(&own)
+        )));
     }
     Err(usage(format!(
         "the pull request's commits include {} merge commit(s) with changes of their own (a \
@@ -2122,6 +2137,22 @@ mod tests {
         let lines = git.command_lines().join("\n");
         assert!(lines.contains("rev-list --merges --parents M^1..M^2 --"), "{lines}");
         assert!(!lines.contains("rev-list --merges --parents M^1..M --"), "{lines}");
+    }
+
+    /// Bug this prevents: a merge refused as one "with changes of its own" on a git before 2.38,
+    /// which has no `merge-tree --write-tree` to tell, so the refusal was wrong about why. It
+    /// says the merge could not be checked on this git, and names the version that can.
+    #[test]
+    fn a_merge_an_old_git_cannot_check_is_said_so() {
+        let git = FakeGit::repo()
+            .with_version("git version 2.34.1")
+            .with_response(out("M P1 P2")) // rev-list --merges --parents
+            .with_response(out("merge main")); // its subject
+        let e = refuse_merges_of_their_own(&git, "a..b").expect_err("cannot tell");
+        let said = e.to_string();
+        assert!(said.contains("git 2.38"), "{said}");
+        assert!(said.contains("could not be checked"), "{said}");
+        assert!(!git.command_lines().iter().any(|l| l.starts_with("merge-tree")), "not asked");
     }
 
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
