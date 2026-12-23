@@ -217,6 +217,18 @@ Check 'a whole quoted value completes as its value' ($whole -contains 'b.test') 
 $eq = Complete "gea issue list --host='b"
 Check 'a quote opened after = is not part of the value' ($eq -contains '--host=b.test') "$eq"
 
+# PowerShell takes the curly quotes for quotes too (U+2018 to U+201E): one opened, alone or after
+# `=`, is not part of the value either.
+$lsquo = [char]0x2018
+$ldquo = [char]0x201C
+# With the cursor inside the word, which is cut at the cursor rather than read as a value.
+$line = "gea issue list --host $($lsquo)b.t$($lsquo) --web"
+$curly = Complete $line ("gea issue list --host $($lsquo)b".Length)
+Check 'a value opened with a curly quote completes' (@($curly | Where-Object { $_ -match 'b\.test' }).Count -gt 0) "$curly"
+$line = "gea issue list --host=$($ldquo)b.t$([char]0x201D) --web"
+$curlyEq = Complete $line ("gea issue list --host=$($ldquo)b".Length)
+Check 'a curly quote opened after = is not part of the value' (@($curlyEq | Where-Object { $_ -match 'b\.test' }).Count -gt 0) "$curlyEq"
+
 # A string with a variable in it PowerShell replaces whole, losing the variable: nothing is
 # offered for it.
 $var = Complete 'gea issue list --json "$x,ti'

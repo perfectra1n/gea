@@ -305,7 +305,8 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
 
     # The words up to the cursor, read from the parsed line and never run: the word under the
     # cursor last, as typed up to the cursor; an empty one after a space.
-    $quotes = [char[]]@([char]39, [char]34)
+    # The quotes PowerShell reads: ' and ", and the curly ones it takes for them (U+2018 to U+201E).
+    $quotes = [char[]]@(39, 34, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x201E)
     $words = [System.Collections.Generic.List[string]]::new()
     $current = $false
     foreach ($element in $commandAst.CommandElements) {
@@ -819,6 +820,17 @@ mod tests {
     /// script. gea's own script takes the words from the parsed command's elements as text,
     /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
     /// evaluates the line.
+    /// Bug this prevents: a value opened with a curly quote (`--host ‘b`, `--host=“b`), which
+    /// PowerShell takes for a quote, sent to gea with that quote as part of what was typed, so
+    /// it completed nothing. The script strips them as it does ' and ".
+    #[test]
+    fn the_powershell_script_knows_the_curly_quotes() {
+        let ps = script(Shell::PowerShell, true);
+        for c in ["0x2018", "0x2019", "0x201A", "0x201B", "0x201C", "0x201D", "0x201E"] {
+            assert!(ps.contains(c), "{c}: {ps}");
+        }
+    }
+
     /// Bug this prevents: setting `[Console]::OutputEncoding` throwing where there is no console
     /// (PowerShell ISE), in the `finally`, before the variables were put back, so
     /// `GEA_COMPLETE` stayed set and every later `gea` in the session answered as the completion
