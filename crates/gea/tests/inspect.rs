@@ -533,6 +533,42 @@ fn a_bare_gea_with_the_variable_set_prints_the_script() {
     assert!(text(&out.stdout).starts_with("gea "), "{}", text(&out.stdout));
 }
 
+/// Bug this prevents: the release archives shipping a PowerShell script that calls a path
+/// on the machine that built them. The guard `mise run dist-completions` runs refuses a script
+/// that names any program but the bare `gea`, however the path is written into it.
+#[cfg(unix)]
+#[test]
+fn the_release_guard_refuses_a_powershell_script_that_names_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/check-dist-completions.sh");
+    let gea = assert_cmd::cargo::cargo_bin("gea");
+    let write = |program: &std::path::Path, path_var: &std::ffi::OsStr| {
+        let out = std::process::Command::new(program)
+            .args(["completion", "powershell"])
+            .env("PATH", path_var)
+            .env("GEA_CONFIG_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let file = dir.path().join("gea.powershell");
+        std::fs::write(&file, &out.stdout).unwrap();
+        file
+    };
+    let run_guard = |file: &std::path::Path| {
+        std::process::Command::new("sh").arg(&guard).arg(file).status().unwrap().success()
+    };
+    // Written by the binary named by its path: the script names that path, and is refused.
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    assert!(!run_guard(&write(&gea, &path_var)), "a script naming a path passed the guard");
+    // Written by a bare `gea` found on PATH, as the task writes them: it names none.
+    let bin = gea.parent().unwrap().to_path_buf();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&path_var));
+    let joined = std::env::join_paths(paths).unwrap();
+    assert!(run_guard(&write(std::path::Path::new("gea"), &joined)), "the release script failed");
+}
+
 /// A script `gea completion` writes (as an install or `gea upgrade` writes it) is one the doctor
 /// calls current; one an older gea left is a warning with the command that regenerates it.
 #[test]

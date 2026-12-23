@@ -1022,10 +1022,7 @@ bin="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)"
 for shell in bash zsh fish powershell elvish; do
   PATH="$bin:$PATH" gea completion "$shell" > "$out/gea.$shell"
 done
-if grep -q "program = '/" "$out/gea.powershell"; then
-  echo "error: the PowerShell script names a path from this machine" >&2
-  exit 1
-fi
+sh scripts/check-dist-completions.sh "$out/gea.powershell"
 ls -la "$out"
 '''
 
