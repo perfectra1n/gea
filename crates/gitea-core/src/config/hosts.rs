@@ -215,8 +215,9 @@ impl HostKey {
 /// Has `merged`'s `active` name a host it saves: this run's choice of a host another gea removed
 /// meanwhile (`auth switch b` racing `auth logout --host b`) would leave a file naming a host it
 /// does not have. The host the other gea left active (`theirs`) is kept when it is saved, else
-/// the first host left, and it is said.
-fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) {
+/// the first host left, and the note saying so returned, for the caller to say once the file is
+/// written.
+fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) -> Option<String> {
     let names: Vec<String> = merged
         .get("hosts")
         .and_then(toml::Value::as_array)
@@ -230,11 +231,9 @@ fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) {
     let saved = |active: &str| {
         names.iter().any(|n| n == active || HostKey::saved(n).same_host(active, HostPart::Site))
     };
-    let Some(active) = merged.get("active").and_then(toml::Value::as_str).map(str::to_owned) else {
-        return;
-    };
+    let active = merged.get("active").and_then(toml::Value::as_str).map(str::to_owned)?;
     if saved(&active) {
-        return;
+        return None;
     }
     let instead = theirs.filter(|t| saved(t)).map(str::to_owned).or_else(|| names.first().cloned());
     let now = match &instead {
@@ -248,9 +247,9 @@ fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) {
         }
     };
     // raw on purpose: the names hosts.toml saves, which the user gave
-    super::save_note(&format!(
+    Some(format!(
         "warning: {active} was not made the active host: another gea removed it meanwhile; {now}"
-    ));
+    ))
 }
 
 /// Two entries of `hosts.toml` breaking a rule every change keeps alone, for
@@ -1018,19 +1017,23 @@ impl Hosts {
                 let theirs_active = theirs_active.map(str::to_owned);
                 let (mut merged, gone) = super::save::merged(&base, &ours, theirs);
                 self.bring_back_logged_in(&mut merged, &ours);
-                keep_active_saved(&mut merged, theirs_active.as_deref());
+                // Said once the file is written, never for a save refused before it is.
+                let mut notes: Vec<String> =
+                    keep_active_saved(&mut merged, theirs_active.as_deref()).into_iter().collect();
                 // A change to what another gea removed meanwhile stays out with it, and is said.
-                for what in gone.iter().filter(|g| !self.brought_back(g)) {
-                    super::save_note(&format!(
+                notes.extend(gone.iter().filter(|g| !self.brought_back(g)).map(|what| {
+                    format!(
                         "warning: the change to {what} was not saved: another gea logged it out \
                          or removed it meanwhile"
-                    ));
-                }
+                    )
+                }));
                 let text = toml::to_string_pretty(&merged).map_err(serialize)?;
                 // Each run kept the rules alone; the two together may not: checked on what
                 // would be written, before anything is.
-                let notes = Self::read(&self.path, Some(text.clone()))?
-                    .keeps_its_rules(&[&loaded, &saved, self], !self.logged_in.is_empty())?;
+                notes.extend(
+                    Self::read(&self.path, Some(text.clone()))?
+                        .keeps_its_rules(&[&loaded, &saved, self], !self.logged_in.is_empty())?,
+                );
                 (text, notes)
             }
         };
@@ -3487,6 +3490,33 @@ kind = "pat"
         let e = h.save().unwrap_err().to_string();
         assert!(e.contains("a.example") && e.contains("b.example") && e.contains("forge"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    /// Bug this prevents: a save refused after the merge (the two runs' changes breaking a rule
+    /// together) still saying what it "kept" or "did not save", about a file it never wrote.
+    /// What a save says, it says once the file is written.
+    #[test]
+    fn a_refused_merge_says_nothing_about_what_it_would_have_written() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                     [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n\n\
+                     [[hosts]]\nname = \"c.example\"\nurl = \"https://c.example\"\n";
+        std::fs::write(&path, start).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea removes c and moves b to a's https address meanwhile.
+        let theirs = "[[hosts]]\nname = \"a.example\"\nurl = \"http://a.example\"\n\n\
+                      [[hosts]]\nname = \"b.example\"\nurl = \"https://a.example\"\n";
+        std::fs::write(&path, theirs).unwrap();
+        let c = HostKey::parse("c.example").unwrap();
+        h.instance_set(&c, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        h.move_to_https("https://a.example").unwrap();
+        assert!(h.save().is_err(), "two at one address");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        let said = SAID.lock().unwrap().clone();
+        assert!(said.is_empty(), "{said:?}");
     }
 
     /// Bug this prevents: `auth switch b` racing `auth logout --host b` in another gea, the merge
