@@ -295,7 +295,9 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
         let dotted =
             matches!(&args.target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
         let asks = needs_ref(args) && ref_flag(args).is_none() || dotted;
-        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await?;
+        // An address to open needs no answer from the server: one that refuses the question
+        // (a token it rejects) leaves the pin counting, as one that cannot answer does.
+        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await.unwrap_or(true);
         let cwd = working_dir(rt, here, args.target.as_ref())?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
         let url = build_url(root, args, &resolve_ref(rt, args, &ctx, here).await?, &cwd)?;
@@ -1026,6 +1028,28 @@ mod output_contract {
         // Asked once at most, for the one verdict; never again once the server could not say.
         let asked: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
         assert!(asked.iter().filter(|p| p.contains("/repos/me/r")).count() <= 1, "{asked:?}");
+    }
+
+    /// Bug this prevents: browse failing for a pinned fork whose server refuses the token
+    /// (401) on the question of whether the fork is its upstream's checkout: an address to
+    /// open needs no answer from the server, and the pin counts where it cannot say.
+    #[test]
+    fn a_refused_question_about_the_checkout_still_browses() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let fake = Arc::new(t::on(
+            t::transport(),
+            "GET",
+            "/api/v1/repos/me/r",
+            gitea_core::http::transport::Canned::json(401, r#"{"message":"token is required"}"#),
+        ));
+        let (result, printed) = t::run_captured(&["browse", "-n", "./x.md"], fake, fork);
+        result.expect("browsed");
+        assert!(printed.ends_with("/x.md\n"), "{printed}");
     }
 
     /// Bug this prevents: browse asking the server whether a pinned fork is a checkout of its
