@@ -633,8 +633,9 @@ fn named_user(
     // git sends `username` alike whether the remote's URL named it (`bob@host`), which binds, or
     // `credential.username` in its configuration did, which may be meant for another site. One
     // that is no login here and equals git's own unscoped `credential.username`, and that
-    // neither a `credential.<url>.username` for this address nor a remote's URL here names, is
-    // the configuration's default: passed over, and said. Any other
+    // neither a `credential.<url>.username` for this address nor a remote's URL in the checkout
+    // git runs in names, is the configuration's default: passed over, and said. Outside a
+    // checkout, where no remote can say, it is not. Any other
     // name no login has gets nothing, said.
     let saved_here = |n: &str| {
         setup
@@ -649,7 +650,7 @@ fn named_user(
             let address = format!("{}://{host}/{path}", request.get("protocol").unwrap_or("https"));
             if configured_username(&address).is_some_and(|c| c.eq_ignore_ascii_case(&n))
                 && !scoped_here(&address, &n)
-                && !a_remote_names(key, &n)
+                && a_remote_names(key, &n) == Some(false)
             {
                 say(
                     format!(
@@ -676,14 +677,13 @@ fn named_user(
 
 /// Whether a remote of the checkout git runs in names `user` in its URL for the instance `key`
 /// (`http://user@host/…`, as `url` or `pushurl`): a name that binds, even where
-/// `credential.username` says it too. git sends the helper no URL, only the name.
-fn a_remote_names(key: &gitea_core::config::HostKey, user: &str) -> bool {
-    let Ok(remotes) =
-        crate::runtime::work_dir_git().config_get_regexp(r"^remote\..*\.(url|pushurl)$")
-    else {
-        return false;
-    };
-    remotes.iter().filter_map(|(_, url)| url::Url::parse(url).ok()).any(|url| {
+/// `credential.username` says it too. git sends the helper no URL, only the name. `None` when
+/// that cannot be told: git runs in no checkout, or its remotes cannot be read.
+fn a_remote_names(key: &gitea_core::config::HostKey, user: &str) -> Option<bool> {
+    let git = crate::runtime::work_dir_git();
+    git.git_dir().ok().flatten()?;
+    let remotes = git.config_get_regexp(r"^remote\..*\.(url|pushurl)$").ok()?;
+    Some(remotes.iter().filter_map(|(_, url)| url::Url::parse(url).ok()).any(|url| {
         let authority = match (url.host_str(), url.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
             (Some(host), None) => host.to_owned(),
@@ -692,7 +692,7 @@ fn a_remote_names(key: &gitea_core::config::HostKey, user: &str) -> bool {
         matches!(url.scheme(), "http" | "https")
             && url.username().eq_ignore_ascii_case(user)
             && key.same_host(&authority, gitea_core::config::HostPart::Authority)
-    })
+    }))
 }
 
 /// Whether a `credential.<url>.username` of `user` is set for a URL that matches `address`, as

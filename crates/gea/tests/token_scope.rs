@@ -1890,8 +1890,12 @@ fn a_configured_credential_username_is_no_binding_name() {
         .expect("git runs")
         .success();
     assert!(ok);
-    let get = |request: &str| {
+    // Asked as git asks, from a checkout whose remote names no user.
+    let plain = tmp();
+    let plain = checkout(plain.path(), "http://127.0.0.1:9/o/r.git");
+    let get_in = |at: &std::path::Path, request: &str| {
         let out = cmd(dir.path())
+            .current_dir(at)
             .env("HOME", dir.path())
             .args(["auth", "git-credential", "get"])
             .write_stdin(format!("protocol=http\nhost=127.0.0.1:9\n{request}\n"))
@@ -1902,9 +1906,16 @@ fn a_configured_credential_username_is_no_binding_name() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
+    let get = |request: &str| get_in(&plain, request);
     let (said, why) = get("username=jdoe\n");
     assert!(said.contains("password=me-token\n") && said.contains("username=me\n"), "{said}{why}");
     assert!(why.contains("credential.username"), "{why}");
+    // Bug this prevents: the default passed over where no checkout's remotes could say whether
+    // a URL names the user (git asked from outside one), answering as the host's login. Where
+    // that cannot be told, nothing is answered.
+    let (said, why) = get_in(dir.path(), "username=jdoe\n");
+    assert_eq!(said, "", "{why}");
+    assert!(why.contains("no login"), "{why}");
     let (said, why) = get("username=eve\n");
     assert_eq!(said, "");
     assert!(why.contains("no login"), "{why}");
