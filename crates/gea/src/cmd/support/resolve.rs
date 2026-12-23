@@ -1416,7 +1416,7 @@ pub async fn scan_for_branch(
     branch: &str,
     how: PrForBranch,
 ) -> Result<BranchScan> {
-    let keep = |pr: &PullRequest| !how.base_repo_only || head_is_base_repo(pr, slug);
+    let keep = |pr: &PullRequest| !how.base_repo_only || head_is_base(slug, pr);
     scan_for_branch_where(api, slug, branch, how, keep).await
 }
 
@@ -1452,20 +1452,72 @@ pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
         || head.label.rsplit_once(':').is_some_and(|(_, b)| b == branch)
 }
 
-/// Whether the pull request's head branch lives in the repository it targets — not a fork's.
+/// Whether the pull request arrived over AGit, with no branch in any repository.
 ///
-/// Repository ids when the server sends both (a renamed or transferred repository keeps its id);
-/// otherwise the head repository's `full_name` against `slug`, case-insensitively as Gitea's names
-/// are. When neither is known the answer is no: a wrong yes would report another repository's
-/// branch as this one's.
-fn head_is_base_repo(pr: &PullRequest, slug: &RepoSlug) -> bool {
-    let Some(head) = &pr.head else { return false };
-    let base_id = pr.base.as_ref().map_or(0, |b| b.repo_id);
-    let head_id = head.repo.as_ref().map_or(head.repo_id, |r| r.id.get());
-    if base_id != 0 && head_id != 0 {
-        return base_id == head_id;
+/// Gitea's API has no field for this. What it does is blank the head's `label` (the branch
+/// name) for an AGit pull request and point `ref` at `refs/pull/<n>/head`; an ordinary pull
+/// request whose branch was since deleted keeps its `label`, which is what tells the two apart.
+pub fn is_agit(pr: &PullRequest) -> bool {
+    pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
+}
+
+/// The repository a side of a pull request (its head or base) is in, as the pull request says:
+/// its id, where known, and its full name.
+fn repo_of(side: &gitea_model::PrBranchInfo) -> (Option<i64>, Option<&str>) {
+    let repo = side.repo.as_ref();
+    // Only ids above 0 are ids: Gitea says -1 for a head repository that is gone.
+    let id = Some(side.repo_id)
+        .filter(|id| *id > 0)
+        .or_else(|| repo.map(|r| r.id.get()).filter(|id| *id > 0));
+    let name = repo.map(|r| r.full_name.as_str()).filter(|n| !n.is_empty());
+    (id, name)
+}
+
+/// Whether two sides of pull requests are in one repository, by what they say: by id where
+/// both are known, else by full name; `None` when they do not say enough to tell.
+pub fn same_repo(a: &gitea_model::PrBranchInfo, b: &gitea_model::PrBranchInfo) -> Option<bool> {
+    match (repo_of(a), repo_of(b)) {
+        ((Some(x), _), (Some(y), _)) => Some(x == y),
+        ((_, Some(x)), (_, Some(y))) => Some(x.eq_ignore_ascii_case(y)),
+        _ => None,
     }
-    head.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
+}
+
+/// Whether the pull request comes from its own base repository (`slug`, as it was found): "is
+/// this pull request from the repository itself?". By what the pull request says of its head
+/// and base, not by the name typed (`-R`, a remote): a renamed or redirected repository is still
+/// itself. The name typed only when the pull request says neither.
+///
+/// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
+/// fork is foreign, the conservative direction for every caller — configuring a push, or
+/// deleting a branch.
+pub fn head_is_base(slug: &RepoSlug, pr: &PullRequest) -> bool {
+    if is_agit(pr) {
+        return false;
+    }
+    let Some((head, head_repo)) = pr.head.as_ref().and_then(|h| Some((h, h.repo.as_ref()?))) else {
+        return false;
+    };
+    pr.base
+        .as_ref()
+        .and_then(|base| same_repo(head, base))
+        .unwrap_or_else(|| slug.is_full_name(&head_repo.full_name))
+}
+
+/// Whether the pull request comes from `repo`, a repository other than (or not known to be) its
+/// own base: "does this pull request come from repository X?", as a parent's pull request from a
+/// fork's branch. By id where both are known, else by full name against `repo`'s canonical one.
+pub fn head_repo_is(pr: &PullRequest, repo: &gitea_model::Repository) -> bool {
+    if is_agit(pr) {
+        return false;
+    }
+    let Some(head) = pr.head.as_ref().filter(|h| h.repo.is_some()) else { return false };
+    let (head_id, head_name) = repo_of(head);
+    let id = Some(repo.id.get()).filter(|id| *id > 0);
+    match (head_id, id) {
+        (Some(h), Some(r)) => h == r,
+        _ => head_name.is_some_and(|h| h.eq_ignore_ascii_case(&repo.full_name)),
+    }
 }
 
 /// Open before closed; among equals, the highest number.
@@ -2047,16 +2099,39 @@ mod tests {
     #[test]
     fn the_head_repository_is_matched_by_id_else_by_name() {
         let slug = RepoSlug::new("o", "r");
-        let same = pr(r#"{"number":1,"base":{"repo_id":1},"head":{"ref":"main","repo_id":1}}"#);
-        let fork = pr(r#"{"number":1,"base":{"repo_id":1},"head":{"ref":"main","repo_id":2}}"#);
+        let same = pr(
+            r#"{"number":1,"base":{"repo_id":1},"head":{"ref":"main","repo_id":1,"repo":{"id":1}}}"#,
+        );
+        let fork = pr(
+            r#"{"number":1,"base":{"repo_id":1},"head":{"ref":"main","repo_id":2,"repo":{"id":2}}}"#,
+        );
         let named = pr(r#"{"number":1,"head":{"ref":"x","repo":{"full_name":"O/R"}}}"#);
         let other = pr(r#"{"number":1,"head":{"ref":"x","repo":{"full_name":"them/r"}}}"#);
         let unknown = pr(r#"{"number":1,"head":{"ref":"x"}}"#);
-        assert!(head_is_base_repo(&same, &slug));
-        assert!(!head_is_base_repo(&fork, &slug));
-        assert!(head_is_base_repo(&named, &slug));
-        assert!(!head_is_base_repo(&other, &slug));
-        assert!(!head_is_base_repo(&unknown, &slug), "unknown is not ours");
+        assert!(head_is_base(&slug, &same));
+        assert!(!head_is_base(&slug, &fork));
+        assert!(head_is_base(&slug, &named));
+        assert!(!head_is_base(&slug, &other));
+        assert!(!head_is_base(&slug, &unknown), "unknown is not ours");
+    }
+
+    /// Bug this prevents: `-R o/old`, a repository since renamed `o/r`, losing its own pull
+    /// requests to `base_repo_only`, as the base's id was read from `repo_id` alone and, that
+    /// missing, the head's name was compared with the name typed. Both sides say their
+    /// repository's id in `repo.id`: the same repository, whatever it was called.
+    #[tokio::test]
+    async fn a_renamed_repository_keeps_its_own_pull_requests_in_the_branch_scan() {
+        use crate::cmd::support::testing;
+        let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/old/pulls", |c| {
+            testing::paged(
+                c,
+                r#"[{"number":3,"state":"open","base":{"ref":"main","repo":{"id":1,"full_name":"o/r"}},"head":{"ref":"topic","label":"topic","repo":{"id":1,"full_name":"o/r"}}}]"#,
+            )
+        });
+        let api = testing::api(std::sync::Arc::new(fake));
+        let how = PrForBranch { states: StateFilter::Open, base_repo_only: true, scan: 200 };
+        let found = pr_for_branch(&api, &RepoSlug::new("o", "old"), "topic", how).await.unwrap();
+        assert_eq!(found.map(|pr| pr.number.get()), Some(3));
     }
 
     /// The scan keeps only the branch's pull requests, and with `base_repo_only` only those
@@ -2067,9 +2142,9 @@ mod tests {
         let fake = testing::on_fn(testing::transport(), "GET", "/api/v1/repos/o/r/pulls", |c| {
             testing::paged(
                 c,
-                r#"[{"number":9,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":2}},
-                    {"number":3,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":1}},
-                    {"number":5,"state":"open","base":{"repo_id":1},"head":{"ref":"other","label":"other","repo_id":1}}]"#,
+                r#"[{"number":9,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":2,"repo":{"id":2}}},
+                    {"number":3,"state":"open","base":{"repo_id":1},"head":{"ref":"main","label":"main","repo_id":1,"repo":{"id":1}}},
+                    {"number":5,"state":"open","base":{"repo_id":1},"head":{"ref":"other","label":"other","repo_id":1,"repo":{"id":1}}}]"#,
             )
         });
         let api = testing::api(std::sync::Arc::new(fake));

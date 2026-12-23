@@ -632,7 +632,7 @@ mod tests {
     /// A pull request whose head lives in the repository `head_repo_id` (the base is id 1).
     fn pr_json_from(number: i64, branch: &str, sha: &str, head_repo_id: i64) -> String {
         format!(
-            r#"{{"number":{number},"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"{branch}","label":"{branch}","sha":"{sha}","repo_id":{head_repo_id}}}}}"#
+            r#"{{"number":{number},"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"{branch}","label":"{branch}","sha":"{sha}","repo_id":{head_repo_id},"repo":{{"id":{head_repo_id}}}}}}}"#
         )
     }
 
