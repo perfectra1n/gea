@@ -1487,7 +1487,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             // answer about the right address beats a hint about a different one.
             .todo(Line::text("1. test the same address with curl:").hang(3))
             .todo(Line::text("   ").and_cmd(format!(
-                "curl -sS -o /dev/null -w '%{{http_code}}\\n' {scheme}://{with_port}/api/v1/version"
+                "curl -sS -o /dev/null -w '%{{http_code}}\\n' {}",
+                crate::dry_run::shell_word(&format!("{scheme}://{with_port}/api/v1/version"))
             )))
             .todo(
                 Line::text("2. if the port is wrong, log in with the correct port (example: 3000):")
@@ -1594,7 +1595,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                     .todo(Line::text("   ").and_cmd(command("auth login", Some(&format!("http://{host}")), None)))
                     .todo(Line::text("2. check the server response:").hang(3))
                     .todo(Line::text("   ").and_cmd(format!(
-                        "curl -sS -o /dev/null -w '%{{http_code}}\\n' http://{host}/api/v1/version"
+                        "curl -sS -o /dev/null -w '%{{http_code}}\\n' {}",
+                        crate::dry_run::shell_word(&format!("http://{host}/api/v1/version"))
                     )))
                     .todo(Line::note(
                         "non-loopback hosts default to HTTPS. Use http:// only if the server requires it.",
@@ -4938,6 +4940,23 @@ mod tests {
         assert!(first.contains("--host b.example"), "{first}");
     }
 
+    /// Whether every `needle` in `cmd` sits inside a single-quoted shell word.
+    fn only_quoted(cmd: &str, needle: &str) -> bool {
+        let mut quoted = false;
+        let mut i = 0;
+        while i < cmd.len() {
+            if cmd[i..].starts_with(needle) && !quoted {
+                return false;
+            }
+            let c = cmd[i..].chars().next().unwrap_or_default();
+            if c == '\'' {
+                quoted = !quoted;
+            }
+            i += c.len_utf8();
+        }
+        true
+    }
+
     /// Bug this prevents: a remedy pasting the host into `gea auth login --host {host}` as it
     /// came, so a host named in `$GEA_HOST` or `--host` with `$(…)` in it ran that when the
     /// advice (or `gea doctor`'s fix, which is the first of it) was pasted.
@@ -4966,6 +4985,8 @@ mod tests {
             TwoFactorRequired { host: host() },
             RemoteHostUnknown { remote: "origin".into(), host: host(), ssh_alias_for: None },
             Proxy { proxy: "http://proxy:3128".into(), cause: "refused".into() },
+            Connect { host: host(), port: 3000, cause: "refused".into(), scheme: "https".into() },
+            Tls { host: host(), cause: "plain".into(), problem: TlsProblem::Plaintext },
         ];
         let kinds_of = [CredentialKind::Pat, CredentialKind::Oauth2, CredentialKind::SshSignature];
         for kind in kinds {
@@ -4976,11 +4997,7 @@ mod tests {
                 for line in advise(&kind, &c).todo {
                     for frag in &line.frags {
                         let Frag::Cmd(cmd) = frag else { continue };
-                        assert!(
-                            !cmd.contains("$(id)") || cmd.contains("'a$(id)b.test'"),
-                            "{}: {cmd}",
-                            variant_name(&kind)
-                        );
+                        assert!(only_quoted(cmd, "$(id)"), "{}: {cmd}", variant_name(&kind));
                     }
                 }
             }
