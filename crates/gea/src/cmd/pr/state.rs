@@ -519,7 +519,20 @@ async fn from_branch(
     let listed = api.repo().list_pull_requests(&place.owner, &place.name, &query);
     let open: Vec<PullRequest> = match listed.try_collect().await {
         Ok(open) => open,
-        Err(e) if e.not_found().is_some() => Vec::new(),
+        // Gitea's own 404 (pull requests switched off, the repository out of sight) is none; a
+        // route's (a proxy's page) says nothing, and is the error.
+        Err(e)
+            if matches!(
+                e.not_found(),
+                Some(
+                    gitea_core::error::NotFound::Object
+                        | gitea_core::error::NotFound::Unprobed
+                        | gitea_core::error::NotFound::Repository
+                )
+            ) =>
+        {
+            Vec::new()
+        }
         Err(e) => return Err(e),
     };
     Ok(open
@@ -581,7 +594,13 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
     use futures::{StreamExt, TryStreamExt};
 
     // Any 404: of a repository (the parent out of sight), or of a route (pull requests off).
-    let gone = |e: &gitea_core::Error| e.not_found().is_some();
+    // Gitea's own 404, of the object asked for (a parent out of sight, a fork with pull requests
+    // switched off). Not a route's (an HTML page from a proxy): that says nothing, and a parent
+    // answered so is one unread, which keeps the branch.
+    let gone = |e: &gitea_core::Error| {
+        use gitea_core::error::NotFound;
+        matches!(e.not_found(), Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository))
+    };
     let mut out = Elsewhere::default();
     let mut unread: Vec<String> = Vec::new();
     // Up: each parent read in turn, for its own parent.
@@ -1696,6 +1715,18 @@ mod tests {
             r#"{"full_name":"o/r","fork":true,"forks_count":0,"parent":{"full_name":"no-slash"}}"#;
         let why = kept_b9(closable_fake(Some("abc"), None, fork)).expect("kept");
         assert!(why.contains("could not be named"), "{why}");
+    }
+
+    /// Bug this prevents: a head branch deleted though the parent's open pull request comes
+    /// from it, because a proxy's HTML 404 for the parent's pull requests counted as "none". Only
+    /// Gitea's own 404 is no pull request; a route's is a parent unread, which keeps the branch.
+    #[test]
+    fn a_proxys_404_for_the_parents_pull_requests_keeps_the_branch() {
+        use gitea_core::http::transport::Canned;
+
+        let page = Canned::html(404, "<html><body>Not Found</body></html>");
+        let why = kept_b9(network_with(page, none_open(), two_forks())).expect("kept");
+        assert!(why.contains("the open pull requests of up/r could not be read"), "{why}");
     }
 
     /// Bug this prevents: a branch kept for ever because the token cannot read the parent of the
