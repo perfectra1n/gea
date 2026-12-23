@@ -776,12 +776,9 @@ pub async fn used_by(
     let mut used = Vec::new();
     // The ids of the pull requests found, to find each once.
     let mut seen: Vec<gitea_core::types::ids::PullRequestId> = Vec::new();
-    let open = match ours {
-        Ok(open) => open,
-        Err(e) => {
-            network.found = Some(theirs);
-            return Err(Unchecked::Here(e));
-        }
+    let (open, unread_here) = match ours {
+        Ok(open) => (open, None),
+        Err(e) => (Vec::new(), Some(e)),
     };
     for other in &open {
         let based = other.base.as_ref().is_some_and(|b| b.r#ref == branch);
@@ -821,12 +818,14 @@ pub async fn used_by(
         }
     }
     network.found = Some(theirs);
-    // Only now: what could not be read (the repository itself, or a parent) hides no user found,
-    // and keeps the branch when none was. The pull request being cleaned up, found open again,
-    // is no other user.
-    if used.iter().all(|u| u.how == Use::Reopened)
-        && let Some((what, error)) = unread
-    {
+    // Only now: what could not be read hides no user found, and keeps the branch when none was:
+    // this repository's own pull requests first, then the repository itself or a parent. The
+    // pull request being cleaned up, found open again, is no other user.
+    let others = used.iter().any(|u| u.how != Use::Reopened);
+    if !others && let Some(e) = unread_here {
+        return Err(Unchecked::Here(e));
+    }
+    if !others && let Some((what, error)) = unread {
         return Err(Unchecked::Network { what, error });
     }
     Ok(used)
@@ -1357,6 +1356,52 @@ mod tests {
         .await
         .unwrap();
         assert!(used.is_empty(), "{:?}", used.iter().map(UsedBy::to_string).collect::<Vec<_>>());
+    }
+
+    /// Bug this prevents: this repository's open pull requests unread refused the delete as
+    /// unchecked though the parent's open pull request from the branch was found: the user found
+    /// is said. With none found elsewhere, the failed read is the answer.
+    #[tokio::test]
+    async fn a_user_found_elsewhere_is_said_when_this_repositorys_list_fails() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let fork =
+            r#"{"id":9,"full_name":"me/fork","fork":true,"parent":{"id":1,"full_name":"up/proj"}}"#;
+        let from_fork = r#"[{"id":70,"number":7,"state":"open","head":{"ref":"topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#;
+        for (parent_open, found) in [(from_fork, true), ("[]", false)] {
+            let f = testing::on(
+                testing::transport(),
+                "GET",
+                "/api/v1/repos/me/fork",
+                Canned::json(200, fork),
+            );
+            let f = testing::on(
+                f,
+                "GET",
+                "/api/v1/repos/up/proj",
+                Canned::json(200, r#"{"id":1,"full_name":"up/proj"}"#),
+            );
+            let f = testing::on(
+                f,
+                "GET",
+                "/api/v1/repos/me/fork/pulls",
+                Canned::json(500, r#"{"message":"boom"}"#),
+            );
+            let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", move |c| {
+                testing::paged(c, parent_open)
+            });
+            let api = testing::api(std::sync::Arc::new(f));
+            let slug = RepoSlug::new("me", "fork");
+            let used = used_by(&api, &slug, "topic", None, &mut Network::new(false)).await;
+            match (found, used) {
+                (true, Ok(used)) => {
+                    let said: Vec<String> = used.iter().map(UsedBy::to_string).collect();
+                    assert_eq!(said, ["up/proj#7 (its head)"]);
+                }
+                (false, Err(Unchecked::Here(_))) => {}
+                (_, other) => panic!("{found}: {other:?}"),
+            }
+        }
     }
 
     /// Bug this prevents, the other way: the parent's own branch of the same name, the head of a
