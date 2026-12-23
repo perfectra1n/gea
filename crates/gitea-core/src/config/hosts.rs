@@ -1243,8 +1243,16 @@ impl Hosts {
     /// logins alone.
     fn forget_logged_in(&self, base: &mut toml::Table, theirs: &toml::Table) {
         let Some(toml::Value::Array(hosts)) = base.get_mut("hosts") else { return };
+        let has_login = |host: &toml::Table, user: &str| {
+            host.get("logins").and_then(toml::Value::as_array).is_some_and(|ls| {
+                ls.iter().any(|l| l.get("user").and_then(toml::Value::as_str) == Some(user))
+            })
+        };
         for (key, user) in &self.logged_in {
-            if !hosts_in(theirs).any(|t| named(t, key)) {
+            // Only a login the other gea logged out: one it still has is merged key by key
+            // against the file as read, so what it changed meanwhile (a refreshed token) stays.
+            let Some(there) = hosts_in(theirs).find(|t| named(t, key)) else { continue };
+            if has_login(there, user) {
                 continue;
             }
             for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
@@ -1259,38 +1267,14 @@ impl Hosts {
         }
     }
 
-    /// Puts this run's logins into `merged` as this run has them: replacing the entry, where the
-    /// file has the login; and with each host this run logged in to that another gea removed
-    /// meanwhile, put back: as this run has it (`ours`), with this run's logins on it and no other, the
-    /// active one among them.
+    /// Puts back the hosts this run logged in to that another gea removed meanwhile: as this run
+    /// has it (`ours`), with this run's logins on it and no other, the active one among them. A
+    /// login the file still has is merged key by key, as everything else is.
     fn bring_back_logged_in(&self, merged: &mut toml::Table, ours: &toml::Table) {
-        for (key, user) in &self.logged_in {
+        for (key, _) in &self.logged_in {
+            // There: merged key by key against the file as read ([`Hosts::forget_logged_in`]),
+            // this run's changes applied and the other gea's kept.
             if hosts_in(merged).any(|t| named(t, key)) {
-                // There: this run's login replaces the entry whole, never merged key by key with
-                // what another gea saved under it (a web session, a token in the file).
-                let login_of = |t: &toml::Table| {
-                    t.get("logins").and_then(toml::Value::as_array).and_then(|ls| {
-                        ls.iter()
-                            .find(|l| l.get("user").and_then(toml::Value::as_str) == Some(user))
-                            .cloned()
-                    })
-                };
-                let Some(mine) = hosts_in(ours).find(|t| named(t, key)).and_then(login_of) else {
-                    continue;
-                };
-                let Some(toml::Value::Array(hosts)) = merged.get_mut("hosts") else { continue };
-                for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
-                    if !named(host, key) {
-                        continue;
-                    }
-                    if let Some(toml::Value::Array(logins)) = host.get_mut("logins")
-                        && let Some(at) = logins
-                            .iter_mut()
-                            .find(|l| l.get("user").and_then(toml::Value::as_str) == Some(user))
-                    {
-                        *at = mine.clone();
-                    }
-                }
                 continue;
             }
             let Some(mut host) = hosts_in(ours).find(|t| named(t, key)).cloned() else {
@@ -3463,11 +3447,12 @@ kind = "pat"
         assert!(saved.contains("active = \"a.example\""), "{saved}");
     }
 
-    /// Bug this prevents: a login made while another gea saved something under the same login
-    /// (a web session, a token in the file) keeping that, merged key by key into this run's new
-    /// login: a stale secret beside the new token. This run's login replaces the entry whole.
+    /// A login made while another gea saved something else under the same login (a web
+    /// session) is merged key by key against the file as read: what this run changed (the new
+    /// token) is written, and what only the other changed stays. Replacing the entry whole, as an
+    /// earlier rule did, wrote a web sign-in's stale copy over a token refreshed meanwhile.
     #[test]
-    fn a_new_login_replaces_its_entry_whole() {
+    fn a_login_merges_with_what_another_gea_saved_under_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(HOSTS_FILE);
         let mut h = Hosts::empty_at(&path);
@@ -3489,8 +3474,8 @@ kind = "pat"
         h.add_login(&a, "ada", Some("new".into()), vec![], None).unwrap();
         h.save().unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
-        assert!(saved.contains("new") && saved.contains("b.example"), "{saved}");
-        assert!(!saved.contains("stale-session"), "{saved}");
+        assert!(saved.contains("token = \"new\"") && saved.contains("b.example"), "{saved}");
+        assert!(saved.contains("web_session = \"stale-session\""), "{saved}");
     }
 
     /// Bug this prevents: a change to a host another gea removed meanwhile dropped without a

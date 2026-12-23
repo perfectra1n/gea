@@ -208,4 +208,40 @@ mod tests {
             std::fs::read_to_string(&path)
         );
     }
+
+    /// Bug this prevents: a web sign-in writing its login back whole over the API token another
+    /// gea refreshed meanwhile, so the refreshed token was lost and the old one, which the server
+    /// had let go, left in its place: logged out. Only what this run changed is written.
+    #[test]
+    fn a_web_sign_in_keeps_a_token_refreshed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        let text = |token: &str| {
+            format!(
+                "active = \"h.example\"\n\n[[hosts]]\nname = \"h.example\"\n\
+                 url = \"https://h.example\"\nactive_login = \"ada\"\n\
+                 credential_store = \"file\"\n\n[[hosts.logins]]\nuser = \"ada\"\n\
+                 token = \"{token}\"\n"
+            )
+        };
+        std::fs::write(&path, text("old")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(dir.path().join("config.toml"), "credential_store = \"file\"\n").unwrap();
+        let mut setup = Setup {
+            config: gitea_core::config::Config::load_from_dir(dir.path()).unwrap(),
+            hosts: gitea_core::config::Hosts::load_at(&path).unwrap(),
+        };
+        let key = HostKey::parse("h.example").unwrap();
+        // Another gea refreshes ada's token meanwhile.
+        std::fs::write(&path, text("refreshed")).unwrap();
+        let cred = WebCredential::new("ada", "remember".into(), jiff::Timestamp::now());
+        store(&mut setup, &key, &cred).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("refreshed") && !saved.contains("\"old\""), "{saved}");
+        assert!(saved.contains("web_session"), "{saved}");
+    }
 }
