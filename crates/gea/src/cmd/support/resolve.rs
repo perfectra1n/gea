@@ -1067,26 +1067,17 @@ pub async fn in_checkout_of(
     )))
 }
 
-/// Whether `rt`'s checkout is one of `repo`: a remote here ties it
-/// ([`crate::cmd::repo::is_checkout_of`]), or `repo` was pinned with `gea repo set-default` on
-/// a remote whose own repository is a fork of it, as the server says (the fork whose `origin`
-/// is `me/r`, pinned to the upstream `o/r`). A pin with neither is no tie: `set-default p/q` in
-/// a checkout of `o/r` does not make what is checked out here p/q's. Git that cannot be run is
-/// no checkout.
+/// Whether `rt`'s checkout is one of `repo`: the one verdict every command that reads the
+/// checkout for `repo` (its branch, its HEAD, its objects, its working directory) uses.
+///
+/// A remote here ties it ([`crate::cmd::repo::is_checkout_of`]), or `repo` was pinned with
+/// `gea repo set-default` on a remote whose own repository is a fork of it, as the server says
+/// (the fork whose `origin` is `me/r`, pinned to the upstream `o/r`). A pin the server says is
+/// on no fork of it is no tie: `set-default p/q` in a checkout of `o/r` does not make what is
+/// checked out here p/q's. When the server cannot say (it is down, refused, or cannot show the
+/// remote's repository), the pin counts: the user said this checkout is the repository's, and
+/// a server failing is no reason to doubt it. Git that cannot be run is no checkout.
 pub async fn checkout_is_of(
-    rt: &crate::runtime::Runtime,
-    repo: &gitea_core::context::RepoContext,
-) -> bool {
-    let targets = rt.remote_targets();
-    let tied = crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
-        .unwrap_or(false);
-    tied || fork_of_pinned(rt, repo).await.unwrap_or(false)
-}
-
-/// [`checkout_is_of`], taking a `set-default` pin for the checkout's when the server cannot say
-/// whether it is on a fork of the pinned repository (it is down, or refused): for one verdict a
-/// command uses throughout, where the server failing is no reason to change its mind.
-pub async fn checkout_is_of_or_offline(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
 ) -> bool {
@@ -1097,8 +1088,8 @@ pub async fn checkout_is_of_or_offline(
 }
 
 /// Whether `repo` is pinned on a remote whose repository, on `rt`'s instance, the server says
-/// is a fork of `repo`. A remote gea cannot place, or a server that cannot say, ties nothing.
-/// `None` when the server cannot say (down, or refused), for a pin on a remote gea can place.
+/// is a fork of `repo`. A remote gea cannot place ties nothing. `None` when the server cannot
+/// say (down, refused, or no such repository to show), for a pin on a remote gea can place.
 async fn fork_of_pinned(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,

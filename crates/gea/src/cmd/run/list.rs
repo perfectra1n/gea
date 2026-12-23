@@ -520,6 +520,35 @@ mod tests {
         assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
     }
 
+    /// Bug this prevents: a fork pinned to its upstream (`origin` me/r, pinned to o/r) whose
+    /// own repository the server cannot show (a plain copy, a 404) taken for no checkout of it,
+    /// so `--commit HEAD` asked the server for a `HEAD` it never had. A pin counts as the
+    /// checkout's while the server cannot say otherwise, as everywhere the verdict is used.
+    #[test]
+    fn a_pinned_checkout_reads_its_own_head_when_the_server_cannot_say() {
+        let fake = Arc::new(on(
+            testing::transport(),
+            "GET",
+            RUNS,
+            Canned::json(200, r#"{"total_count":1,"workflow_runs":[{"id":9}]}"#),
+        ));
+        let (result, out) = testing::run_captured(
+            &["run", "list", "--commit", "HEAD", "--json", "id"],
+            Arc::clone(&fake),
+            || {
+                gitea_core::context::git::FakeGit::repo()
+                    .with_branch("feature")
+                    .with_remote("origin", "https://forge.test/me/r.git")
+                    .with_config("remote.origin.gea-resolved", "o/r")
+                    .with_response(gitea_core::context::git::GitOutput::success().with_stdout(SHA))
+            },
+        );
+        result.unwrap();
+        assert_eq!(out.trim(), r#"[{"id":9}]"#);
+        let runs = testing::calls(&fake, "GET", RUNS);
+        assert_eq!(runs[0].query_param("head_sha"), Some(SHA));
+    }
+
     /// Bug this prevents: `run list --branch feature` printing nothing for a branch whose only
     /// CI is its pull request's, which Gitea files under no branch at all.
     #[test]

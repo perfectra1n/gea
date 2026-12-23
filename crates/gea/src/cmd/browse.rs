@@ -289,10 +289,10 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
     support::in_runtime(globals, emit, async |rt, emit| {
         let ctx = rt.repo(globals)?.clone();
         // Whether this is a checkout of the repository, decided once for the directory and the
-        // branch alike; offline when the server cannot say.
+        // branch alike ([`support::resolve::checkout_is_of`]).
         // Asked only where something rests on it: a ref, or a path.
         let asks = needs_ref(args) || matches!(args.target, Some(Target::Path { .. }));
-        let here = asks && support::resolve::checkout_is_of_or_offline(rt, &ctx).await;
+        let here = asks && support::resolve::checkout_is_of(rt, &ctx).await;
         let cwd = working_dir(rt, here, args.target.as_ref())?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
         let url = build_url(root, args, &resolve_ref(rt, args, &ctx, here).await?, &cwd)?;
