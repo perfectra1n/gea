@@ -410,9 +410,10 @@ pub fn is_agit(pr: &PullRequest) -> bool {
 /// its id, where known, and its full name.
 fn repo_of(side: &gitea_model::PrBranchInfo) -> (Option<i64>, Option<&str>) {
     let repo = side.repo.as_ref();
+    // Only ids above 0 are ids: Gitea says -1 for a head repository that is gone.
     let id = Some(side.repo_id)
-        .filter(|id| *id != 0)
-        .or_else(|| repo.map(|r| r.id.get()).filter(|id| *id != 0));
+        .filter(|id| *id > 0)
+        .or_else(|| repo.map(|r| r.id.get()).filter(|id| *id > 0));
     let name = repo.map(|r| r.full_name.as_str()).filter(|n| !n.is_empty());
     (id, name)
 }
@@ -457,7 +458,7 @@ pub fn head_repo_is(pr: &PullRequest, repo: &gitea_model::Repository) -> bool {
     }
     let Some(head) = pr.head.as_ref().filter(|h| h.repo.is_some()) else { return false };
     let (head_id, head_name) = repo_of(head);
-    let id = Some(repo.id.get()).filter(|id| *id != 0);
+    let id = Some(repo.id.get()).filter(|id| *id > 0);
     match (head_id, id) {
         (Some(h), Some(r)) => h == r,
         _ => head_name.is_some_and(|h| h.eq_ignore_ascii_case(&repo.full_name)),
@@ -1199,6 +1200,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// Bug this prevents: Gitea's -1 (a deleted head repository) taken for an id, so two sides
+    /// both saying -1 were "one repository" though their names differ: only ids above 0 count.
+    #[test]
+    fn only_positive_repository_ids_count() {
+        let side = |id: i64, name: &str| gitea_model::PrBranchInfo {
+            repo_id: id,
+            repo: Some(gitea_model::Repository {
+                full_name: name.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(same_repo(&side(-1, "o/r"), &side(-1, "o/x")), Some(false));
+        assert_eq!(same_repo(&side(-1, "o/r"), &side(5, "o/r")), Some(true));
+    }
     #[test]
     fn no_match_is_a_not_found_with_exit_code_five() {
         let e = no_pull_request_for(&RepoSlug::new("o", "r"), "nope", false);

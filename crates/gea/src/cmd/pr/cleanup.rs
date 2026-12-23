@@ -701,12 +701,12 @@ pub async fn branch_used_by(
         Ok::<_, gitea_core::Error>(used)
     };
     let parents = || async {
-        let this = match api.repo().get(&slug.owner, &slug.name).await {
+        let fork = match api.repo().get(&slug.owner, &slug.name).await {
             Ok(repo) => repo,
             Err(e) if e.answered_not_found() => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let parent = this.parent.as_ref().and_then(|p| p.full_name.parse::<RepoSlug>().ok());
+        let parent = fork.parent.as_ref().and_then(|p| p.full_name.parse::<RepoSlug>().ok());
         let Some(parent) = parent else { return Ok(Vec::new()) };
         let open = match open_pull_requests(api, &parent).await {
             Ok(open) => open,
@@ -719,7 +719,7 @@ pub async fn branch_used_by(
                 // A pull request of the parent's: from this repository (by id, or its canonical
                 // name), not from the parent's own branch of the same name.
                 other.head.as_ref().is_some_and(|h| h.r#ref == branch)
-                    && common::head_repo_is(other, &this)
+                    && common::head_repo_is(other, &fork)
             })
             .map(|other| UsedBy {
                 repo: Some(parent.clone()),
@@ -745,12 +745,15 @@ pub async fn fork_head_in_use(api: &Api, slug: &RepoSlug, pr: &PullRequest) -> R
         .into_iter()
         .filter(|other| other.number != pr.number && !common::is_agit(other))
         .filter(|other| {
+            // The same fork: by id first (a renamed fork keeps it), then by name.
             other.head.as_ref().is_some_and(|h| {
                 h.r#ref == head.r#ref
-                    && h.repo
-                        .as_ref()
-                        .and_then(|r| r.full_name.parse::<RepoSlug>().ok())
-                        .is_some_and(|r| r.same_repo(&fork))
+                    && common::same_repo(h, head).unwrap_or_else(|| {
+                        h.repo
+                            .as_ref()
+                            .and_then(|r| r.full_name.parse::<RepoSlug>().ok())
+                            .is_some_and(|r| r.same_repo(&fork))
+                    })
             })
         })
         .map(|other| UsedBy { repo: None, number: other.number, how: Use::Head })
@@ -953,6 +956,26 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "abc0000000000000000000000000000000000000";
+
+    /// Bug this prevents: another pull request from the same fork branch missed when the fork
+    /// was renamed (the listings name it differently), as forks were matched by full name: they
+    /// are matched by id first.
+    #[tokio::test]
+    async fn a_renamed_forks_branch_is_found_in_use_by_id() {
+        use crate::cmd::support::testing;
+        let open = r#"[{"number":8,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork-old"}},"base":{"ref":"main","sha":"def"}}]"#;
+        let f =
+            testing::on_fn(testing::transport(), "GET", "/api/v1/repos/up/proj/pulls", move |c| {
+                testing::paged(c, open)
+            });
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr: PullRequest = serde_json::from_str(
+            r#"{"number":7,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def"}}"#,
+        )
+        .unwrap();
+        let used = fork_head_in_use(&api, &RepoSlug::new("up", "proj"), &pr).await.unwrap();
+        assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [8]);
+    }
 
     /// A fork `me/fork` (id 9) of `up/proj` (id 1), its open pull requests none, and the parent's
     /// `parent_open`: what `in_use_by` reads for `me/fork`'s branch `topic`.

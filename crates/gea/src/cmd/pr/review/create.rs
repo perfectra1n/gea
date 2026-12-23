@@ -768,10 +768,11 @@ async fn reported_head_now(api: &Api, found: &common::Found) -> Result<Option<St
 /// which is said, never taken for "nothing moved".
 async fn head_now((api, found): (&Api, &common::Found), state: RefState) -> Result<Option<String>> {
     let read = match state {
-        RefState::Read => pull_ref(api, found).await.map(|r| match r {
-            PullRef::At(sha) => Some(sha),
-            PullRef::Missing | PullRef::Refused => None,
-        }),
+        // The ref itself, not `pull_ref`: a refusal now is an error (read before, it was not
+        // refused), and only a ref not there is gone.
+        RefState::Read => crate::cmd::pr::cleanup::frozen_head(api, &found.slug, found.pr.number)
+            .await
+            .map(|sha| sha.filter(|s| !s.is_empty())),
         RefState::Follows => reported_head_now(api, found).await,
         RefState::Unchecked => return Ok(None),
     };
@@ -3760,6 +3761,32 @@ mod tests {
         assert_ne!(e.exit_code(), 2, "{e}");
         assert!(!e.to_string().contains("could not be read again"), "{e}");
         assert!(testing::calls(&fake, "POST", "/api/v1/repos/o/r/pulls/42/reviews").is_empty());
+    }
+
+    /// Bug this prevents: a re-read of the pull ref refused (403) taken as a ref "no longer
+    /// there", and asked about as an unknown head; it is the error a refusal is.
+    #[test]
+    fn a_refused_second_read_of_the_pull_ref_is_an_error() {
+        let mine = r#"[{"id":7,"state":"PENDING","body":"b","commit_id":"abc","comments_count":1,"user":{"login":"me"}}]"#;
+        let refused = |i: usize| match i {
+            0 => pull_ref("abc"),
+            _ => refused_ref(),
+        };
+        let fake = ref_moving_fake(refused, Canned::json(200, r#"{"login":"me"}"#), mine);
+        let argv = [
+            "pr",
+            "review",
+            "42",
+            "-R",
+            "o/r",
+            "--pending",
+            "--line",
+            "README.md:1=x",
+            "--no-input",
+        ];
+        let e = testing::run_argv(&argv, fake.clone(), testing::checkout).unwrap_err();
+        assert_ne!(e.exit_code(), 2, "{e}");
+        assert!(!e.to_string().contains("could not be read again"), "{e}");
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
