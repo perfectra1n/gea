@@ -93,6 +93,37 @@ pub(crate) fn unicode_samples() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Bug this prevents: an address whose password holds spaces refused with the value quoted,
+    /// the masking unable to tell where the password ends, so part of it was printed. A value
+    /// holding an address that cannot be read safely is refused unquoted, by every parser.
+    #[test]
+    fn no_parser_quotes_an_address_it_cannot_read() {
+        for text in [
+            "https://ada:my long s3cret@forge.test/o/r/pulls/1",
+            "o/r:https://ada:my long s3cret@forge.test/x",
+            "see https://ada:my long s3cret@forge.test/o/r/ci.yml",
+            "https://ada:my long s3cret@forge.test/o/r/pulls/1#issuecomment-2",
+        ] {
+            let said: Vec<String> = [
+                text.parse::<super::PrSelector>().err().map(|e| e.to_string()),
+                text.parse::<crate::cmd::ci::target::Target>().err().map(|e| e.to_string()),
+                text.parse::<crate::cmd::browse::Target>().err().map(|e| e.to_string()),
+                super::refname::head_branch(text).err().map(|e| e.to_string()),
+                super::refname::branch(text).err().map(|e| e.to_string()),
+                crate::cmd::workflow::workflow_arg(text).err().map(|e| e.to_string()),
+                crate::cmd::workflow::workflow_file_arg(text).err().map(|e| e.to_string()),
+                crate::cmd::pr::threads::CommentRef::parse(text).err().map(|e| e.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert!(!said.is_empty(), "{text}: nothing refused it");
+            for e in said {
+                assert!(!e.contains("s3cret") && !e.contains("long"), "{text}: {e}");
+            }
+        }
+    }
+
     /// Bug this prevents: a multi-byte character just before a `://` in an argument
     /// (`\u{201c}https://…`) panicking the parser that read it. Every parser that reads an
     /// argument as a possible address takes every text without a panic.

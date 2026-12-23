@@ -332,7 +332,41 @@ const WRAPPING: &[char] =
 /// ([`redact::typed`]) or as `USER:PASS@HOST/…` with none (everything up to the end of its
 /// credentials hidden), and anything else as typed. Broad on purpose: it only ever hides text.
 pub fn masked(raw: &str) -> String {
-    by_word(raw, masked_word)
+    by_word(&spanning_userinfo_masked(raw), masked_word)
+}
+
+/// `text` with the userinfo of every URL whose password spans words masked: from each `://`
+/// up to the last `@` before the value's first `/`, `?` or `#` that a host follows, spaces
+/// included
+/// (`https://ada:my long pass@host/…` is `https://<redacted>@host/…`). Every masker starts
+/// here, since one that reads word by word cannot tell where such a password ends.
+fn spanning_userinfo_masked(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    let mut search = 0;
+    while let Some(found) = text[search..].find("://") {
+        let start = search + found + 3;
+        let span = text[start..]
+            .find(['/', '?', '#'])
+            .map_or(&text[start..], |end| &text[start..start + end]);
+        search = start;
+        // The last `@` that a host follows at once, with whitespace before it: the end of a
+        // password with spaces in it, not an `@` of the prose around (`a literal @ in a path`).
+        let host_follows =
+            |at: usize| span[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
+        let end = span
+            .rmatch_indices('@')
+            .map(|(at, _)| at)
+            .find(|&at| host_follows(at) && span[..at].contains(char::is_whitespace));
+        if let Some(at) = end {
+            out.push_str(&text[from..start]);
+            out.push_str(redact::MASK);
+            from = start + at;
+            search = from;
+        }
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
 /// `raw` with `each` applied to every whitespace-separated word, the whitespace kept: a value of
@@ -401,7 +435,7 @@ fn masked_chunk(chunk: &str) -> String {
 /// one that carries credentials ([`carries_credentials`]) masked, and anything else as typed,
 /// so a branch display masking would hide (`alice:deps@v2/bump`) can be pasted back.
 pub fn echoed(raw: &str) -> String {
-    by_word(raw, |word| {
+    by_word(&spanning_userinfo_masked(raw), |word| {
         // A URL anywhere in the word, punctuation around it or `x=` before it.
         if word.contains("://") {
             return redact::urls_in_text(word).into_owned();
@@ -418,7 +452,8 @@ pub fn echoed(raw: &str) -> String {
 /// ([`redact::urls_in_text`]), and each word (split at whitespace and quotes) [`masked`] would
 /// mask. Everything else is left byte for byte.
 pub fn masked_text(text: &str) -> String {
-    let text = redact::urls_in_text(text);
+    let text = spanning_userinfo_masked(text);
+    let text = redact::urls_in_text(&text);
     // Credentials first, each whitespace-separated token whole, then each word.
     let mut whole = String::with_capacity(text.len());
     let mut chunk = String::new();
@@ -900,6 +935,22 @@ mod tests {
         assert!(!echoed(typed).contains("git@"), "{}", echoed(typed));
         assert!(!masked_text(typed).contains("git@"));
         assert!(!masked("https://alice@github.com/acme/x").contains("alice"));
+    }
+
+    /// Bug this prevents: a password with spaces in it shown in part, since every masker read
+    /// the text word by word. From a `://` to the last `@` before the first `/`, `?` or `#`,
+    /// spaces included, is masked by each.
+    #[test]
+    fn a_password_with_spaces_is_masked_whole() {
+        let typed = "see https://ada:my long s3cret@forge.test/o/r please";
+        for shown in [masked(typed), echoed(typed), masked_text(typed)] {
+            assert_eq!(shown, "see https://<redacted>@forge.test/o/r please");
+        }
+        // One with no space before its `@` is the word maskers' as before.
+        assert_eq!(
+            masked_text("see https://forge.test/o/r/@x and a@b"),
+            masked_text("see https://forge.test/o/r/@x and a@b")
+        );
     }
 
     /// Display masking is broad, as hiding too much costs nothing: every `@` is looked at, a
