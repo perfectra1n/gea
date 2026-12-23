@@ -294,6 +294,14 @@ fn target(argv: &[OsString]) -> Option<&str> {
 impl GitCtx for GitCli {
     /// Asked of the `git` on `PATH` once per process, and remembered: it is the same program
     /// for every checkout, and a dry run may build many contexts.
+    fn git_version(&self) -> Option<super::GitVersion> {
+        static VERSION: std::sync::OnceLock<Option<super::GitVersion>> = std::sync::OnceLock::new();
+        *VERSION.get_or_init(|| {
+            let out = self.try_run(&["version"]).ok()?;
+            super::GitVersion::parse(&out.stdout)
+        })
+    }
+
     /// Given to git only where it runs in gea's own directory ([`find_repository_from_dir`]
     /// removes it elsewhere): one [`GitCli::with_inherited_env`] names, else gea's own, relative
     /// to where git runs.
@@ -312,14 +320,6 @@ impl GitCtx for GitCli {
         let named = PathBuf::from(named);
         let base = self.dir().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
         Some(base.map_or_else(|| named.clone(), |base| base.join(&named)))
-    }
-
-    fn git_version(&self) -> Option<super::GitVersion> {
-        static VERSION: std::sync::OnceLock<Option<super::GitVersion>> = std::sync::OnceLock::new();
-        *VERSION.get_or_init(|| {
-            let out = self.try_run(&["version"]).ok()?;
-            super::GitVersion::parse(&out.stdout)
-        })
     }
 
     fn exec(&self, argv: &[OsString], io: GitIo) -> Result<GitOutput> {
