@@ -1966,6 +1966,35 @@ fn a_saved_host_that_moved_to_https_takes_its_git_entries_along() {
     assert!(moved.contains("auth git-credential"), "{moved}\n{stderr}");
 }
 
+/// Bug this prevents: gea's helper for a saved host that moved to https set in a file
+/// `setup-git` does not write (one the global file includes), left at the old address with
+/// nothing said. It is left, and the command that sets the new address up is said.
+#[test]
+fn a_helper_gea_does_not_rewrite_is_said_when_its_host_moves() {
+    let (port, _) = moved_to_tls("me");
+    let dir = tmp();
+    let included = dir.path().join("included.gitconfig");
+    let old = format!("http://localhost:{port}");
+    let set = |file: &Path, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["config", "--file"])
+            .arg(file)
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(ok.success());
+    };
+    set(
+        &included,
+        &["--add", &format!("credential.{old}.helper"), "!/opt/gea auth git-credential"],
+    );
+    set(&dir.path().join("gitconfig"), &["include.path", included.to_str().unwrap()]);
+    let (stderr, _) = log_in_again_after_the_move(dir.path(), port);
+    assert!(stderr.contains(&format!("gea auth setup-git --host localhost:{port}")), "{stderr}");
+    let still = std::fs::read_to_string(&included).unwrap();
+    assert!(still.contains(&old), "{still}");
+}
+
 /// Bug this prevents: a saved `http://` host moved to an https address another saved entry is
 /// already at, leaving one instance saved twice under two names.
 #[test]

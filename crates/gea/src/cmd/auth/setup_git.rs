@@ -676,22 +676,47 @@ pub(crate) fn send_missing_paths(git: &dyn GitCtx, hosts: &Hosts) {
     }
 }
 
-/// Rename git's `credential.<from>` section to `credential.<to>`, the saved instance `key` having
-/// moved from the one address to the other (`auth login` finding it moved to https), in each of
-/// the files `setup-git` writes (the global file, this checkout's) where gea's helper is set for
-/// `from`: so git calls gea for the new address, with every entry `setup-git` wrote for the old
-/// one (`useHttpPath` included). Said on stderr; a file where it cannot be done is left, with the
-/// command that sets the new address up.
-pub(crate) fn move_helpers(git: &dyn GitCtx, key: &HostKey, from: &str, to: &str) {
-    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+/// Move git's entries for the saved instance `entry` from `from`, the address it moved from
+/// (`auth login` finding it moved to https), to its address now: in each of the files
+/// `setup-git` writes (the global one, this checkout's) where gea's helper is set for `from`,
+/// the `credential.<from>` section is renamed (`useHttpPath` included). gea's helper for `from` set anywhere else (the system's file, a file
+/// one of them includes, git's command line) is left, with the command that sets the new
+/// address up. Everything is said on stderr.
+pub(crate) fn move_helpers(git: &dyn GitCtx, entry: &HostEntry, from: &str) {
+    let (from, to, key) =
+        (from.trim_end_matches('/'), entry.url.trim_end_matches('/'), &entry.name);
     let dry_run = crate::session::withholding_log().is_some();
     // As they are printed: a saved address keeps a userinfo gea could not read around.
     let (shown_from, shown_to) =
         (gitea_core::http::redact::url(from), gitea_core::http::redact::url(to));
+    let helper = format!("credential.{from}.helper");
+    // Every gea helper for `from`, in every file git reads (includes too), with where it is.
+    let Ok(out) = git.try_run(&["config", "--show-scope", "--show-origin", "--get-all", &helper])
+    else {
+        return;
+    };
+    let found: Vec<(String, String)> = out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (scope, origin, value) = (parts.next()?, parts.next()?, parts.next()?);
+            gea_helper_path(value.trim()).map(|_| (scope.to_owned(), origin.to_owned()))
+        })
+        .collect();
+    let mut moved: Vec<(String, String)> = Vec::new();
     for (scope, flag) in [("global", "--global"), ("local", "--local")] {
-        let helper = format!("credential.{from}.helper");
-        let Ok(out) = git.try_run(&["config", flag, "--get-all", &helper]) else { continue };
-        if !out.ok || !out.stdout.lines().any(|v| gea_helper_path(v.trim()).is_some()) {
+        // The file `setup-git` writes for the scope: what `--global`/`--local` reads, no include.
+        let Ok(own) = git.try_run(&["config", flag, "--show-origin", "--get-all", &helper]) else {
+            continue;
+        };
+        let origins: Vec<&str> = own.stdout.lines().filter_map(|l| l.split('\t').next()).collect();
+        let here: Vec<(String, String)> = found
+            .iter()
+            .filter(|(s, o)| s == scope && origins.contains(&o.as_str()))
+            .cloned()
+            .collect();
+        if here.is_empty() {
             continue;
         }
         let what = format!(
@@ -700,15 +725,24 @@ pub(crate) fn move_helpers(git: &dyn GitCtx, key: &HostKey, from: &str, to: &str
         );
         if dry_run {
             support::warn(&format!("note: --dry-run: not moving {what}"));
+            moved.extend(here);
             continue;
         }
         let (old, new) = (format!("credential.{from}"), format!("credential.{to}"));
-        match git.try_run(&["config", flag, "--rename-section", &old, &new]) {
-            Ok(out) if out.ok => support::warn(&format!("note: moved {what}")),
-            _ => support::warn(&format!(
-                "warning: could not move {what}; run `gea auth setup-git --host {key}`"
-            )),
+        let renamed =
+            git.try_run(&["config", flag, "--rename-section", &old, &new]).is_ok_and(|out| out.ok);
+        if !renamed {
+            continue;
         }
+        moved.extend(here);
+        support::warn(&format!("note: moved {what}"));
+    }
+    for (scope, origin) in found.iter().filter(|f| !moved.contains(f)) {
+        support::warn(&format!(
+            "warning: gea's credential helper for {shown_from} is set in {origin} (the {scope} \
+             git configuration), which gea does not change there; run `gea auth setup-git \
+             --host {key}` to set git up for {shown_to}"
+        ));
     }
 }
 
