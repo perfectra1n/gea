@@ -63,6 +63,8 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// Remotes (names or URLs) `ls-remote` cannot reach.
+    unreachable: Vec<String>,
     /// Whether `git status` fails (an index git cannot read).
     status_fails: bool,
     /// Other refs than branches, by full name, and the ids they point at.
@@ -304,6 +306,13 @@ impl FakeGit {
         self
     }
 
+    /// Make `ls-remote` of `remote` (a name or a URL) fail, as an unreachable one does.
+    #[must_use]
+    pub fn with_unreachable(mut self, remote: &str) -> Self {
+        self.unreachable.push(remote.to_owned());
+        self
+    }
+
     /// Make `git status --porcelain -z` fail, as it does over an index git cannot read.
     #[must_use]
     pub fn with_failing_status(mut self) -> Self {
@@ -409,6 +418,9 @@ impl GitCtx for FakeGit {
             }
             ["rev-parse", "--verify", "--quiet", rev] => {
                 return Ok(ok_or_no(self.revs.contains(*rev)));
+            }
+            ["ls-remote", remote, _] if self.unreachable.iter().any(|u| u == remote) => {
+                return Ok(GitOutput::failure(128, format!("fatal: unable to access '{remote}'")));
             }
             ["ls-remote", _remote, refname] => {
                 let mut advertised = self.advertised.borrow_mut();

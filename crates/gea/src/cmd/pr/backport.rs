@@ -808,7 +808,26 @@ impl Job<'_> {
         // Asked of each URL the push goes to: `ls-remote <name>` would ask the fetch URL.
         let refname = format!("refs/heads/{branch}");
         for url in push_urls(git, self.push_to)? {
-            if git.ls_remote_ref(&url, &refname)?.is_some() {
+            // A URL `ls-remote` cannot reach by itself (an `insteadOf`, a credential helper keyed
+            // on the remote) is asked through the remote's name; failing that too, the push
+            // says what is wrong, so the backport goes on.
+            let there = match git.ls_remote_ref(&url, &refname) {
+                Ok(there) => there,
+                Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+                Err(_) => match git.ls_remote_ref(self.push_to, &refname) {
+                    Ok(there) => there,
+                    Err(e) if gitea_core::dry_run::withheld(&e) => return Err(e),
+                    Err(e) => {
+                        support::warn(&defang_line(&format!(
+                            "warning: could not tell whether {} already has a branch {branch} \
+                             ({e}); the push will",
+                            gitea_core::http::redact::url(&url)
+                        )));
+                        None
+                    }
+                },
+            };
+            if there.is_some() {
                 // The URL redacted (it may carry a credential); the hint by the remote's name,
                 // which pushes to it.
                 let shown = gitea_core::http::redact::url(&url);
@@ -2366,6 +2385,34 @@ mod tests {
         let asked = format!("ls-remote {pushes} refs/heads/backport-42-release-1");
         assert!(lines.contains(&asked), "{lines}");
         assert!(lines.contains("fetch upstream refs/heads/release/1"), "{lines}");
+    }
+
+    /// Bug this prevents: a backport stopped by a push URL `ls-remote` could not reach directly
+    /// (an `insteadOf` only the remote's name carries, a credential helper keyed on it), though
+    /// the push itself would go. It asks through the remote's name instead; when that fails too,
+    /// the push will say, so the backport goes on.
+    #[test]
+    fn a_push_url_ls_remote_cannot_reach_is_asked_through_the_remote() {
+        let picks = vec!["c1".to_owned()];
+        let pushes = "https://push.test/o/r.git";
+        let git = FakeGit::repo()
+            .with_split_remote("pushes", "https://fetch.test/o/r.git", pushes)
+            .with_unreachable(pushes)
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}");
+        let first = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        assert!(matches!(first.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
+        let lines = git.command_lines().join("\n");
+        assert!(lines.contains("ls-remote pushes refs/heads/backport-42-release-1"), "{lines}");
+        // Neither reachable: on to the push, which says what is wrong.
+        let git = FakeGit::repo()
+            .with_split_remote("pushes", "https://fetch.test/o/r.git", pushes)
+            .with_unreachable(pushes)
+            .with_unreachable("pushes")
+            .with_advertised("refs/heads/release/1", "onto")
+            .with_rev("onto^{commit}");
+        let second = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
+        assert!(matches!(second.start(), Ok(Started::At { .. })), "{:?}", git.command_lines());
     }
 
     /// Bug this prevents: a remote URL's credentials (`https://ci:token@…`) printed in a refusal
