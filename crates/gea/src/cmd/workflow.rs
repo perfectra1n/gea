@@ -1030,19 +1030,12 @@ pub(crate) async fn resolve_file(
     // has it (exactly, else ignoring case, as any name is matched); otherwise it is refused as
     // the address it looks like, before it is quoted or matched loosely.
     if gitea_core::types::carries_credentials(given) {
-        // Exactly first, then ignoring case, as `pick` matches; more than one is refused, as
-        // `pick` refuses.
-        let exact: Vec<&(String, &ContentsResponse)> =
-            named.iter().filter(|(name, _)| name == given).collect();
-        let hits = if exact.is_empty() {
-            named.iter().filter(|(name, _)| name.eq_ignore_ascii_case(given)).collect()
-        } else {
-            exact
-        };
-        return match hits.as_slice() {
-            [(_, entry)] => Ok((*entry).clone()),
-            [] => Err(address_refused(given).into()),
-            _ => Err(support::usage(format!(
+        // Matched as any name is (`pick`: exactly, else ignoring case); more than one is
+        // refused, as `pick` refuses.
+        return match support::resolve::pick(&named, given, |(name, _)| name, Matching::IgnoreCase) {
+            Ok((_, entry)) => Ok((*entry).clone()),
+            Err(Miss::None { .. }) => Err(address_refused(given).into()),
+            Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
                 "{} workflows in {slug} are named {} ({}); pass the file name instead",
                 hits.len(),
                 gitea_core::types::shown_quoted(given, gitea_core::types::echoed),
@@ -1797,7 +1790,7 @@ mod tests {
                     "/api/v1/repos/o/r/contents/.gitea/workflows",
                     Canned::json(
                         200,
-                        r#"[{"name":"a.yml","path":".gitea/workflows/a.yml","type":"file"},{"name":"b.yml","path":".gitea/workflows/b.yml","type":"file"}]"#,
+                        r#"[{"name":"a.yml","path":".gitea/workflows/a.yml","type":"file"},{"name":"b.yml","path":".gitea/workflows/b.yml","type":"file"},{"name":"c.yml","path":".gitea/workflows/c.yml","type":"file"}]"#,
                     ),
                 )
                 .on(
@@ -1810,6 +1803,11 @@ mod tests {
                     "/api/v1/repos/o/r/raw/.gitea/workflows/b.yml",
                     Canned::text(200, "name: Docker:Latest@ghcr.io/acme/app\non: push\n"),
                 )
+                .on(
+                    get(),
+                    "/api/v1/repos/o/r/raw/.gitea/workflows/c.yml",
+                    Canned::text(200, "name: docker:latést@ghcr.io/acme/app\non: push\n"),
+                )
                 .fallback(Canned::json(404, r#"{"message":"path does not exist","url":"https://git.example.org/api/swagger"}"#)),
         );
         let api = api_for(fake);
@@ -1820,6 +1818,10 @@ mod tests {
         ] {
             assert_eq!(resolve_file(&api, &slug, name, None).await.unwrap().name, file, "{name}");
         }
+        // Ignoring case as any name is, beyond ASCII too.
+        let upper = "docker:LATÉST@ghcr.io/acme/app";
+        assert!(gitea_core::types::carries_credentials(upper));
+        assert_eq!(resolve_file(&api, &slug, upper, None).await.unwrap().name, "c.yml");
         // Neither exactly: both ignoring case, which only the file name tells apart.
         let e =
             resolve_file(&api, &slug, "DOCKER:LATEST@ghcr.io/acme/app", None).await.unwrap_err();
