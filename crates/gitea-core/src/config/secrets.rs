@@ -848,6 +848,15 @@ pub struct Credentials<'a> {
     warnings: Vec<ErrorKind>,
 }
 
+/// Why a credential is stored, which [`Credentials::store`] must be told: a login this run made
+/// (`auth login`, a web sign-in, an import), which every save in the run keeps; or a renewal of
+/// one (an OAuth refresh, a web session renewed), which keeps nothing another gea removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storing {
+    Login,
+    Renewal,
+}
+
 impl<'a> Credentials<'a> {
     /// Reads `GEA_CREDENTIAL_STORE` from `env`. An unrecognised value is ignored with a
     /// warning rather than being fatal — a typo in a CI variable should not stop the job
@@ -1127,8 +1136,9 @@ impl<'a> Credentials<'a> {
         login: &str,
         token: &SecretString,
         grant: Grant<'_>,
+        storing: Storing,
     ) -> Result<TokenSource> {
-        self.store_in(hosts, host, login, Slot::Api, token, grant)
+        self.store_in(hosts, host, login, Slot::Api, token, grant, storing)
     }
 
     /// [`Credentials::store`], for any slot.
@@ -1137,6 +1147,7 @@ impl<'a> Credentials<'a> {
     /// because it is a property of the identity rather than of the secret; a web session
     /// passes [`Grant::default`], which leaves whatever the API token already recorded
     /// untouched (`add_login` only overwrites what it is given).
+    #[allow(clippy::too_many_arguments, reason = "each is a different thing the store needs")]
     pub fn store_in(
         &mut self,
         hosts: &mut Hosts,
@@ -1145,7 +1156,14 @@ impl<'a> Credentials<'a> {
         slot: Slot,
         token: &SecretString,
         grant: Grant<'_>,
+        storing: Storing,
     ) -> Result<TokenSource> {
+        // A login is this run's before the store saves it, so every save in the run keeps it
+        // where another gea logged it out meanwhile ([`Hosts::logged_in`]); a renewal is not,
+        // so a login another gea logged out stays out.
+        if storing == Storing::Login {
+            hosts.logged_in(host, login);
+        }
         // Record the identity first so `hosts.toml` is consistent even if the secret write
         // fails; being listed without a token yields "not authenticated", which is true.
         hosts.add_login(host, login, None, grant.scopes, grant.kind)?;
@@ -1372,7 +1390,9 @@ mod tests {
         let mut creds = Credentials::new(&env);
         // As `auth login --with-token` stores a verified token.
         hosts.logged_in(&key, "new");
-        creds.store(&mut hosts, &key, "new", &"new-token".into(), Grant::default()).unwrap();
+        creds
+            .store(&mut hosts, &key, "new", &"new-token".into(), Grant::default(), Storing::Login)
+            .unwrap();
         // Another gea logs `new` out between the two saves.
         let mut other = Hosts::load_at(&path).unwrap();
         let mut theirs = Credentials::new(&env);
@@ -1538,7 +1558,15 @@ mod tests {
             .with_preference(CredentialStore::Keyring)
             .record_store(false)
             .with_keyring(Box::new(Shared(&keyring)));
-        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        dry.store(
+            &mut hosts,
+            &key,
+            "perf3ct",
+            &"renewed".into(),
+            Grant::default(),
+            Storing::Renewal,
+        )
+        .unwrap();
         let mut hosts = Hosts::load_at(hosts.path()).unwrap();
         let mut next = Credentials::new(&env)
             .with_preference(CredentialStore::Keyring)
@@ -1557,7 +1585,15 @@ mod tests {
         let mut dry = Credentials::new(&env)
             .record_store(false)
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        dry.store(&mut hosts, &key, "perf3ct", &"renewed".into(), Grant::default()).unwrap();
+        dry.store(
+            &mut hosts,
+            &key,
+            "perf3ct",
+            &"renewed".into(),
+            Grant::default(),
+            Storing::Renewal,
+        )
+        .unwrap();
         let mut hosts = Hosts::load_at(hosts.path()).unwrap();
         let mut next = Credentials::new(&env).with_keyring(Box::new(Shared(&keyring)));
         let got = next.token(&mut hosts, &key, "perf3ct").unwrap().unwrap();
@@ -1590,6 +1626,7 @@ mod tests {
                 "perf3ct",
                 &"tok-123".into(),
                 Grant { scopes: vec!["read:repository".into()], kind: None },
+                Storing::Login,
             )
             .unwrap();
         assert!(matches!(source, TokenSource::Keyring { .. }));
@@ -1644,8 +1681,9 @@ mod tests {
         let env = MapEnv::new();
         let mut creds = Credentials::new(&env)
             .with_keyring(Box::new(FakeKeyring::unavailable(KeyringCause::NoBackend)));
-        let source =
-            creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default()).unwrap();
+        let source = creds
+            .store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default(), Storing::Login)
+            .unwrap();
         assert!(matches!(source, TokenSource::File { .. }));
         assert!(!creds.warnings().is_empty());
         let on_disk = std::fs::read_to_string(hosts.path()).unwrap();
@@ -1672,7 +1710,11 @@ mod tests {
         assert!(creds.token(&mut hosts, &key, "perf3ct").unwrap().is_none());
         assert_eq!(creds.effective_store(&hosts, &key), CredentialStore::Env);
         // And it refuses to pretend it saved anything.
-        assert!(creds.store(&mut hosts, &key, "perf3ct", &"x".into(), Grant::default()).is_err());
+        assert!(
+            creds
+                .store(&mut hosts, &key, "perf3ct", &"x".into(), Grant::default(), Storing::Login)
+                .is_err()
+        );
     }
 
     /// Bug this prevents: one run that found its token only in the environment recording
@@ -1721,7 +1763,9 @@ mod tests {
         let mut writer = Credentials::new(&empty)
             .with_keyring(Box::new(FakeKeyring::new()))
             .insecure_storage(true);
-        writer.store(&mut hosts, &key, "perf3ct", &"filetok".into(), Grant::default()).unwrap();
+        writer
+            .store(&mut hosts, &key, "perf3ct", &"filetok".into(), Grant::default(), Storing::Login)
+            .unwrap();
         let before = hosts.cached_store(&key);
 
         let env = MapEnv::new().with(STORE_VAR, "env").with("GITEA_TOKEN", "envtok");
@@ -1753,8 +1797,9 @@ mod tests {
         let mut creds = Credentials::new(&env)
             .with_keyring(Box::new(FakeKeyring::new()))
             .insecure_storage(true);
-        let source =
-            creds.store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default()).unwrap();
+        let source = creds
+            .store(&mut hosts, &key, "perf3ct", &"tok".into(), Grant::default(), Storing::Login)
+            .unwrap();
         assert!(matches!(source, TokenSource::File { .. }));
         assert!(std::fs::read_to_string(hosts.path()).unwrap().contains("tok"));
     }

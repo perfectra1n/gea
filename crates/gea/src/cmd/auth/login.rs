@@ -646,11 +646,15 @@ fn store_token(
 
         let mut creds = setup.credentials(Some(key)).insecure_storage(args.insecure_storage);
         let shown = gitea_core::types::scope::join(&scopes);
-        // This run's login before the store saves it: a save takes a login it does not know
-        // for one another gea may have logged out meanwhile.
-        setup.hosts.logged_in(key, &me.login);
         let source = creds
-            .store(&mut setup.hosts, key, &me.login, &token.into(), Grant::pat(scopes))
+            .store(
+                &mut setup.hosts,
+                key,
+                &me.login,
+                &token.into(),
+                Grant::pat(scopes),
+                gitea_core::config::Storing::Login,
+            )
             .map_err(nowhere)?;
 
         // Saved: a failure from here on leaves the credential where it is, not the active one.

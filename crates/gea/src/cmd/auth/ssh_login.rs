@@ -135,10 +135,14 @@ pub(super) fn run(
         let mut creds =
             setup.credentials(Some(&target.key)).insecure_storage(args.insecure_storage);
         let grant = Grant { scopes: Vec::new(), kind: Some(common::SIGNED_KIND) };
-        // This run's login before the store saves it: a save takes a login it does not know
-        // for one another gea may have logged out meanwhile.
-        setup.hosts.logged_in(&target.key, &me.login);
-        let source = creds.store(&mut setup.hosts, &target.key, &me.login, &doc.into(), grant)?;
+        let source = creds.store(
+            &mut setup.hosts,
+            &target.key,
+            &me.login,
+            &doc.into(),
+            grant,
+            gitea_core::config::Storing::Login,
+        )?;
         if let Some(login) =
             setup.hosts.get_mut(&target.key).and_then(|entry| entry.login_mut(&me.login))
         {

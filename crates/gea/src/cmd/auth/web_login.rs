@@ -133,9 +133,6 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
         let me = common::whoami(&authed).await?;
 
         let mut creds = setup.credentials(Some(&ctx.key)).insecure_storage(ctx.insecure_storage);
-        // This run's login before the store saves it: a save takes a login it does not know
-        // for one another gea may have logged out meanwhile.
-        setup.hosts.logged_in(&ctx.key, &me.login);
         // The instance has granted the session: until it is saved, a failure says where it is
         // revoked; once saved, that it is saved but not the active login.
         let settings_url = entry.token_settings_url();
@@ -147,6 +144,7 @@ pub fn run(mut setup: Setup, ctx: Ctx<'_>) -> Result<()> {
                 &me.login,
                 &stored.to_json().map_err(nowhere)?,
                 Grant::OAUTH2,
+                gitea_core::config::Storing::Login,
             )
             .map_err(nowhere)?;
 

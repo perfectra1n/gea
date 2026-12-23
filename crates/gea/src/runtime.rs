@@ -807,7 +807,15 @@ impl Runtime {
         // `store_in` persists on its own; a second `save_if_dirty` here would be a needless
         // write, not a wrong one, but the convention (see `Credentials::secret` above) is that
         // the method that changes `hosts.toml`'s bookkeeping is the one that flushes it.
-        creds.store_in(&mut self.hosts, &self.host, &login, Slot::Web, &doc, Grant::default())?;
+        creds.store_in(
+            &mut self.hosts,
+            &self.host,
+            &login,
+            Slot::Web,
+            &doc,
+            Grant::default(),
+            gitea_core::config::Storing::Renewal,
+        )?;
         for kind in creds.take_warnings() {
             exit::warn(&Error::new(kind), exit::color());
         }

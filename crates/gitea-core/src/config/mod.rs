@@ -29,7 +29,7 @@ pub use instance::{
     HeaderKey, HeaderSpec, HeaderValueSpec, Headers, Insecure, InstanceKey, InstanceSettings,
     PemPath, SshHost,
 };
-pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Token};
+pub use secrets::{CredStore, CredentialStore, Credentials, Grant, Slot, Storing, Token};
 pub use signed::{SignerKey, StoredSigner};
 
 /// The preferences file, relative to the config directory.
