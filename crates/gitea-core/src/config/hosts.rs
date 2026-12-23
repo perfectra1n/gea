@@ -1064,10 +1064,11 @@ impl Hosts {
             self.base = ours;
             return Ok(());
         }
-        // What was written is the file as merged, which this run's view is not: read it again,
-        // still under the lock, so a later save in this run describes it, and keeps what the
-        // merge kept. The hosts adopted for this run alone stay.
-        let fresh = Self::load_at(&self.path)?;
+        // What was written is the file as merged, which this run's view is not: read from the
+        // text just written (never from the disk again, which is nothing more to trust), so a
+        // later save in this run describes it, and keeps what the merge kept. The hosts adopted
+        // for this run alone stay.
+        let fresh = Self::read(&self.path, Some(text))?;
         let old = std::mem::replace(&mut self.data, fresh.data);
         self.data.hosts.extend(old.hosts.into_iter().filter(|h| h.origin != Origin::File));
         self.held = fresh.held;
