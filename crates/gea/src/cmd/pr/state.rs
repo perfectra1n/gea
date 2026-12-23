@@ -1493,7 +1493,11 @@ mod tests {
 
     /// [`kept_b9`], with all that was found elsewhere.
     fn kept_b9_all(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<Notes>) {
-        let api = crate::cmd::support::testing::api(std::sync::Arc::new(fake));
+        kept_b9_over(crate::cmd::support::testing::api(std::sync::Arc::new(fake)))
+    }
+
+    /// [`kept_b9_all`] over `api`.
+    fn kept_b9_over(api: Api) -> (Option<String>, Option<Notes>) {
         let pr: PullRequest = serde_json::from_str(
             r#"{"number":9,"head":{"ref":"b9","sha":"abc","repo":{"full_name":"o/r"}}}"#,
         )
@@ -1669,16 +1673,39 @@ mod tests {
     /// only when none is.
     #[test]
     fn a_failed_read_of_the_repository_hides_no_user_of_the_branch() {
+        for other in [Some(("b6", "b9")), None] {
+            for (how, api, _) in unreadable_repo(other) {
+                let why = kept_b9_over(api).0.unwrap_or_else(|| panic!("{how}: deleted"));
+                let said = match other {
+                    Some(_) => "open pull request #6 still uses it",
+                    // With no user, the failed read keeps it, saying so.
+                    None => "o/r could not be read",
+                };
+                assert!(why.contains(said), "{how}: {why}");
+            }
+        }
+    }
+
+    /// [`closable_with`] (`other` as there) with `GET /repos/o/r` failing each way a read can:
+    /// a `500`, a `502` (which a retry policy treats as an outage), a `401`, and a timeout with
+    /// no status at all. Each named, with its client and its fake.
+    fn unreadable_repo(
+        other: Option<(&str, &str)>,
+    ) -> Vec<(&'static str, Api, std::sync::Arc<gitea_core::http::FakeTransport>)> {
         use gitea_core::http::transport::Canned;
 
-        let boom = || Canned::json(500, r#"{"message":"boom"}"#);
-        let why = kept_b9(closable_answering(Some("abc"), Some(("b6", "b9")), boom()));
-        let why = why.expect("kept");
-        assert!(why.contains("open pull request #6 still uses it"), "{why}");
-        // With no user, the failed read keeps it, saying so.
-        let why = kept_b9(closable_answering(Some("abc"), None, boom()));
-        let why = why.expect("kept");
-        assert!(why.contains("o/r could not be read"), "{why}");
+        use crate::cmd::support::testing;
+
+        let status = |code: u16| Canned::json(code, r#"{"message":"boom"}"#);
+        let mut each = Vec::new();
+        for (how, code) in [("a 500", 500), ("a 502", 502), ("a 401", 401)] {
+            let fake = std::sync::Arc::new(closable_answering(Some("abc"), other, status(code)));
+            each.push((how, testing::api(fake.clone()), fake));
+        }
+        let fake = std::sync::Arc::new(closable_answering(Some("abc"), other, status(200)));
+        let timing_out = testing::TimesOut { fake: fake.clone(), path: "/api/v1/repos/o/r" };
+        each.push(("a timeout", testing::api_over(std::sync::Arc::new(timing_out)), fake));
+        each
     }
 
     /// Bug this prevents: `pr close 5 6 -d`, both from `b9`, with `o/r` unreadable: the first
@@ -1686,14 +1713,6 @@ mod tests {
     /// could not be read, deleted it. What could not be read stays, and is read again.
     #[test]
     fn an_unread_network_keeps_the_branch_for_every_pull_request_from_it() {
-        use gitea_core::http::transport::Canned;
-
-        let fake = std::sync::Arc::new(closable_answering(
-            Some("abc"),
-            None,
-            Canned::json(500, r#"{"message":"boom"}"#),
-        ));
-        let api = crate::cmd::support::testing::api(fake.clone());
         let pr = |n: i64| -> PullRequest {
             serde_json::from_str(&format!(
                 r#"{{"id":{n}0,"number":{n},"head":{{"ref":"b9","sha":"abc","repo":{{"full_name":"o/r"}}}}}}"#
@@ -1701,17 +1720,21 @@ mod tests {
             .unwrap()
         };
         let slug = RepoSlug::new("o", "r");
-        let mut walked = Walked::default();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        for n in [9, 10] {
-            let why =
-                rt.block_on(kept(&api, &slug, &pr(n), "b9", (Since::JustClosed, &mut walked)));
-            let why = why.0.unwrap_or_else(|| panic!("#{n}: deleted"));
-            assert!(why.contains("o/r could not be read"), "#{n}: {why}");
+        for (how, api, fake) in unreadable_repo(None) {
+            let mut walked = Walked::default();
+            for n in [9, 10] {
+                let why =
+                    rt.block_on(kept(&api, &slug, &pr(n), "b9", (Since::JustClosed, &mut walked)));
+                let why = why.0.unwrap_or_else(|| panic!("{how}, #{n}: deleted"));
+                assert!(why.contains("o/r could not be read"), "{how}, #{n}: {why}");
+            }
+            // Read again for the second: it may answer now. (A timeout is never recorded.)
+            if how != "a timeout" {
+                let reads = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/o/r");
+                assert_eq!(reads.len(), 2, "{how}");
+            }
         }
-        // Read again for the second: it may answer now.
-        let reads = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/o/r");
-        assert_eq!(reads.len(), 2);
     }
 
     /// Bug this prevents: a walk made again, after `o/r` could not be read for the first pull

@@ -33,6 +33,47 @@ pub fn api(fake: Arc<FakeTransport>) -> Api {
     api_at(BASE, fake)
 }
 
+/// A transport that answers as `fake` does, except a `GET` of `path`, which fails as a read
+/// that timed out waiting for its answer: a failure with no status, unlike a canned `5xx`.
+pub struct TimesOut {
+    pub fake: Arc<FakeTransport>,
+    pub path: &'static str,
+}
+
+impl gitea_core::http::Transport for TimesOut {
+    fn execute(
+        &self,
+        req: gitea_core::http::transport::HttpRequest,
+    ) -> futures::future::BoxFuture<'_, gitea_core::Result<gitea_core::http::transport::Response>>
+    {
+        let after_scheme = req.url.split_once("://").map_or(req.url.as_str(), |(_, r)| r);
+        let path = after_scheme.find('/').map_or("/", |i| &after_scheme[i..]);
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        if req.method.as_str() == "GET" && path == self.path {
+            return Box::pin(async {
+                Err(gitea_core::Error::new(gitea_core::ErrorKind::Timeout {
+                    host: "forge.test".into(),
+                    after: std::time::Duration::from_secs(30),
+                    phase: gitea_core::error::Phase::Headers,
+                }))
+            });
+        }
+        self.fake.execute(req)
+    }
+}
+
+/// [`api`] over any transport: a [`TimesOut`].
+pub fn api_over(transport: Arc<dyn gitea_core::http::Transport>) -> Api {
+    Api::new(
+        Client::builder(BASE, Auth::token("t"))
+            .transport(transport)
+            .retry(RetryPolicy::none())
+            .probe_404(false)
+            .build()
+            .expect("test client"),
+    )
+}
+
 /// The base the `repo`/`pr` wave's fixtures and snapshots use.
 pub const EXAMPLE: &str = "https://git.example.org";
 

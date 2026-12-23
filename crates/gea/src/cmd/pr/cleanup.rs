@@ -1366,38 +1366,47 @@ mod tests {
         let fork =
             r#"{"id":9,"full_name":"me/fork","fork":true,"parent":{"id":1,"full_name":"up/proj"}}"#;
         let from_fork = r#"[{"id":70,"number":7,"state":"open","head":{"ref":"topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#;
-        for (parent_open, found) in [(from_fork, true), ("[]", false)] {
-            let f = testing::on(
-                testing::transport(),
-                "GET",
-                "/api/v1/repos/me/fork",
-                Canned::json(200, fork),
-            );
-            let f = testing::on(
-                f,
-                "GET",
-                "/api/v1/repos/up/proj",
-                Canned::json(200, r#"{"id":1,"full_name":"up/proj"}"#),
-            );
-            let f = testing::on(
-                f,
-                "GET",
-                "/api/v1/repos/me/fork/pulls",
-                Canned::json(500, r#"{"message":"boom"}"#),
-            );
-            let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", move |c| {
-                testing::paged(c, parent_open)
-            });
-            let api = testing::api(std::sync::Arc::new(f));
-            let slug = RepoSlug::new("me", "fork");
-            let used = used_by(&api, &slug, "topic", None, &mut Network::new(false)).await;
-            match (found, used) {
-                (true, Ok(used)) => {
-                    let said: Vec<String> = used.iter().map(UsedBy::to_string).collect();
-                    assert_eq!(said, ["up/proj#7 (its head)"]);
+        // Each way a read fails: a 500, a 502 (an outage to a retry policy), a 401, a timeout.
+        for how in [Some(500), Some(502), Some(401), None] {
+            for (parent_open, found) in [(from_fork, true), ("[]", false)] {
+                let f = testing::on(
+                    testing::transport(),
+                    "GET",
+                    "/api/v1/repos/me/fork",
+                    Canned::json(200, fork),
+                );
+                let f = testing::on(
+                    f,
+                    "GET",
+                    "/api/v1/repos/up/proj",
+                    Canned::json(200, r#"{"id":1,"full_name":"up/proj"}"#),
+                );
+                let ours = how.map_or_else(
+                    || Canned::json(200, "[]"),
+                    |code| Canned::json(code, r#"{"message":"boom"}"#),
+                );
+                let f = testing::on(f, "GET", "/api/v1/repos/me/fork/pulls", ours);
+                let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", move |c| {
+                    testing::paged(c, parent_open)
+                });
+                let f = std::sync::Arc::new(f);
+                let api = match how {
+                    Some(_) => testing::api(f),
+                    None => testing::api_over(std::sync::Arc::new(testing::TimesOut {
+                        fake: f,
+                        path: "/api/v1/repos/me/fork/pulls",
+                    })),
+                };
+                let slug = RepoSlug::new("me", "fork");
+                let used = used_by(&api, &slug, "topic", None, &mut Network::new(false)).await;
+                match (found, used) {
+                    (true, Ok(used)) => {
+                        let said: Vec<String> = used.iter().map(UsedBy::to_string).collect();
+                        assert_eq!(said, ["up/proj#7 (its head)"], "{how:?}");
+                    }
+                    (false, Err(Unchecked::Here(_))) => {}
+                    (_, other) => panic!("{how:?}, {found}: {other:?}"),
                 }
-                (false, Err(Unchecked::Here(_))) => {}
-                (_, other) => panic!("{found}: {other:?}"),
             }
         }
     }
