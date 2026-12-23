@@ -279,7 +279,7 @@ async fn list(cx: &mut Cx, globals: &GlobalOpts, a: &ListArgs) -> Result<()> {
                 Cell::name(m.state.to_string()),
                 Cell::name(m.open_issues.to_string()),
                 Cell::name(m.closed_issues.to_string()),
-                Cell::name(support::render::date(m.due_on.as_ref(), Blank::EmDash)),
+                Cell::name(support::render::due_date(m.due_on.as_ref(), Blank::EmDash)),
                 Cell::name(support::render::ago(m.updated_at.as_ref(), Blank::EmDash)),
             ]);
         }
@@ -634,7 +634,7 @@ async fn issues(cx: &mut Cx, globals: &GlobalOpts, a: &IssuesArgs) -> Result<()>
             crate::output::table::defang_quoted_prose(&milestone.title),
             milestone.open_issues,
             milestone.closed_issues,
-            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
+            support::render::due_date(milestone.due_on.as_ref(), Blank::EmDash)
         ));
     })
 }
@@ -664,7 +664,7 @@ async fn view(cx: &mut Cx, a: &ViewArgs) -> Result<()> {
     let rows = [
         ("Title", Cell::prose(m.title.clone())),
         ("State", Cell::name(m.state.to_string())),
-        ("Due", Cell::name(support::render::date(m.due_on.as_ref(), Blank::EmDash))),
+        ("Due", Cell::name(support::render::due_date(m.due_on.as_ref(), Blank::EmDash))),
         ("Open", Cell::name(m.open_issues.to_string())),
         ("Closed", Cell::name(m.closed_issues.to_string())),
         ("Progress", Cell::name(progress)),
@@ -799,7 +799,7 @@ fn emit_said(cx: &mut Cx, milestone: &Milestone, said: &str) -> Result<()> {
         format!(
             "{said} ({}, due {})\n",
             milestone.state,
-            support::render::date(milestone.due_on.as_ref(), Blank::EmDash)
+            support::render::due_date(milestone.due_on.as_ref(), Blank::EmDash)
         )
     })
 }
