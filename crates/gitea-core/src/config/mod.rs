@@ -794,8 +794,9 @@ impl Config {
     /// Writes `config.toml`. Another gea may have saved it since this one read it: under the
     /// file's lock it is read again, and only what this run changed is applied to it (see
     /// `save::merged`), as [`Hosts::save`](hosts::Hosts::save) does. One that changed and no
-    /// longer reads is left as it is, and the save refused.
-    pub fn save(&self) -> Result<()> {
+    /// longer reads is left as it is, and the save refused. What was written is then this run's
+    /// view of the file, and what a later save measures its changes from.
+    pub fn save(&mut self) -> Result<()> {
         let serialize = |t: &toml::Table| {
             toml::to_string_pretty(t).map_err(|e| local_failure("cannot serialize config", e))
         };
@@ -805,8 +806,8 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let text = if now == self.read_text {
-            serialize(&self.table)?
+        let table = if now == self.read_text {
+            self.table.clone()
         } else {
             let theirs = match &now {
                 None => toml::Table::new(),
@@ -819,9 +820,14 @@ impl Config {
                 })?,
             };
             // `config.toml` has no list of named entries, so nothing it holds is "gone".
-            serialize(&save::merged(&self.base, &self.table, theirs).0)?
+            save::merged(&self.base, &self.table, theirs).0
         };
-        write_atomic(&self.path, &text, None)
+        let text = serialize(&table)?;
+        write_atomic(&self.path, &text, None)?;
+        self.read_text = Some(text);
+        self.base = table.clone();
+        self.table = table;
+        Ok(())
     }
 
     // -------------------------------------------------------------- generic get/set/list
@@ -1161,6 +1167,26 @@ mod tests {
         config.set(None, "pager", "more").unwrap();
         assert!(config.save().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "pager = [\n");
+    }
+
+    /// Bug this prevents: a second save in one run measuring this run's changes from the file as
+    /// first read, so a change it had already saved, which another gea then changed again,
+    /// was written over the other's. A save is the new point changes are measured from.
+    #[test]
+    fn a_second_config_save_keeps_what_another_gea_changed_after_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        std::fs::write(&path, "pager = \"less\"\n").unwrap();
+        let mut config = Config::load_from_dir(dir.path()).unwrap();
+        config.set(None, "pager", "cat").unwrap();
+        config.save().unwrap();
+        // Another gea sets the pager again; this run then changes something else.
+        std::fs::write(&path, "pager = \"more\"\n").unwrap();
+        config.set(None, "editor", "vi").unwrap();
+        config.save().unwrap();
+        let saved = Config::load_from_dir(dir.path()).unwrap();
+        assert_eq!(saved.get(None, "pager").as_deref(), Some("more"));
+        assert_eq!(saved.get(None, "editor").as_deref(), Some("vi"));
     }
 
     /// Bug this prevents: the first test to ask for save notes keeping them for the whole test
