@@ -688,10 +688,12 @@ fn note_unchecked(found: &common::Found, unchecked: &Unchecked, missing: bool, d
              token without read:repository)"
         )
     };
-    let diff = if diff {
-        "; the diff shown was Gitea's own, of that ref, and the review is sent unpinned"
-    } else {
-        ""
+    let diff = match (diff, missing) {
+        (false, _) => "",
+        (true, true) => "; the diff shown was Gitea's own, and the review is sent unpinned",
+        (true, false) => {
+            "; the diff shown was Gitea's own, of that ref, and the review is sent unpinned"
+        }
     };
     support::aside(&format!(
         "{unread}, and {cause}, so whether #{n}'s head moved is not checked{diff}"
@@ -3424,6 +3426,29 @@ mod tests {
     #[test]
     fn no_question_is_asked_about_an_empty_pin() {
         assert_eq!(on_head_question((None, ""), ("", RefState::Unchecked), &found()), None);
+    }
+
+    /// Bug this prevents: with the pull ref missing, the note said the diff was Gitea's "of that
+    /// ref", a ref that is not there.
+    #[test]
+    fn with_a_missing_ref_the_note_names_no_ref_for_the_diff() {
+        let mut at = found();
+        at.pr.head = Some(gitea_model::PrBranchInfo { sha: "a".repeat(40), ..Default::default() });
+        let editor = Interact::for_test(NIT_EDITOR);
+        let mut result = None;
+        let said = testing::asides(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            result = Some(rt.block_on(comments_on_diff(
+                &diff_api_moving("", ""),
+                &at,
+                &editor,
+                &Unchecked::default(),
+                |_| None,
+            )));
+        });
+        result.expect("ran").expect("not refused");
+        let note = said.iter().find(|s| s.contains("diff")).unwrap_or_else(|| panic!("{said:?}"));
+        assert!(!note.contains("of that ref"), "{note}");
     }
 
     /// Bug this prevents: a second refused editor session replacing the first one's saved
