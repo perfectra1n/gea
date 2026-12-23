@@ -488,24 +488,16 @@ fn as_sent(path: &str) -> Result<String> {
 /// before anything is sent, and quoted with its credentials masked.
 fn refuse_a_url(endpoint: &str) -> Result<()> {
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
-    // An endpoint holding an address (a `://` anywhere before the `?`, or written as a URL) is
-    // read whole, its query included, for an `@` after its `//`: a password may hold a `?`
-    // (`repos/https://ada:pa?ss@host/o`). An ordinary route's query is sent as typed and never
-    // quoted, so it is not read, even after a bare `//` in the path (`docs//guide.md?ref=v@2`);
-    // a path holding such an address itself is refused as one. A userinfo begun after the
-    // path's last bare `//` (a `:` there) whose password runs past the `?` to an `@` is one too
-    // (`repos/o/r//ada:pa?ss@host/x`).
-    let userinfo = path.rsplit_once("//").is_some_and(|(_, after)| after.contains(':'))
-        && endpoint[path.len()..].contains('@');
-    let address = path.contains("://")
-        || userinfo
-        || gitea_core::types::written_as_url(gitea_core::types::unwrapped(path));
-    if gitea_core::types::holds_unreadable_url(path)
-        || address && gitea_core::types::holds_unreadable_url(endpoint)
-    {
+    // An endpoint with a `//` before any `?` is read whole, its query included, for an `@` after
+    // that `//`: a password may hold a `?` or a `//`, so no narrower reading of where such an
+    // address starts can be sure. Blunt on purpose: a rare route written with a `//` whose query
+    // holds an `@` (`docs//guide.md?ref=v@2`) is refused too, and told to drop the `//`. An
+    // ordinary route's query is sent as typed and never quoted, so it is not read.
+    if path.contains("//") && gitea_core::types::holds_unreadable_url(endpoint) {
         return Err(usage(
             "that endpoint is a URL holding an '@', which may hide a password, and `gea api` \
-             takes a path on the instance, such as `gea api user`; pick the instance with --host",
+             takes a path on the instance, such as `gea api user`; pick the instance with --host \
+             (a path with a '//' and an '@' after it is read as such a URL: write it without '//')",
         ));
     }
     // Read without the punctuation it may be quoted in (`<https://…>`), and with a userinfo
@@ -784,6 +776,11 @@ mod tests {
             "repos/https://ada:pa?ss@forge.test/o",
             // A userinfo started after a bare `//`, its password running past the `?`.
             "repos/o/r//ada:pa?ss@forge.test/x",
+            "repos/o/r//ada:p//ss?x@forge.test/y",
+            // Blunt on purpose: a path with a `//` whose query holds an `@` is refused, a rare
+            // route included, as no reading of where such an address starts can be sure. The
+            // refusal says to write the path without the `//`.
+            "repos/o/r/contents/docs//guide.md?ref=release@2",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");
@@ -794,6 +791,8 @@ mod tests {
             );
             assert!(e.to_string().contains("--host"), "{url}: {e}");
         }
+        let e = refuse_a_url("repos/o/r/contents/docs//guide.md?ref=release@2").unwrap_err();
+        assert!(e.to_string().contains("without '//'"), "{e}");
         // A query may carry a URL as a value; the path is what must not be one.
         for path in [
             "user",
@@ -802,8 +801,6 @@ mod tests {
             // A query is sent as typed, never quoted, whatever it holds: an ordinary route's is
             // not read for an address.
             "repos/o/r/hooks?url=https://ci.example/x&email=ops@corp.org",
-            // A `//` in the path is no URL, and an `@` in the query after it no password.
-            "repos/o/r/contents/docs//guide.md?ref=release@2",
         ] {
             refuse_a_url(path).unwrap_or_else(|e| panic!("{path}: {e}"));
         }
