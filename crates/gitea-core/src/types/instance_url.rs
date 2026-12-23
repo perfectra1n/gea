@@ -296,8 +296,16 @@ fn spanning_userinfo_masked(text: &str) -> String {
         // `@` of the prose around (`a literal @ in a path`, `… is down; ping @alice`).
         let host_follows =
             |at: usize| span[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
+        // Not a port's `:` (digits, then whitespace, a `/` or the end): `host:3000 is down`.
         let user_colon = |at: usize| {
-            span[..at].find(':').is_some_and(|colon| !span[..colon].contains(char::is_whitespace))
+            span[..at].find(':').is_some_and(|colon| {
+                let after = &span[colon + 1..];
+                let digits =
+                    after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let port = digits > 0
+                    && after[digits..].chars().next().is_none_or(|c| c.is_whitespace() || c == '/');
+                !span[..colon].contains(char::is_whitespace) && !port
+            })
         };
         let end = span.rmatch_indices('@').map(|(at, _)| at).find(|&at| {
             host_follows(at) && span[..at].contains(char::is_whitespace) && user_colon(at)
@@ -867,6 +875,9 @@ mod tests {
         // naming a host then someone stays as it is.
         let prose = "the remote https://forge.test is down; ping @alice";
         assert_eq!(masked_text(prose), prose);
+        // A port's `:` (digits, then a space, a `/` or the end) is no user's.
+        let port = "https://forge.test:3000 is down; ping ops@corp.org";
+        assert_eq!(masked_text(port), port);
         // One with no space before its `@` is the word maskers' as before.
         assert_eq!(
             masked_text("see https://forge.test/o/r/@x and a@b"),
