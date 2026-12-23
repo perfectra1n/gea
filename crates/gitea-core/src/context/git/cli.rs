@@ -539,27 +539,44 @@ fn output_within(
     let Some(limit) = limit else { return cmd.output() };
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Each pipe is read into a buffer shared with this thread, chunk by chunk, so what has been
+    // read is there whenever it is taken; the channel says the pipe has closed.
+    type Shared = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let buf: Shared = std::sync::Arc::default();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let filled = std::sync::Arc::clone(&buf);
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
             if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buf);
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    if let Ok(mut b) = filled.lock() {
+                        b.extend_from_slice(&chunk[..n]);
+                    }
+                }
             }
-            let _ = tx.send(buf);
+            let _ = tx.send(());
         });
-        rx
+        (buf, rx)
     };
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let deadline = std::time::Instant::now() + limit;
+    let stop = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                stop(&mut child);
+                return Err(e);
+            }
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("stopped after it ran longer than {}ms", limit.as_millis()),
@@ -567,12 +584,13 @@ fn output_within(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    // Each pipe on its own: one that has closed is kept, and only one still held is waited for,
-    // until the grace ends.
+    // Each pipe on its own: one still held open is waited for until the grace ends, and then
+    // whatever was read from it by then is kept.
     let grace_ends = std::time::Instant::now() + DRAIN_GRACE;
-    let take = |pipe: &std::sync::mpsc::Receiver<Vec<u8>>| {
-        pipe.recv_timeout(grace_ends.saturating_duration_since(std::time::Instant::now()))
-            .unwrap_or_default()
+    let take = |(buf, closed): &(Shared, std::sync::mpsc::Receiver<()>)| {
+        let _ =
+            closed.recv_timeout(grace_ends.saturating_duration_since(std::time::Instant::now()));
+        buf.lock().map(|b| b.clone()).unwrap_or_default()
     };
     let stdout = take(&stdout);
     let stderr = take(&stderr);
@@ -647,6 +665,18 @@ mod tests {
         assert!(command.contains("slow"), "{command}");
         assert!(stderr.contains("stopped"), "{stderr}");
         assert_eq!(*status, None);
+    }
+
+    /// Bug this prevents: what git wrote lost because something it started still held the pipe
+    /// at the end of the grace: the reader had read it, but its buffer was dropped with the wait.
+    #[cfg(unix)]
+    #[test]
+    fn output_read_before_the_grace_ends_is_kept() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5 & echo ok"]);
+        let out = output_within(cmd, Some(std::time::Duration::from_secs(4))).expect("its output");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
     }
 
     /// Bug this prevents: a git that exited 0 with its output in hand reported as timed out,
