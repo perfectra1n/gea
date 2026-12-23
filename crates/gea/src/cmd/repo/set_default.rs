@@ -142,6 +142,19 @@ fn unset(rt: &Runtime) -> Result<()> {
     Ok(())
 }
 
+/// Pins `value` on `remote`, having cleared every other remote's pin, as `--unset` clears them:
+/// an older pin on a higher-ranked remote would otherwise win over this one.
+fn pin(rt: &Runtime, remote: &str, value: &str) -> Result<()> {
+    let git = rt.git();
+    let mine = resolved_key(remote);
+    for (key, _) in git.config_get_regexp(&format!(r"^remote\..*\.{RESOLVED_SUFFIX}$"))? {
+        if key != mine {
+            git.config_unset_local(&key)?;
+        }
+    }
+    git.config_set_local(&mine, value)
+}
+
 /// Every remote, with the repository its URL names, best-scoring first.
 fn candidates(rt: &Runtime) -> Result<Vec<Candidate>> {
     use gitea_core::context::remote_url;
@@ -182,7 +195,7 @@ fn record_on(
     };
     // On that remote itself: another naming the same repository may be the one on several.
     if let Some(c) = candidates.iter().find(|c| plainly_here(c)) {
-        rt.git().config_set_local(&resolved_key(&c.remote), RESOLVED_BASE)?;
+        pin(rt, &c.remote, RESOLVED_BASE)?;
         support::note(
             rt.term(),
             &format!("{host}/{slug} recorded: remote {} is the base repository", c.remote),
@@ -194,7 +207,7 @@ fn record_on(
             "this checkout has no Git remotes. Add one or pass -R {host}/{slug} with each command."
         )));
     };
-    rt.git().config_set_local(&resolved_key(&remote.remote), &format!("{host}/{slug}"))?;
+    pin(rt, &remote.remote, &format!("{host}/{slug}"))?;
     support::note(rt.term(), &format!("{host}/{slug} saved for remote {}", remote.remote));
     Ok(())
 }
@@ -206,9 +219,8 @@ fn record_on(
 /// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
 /// remotes in score order and would otherwise never reach it.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
-    let git = rt.git();
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
-        git.config_set_local(&resolved_key(&c.remote), RESOLVED_BASE)?;
+        pin(rt, &c.remote, RESOLVED_BASE)?;
         support::note(
             rt.term(),
             &format!("{slug} recorded: remote {} is the base repository", c.remote),
@@ -221,7 +233,7 @@ pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) ->
             "this checkout has no Git remotes. Add one or pass -R {slug} with each command."
         )));
     };
-    git.config_set_local(&resolved_key(&fallback.remote), &slug.to_string())?;
+    pin(rt, &fallback.remote, &slug.to_string())?;
     support::note(
         rt.term(),
         &format!(
@@ -263,7 +275,7 @@ fn pick(rt: &Runtime, candidates: &[Candidate]) -> Result<()> {
     if chosen == candidates.len() {
         // On the best-scoring remote, because that is the first one the resolver looks at, and an
         // opt-out the resolver reaches only after scoring would not stop anything.
-        rt.git().config_set_local(&resolved_key(&candidates[0].remote), RESOLVED_NONE)?;
+        pin(rt, &candidates[0].remote, RESOLVED_NONE)?;
         support::note(
             rt.term(),
             &format!(

@@ -1961,3 +1961,44 @@ fn recording_routing_pulls() -> (String, Heads) {
         }
     })
 }
+
+/// Bug this prevents: `repo set-default` writing its pin on one remote while an older pin on a
+/// higher-ranked remote (`upstream`) stayed, and won: the pin just set did nothing. Every other
+/// remote's pin is cleared first, as `--unset` clears them.
+#[test]
+fn a_new_pin_clears_every_older_one() {
+    let (base, _) = recording_host();
+    let name = base.trim_start_matches("http://").to_owned();
+    let dir = tmp();
+    write_hosts(dir.path(), Some(&name), &[host_entry(&name, &base, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{base}/o/r.git"));
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["remote", "add", "upstream", &format!("{base}/x/y.git")]);
+    git(&["config", "remote.upstream.gea-resolved", "base"]);
+    for pin in ["o/r", &format!("{name}/o/r")] {
+        git(&["config", "remote.upstream.gea-resolved", "base"]);
+        let out = cmd(dir.path())
+            .current_dir(&clone)
+            .args(["repo", "set-default", pin])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pin}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(git(&["config", "--get", "remote.upstream.gea-resolved"]), "", "{pin}");
+        let out = cmd(dir.path())
+            .current_dir(&clone)
+            .args(["repo", "set-default", "--view"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "o/r", "{pin}");
+    }
+}
