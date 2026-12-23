@@ -614,8 +614,9 @@ impl Network {
 pub enum Unchecked {
     /// The repository's own open pull requests could not be read.
     Here(gitea_core::Error),
-    /// A parent, or a parent's open pull requests, could not be read: what, and the error.
-    Network { what: String, error: gitea_core::Error },
+    /// The repository, a parent, or a parent's open pull requests could not be read: what,
+    /// and the error as it read.
+    Network { what: String, error: String },
 }
 
 impl Unchecked {
@@ -739,10 +740,11 @@ pub async fn inspect_remote_head(
 /// `this` is the pull request whose head is being cleaned up, read as closed or merged: found
 /// open, it was reopened since, and its head is its again ([`Use::Reopened`]).
 ///
-/// This repository's open pull requests unread are [`Unchecked`]; so are this repository
-/// itself, a parent, or a parent's open pull requests unread, when no user was found (a user
-/// found keeps the branch already, and is said): the branch stays. What else could not be looked into keeps nothing:
-/// [`Network::tell`] says it, once. The other repositories are read once per `network`.
+/// This repository's open pull requests unread, or this repository itself, a parent, or a
+/// parent's open pull requests unread, are [`Unchecked`] when no user was found (a user found
+/// keeps the branch already, and is said): the branch stays. What else could not be looked
+/// into keeps nothing: [`Network::tell`] says it, once. The other repositories are read once per
+/// `network`, but what could not be read is read again the next time.
 pub async fn used_by(
     api: &Api,
     slug: &RepoSlug,
@@ -762,12 +764,14 @@ pub async fn used_by(
     let walk = || async move {
         match known {
             // The parents again: a pull request may have been opened there meanwhile.
-            Some(found) => super::state::refresh_parents(api, branch, found).await,
+            Some(found) => super::state::refresh_parents(api, slug, branch, found).await,
             None => super::state::pulls_from(api, slug, branch).await,
         }
     };
-    let (ours, mut theirs) = futures::join!(ours(), walk());
-    let unread = theirs.unread_parent.take();
+    let (ours, theirs) = futures::join!(ours(), walk());
+    // What could not be read stays with the network: the next look at this branch (another pull
+    // request from it) reads it again, and is kept by it until then.
+    let unread = theirs.unread_parent.as_ref().map(|(what, e)| (what.clone(), e.to_string()));
     // Whether a repository the walk named is this one: by the name typed, or the name read.
     let read_as: Option<RepoSlug> = theirs.this.full_name.parse().ok();
     let is_here = |repo: &RepoSlug| {

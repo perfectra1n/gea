@@ -530,8 +530,17 @@ async fn from_branch(
 
 /// `known`, what [`pulls_from`] found a while ago, with the parents' open pull requests read
 /// again: where a pull request from the branch is likely to have been opened meanwhile. The
-/// siblings are taken as they were.
-pub(super) async fn refresh_parents(api: &Api, branch: &str, mut known: Elsewhere) -> Elsewhere {
+/// siblings are taken as they were. When a parent, or `slug` itself, could not be read then,
+/// the walk is made again: what it would have found is not known.
+pub(super) async fn refresh_parents(
+    api: &Api,
+    slug: &RepoSlug,
+    branch: &str,
+    mut known: Elsewhere,
+) -> Elsewhere {
+    if known.unread_parent.is_some() {
+        return pulls_from(api, slug, branch).await;
+    }
     let parents = known.parents.clone();
     known.from.retain(|found| parents.iter().all(|p| !p.same_repo(&found.repo)));
     use futures::StreamExt;
@@ -1656,6 +1665,39 @@ mod tests {
         let why = kept_b9(closable_answering(Some("abc"), None, boom()));
         let why = why.expect("kept");
         assert!(why.contains("o/r could not be read"), "{why}");
+    }
+
+    /// Bug this prevents: `pr close 5 6 -d`, both from `b9`, with `o/r` unreadable: the first
+    /// kept the branch, and the second, taking the network as walked for the first without what
+    /// could not be read, deleted it. What could not be read stays, and is read again.
+    #[test]
+    fn an_unread_network_keeps_the_branch_for_every_pull_request_from_it() {
+        use gitea_core::http::transport::Canned;
+
+        let fake = std::sync::Arc::new(closable_answering(
+            Some("abc"),
+            None,
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let api = crate::cmd::support::testing::api(fake.clone());
+        let pr = |n: i64| -> PullRequest {
+            serde_json::from_str(&format!(
+                r#"{{"id":{n}0,"number":{n},"head":{{"ref":"b9","sha":"abc","repo":{{"full_name":"o/r"}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let slug = RepoSlug::new("o", "r");
+        let mut walked = Walked::default();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for n in [9, 10] {
+            let why =
+                rt.block_on(kept(&api, &slug, &pr(n), "b9", (Since::JustClosed, &mut walked)));
+            let why = why.0.unwrap_or_else(|| panic!("#{n}: deleted"));
+            assert!(why.contains("o/r could not be read"), "#{n}: {why}");
+        }
+        // Read again for the second: it may answer now.
+        let reads = crate::cmd::support::testing::calls(&fake, "GET", "/api/v1/repos/o/r");
+        assert_eq!(reads.len(), 2);
     }
 
     /// A network larger than the walk reads is not guessed at: the branch is kept, saying why.
