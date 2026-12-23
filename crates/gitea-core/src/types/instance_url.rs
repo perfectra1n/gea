@@ -147,6 +147,12 @@ pub fn shown(raw: &str, show: impl FnOnce(&str) -> String) -> String {
     if holds_unreadable_url(raw) { WITHHELD_VALUE.to_owned() } else { show(raw) }
 }
 
+/// [`shown`] in quotes: `show(raw)` quoted as `{:?}` quotes it, or [`WITHHELD_VALUE`] bare,
+/// which is no value to quote.
+pub fn shown_quoted(raw: &str, show: impl FnOnce(&str) -> String) -> String {
+    shown(raw, |raw| format!("{:?}", show(raw)))
+}
+
 /// Whether `raw` holds a `//` and, anywhere after the first, an `@`: an address that may hide a
 /// password, which every argument parser refuses and no refusal quotes. Blunt on purpose, and
 /// read off the whole value, with no scheme, start or query in it: such an address may hide a

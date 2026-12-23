@@ -1689,6 +1689,15 @@ fn kept_branch(git: &dyn GitCtx, named: Option<&str>) -> Result<Option<String>> 
     }
 }
 
+/// The refusal of a backport branch that records `repo`, which is not owner/name.
+fn not_owner_name(repo: &str) -> Error {
+    usage(format!(
+        "the backport branch records the repository {}, which is not owner/name; finish the \
+         cherry-pick and open the pull request by hand",
+        gitea_core::types::shown_quoted(repo, gitea_core::types::masked)
+    ))
+}
+
 /// Pull request `number` of the repository `--keep` recorded (`repo`, on `host`), whatever the
 /// checkout or `$GEA_REPO` would resolve. A `--host` or `-R` that names somewhere else is refused
 /// rather than read there: the backport branch was cut for this pull request.
@@ -1700,13 +1709,7 @@ async fn recorded(
     host: Option<String>,
     number: i64,
 ) -> Result<common::Found> {
-    let slug: RepoSlug = repo.parse().map_err(|_| {
-        usage(format!(
-            "the backport branch records the repository {:?}, which is not owner/name; \
-             finish the cherry-pick and open the pull request by hand",
-            gitea_core::types::shown(repo, gitea_core::types::masked)
-        ))
-    })?;
+    let slug: RepoSlug = repo.parse().map_err(|_| not_owner_name(repo))?;
     let here = rt.host().to_string();
     let typed = globals.repo.as_ref().is_some_and(|r| !r.slug.same_repo(&slug));
     if typed || host.as_ref().is_some_and(|h| *h != here) {
@@ -4136,5 +4139,14 @@ mod tests {
     fn hostile_file_names_are_defanged() {
         let said = conflict("release/1", "b", &["a\u{1b}]0;x\u{7}".to_owned()], None);
         assert!(!said.contains('\u{1b}'), "{said:?}");
+    }
+
+    /// Bug this prevents: the placeholder for a recorded repository holding an address that may
+    /// hide a password quoted, as though it were the repository recorded.
+    #[test]
+    fn a_withheld_recorded_repository_is_not_quoted() {
+        let said = not_owner_name("//u:s3cret@h/o").to_string();
+        assert!(said.contains(gitea_core::types::WITHHELD_VALUE) && !said.contains('"'), "{said}");
+        assert!(not_owner_name("a/b/c").to_string().contains("\"a/b/c\""));
     }
 }

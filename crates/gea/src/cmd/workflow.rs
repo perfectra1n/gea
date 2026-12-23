@@ -1036,9 +1036,9 @@ pub(crate) async fn resolve_file(
             [(_, entry)] => Ok((*entry).clone()),
             [] => Err(address_refused(given).into()),
             _ => Err(support::usage(format!(
-                "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
+                "{} workflows in {slug} are named {} ({}); pass the file name instead",
                 hits.len(),
-                gitea_core::types::shown(given, gitea_core::types::echoed),
+                gitea_core::types::shown_quoted(given, gitea_core::types::echoed),
                 hits.iter().map(|(_, e)| defang_line(&e.name)).collect::<Vec<_>>().join(", ")
             ))),
         };
@@ -1047,9 +1047,9 @@ pub(crate) async fn resolve_file(
         Ok((_, entry)) => Ok((*entry).clone()),
         Err(Miss::None { .. }) => Err(not_found()),
         Err(Miss::Ambiguous { hits }) => Err(support::usage(format!(
-            "{} workflows in {slug} are named {:?} ({}); pass the file name instead",
+            "{} workflows in {slug} are named {} ({}); pass the file name instead",
             hits.len(),
-            gitea_core::types::shown(given, gitea_core::types::echoed),
+            gitea_core::types::shown_quoted(given, gitea_core::types::echoed),
             hits.iter()
                 .map(|(name, e)| format!("{} ({})", defang_line(name), defang_line(&e.name)))
                 .collect::<Vec<_>>()

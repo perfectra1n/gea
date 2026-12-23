@@ -212,9 +212,9 @@ pub(crate) fn validate(args: &Args) -> Result<Target> {
         }
         Some(arg) => arg.parse::<RepoSlug>().map(|slug| Target::from(&slug)).map_err(|_| {
             usage(format!(
-                "{:?} is not a repository to import into; write OWNER/NAME, or a bare NAME in \
+                "{} is not a repository to import into; write OWNER/NAME, or a bare NAME in \
                  your account",
-                gitea_core::types::shown(arg, gitea_core::types::masked)
+                gitea_core::types::shown_quoted(arg, gitea_core::types::masked)
             ))
         }),
         None => match (args.url.repo_name(), args.url.last_segment()) {
@@ -749,6 +749,18 @@ mod tests {
             assert!(e.to_string().contains(&format!("{segment} is not a name Gitea takes")), "{e}");
             assert!(e.to_string().contains("NAME"), "{e}");
         }
+    }
+
+    /// Bug this prevents: the placeholder for a name holding an address that may hide a
+    /// password quoted, as though it were the name typed.
+    #[test]
+    fn a_withheld_name_is_not_quoted() {
+        let e = validate(&parse(&["https://h/o/p", "x//u:s3cret@h/o"]).unwrap()).unwrap_err();
+        let said = e.to_string();
+        assert!(
+            said.starts_with(gitea_core::types::WITHHELD_VALUE) && !said.contains("s3cret"),
+            "{said}"
+        );
     }
 
     /// Only a name with no `/` is a bare repository name; anything else must be OWNER/NAME, and
