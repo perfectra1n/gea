@@ -144,6 +144,18 @@ pub fn fast_forward_to(git: &dyn GitCtx, branch: &str, target: &str) -> Result<F
     Err(failure())
 }
 
+/// What git said when it refused, on one line: its stderr for a failed git command (any URL in
+/// it redacted), else the error's own words.
+pub fn git_said(e: &gitea_core::Error) -> String {
+    let said = match e.kind() {
+        gitea_core::ErrorKind::GitFailed { stderr, .. } if !stderr.trim().is_empty() => {
+            gitea_core::http::redact::urls_in_text(stderr).into_owned()
+        }
+        _ => e.to_string(),
+    };
+    said.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// The error for `branch`, moved, whose conflicts [`refuse_conflicts_left`] could not check
 /// (`why`): a work tree's state, unchecked (exit 1), with where to look.
 fn unchecked_conflicts(branch: &str, why: &gitea_core::Error) -> gitea_core::Error {
@@ -152,7 +164,8 @@ fn unchecked_conflicts(branch: &str, why: &gitea_core::Error) -> gitea_core::Err
         state: Some("unchecked for conflicts".to_owned()),
         found: defang_line(&format!(
             "{branch} was fast-forwarded, but git could not say whether the uncommitted changes \
-             it put back (merge.autoStash) are in conflict ({why}): look with `git status`"
+             it put back (merge.autoStash) are in conflict ({}): look with `git status`",
+            git_said(why)
         )),
     })
 }
@@ -492,6 +505,8 @@ mod tests {
             shown.contains("main was fast-forwarded") && shown.contains("git status"),
             "{shown}"
         );
+        // Bug this prevents: only "Git command failed: git status" said, not why.
+        assert!(shown.contains("unable to read the index"), "{shown}");
     }
 
     /// Bug this prevents: a long nested branch escaped into one leaf past the 255-byte limit on

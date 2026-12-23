@@ -683,6 +683,16 @@ fn push_urls(git: &dyn GitCtx, remote: &str) -> Result<Vec<String>> {
     Ok(if out.ok && !urls.is_empty() { urls } else { vec![remote.to_owned()] })
 }
 
+/// The warning for a push URL (`shown`, redacted) that could not be asked whether it has
+/// `branch` already: what git said (`e`), and that the push will say.
+fn unknown_branch_warning(shown: &str, branch: &str, e: &Error) -> String {
+    defang_line(&format!(
+        "warning: could not tell whether {shown} already has a branch {branch} ({}); the push \
+         will say",
+        support::git_said(e)
+    ))
+}
+
 /// The URL a fetch through `remote` asks (`git remote get-url`), if git can say.
 fn fetch_url(git: &dyn GitCtx, remote: &str) -> Option<String> {
     let out = git.try_run(&["remote", "get-url", remote]).ok().filter(|out| out.ok)?;
@@ -824,12 +834,7 @@ impl Job<'_> {
             // Unreachable either way, the push says what is wrong, so the backport goes on; a
             // remote that answers and refuses (HTTP 403) stops it here.
             let shown = gitea_core::http::redact::url(url);
-            let unknown = |e: &Error| {
-                support::warn(&defang_line(&format!(
-                    "warning: could not tell whether {shown} already has a branch {branch} \
-                     ({e}); the push will say"
-                )));
-            };
+            let unknown = |e: &Error| support::warn(&unknown_branch_warning(&shown, branch, e));
             let there = match git.ls_remote_ref(url, &refname) {
                 Ok(there) => there,
                 Err(e) if stops(&e) => return Err(e),
@@ -2594,6 +2599,18 @@ mod tests {
             .with_rev("onto^{commit}");
         let refused = Job { remote: "upstream", push_to: "pushes", ..job(&git, &picks) };
         assert!(refused.start().is_err(), "{:?}", git.command_lines());
+    }
+
+    /// Bug this prevents: an unreachable push URL's warning saying only "Git command failed:
+    /// git ls-remote …", not what git said (a host that does not resolve, say).
+    #[test]
+    fn an_unreachable_push_urls_warning_says_what_git_said() {
+        let e = FakeGit::repo()
+            .with_unreachable("https://h/o/r.git")
+            .ls_remote_ref("https://h/o/r.git", "refs/heads/x")
+            .expect_err("unreachable");
+        let said = unknown_branch_warning("https://h/o/r.git", "x", &e);
+        assert!(said.contains("Could not resolve host"), "{said}");
     }
 
     /// Bug this prevents: the by-name fallback asking a remote with its own `pushurl`, whose

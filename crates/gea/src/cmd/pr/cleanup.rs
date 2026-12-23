@@ -323,7 +323,7 @@ pub fn prune(
             } else if let Ok(Some(path)) = git.branch_in_use(&base) {
                 KeptBecause::BaseElsewhere { base, path: path.display().to_string() }
             } else {
-                KeptBecause::SwitchRefused(git_said(&e))
+                KeptBecause::SwitchRefused(support::git_said(&e))
             };
             return kept(why);
         }
@@ -437,18 +437,6 @@ pub fn after_merge(pruned: &Pruned) -> Option<(Level, String)> {
         Pruned::Kept { why: KeptBecause::Refused, .. } | Pruned::NothingLocal => return None,
     };
     Some((level, crate::output::table::defang_line(&said)))
-}
-
-/// What git said when it refused, on one line: its stderr for a failed git command, else the
-/// error's own words.
-pub fn git_said(e: &gitea_core::Error) -> String {
-    let said = match e.kind() {
-        gitea_core::ErrorKind::GitFailed { stderr, .. } if !stderr.trim().is_empty() => {
-            stderr.clone()
-        }
-        _ => e.to_string(),
-    };
-    said.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether the pull request's head commit is in this clone, fetching it from `remote` first when
@@ -984,7 +972,7 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
                 gitea_core::ErrorKind::WorkTreeConflict { found, .. } => {
                     FastForward::Conflicts(found.clone())
                 }
-                _ => FastForward::Unchecked(e.to_string()),
+                _ => FastForward::Unchecked(support::git_said(&e)),
             },
         },
         Ok(false) => FastForward::Failed,

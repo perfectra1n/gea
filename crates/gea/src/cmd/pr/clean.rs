@@ -904,7 +904,9 @@ mod tests {
         // fast-forward that failed, though the branch moved. It moved, unchecked.
         let unreadable = advertised().with_failing_status();
         match cleanup::fast_forward(&unreadable, "main", "origin") {
-            cleanup::FastForward::Unchecked(why) => assert!(!why.is_empty()),
+            cleanup::FastForward::Unchecked(why) => {
+                assert!(why.contains("unable to read the index"), "{why}");
+            }
             other => panic!("{other:?}"),
         }
     }
