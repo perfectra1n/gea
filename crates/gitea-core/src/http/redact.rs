@@ -1513,13 +1513,13 @@ mod tests {
             "https://<redacted>@h/1 and <redacted>@h.test/2"
         );
         let body = |n| "see //u:pw@h/x and u:pw@h.test:o/r ".repeat(n);
-        assert_linear("bare addresses", 5_000, body, |s| assert!(!urls_in_text(s).contains("pw")));
+        assert_linear("bare addresses", 2_500, body, |s| assert!(!urls_in_text(s).contains("pw")));
         let word = |n| "u:pw@h.test/x,".repeat(n);
-        assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
+        assert_linear("one word", 2_500, word, |s| assert!(!urls_in_text(s).contains("pw")));
         let ats = |n| format!("u:p{}@h.test/x", "@".repeat(n));
-        assert_linear("many @", 20_000, ats, |s| drop(urls_in_text(s)));
+        assert_linear("many @", 10_000, ats, |s| drop(urls_in_text(s)));
         let word = |n| "u:pw@h.test/x,".repeat(n);
-        assert_linear("one word", 5_000, word, |s| assert!(!urls_in_text(s).contains("pw")));
+        assert_linear("one word", 2_500, word, |s| assert!(!urls_in_text(s).contains("pw")));
     }
 
     /// Bug this prevents: a crash on a path with a character of several bytes next to what the
@@ -1557,23 +1557,57 @@ mod tests {
         }
     }
 
-    /// Checks that eight times the input takes about eight times as long, where quadratic code
-    /// takes sixty-four: the bound (twenty-four) sits three times from each, so a machine busy
-    /// enough to triple one timing over the other does not fail linear code, and quadratic code
-    /// still fails by far. The clock says more about the machine than the code, so the best of
-    /// several interleaved runs of `n` is compared with the best of `8n`.
+    /// Checks that sixteen times the input takes about sixteen times the work, where quadratic
+    /// code takes two hundred and fifty-six: the bound (sixty-four) sits four times from each.
+    ///
+    /// The work is the CPU time of this thread, not the wall clock, so time the thread spends
+    /// waiting for a core on a loaded machine (the flake this replaced: other tests and builds
+    /// running beside it) counts for neither input. What is left (caches, frequency) moves both
+    /// alike and by far less than four times, and the best of several interleaved runs of each
+    /// is compared, so one unlucky run does not decide.
     fn assert_linear(what: &str, n: usize, input: impl Fn(usize) -> String, work: impl Fn(&str)) {
-        let inputs = [input(n), input(8 * n)];
+        let inputs = [input(n), input(16 * n)];
         let mut best = [std::time::Duration::MAX; 2];
-        for _ in 0..7 {
+        for _ in 0..5 {
             for (input, best) in inputs.iter().zip(&mut best) {
-                let started = std::time::Instant::now();
+                let started = thread_cpu_time();
                 work(input);
-                *best = started.elapsed().min(*best);
+                *best = thread_cpu_time().saturating_sub(started).min(*best);
             }
         }
         let [small, large] = best;
-        assert!(large < small * 24, "{what}: {small:?} for {n}, {large:?} for eight times as many");
+        let small = small.max(CLOCK_FLOOR);
+        assert!(
+            large < small * 64,
+            "{what}: {small:?} for {n}, {large:?} for sixteen times as many"
+        );
+    }
+
+    /// The least the small input's time is taken to be. None on Linux, whose clock of a thread
+    /// counts nanoseconds and where the small input takes milliseconds.
+    #[cfg(target_os = "linux")]
+    const CLOCK_FLOOR: std::time::Duration = std::time::Duration::ZERO;
+
+    /// The least the small input's time is taken to be where the wall clock stands in: one too
+    /// coarse to see the small input at all says nothing either way.
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK_FLOOR: std::time::Duration = std::time::Duration::from_micros(50);
+
+    /// The CPU time this thread has used.
+    #[cfg(target_os = "linux")]
+    fn thread_cpu_time() -> std::time::Duration {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+        let nanos = u32::try_from(t.tv_nsec).unwrap_or(0);
+        std::time::Duration::new(secs, nanos)
+    }
+
+    /// Where there is no clock of a thread's own, the time since a fixed instant: only the
+    /// differences are used.
+    #[cfg(not(target_os = "linux"))]
+    fn thread_cpu_time() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
     }
 
     /// Bug this prevents: a long list of URLs with a credential in each query and no `&`
@@ -1583,29 +1617,29 @@ mod tests {
     fn masking_a_long_list_of_urls_without_an_ampersand_is_linear() {
         let list = |n| "https://b:tok@h/x?token=s3cret,".repeat(n);
         let cx = BodyContext::for_request("https://h/");
-        assert_linear("url", 5_000, list, |s| assert!(!url(s).contains("s3cret")));
-        assert_linear("typed", 5_000, list, |s| assert!(!typed(s).contains("s3cret")));
+        assert_linear("url", 2_500, list, |s| assert!(!url(s).contains("s3cret")));
+        assert_linear("typed", 2_500, list, |s| assert!(!typed(s).contains("s3cret")));
         for key in ["clone_addr", "urls"] {
-            assert_linear(key, 5_000, list, |s| {
+            assert_linear(key, 2_500, list, |s| {
                 assert!(!body_value(cx, key, s).contains("s3cret"));
             });
         }
         let spaced = |n| "see https://h/x?token=s3cret and ".repeat(n);
-        assert_linear("text", 5_000, spaced, |s| assert!(!text(s, &[]).contains("s3cret")));
+        assert_linear("text", 2_500, spaced, |s| assert!(!text(s, &[]).contains("s3cret")));
         let fragments = |n| "#access_token=s3cret?".repeat(n);
-        assert_linear("fragments", 5_000, fragments, |s| assert!(!url(s).contains("s3cret")));
+        assert_linear("fragments", 2_500, fragments, |s| assert!(!url(s).contains("s3cret")));
     }
 
     /// Bug this prevents: an issue body pasted full of links taking quadratic time to scrub,
     /// because each URL's start was found by scanning from the beginning of the text. A body of
-    /// twenty thousand links is scrubbed well inside a generous bound, and correctly.
+    /// twenty thousand links is scrubbed in linear time, and correctly.
     #[test]
     fn scrubbing_a_body_full_of_links_is_linear() {
         let link = "see https://bob:tok@h/o/r.git and ";
+        let links = |n| link.repeat(n);
+        assert_linear("links", 2_000, links, |s| assert!(!urls_in_text(s).contains("tok@")));
         let body = link.repeat(20_000);
-        let started = std::time::Instant::now();
         let out = urls_in_text(&body);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(!out.contains("tok@"));
         assert_eq!(out.matches("https://<redacted>@h/o/r.git").count(), 20_000);
         // Separated by any delimiter, adjacent URLs are separate tokens.

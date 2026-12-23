@@ -470,15 +470,21 @@ fn api_completion_disabled_asks_nothing() {
     assert_eq!(text(&out.stdout).trim(), "number", "offline sources still answer");
 }
 
-/// A server that does not answer costs at most the deadline, and what is known locally (the
-/// checkout's own branch) is still offered.
+/// A server that does not answer costs no more than the completion's own request deadline, and
+/// what is known locally (the checkout's own branch) is still offered.
+///
+/// The server answers only long after any run of the completion. The bound is ten times that
+/// deadline: far past anything a loaded machine adds to a run that gives up at the deadline, and
+/// far short of a completion that waits for the server (which the command's own time limit would
+/// cut at thirty seconds).
 #[test]
 fn a_slow_server_yields_offline_candidates_within_the_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start_slow(
         &[("/api/v1/repos/o/r/branches", 200, r#"[{"name":"remote-only"}]"#)],
         &["/api/v1/repos/o/r/branches"],
-        Duration::from_secs(8),
+        // The stub thread dies with the test process.
+        Duration::from_secs(3_600),
     );
     write_hosts(dir.path(), &stub, &[host_entry(&stub, PLANTED)]);
     let repo = checkout(dir.path(), &stub);
@@ -493,10 +499,12 @@ fn a_slow_server_yields_offline_candidates_within_the_deadline() {
     };
     git(&["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "x"]);
     git(&["branch", "-M", "local-one"]);
+    let bound = gea::cmd::completion::api::DEADLINE * 10;
     let started = std::time::Instant::now();
     let out = tab(dir.path(), &repo, &["gea", "branch", "view", ""]);
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert!(took < bound, "the completion waited {took:?} for a server that never answered");
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).lines().any(|l| l == "local-one"), "{}", text(&out.stdout));
     assert!(!text(&out.stdout).contains("remote-only"));
     assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
