@@ -580,3 +580,32 @@ fn end_of_options_is_passed_only_to_a_git_that_takes_it() {
     assert!(old.iter().all(|l| !l.contains("--end-of-options")), "{old:?}");
     assert!(FakeGit::repo().with_version("git version 2.20.1").is_ancestor("-x", "b").is_err());
 }
+
+/// Bug this prevents: the common git directory read from the git directory's `commondir` file
+/// alone, so one the environment names (`GIT_COMMON_DIR`, beside `GIT_DIR`) was missed, and a
+/// backport's worktree was made under the per-worktree directory. git itself is asked.
+#[test]
+fn the_common_git_dir_honours_the_environment() {
+    let scratch = tempfile::tempdir().unwrap();
+    let main = scratch.path().join("m");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .arg(&main)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let own = scratch.path().join("own");
+    let work = scratch.path().join("work");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let git = super::GitCli::new()
+        .with_inherited_env("GIT_DIR", &own)
+        .with_inherited_env("GIT_COMMON_DIR", main.join(".git"))
+        .with_inherited_env("GIT_WORK_TREE", &work);
+    let canonical = |p: &std::path::Path| p.canonicalize().unwrap();
+    assert_eq!(canonical(&git.common_git_dir().unwrap()), canonical(&main.join(".git")));
+}

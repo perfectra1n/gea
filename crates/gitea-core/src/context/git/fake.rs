@@ -452,6 +452,9 @@ impl GitCtx for FakeGit {
             }
             // A directory nothing is in: no `sequencer`, no `commondir` (a stopped pick is
             // `with_rev("CHERRY_PICK_HEAD")`).
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"] => {
+                return Ok(GitOutput::success().with_stdout("/fake/repo/.git\n".to_owned()));
+            }
             ["rev-parse", "--absolute-git-dir"] => {
                 return Ok(GitOutput::success().with_stdout("/fake/repo/.git\n".to_owned()));
             }

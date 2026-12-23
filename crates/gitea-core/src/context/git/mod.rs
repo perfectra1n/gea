@@ -581,8 +581,18 @@ pub trait GitCtx {
     /// `commondir` file names. Asked of the repository git is pointed at, not by running git
     /// elsewhere, so one the environment names (`GIT_DIR`) is found too.
     fn common_git_dir(&self) -> Result<PathBuf> {
-        let dir = self.stdout_of(&["rev-parse", "--absolute-git-dir"])?;
-        let dir = PathBuf::from(dir);
+        // git's own answer, absolute (2.31 and later), which honours `GIT_COMMON_DIR` too.
+        let asked = self.try_run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let answer = asked.stdout.trim_end_matches(['\n', '\r']);
+        if asked.ok && Path::new(answer).is_absolute() {
+            return Ok(PathBuf::from(answer));
+        }
+        // An older git: `GIT_COMMON_DIR` named, then the git directory's `commondir` file.
+        let dir = PathBuf::from(self.stdout_of(&["rev-parse", "--absolute-git-dir"])?);
+        if let Some(named) = std::env::var_os("GIT_COMMON_DIR").filter(|d| !d.is_empty()) {
+            let named = PathBuf::from(named);
+            return Ok(std::env::current_dir().map(|cwd| cwd.join(&named)).unwrap_or(named));
+        }
         Ok(match std::fs::read_to_string(dir.join("commondir")) {
             Ok(common) => lexical_join(&dir, common.trim_end_matches(['\n', '\r'])),
             Err(_) => dir,

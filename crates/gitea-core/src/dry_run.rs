@@ -538,6 +538,7 @@ const READ_FORMS: &[ReadForm] = &[
             "--short",
             "--short=",
             "--symbolic-full-name",
+            "--path-format=",
         ],
         positionals: Positionals::Any,
     },
