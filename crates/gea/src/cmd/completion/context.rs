@@ -28,12 +28,56 @@ pub struct Context {
     /// The values the line gave each argument of the leaf before the cursor, by argument id:
     /// the `ORG` of `team view ORG <TAB>`, the numbers `issue close 3 4 <TAB>` already has.
     values: BTreeMap<String, Vec<String>>,
+    /// Whether a `--` ended the flags before the cursor ([`Context::after_double_dash`]).
+    ended_flags: bool,
+}
+
+/// Whether a `--` in `before` (program name first) ends the flags, read as clap reads the line:
+/// walking into each subcommand named, a `--` right after a flag that takes a value is that
+/// flag's value, not the end of the flags.
+fn ends_flags(tree: &Command, before: &[OsString]) -> bool {
+    let mut cmd = tree.clone();
+    cmd.build();
+    let mut pending = false;
+    for word in before.iter().skip(1) {
+        let Some(word) = word.to_str() else {
+            pending = false;
+            continue;
+        };
+        if pending {
+            pending = false;
+            continue;
+        }
+        if word == "--" {
+            return true;
+        }
+        let takes_value = |arg: &clap::Arg| {
+            arg.get_num_args().is_some_and(|n| n.min_values() > 0)
+                || matches!(arg.get_action(), clap::ArgAction::Set | clap::ArgAction::Append)
+                    && arg.get_num_args().is_none_or(|n| n.min_values() > 0)
+        };
+        if let Some(long) = word.strip_prefix("--") {
+            if !long.contains('=') {
+                pending = cmd.get_arguments().any(|a| a.get_long() == Some(long) && takes_value(a));
+            }
+        } else if let Some(shorts) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
+            // A cluster (`-vq`): the last one may take the next word.
+            let last = shorts.chars().last();
+            pending = shorts.chars().count() == 1
+                && cmd.get_arguments().any(|a| a.get_short() == last && takes_value(a));
+        } else if let Some(sub) = cmd.find_subcommand(word).cloned() {
+            cmd = sub;
+            cmd.build();
+        }
+    }
+    false
 }
 
 impl Context {
-    /// Whether a `--` came before the word being completed, after which every word is a value.
+    /// Whether a `--` ended the flags before the word being completed, after which every word is
+    /// a value. A `--` that is a flag's value (`--jq --`) is not one.
     pub fn after_double_dash(&self) -> bool {
-        self.words.iter().take(self.index).skip(1).any(|w| w == "--")
+        self.ended_flags
     }
 
     /// Read `words[..index]` against `tree`, leniently: a line half typed (a required argument
@@ -51,7 +95,8 @@ impl Context {
             }
             Err(_) => (GlobalOpts::default(), String::new(), BTreeMap::new()),
         };
-        Self { shell, globals: quiet(globals), leaf, words, index, values }
+        let ended_flags = ends_flags(tree, words.get(..index).unwrap_or(&words));
+        Self { shell, globals: quiet(globals), leaf, words, index, values, ended_flags }
     }
 
     /// The first value the line gave argument `id`, if any.

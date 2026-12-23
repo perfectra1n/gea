@@ -961,6 +961,20 @@ fn after_a_double_dash_a_dashed_word_is_a_value() {
     assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
 }
 
+/// Bug this prevents: a `--` that is a flag's value (`--jq --`) taken for the end of the flags,
+/// so a later `-w` was completed as a value (`-wip`) though the command reads it as a flag.
+#[test]
+fn a_double_dash_given_as_a_flags_value_does_not_end_the_flags() {
+    let body = r#"[{"name":"-wip","description":"x"},{"name":"bug","description":"y"}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
+    let found = tab(&["gea", "label", "delete", "--jq", "--", "-w"], &fake);
+    assert!(!found.iter().any(|f| f == "-wip"), "{found:?}");
+    // A real `--` still does.
+    let found = tab(&["gea", "label", "delete", "--jq", ".", "--", "-w"], &fake);
+    assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
+}
+
 /// Bug this prevents: a label named `~root` inserted bare once the user typed `~r`, so the
 /// shell read it as root's home directory. Only a path's own `~` (`~/…`) is the user's.
 #[test]
