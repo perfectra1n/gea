@@ -79,6 +79,15 @@ filter = 'package(gea-itest)'
 slow-timeout = { period = "60s", terminate-after = 3 }
 test-group = 'gitea-container'
 
+# The password probe (crates/gea/tests/password_probe.rs) runs the real binary some thousands
+# of times, dealt out to eight tests that each start a process per core or so. Run all at once
+# beside the rest of the suite they would take the whole machine and each other's clock, so at
+# most four run together, on a clock sized to them: ~10s each alone, measured.
+[[profile.default.overrides]]
+filter = 'binary(password_probe)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+test-group = 'password-probe'
+
 [test-groups]
 # Four Giteas at a time.
 #
@@ -103,6 +112,7 @@ test-group = 'gitea-container'
 # things to do. Four is a 3.3x speedup for ~800MB. Raise it deliberately, with
 # a number the runner can actually carry.
 gitea-container = { max-threads = 4 }
+password-probe = { max-threads = 4 }
 
 [profile.ci]
 # Selected by `NEXTEST_PROFILE=ci` in .gitea/workflows/ci.yml, so CI keeps

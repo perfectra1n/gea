@@ -101,6 +101,23 @@ pub fn fallback_host_from(env: &dyn Env) -> Option<(&'static str, String)> {
     gitea_core::config::secrets::env_fallback_instance(env)
 }
 
+/// What the variables that name an instance or a repository hold, each of which may be an
+/// address with credentials in it: what [`crate::output::hide_typed`] looks for besides the
+/// command line.
+pub fn addresses(env: &dyn Env) -> impl Iterator<Item = String> {
+    let named = [
+        "GEA_HOST",
+        "GITEA_HOST",
+        "GITEA_CLI_HOST",
+        "GEA_REPO",
+        "GITEA_REPO",
+        "GITEA_CLI_REPO",
+        "GITEA_INSTANCE_URL",
+        "GITEA_SERVER_URL",
+    ];
+    named.into_iter().filter_map(|name| env.get(name))
+}
+
 /// One value from the real environment, fallbacks applied. **An empty variable counts as
 /// unset**, so an empty `GEA_HOST` falls through to `GITEA_CLI_HOST`.
 pub fn var(key: &str) -> Option<String> {

@@ -31,9 +31,16 @@
 //! userinfo: `https://h/o/r/src/a@b` prints as `https://<redacted>@b`, and a value without a
 //! scheme, `feature/a@b`, as `<redacted>@b`. A URL the client builds percent-encodes an `@` in its
 //! query, so this costs only the middle of a value someone typed with one in it.
+//!
+//! Neither rule sees a value that was encoded, split or reworded before it was printed. What a
+//! command line and its environment hold is looked for besides, in every spelling: see [`Typed`].
 
 use std::borrow::Cow;
 use std::ops::Range;
+
+mod typed;
+
+pub use typed::Typed;
 
 /// What replaces a redacted value. Deliberately not `***` — a distinctive marker is easy to
 /// grep for in a test that asserts nothing leaked.

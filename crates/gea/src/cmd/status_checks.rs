@@ -336,7 +336,7 @@ pub fn present(
         let (out, err) = report(status, emit.term(), &at);
         emit.text(&out)?;
         if !err.is_empty() {
-            let mut stderr = std::io::stderr().lock();
+            let mut stderr = crate::output::stderr();
             stderr.write_all(err.as_bytes())?;
             stderr.flush()?;
         }

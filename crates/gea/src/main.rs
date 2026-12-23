@@ -38,6 +38,9 @@ fn main() -> ExitCode {
             gea::cmd::completion::engine::answer(&shell, &argv).map_err(Fail::from),
         );
     }
+    // Whatever reads an address wrongly, no part of a password typed in one reaches stderr.
+    let typed = argv.iter().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    gea::output::hide_typed(typed.chain(gea::env::addresses(&gea::env::PROCESS)));
     exit::report(dispatch(&argv))
 }
 

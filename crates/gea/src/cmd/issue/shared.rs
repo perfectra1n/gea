@@ -172,7 +172,7 @@ impl Cx {
     pub fn trace(&self, message: &str) {
         if self.debug {
             // Discarded rather than `eprintln!`, which panics when stderr is a closed pipe.
-            let _ = writeln!(std::io::stderr(), "debug: {message}");
+            let _ = writeln!(crate::output::stderr(), "debug: {message}");
         }
     }
 }

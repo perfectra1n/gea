@@ -156,6 +156,21 @@ impl Refusal {
     }
 }
 
+/// A value taken as typed and printed back, in an address on standard output (`browse -b`):
+/// refused, unquoted, when it holds an address with a password in it however that is read
+/// ([`gitea_core::http::redact::Typed`]), since what it is printed in then holds the password.
+pub fn no_password(raw: &str) -> Result<String, Refusal> {
+    let hides = gitea_core::types::holds_unreadable_url(raw)
+        || !gitea_core::http::redact::Typed::of([raw]).is_empty();
+    match hides {
+        true => Err(Refusal::withholding(
+            "that value holds an address with an '@' and what may be a password, which this \
+             would print",
+        )),
+        false => Ok(raw.to_owned()),
+    }
+}
+
 fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {
     match e.get(kind)? {
         ContextValue::String(s) => Some(s),

@@ -145,6 +145,13 @@ enum Step {
 
 impl Fix {
     fn of(steps: Vec<Step>) -> Self {
+        let steps = steps
+            .into_iter()
+            .map(|step| match step {
+                Step::Command(c) => Step::Command(shown(c)),
+                Step::Advice(a) => Step::Advice(shown(a)),
+            })
+            .collect::<Vec<_>>();
         let text = Self::line(&steps);
         Self { steps, text }
     }
@@ -311,12 +318,18 @@ impl std::fmt::Display for Fix {
     }
 }
 
+/// A detail or a fix as the report has it: on standard output, where nothing else masks what was
+/// typed ([`crate::output::without_typed`]).
+fn shown(text: impl Into<String>) -> String {
+    crate::output::without_typed(text.into())
+}
+
 /// One check, as the report shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub name: CheckName,
     pub status: Status,
-    /// One line, for a person. Never a secret: names and places only.
+    /// One line, for a person. Never a secret: names and places only. See [`shown`].
     pub detail: String,
     /// What to run, for a check that is not `ok`.
     pub fix: Option<Fix>,
@@ -333,19 +346,19 @@ impl Check {
     }
 
     pub fn ok(name: CheckName, detail: impl Into<String>) -> Self {
-        Self { name, status: Status::Ok, detail: detail.into(), fix: None }
+        Self { name, status: Status::Ok, detail: shown(detail), fix: None }
     }
 
     pub fn warning(name: CheckName, detail: impl Into<String>, fix: Option<Fix>) -> Self {
-        Self { name, status: Status::Warning, detail: detail.into(), fix }
+        Self { name, status: Status::Warning, detail: shown(detail), fix }
     }
 
     pub fn failed(name: CheckName, detail: impl Into<String>, fix: Option<Fix>) -> Self {
-        Self { name, status: Status::Failed, detail: detail.into(), fix }
+        Self { name, status: Status::Failed, detail: shown(detail), fix }
     }
 
     pub fn skipped(name: CheckName, why: impl Into<String>) -> Self {
-        Self { name, status: Status::Skipped, detail: why.into(), fix: None }
+        Self { name, status: Status::Skipped, detail: shown(why), fix: None }
     }
 
     /// A check that failed because of `err`: its headline as the detail, prefixed with

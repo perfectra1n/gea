@@ -750,7 +750,7 @@ pub fn open_url(term: &Term, browser: Option<&str>, url: &str) -> Result<()> {
         return Ok(());
     }
     // A discarded write rather than `eprintln!`, which panics when stderr is a closed pipe.
-    let _ = writeln!(std::io::stderr(), "Opening {url} in your browser.");
+    let _ = writeln!(crate::output::stderr(), "Opening {url} in your browser.");
     let result = open_in(browser, url);
     result.map_err(|e| {
         usage(format!(

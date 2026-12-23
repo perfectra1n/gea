@@ -60,10 +60,16 @@ pub struct Args {
     #[arg(short = 'n', long = "no-browser")]
     pub no_browser: bool,
     /// Browse a branch other than the current one
-    #[arg(short = 'b', long, value_name = "BRANCH", conflicts_with = "commit")]
+    #[arg(
+        short = 'b',
+        long,
+        value_name = "BRANCH",
+        conflicts_with = "commit",
+        value_parser = crate::args::refusal::no_password
+    )]
     pub branch: Option<String>,
     /// Browse one commit
-    #[arg(short = 'c', long, value_name = "SHA")]
+    #[arg(short = 'c', long, value_name = "SHA", value_parser = crate::args::refusal::no_password)]
     pub commit: Option<String>,
 }
 
