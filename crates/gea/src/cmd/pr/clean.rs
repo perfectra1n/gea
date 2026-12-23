@@ -390,6 +390,28 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a pull request from the repository itself, reached under its old name
+    /// (renamed or redirected), taken for a fork, so `pr clean` went looking for the head branch
+    /// in a "fork" of the same name. The head and base repositories are compared, by id.
+    #[test]
+    fn a_renamed_repository_is_not_taken_for_a_fork() {
+        let mut at = found("o/renamed", "closed");
+        at.slug = RepoSlug::new("o", "r");
+        let id = gitea_core::types::ids::RepoId::new(5);
+        if let Some(head) = at.pr.head.as_mut() {
+            head.repo_id = 5;
+            if let Some(repo) = head.repo.as_mut() {
+                repo.id = id;
+            }
+        }
+        if let Some(base) = at.pr.base.as_mut() {
+            base.repo_id = 5;
+            base.repo =
+                Some(Repository { full_name: "o/renamed".to_owned(), id, ..Repository::default() });
+        }
+        assert_eq!(fork_slug(&at), None);
+    }
+
     /// The head branch `topic` on the server at `tip`, and its delete route.
     fn server_at(tip: &str) -> Arc<FakeTransport> {
         stacked_on(tip, "[]")

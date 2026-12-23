@@ -697,6 +697,28 @@ mod tests {
         }
     }
 
+    /// Bug this prevents: a pull request from the repository itself, reached under its old name
+    /// (a renamed or redirected repository, as typed or as a remote has it), taken for a fork: no
+    /// branch named after its head, no `git push` configured. The head and base repositories the
+    /// pull request reports are compared, by id.
+    #[test]
+    fn a_renamed_repository_is_not_taken_for_a_fork() {
+        let repo = Repository {
+            full_name: "them/proj".to_owned(),
+            id: gitea_core::types::ids::RepoId::new(5),
+            ..Repository::default()
+        };
+        let mut renamed = pr("tabs", Some("them/proj"), 0);
+        if let Some(head) = renamed.head.as_mut() {
+            head.repo = Some(repo.clone());
+            head.repo_id = 5;
+        }
+        renamed.base =
+            Some(PrBranchInfo { repo_id: 5, repo: Some(repo), ..PrBranchInfo::default() });
+        let old_name = RepoSlug::new("them", "old-proj");
+        assert_eq!(local_branch(&args(&["gea"]), &old_name, &renamed), "tabs");
+    }
+
     /// The repository the pull requests above are into.
     fn base() -> RepoSlug {
         RepoSlug::new("them", "proj")

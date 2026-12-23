@@ -406,7 +406,11 @@ pub fn is_agit(pr: &PullRequest) -> bool {
     pr.head.as_ref().is_some_and(|h| h.label.is_empty() && h.r#ref.starts_with("refs/pull/"))
 }
 
-/// Whether the pull request's head branch lives in `slug`, the repository it targets.
+/// Whether the pull request's head branch lives in its base repository, `slug` as it was found.
+///
+/// By what the pull request says of both, not by the name typed (`-R`, a remote): a renamed or
+/// redirected repository is still itself. By id where both are known, else by full name; the
+/// name typed only when the pull request says neither.
 ///
 /// False for AGit, which has no head branch, and for a head repository that is gone: a deleted
 /// fork is foreign, the conservative direction for every caller — configuring a push, or
@@ -415,10 +419,21 @@ pub fn head_in_repo(slug: &RepoSlug, pr: &PullRequest) -> bool {
     if is_agit(pr) {
         return false;
     }
-    pr.head
-        .as_ref()
-        .and_then(|h| h.repo.as_ref())
-        .is_some_and(|repo| slug.is_full_name(&repo.full_name))
+    let Some((head, head_repo)) = pr.head.as_ref().and_then(|h| Some((h, h.repo.as_ref()?))) else {
+        return false;
+    };
+    let id = |b: &gitea_model::PrBranchInfo| {
+        let from_repo = b.repo.as_ref().map(|r| r.id.get()).filter(|id| *id != 0);
+        Some(b.repo_id).filter(|id| *id != 0).or(from_repo)
+    };
+    let base = pr.base.as_ref();
+    if let (Some(h), Some(b)) = (id(head), base.and_then(id)) {
+        return h == b;
+    }
+    match base.and_then(|b| b.repo.as_ref()).filter(|b| !b.full_name.is_empty()) {
+        Some(b) => head_repo.full_name.eq_ignore_ascii_case(&b.full_name),
+        None => slug.is_full_name(&head_repo.full_name),
+    }
 }
 
 // -------------------------------------------------------------------------------------- vocabulary
