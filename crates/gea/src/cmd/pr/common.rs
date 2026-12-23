@@ -167,8 +167,9 @@ enum Named {
 /// The current branch goes by [`the_branchs`]'s rule: a pull request `pr checkout` recorded on
 /// it that is open needs no scan (`pr/7`, a fork's checkout, is found only so); otherwise the
 /// one the branch's name finds, open, wins over a closed record. A typed branch is the pull
-/// request whose head on the server is that branch; the record answers only when no pull
-/// request has it (`pr/7` again, which only the record knows).
+/// request whose head on the server is that branch while it is open; otherwise the record
+/// answers by the same rule, the server's head second: an open recorded pull request wins over
+/// a closed one the name finds (`pr/7` again, which only the record knows).
 async fn for_branch(
     rt: &Runtime,
     api: &Api,
@@ -178,18 +179,22 @@ async fn for_branch(
 ) -> Result<Found> {
     if named == Named::Typed {
         let scan = scan_branch(api, Clone::of(rt), &slug, branch).await?;
-        if let Some(pr) = scan.pr {
-            return Ok(Found { slug, pr });
+        let open = |pr: &PullRequest| PrState::from(pr).is_open();
+        if let Some(pr) = scan.pr.as_ref().filter(|pr| open(pr)) {
+            return Ok(Found { slug, pr: pr.clone() });
         }
         // Only a scan that saw every pull request may say none has the branch: a capped one
         // keeps its hint (pass the number), rather than acting on a record a pull request past
         // the cap might contradict.
-        if !scan.capped
-            && let Some(found) = recorded_on(rt.git(), api, &slug, branch).await?
-        {
-            return Ok(found);
+        if scan.pr.is_none() && scan.capped {
+            return Err(no_pull_request_for(&slug, branch, scan.capped));
         }
-        return Err(no_pull_request_for(&slug, branch, scan.capped));
+        let recorded = recorded_on(rt.git(), api, &slug, branch).await?.map(|f| f.pr);
+        // The server's (closed) head second: an open record wins over it.
+        return match the_branchs(scan.pr, recorded) {
+            Some(pr) => Ok(Found { slug, pr }),
+            None => Err(no_pull_request_for(&slug, branch, scan.capped)),
+        };
     }
     let recorded = recorded_on(rt.git(), api, &slug, branch).await?.map(|f| f.pr);
     if let Some(pr) = recorded.as_ref().filter(|pr| PrState::from(*pr).is_open()) {
@@ -678,6 +683,42 @@ mod tests {
             testing::run_captured(&["pr", "view", "fix", "--json", "number"], fake, git);
         result.unwrap();
         assert_eq!(out.trim(), r#"{"number":12}"#);
+    }
+
+    /// Bug this prevents: `pr view fix`, the branch typed, showing #3, a closed pull request
+    /// whose head was `fix`, though `pr checkout` recorded #7, open, on the local `fix`, which
+    /// `pr view` with no argument on it finds. A closed head on the server is second to an open
+    /// record, as on the current branch.
+    #[test]
+    fn a_typed_branchs_open_record_wins_over_a_closed_head() {
+        use std::sync::Arc;
+
+        use gitea_core::http::transport::Canned;
+
+        use crate::cmd::support::testing;
+
+        let seven = r#"{"number":7,"title":"t","state":"open","head":{"ref":"patch-1","sha":"abc","repo":{"full_name":"alice/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let three = r#"{"number":3,"title":"old","state":"closed","head":{"ref":"fix","sha":"def","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/pulls/7",
+            Canned::json(200, seven),
+        );
+        let list = format!("[{three}]");
+        let fake = Arc::new(testing::on_fn(fake, "GET", "/api/v1/repos/o/r/pulls", move |c| {
+            testing::paged(c, &list)
+        }));
+        let git = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("main")
+                .with_remote("origin", "https://forge.test/o/r.git")
+                .with_config("branch.fix.gea-pr", "o/r#7")
+        };
+        let (result, out) =
+            testing::run_captured(&["pr", "view", "fix", "--json", "number"], fake, git);
+        result.unwrap();
+        assert_eq!(out.trim(), r#"{"number":7}"#);
     }
 
     /// Bug this prevents: a typed branch the capped scan did not find answered by the record,
