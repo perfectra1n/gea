@@ -739,8 +739,9 @@ pub async fn inspect_remote_head(
 /// `this` is the pull request whose head is being cleaned up, read as closed or merged: found
 /// open, it was reopened since, and its head is its again ([`Use::Reopened`]).
 ///
-/// A parent, or its open pull requests, that could not be read is [`Unchecked`], as this
-/// repository's own are: the branch stays. What else could not be looked into keeps nothing:
+/// This repository's open pull requests unread are [`Unchecked`]; so are this repository
+/// itself, a parent, or a parent's open pull requests unread, when no user was found (a user
+/// found keeps the branch already, and is said): the branch stays. What else could not be looked into keeps nothing:
 /// [`Network::tell`] says it, once. The other repositories are read once per `network`.
 pub async fn used_by(
     api: &Api,
@@ -790,12 +791,6 @@ pub async fn used_by(
         used.push(UsedBy { repo: None, number: other.number, how });
         seen.push(other.id);
     }
-    if theirs.from.is_empty()
-        && let Some((what, error)) = unread
-    {
-        network.found = Some(theirs);
-        return Err(Unchecked::Network { what, error });
-    }
     // A pull request found again elsewhere (this repository, or one of the network, reached
     // under another name) is the one already found, the one being cleaned up among them: by its
     // id, which is the server's whatever the name.
@@ -819,6 +814,14 @@ pub async fn used_by(
         }
     }
     network.found = Some(theirs);
+    // Only now: what could not be read (the repository itself, or a parent) hides no user found,
+    // and keeps the branch when none was. The pull request being cleaned up, found open again,
+    // is no other user.
+    if used.iter().all(|u| u.how == Use::Reopened)
+        && let Some((what, error)) = unread
+    {
+        return Err(Unchecked::Network { what, error });
+    }
     Ok(used)
 }
 

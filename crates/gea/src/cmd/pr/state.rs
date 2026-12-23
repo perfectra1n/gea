@@ -1267,6 +1267,15 @@ mod tests {
         other: Option<(&str, &str)>,
         repo: &str,
     ) -> gitea_core::http::FakeTransport {
+        closable_answering(tip, other, gitea_core::http::transport::Canned::json(200, repo))
+    }
+
+    /// [`closable_fake`], with `GET /repos/o/r` answered by `repo`, whatever it is.
+    fn closable_answering(
+        tip: Option<&str>,
+        other: Option<(&str, &str)>,
+        repo: gitea_core::http::transport::Canned,
+    ) -> gitea_core::http::FakeTransport {
         use gitea_core::http::transport::Canned;
 
         use crate::cmd::support::testing;
@@ -1317,7 +1326,7 @@ mod tests {
             let pull_ref = format!("/api/v1/repos/o/r/git/refs/pull/{n}/head");
             fake = testing::on(fake, "GET", &pull_ref, Canned::json(200, frozen));
         }
-        testing::on(fake, "GET", "/api/v1/repos/o/r", Canned::json(200, repo))
+        testing::on(fake, "GET", "/api/v1/repos/o/r", repo)
     }
 
     /// Decision #29: `pr close 5 6` closes both, one `PATCH` each, as `pr reopen 9 10` reopens.
@@ -1617,6 +1626,24 @@ mod tests {
         .await
         .0;
         assert!(why.as_deref().is_some_and(|w| w.contains("#6")), "{why:?}");
+    }
+
+    /// Bug this prevents: `pr close 9 -d` keeping the branch for "o/r could not be read" when
+    /// open pull request #6 uses it: the repository was read before its users were looked at,
+    /// and a failed read hid them. Users found are said; the read's failure keeps the branch
+    /// only when none is.
+    #[test]
+    fn a_failed_read_of_the_repository_hides_no_user_of_the_branch() {
+        use gitea_core::http::transport::Canned;
+
+        let boom = || Canned::json(500, r#"{"message":"boom"}"#);
+        let why = kept_b9(closable_answering(Some("abc"), Some(("b6", "b9")), boom()));
+        let why = why.expect("kept");
+        assert!(why.contains("open pull request #6 still uses it"), "{why}");
+        // With no user, the failed read keeps it, saying so.
+        let why = kept_b9(closable_answering(Some("abc"), None, boom()));
+        let why = why.expect("kept");
+        assert!(why.contains("o/r could not be read"), "{why}");
     }
 
     /// A network larger than the walk reads is not guessed at: the branch is kept, saying why.
