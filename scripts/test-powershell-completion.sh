@@ -18,13 +18,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # PowerShell 7.5 on ubuntu-24.04, whose glibc runs a binary built on CI.
 IMAGE="mcr.microsoft.com/powershell:7.5-ubuntu-24.04@sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81"
 
+# The container is named so it is removed whatever ends the run, a timeout included.
+name="gea-pwsh-check-$$"
+messages=
+trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -f "$messages"' EXIT
+
 if [ -z "${GEA_BIN:-}" ]; then
     # Where cargo put it, as cargo says: CARGO_TARGET_DIR, build.target-dir in a config, a build
     # target's own directory all move it, so the path is not guessed.
     # Captured to a file, not piped, so a failed build stops here rather than leaving an old
     # binary to be found; the build's own diagnostics still reach the terminal.
     messages=$(mktemp)
-    trap 'rm -f "$messages"' EXIT
     (cd "$ROOT" && cargo build --locked -p gea --message-format=json-render-diagnostics) \
         > "$messages" || { echo "error: cargo build failed" >&2; exit 1; }
     GEA_BIN=$(grep '"reason":"compiler-artifact"' "$messages" | grep '"kind":\["bin"\]' \
@@ -38,7 +42,8 @@ case "$GEA_BIN" in
     *) GEA_BIN="$(cd "$(dirname "$GEA_BIN")" && pwd)/$(basename "$GEA_BIN")" ;;
 esac
 
-docker run --rm --network none \
+# A hard limit, so a check that hangs fails instead of holding the shared itest lock.
+timeout --kill-after=10 "${PWSH_CHECK_TIMEOUT:-600}" docker run --rm --name "$name" --network none \
     -v "$GEA_BIN:/usr/local/bin/gea:ro" \
     -v "$ROOT/scripts/powershell-completion.ps1:/opt/gea/powershell-completion.ps1:ro" \
     "$IMAGE" pwsh -NoProfile -NonInteractive -File /opt/gea/powershell-completion.ps1

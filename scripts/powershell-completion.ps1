@@ -272,6 +272,13 @@ $server = Start-ThreadJob -ScriptBlock {
     }
 }
 Start-Sleep -Milliseconds 500
+# A check that throws must not leave the listener waiting in GetContext, which keeps pwsh from
+# exiting: the run would hang, not fail. A last request ends it, and the run fails.
+trap {
+    Write-Output "FAILED  the checks stopped on an error: $_"
+    try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:18080/stop' -TimeoutSec 5 } catch { }
+    exit 1
+}
 $on = '--host 127.0.0.1:18080'
 $repoCases = @(
     @("gea issue list $on --repo='o/", 'o/r'),
