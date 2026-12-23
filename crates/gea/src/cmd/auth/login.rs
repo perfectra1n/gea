@@ -471,11 +471,6 @@ struct Minted<'a> {
     signed_in_as: &'a str,
 }
 
-/// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
-/// way `gea config set` validates them. A login without them keeps what the host has; a new
-/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate; with
-/// `--client-key` the two are checked and set as a pair. Returns the settings dropped, to be
-/// said.
 /// Move the login's host `key` to `https`, the address its http one moves to, and say which
 /// settings that cleared ([`apply_settings`]).
 ///
@@ -511,6 +506,11 @@ fn move_to_https(
     Ok((key.clone(), Vec::new()))
 }
 
+/// `--ca-file`, `--client-cert`, `--client-key` and `--header` onto `key`'s entry, validated the
+/// way `gea config set` validates them. A login without them keeps what the host has; a new
+/// `--client-cert` drops a stored `client_key`, which belonged to the old certificate; with
+/// `--client-key` the two are checked and set as a pair. Returns the settings dropped, to be
+/// said.
 fn apply_settings(setup: &mut Setup, key: &HostKey, args: &Args) -> Result<Vec<InstanceKey>> {
     let cwd = std::env::current_dir()?;
     let text = |flag: &str, p: &Path| {
