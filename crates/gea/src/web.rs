@@ -580,37 +580,54 @@ fn classify(
 }
 
 /// Whether `path`, a web route, is a page of an owner or a repository (`o/r/projects/3`): every
-/// route but Gitea's own top-level ones (`user/…`, `explore/…`, `admin/…`), which no owner's
-/// name can take.
+/// route but Gitea's own top-level ones, which no owner's name can take. Those are Gitea's
+/// reserved user names (`reservedUsernames` in `models/user/user.go`), less the two that are
+/// accounts (`ghost`, `gitea-actions`), whose pages are an owner's; with the routes Gitea serves
+/// at the top level outside it (`admin`, `-`, `healthz`, `devtest`, …) and the icons a browser
+/// asks for there.
 fn names_an_owner(path: &str) -> bool {
     const GITEA_S_OWN: &[&str] = &[
+        // models/user/user.go, reservedUsernames.
         "",
-        "-",
-        "admin",
+        ".",
+        "..",
+        ".well-known",
         "api",
+        "metrics",
+        "v2",
         "assets",
         "attachments",
+        "avatar",
         "avatars",
+        "repo-avatars",
         "captcha",
-        "devtest",
-        "explore",
-        "favicon.ico",
-        "help",
-        "install",
-        "issues",
         "login",
-        "manifest.json",
-        "metrics",
+        "org",
+        "repo",
+        "user",
+        "explore",
+        "issues",
+        "pulls",
         "milestones",
         "notifications",
-        "org",
-        "pulls",
-        "repo",
+        "favicon.ico",
+        "manifest.json",
         "robots.txt",
-        "serviceworker.js",
+        "sitemap.xml",
+        "ssh_info",
         "swagger.v1.json",
-        "user",
+        "openapi3.v1.json",
+        // Served at the top level besides.
+        "-",
+        "admin",
+        "devtest",
         "healthz",
+        "help",
+        "install",
+        "user-avatars",
+        "favicon.svg",
+        "apple-touch-icon.png",
+        "serviceworker.js",
     ];
     let first = path.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
     !GITEA_S_OWN.iter().any(|own| own.eq_ignore_ascii_case(first))
@@ -637,6 +654,30 @@ fn leads_to_the_routes_own_page(path: &str, at: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug this prevents: a page of Gitea's own outside an owner's namespace (`.well-known/…`,
+    /// `avatar/…`, the container registry's `v2/…`) refused in a checkout that could be on two
+    /// instances, as if it named an owner. Gitea's reserved top-level names are its own.
+    #[test]
+    fn gitea_s_own_top_level_routes_name_no_owner() {
+        for path in [
+            ".well-known/openid-configuration",
+            "avatar/0123abcd",
+            "avatars/9",
+            "repo-avatars/9",
+            "v2/",
+            "sitemap.xml",
+            "ssh_info",
+            "openapi3.v1.json",
+            "user/settings",
+            "explore/repos",
+        ] {
+            assert!(!names_an_owner(path), "{path}");
+        }
+        for path in ["o/r/settings", "acme", "o/r/projects/3", "ghost"] {
+            assert!(names_an_owner(path), "{path}");
+        }
+    }
 
     /// Bug this prevents: `gea web … --output page.json` printing the response on stdout and
     /// leaving the file unwritten, because the response bypassed the output facade.
