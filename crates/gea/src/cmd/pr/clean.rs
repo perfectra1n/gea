@@ -1112,10 +1112,33 @@ mod tests {
             Canned::json(500, r#"{"message":"boom"}"#),
         );
         let fake = Arc::new(in_a_network(fake, testing::one_page(r#"[{"full_name":"o/r"}]"#)));
-        clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+        let e = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
             .await
             .unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("kept branch topic"), "{said}");
+        assert!(said.contains("the open pull requests of up/r could not be read"), "{said}");
         assert!(testing::calls(&fake, "DELETE", BRANCH).is_empty());
+    }
+
+    /// A parent whose name cannot be read refuses with exit 1 too, naming what was not read,
+    /// not as a usage error.
+    #[tokio::test]
+    async fn a_parent_that_cannot_be_named_refuses_with_the_state() {
+        let fake = testing::on_fn(frozen_at(testing::transport(), HEAD), "GET", PULLS, |c| {
+            testing::paged(c, "[]")
+        });
+        let repo = r#"{"full_name":"o/r","fork":true,"parent":{"full_name":"no-slash"}}"#;
+        let fake = testing::on(fake, "GET", REPO, Canned::json(200, repo));
+        let branch = format!(r#"{{"name":"topic","commit":{{"id":"{HEAD}"}}}}"#);
+        let fake = Arc::new(testing::on(fake, "GET", BRANCH, Canned::json(200, branch)));
+        let e = clean(&merged_checkout(), &fake, &found("o/r", "closed"), Match::HeadSha)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        let said = gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never);
+        assert!(said.contains("could not be named"), "{said}");
     }
 
     /// `pr clean` inspects the server branch twice (before its local steps, and at the

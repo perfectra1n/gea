@@ -722,10 +722,18 @@ async fn in_use_by(
     }
     // A pull request found keeps it; so does a parent that could not be read, as this
     // repository's own pull requests unread keep it.
+    // Refused as the state it leaves the branch in (exit 1), saying what could not be read and
+    // why: never the read's own error alone, nor a usage error for a parent's odd name.
     if theirs.from.is_empty()
-        && let Some((_, e)) = theirs.unread_parent.take()
+        && let Some((what, e)) = theirs.unread_parent.take()
     {
-        return Err(e);
+        return Err(gitea_core::Error::new(gitea_core::ErrorKind::StateConflict {
+            resource: Some(format!("branch {}", crate::output::table::defang_line(branch))),
+            state: Some("not checked across its fork network".to_owned()),
+            server_message: crate::output::table::defang_line(&format!(
+                "kept branch {branch}: {what} ({e})"
+            )),
+        }));
     }
     let mut used = ours?;
     used.extend(theirs.from.iter().map(|(repo, number)| UsedBy {
