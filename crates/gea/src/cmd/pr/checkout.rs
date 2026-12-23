@@ -16,7 +16,7 @@
 //! deliberately *not* done for a fork's or an AGit pull request: pushing to `refs/pull/<n>/head`
 //! would be rejected, and a push configuration that cannot work is worse than none.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::Args as ClapArgs;
 use gitea_core::Result;
@@ -172,14 +172,49 @@ fn record_detached(git: &dyn GitCtx, index: i64, head: &str) -> Result<()> {
 }
 
 /// The [`DETACHED`] records this work tree's detached HEAD holds, on them or past them (a commit
-/// made on top of a pull request's head): those a checkout that moves it may forget
-/// ([`prune_detached`]). None on a branch.
+/// made on top of a pull request's head), and no other worktree's HEAD does: those a checkout
+/// that moves it may forget ([`prune_detached`]). None on a branch.
 fn detached_records_here(git: &dyn GitCtx) -> Vec<String> {
     if !matches!(git.current_branch(), Ok(None)) {
         return Vec::new();
     }
     let on = git.stdout_of(&["for-each-ref", "--merged=HEAD", "--format=%(refname)", DETACHED]);
-    on.map(|on| on.lines().map(str::to_owned).collect()).unwrap_or_default()
+    let Ok(on) = on else { return Vec::new() };
+    let Some(heads) = worktree_heads(git) else { return Vec::new() };
+    let others: Vec<&str> = heads
+        .iter()
+        .filter(|(path, _)| !is_this_worktree(git, path))
+        .map(|(_, h)| h.as_str())
+        .collect();
+    on.lines()
+        .filter(|r| match git.ref_id(r) {
+            Ok(Some(at)) => !others.iter().any(|head| holds(git, head, &at)),
+            _ => false,
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every worktree of this clone, the main one included, and the commit its HEAD is on (`git
+/// worktree list --porcelain`; an unborn HEAD has none). `None` when git cannot say.
+fn worktree_heads(git: &dyn GitCtx) -> Option<Vec<(PathBuf, String)>> {
+    let listed = git.stdout_of(&["worktree", "list", "--porcelain"]).ok()?;
+    let mut path = None;
+    let mut heads = Vec::new();
+    for line in listed.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(p));
+        } else if let (Some(head), Some(p)) = (line.strip_prefix("HEAD "), path.take()) {
+            heads.push((p, head.to_owned()));
+        }
+    }
+    Some(heads)
+}
+
+/// Whether a worktree's HEAD, `head`, holds the commit `at`: on it or past it. When git cannot
+/// tell, it does: a record kept by mistake only keeps a commit the server has.
+fn holds(git: &dyn GitCtx, head: &str, at: &str) -> bool {
+    head == at || git.is_ancestor(at, head).unwrap_or(true)
 }
 
 /// Forget `stood_on`, the [`DETACHED`] records this work tree's HEAD was on before a checkout moved
@@ -193,18 +228,18 @@ fn prune_detached(git: &dyn GitCtx, stood_on: &[String], keep: Option<i64>) {
     }
 }
 
-/// Forget pull request `index`'s [`DETACHED`] record (`pr clean`), unless a worktree's HEAD is on
+/// Forget pull request `index`'s [`DETACHED`] record (`pr clean`), unless a worktree's HEAD holds
 /// it still.
 pub(crate) fn forget_detached(git: &dyn GitCtx, index: i64) {
     forget_unless_stood_on(git, &format!("{DETACHED}/{index}"));
 }
 
-/// Delete `refname`, a [`DETACHED`] record, unless any worktree's HEAD is on its commit
-/// (`git worktree list --porcelain`), and only from where it was read. Best-effort.
+/// Delete `refname`, a [`DETACHED`] record, unless any worktree's HEAD holds its commit, on it
+/// or past it ([`worktree_heads`]), and only from where it was read. Best-effort.
 fn forget_unless_stood_on(git: &dyn GitCtx, refname: &str) {
     let Ok(Some(at)) = git.ref_id(refname) else { return };
-    let Ok(listed) = git.stdout_of(&["worktree", "list", "--porcelain"]) else { return };
-    if listed.lines().filter_map(|l| l.strip_prefix("HEAD ")).any(|head| head == at) {
+    let Some(heads) = worktree_heads(git) else { return };
+    if heads.iter().any(|(_, head)| holds(git, head, &at)) {
         return;
     }
     let _ = git.try_run(&["update-ref", "-d", refname, &at]);
@@ -899,11 +934,12 @@ mod tests {
         // worktree's HEAD is on.
         let records = || sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]);
         sh(&["checkout", "-q", "--detach", &head]);
-        let other = repo.path().join("other");
-        sh(&["worktree", "add", "-q", "--detach", other.to_str().unwrap(), &head]);
         record_detached(&git, 6, &mine).unwrap(); // a record this worktree does not hold
         let stood_on = detached_records_here(&git);
         assert_eq!(stood_on, ["refs/gea/pr/5"]);
+        let other = repo.path().join("other");
+        sh(&["worktree", "add", "-q", "--detach", other.to_str().unwrap(), &head]);
+        assert!(detached_records_here(&git).is_empty(), "the other worktree's as well");
         sh(&["checkout", "-q", "main"]);
         prune_detached(&git, &stood_on, None);
         assert_eq!(records(), "refs/gea/pr/5\nrefs/gea/pr/6", "the other worktree is on 5");
@@ -918,6 +954,53 @@ mod tests {
         sh(&["checkout", "-q", "--detach", &head]);
         forget_detached(&git, 6);
         assert_eq!(records(), "", "no worktree is on it");
+    }
+
+    /// Bug this prevents: a record forgotten while another worktree had committed on top of it,
+    /// since only a worktree HEAD exactly on it counted. Any worktree HEAD that contains it keeps
+    /// it, and a record another worktree's HEAD contains is not this one's to forget.
+    #[test]
+    fn a_record_another_worktree_built_on_is_kept() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path().join("main");
+        let other = repo.path().join("other");
+        let sh = |dir: &Path, args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(dir));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        std::fs::create_dir(&root).unwrap();
+        sh(&root, &["init", "-q", "-b", "main"]);
+        sh(&root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&root, &["commit", "-q", "--allow-empty", "-m", "the pull request's"]);
+        let head = sh(&root, &["rev-parse", "HEAD"]);
+        sh(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+        let git = GitCli::in_dir(&root);
+        record_detached(&git, 7, &head).unwrap();
+        sh(&root, &["worktree", "add", "-q", "--detach", other.to_str().unwrap(), &head]);
+        sh(&other, &["commit", "-q", "--allow-empty", "-m", "theirs on top"]);
+        let records = || sh(&root, &["for-each-ref", "--format=%(refname)", "refs/gea/"]);
+        forget_detached(&git, 7);
+        assert_eq!(records(), "refs/gea/pr/7", "the other worktree built on it");
+        // This worktree, detached past it too: the other worktree still holds it.
+        sh(&root, &["checkout", "-q", "--detach", &head]);
+        sh(&root, &["commit", "-q", "--allow-empty", "-m", "mine on top"]);
+        assert!(detached_records_here(&git).is_empty(), "the other worktree's as well");
+        assert_eq!(detached_records_here(&GitCli::in_dir(&other)), Vec::<String>::new());
+        sh(&other, &["checkout", "-q", "--detach", "HEAD~2"]);
+        assert_eq!(detached_records_here(&git), ["refs/gea/pr/7"], "this one's alone now");
+        sh(&root, &["checkout", "-q", "main"]);
+        forget_detached(&git, 7);
+        assert_eq!(records(), "", "no worktree holds it");
     }
 
     /// Bug this prevents, with real git: `pr checkout -f` over a local branch with commits held
