@@ -171,13 +171,14 @@ fn record_detached(git: &dyn GitCtx, index: i64, head: &str) -> Result<()> {
     git.run(&["update-ref", &format!("{DETACHED}/{index}"), head]).map(|_| ())
 }
 
-/// The [`DETACHED`] records this work tree's HEAD is on, detached: those a checkout that moves it
-/// may forget ([`prune_detached`]). None on a branch.
+/// The [`DETACHED`] records this work tree's detached HEAD holds, on them or past them (a commit
+/// made on top of a pull request's head): those a checkout that moves it may forget
+/// ([`prune_detached`]). None on a branch.
 fn detached_records_here(git: &dyn GitCtx) -> Vec<String> {
     if !matches!(git.current_branch(), Ok(None)) {
         return Vec::new();
     }
-    let on = git.stdout_of(&["for-each-ref", "--points-at=HEAD", "--format=%(refname)", DETACHED]);
+    let on = git.stdout_of(&["for-each-ref", "--merged=HEAD", "--format=%(refname)", DETACHED]);
     on.map(|on| on.lines().map(str::to_owned).collect()).unwrap_or_default()
 }
 
@@ -893,6 +894,11 @@ mod tests {
         sh(&["commit", "-q", "--allow-empty", "-m", "mine"]);
         let left = detached_commits(&git).unwrap();
         assert_eq!(left.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["mine"]);
+        // Bug this prevents: a record HEAD had moved on from (a commit made on top of the pull
+        // request's head) never forgotten, since HEAD was no longer on it. One HEAD holds, on
+        // it or behind it, is one a checkout moves off.
+        assert_eq!(detached_records_here(&git), ["refs/gea/pr/5"]);
+        let mine = sh(&["rev-parse", "HEAD"]);
         // Bug this prevents: every `--detach` leaving a `refs/gea/pr/<n>` behind for good, or
         // the other way, moving off one record dropping another worktree's. A checkout drops
         // only the records this worktree stood on and moved off, and never one another
@@ -901,7 +907,7 @@ mod tests {
         sh(&["checkout", "-q", "--detach", &head]);
         let other = repo.path().join("other");
         sh(&["worktree", "add", "-q", "--detach", other.to_str().unwrap(), &head]);
-        record_detached(&git, 6, "HEAD~1").unwrap(); // a record this worktree is not on
+        record_detached(&git, 6, &mine).unwrap(); // a record this worktree does not hold
         let stood_on = detached_records_here(&git);
         assert_eq!(stood_on, ["refs/gea/pr/5"]);
         sh(&["checkout", "-q", "main"]);
