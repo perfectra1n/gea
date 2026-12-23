@@ -3096,13 +3096,18 @@ mod tests {
     async fn a_connection_closed_after_the_request_is_not_marked_unsent() {
         use std::io::Read as _;
 
-        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = refused.local_addr().unwrap().port();
-        drop(refused);
+        // Bound and never listened on, and held for the whole test: every connection is refused,
+        // and no other test can take the port meanwhile. (Bound and dropped, it was free for any
+        // test running beside this one to listen on.)
+        let refused = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("a socket");
+        refused.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).expect("bind");
+        let port = refused.local_addr().expect("addr").as_socket().expect("an IP address").port();
         let c = Client::new(&format!("http://127.0.0.1:{port}"), Auth::None).unwrap();
         let e = c.once().empty(Request::delete("/x")).await.unwrap_err();
         assert!(e.ctx.unsent, "{e:?}");
         assert!(!may_have_been_sent(&e));
+        drop(refused);
 
         let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closing.local_addr().unwrap().port();
