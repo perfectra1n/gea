@@ -124,14 +124,8 @@ pub fn head_branch(raw: &str) -> Result<String, Refusal> {
         )));
     }
     // The branch after an OWNER/REPO: is held to a plain head's checks: an address there is
-    // refused, and named masked.
-    if gitea_core::types::holds_unreadable_url(name) {
-        return Err(Refusal::withholding(
-            "that value is not a branch: what follows the first `:` holds an address with an \
-             '@', which may hide a password; --head takes BRANCH, OWNER:BRANCH or \
-             OWNER/REPO:BRANCH",
-        ));
-    }
+    // refused, and named masked. (One with an `@` after a `//` was refused, unquoted, with the
+    // whole value above.)
     if gitea_core::types::written_as_address(name)
         || gitea_core::types::carries_credentials(gitea_core::types::unwrapped(name))
     {
