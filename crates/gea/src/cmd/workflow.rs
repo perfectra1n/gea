@@ -1716,8 +1716,6 @@ mod tests {
         for ok in [
             // A workflow's name may mention a URL; only a value that is one is refused.
             "Mirror to https://github.com/acme/x",
-            // A plain login in a URL the name mentions holds no password.
-            "Mirror to https://git@github.com/acme/x",
             "deploy@prod.yml",
             ".gitea/workflows/ci.yml",
             "CI: lint",
@@ -1741,6 +1739,8 @@ mod tests {
             "Publish to https://npm.example:4873/@acme.io/widgets",
             "Notify https://jenkins:8080/job/x?to=ops@acme.io",
             "Mirror to https://forge.test/o/r/@types/node",
+            // Under https any user may be a token, `git` included.
+            "Mirror to https://git@github.com/acme/x",
         ] {
             let e = workflow_arg(masked).unwrap_err().to_string();
             assert!(e.contains("not a workflow") && e.contains("always works"), "{e}");

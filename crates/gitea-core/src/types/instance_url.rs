@@ -880,14 +880,14 @@ mod tests {
         }
     }
 
-    /// `git`'s login alone in an https URL is shown as typed by every masker, as an ssh one is:
-    /// it hides nothing, and an accepted workflow name echoes exactly as it was typed.
+    /// A user in an https URL, `git` included, is masked by every masker: under https any user
+    /// may be a token, as the credential checks read it.
     #[test]
-    fn a_git_login_in_an_https_url_is_shown_as_typed() {
+    fn a_user_in_an_https_url_is_masked_git_included() {
         let typed = "Mirror to https://git@github.com/acme/x";
-        assert_eq!(masked("https://git@github.com/acme/x"), "https://git@github.com/acme/x");
-        assert_eq!(echoed(typed), typed);
-        assert_eq!(masked_text(typed), typed);
+        assert!(!masked("https://git@github.com/acme/x").contains("git@"));
+        assert!(!echoed(typed).contains("git@"), "{}", echoed(typed));
+        assert!(!masked_text(typed).contains("git@"));
         assert!(!masked("https://alice@github.com/acme/x").contains("alice"));
     }
 
