@@ -254,7 +254,7 @@ fn local_in_use(found: &common::Found, by: &[cleanup::UsedBy]) -> Error {
 
 /// The fork the head lives in, when it is not the base repository.
 fn fork_slug(found: &common::Found) -> Option<RepoSlug> {
-    if common::is_agit(&found.pr) || common::head_in_repo(&found.slug, &found.pr) {
+    if common::is_agit(&found.pr) || common::head_is_base(&found.slug, &found.pr) {
         return None;
     }
     found.pr.head.as_ref()?.repo.as_ref()?.full_name.parse().ok()

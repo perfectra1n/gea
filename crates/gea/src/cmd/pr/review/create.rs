@@ -728,7 +728,7 @@ fn note_unchecked(found: &common::Found, unchecked: &Unchecked, missing: bool, d
 /// while a branch may move on.
 fn follows_branch(found: &common::Found) -> bool {
     let open = found.pr.state == gitea_model::StateType::Open && !found.pr.merged;
-    open && (common::is_agit(&found.pr) || common::head_in_repo(&found.slug, &found.pr))
+    open && (common::is_agit(&found.pr) || common::head_is_base(&found.slug, &found.pr))
 }
 
 /// The head to compare a commit with, read afresh: the pull ref; with none, the pull request

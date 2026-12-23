@@ -199,7 +199,7 @@ fn matching<'a>(
     // while it is open (git-flow's `develop` → `main`): a merged one whose head was `main` is not
     // the local `main` for ever after.
     let by_name = |pr: &&PullRequest| {
-        pr.head.as_ref().is_some_and(|h| common::head_in_repo(slug, pr) && h.r#ref == branch.name)
+        pr.head.as_ref().is_some_and(|h| common::head_is_base(slug, pr) && h.r#ref == branch.name)
             && (PrState::from(*pr).is_open() || !super::cleanup::protected_name(&branch.name, pr))
     };
     let by_commit = |pr: &&PullRequest| {
