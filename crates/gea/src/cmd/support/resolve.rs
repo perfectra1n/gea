@@ -493,6 +493,8 @@ pub struct LabelChange {
     pub add: Vec<LabelId>,
     /// The labels it carries whose name a `--remove-label` names.
     pub remove: Vec<LabelId>,
+    /// The names of [`remove`](Self::remove)'s labels as they are called, one each.
+    pub remove_names: Vec<String>,
     /// The set after the edit: the current ids less [`remove`](Self::remove), then
     /// [`add`](Self::add).
     pub result: Vec<LabelId>,
@@ -521,18 +523,17 @@ pub async fn plan_label_change(
     labels: SetEdit<'_>,
 ) -> Result<(LabelChange, Vec<String>)> {
     let attached = |name: &String| current.iter().any(|l| same_name_ci(name, &l.name));
-    let remove: Vec<LabelId> = current
-        .iter()
-        .filter(|l| labels.remove.iter().any(|n| same_name_ci(n, &l.name)))
-        .map(|l| l.id)
-        .collect();
+    let removed: Vec<&Label> =
+        current.iter().filter(|l| labels.remove.iter().any(|n| same_name_ci(n, &l.name))).collect();
+    let remove: Vec<LabelId> = removed.iter().map(|l| l.id).collect();
+    let remove_names: Vec<String> = removed.iter().map(|l| l.name.clone()).collect();
     let unattached: Vec<String> = labels.remove.iter().filter(|n| !attached(n)).cloned().collect();
     let missing: Vec<String> = labels.add.iter().filter(|n| !attached(n)).cloned().collect();
     let mut result: Vec<LabelId> =
         current.iter().map(|l| l.id).filter(|id| !remove.contains(id)).collect();
     let looked_up: Vec<String> = unattached.iter().chain(&missing).cloned().collect();
     if looked_up.is_empty() {
-        return Ok((LabelChange { add: Vec::new(), remove, result }, Vec::new()));
+        return Ok((LabelChange { add: Vec::new(), remove, remove_names, result }, Vec::new()));
     }
     let (repo, org) = usable_labels(api, slug, &looked_up).await?;
 
@@ -563,7 +564,7 @@ pub async fn plan_label_change(
             )
         })
         .collect();
-    Ok((LabelChange { add, remove, result }, notes))
+    Ok((LabelChange { add, remove, remove_names, result }, notes))
 }
 
 // ------------------------------------------------------------------------------- milestones

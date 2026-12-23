@@ -643,7 +643,7 @@ pub async fn side_writes(
     // replaces a whole set keeping one label per exclusive scope, the last in name order, so
     // `--add-label prio/high` over `prio/low` would keep `prio/low`; a label added alone takes
     // the others of its scope off.
-    if let Some((change, add, remove)) = w.labels {
+    if let Some((change, add, _)) = w.labels {
         let scoped =
             |e| needs_issue_scope(e, &format!("{group} edit"), "--add-label/--remove-label");
         if !change.add.is_empty() {
@@ -654,21 +654,18 @@ pub async fn side_writes(
             let result = add_labels(api, slug, n, &change.add).await.map(|_| ()).map_err(scoped);
             wrote |= steps.record("add the labels".to_owned(), retry, result)?;
         }
-        if !change.remove.is_empty() {
-            let mut retry = steps.gea(format_args!("{group} edit {n}"));
-            for name in remove {
-                retry = retry.flag_value("--remove-label", name);
-            }
-            let mut result = Ok(());
-            let issues = api.issue();
-            for id in &change.remove {
-                let removed = issues.remove_label(&slug.owner, &slug.name, n.get(), id.get());
-                if let Err(e) = removed.await {
-                    result = Err(scoped(e));
-                    break;
-                }
-            }
-            wrote |= steps.record("remove the labels".to_owned(), retry, result)?;
+        // Each removal a step of its own, named as the label is called: one that went through is
+        // written, whatever the next answers.
+        let issues = api.issue();
+        for (id, name) in change.remove.iter().zip(&change.remove_names) {
+            let retry =
+                steps.gea(format_args!("{group} edit {n}")).flag_value("--remove-label", name);
+            let result = issues
+                .remove_label(&slug.owner, &slug.name, n.get(), id.get())
+                .await
+                .map_err(scoped);
+            let what = format!("remove label {}", crate::output::table::defang_quoted(name));
+            wrote |= steps.record(what, retry, result)?;
         }
     }
     if let Some(due) = w.due {

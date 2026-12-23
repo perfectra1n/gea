@@ -2635,7 +2635,39 @@ mod tests {
         };
         assert_eq!(what, "issue #1 was updated");
         assert_eq!(done, &["add the labels"]);
-        assert_eq!(failed[0].0, "remove the labels");
+        assert_eq!(failed[0].0, r#"remove label "ci""#);
+        assert!(out.contains("Updated issue #1"), "{out}");
+    }
+
+    /// Bug this prevents: `--remove-label a --remove-label b` whose first `DELETE` went through
+    /// and second failed reported as nothing written. Each removal is a step of its own.
+    #[test]
+    fn a_removal_that_went_through_before_one_failed_counts_as_written() {
+        let one = r#"{"number":1,"title":"t1","state":"open","html_url":"https://forge.test/o/r/issues/1","labels":[{"id":4,"name":"a"},{"id":5,"name":"b"}]}"#;
+        let fake = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/o/r/issues/1",
+            Canned::json(200, one),
+        );
+        let fake =
+            testing::on(fake, "DELETE", "/api/v1/repos/o/r/issues/1/labels/4", testing::empty());
+        let fake = Arc::new(testing::on(
+            fake,
+            "DELETE",
+            "/api/v1/repos/o/r/issues/1/labels/5",
+            Canned::json(500, r#"{"message":"boom"}"#),
+        ));
+        let argv =
+            ["issue", "edit", "1", "--remove-label", "a", "--remove-label", "b", "-R", "o/r"];
+        let (result, out) = testing::run_captured(&argv, fake, testing::checkout);
+        let e = result.unwrap_err();
+        let ErrorKind::PartlyDone { what, done, failed, .. } = e.kind() else {
+            panic!("{:?}", e.kind())
+        };
+        assert_eq!(what, "issue #1 was updated");
+        assert_eq!(done, &[r#"remove label "a""#]);
+        assert_eq!(failed[0].0, r#"remove label "b""#);
         assert!(out.contains("Updated issue #1"), "{out}");
     }
 
