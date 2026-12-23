@@ -876,7 +876,8 @@ impl Hosts {
         self.dirty = true;
         let pos = match at {
             Some(pos) => {
-                if has_scheme(input, "https") {
+                // Only an entry saved over http moves; one saved over https already stays.
+                if has_scheme(input, "https") && has_scheme(&self.data.hosts[pos].url, "http") {
                     let https = to_https(&self.data.hosts[pos].url);
                     self.refuse_a_move_onto_another(&self.data.hosts[pos].name, &https)?;
                     let entry = &mut self.data.hosts[pos];
@@ -2812,6 +2813,17 @@ kind = "pat"
         assert!(e.to_string().contains("box"), "{e}");
         let git_lan = HostKey::parse("git.lan").unwrap();
         assert_eq!(h.get(&git_lan).unwrap().url, "http://git.lan", "nothing moved");
+        // Bug this prevents: an entry already saved over https refused when named over https,
+        // where there is nothing to move.
+        std::fs::write(
+            &path,
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"https://git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://git.lan:443\"\n",
+        )
+        .unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        h.add_host("https://box").expect("box is saved over https already");
+        h.add_host("https://git.lan").expect("git.lan is saved over https already");
     }
 
     fn tls_fixtures() -> &'static Path {
