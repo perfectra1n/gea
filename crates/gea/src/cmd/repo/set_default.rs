@@ -238,18 +238,17 @@ fn record_on(
 /// remotes in score order and would otherwise never reach it.
 ///
 /// A remote whose URL is on a hostname several saved instances share names the repository on
-/// either: `base` there would settle nothing (and would undo a pin that settled it), so the
-/// choice is recorded with this runtime's host, as [`record_on`] records it.
+/// either: `base` there would settle nothing (and would undo a pin that settled it). Recorded
+/// with the host `--host` names, as [`record_on`] records it; refused when nothing on the
+/// command line names one, as the instance in use (a pin's, `GEA_HOST`'s) is only a guess.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
+    use gitea_core::context::remote_url::{Resolution, resolve};
     let targets = rt.remote_targets();
-    let on_several = |c: &Candidate| {
-        matches!(
-            gitea_core::context::remote_url::resolve(&c.url, &targets),
-            gitea_core::context::remote_url::Resolution::Ambiguous { .. }
-        )
-    };
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
-        if on_several(c) {
+        if let Resolution::Ambiguous { url, hosts } = resolve(&c.url, &targets) {
+            if !matches!(rt.host_source(), crate::runtime::HostSource::Flag) {
+                return Err(gitea_core::context::ambiguous_remote(&c.remote, &url, &hosts));
+            }
             return record_on(rt, candidates, rt.host(), slug);
         }
         pin(rt, &c.remote, RESOLVED_BASE)?;

@@ -1774,17 +1774,33 @@ fn a_pin_with_its_host_settles_a_tied_checkout_for_either_instance() {
         assert!(ok, "{pinned}: {said}");
         assert_eq!(asked(seen), before + 1, "{pinned}: {said}");
         // Bug this prevents: `set-default o/r` in the settled checkout pinning `base` on the
-        // remote that is on either instance, undoing what settled it. The pin keeps its host.
+        // remote that is on either instance, undoing what settled it, or pinning whichever
+        // instance happened to be in use. Refused unless the command names the host (the
+        // argument or `--host`; not `GEA_HOST`), and then pinned with it.
+        let pinned_now = || {
+            let out = gea_testenv::git()
+                .args(["config", "--get", "remote.origin.gea-resolved"])
+                .current_dir(&clone)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
         let (ok, said) = gea(&["repo", "set-default", "o/r"]);
-        assert!(ok, "{pinned}: {said}");
-        let pin = gea_testenv::git()
-            .args(["config", "--get", "remote.origin.gea-resolved"])
+        assert!(!ok && said.contains("more than one saved instance"), "{pinned}: {said}");
+        assert_eq!(pinned_now(), format!("{pinned}/o/r"));
+        let out = cmd(dir.path())
             .current_dir(&clone)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GEA_HOST", pinned)
+            .args(["repo", "set-default", "o/r"])
             .output()
-            .expect("git runs");
-        assert_eq!(String::from_utf8_lossy(&pin.stdout).trim(), format!("{pinned}/o/r"));
+            .expect("runs");
+        assert!(!out.status.success(), "{pinned}: pinned by GEA_HOST");
+        assert_eq!(pinned_now(), format!("{pinned}/o/r"));
+        let (ok, said) = gea(&["--host", pinned, "repo", "set-default", "o/r"]);
+        assert!(ok, "{pinned}: {said}");
+        assert_eq!(pinned_now(), format!("{pinned}/o/r"));
     }
 }
 

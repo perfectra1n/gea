@@ -727,7 +727,7 @@ fn settled_by<'a>(
 
 /// The refusal for `remote`, an SSH remote whose `url` is on a hostname the saved instances
 /// `on` share ([`Resolution::Ambiguous`]), naming them and the ways to say which.
-fn ambiguous_remote(remote: &str, url: &RemoteUrl, on: &[&HostKey]) -> Error {
+pub fn ambiguous_remote(remote: &str, url: &RemoteUrl, on: &[&HostKey]) -> Error {
     Error::new(ErrorKind::RemoteOnSeveralHosts {
         remote: remote.to_owned(),
         endpoint: url.authority(),
