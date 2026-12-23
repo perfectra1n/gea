@@ -347,7 +347,8 @@ async fn send(
             _ => String::new(),
         };
         let seen = match ref_state {
-            RefState::Read => head_or_reported(head.as_deref(), found),
+            // Read: the ref, or the editor review's pin; never nothing.
+            RefState::Read => head.clone().unwrap_or_default(),
             RefState::Follows => fresh.clone(),
             RefState::Unchecked => String::new(),
         };
@@ -706,14 +707,6 @@ fn note_unchecked(found: &common::Found, unchecked: &Unchecked, missing: bool, d
 fn follows_branch(found: &common::Found) -> bool {
     let open = found.pr.state == gitea_model::StateType::Open && !found.pr.merged;
     open && (common::is_agit(&found.pr) || common::head_in_repo(&found.slug, &found.pr))
-}
-
-/// `head`, or, when the base repository's ref could not be read, the head `found` reports: what
-/// a draft's commit is compared with, never what a review is pinned to.
-fn head_or_reported(head: Option<&str>, found: &common::Found) -> String {
-    head.map(str::to_owned)
-        .or_else(|| found.pr.head.as_ref().map(|h| h.sha.clone()))
-        .unwrap_or_default()
 }
 
 /// The head to compare a commit with, read afresh: the pull ref; with none, the pull request
