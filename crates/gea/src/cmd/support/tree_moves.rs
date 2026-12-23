@@ -205,19 +205,27 @@ fn unmerged_paths(status: &str) -> Vec<&str> {
     paths
 }
 
-/// The commits `branch` has that nothing else holds (not `tip`, another local branch, a tag, a
-/// remote-tracking branch, nor a tip [`set_aside`] kept), newest first: what moving it to `tip`
+/// The commits `branch` has that nothing else holds (not `tip`, nor anything in
+/// [`HELD_ELSEWHERE`]), newest first: what moving it to `tip`
 /// by force would lose for good. Kept on another branch (`git branch NAME`), a commit is not lost.
 pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String, String)>> {
     let full = format!("refs/heads/{branch}");
     // `--exclude` before `--branches` matches the name `--branches` lists, without `refs/heads/`.
     let not_itself = format!("--exclude={branch}");
-    let kept = format!("--glob={KEPT}/*");
-    git.commits_only_in(&full, &[tip, &not_itself, "--branches", "--tags", "--remotes", &kept])
+    let mut held = vec![tip, &not_itself];
+    held.extend(HELD_ELSEWHERE);
+    git.commits_only_in(&full, &held)
 }
 
 /// Where `-f` sets aside a branch's old tip before moving it ([`set_aside`]).
 pub const KEPT: &str = "refs/gea/kept";
+
+/// What holds a commit besides the ref being moved, as `rev-list` takes it: a branch, a tag, a
+/// remote-tracking branch, a `pr checkout --detach` record of a pull request's head
+/// (`refs/gea/pr/*`), or a tip `-f` set aside ([`KEPT`]). One list, so a detached checkout and a
+/// forced reset agree on what is lost.
+pub const HELD_ELSEWHERE: [&str; 5] =
+    ["--branches", "--tags", "--remotes", "--glob=refs/gea/pr/*", "--glob=refs/gea/kept/*"];
 
 /// How many names [`set_aside`] tries before giving up on keeping a tip, and with it the reset.
 const KEEP_ATTEMPTS: usize = 100;

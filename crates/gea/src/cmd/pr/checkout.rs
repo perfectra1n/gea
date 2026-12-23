@@ -161,10 +161,6 @@ fn refuse_mid_operation(git: &dyn GitCtx, index: i64) -> Result<()> {
 /// the server has, which moving off it leaves behind nothing that is lost.
 const DETACHED: &str = "refs/gea/pr";
 
-/// What holds a commit besides `HEAD`: a branch, a tag, a remote-tracking branch, or a
-/// [`DETACHED`] record of a pull request's head.
-const HELD_ELSEWHERE: [&str; 4] = ["--branches", "--tags", "--remotes", "--glob=refs/gea/pr/*"];
-
 /// Record `head`, pull request `index`'s head commit a `--detach` checkout fetched, under
 /// [`DETACHED`]: moving off it later is not leaving commits behind.
 fn record_detached(git: &dyn GitCtx, index: i64, head: &str) -> Result<()> {
@@ -270,7 +266,7 @@ fn detached_commits(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
     if git.current_branch()?.is_some() {
         return Ok(Vec::new());
     }
-    git.commits_only_in("HEAD", &HELD_ELSEWHERE)
+    git.commits_only_in("HEAD", &support::HELD_ELSEWHERE)
 }
 
 /// Name the commits [`detached_commits`] found that the checkout really left behind (HEAD may
@@ -282,7 +278,7 @@ fn detached_commits(git: &dyn GitCtx) -> Result<Vec<(String, String)>> {
 fn say_left_behind(git: &dyn GitCtx, before: &[(String, String)]) {
     let Some((tip, _)) = before.first() else { return };
     let mut held = vec!["HEAD"];
-    held.extend(HELD_ELSEWHERE);
+    held.extend(support::HELD_ELSEWHERE);
     let left = match git.commits_only_in(tip, &held) {
         Ok(left) => left,
         Err(e) => {
@@ -1021,6 +1017,35 @@ mod tests {
         sh(&root, &["checkout", "-q", "main"]);
         forget_detached(&git, 7);
         assert_eq!(records(), "", "no worktree holds it");
+    }
+
+    /// Bug this prevents: commits a tip `-f` set aside holds named as left behind by a detached
+    /// checkout, though `-f` itself counts them kept. What holds a commit is one list for both.
+    #[test]
+    fn a_kept_tip_holds_a_detached_heads_commits() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&["checkout", "-q", "--detach"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "set aside"]);
+        let git = GitCli::in_dir(root);
+        assert_eq!(detached_commits(&git).unwrap().len(), 1);
+        sh(&["update-ref", "refs/gea/kept/topic", "HEAD"]);
+        assert!(detached_commits(&git).unwrap().is_empty());
     }
 
     /// Bug this prevents: a worktree on a branch (main, once the pull request was merged with a
