@@ -63,7 +63,8 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["branch", "worktree"])]
     pub detach: bool,
 
-    /// Reset an existing local branch to the pull request's tip. `-f` only: `--force` is global
+    /// Reset an existing local branch to the pull request's tip, unless it has commits nothing
+    /// else holds. `-f` only: `--force` is global
     #[arg(short = 'f')]
     pub force: bool,
 
@@ -464,6 +465,14 @@ fn update_branch(
                      which -f could discard; commit or stash them (`git stash -u`) first"
                 )));
             }
+            // Never past commits only this branch has: `-f` gives up what is held elsewhere.
+            support::refuse_to_lose(
+                git,
+                branch,
+                &head,
+                "the pull request's head",
+                "run this again",
+            )?;
             // `reset --hard` would replace an ignored file the head tracks without a word;
             // `checkout -B` onto the head is the same move on a clean tree, and refuses it.
             let reset = Checkout::new_branch(branch).from_point(head).forced(true);
@@ -489,6 +498,9 @@ fn update_branch(
     let old = git.ref_id(&full)?;
     if old.is_some() && !force {
         guard_existing_branch(git, branch, &head, index)?;
+    }
+    if old.is_some() && force {
+        support::refuse_to_lose(git, branch, &head, "the pull request's head", "run this again")?;
     }
     git.update_ref(&full, &head, old.as_deref())
 }
@@ -906,6 +918,57 @@ mod tests {
         sh(&["checkout", "-q", "--detach", &head]);
         forget_detached(&git, 6);
         assert_eq!(records(), "", "no worktree is on it");
+    }
+
+    /// Bug this prevents, with real git: `pr checkout -f` over a local branch with commits of
+    /// its own, pushed nowhere, moving it to the pull request's head (`checkout -B` when it is
+    /// checked out, `update-ref` when not) and losing them for good. `-f` gives up only commits
+    /// something else holds; these are refused, named, and the branch is left where it was.
+    #[test]
+    fn a_forced_checkout_never_loses_commits_only_the_branch_has() {
+        use gitea_core::context::git::GitCli;
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let server = scratch.path().join("server");
+        let clone = scratch.path().join("clone");
+        let sh = |dir: &Path, args: &[&str]| -> String {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(dir));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        std::fs::create_dir(&server).unwrap();
+        sh(&server, &["init", "-q", "-b", "main"]);
+        sh(&server, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&server, &["checkout", "-q", "-b", "feature"]);
+        sh(&server, &["commit", "-q", "--allow-empty", "-m", "the pull request's"]);
+        sh(&server, &["update-ref", "refs/pull/42/head", "feature"]);
+        sh(&server, &["checkout", "-q", "main"]);
+        let (from, to) = (server.to_str().unwrap(), clone.to_str().unwrap());
+        sh(scratch.path(), &["clone", "-q", from, to]);
+        sh(&clone, &["checkout", "-q", "-b", "feature", "origin/main"]);
+        sh(&clone, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let mine = sh(&clone, &["rev-parse", "HEAD"]);
+        let git = GitCli::in_dir(&clone);
+        let pr = pr("feature", Some("them/proj"), 0);
+        // Checked out: `checkout -B`.
+        let e = update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect_err("refused");
+        assert!(e.to_string().contains("only here"), "{e}");
+        assert_eq!(sh(&clone, &["rev-parse", "refs/heads/feature"]), mine);
+        // Not checked out: `update-ref`.
+        sh(&clone, &["checkout", "-q", "main"]);
+        let e = update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect_err("refused");
+        assert!(e.to_string().contains("only here"), "{e}");
+        assert_eq!(sh(&clone, &["rev-parse", "refs/heads/feature"]), mine);
+        // Kept on another branch, -f gives it up as it says.
+        sh(&clone, &["branch", "keep", "feature"]);
+        update_branch(&git, "origin", &pr, "feature", true, AGAIN).expect("nothing only here");
     }
 
     /// Bug this prevents: checking out a pull request from a detached HEAD with commits of its

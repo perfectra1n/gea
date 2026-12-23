@@ -269,21 +269,9 @@ fn move_branch(git: &dyn GitCtx, remote: &str, branch: &str, force: bool) -> Res
     Ok(format!("Reset {branch} to {target}"))
 }
 
-/// Refuse to move `branch` to `tip` by force while it has commits that neither `tip` nor any
-/// remote-tracking branch holds: `-f` gives up commits the remote has elsewhere, never ones that
-/// exist only in this clone. Named, with the two ways to keep them.
+/// [`support::refuse_to_lose`] for a sync: `branch` to `remote`'s.
 fn refuse_to_lose(git: &dyn GitCtx, remote: &str, branch: &str, tip: &str) -> Result<()> {
-    let only_here = support::unpushed(git, branch, tip)?;
-    if only_here.is_empty() {
-        return Ok(());
-    }
-    Err(usage(format!(
-        "-f would move {branch} to {remote}/{branch} and lose {} commit(s) no remote has: {}; \
-         push them first, or keep them on another branch with `{}`, then sync again",
-        only_here.len(),
-        support::name_commits(&only_here),
-        support::git_hint(&["branch", "NAME", &format!("refs/heads/{branch}")])
-    )))
+    support::refuse_to_lose(git, branch, tip, &format!("{remote}/{branch}"), "sync again")
 }
 
 /// No remote in this checkout points at `base`.

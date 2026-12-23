@@ -215,6 +215,31 @@ pub fn unpushed(git: &dyn GitCtx, branch: &str, tip: &str) -> Result<Vec<(String
     git.commits_only_in(&full, &[tip, &not_itself, "--branches", "--tags", "--remotes"])
 }
 
+/// Refuse to move `branch` by force to `tip` (which is `target`, as a message names it) while it
+/// has commits nothing else holds ([`unpushed`]): `-f` gives up commits a remote, another branch
+/// or a tag still has, never ones that exist only on `branch`. Named, with the two ways to keep
+/// them; `again` is what to do once they are kept (`sync again`). Shared by `repo sync -f` and
+/// `pr checkout -f`.
+pub fn refuse_to_lose(
+    git: &dyn GitCtx,
+    branch: &str,
+    tip: &str,
+    target: &str,
+    again: &str,
+) -> Result<()> {
+    let only_here = unpushed(git, branch, tip)?;
+    if only_here.is_empty() {
+        return Ok(());
+    }
+    Err(super::usage(format!(
+        "-f would move {branch} to {target} and lose {} commit(s) no remote has: {}; push them \
+         first, or keep them on another branch with `{}`, then {again}",
+        only_here.len(),
+        name_commits(&only_here),
+        git_hint(&["branch", "NAME", &format!("refs/heads/{branch}")])
+    )))
+}
+
 /// `commits`, newest first, as a list a message can carry: each one's short id and subject, the
 /// first ten of them.
 pub fn name_commits(commits: &[(String, String)]) -> String {
