@@ -1467,10 +1467,10 @@ fn every_supported_shell_gets_its_own_non_empty_completion_script() {
         run.assert_ok(&format!("gea completion {shell}"));
         assert!(!run.stdout.trim().is_empty(), "the {shell} script is empty");
         assert!(run.stdout.contains("GEA_COMPLETE"), "the {shell} script does not call back");
-        // `# gea <version> dynamic completion <checksum>`, the last line.
+        // `# gea <version> dynamic completion`, the last line, as older gea reads it.
         let last = run.stdout.trim_end().lines().last().unwrap_or_default();
         assert!(
-            last.starts_with("# gea ") && last.contains(" dynamic completion "),
+            last.starts_with("# gea ") && last.ends_with(" dynamic completion"),
             "the {shell} script has no marker: {last}"
         );
         assert!(

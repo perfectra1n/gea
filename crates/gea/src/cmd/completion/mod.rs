@@ -468,16 +468,21 @@ impl Kind {
 
 /// The comment every script ends with, `# gea <version> <kind> completion`: how `gea doctor`
 /// tells a script this version wrote from one an older version left behind. `#` starts a
-/// comment in every shell gea writes for. What gea writes adds [`checksum`] of the lines above
-/// it ([`marker_for`]); this is the part that names version and kind.
+/// comment in every shell gea writes for. It is the script's last line, in exactly the form a
+/// released gea reads; the [`checksum`] of the lines above goes on its own line just before it
+/// ([`marker_for`]).
 pub fn marker(kind: Kind) -> String {
     format!("# gea {} {} completion", env!("CARGO_PKG_VERSION"), kind.as_str())
 }
 
-/// [`marker`], with the [`checksum`] of `body`, the script above it.
+/// The checksum line for `body`, the script above it, then [`marker`]: the two lines that end
+/// every script gea writes.
 fn marker_for(kind: Kind, body: &str) -> String {
-    format!("{} {}", marker(kind), checksum(body.lines()))
+    format!("{CHECKSUM_LINE} {}\n{}", checksum(body.lines()), marker(kind))
 }
+
+/// What the line holding a script's checksum starts with.
+const CHECKSUM_LINE: &str = "# gea checksum";
 
 /// The SHA-256 of `lines`, each without its line ending, joined with `\n`: the same for a
 /// script saved with CRLF (PowerShell's `Set-Content`) or with a UTF-8 BOM read away.
@@ -493,8 +498,9 @@ fn checksum<'a>(lines: impl Iterator<Item = &'a str>) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// gea's marker line, read: its version, its kind, and its checksum when it has one (a gea
-/// from before checksums wrote none).
+/// gea's marker line, read: its version, its kind, and the checksum on the line above it when
+/// there is one (a gea from before checksums wrote none; one from before this form put it at
+/// the end of the marker line).
 struct Marker<'a> {
     version: &'a str,
     kind: Kind,
@@ -516,10 +522,23 @@ fn parse_marker(line: &str) -> Option<Marker<'_>> {
     Some(Marker { version, kind, checksum })
 }
 
-/// The last marker line in `script`, by its index among the lines, read.
+/// The last marker line in `script`, read, and the index of the first line the checksum does
+/// not cover: the checksum line above the marker, when there is one, or the marker itself.
 fn find_marker(script: &str) -> Option<(usize, Marker<'_>)> {
     let lines: Vec<&str> = script.lines().collect();
-    lines.iter().enumerate().rev().find_map(|(i, l)| parse_marker(l.trim()).map(|m| (i, m)))
+    let (at, mut marker) =
+        lines.iter().enumerate().rev().find_map(|(i, l)| parse_marker(l.trim()).map(|m| (i, m)))?;
+    let above = at.checked_sub(1).and_then(|i| {
+        let sum = lines[i].trim().strip_prefix(CHECKSUM_LINE)?.trim();
+        (!sum.is_empty() && !sum.contains(' ')).then_some((i, sum))
+    });
+    match above {
+        Some((i, sum)) => {
+            marker.checksum = Some(sum);
+            Some((i, marker))
+        }
+        None => Some((at, marker)),
+    }
 }
 
 /// Whether `script` was written by this version of gea: its marker, of either kind, names this
@@ -730,7 +749,7 @@ mod tests {
             assert!(!others.contains("COMPLETE="), "clap's shared variable: {text}");
             assert!(!text.contains("/gea"), "{shell:?} names a path: {text}");
             let last = text.lines().last().unwrap_or_default();
-            assert!(last.starts_with(&format!("{} ", marker(Kind::Dynamic))), "{shell:?}: {last}");
+            assert_eq!(last, marker(Kind::Dynamic), "{shell:?}");
             assert!(is_current(&text));
             assert!(seen.insert(text), "{shell:?}'s script is another shell's");
         }
@@ -810,6 +829,23 @@ mod tests {
             let text = script(Shell::PowerShell, dynamic);
             let odd: String = text.chars().filter(|c| !c.is_ascii()).collect();
             assert!(odd.is_empty(), "dynamic {dynamic}: {odd}");
+        }
+    }
+
+    /// Bug this prevents: a released gea, which reads a script's kind and version from its last
+    /// line as exactly `# gea <version> <kind> completion`, taking a script with a checksum on
+    /// that line for a static one from another version. The last line keeps that form, byte for
+    /// byte; the checksum is on its own line just above it.
+    #[test]
+    fn the_marker_line_keeps_the_form_older_gea_reads() {
+        for dynamic in [true, false] {
+            let text = script(Shell::Bash, dynamic);
+            let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
+            let kind = if dynamic { "dynamic" } else { "static" };
+            let last = lines.next().unwrap();
+            assert_eq!(last, format!("# gea {} {kind} completion", env!("CARGO_PKG_VERSION")));
+            let sum = lines.next().unwrap();
+            assert!(sum.starts_with("# gea checksum ") && sum.len() == 15 + 64, "{sum}");
         }
     }
 
@@ -903,7 +939,7 @@ mod tests {
             assert!(text.contains("auth"), "{shell:?} script has no auth");
             assert!(!text.contains(VAR), "{shell:?}");
             let last = text.lines().last().unwrap_or_default();
-            assert!(last.starts_with(&format!("{} ", marker(Kind::Static))), "{last}");
+            assert_eq!(last, marker(Kind::Static));
         }
         assert!(LONG_HELP.contains("Individual raw operations are not included"), "{LONG_HELP}");
         assert!(LONG_HELP.contains("gea raw search"), "{LONG_HELP}");
