@@ -1445,18 +1445,22 @@ async fn owner_for(
             support::note(rt.term(), &format!("{lead} {owner} (owner of {}). {select}", ctx.slug));
             return Ok(owner);
         }
-        // No repository here (outside a checkout, or one on no instance gea knows): the
-        // account's own packages, as the help says.
+        // A repository here that could not be settled (on either of two instances, two remotes
+        // alike, a login that is not saved, a remote named over https for a host saved over
+        // http) is no reason to act on the account's own.
         Err(e)
             if matches!(
                 e.kind(),
-                ErrorKind::NotAGitRepo
-                    | ErrorKind::RepoNotResolved { .. }
-                    | ErrorKind::RemoteHostUnknown { .. }
-            ) => {}
-        // A repository here that could not be settled (on either of two instances, a login
-        // that is not saved, two remotes alike) is no reason to act on another owner's.
-        Err(e) => return Err(e),
+                ErrorKind::RemoteOnSeveralHosts { .. }
+                    | ErrorKind::AmbiguousRemote { .. }
+                    | ErrorKind::UnknownLogin { .. }
+            ) || gitea_core::config::Hosts::is_plain_http_refusal(&e) =>
+        {
+            return Err(e);
+        }
+        // No repository here that names an owner (outside a checkout, one on no instance gea
+        // knows, one git cannot read): the account's own packages, as the help says.
+        Err(_) => {}
     }
     let me = api
         .user()
@@ -2202,6 +2206,24 @@ mod whole_package {
             !asked.iter().any(|c| c.contains("/packages/me") || c.starts_with("DELETE")),
             "{asked:?}"
         );
+    }
+
+    /// Bug this prevents: the account's own packages refused wherever the repository here could
+    /// not be read at all (git that cannot run, a directory git refuses as another user's),
+    /// though only a checkout on either of two instances, or a login not saved, is a reason not
+    /// to fall back to them.
+    #[test]
+    fn a_checkout_git_cannot_read_falls_back_to_the_accounts_own_packages() {
+        let me =
+            t::on(t::transport(), "GET", "/api/v1/user", Canned::json(200, r#"{"login":"me"}"#));
+        let fake = Arc::new(t::on(me, "GET", "/api/v1/packages/me", t::one_page(VERSIONS)));
+        let (result, _) = t::run_captured(
+            &["package", "list", "--host", "forge.test", "--json", "name"],
+            fake.clone(),
+            || FakeGit::repo().with_failing_git_dir(),
+        );
+        result.expect("the account's own packages");
+        assert!(t::requests(&fake).iter().any(|c| c == "GET /api/v1/packages/me"));
     }
 
     /// Bug this prevents: `versions` needing `--type` when the name is in only one registry.
