@@ -2141,23 +2141,13 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             );
             logout.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "or remove the entry with " } else { "and " };
-                // A masked address is not the one to type: the reader puts theirs back first.
-                if command.contains(crate::http::redact::MASK) {
-                    a.todo(Line::text(lead).and_blank(command.clone()))
-                } else {
-                    a.todo(Line::text(lead).and_cmd(command.clone()))
-                }
+                a.todo(logout_line(lead, command))
             })
         }
         Warning { fix: WarningFix::LogOut(commands), .. } => {
             commands.iter().enumerate().fold(a, |a, (i, command)| {
                 let lead = if i == 0 { "rename or remove the entry with " } else { "and " };
-                // A masked address is not the one to type: the reader puts theirs back first.
-                if command.contains(crate::http::redact::MASK) {
-                    a.todo(Line::text(lead).and_blank(command.clone()))
-                } else {
-                    a.todo(Line::text(lead).and_cmd(command.clone()))
-                }
+                a.todo(logout_line(lead, command))
             })
         }
         // Stdin is read once: importing `-` again reads nothing, so the input goes to a file.
@@ -3395,6 +3385,16 @@ fn withheld_request(a: Advice, what: &str, body: Option<&crate::dry_run::Withhel
         body.into_iter().fold(a, |a, l| a.todo(Line::text("  ").and_literal(defanged(&l))))
     };
     if masked { a.todo(masked_note()) } else { a }
+}
+
+/// `lead`, then a `gea auth logout` command saved with a warning: a template when it shows an
+/// address masked, which is not the one to type, so the reader puts theirs back first.
+fn logout_line(lead: &str, command: &str) -> Line {
+    if command.contains(crate::http::redact::MASK) {
+        Line::text(lead).and_blank(command)
+    } else {
+        Line::text(lead).and_cmd(command)
+    }
 }
 
 /// The note under a remedy that shows a value masked as [`MASK`](crate::http::redact::MASK):

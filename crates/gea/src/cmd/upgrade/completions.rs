@@ -65,17 +65,16 @@ fn regenerate(binary: &Path, file: &Installed) -> Result<(), String> {
          `gea completion SHELL > FILE`"
             .to_owned()
     })?;
+    let kind = crate::cmd::completion::kind_of(&installed);
     // A script changed by hand (a line added after gea's marker) is someone's own: left as it
     // is, and said.
     if crate::cmd::completion::edited(&installed) {
-        let kind = crate::cmd::completion::kind_of(&installed);
         return Err(format!(
             "it was changed after gea wrote it, so it was left as it is; to bring it up to date, \
              write it again with `gea {} > FILE` and add your lines back",
             crate::cmd::completion::regenerate_args(file.shell, kind).join(" ")
         ));
     }
-    let kind = crate::cmd::completion::kind_of(&installed);
     let output = Command::new(binary)
         .args(crate::cmd::completion::regenerate_args(file.shell, kind))
         .stdin(Stdio::null())
