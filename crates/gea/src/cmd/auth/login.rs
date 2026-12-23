@@ -471,7 +471,9 @@ struct Minted<'a> {
 /// settings that cleared ([`apply_settings`]).
 ///
 /// A new host is saved at the https address instead, with the login's settings. A saved one keeps
-/// its name, logins and settings (already applied to it), at the https address.
+/// its name, logins and settings (already applied to it), at the https address; one that
+/// another saved entry is already at is refused, as the two would be one instance under two
+/// names.
 fn move_to_https(
     setup: &mut Setup,
     key: &HostKey,
@@ -484,6 +486,15 @@ fn move_to_https(
         let moved = setup.hosts.add_host(https)?.name.clone();
         let cleared = apply_settings(setup, &moved, args)?;
         return Ok((moved, cleared));
+    }
+    let at = |u: &str| u.trim_end_matches('/').eq_ignore_ascii_case(https.trim_end_matches('/'));
+    if let Some(other) = setup.hosts.hosts().iter().find(|h| h.name != *key && at(&h.url)) {
+        let other = other.name.clone();
+        // raw on purpose: the names hosts.toml saves, which the user gave
+        return Err(support::usage(format!(
+            "the saved host {key} moves to {https}, where the saved host {other} already is: \
+             log in to {other} instead, or remove one of them with `gea auth logout --host`"
+        )));
     }
     if let Some(entry) = setup.hosts.get_mut(key) {
         entry.url = https.to_owned();

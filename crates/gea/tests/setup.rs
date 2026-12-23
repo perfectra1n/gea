@@ -1953,3 +1953,32 @@ fn a_saved_host_that_moved_to_https_says_its_client_key_was_cleared() {
     let (stderr, _) = log_in_again_after_the_move(dir.path(), port);
     assert!(stderr.contains("client_key cleared"), "{stderr}");
 }
+
+/// Bug this prevents: a saved `http://` host moved to an https address another saved entry is
+/// already at, leaving one instance saved twice under two names.
+#[test]
+fn a_saved_host_is_not_moved_onto_another() {
+    let (port, rx) = moved_to_tls("me");
+    let dir = tmp();
+    let (old, new) = (format!("http://localhost:{port}"), format!("https://localhost:{port}"));
+    write_hosts_toml(
+        dir.path(),
+        &format!(
+            "[[hosts]]\nname = \"localhost:{port}\"\nurl = \"{old}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"a\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"{new}\"\nactive_login = \"me\"\n\n\
+             [[hosts.logins]]\nuser = \"me\"\ntoken = \"b\"\n"
+        ),
+    );
+    let out = cmd(dir.path())
+        .args(["auth", "login", "--host", &old, "--with-token"])
+        .write_stdin("new-token\n")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("box") && stderr.contains(&format!("localhost:{port}")), "{stderr}");
+    for head in rx.try_iter() {
+        assert!(!head.contains("new-token"), "{head}");
+    }
+}
