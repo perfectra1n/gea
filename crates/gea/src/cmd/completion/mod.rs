@@ -164,19 +164,21 @@ fn write_dynamic_for(
     program: &str,
     out: &mut dyn std::io::Write,
 ) -> std::io::Result<()> {
+    use std::io::Write as _;
     let mut script = Vec::new();
     shell.env_completer().write_registration(VAR, "gea", "gea", "gea", &mut script)?;
     let script = String::from_utf8_lossy(&script);
+    let mut body: Vec<u8> = Vec::new();
     match shell {
         // bash splits `COMP_WORDS` at `COMP_WORDBREAKS` (`:`, `=`, `@`), so `-R h:3000/o/r` reaches
         // gea as four words: the line itself, the cursor and the break characters go along too,
         // and the engine reads the words from them (`engine::BashLine`).
-        Shell::Bash => out.write_all(script.replace(BASH_ANCHOR, BASH_LINE).as_bytes())?,
+        Shell::Bash => body.write_all(script.replace(BASH_ANCHOR, BASH_LINE).as_bytes())?,
         // clap's PowerShell script runs `Invoke-Expression` over the line, which runs what is
         // on it; gea's takes the words as text instead (see [`POWERSHELL`]).
-        Shell::PowerShell => out.write_all(powershell_script(program).as_bytes())?,
+        Shell::PowerShell => body.write_all(powershell_script(program).as_bytes())?,
         Shell::Zsh | Shell::Fish | Shell::Elvish => {
-            out.write_all(script.as_bytes())?;
+            body.write_all(script.as_bytes())?;
         }
     }
     if shell == Shell::Zsh {
@@ -184,9 +186,19 @@ fn write_dynamic_for(
         // first TAB, and running it only defines and registers the completer: without this the
         // first TAB of every shell would complete nothing. Sourced instead, `funcstack[1]` is not
         // `_gea` and nothing runs.
-        writeln!(out, "{ZSH_AUTOLOAD}")?;
+        writeln!(body, "{ZSH_AUTOLOAD}")?;
     }
-    writeln!(out, "{}", marker(Kind::Dynamic))
+    finish(&body, Kind::Dynamic, out)
+}
+
+/// `body`, then the [`marker`] for it.
+fn finish(body: &[u8], kind: Kind, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    out.write_all(body)?;
+    let text = String::from_utf8_lossy(body);
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    writeln!(out, "{}", marker_for(kind, &text))
 }
 
 /// The program the PowerShell script calls to complete, as clap's registration names it: the one
@@ -338,8 +350,9 @@ const ZSH_AUTOLOAD: &str =
 /// clap's self-contained script over [`root`], ending with [`marker`].
 fn write_static(shell: Shell, out: &mut dyn std::io::Write) -> std::io::Result<()> {
     let mut cmd = root();
-    clap_complete::generate(clap_complete::Shell::from(shell), &mut cmd, "gea", out);
-    writeln!(out, "{}", marker(Kind::Static))
+    let mut body = Vec::new();
+    clap_complete::generate(clap_complete::Shell::from(shell), &mut cmd, "gea", &mut body);
+    finish(&body, Kind::Static, out)
 }
 
 /// Which kind of script `gea completion` wrote.
@@ -362,29 +375,69 @@ impl Kind {
 
 /// The comment every script ends with, `# gea <version> <kind> completion`: how `gea doctor`
 /// tells a script this version wrote from one an older version left behind. `#` starts a
-/// comment in every shell gea writes for.
+/// comment in every shell gea writes for. What gea writes adds [`checksum`] of the lines above
+/// it ([`marker_for`]); this is the part that names version and kind.
 pub fn marker(kind: Kind) -> String {
     format!("# gea {} {} completion", env!("CARGO_PKG_VERSION"), kind.as_str())
 }
 
+/// [`marker`], with the [`checksum`] of `body`, the script above it.
+fn marker_for(kind: Kind, body: &str) -> String {
+    format!("{} {}", marker(kind), checksum(body.lines()))
+}
+
+/// The SHA-256 of `lines`, each without its line ending, joined with `\n`: the same for a
+/// script saved with CRLF (PowerShell's `Set-Content`) or with a UTF-8 BOM read away.
+fn checksum<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    for (i, line) in lines.enumerate() {
+        if i > 0 {
+            hasher.update(b"\n");
+        }
+        hasher.update(line.trim_end_matches('\r').as_bytes());
+    }
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// gea's marker line, read: its version, its kind, and its checksum when it has one (a gea
+/// from before checksums wrote none).
+struct Marker<'a> {
+    version: &'a str,
+    kind: Kind,
+    checksum: Option<&'a str>,
+}
+
+fn parse_marker(line: &str) -> Option<Marker<'_>> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (version, kind, checksum) = match words.as_slice() {
+        ["#", "gea", version, kind, "completion"] => (*version, *kind, None),
+        ["#", "gea", version, kind, "completion", sum] => (*version, *kind, Some(*sum)),
+        _ => return None,
+    };
+    let kind = match kind {
+        "dynamic" => Kind::Dynamic,
+        "static" => Kind::Static,
+        _ => return None,
+    };
+    Some(Marker { version, kind, checksum })
+}
+
+/// The last marker line in `script`, by its index among the lines, read.
+fn find_marker(script: &str) -> Option<(usize, Marker<'_>)> {
+    let lines: Vec<&str> = script.lines().collect();
+    lines.iter().enumerate().rev().find_map(|(i, l)| parse_marker(l.trim()).map(|m| (i, m)))
+}
+
 /// Whether `script` was written by this version of gea: its marker, of either kind, names this
-/// version. Lines the user added after it ([`edited`]) leave it current: it is up to date.
+/// version. A script changed after gea wrote it ([`edited`]) is still current: it is up to date.
 pub fn is_current(script: &str) -> bool {
-    let current = [marker(Kind::Dynamic), marker(Kind::Static)];
-    script
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| is_marker(l))
-        .is_some_and(|l| current.iter().any(|m| m == l))
+    find_marker(script).is_some_and(|(_, m)| m.version == env!("CARGO_PKG_VERSION"))
 }
 
 /// Whether `line` (trimmed) is gea's marker, of either kind, from any version.
 fn is_marker(line: &str) -> bool {
-    matches!(
-        line.split_whitespace().collect::<Vec<_>>().as_slice(),
-        ["#", "gea", _, "dynamic" | "static", "completion"]
-    )
+    parse_marker(line).is_some()
 }
 
 /// Which kind of script `script` is, by its marker, whichever version wrote it: so a `--static`
@@ -397,19 +450,18 @@ fn is_marker(line: &str) -> bool {
 /// `gea completion <shell> --static` puts the static one back.
 pub fn kind_of(script: &str) -> Kind {
     // The marker wherever it is: lines the user added after it ([`edited`]) do not change what
-    // gea wrote.
-    let marker = script.lines().rev().map(str::trim).find(|l| is_marker(l)).unwrap_or_default();
-    match marker.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["#", "gea", _, "dynamic", "completion"] => Kind::Dynamic,
-        _ => Kind::Static,
-    }
+    // gea wrote. One with none is from before markers, when gea wrote only static scripts.
+    find_marker(script).map_or(Kind::Static, |(_, m)| m.kind)
 }
 
-/// Whether `script` was changed by hand after gea wrote it: it holds gea's marker, but does not
-/// end with it (a line was added after it). Such a script is never overwritten. One with no
-/// marker at all is an old gea's, from before markers.
+/// Whether `script` was changed by hand after gea wrote it: a line added after its marker, or,
+/// where the marker carries a [`checksum`], any difference in the lines above it. Such a script
+/// is never overwritten. One with no marker at all is an old gea's, from before markers.
 pub fn edited(script: &str) -> bool {
-    script.lines().any(|l| is_marker(l.trim())) && !last_line(script).is_some_and(is_marker)
+    let Some((at, marker)) = find_marker(script) else { return false };
+    let added = !last_line(script).is_some_and(is_marker);
+    let changed = marker.checksum.is_some_and(|sum| checksum(script.lines().take(at)) != sum);
+    added || changed
 }
 
 /// The arguments that regenerate a script of `kind` for `shell`: `completion <shell>`, with
@@ -584,7 +636,8 @@ mod tests {
             let others = text.replace(VAR, "").replace("_CLAP_COMPLETE_", "");
             assert!(!others.contains("COMPLETE="), "clap's shared variable: {text}");
             assert!(!text.contains("/gea"), "{shell:?} names a path: {text}");
-            assert_eq!(text.lines().last(), Some(marker(Kind::Dynamic).as_str()), "{shell:?}");
+            let last = text.lines().last().unwrap_or_default();
+            assert!(last.starts_with(&format!("{} ", marker(Kind::Dynamic))), "{shell:?}: {last}");
             assert!(is_current(&text));
             assert!(seen.insert(text), "{shell:?}'s script is another shell's");
         }
@@ -633,6 +686,24 @@ mod tests {
         assert!(powershell_script("gea").contains("$program = 'gea'"));
     }
 
+    /// Bug this prevents: a line the user changed inside a script, rather than added after its
+    /// marker, going unnoticed, so `gea upgrade` overwrote it. The marker carries a checksum of
+    /// everything above it, and any difference counts as edited; a script saved with other line
+    /// endings (PowerShell's `Set-Content` writes CRLF) is not one.
+    #[test]
+    fn a_change_anywhere_in_a_script_counts_as_edited() {
+        for shell in <Shell as ValueEnum>::value_variants() {
+            for dynamic in [true, false] {
+                let text = script(*shell, dynamic);
+                assert!(!edited(&text), "{shell:?} {dynamic}: fresh");
+                assert!(!edited(&text.replace('\n', "\r\n")), "{shell:?} {dynamic}: CRLF");
+                let changed = text.replacen("gea", "gea2", 1);
+                assert!(edited(&changed), "{shell:?} {dynamic}: changed inside");
+                assert!(is_current(&changed), "{shell:?} {dynamic}: still this version's");
+            }
+        }
+    }
+
     #[test]
     fn no_completion_script_evaluates_the_line() {
         let ps = script(Shell::PowerShell, true);
@@ -659,7 +730,8 @@ mod tests {
             let text = script(*shell, false);
             assert!(text.contains("auth"), "{shell:?} script has no auth");
             assert!(!text.contains(VAR), "{shell:?}");
-            assert_eq!(text.lines().last(), Some(marker(Kind::Static).as_str()));
+            let last = text.lines().last().unwrap_or_default();
+            assert!(last.starts_with(&format!("{} ", marker(Kind::Static))), "{last}");
         }
         assert!(LONG_HELP.contains("Individual raw operations are not included"), "{LONG_HELP}");
         assert!(LONG_HELP.contains("gea raw search"), "{LONG_HELP}");
