@@ -219,20 +219,40 @@ pub struct Selection {
 pub struct Tied {
     pub remote: String,
     pub endpoint: String,
+    /// The instances as the refusal shows them (masked where a saved name holds credentials).
     pub hosts: Vec<String>,
+    /// The instances' saved keys, to compare with: never their shown names, which two may share.
+    pub keys: Vec<HostKey>,
 }
 
 impl Tied {
-    /// What `e` says, when it is that refusal.
-    fn of(e: &Error) -> Option<Self> {
-        match e.kind() {
-            ErrorKind::RemoteOnSeveralHosts { remote, endpoint, hosts } => Some(Self {
-                remote: remote.clone(),
-                endpoint: endpoint.clone(),
-                hosts: hosts.clone(),
-            }),
-            _ => None,
-        }
+    /// What `e` says, when it is that refusal, with the saved keys of the instances the remote
+    /// it names may be on, found from that remote's URLs in `git`'s checkout.
+    fn of(e: &Error, hosts: &Hosts, git: &dyn GitCtx) -> Option<Self> {
+        use gitea_core::context::remote_url::{Resolution, resolve};
+        let ErrorKind::RemoteOnSeveralHosts { remote, endpoint, hosts: shown } = e.kind() else {
+            return None;
+        };
+        let targets = hosts.remote_targets();
+        let keys = git
+            .remotes()
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| &r.name == remote)
+            .flat_map(|r| r.urls().map(str::to_owned).collect::<Vec<_>>())
+            .find_map(|url| match resolve(&url, &targets) {
+                Resolution::Ambiguous { hosts: on, .. } => {
+                    Some(on.into_iter().cloned().collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        Some(Self {
+            remote: remote.clone(),
+            endpoint: endpoint.clone(),
+            hosts: shown.clone(),
+            keys,
+        })
     }
 
     /// The refusal again, for a command about to send something to the guessed host.
@@ -330,10 +350,10 @@ impl Runtime {
     fn named_in_the_arguments(&self) -> bool {
         let Some(tied) = &self.tied else { return false };
         let on: Vec<(&HostKey, String)> = tied
-            .hosts
+            .keys
             .iter()
-            .filter_map(|h| {
-                let entry = self.hosts.hosts().iter().find(|e| e.name.as_str() == h)?;
+            .filter_map(|k| {
+                let entry = self.hosts.hosts().iter().find(|e| &e.name == k)?;
                 Some((&entry.name, format!("{}/", entry.url.trim_end_matches('/'))))
             })
             .collect();
@@ -1271,8 +1291,9 @@ pub fn locate(
         // in the clear, so the refusal stands.
         Err(e) if Hosts::is_plain_http_refusal(&e) => Err(e),
         Err(e) => {
+            let tied = Tied::of(&e, hosts, git);
             let (host, source) = saved_host(hosts, env)?;
-            Ok(Selection { host, source, repo: None, tied: Tied::of(&e) })
+            Ok(Selection { host, source, repo: None, tied })
         }
     }
 }
@@ -1892,8 +1913,7 @@ pub mod testing {
         // As `locate` finds it for a real runtime: from resolving the repository, once.
         let tied = resolve_repo(&resolve_options(globals), &hosts, git.as_ref(), SYS_ENV)
             .err()
-            .as_ref()
-            .and_then(Tied::of);
+            .and_then(|e| Tied::of(&e, &hosts, git.as_ref()));
         crate::session::ran_against(&host);
         crate::session::adopt_host_prompt(config.prompt(Some(host.as_str())));
         let credential =
@@ -2334,6 +2354,34 @@ mod tests {
             .with_remote("origin", "git@h.example:o/r.git")
             .with_config("remote.origin.gea-resolved", "h.example:4000/o/r");
         assert!(locate(&none, &mut hosts, &pinned, &MapEnv::new()).unwrap().tied.is_none());
+    }
+
+    /// Bug this prevents: the instances a remote may be on kept as their names are shown (masked
+    /// where a saved name holds credentials), then compared with saved names: two such names
+    /// shown alike, or none found again, so a host the command line named settled nothing. The
+    /// saved keys themselves are kept.
+    #[test]
+    fn a_tie_keeps_the_saved_keys_of_its_instances() {
+        use gitea_core::config::MapEnv;
+        use gitea_core::context::git::FakeGit;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.toml");
+        std::fs::write(
+            &path,
+            "active = \"https://me:pw1@h.example:3000\"\n\
+             [[hosts]]\nname = \"https://me:pw1@h.example:3000\"\n\
+             url = \"https://me:pw1@h.example:3000\"\n\
+             [[hosts]]\nname = \"https://me:pw2@h.example:4000\"\n\
+             url = \"https://me:pw2@h.example:4000\"\n",
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let tied = FakeGit::repo().with_remote("origin", "git@h.example:o/r.git");
+        let found = locate(&GlobalOpts::default(), &mut hosts, &tied, &MapEnv::new()).unwrap();
+        let keys = found.tied.expect("a remote on several instances").keys;
+        let saved: Vec<HostKey> = hosts.keys();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|k| saved.contains(k)), "{keys:?} {saved:?}");
     }
 
     /// `locate` says why it chose its host, for each of the places a host can come from.
