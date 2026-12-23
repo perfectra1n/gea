@@ -730,15 +730,23 @@ pub async fn listed_milestone_names(
     Ok(out)
 }
 
-/// What to send for the milestones of `all` titled `title`: the title, when one has it; their
-/// ids, when several do (in one case or another, which MySQL takes as one title), which Gitea
-/// reads as ids unless a milestone is titled so.
+/// What to send for the milestones of `all` titled `title`: the title, when one has it in any
+/// case; otherwise the ids of those titled exactly so (or, with none, of those titled so in
+/// another case), since MySQL takes titles that differ in case alone as one and Gitea takes one
+/// milestone of a title. Gitea reads them as ids unless a milestone is titled so.
 fn titled(all: &[Milestone], title: &str, slug: &RepoSlug) -> Result<Vec<String>> {
-    let ids: Vec<String> =
-        all.iter().filter(|m| same_name_ci(&m.title, title)).map(|m| m.id.to_string()).collect();
-    if ids.len() < 2 {
+    let ids_of = |exact: bool| -> Vec<String> {
+        all.iter()
+            .filter(|m| if exact { m.title == title } else { same_name_ci(&m.title, title) })
+            .map(|m| m.id.to_string())
+            .collect()
+    };
+    let (exact, cased) = (ids_of(true), ids_of(false));
+    if cased.len() < 2 {
         return Ok(vec![title.to_owned()]);
     }
+    // The milestones titled exactly so, when there are any; those of another case only without.
+    let ids = if exact.is_empty() { cased } else { exact };
     if let Some(clash) = all.iter().find(|m| ids.contains(&m.title)) {
         // raw on purpose: names the repository holds, quoted
         return Err(usage(format!(
@@ -1970,7 +1978,14 @@ mod tests {
         // Bug this prevents: titles that differ in case alone taken as two, where MySQL takes
         // one of them for either.
         let cased = of(serde_json::json!([{"id": 7, "title": "v1"}, {"id": 8, "title": "V1"}]));
-        assert_eq!(titled(&cased, "v1", &slug).unwrap(), ["7", "8"]);
+        assert_eq!(titled(&cased, "v1", &slug).unwrap(), ["7"]);
+        assert_eq!(titled(&cased, "V1", &slug).unwrap(), ["8"]);
+        // Bug this prevents: the milestones of another case sent with the one typed exactly,
+        // so an exact title listed another's issues too. Only without an exact one are they all.
+        let twice = of(serde_json::json!([
+            {"id": 7, "title": "v1"}, {"id": 8, "title": "V1"}, {"id": 9, "title": "v1"},
+        ]));
+        assert_eq!(titled(&twice, "v1", &slug).unwrap(), ["7", "9"]);
         let all = of(serde_json::json!([
             {"id": 7, "title": "v1"}, {"id": 9, "title": "v1"}, {"id": 10, "title": "9"},
         ]));
