@@ -1005,7 +1005,7 @@ pub(crate) async fn resolve_file(
         return Err(not_found());
     }
     // A display name with an `@` after a `//` in it is refused, bluntly, unless a workflow has
-    // that name: an address with an `@` may hide a password in more shapes than any
+    // that name (exactly, else ignoring case, as any name is matched): an address with an `@` may hide a password in more shapes than any
     // reading tells apart (a space in it, a port-like start, an ssh token for a user). Nothing
     // was sent with it: the names are compared here. It is not quoted.
     let blunt = gitea_core::types::holds_unreadable_url(given);
@@ -1026,7 +1026,7 @@ pub(crate) async fn resolve_file(
         };
     }
     // A name that looks like an address with a password is the workflow of that name, when one
-    // has it exactly; otherwise it is refused as the address it looks like, before it is quoted
+    // has it (ignoring case, as any name is matched); otherwise it is refused as the address it looks like, before it is quoted
     // or matched loosely.
     if gitea_core::types::carries_credentials(given) {
         // Ignoring case, as any name is matched; more than one is refused, as `pick` refuses.
@@ -1815,8 +1815,8 @@ mod tests {
         assert!(said.contains("file name") && !said.contains("s3cret"), "{said}");
     }
 
-    /// A display name with an `@` and a `//` in it is that workflow when one has it exactly,
-    /// and is compared before anything else: nothing is sent with it. One the repository does
+    /// A display name with an `@` and a `//` in it is that workflow when one has it (exactly, else
+    /// ignoring case, as any name is matched), and is compared before anything else: nothing is sent with it. One the repository does
     /// not have is refused, bluntly and unquoted: an address with an `@` may hide a password in
     /// more shapes than any reading tells apart. The file name always works.
     #[tokio::test]
