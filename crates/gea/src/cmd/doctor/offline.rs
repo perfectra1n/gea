@@ -613,43 +613,57 @@ pub fn completion_with(
     let mut problems: Vec<String> = Vec::new();
     let mut fixes: Vec<Fix> = Vec::new();
     for (shell, path, text) in files {
+        // Someone's own lines are in it: whatever else is said, no command that writes over it.
+        let edited = text.as_deref().is_some_and(crate::cmd::completion::edited);
         // A PowerShell script naming a gea that is gone, and what writing it again would name
-        // instead: said with a fix only when that is something else.
+        // instead: said, with a fix only when that is something else.
         let gone = text
             .as_deref()
             .filter(|_| shell == "powershell")
             .and_then(crate::cmd::completion::embedded_program)
             .filter(|named| !Path::new(named).is_file());
-        if let Some(named) = gone {
-            let instead = crate::cmd::completion::program_for(exe, on_path);
-            problems.push(format!("{} calls {named}, which is not there any more", path.display()));
-            if instead != named {
-                let command = regenerate_fix(program, shell, text.as_deref());
-                fixes.push(command.to_file_powershell(path));
+        let (problem, write_again) = match (text.as_deref(), gone) {
+            (_, Some(named)) => {
+                let instead = crate::cmd::completion::program_for(exe, on_path);
+                (
+                    format!("{} calls {named}, which is not there any more", path.display()),
+                    instead != named,
+                )
             }
-            continue;
-        }
-        let problem = match text.as_deref() {
-            None => format!("cannot read {}", path.display()),
-            Some(t) if crate::cmd::completion::is_current(t) => continue,
-            // Someone's own lines are in it: said, with no command that writes over them.
-            Some(t) if crate::cmd::completion::edited(t) => {
-                problems.push(format!(
-                    "{} was changed after gea wrote it; write it again with `{}` and add your \
-                     lines back to bring it up to date",
-                    path.display(),
-                    regenerate_fix(program, shell, Some(t))
-                ));
-                continue;
+            (None, None) => (format!("cannot read {}", path.display()), true),
+            (Some(t), None) if crate::cmd::completion::is_current(t) => continue,
+            (Some(_), None) if edited => {
+                (format!("{} was changed after gea wrote it", path.display()), false)
             }
-            Some(_) => format!("{} was written by another version of gea", path.display()),
+            (Some(_), None) => {
+                (format!("{} was written by another version of gea", path.display()), true)
+            }
         };
-        problems.push(problem);
         let command = regenerate_fix(program, shell, text.as_deref());
-        fixes.push(match shell.as_str() {
-            "powershell" => command.to_file_powershell(path),
-            _ => command.to_file(path),
-        });
+        // The one place a fix is offered, and never for an edited script: the command that
+        // writes it again is said, for the reader to run and add their lines back.
+        match (write_again, edited) {
+            (true, false) => {
+                problems.push(problem);
+                fixes.push(match shell.as_str() {
+                    "powershell" => command.to_file_powershell(path),
+                    _ => command.to_file(path),
+                });
+            }
+            (write_again, true) => {
+                // Only the edit to say (it would not be written again otherwise): said once.
+                let lead = if write_again {
+                    format!("{problem}; it was changed after gea wrote it, so")
+                } else {
+                    format!("{problem};")
+                };
+                problems.push(format!(
+                    "{lead} write it again with `{command}` and add your lines back to bring it \
+                     up to date"
+                ));
+            }
+            (false, false) => problems.push(problem),
+        }
     }
     if !problems.is_empty() {
         return Check::warning(CheckName::Completion, problems.join("; "), Fix::all(fixes));
@@ -1053,6 +1067,19 @@ mod tests {
         let words = [exe_s.as_str(), "completion", "powershell"];
         assert!(fix.starts_with(&super::super::check::powershell_line(&words)), "{fix}");
         assert!(fix.starts_with("& "), "{fix}");
+    }
+
+    /// Bug this prevents: a PowerShell script that names a gea that has gone, and that the user
+    /// has added lines to, offered a fix that wrote over it, losing those lines. Gone or not, an
+    /// edited script is never offered a command that writes over it.
+    #[test]
+    fn an_edited_script_naming_a_gea_that_is_gone_gets_no_overwrite() {
+        let text = powershell_naming("/old/1.0/gea").map(|t| format!("{t}my own line\n"));
+        let files = [("powershell".to_owned(), PathBuf::from("/c/gea.ps1"), text)];
+        let c = completion_with(&files, "gea", None, Some(Path::new("/usr/bin/gea")));
+        assert_eq!(c.status, super::super::check::Status::Warning, "{}", c.detail);
+        assert!(c.detail.contains("/old/1.0/gea"), "{}", c.detail);
+        assert!(c.fix.is_none(), "{:?}", c.fix);
     }
 
     /// Bug this prevents: a script this version wrote, with the user's own line added after it,
