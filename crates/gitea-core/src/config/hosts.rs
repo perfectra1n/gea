@@ -655,12 +655,24 @@ impl Hosts {
     /// A missing file means "no hosts configured yet", not an error — the remedy for that
     /// is `gea auth login`, which the [`ErrorKind::NoHostConfigured`] renderer prints.
     pub fn load_at(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Self::read(path, text)
+    }
+
+    /// The file at `path` holding `text` (`None`: there is none), as gea uses it: one bad setting
+    /// held back, credentials taken out of names and addresses, and the rest of what a load
+    /// does. The one reading of the file, for a load and for a save merging what is there now,
+    /// so the two compare alike.
+    fn read(path: &Path, text: Option<String>) -> Result<Self> {
         let mut warnings = Vec::new();
         let mut held = Vec::new();
-        let mut read_text = None;
-        let mut data = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                read_text = Some(text.clone());
+        let read_text = text.clone();
+        let mut data = match text {
+            Some(text) => {
                 if let Some(w) = permission_warning(path) {
                     warnings.push(w);
                 }
@@ -682,8 +694,7 @@ impl Hosts {
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HostsFile::default(),
-            Err(e) => return Err(e.into()),
+            None => HostsFile::default(),
         };
         // A saved name with credentials in it that, without them, names an instance another
         // entry is saved for is kept as written: renamed, the two would be one name, which
@@ -913,7 +924,10 @@ impl Hosts {
             _ if now == self.read_text => None,
             None => Some(toml::Table::new()),
             // One that does not read as TOML any more is no one's to merge with.
-            Some(text) => toml::from_str::<toml::Table>(text).ok(),
+            // Read as a load reads it, as `base` and `ours` were.
+            Some(text) => {
+                Self::read(&self.path, Some(text.clone())).and_then(|h| h.table_now()).ok()
+            }
         };
         let merged = theirs.is_some();
         let text = match theirs {
@@ -3221,6 +3235,35 @@ kind = "pat"
             said.iter().any(|l| l.contains("b.example") && l.contains("not saved")),
             "{said:?}"
         );
+    }
+
+    /// Bug this prevents: a host saved with credentials in its name or address (which a load
+    /// reads without them) taken for removed by a merged save, which read the file as it was on
+    /// disk: this run's change to it dropped, with a warning that it was. The file is read the
+    /// same way both times.
+    #[test]
+    fn a_merged_save_reads_the_file_as_a_load_does() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let text =
+            "[[hosts]]\nname = \"https://me:pw@a.example\"\nurl = \"https://me:pw@a.example\"\n";
+        std::fs::write(&path, text).unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        // Another gea saves another host meanwhile, the file otherwise as it was.
+        std::fs::write(
+            &path,
+            format!("{text}\n[[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\n"),
+        )
+        .unwrap();
+        let a = HostKey::parse("a.example").unwrap();
+        h.instance_set(&a, InstanceKey::SshHost, "forge", dir.path()).unwrap();
+        h.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("ssh_host = \"forge\"") && saved.contains("b.example"), "{saved}");
+        let said = SAID.lock().unwrap().clone();
+        assert!(said.is_empty(), "{said:?}");
     }
 
     /// Bug this prevents: one `ssh_host` alias set for two instances, so an SSH remote through
