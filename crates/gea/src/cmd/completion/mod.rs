@@ -813,13 +813,6 @@ mod tests {
         }
     }
 
-    /// **Security.** Bug this prevents: clap's PowerShell script running `Invoke-Expression`
-    /// over the line typed so far, so a TAB ran what was on it (`… > keep.txt --we<TAB>`
-    /// truncated keep.txt, a `$(…)` was evaluated), and a TAB inside an open quote threw before
-    /// `GEA_COMPLETE` was put back, leaving every later `gea` in that session printing the
-    /// script. gea's own script takes the words from the parsed command's elements as text,
-    /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
-    /// evaluates the line.
     /// Bug this prevents: a value opened with a curly quote (`--host ‘b`, `--host=“b`), which
     /// PowerShell takes for a quote, sent to gea with that quote as part of what was typed, so
     /// it completed nothing. The script strips them as it does ' and ".
@@ -851,6 +844,13 @@ mod tests {
         assert!(ps.contains("WebName -ne 'utf-8'"), "only when it is not UTF-8: {ps}");
     }
 
+    /// **Security.** Bug this prevents: clap's PowerShell script running `Invoke-Expression`
+    /// over the line typed so far, so a TAB ran what was on it (`… > keep.txt --we<TAB>`
+    /// truncated keep.txt, a `$(…)` was evaluated), and a TAB inside an open quote threw before
+    /// `GEA_COMPLETE` was put back, leaving every later `gea` in that session printing the
+    /// script. gea's own script takes the words from the parsed command's elements as text,
+    /// evaluates nothing, and restores the variable in a `finally`. No script of any shell
+    /// evaluates the line.
     #[test]
     fn no_completion_script_evaluates_the_line() {
         let ps = script(Shell::PowerShell, true);
