@@ -975,12 +975,14 @@ pub fn fast_forward(git: &dyn GitCtx, base: &str, remote: &str) -> FastForward {
     match git.merge_ff_only(&tip) {
         Ok(true) => match support::refuse_conflicts_left(git, base) {
             Ok(()) => FastForward::Done,
-            Err(e) => FastForward::Conflicts(match e.kind() {
+            // Conflicts only when that is what was found; git failing to say is a fast-forward
+            // that could not be checked.
+            Err(e) => match e.kind() {
                 gitea_core::ErrorKind::StateConflict { server_message, .. } => {
-                    server_message.clone()
+                    FastForward::Conflicts(server_message.clone())
                 }
-                _ => e.to_string(),
-            }),
+                _ => FastForward::Failed,
+            },
         },
         Ok(false) => FastForward::Failed,
         Err(e) => Blocked::of(&e).map_or(FastForward::Failed, FastForward::InTheWay),

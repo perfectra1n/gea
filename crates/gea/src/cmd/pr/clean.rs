@@ -856,6 +856,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // Bug this prevents: git failing to say whether anything is in conflict (an index it
+        // cannot read) reported as conflicts, its error text for their names. It is a
+        // fast-forward that could not be checked: failed.
+        let unreadable = advertised().with_failing_status();
+        assert_eq!(
+            cleanup::fast_forward(&unreadable, "main", "origin"),
+            cleanup::FastForward::Failed
+        );
     }
 
     #[tokio::test]

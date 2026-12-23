@@ -63,6 +63,8 @@ pub struct FakeGit {
     status: String,
     log: BTreeMap<String, Vec<CommitMessage>>,
     ff_only_succeeds: bool,
+    /// Whether `git status` fails (an index git cannot read).
+    status_fails: bool,
     /// Other refs than branches, by full name, and the ids they point at.
     refs: BTreeMap<String, String>,
     /// A config key (its ending) whose write git refuses, for a test of what a failed write does.
@@ -302,6 +304,13 @@ impl FakeGit {
         self
     }
 
+    /// Make `git status --porcelain -z` fail, as it does over an index git cannot read.
+    #[must_use]
+    pub fn with_failing_status(mut self) -> Self {
+        self.status_fails = true;
+        self
+    }
+
     /// A ref other than a branch (`refs/gea/pr/7`), at `id`, as `show-ref` reads it.
     #[must_use]
     pub fn with_ref(mut self, refname: &str, id: &str) -> Self {
@@ -443,6 +452,9 @@ impl GitCtx for FakeGit {
             ["status", "--porcelain", "--untracked-files=normal"]
             | ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"] => {
                 return Ok(GitOutput::success().with_stdout(self.status.clone()));
+            }
+            ["status", "--porcelain", "-z", "--untracked-files=no"] if self.status_fails => {
+                return Ok(GitOutput::failure(128, "fatal: unable to read the index"));
             }
             ["status", "--porcelain", "-z", "--untracked-files=no"] => {
                 let tracked: Vec<&str> =
