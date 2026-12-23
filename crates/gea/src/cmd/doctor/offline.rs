@@ -36,6 +36,11 @@ pub struct Local<'a> {
 }
 
 impl<'a> Local<'a> {
+    /// Whether a repository was resolved here, from the checkout or the flags.
+    pub fn resolved_repo(&self) -> bool {
+        self.selection.as_ref().and_then(|s| s.as_ref().ok()).is_some_and(|s| s.repo.is_some())
+    }
+
     /// Read the configuration and work out the selection, as `Runtime::new` would, without a
     /// credential.
     pub fn load(globals: &GlobalOpts, env: &'a dyn Env) -> Self {
@@ -544,7 +549,8 @@ pub fn ssh(git: &dyn GitCtx, local: &Local<'_>) -> Option<Check> {
     if let Some((name, endpoint, on, path)) = ambiguous
         .iter()
         .find(|(name, ..)| resolving(name))
-        .or_else(|| ambiguous.first().filter(|_| matched.is_empty()))
+        // Not where resolution settled the repository (a pin naming its host): nothing to fix.
+        .or_else(|| ambiguous.first().filter(|_| matched.is_empty() && !local.resolved_repo()))
     {
         let pin = render::command_with("repo set-default", &[&format!("HOST/{path}")], None, None);
         // raw on purpose: a git remote of this checkout and saved instances, none the server's.
@@ -981,6 +987,27 @@ mod tests {
         assert!(!c.detail.contains("no saved host"), "{}", c.detail);
         let fix = c.fix.expect("a fix").to_string();
         assert!(fix.contains("repo set-default"), "{fix}");
+    }
+
+    /// Bug this prevents: doctor warning that an SSH remote two saved instances share says
+    /// nothing of which, in a checkout whose `set-default` pin names the instance: resolution
+    /// is settled, and there is nothing to fix.
+    #[test]
+    fn a_tied_remote_settled_by_a_pin_is_not_warned_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = MapEnv::new();
+        let two = "active = \"forge.test:3000\"\n[[hosts]]\nname = \"forge.test:3000\"\n\
+                   url = \"https://forge.test:3000\"\n[[hosts]]\nname = \"forge.test:4000\"\n\
+                   url = \"https://forge.test:4000\"\n";
+        let git = FakeGit::repo()
+            .with_remote("origin", "git@forge.test:o/r.git")
+            .with_config("remote.origin.gea-resolved", "forge.test:4000/o/r");
+        let l = local(&env, hosts_file(dir.path(), two), git, &GlobalOpts::default());
+        let c = ssh(l.git.as_ref(), &l);
+        assert!(
+            c.as_ref().is_none_or(|c| c.status != super::super::check::Status::Warning),
+            "{c:?}"
+        );
     }
 
     #[test]
