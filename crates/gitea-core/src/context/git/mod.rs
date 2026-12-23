@@ -595,10 +595,10 @@ pub trait GitCtx {
             return Ok(PathBuf::from(answer));
         }
         // An older git: the `GIT_COMMON_DIR` it is given, then the git directory's `commondir`.
-        let dir = PathBuf::from(self.stdout_of(&["rev-parse", "--absolute-git-dir"])?);
         if let Some(named) = self.named_common_dir() {
             return Ok(named);
         }
+        let dir = PathBuf::from(self.stdout_of(&["rev-parse", "--absolute-git-dir"])?);
         Ok(match std::fs::read_to_string(dir.join("commondir")) {
             Ok(common) => lexical_join(&dir, common.trim_end_matches(['\n', '\r'])),
             Err(_) => dir,

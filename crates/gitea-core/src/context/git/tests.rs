@@ -612,12 +612,16 @@ fn the_common_git_dir_honours_the_environment() {
 
 /// A git older than 2.31, which cannot answer `rev-parse --path-format=absolute`: the rest is
 /// the real git `inner` runs.
-struct OldGit(super::GitCli);
+struct OldGit(super::GitCli, bool);
 
 impl GitCtx for OldGit {
     fn exec(&self, argv: &[std::ffi::OsString], io: GitIo) -> crate::Result<GitOutput> {
         if argv.iter().any(|a| a == "--path-format=absolute") {
             return Ok(GitOutput::success().with_stdout("--path-format=absolute\n.git\n"));
+        }
+        // With `.1`, a git directory that cannot be read: what is not asked cannot fail.
+        if self.1 && argv.iter().any(|a| a == "--absolute-git-dir") {
+            return Ok(GitOutput::failure(128, "fatal: not a git repository"));
         }
         self.0.exec(argv, io)
     }
@@ -678,13 +682,18 @@ fn an_older_git_honours_only_the_common_dir_it_is_given() {
         .with_inherited_env("GIT_DIR", &own)
         .with_inherited_env("GIT_COMMON_DIR", main.join(".git"))
         .with_inherited_env("GIT_WORK_TREE", &work);
-    assert_eq!(canonical(&OldGit(given).common_git_dir().unwrap()), canonical(&main.join(".git")));
+    // Bug this prevents: the git directory read first, and its failure the answer, though the
+    // one named answers without it.
+    assert_eq!(
+        canonical(&OldGit(given, true).common_git_dir().unwrap()),
+        canonical(&main.join(".git"))
+    );
     // Run in a directory, git is not given it: the directory's own repository.
     let elsewhere = super::GitCli::in_dir(&main).with_inherited_env("GIT_COMMON_DIR", &own);
     assert_eq!(super::GitCli::in_dir(&main).named_common_dir(), None);
     assert_eq!(elsewhere.named_common_dir(), None);
     assert_eq!(
-        canonical(&OldGit(elsewhere).common_git_dir().unwrap()),
+        canonical(&OldGit(elsewhere, false).common_git_dir().unwrap()),
         canonical(&main.join(".git"))
     );
 }
