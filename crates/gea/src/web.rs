@@ -657,7 +657,16 @@ fn names_an_owner(path: &str) -> bool {
         "apple-touch-icon.png",
         "serviceworker.js",
     ];
-    let first = path.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
+    // Gitea's own routes under `org/` (routers/web/web.go): making an organization, and a
+    // team's invitation; every other `org/NAME/…` is that organization's.
+    const ORG_S_OWN: &[&str] = &["create", "invite"];
+    let mut segments = path.trim_start_matches('/').split(['/', '?', '#']);
+    let first = segments.next().unwrap_or_default();
+    if first.eq_ignore_ascii_case("org")
+        && segments.next().is_some_and(|s| ORG_S_OWN.iter().any(|own| own.eq_ignore_ascii_case(s)))
+    {
+        return false;
+    }
     !GITEA_S_OWN.iter().any(|own| own.eq_ignore_ascii_case(first))
 }
 
@@ -773,6 +782,10 @@ mod tests {
             "openapi3.v1.json",
             "user/settings",
             "explore/repos",
+            // Bug this prevents: Gitea's fixed `org/` routes (making an organization, a team's
+            // invitation) taken for an organization named `create` or `invite`, and refused.
+            "org/create",
+            "org/invite/abc123",
         ] {
             assert!(!names_an_owner(path), "{path}");
         }
