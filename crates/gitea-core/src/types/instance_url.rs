@@ -140,15 +140,11 @@ pub fn written_as_address(raw: &str) -> bool {
 /// address may hide a password in more shapes than any reading tells apart (a space, a `/`, a
 /// `#` in it; a port-like start), so no reading decides, and no masking need be sure.
 pub fn holds_unreadable_url(raw: &str) -> bool {
-    let inner = unwrapped(raw);
-    let after = match raw.find("://") {
-        Some(i) => &raw[i + 3..],
-        None => match inner.strip_prefix("//") {
-            Some(rest) => rest,
-            None => return false,
-        },
-    };
-    after.contains('@')
+    // Both readings, each on its own: a leading `//` with an `@` after it, whatever `://` comes
+    // later; and an `@` after any `://` (after the first is after any).
+    let leading = unwrapped(raw).strip_prefix("//").is_some_and(|rest| rest.contains('@'));
+    let schemed = raw.find("://").is_some_and(|i| raw[i + 3..].contains('@'));
+    leading || schemed
 }
 
 /// How one `scheme://…` URL in some text reads, as a browser or a server reads it.
@@ -909,6 +905,10 @@ mod tests {
             "//ada:s3cret@forge.test/o/r",
             "(//a:b@h/o)",
             "https://git@github.com/acme/x",
+            // A leading `//` with an `@`, whatever `://` comes later.
+            "//ada:my p/ss@forge.test/o/r x://y",
+            // An `@` after a later `://`.
+            "a://b c https://ada:pw@h/o",
         ] {
             assert!(holds_unreadable_url(unsafe_), "{unsafe_}");
             assert!(written_as_address(unsafe_), "{unsafe_}");
