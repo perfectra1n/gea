@@ -140,9 +140,8 @@ pub fn written_as_address(raw: &str) -> bool {
 pub enum UrlReading {
     /// A URL with no userinfo.
     Plain,
-    /// A URL with a userinfo: `git_login` when it is `git`'s login alone (`git@host`), which
-    /// hides nothing; else a password, or a user name, which no shape tells from a token.
-    Userinfo { git_login: bool },
+    /// A URL with a userinfo: a password, or a user name, which no shape tells from a token.
+    Userinfo,
     /// Text that starts like a URL and that no URL parser reads, with an `@` after its `://` or
     /// in the next word before any `/`, `?` or `#` (a password holding a `/`, `?`, `#` or a
     /// space, `https://ada:pa/ss@host/…`, is one); or a URL with nothing after its authority
@@ -171,11 +170,7 @@ pub fn url_readings(raw: &str) -> Vec<UrlReading> {
                 next.chars().take_while(|c| !matches!(c, '/' | '?' | '#')).any(|c| c == '@');
             let after_scheme = &token[token.find("://").map_or(0, |at| at + 3)..];
             match url::Url::parse(token) {
-                Ok(u) if !u.username().is_empty() || u.password().is_some() => {
-                    UrlReading::Userinfo {
-                        git_login: u.username() == "git" && u.password().is_none(),
-                    }
-                }
+                Ok(u) if !u.username().is_empty() || u.password().is_some() => UrlReading::Userinfo,
                 // Read whole, but with nothing after its authority (`https://ada:2024`): what
                 // looked like a port may be a password the next word ends (`… Winter@host`).
                 Ok(_) if !after_scheme.contains(['/', '?', '#']) && next_has_at => {
@@ -800,14 +795,13 @@ mod tests {
     #[test]
     fn a_url_in_text_is_read_as_a_browser_reads_it() {
         use UrlReading::{Plain, Unreadable, Userinfo};
-        let git = Userinfo { git_login: true };
-        let other = Userinfo { git_login: false };
+        let other = Userinfo;
         for (text, want) in [
             // A userinfo, a password's or a user's alone.
             ("x=https://ada:s3cret@forge.test/o/r", vec![other]),
             ("Mirror to https://alice@forge.test/x", vec![other]),
             ("Mirror to https://ghp_t0ken@github.com/x", vec![other]),
-            ("Mirror to https://git@github.com/acme/x", vec![git]),
+            ("Mirror to https://git@github.com/acme/x", vec![other]),
             ("Mirror to https://git:pw@github.com/acme/x", vec![other]),
             ("<https://ada:s3cret@forge.test/o/r>", vec![other]),
             // A password holding a `/`, `?` or `#` makes a URL no parser reads: unreadable.
