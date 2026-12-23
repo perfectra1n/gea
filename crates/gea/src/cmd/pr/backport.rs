@@ -1819,52 +1819,74 @@ pub fn landed_commits(
 fn refuse_merges_of_their_own(git: &dyn GitCtx, range: &str) -> Result<()> {
     let merges = git.stdout_of(&["rev-list", "--merges", "--parents", range, "--"])?;
     // `merge-tree --write-tree`, which tells a merge's own changes, is git 2.38's.
-    let can_tell =
-        git.git_version().is_none_or(|v| v >= gitea_core::context::git::GitVersion(2, 38));
+    let old_git =
+        git.git_version().is_some_and(|v| v < gitea_core::context::git::GitVersion(2, 38));
     let mut own: Vec<(String, String)> = Vec::new();
+    let mut unchecked: Vec<(String, String)> = Vec::new();
     for line in merges.lines() {
         let ids: Vec<&str> = line.split_whitespace().collect();
         let Some((merge, parents)) = ids.split_first() else { continue };
-        if can_tell
-            && let [first, second] = parents
-            && clean_merge(git, merge, first, second)?
-        {
-            continue;
-        }
+        let verdict = match parents {
+            [first, second] if !old_git => clean_merge(git, merge, first, second)?,
+            // An octopus, or a git that cannot merge two trees here: not checked.
+            _ => None,
+        };
+        let list = match verdict {
+            Some(true) => continue,
+            Some(false) => &mut own,
+            None => &mut unchecked,
+        };
         let subject = git.stdout_of(&["log", "--max-count=1", "--format=%s", merge, "--"])?;
-        own.push(((*merge).to_owned(), subject));
+        list.push(((*merge).to_owned(), subject));
     }
-    if own.is_empty() {
-        return Ok(());
-    }
-    if !can_tell {
+    let by_hand = "backport it by hand (`git cherry-pick -x -m 1 <merge>` takes a merge's \
+                   changes along with its side's)";
+    if !own.is_empty() {
         return Err(usage(format!(
-            "the pull request's commits include {} merge commit(s): {}; whether one changed \
-             anything of its own (a resolved conflict) could not be checked, which takes git 2.38 \
-             or later (`merge-tree --write-tree`), and picking the commits around it would leave \
-             such a change out. Backport it by hand (`git cherry-pick -x -m 1 <merge>` takes a \
-             merge's changes along with its side's), or with a newer git",
+            "the pull request's commits include {} merge commit(s) with changes of their own (a \
+             resolved conflict, or an edit made in the merge): {}; picking the commits around \
+             them would leave those changes out of the backport. Instead, {by_hand}",
             own.len(),
             support::name_commits(&own)
         )));
     }
+    if unchecked.is_empty() {
+        return Ok(());
+    }
+    let why = if old_git {
+        "which takes git 2.38 or later (`merge-tree --write-tree`)".to_owned()
+    } else {
+        "an octopus merge, or one whose parents this clone lacks (in a shallow clone, fetch them \
+         with `git fetch --unshallow`)"
+            .to_owned()
+    };
     Err(usage(format!(
-        "the pull request's commits include {} merge commit(s) with changes of their own (a \
-         resolved conflict, or an edit made in the merge): {}; picking the commits around them \
-         would leave those changes out of the backport. Backport it by hand instead: \
-         `git cherry-pick -x -m 1 <merge>` takes a merge's changes along with its side's",
-        own.len(),
-        support::name_commits(&own)
+        "the pull request's commits include {} merge commit(s) that could not be checked for \
+         changes of their own: {}; {why}. Picking the commits around them could leave such a \
+         change out, so {by_hand}, or make them checkable and run this again",
+        unchecked.len(),
+        support::name_commits(&unchecked)
     )))
 }
 
 /// Whether `merge`'s tree is exactly what git merges `first` and `second` to: a merge with no
-/// change of its own. `false` when git cannot say (a conflicted merge, an older git).
-fn clean_merge(git: &dyn GitCtx, merge: &str, first: &str, second: &str) -> Result<bool> {
+/// change of its own (`Some(true)`); one git merges with conflicts, or to another tree, has
+/// changes of its own (`Some(false)`); `None` when git could not merge them at all (a parent this
+/// clone lacks, an older git).
+fn clean_merge(git: &dyn GitCtx, merge: &str, first: &str, second: &str) -> Result<Option<bool>> {
     let merged = git.try_run(&["merge-tree", "--write-tree", first, second])?;
-    let Some(merged) = merged.stdout.lines().next().filter(|_| merged.ok) else { return Ok(false) };
-    let tree = git.try_run(&["rev-parse", "--verify", "--quiet", &format!("{merge}^{{tree}}")])?;
-    Ok(tree.ok && !merged.trim().is_empty() && tree.stdout.trim() == merged.trim())
+    // Exit 0 is a clean merge, 1 a conflicted one, anything else no merge at all.
+    if !matches!(merged.code, Some(0 | 1)) {
+        return Ok(None);
+    }
+    if !merged.ok {
+        return Ok(Some(false));
+    }
+    let Some(tree) = merged.stdout.lines().next().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let ours = git.try_run(&["rev-parse", "--verify", "--quiet", &format!("{merge}^{{tree}}")])?;
+    Ok(ours.ok.then(|| ours.stdout.trim() == tree))
 }
 
 /// Commits oldest first, each with its author, author date and subject, which a rebase keeps and
@@ -2188,6 +2210,35 @@ mod tests {
         assert!(said.contains("git 2.38"), "{said}");
         assert!(said.contains("could not be checked"), "{said}");
         assert!(!git.command_lines().iter().any(|l| l.starts_with("merge-tree")), "not asked");
+    }
+
+    /// Bug this prevents: a merge gea could not check (an octopus, or `merge-tree` failing as in
+    /// a shallow clone missing a parent) refused as one "with changes of its own", which nobody
+    /// had found. It is said to be unchecked, with how to make it checkable; a merge git found
+    /// in conflict (`merge-tree` exit 1) is one with changes of its own, as before.
+    #[test]
+    fn a_merge_that_could_not_be_checked_is_said_so() {
+        let octopus = FakeGit::repo()
+            .with_response(out("M P1 P2 P3")) // rev-list --merges --parents
+            .with_response(out("octopus")); // its subject
+        let said = refuse_merges_of_their_own(&octopus, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("could not be checked") && said.contains("octopus"), "{said}");
+        assert!(!said.contains("with changes of their own"), "{said}");
+
+        let shallow = FakeGit::repo()
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(128, "fatal: unknown commit P2")) // merge-tree
+            .with_response(out("merge main"));
+        let said = refuse_merges_of_their_own(&shallow, "a..b").expect_err("unchecked").to_string();
+        assert!(said.contains("could not be checked"), "{said}");
+        assert!(said.contains("git fetch --unshallow"), "{said}");
+
+        let conflicted = FakeGit::repo()
+            .with_response(out("M P1 P2"))
+            .with_response(GitOutput::failure(1, "").with_stdout("tree1\n")) // merge-tree: conflicts
+            .with_response(out("merge main"));
+        let said = refuse_merges_of_their_own(&conflicted, "a..b").expect_err("own").to_string();
+        assert!(said.contains("with changes of their own"), "{said}");
     }
 
     /// A merge commit is never picked whole (that needs `-m`, and picks the base's side too):
