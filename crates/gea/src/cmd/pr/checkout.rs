@@ -195,17 +195,29 @@ fn detached_records_here(git: &dyn GitCtx) -> Vec<String> {
         .collect()
 }
 
-/// Every worktree of this clone, the main one included, and the commit its HEAD is on (`git
-/// worktree list --porcelain`; an unborn HEAD has none). `None` when git cannot say.
+/// Every worktree of this clone with a detached HEAD, the main one included, and the commit it
+/// is on (`git worktree list --porcelain`). One on a branch holds its commits by the branch
+/// itself, and so holds no record: it would hold every merged pull request's. `None` when git
+/// cannot say.
 fn worktree_heads(git: &dyn GitCtx) -> Option<Vec<(PathBuf, String)>> {
     let listed = git.stdout_of(&["worktree", "list", "--porcelain"]).ok()?;
-    let mut path = None;
     let mut heads = Vec::new();
-    for line in listed.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            path = Some(PathBuf::from(p));
-        } else if let (Some(head), Some(p)) = (line.strip_prefix("HEAD "), path.take()) {
-            heads.push((p, head.to_owned()));
+    // Each worktree a block: `worktree <path>`, `HEAD <id>`, then `branch …` or `detached`.
+    for block in listed.split("\n\n") {
+        let mut path = None;
+        let mut head = None;
+        let mut detached = false;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p));
+            } else if let Some(h) = line.strip_prefix("HEAD ") {
+                head = Some(h.to_owned());
+            } else if line == "detached" {
+                detached = true;
+            }
+        }
+        if let (Some(path), Some(head), true) = (path, head, detached) {
+            heads.push((path, head));
         }
     }
     Some(heads)
@@ -234,8 +246,8 @@ pub(crate) fn forget_detached(git: &dyn GitCtx, index: i64) {
     forget_unless_stood_on(git, &format!("{DETACHED}/{index}"));
 }
 
-/// Delete `refname`, a [`DETACHED`] record, unless any worktree's HEAD holds its commit, on it
-/// or past it ([`worktree_heads`]), and only from where it was read. Best-effort.
+/// Delete `refname`, a [`DETACHED`] record, unless any worktree's detached HEAD holds its commit,
+/// on it or past it ([`worktree_heads`]), and only from where it was read. Best-effort.
 fn forget_unless_stood_on(git: &dyn GitCtx, refname: &str) {
     let Ok(Some(at)) = git.ref_id(refname) else { return };
     let Some(heads) = worktree_heads(git) else { return };
@@ -1001,6 +1013,41 @@ mod tests {
         sh(&root, &["checkout", "-q", "main"]);
         forget_detached(&git, 7);
         assert_eq!(records(), "", "no worktree holds it");
+    }
+
+    /// Bug this prevents: a worktree on a branch (main, once the pull request was merged with a
+    /// merge commit) taken to hold every merged pull request's record, so none was ever
+    /// forgotten. A branch holds its commits itself: only a detached HEAD counts.
+    #[test]
+    fn a_record_a_branch_holds_is_forgotten() {
+        use gitea_core::context::git::GitCli;
+        let repo = tempfile::tempdir().expect("a scratch directory");
+        let root = repo.path();
+        let sh = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            gitea_core::context::git::find_repository_from_dir(git.current_dir(root));
+            let out = git
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&["checkout", "-q", "--detach"]);
+        sh(&["commit", "-q", "--allow-empty", "-m", "the pull request's"]);
+        let head = sh(&["rev-parse", "HEAD"]);
+        let git = GitCli::in_dir(root);
+        record_detached(&git, 5, &head).unwrap();
+        sh(&["checkout", "-q", "main"]);
+        sh(&["merge", "-q", "--no-ff", "-m", "merge #5", &head]);
+        forget_detached(&git, 5);
+        let records = sh(&["for-each-ref", "--format=%(refname)", "refs/gea/"]);
+        assert_eq!(records, "", "main holds #5's commit by itself");
     }
 
     /// Bug this prevents, with real git: `pr checkout -f` over a local branch with commits held
