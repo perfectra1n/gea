@@ -1175,6 +1175,12 @@ impl<'a> Credentials<'a> {
         };
 
         if target == CredentialStore::Keyring {
+            // What the keyring held before, for a login whose save fails to put back: a
+            // re-login's old token still works, and is the one `hosts.toml` still points at.
+            let before = match storing {
+                Storing::Login => self.keyring.get(host, login, slot, hosts).ok().flatten(),
+                Storing::Renewal => None,
+            };
             let wrote = self.set_in(CredentialStore::Keyring, host, login, slot, token, hosts);
             match wrote {
                 Ok(source) => {
@@ -1183,14 +1189,20 @@ impl<'a> Credentials<'a> {
                     // whose refresh token is already spent. Recorded even in a dry run.
                     self.file.delete(host, login, slot, hosts)?;
                     hosts.set_cached_store(host, CredentialStore::Keyring);
-                    // A login unsaved is in no `hosts.toml`, and nothing would find the keyring's
-                    // secret again: taken back out, so it is saved nowhere, as said. A renewal's
-                    // login is saved already, and the server has let the old secret go: the
-                    // renewed one stays, and the failed save is said.
+                    // A login unsaved leaves the keyring as it was: the old token put back for a
+                    // re-login (it still works, and `hosts.toml` still points at it), the new one
+                    // taken out for a new login (nothing would find it), so the new one is saved
+                    // nowhere, as said. A renewal's login is saved already, and the server has let
+                    // the old secret go: the renewed one stays, and the failed save is said.
                     if let Err(e) = hosts.save_if_dirty() {
                         if storing == Storing::Login {
-                            let _ =
-                                self.delete_in(CredentialStore::Keyring, host, login, slot, hosts);
+                            let keyring = CredentialStore::Keyring;
+                            if let Some(old) = &before {
+                                let _ =
+                                    self.set_in(keyring, host, login, slot, old.secret(), hosts);
+                            } else {
+                                let _ = self.delete_in(keyring, host, login, slot, hosts);
+                            }
                         }
                         return Err(e);
                     }
@@ -1469,6 +1481,45 @@ mod tests {
         assert!(stored.is_err(), "the save fails");
         let left = creds.keyring.get(&key, "ada", Slot::Api, &hosts).unwrap();
         assert!(left.is_none(), "the secret stayed in the keyring");
+    }
+
+    /// Bug this prevents: a re-login whose `hosts.toml` save failed deleting the keyring entry
+    /// outright, which held the old token that was still working: a full disk logged the user
+    /// out. The entry is put back as it was before the login wrote it.
+    #[cfg(unix)]
+    #[test]
+    fn a_relogin_whose_save_fails_keeps_the_old_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gea");
+        std::fs::create_dir(&config).unwrap();
+        let path = config.join("hosts.toml");
+        crate::config::write_atomic(
+            &path,
+            "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+             active_login = \"ada\"\ncredential_store = \"keyring\"\n\n\
+             [[hosts.logins]]\nuser = \"ada\"\n",
+            Some(0o600),
+        )
+        .unwrap();
+        let mut hosts = Hosts::load_at(&path).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let env = MapEnv::new();
+        let keyring = FakeKeyring::new().holding("h.example", "ada", Slot::Api, "old");
+        let mut creds = Credentials::new(&env).with_keyring(Box::new(keyring));
+        let stored = creds.store(
+            &mut hosts,
+            &key,
+            "ada",
+            &"new".into(),
+            Grant { scopes: vec!["read:user".into()], kind: None },
+            Storing::Login,
+        );
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stored.is_err(), "the save fails");
+        let left = creds.keyring.get(&key, "ada", Slot::Api, &hosts).unwrap();
+        assert_eq!(left.map(|t| t.expose().to_owned()).as_deref(), Some("old"));
     }
 
     /// Bug this prevents: an OAuth refresh whose `hosts.toml` save failed taking the renewed
