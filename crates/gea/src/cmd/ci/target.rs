@@ -307,24 +307,50 @@ async fn resolve_branch(
     };
     // A pull request with the branch whose head repository the server does not report (a
     // deleted fork's, or one a proxy names by id alone) cannot be matched by owner; the refusal
-    // says so.
-    let ownerless = std::cell::Cell::new(false);
+    // names them.
+    let ownerless = std::cell::RefCell::new(Vec::new());
     let scan = match fork {
         Some((owner, name)) => {
             let own = owner.eq_ignore_ascii_case(&slug.owner);
+            // Every pull request from OWNER's BRANCH, the base repository's own apart: OWNER the
+            // base's owner, its own head is the one meant, and two from OWNER's other
+            // repositories cannot be told apart.
+            let (base, others) =
+                (std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
             let from_owner = |pr: &PullRequest| {
-                // The repository's own pull request, by what it says of its head and base.
-                let base = own && (resolve::head_is_base(slug, pr) || resolve::head_id_is_base(pr));
-                let found = fork_head(pr, owner, name) || base;
-                // Not the base repository's own head, whose owner is known.
-                let unreported = pr.head.as_ref().is_some_and(|h| h.repo.is_none())
-                    && !resolve::head_id_is_base(pr);
-                if !found && unreported && !resolve::is_agit(pr) {
-                    ownerless.set(true);
+                let is_base = resolve::head_is_base(slug, pr) || resolve::head_id_is_base(pr);
+                if own && is_base {
+                    base.borrow_mut().push(pr.clone());
+                } else if fork_head(pr, owner, name) {
+                    others.borrow_mut().push(pr.clone());
+                } else if pr.head.as_ref().is_some_and(|h| h.repo.is_none())
+                    && !is_base
+                    && !resolve::is_agit(pr)
+                {
+                    // Not the base repository's own head, whose owner is known.
+                    ownerless.borrow_mut().push(pr.number.get());
                 }
-                found
+                false
             };
-            support::resolve::scan_for_branch_where(api, slug, name, how, from_owner).await?
+            let scan =
+                support::resolve::scan_for_branch_where(api, slug, name, how, from_owner).await?;
+            let newest = |all: Vec<PullRequest>| all.into_iter().max_by_key(|pr| pr.number.get());
+            let others = others.into_inner();
+            let pr = match newest(base.into_inner()) {
+                Some(pr) => Some(pr),
+                None if own && others.len() > 1 => {
+                    let numbers: Vec<String> =
+                        others.iter().map(|pr| format!("#{}", pr.number)).collect();
+                    return Err(support::usage(format!(
+                        "{} names several of {owner}'s repositories' pull requests from {name} \
+                         ({}); pass the one you mean by its number",
+                        gitea_core::types::shown_quoted(branch, gitea_core::types::echoed),
+                        numbers.join(", ")
+                    )));
+                }
+                None => newest(others),
+            };
+            support::resolve::BranchScan { pr, capped: scan.capped }
         }
         None => support::resolve::scan_for_branch(api, slug, branch, how).await?,
     };
@@ -342,7 +368,7 @@ async fn resolve_branch(
         // name up and finds none); a 400 or 422, or a 500 saying the name is invalid, says as
         // much. Any other failure (a 403, a 503, a 500 from a broken database) is itself.
         Err(e) if fork.is_some() && no_such_branch(&e) => {
-            return Err(no_fork_pull_request(slug, branch, scan.capped, ownerless.get()));
+            return Err(no_fork_pull_request(slug, branch, scan.capped, &ownerless.borrow()));
         }
         tip => tip?,
     };
@@ -394,12 +420,13 @@ fn fork_head(pr: &PullRequest, owner: &str, name: &str) -> bool {
 
 /// The refusal of `OWNER:BRANCH` with no open pull request from that fork's branch: a fork's
 /// branch is reached only through its pull request into `slug`. The hint claims only what was
-/// checked, and that a pull request from a deleted fork (`ownerless`) could not be matched.
+/// checked, and names the pull requests whose head repository was not reported (`ownerless`),
+/// which could not be matched by owner.
 fn no_fork_pull_request(
     slug: &RepoSlug,
     branch: &str,
     capped: bool,
-    ownerless: bool,
+    ownerless: &[i64],
 ) -> gitea_core::Error {
     let shown = gitea_core::types::shown(branch, gitea_core::types::echoed);
     let scanned = if capped {
@@ -418,11 +445,13 @@ fn no_fork_pull_request(
     .with_hint(format!(
         "{scanned} the fork's branch {shown} as its head, and OWNER:BRANCH names a fork's branch \
          only through its open pull request; pass the pull request's number, or the commit SHA{}",
-        if ownerless {
-            ". A pull request whose head repository the server does not report (a deleted \
-             fork's) can't be matched by owner; pass its number"
-        } else {
-            ""
+        match ownerless {
+            [] => String::new(),
+            numbers => format!(
+                ". A pull request whose head repository the server does not report (a deleted \
+                 fork's) can't be matched by owner: pass {}",
+                numbers.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(" or ")
+            ),
         }
     ))
 }
@@ -916,6 +945,43 @@ mod tests {
         assert_eq!((r.sha.as_str(), r.label.as_str()), (SHA, "branch main"));
     }
 
+    /// Bug this prevents: `gea ci o:feature` in `o/r` taking the newest pull request from any of
+    /// o's repositories, a fork o made of its own repository included, over the one from `o/r`
+    /// itself. The base repository's own head wins; with none, two of o's other repositories
+    /// with the branch are refused as ambiguous, naming their pull requests.
+    #[tokio::test]
+    async fn the_owners_own_repository_is_preferred_and_two_others_are_ambiguous() {
+        let pr = |number: i64, id: i64, full: &str| {
+            format!(
+                r#"{{"number":{number},"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"feature","label":"feature","sha":"{OTHER}","repo_id":{id},"repo":{{"id":{id},"full_name":"{full}"}}}}}}"#
+            )
+        };
+        let preferred = format!("[{},{}]", pr(5, 3, "o/r-fork"), pr(4, 1, "o/r"));
+        let fake = on_fn(
+            with_settings(testing::transport()),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| paged(c, &preferred),
+        );
+        let r = resolve_branch(&testing::api(Arc::new(fake)), &slug(), "o:feature", None)
+            .await
+            .unwrap();
+        assert_eq!(r.label, "PR #4 (feature)");
+        let two = format!("[{},{}]", pr(5, 3, "o/a"), pr(6, 4, "o/b"));
+        let fake = on_fn(
+            with_settings(testing::transport()),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| paged(c, &two),
+        );
+        let e = resolve_branch(&testing::api(Arc::new(fake)), &slug(), "o:feature", None)
+            .await
+            .unwrap_err();
+        let said = gitea_core::error::render::error_line(&e);
+        assert_eq!(e.exit_code(), 2, "{said}");
+        assert!(said.contains("#5") && said.contains("#6"), "{said}");
+    }
+
     /// Bug this prevents: the refusal of `alice:feature` claiming a pull request could not be
     /// matched by owner when the only one with the branch is the base repository's own, named
     /// by id alone: its owner is known (the base's), and it is not alice's.
@@ -1032,7 +1098,7 @@ mod tests {
         let api = testing::api(Arc::new(fake));
         let e = resolve_branch(&api, &slug(), "alice:feature", None).await.unwrap_err();
         let said = gitea_core::error::render::error_line(&e);
-        assert!(said.contains("deleted fork") && said.contains("number"), "{said}");
+        assert!(said.contains("deleted fork") && said.contains("pass #9"), "{said}");
     }
 
     /// Bug this prevents: every failure of the branch lookup for `OWNER:BRANCH` (a 403, a 503,
