@@ -244,8 +244,8 @@ impl Fix {
 
     /// This PowerShell pipeline's output saved to `path` as UTF-8, which is what the script must
     /// be: `… | Set-Content -LiteralPath 'path' -Encoding utf8`. Of a fix of several, the last
-    /// command's output. PowerShell 5.1's `>` writes UTF-16,
-    /// and `-LiteralPath` takes a path with `[` or `*` in it as that file, not a pattern.
+    /// command's output. PowerShell 5.1's `>` writes UTF-16, and `-LiteralPath` takes a path with
+    /// `[` or `*` in it as that file, not a pattern.
     #[must_use]
     pub fn to_file_powershell(self, path: &std::path::Path) -> Self {
         let path =

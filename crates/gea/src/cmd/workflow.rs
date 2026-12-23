@@ -1005,9 +1005,10 @@ pub(crate) async fn resolve_file(
         return Err(not_found());
     }
     // A display name with an `@` after a `//` in it is refused, bluntly, unless a workflow has
-    // that name (exactly, else ignoring case, as any name is matched): an address with an `@` may hide a password in more shapes than any
-    // reading tells apart (a space in it, a port-like start, an ssh token for a user). Nothing
-    // was sent with it: the names are compared here. It is not quoted.
+    // that name (exactly, else ignoring case, as any name is matched): an address with an `@`
+    // may hide a password in more shapes than any reading tells apart (a space in it, a
+    // port-like start, an ssh token for a user). Nothing was sent with it: the names are
+    // compared here. It is not quoted.
     let blunt = gitea_core::types::holds_unreadable_url(given);
     let parsed = read_all(api, slug, &files, git_ref).await?;
     let named: Vec<(String, &ContentsResponse)> =
@@ -1863,10 +1864,11 @@ mod tests {
         assert!(said.contains("file name") && !said.contains("s3cret"), "{said}");
     }
 
-    /// A display name with an `@` and a `//` in it is that workflow when one has it (exactly, else
-    /// ignoring case, as any name is matched), and is compared before anything else: nothing is sent with it. One the repository does
-    /// not have is refused, bluntly and unquoted: an address with an `@` may hide a password in
-    /// more shapes than any reading tells apart. The file name always works.
+    /// A display name with an `@` and a `//` in it is that workflow when one has it (exactly,
+    /// else ignoring case, as any name is matched), and is compared before anything else:
+    /// nothing is sent with it. One the repository does not have is refused, bluntly and
+    /// unquoted: an address with an `@` may hide a password in more shapes than any reading
+    /// tells apart. The file name always works.
     #[tokio::test]
     async fn a_name_with_an_at_and_a_double_slash_is_compared_first_then_refused() {
         let get = || "GET".parse().unwrap();
