@@ -829,10 +829,9 @@ fn finish(
     // is not, because the auth layer reports that far better than we can here.
     let login = match login {
         Some(LoginPref::Named(u)) => Some(hosts.resolve_login(&host, Some(u))?),
-        Some(LoginPref::FromEnv(u)) => hosts
-            .resolve_login(&host, Some(u))
-            .ok()
-            .or_else(|| hosts.resolve_login(&host, None).ok()),
+        Some(LoginPref::FromEnv(u)) => {
+            hosts.saved_login(&host, u).or_else(|| hosts.resolve_login(&host, None).ok())
+        }
         None => hosts.resolve_login(&host, None).ok(),
     };
     Ok(RepoContext { host, login, slug, source })
@@ -965,6 +964,10 @@ mod tests {
         hosts.add_login(&key, "bob", None, vec![], None).unwrap();
         let git = FakeGit::repo().with_remote("origin", "https://git.example.org/o/r.git");
         let env = MapEnv::new().with("GEA_USER", "").with("GITEA_CLI_USER", "bob");
+        let ctx = resolve(&git, &hosts, &env, ResolveOptions::default()).unwrap();
+        assert_eq!(ctx.login.as_deref(), Some("bob"));
+        // In any case, as Gitea's logins are, and as the runtime finds it.
+        let env = MapEnv::new().with("GEA_USER", "BOB");
         let ctx = resolve(&git, &hosts, &env, ResolveOptions::default()).unwrap();
         assert_eq!(ctx.login.as_deref(), Some("bob"));
     }

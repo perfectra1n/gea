@@ -1747,6 +1747,14 @@ impl Hosts {
         Ok(())
     }
 
+    /// The login saved for `key` that `name` names, in any case (Gitea's logins are alike in any
+    /// case), under the spelling it is saved as. `None` when no login has that name. The one
+    /// reading of the environment's user, for resolving a repository and choosing a credential.
+    pub fn saved_login(&self, key: &HostKey, name: &str) -> Option<String> {
+        let entry = self.get(key)?;
+        entry.logins.iter().find(|l| l.user.eq_ignore_ascii_case(name)).map(|l| l.user.clone())
+    }
+
     /// Which login to use: `--login`/`GITEA_USER` → the host's `active_login` → the only
     /// login if there is exactly one → [`ErrorKind::NotAuthenticated`].
     pub fn resolve_login(&self, key: &HostKey, requested: Option<&str>) -> Result<String> {

@@ -233,10 +233,8 @@ impl GlobalOpts {
         let Some((user, var)) = env_user(env).filter(|_| !logins.is_empty()) else {
             return LoginChoice::default();
         };
-        match logins.iter().find(|l| l.user.eq_ignore_ascii_case(&user)) {
-            Some(saved) => {
-                LoginChoice { login: Some(saved.user.clone()), by: Some(var), note: None }
-            }
+        match hosts.saved_login(key, &user) {
+            Some(saved) => LoginChoice { login: Some(saved), by: Some(var), note: None },
             None => LoginChoice {
                 login: None,
                 by: None,
