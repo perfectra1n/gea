@@ -312,9 +312,9 @@ async fn delete_head_branch(
         return Ok(());
     }
     let branch = &head.r#ref;
-    let (kept, elsewhere) = kept(api, slug, pr, branch, (since, walked)).await;
-    if let Some(elsewhere) = &elsewhere {
-        elsewhere.tell(rt.is_debug(), |line| support::note(rt.term(), line));
+    let (kept, notes) = kept(api, slug, pr, branch, (since, walked)).await;
+    if let Some(notes) = &notes {
+        notes.tell(rt.is_debug(), |line| support::note(rt.term(), line));
     }
     let said = match kept {
         Some(why) => why,
@@ -329,52 +329,65 @@ async fn delete_head_branch(
 }
 
 /// Why `branch`, the head of `pr`, is not to be deleted, said as a note (`None` to delete it),
-/// and what [`pulls_from`] found elsewhere, for its notes. It is kept when its tip, or this
-/// repository's open pull requests, cannot be read, when it has moved past a pull request
-/// closed earlier, when another open pull request here uses it, when an open pull request in
-/// another repository comes from it, and when a parent, or a parent's open pull requests,
-/// cannot be read. A sibling that cannot be read, or forks too many to read, are notes only:
-/// `-d` is a convenience, a lost branch is not, but a popular upstream must still have one.
+/// and what [`pulls_from`] did not look into, to say once. It is kept when its tip cannot be
+/// read, when it has moved past a pull request closed earlier, and when
+/// [`super::cleanup::used_by`] finds another open pull request using it (here, or in another
+/// repository it comes from) or cannot tell: this repository's open pull requests, a parent, or
+/// a parent's open pull requests unread. A sibling that cannot be read, or forks too many to
+/// read, are notes only: `-d` is a convenience, a lost branch is not, but a popular upstream
+/// must still have one.
 async fn kept(
     api: &Api,
     slug: &RepoSlug,
     pr: &PullRequest,
     branch: &str,
     (since, walked): (Since, &mut Walked),
-) -> (Option<String>, Option<Elsewhere>) {
+) -> (Option<String>, Option<Notes>) {
     if let Some(why) = kept_here(api, slug, pr, branch, since).await {
         return (Some(why), None);
     }
-    // Walked already for another pull request from this branch: its answer, said once.
+    // Walked already for another pull request from this branch: its network, refreshed.
     let key = format!("{}\0{branch}", slug.to_string().to_lowercase());
-    if let Some(why) = walked.0.get(&key) {
-        return (why.clone(), None);
-    }
-    // A pull request from this branch into another repository: Gitea closes every open one
-    // whose head is this repository's branch, wherever its base is
-    // (`AdjustPullsCausedByBranchDeleted`).
-    let elsewhere = pulls_from(api, slug, branch).await;
-    let why = if !elsewhere.from.is_empty() {
-        let from: Vec<String> =
-            elsewhere.from.iter().map(|(repo, n)| format!("{repo}#{n}")).collect();
-        Some(format!("kept branch {branch}: open pull request {} comes from it", from.join(", ")))
-    } else {
-        elsewhere
-            .unread_parent
-            .as_ref()
-            .map(|(what, e)| format!("kept branch {branch}: {what} ({e})"))
+    let network = walked.0.entry(key).or_default();
+    let used = super::cleanup::used_by(api, slug, branch, Some(pr), network).await;
+    let notes = network.untold();
+    let why = match used {
+        Ok(used) => in_use(branch, &used),
+        Err(unchecked) => Some(unchecked.kept(branch)),
     };
-    walked.0.insert(key, why.clone());
-    (why, Some(elsewhere))
+    (why, notes)
 }
 
-/// What `pr close -d` found of the other repositories for each repository and branch it has
-/// looked at in this run (why it keeps the branch, or `None`), so the walk is made once.
-#[derive(Debug, Default)]
-struct Walked(std::collections::BTreeMap<String, Option<String>>);
+/// The note for `branch` kept for the open pull requests `used` uses it, or `None` when none
+/// does. The pull request being closed, found open again, is not another user.
+fn in_use(branch: &str, used: &[super::cleanup::UsedBy]) -> Option<String> {
+    use super::cleanup::Use;
+    let here: Vec<String> = used
+        .iter()
+        .filter(|u| u.repo.is_none() && u.how != Use::Reopened)
+        .map(|u| format!("#{}", u.number))
+        .collect();
+    let there: Vec<String> = used
+        .iter()
+        .filter_map(|u| u.repo.as_ref().map(|repo| format!("{repo}#{}", u.number)))
+        .collect();
+    let mut said = Vec::new();
+    if !here.is_empty() {
+        said.push(format!("open pull request {} still uses it", here.join(", ")));
+    }
+    if !there.is_empty() {
+        said.push(format!("open pull request {} comes from it", there.join(", ")));
+    }
+    (!said.is_empty()).then(|| format!("kept branch {branch}: {}", said.join(", and ")))
+}
 
-/// Why `branch` is kept for what is in `slug` itself: its tip unreadable or moved past the pull
-/// request, or another open pull request here using it.
+/// What `pr close -d` found of the fork network of each repository and branch it has looked
+/// at in this run, so the walk is made once.
+#[derive(Debug, Default)]
+struct Walked(std::collections::BTreeMap<String, super::cleanup::Network>);
+
+/// Why `branch` is kept for its own state: its tip unreadable, or moved past the pull request
+/// closed earlier.
 async fn kept_here(
     api: &Api,
     slug: &RepoSlug,
@@ -382,8 +395,6 @@ async fn kept_here(
     branch: &str,
     since: Since,
 ) -> Option<String> {
-    use futures::TryStreamExt;
-
     let (o, r) = (&slug.owner, &slug.name);
     let tip = match api.repo().get_branch(o, r, branch).await {
         Ok(found) => match found.commit {
@@ -411,55 +422,6 @@ async fn kept_here(
             ));
         }
     }
-    let query = gitea_client::query::RepoListPullRequestsQuery::default()
-        .with_state(crate::args::StateFilter::Open.as_query());
-    let open: Vec<PullRequest> =
-        match api.repo().list_pull_requests(o, r, &query).try_collect().await {
-            Ok(open) => open,
-            Err(e) => {
-                return Some(format!(
-                    "kept branch {branch}: its open pull requests could not be read ({e})"
-                ));
-            }
-        };
-    // A side in this repository: by what the pull requests say (`pr` is in it: its base), the
-    // name typed only when they do not; a renamed or redirected repository is still itself.
-    // This repository as read (its id), for a side whose base says nothing of it.
-    let this = match api.repo().get(o, r).await {
-        Ok(repo) => repo,
-        Err(e) => return Some(format!("kept branch {branch}: {slug} could not be read ({e})")),
-    };
-    let by_id = |b: &gitea_model::PrBranchInfo| {
-        let side = Some(b.repo_id)
-            .filter(|id| *id > 0)
-            .or_else(|| b.repo.as_ref().map(|r| r.id.get()).filter(|id| *id > 0));
-        let here = Some(this.id.get()).filter(|id| *id > 0);
-        side.zip(here).map(|(a, b)| a == b)
-    };
-    let here = |b: &gitea_model::PrBranchInfo| {
-        pr.base
-            .as_ref()
-            .and_then(|base| super::common::same_repo(b, base))
-            .or_else(|| by_id(b))
-            .unwrap_or_else(|| {
-                b.repo.as_ref().is_none_or(|repo| slug.is_full_name(&repo.full_name))
-            })
-    };
-    let uses = |side: Option<&gitea_model::PrBranchInfo>| {
-        side.is_some_and(|b| b.r#ref == branch && here(b))
-    };
-    let users: Vec<String> = open
-        .iter()
-        .filter(|other| other.number != pr.number)
-        .filter(|other| uses(other.head.as_ref()) || uses(other.base.as_ref()))
-        .map(|other| format!("#{}", other.number))
-        .collect();
-    if !users.is_empty() {
-        return Some(format!(
-            "kept branch {branch}: open pull request {} still uses it",
-            users.join(", ")
-        ));
-    }
     None
 }
 
@@ -480,23 +442,30 @@ pub(super) struct Elsewhere {
     /// the likely place for a pull request from the branch, so it keeps the branch. What failed,
     /// and the error.
     pub unread_parent: Option<(String, gitea_core::Error)>,
+    /// What was not looked into, to say once.
+    pub notes: Notes,
+    /// The parents read, up to the root: the places [`refresh_parents`] reads again.
+    pub parents: Vec<RepoSlug>,
+    /// The repository whose branch it is, as its own read named it (by id, so a pull request
+    /// from it is found under a name it was renamed to); named by `slug` alone when unread.
+    pub this: gitea_model::Repository,
+}
+
+/// What [`pulls_from`] did not look into, said as notes: they keep nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Notes {
     /// What else could not be looked into (a sibling fork, a list of forks too long to read in
     /// a fork), for a note; it does not keep the branch.
     pub note: Option<String>,
-    /// The parents read, up to the root: the places [`refresh_parents`] reads again.
-    pub parents: Vec<RepoSlug>,
     /// The same for a repository that is no fork, whose forks are the only place a pull request
     /// from it into another repository can be, and rarely is: said under `--debug` only, as it
     /// would be on every delete in a popular repository.
     pub debug_note: Option<String>,
-    /// The repository whose branch it is, as its own read named it (by id, so a pull request
-    /// from it is found under a name it was renamed to); named by `slug` alone when unread.
-    this: gitea_model::Repository,
 }
 
-impl Elsewhere {
-    /// Say the notes: [`Elsewhere::note`] with `say`, and [`Elsewhere::debug_note`] with `say`
-    /// too when `debug`.
+impl Notes {
+    /// Say the notes: [`Notes::note`] with `say`, and [`Notes::debug_note`] with `say` too when
+    /// `debug`.
     pub fn tell(&self, debug: bool, say: impl Fn(&str)) {
         if let Some(note) = &self.note {
             say(&crate::output::table::defang_line(note));
@@ -717,13 +686,13 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
         }
     }
     out.parents = parents;
-    out.debug_note = (!quiet.is_empty()).then(|| {
+    out.notes.debug_note = (!quiet.is_empty()).then(|| {
         format!(
             "not looked into for an open pull request from branch {branch}: {}",
             quiet.join("; ")
         )
     });
-    out.note = (!unread.is_empty()).then(|| {
+    out.notes.note = (!unread.is_empty()).then(|| {
         format!(
             "not looked into for an open pull request from branch {branch}, which deleting it \
              would close: {}",
@@ -1468,7 +1437,7 @@ mod tests {
     }
 
     /// [`kept_b9`], with all that was found elsewhere.
-    fn kept_b9_all(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<Elsewhere>) {
+    fn kept_b9_all(fake: gitea_core::http::FakeTransport) -> (Option<String>, Option<Notes>) {
         let api = crate::cmd::support::testing::api(std::sync::Arc::new(fake));
         let pr: PullRequest = serde_json::from_str(
             r#"{"number":9,"head":{"ref":"b9","sha":"abc","repo":{"full_name":"o/r"}}}"#,
