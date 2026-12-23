@@ -212,6 +212,30 @@ impl HostKey {
     }
 }
 
+/// Two entries of `hosts.toml` breaking a rule every change keeps alone, for
+/// [`Hosts::keeps_its_rules`].
+enum Clash {
+    /// Both saved at `url`.
+    Address { a: HostKey, b: HostKey, url: String },
+    /// `alias`, `a`'s `ssh_host`, overlapping `b`'s.
+    Alias { a: HostKey, b: HostKey, alias: String },
+}
+
+impl Clash {
+    /// Whether `other` is this clash, of the same kind between the same two entries, in either
+    /// order.
+    fn same(&self, other: &Clash) -> bool {
+        let pair = |a: &HostKey, b: &HostKey, c: &HostKey, d: &HostKey| {
+            (a == c && b == d) || (a == d && b == c)
+        };
+        match (self, other) {
+            (Clash::Address { a, b, .. }, Clash::Address { a: c, b: d, .. })
+            | (Clash::Alias { a, b, .. }, Clash::Alias { a: c, b: d, .. }) => pair(a, b, c, d),
+            _ => false,
+        }
+    }
+}
+
 /// What two spellings of a host must share to name the same one, for [`HostKey::same_host`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostPart {
@@ -933,6 +957,11 @@ impl Hosts {
         let (text, notes) = match theirs {
             None => (self.text_now()?, Vec::new()),
             Some(theirs) => {
+                // The file as loaded and as another gea saved it, for what each already broke.
+                let as_saved = |table: &toml::Table| {
+                    Self::read(&self.path, Some(toml::to_string(table).map_err(serialize)?))
+                };
+                let (loaded, saved) = (as_saved(&self.base)?, as_saved(&theirs)?);
                 let mut base = self.base.clone();
                 self.forget_logged_in(&mut base, &theirs);
                 let (mut merged, gone) = super::save::merged(&base, &ours, theirs);
@@ -948,7 +977,7 @@ impl Hosts {
                 // Each run kept the rules alone; the two together may not: checked on what
                 // would be written, before anything is.
                 let notes = Self::read(&self.path, Some(text.clone()))?
-                    .keeps_its_rules(!self.logged_in.is_empty())?;
+                    .keeps_its_rules(&[&loaded, &saved, self], !self.logged_in.is_empty())?;
                 (text, notes)
             }
         };
@@ -982,39 +1011,62 @@ impl Hosts {
         super::may_change(&self.path)
     }
 
-    /// Refuses a file that breaks a rule every change keeps alone, as a merge of two changes
-    /// may: two entries at one address ([`Hosts::saved_at`]), or one `ssh_host` alias overlapping
-    /// another's ([`SshHost::overlaps`]). Names both entries.
+    /// The pairs of entries this file has breaking a rule every change keeps alone: two at one
+    /// address ([`Hosts::saved_at`]), or one `ssh_host` alias overlapping another's
+    /// ([`SshHost::overlaps`]). Each pair named in the order the file has them.
+    fn clashes(&self) -> Vec<Clash> {
+        let hosts = &self.data.hosts;
+        let mut found = Vec::new();
+        for (i, h) in hosts.iter().enumerate() {
+            if let Some(other) = self
+                .saved_at(&h.url, &h.name)
+                .filter(|o| hosts.iter().position(|x| x.name == o.name).is_some_and(|j| j > i))
+            {
+                found.push(Clash::Address {
+                    a: h.name.clone(),
+                    b: other.name.clone(),
+                    url: crate::http::redact::url(&h.url).into_owned(),
+                });
+            }
+            let Some(alias) = &h.settings.ssh_host else { continue };
+            for other in hosts[i + 1..]
+                .iter()
+                .filter(|o| o.settings.ssh_host.as_ref().is_some_and(|a| a.overlaps(alias)))
+            {
+                found.push(Clash::Alias {
+                    a: h.name.clone(),
+                    b: other.name.clone(),
+                    alias: alias.to_string(),
+                });
+            }
+        }
+        found
+    }
+
+    /// Refuses a merged file that breaks a rule every change keeps alone ([`Hosts::clashes`]) where
+    /// the merge brought the break: one none of `before` (the file as loaded, as another gea
+    /// saved it meanwhile, and as this run has it) has already. One that was there before was
+    /// warned about or refused on its own, and must not block every save made meanwhile.
     ///
     /// For a login's save (`for_a_login`), an overlapping alias is returned as a note to say once
     /// the file is written instead: the credential the login made may exist on the server
     /// already, and every lookup refuses such an alias itself (an SSH remote through it names
     /// neither instance, and a load warns). Two entries at one address are refused for every
     /// save, as a lookup finds each by its own name and would never say so.
-    fn keeps_its_rules(&self, for_a_login: bool) -> Result<Vec<String>> {
+    fn keeps_its_rules(&self, before: &[&Hosts], for_a_login: bool) -> Result<Vec<String>> {
+        let known: Vec<Clash> = before.iter().flat_map(|h| h.clashes()).collect();
         let mut notes = Vec::new();
-        let hosts = &self.data.hosts;
-        for (i, h) in hosts.iter().enumerate() {
-            if let Some(other) = self
-                .saved_at(&h.url, &h.name)
-                .filter(|o| hosts.iter().position(|x| x.name == o.name).is_some_and(|j| j > i))
-            {
-                // raw on purpose: the names hosts.toml saves, which the user gave
-                return Err(usage(format!(
-                    "not saved: {} and {} would both be saved at {}, one of them by another gea \
-                     meanwhile; remove one of them with `gea auth logout --host`, then run this \
-                     again",
-                    h.name,
-                    other.name,
-                    crate::http::redact::url(&h.url)
-                )));
-            }
-            let Some(alias) = &h.settings.ssh_host else { continue };
-            if let Some(other) = hosts[i + 1..]
-                .iter()
-                .find(|o| o.settings.ssh_host.as_ref().is_some_and(|a| a.overlaps(alias)))
-            {
-                if for_a_login {
+        for clash in self.clashes().into_iter().filter(|c| !known.iter().any(|k| k.same(c))) {
+            match clash {
+                Clash::Address { a, b, url } => {
+                    // raw on purpose: the names hosts.toml saves, which the user gave
+                    return Err(usage(format!(
+                        "not saved: {a} and {b} would both be saved at {url}, one of them by \
+                         another gea meanwhile; remove one of them with `gea auth logout \
+                         --host`, then run this again"
+                    )));
+                }
+                Clash::Alias { a, b, alias } if for_a_login => {
                     let unset = |on: &HostKey| {
                         crate::error::render::command(
                             "config unset ssh_host",
@@ -1024,22 +1076,20 @@ impl Hosts {
                     };
                     // raw on purpose: the names hosts.toml saves, which the user gave
                     notes.push(format!(
-                        "warning: ssh_host {alias} for {} overlaps the one another gea set for {} \
-                         meanwhile, so an SSH remote through it names neither; keep it on one: \
-                         {} or {}",
-                        h.name,
-                        other.name,
-                        unset(&other.name),
-                        unset(&h.name)
+                        "warning: ssh_host {alias} for {a} overlaps the one another gea set for \
+                         {b} meanwhile, so an SSH remote through it names neither; keep it on \
+                         one: {} or {}",
+                        unset(&b),
+                        unset(&a)
                     ));
-                    continue;
                 }
-                // raw on purpose: the names hosts.toml saves, which the user gave
-                return Err(usage(format!(
-                    "not saved: ssh_host {alias} for {} overlaps the one another gea set for {} \
-                     meanwhile; unset it on one of them, then run this again",
-                    h.name, other.name
-                )));
+                Clash::Alias { a, b, alias } => {
+                    // raw on purpose: the names hosts.toml saves, which the user gave
+                    return Err(usage(format!(
+                        "not saved: ssh_host {alias} for {a} overlaps the one another gea set \
+                         for {b} meanwhile; unset it on one of them, then run this again"
+                    )));
+                }
             }
         }
         Ok(notes)
@@ -3379,6 +3429,34 @@ kind = "pat"
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
     }
 
+    /// Bug this prevents: a file that already broke a rule (one alias on two instances, two
+    /// entries at one address, each warned about or refused on its own) refusing every save
+    /// made while another gea saved too, forever. Only what the merge itself brings is refused.
+    #[test]
+    fn a_merge_refuses_only_what_it_brings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        for start in [
+            "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\nssh_host = \"forge\"\n\n\
+             [[hosts]]\nname = \"b.example\"\nurl = \"https://b.example\"\nssh_host = \"forge\"\n",
+            "[[hosts]]\nname = \"git.lan\"\nurl = \"https://git.lan\"\n\n\
+             [[hosts]]\nname = \"box\"\nurl = \"https://git.lan\"\n",
+        ] {
+            std::fs::write(&path, start).unwrap();
+            let mut h = Hosts::load_at(&path).unwrap();
+            // Another gea adds a host meanwhile; this run adds another.
+            std::fs::write(
+                &path,
+                format!("{start}\n[[hosts]]\nname = \"c.example\"\nurl = \"https://c.example\"\n"),
+            )
+            .unwrap();
+            h.add_host("https://d.example").unwrap();
+            h.save().unwrap_or_else(|e| panic!("{e}\n{start}"));
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("c.example") && saved.contains("d.example"), "{saved}");
+        }
+    }
+
     /// Bug this prevents: a login's save refused for an alias another gea set meanwhile, leaving
     /// the credential it just made on the server saved nowhere. One alias on two instances is a
     /// state every lookup already refuses (an SSH remote through it names neither, and a load
@@ -3406,14 +3484,14 @@ kind = "pat"
         let saved = Hosts::load_at(&path).unwrap();
         assert!(saved.get(&a).unwrap().login("ada").is_some(), "the login is saved");
         // What the save says afterwards, through the note the binary prints.
-        let said = saved.keeps_its_rules(true).unwrap().join("\n");
+        let said = saved.keeps_its_rules(&[], true).unwrap().join("\n");
         assert!(
             said.contains("forge") && said.contains("a.example") && said.contains("b.example"),
             "{said}"
         );
         assert!(said.contains("gea config unset ssh_host --host"), "{said}");
         // Any other save is still refused.
-        assert!(saved.keeps_its_rules(false).is_err());
+        assert!(saved.keeps_its_rules(&[], false).is_err());
 
         // Two at one address: each found by its own name, neither refused, so still refused.
         let both = "[[hosts]]\nname = \"git.lan\"\nurl = \"https://git.lan\"\n\n\
