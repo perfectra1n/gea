@@ -676,7 +676,7 @@ pub fn completion_with(
 
 /// The command that writes the completion script at `path` again for `shell`, as its installed
 /// text says it was written (`--static` kept): run with `program`, in that shell's own quoting,
-/// and saved as that shell needs (`| Set-Content -Encoding utf8` for PowerShell, whose `>` writes
+/// and saved as that shell needs (`| Set-Content -LiteralPath … -Encoding utf8` for PowerShell, whose `>` writes
 /// UTF-16 in 5.1). The one place it is built, for doctor and `gea upgrade` alike.
 pub fn write_script(program: &str, shell: &str, installed: Option<&str>, path: &Path) -> Fix {
     let command = regenerate_fix(program, shell, installed);
@@ -1171,7 +1171,7 @@ mod tests {
         );
         assert_eq!(
             ps.fix.unwrap().to_string(),
-            "gea completion powershell | Set-Content -Encoding utf8 'C:/gea/gea.completion.ps1'"
+            "gea completion powershell | Set-Content -LiteralPath 'C:/gea/gea.completion.ps1' -Encoding utf8"
         );
         // Bug this prevents: a gea on a path with a space named in POSIX quoting, which
         // PowerShell reads as a string, not a command to run: it is run with `&`, in
@@ -1183,7 +1183,7 @@ mod tests {
         );
         assert_eq!(
             ps.fix.unwrap().to_string(),
-            r"& 'C:\Program Files\gea''s\gea.exe' completion powershell | Set-Content -Encoding utf8 'C:/gea/gea.completion.ps1'"
+            r"& 'C:\Program Files\gea''s\gea.exe' completion powershell | Set-Content -LiteralPath 'C:/gea/gea.completion.ps1' -Encoding utf8"
         );
         let edited = Some("x\n# gea 0.0.1 dynamic completion\nmine\n".to_owned());
         let ps = completion(&[("powershell".to_owned(), PathBuf::from("C:/p.ps1"), edited)], exe);

@@ -250,7 +250,8 @@ mod tests {
             .find(|(f, _)| f.shell == "powershell")
             .map(|(_, r)| r.clone().expect_err("left"))
             .expect("the PowerShell script");
-        assert!(said.contains("completion powershell | Set-Content -Encoding utf8"), "{said}");
+        // -LiteralPath: a path with `[` or `*` in it names that file, not a pattern.
+        assert!(said.contains("completion powershell | Set-Content -LiteralPath '"), "{said}");
         assert!(said.contains(&ps1.to_string_lossy().into_owned()), "{said}");
     }
 

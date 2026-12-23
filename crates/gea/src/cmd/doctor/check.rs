@@ -244,12 +244,13 @@ impl Fix {
     }
 
     /// This PowerShell pipeline's output saved to `path` as UTF-8, which is what the script must
-    /// be: `… | Set-Content -Encoding utf8 'path'`. PowerShell 5.1's `>` writes UTF-16.
+    /// be: `… | Set-Content -LiteralPath 'path' -Encoding utf8`. PowerShell 5.1's `>` writes UTF-16,
+    /// and `-LiteralPath` takes a path with `[` or `*` in it as that file, not a pattern.
     #[must_use]
     pub fn to_file_powershell(self, path: &std::path::Path) -> Self {
         let path =
             crate::cmd::completion::engine::powershell_single_quoted(&path.to_string_lossy());
-        self.map_commands(|c| format!("{c} | Set-Content -Encoding utf8 {path}"))
+        self.map_commands(|c| format!("{c} | Set-Content -LiteralPath {path} -Encoding utf8"))
     }
 
     /// The first command of a remedy gea's error renderer wrote ([`render::first_remedy`]): a
