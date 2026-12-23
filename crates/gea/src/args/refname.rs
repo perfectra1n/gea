@@ -37,6 +37,9 @@ impl FromStr for RefName {
     type Err = Refusal;
 
     fn from_str(raw: &str) -> Result<Self, Refusal> {
+        if let Some(refused) = Refusal::unquotable(raw, "a branch or tag name") {
+            return Err(refused);
+        }
         // git's rules alone: they refuse `:`, so no address is a name. A refusal is masked.
         match why_not(raw) {
             None => Ok(Self(raw.to_owned())),

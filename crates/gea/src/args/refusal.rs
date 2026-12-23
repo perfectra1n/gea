@@ -38,6 +38,37 @@ impl Refusal {
         Self(gitea_core::types::echoed(&message.into()))
     }
 
+    /// The refusal of a value holding an address with an `@` after its `://` (or a leading
+    /// `//`), which may hide a password in more shapes than any masking tells apart: `None` for
+    /// any other value. It does not quote the value. The one check every parser that quotes
+    /// what it was given makes first ([`gitea_core::types::holds_unreadable_url`]).
+    pub fn unquotable(raw: &str, what: &str) -> Option<Self> {
+        gitea_core::types::holds_unreadable_url(raw).then(|| {
+            Self::new(format!(
+                "that value is not {what}: it holds an address with an '@', which may hide a \
+                 password"
+            ))
+        })
+    }
+
+    /// Any other clap error (an argument no command takes, a missing value) that would quote a
+    /// value holding an address with an `@`: a refusal that does not, for clap's own rendering
+    /// would print it whole. `None` when clap quotes nothing of the kind.
+    pub fn unquotable_in_clap(e: &clap::Error) -> Option<Self> {
+        let unsafe_ = |s: &str| gitea_core::types::holds_unreadable_url(s);
+        let quotes = e.context().any(|(_, value)| match value {
+            ContextValue::String(s) => unsafe_(s),
+            ContextValue::Strings(all) => all.iter().any(|s| unsafe_(s)),
+            _ => false,
+        });
+        quotes.then(|| {
+            Self::new(
+                "an argument holds an address with an '@', which may hide a password, and is not \
+                 one this command takes as it stands; see --help",
+            )
+        })
+    }
+
     /// The refusal behind a clap error, when a value parser of ours is what clap is reporting.
     pub fn in_clap(e: &clap::Error) -> Option<&Self> {
         if e.kind() != ClapKind::ValueValidation {
@@ -50,8 +81,29 @@ impl Refusal {
     /// clap's reworded to name the argument and what it takes. `None` when clap refused something
     /// other than a value (an unknown flag, a missing argument, `--help`).
     pub fn of_clap(e: &clap::Error) -> Option<Self> {
+        // A value holding an address with an `@`, whichever parser refused it: unquoted, unless
+        // the parser's own refusal already quotes no address.
+        let unquotable = context_str(e, ContextKind::InvalidValue)
+            .filter(|v| gitea_core::types::holds_unreadable_url(v))
+            .map(|_| {
+                let arg = context_str(e, ContextKind::InvalidArg).unwrap_or("this argument");
+                Self::new(format!(
+                    "{arg} does not take that value: it holds an address with an '@', which may \
+                     hide a password"
+                ))
+            });
         if let Some(ours) = Self::in_clap(e) {
-            return Some(ours.clone());
+            let leaks =
+                context_str(e, ContextKind::InvalidValue).is_some_and(|v| leaks(&ours.0, v));
+            return Some(match unquotable {
+                Some(unquotable) if leaks => unquotable,
+                _ => ours.clone(),
+            });
+        }
+        if let Some(unquotable) = unquotable
+            && matches!(e.kind(), ClapKind::ValueValidation | ClapKind::InvalidValue)
+        {
+            return Some(unquotable);
         }
         match e.kind() {
             // clap names no argument for this one; neither can its rewording.
@@ -69,6 +121,22 @@ impl Refusal {
             _ => None,
         }
     }
+}
+
+/// Whether `message` shows any part of what may be a password in `value`: the text between its
+/// `://` (or a leading `//`) and its last `@`, each piece of it between spaces and `/`s. A
+/// refusal of ours that masked the value whole shows none, and is kept.
+fn leaks(message: &str, value: &str) -> bool {
+    let start = value.find("://").map(|i| i + 3).or_else(|| {
+        let t = value.trim_start();
+        t.starts_with("//").then(|| value.len() - t.len() + 2)
+    });
+    let Some(start) = start else { return false };
+    let Some(at) = value[start..].rfind('@') else { return false };
+    value[start..start + at]
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .filter(|piece| piece.len() >= 2)
+        .any(|piece| message.contains(piece))
 }
 
 fn context_str(e: &clap::Error, kind: ContextKind) -> Option<&str> {
@@ -149,7 +217,12 @@ where
     T: FromStr,
     T::Err: fmt::Display,
 {
-    s.parse().map_err(|e: T::Err| Refusal::new(e.to_string()))
+    // A value refused is quoted in the refusal unless it holds an address with an `@`: then
+    // not at all. One the type takes (a repository URL whose credentials it drops) is taken.
+    s.parse().map_err(|e: T::Err| {
+        Refusal::unquotable(s, "what this argument takes")
+            .unwrap_or_else(|| Refusal::new(e.to_string()))
+    })
 }
 
 impl fmt::Display for Refusal {
@@ -327,7 +400,10 @@ mod tests {
         ];
         for s in said {
             assert!(!s.contains("S3cr") && !s.contains("tZq9"), "{s}");
-            assert!(s.contains("<redacted>@h/o/r"), "{s}");
+            // Quoted masked, or, by clap's refusals of a value with an `@` after its `://`,
+            // not quoted at all.
+            let unquoted = s.contains("holds an address with an '@'") && !s.contains("h/o/r");
+            assert!(unquoted || s.contains("<redacted>@h/o/r"), "{s}");
         }
     }
 

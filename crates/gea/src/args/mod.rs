@@ -136,6 +136,7 @@ mod tests {
             "https://ada:s3cret@forge.test/o/r/pulls/1",
             "//ada:s3cret@forge.test/o/r/pulls/1",
             "https://forge.test/o/r/pulls/1#issuecomment-2@x",
+            "//ada:my p/ss@forge.test/o/r x://y",
         ] {
             let said = [
                 ("pr", text.parse::<super::PrSelector>().err().map(|e| e.to_string())),
@@ -150,12 +151,50 @@ mod tests {
                     "comment",
                     crate::cmd::pr::threads::CommentRef::parse(text).err().map(|e| e.to_string()),
                 ),
+                ("--base", super::refname::branch(text).err().map(|e| e.to_string())),
+                ("ref", text.parse::<super::RefName>().err().map(|e| e.to_string())),
+                (
+                    "an id",
+                    super::refusing::<gitea_core::types::ids::IssueIndex>(text)
+                        .err()
+                        .map(|e| e.to_string()),
+                ),
             ];
             for (parser, e) in said {
                 let e = e.unwrap_or_else(|| panic!("{parser} took {text:?}"));
                 assert!(e.contains("it holds an address with an '@'"), "{parser} {text}: {e}");
                 assert!(!e.contains("forge.test"), "{parser} {text}: {e}");
             }
+        }
+    }
+
+    /// Bug this prevents: a value clap refused, through any parser, ours or clap's own, or as
+    /// an argument no command takes, printed back with an address's password in it. Every such
+    /// refusal of a value with an `@` after a `://` is unquoted.
+    #[test]
+    fn no_refused_command_line_quotes_an_address_with_an_at() {
+        let text = "https://ada:my p/ss@forge.test/o/r";
+        for argv in [
+            &["pr", "create", "--base", text][..],
+            &["issue", "list", "--limit", text],
+            &["issue", "view", text],
+            &["pr", "list", "--state", text],
+            &["label", "create", "x", "--color", text],
+            &["repo", "migrate", text],
+            &["pr", "view", "1", text],
+            &["release", "view", text],
+            &["issue", "create", "--title", "t", "--deadline", text],
+        ] {
+            let words: Vec<std::ffi::OsString> =
+                std::iter::once("gea").chain(argv.iter().copied()).map(Into::into).collect();
+            let said = match crate::cli::Parsed::from_argv(&words) {
+                Ok(_) => continue,
+                Err(crate::exit::Fail::Run(e)) => {
+                    gitea_core::error::render::render(&e, gitea_core::error::render::Color::Never)
+                }
+                Err(crate::exit::Fail::Clap(e)) => e.render().to_string(),
+            };
+            assert!(!said.contains("my p") && !said.contains("forge.test"), "{argv:?}: {said}");
         }
     }
 

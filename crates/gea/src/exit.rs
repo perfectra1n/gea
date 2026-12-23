@@ -34,7 +34,11 @@ impl From<clap::Error> for Fail {
     fn from(e: clap::Error) -> Self {
         match crate::args::Refusal::of_clap(&e) {
             Some(refusal) => Fail::Run(refusal.into()),
-            None => Fail::Clap(Box::new(e)),
+            // clap's own rendering quotes what it refused, a password included.
+            None => match crate::args::Refusal::unquotable_in_clap(&e) {
+                Some(refusal) => Fail::Run(refusal.into()),
+                None => Fail::Clap(Box::new(e)),
+            },
         }
     }
 }
@@ -491,25 +495,24 @@ mod tests {
     /// format, names an address masked.
     #[test]
     fn clap_names_an_address_without_its_password() {
-        let words: Vec<std::ffi::OsString> =
-            ["gea", "ci", "view", "https://ada:s3cret@forge.test/o/r/actions/runs/7"]
-                .into_iter()
-                .map(Into::into)
-                .collect();
-        let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else {
-            panic!("not clap's own refusal");
-        };
-        let text = clap_text(&e);
-        assert!(!text.contains("s3cret"), "{text}");
-        assert!(text.contains("forge.test"), "{text}");
-        let json = clap_json(&e).to_string();
-        assert!(!json.contains("s3cret"), "{json}");
-        // Scheme-relative, and a userinfo with no scheme at all, the same.
+        // An address with an `@` after its `://` (or a leading `//`) is not quoted at all, as
+        // no masking of it is sure.
         for typed in [
+            "https://ada:s3cret@forge.test/o/r/actions/runs/7",
             "//ada:s3cret@forge.test/o/r/actions/runs/7",
-            "ada:s3cret@forge.test/o/r",
-            "ada:p@ss@forge.test/o/r",
+            "https://ada:my s3/cret@forge.test/o/r",
         ] {
+            let words: Vec<std::ffi::OsString> =
+                ["gea", "ci", "view", typed].into_iter().map(Into::into).collect();
+            let Err(Fail::Run(e)) = crate::cli::Parsed::from_argv(&words) else {
+                panic!("{typed}: quoted in clap's own refusal");
+            };
+            let text = e.to_string();
+            assert!(!text.contains("cret") && !text.contains("forge.test"), "{text}");
+            assert!(text.contains("holds an address with an '@'"), "{text}");
+        }
+        // A userinfo with no scheme at all is clap's own refusal, masked.
+        for typed in ["ada:s3cret@forge.test/o/r", "ada:p@ss@forge.test/o/r"] {
             let words: Vec<std::ffi::OsString> =
                 ["gea", "ci", "view", typed].into_iter().map(Into::into).collect();
             let Err(Fail::Clap(e)) = crate::cli::Parsed::from_argv(&words) else {
