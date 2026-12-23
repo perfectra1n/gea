@@ -335,7 +335,9 @@ pub fn run_argv(
                 match &parsed.cli.command {
                     Cmd::Porcelain(p) => p.run(&globals),
                     Cmd::Api(args) => crate::api::run(&globals, args, parsed.leaf()),
-                    Cmd::Web(_) | Cmd::Raw { .. } => Ok(()),
+                    Cmd::Web(args) => crate::web::run(&globals, args, parsed.leaf()),
+                    // Parsed by `gea_raw` before the derive tree, as the binary does: never here.
+                    Cmd::Raw { .. } => Ok(()),
                 }
             })
         }

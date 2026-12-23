@@ -1,5 +1,9 @@
 //! No command guesses which instance a repository is on.
 //!
+//! `raw` is not run here: its command line is parsed by `gea_raw` before the derive tree, and
+//! `run_argv` never sees it. `tests/token_scope.rs` runs it, as the binary does, in such a
+//! checkout.
+//!
 //! In a checkout whose SSH remote is on a hostname two saved instances share, the active one is
 //! only one of them, and a repository looked up there may be somebody else's. Every command that
 //! names a repository, taken from the checkout or given with `-R` and no host, has to stop
@@ -35,6 +39,9 @@ const PATHS: &[&[&str]] = &[
     &["repo", "create", "new", "--from-template", "o/r", "--private"],
     &["repo", "create", "o/new", "--private"],
     &["label", "clone", "o/r", "--org", "acme"],
+    // A web page of a repository, spelled out or by placeholder.
+    &["web", "POST", "o/r/projects/3/delete"],
+    &["web", "{owner}/{repo}/settings"],
 ];
 
 /// Whether `call` (`METHOD /path`) is about one repository.
