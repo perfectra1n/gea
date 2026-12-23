@@ -492,8 +492,13 @@ fn refuse_a_url(endpoint: &str) -> Result<()> {
     // read whole, its query included, for an `@` after its `//`: a password may hold a `?`
     // (`repos/https://ada:pa?ss@host/o`). An ordinary route's query is sent as typed and never
     // quoted, so it is not read, even after a bare `//` in the path (`docs//guide.md?ref=v@2`);
-    // a path holding such an address itself is refused as one.
+    // a path holding such an address itself is refused as one. A userinfo begun after the
+    // path's last bare `//` (a `:` there) whose password runs past the `?` to an `@` is one too
+    // (`repos/o/r//ada:pa?ss@host/x`).
+    let userinfo = path.rsplit_once("//").is_some_and(|(_, after)| after.contains(':'))
+        && endpoint[path.len()..].contains('@');
     let address = path.contains("://")
+        || userinfo
         || gitea_core::types::written_as_url(gitea_core::types::unwrapped(path));
     if gitea_core::types::holds_unreadable_url(path)
         || address && gitea_core::types::holds_unreadable_url(endpoint)
@@ -777,6 +782,8 @@ mod tests {
             "https://user:p?ss@forge.test/api/v1/user",
             // Such an address after a route, where the path does not start as a URL.
             "repos/https://ada:pa?ss@forge.test/o",
+            // A userinfo started after a bare `//`, its password running past the `?`.
+            "repos/o/r//ada:pa?ss@forge.test/x",
         ] {
             let e = refuse_a_url(url).unwrap_err();
             assert_eq!(e.exit_code(), 2, "{url}: {e}");
