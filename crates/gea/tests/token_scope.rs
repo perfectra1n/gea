@@ -2002,3 +2002,25 @@ fn a_new_pin_clears_every_older_one() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "o/r", "{pin}");
     }
 }
+
+/// Bug this prevents: `repo set-default` with a host in the repository and another in `--host`
+/// recording the repository's without a word, and one named over https recorded for an instance
+/// saved over plain http. Both are refused, as every other repository argument refuses them.
+#[test]
+fn a_pin_with_a_host_agrees_with_host_and_its_scheme() {
+    let (active, _) = recording_host();
+    let (other, _) = recording_host();
+    let (a, b) = (active.trim_start_matches("http://"), other.trim_start_matches("http://"));
+    let dir = tmp();
+    write_hosts(dir.path(), Some(a), &[host_entry(a, &active, "t"), host_entry(b, &other, "t")]);
+    let work = tmp();
+    let clone = checkout(work.path(), &format!("{active}/o/r.git"));
+    let pin = |args: &[&str]| {
+        let out = cmd(dir.path()).current_dir(&clone).args(args).output().expect("runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (ok, said) = pin(&["--host", a, "repo", "set-default", &format!("{b}/o/r")]);
+    assert!(!ok, "{said}");
+    let (ok, said) = pin(&["repo", "set-default", &format!("https://{b}/o/r")]);
+    assert!(!ok && said.contains("plain http"), "{said}");
+}

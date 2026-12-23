@@ -703,9 +703,12 @@ impl Runtime {
         Ok(&self.host)
     }
 
-    /// The saved host `named` is, as `hosts.toml` has it.
+    /// The saved host `named` is, as `hosts.toml` has it: refused when `named` is written with
+    /// `https://` and the host is saved over plain http.
     pub fn saved_host(&self, named: &str) -> Result<HostKey> {
-        self.hosts.lookup(named)
+        let key = self.hosts.lookup(named)?;
+        self.hosts.over_https_only(named, &key)?;
+        Ok(key)
     }
 
     /// Whether this runtime's host was named for the command (`--host`, the environment),

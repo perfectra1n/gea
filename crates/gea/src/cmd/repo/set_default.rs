@@ -101,7 +101,14 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         // whose remote may be on either of two saved instances says which.
         Some(arg) if arg.owner().is_some() && (arg.host().is_some() || rt.host_named()) => {
             let host = match arg.host() {
-                Some(named) => rt.saved_host(named)?,
+                Some(named) => {
+                    // A host named twice, in the repository and with `--host`, is one host, as
+                    // for every other repository argument.
+                    if rt.host_named() {
+                        gitea_core::types::refuse_other_host(&arg.to_string(), named, rt.host())?;
+                    }
+                    rt.saved_host(named)?
+                }
                 None => rt.host().clone(),
             };
             let slug = RepoSlug::new(arg.owner().unwrap_or_default(), arg.name());
