@@ -294,14 +294,27 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
         None => draft.save(rt, &slug),
     };
 
+    // Whether the AGit push was made, or withheld by a dry run: set just before it.
+    let pushing = std::cell::Cell::new(false);
     let created = match head {
-        None => agit(rt, &api, args, &slug, &base, &draft, push_to.as_deref()).await,
+        None => agit(rt, &api, args, (&slug, &base), &draft, push_to.as_deref(), &pushing).await,
         Some(head) => classic(&api, args, &slug, &base, head, &draft).await.map(|pr| (pr, None)),
     };
 
+    // Flags an AGit push cannot carry, said whether or not the push is made.
+    let leftovers = args.agit
+        && (!args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some());
     let (pr, pushed_as) = match created {
         Ok(made) => made,
         Err(e) => {
+            // A dry run's withheld push, or one that failed: said all the same, so the run
+            // that makes it is not the first to learn the flags go nowhere. Not for a refusal
+            // before any push (no remote, an empty topic): nothing was about to carry them.
+            if leftovers && pushing.get() {
+                let identity = support::Identity::of(globals);
+                let said = agit_leftovers(rt.host(), &slug, None, &identity);
+                support::warn(&format!("{said}, once the push has made the pull request"));
+            }
             if let Some(path) = &recovery {
                 support::warn(&format!(
                     "your title and body were saved; re-run with --recover to reuse them ({})",
@@ -314,9 +327,7 @@ pub async fn run(rt: &Runtime, globals: &GlobalOpts, args: &Args, emit: &mut Emi
     if let Some(path) = recovery {
         let _ = std::fs::remove_file(path);
     }
-    if args.agit
-        && (!args.assignee.is_empty() || !args.label.is_empty() || args.milestone.is_some())
-    {
+    if leftovers {
         // Said once the pull request exists, plainly, rather than silently dropping the flags:
         // AGit carries only the title and description, and the rest have to be applied to it
         // afterwards, as the caller who opened it.
@@ -794,14 +805,15 @@ fn agit_leftovers(
     )
 }
 
+/// `pushing` is set just before the push is made (or withheld by a dry run).
 async fn agit(
     rt: &Runtime,
     api: &Api,
     args: &Args,
-    slug: &RepoSlug,
-    base: &str,
+    (slug, base): (&RepoSlug, &str),
     draft: &Draft,
     remote: Option<&str>,
+    pushing: &std::cell::Cell<bool>,
 ) -> Result<(PullRequest, Option<IssueIndex>)> {
     let topic = topic_for(rt, args)?;
     let remote = remote.ok_or_else(|| {
@@ -821,6 +833,7 @@ async fn agit(
     // Under `--dry-run` the push below is withheld by `rt.git()` and reported with the rest.
     let argv = render_argv(&push.to_push_spec().argv());
     rt.trace(&format!("agit: git {argv}"));
+    pushing.set(true);
     let outcome = rt.git().push_agit(&push)?;
     // Relayed verbatim on success. Gitea's answer to an accepted AGit push — the pull request
     // URL, the "Processed 1 references" line — arrives on git's stderr as `remote:` lines, and a
@@ -1227,6 +1240,48 @@ mod tests {
         let said = super::agit_leftovers(&host, &RepoSlug::new("o", "r"), None, &identity);
         assert!(said.contains("`gea pr edit NUMBER --host forge.test -R o/r`"), "{said}");
         crate::cmd::support::testing::assert_pasteable(&said);
+    }
+
+    /// Bug this prevents: `pr create --agit -l bug --dry-run`, or one whose push failed, saying
+    /// nothing of the labels, assignees and milestone an AGit push cannot carry: only a push
+    /// that made the pull request said it. Said either way.
+    #[test]
+    fn an_agit_push_not_made_still_says_what_it_cannot_carry() {
+        let argv = [
+            "pr", "create", "-R", "o/r", "--agit", "--title", "t", "--body", "b", "--base", "main",
+            "-l", "bug",
+        ];
+        let refused = || {
+            crate::cmd::support::testing::checkout().with_response(GitOutput::failure(
+                1,
+                "! [remote rejected] HEAD -> refs/for/main/t (non-fast-forward)",
+            ))
+        };
+        let fake = std::sync::Arc::new(crate::cmd::support::testing::transport());
+        let said = crate::cmd::support::testing::warnings(|| {
+            let (result, _) =
+                crate::cmd::support::testing::run_captured(&argv, fake.clone(), refused);
+            assert!(result.is_err(), "the push failed");
+        });
+        assert!(
+            said.iter().any(|w| w.contains("carry only the title and description")
+                && w.contains("pr edit NUMBER")),
+            "{said:?}"
+        );
+        // Bug this prevents: said for a refusal before any push (an empty topic), where
+        // nothing was about to carry the flags.
+        let mut blank = argv.to_vec();
+        blank.extend(["--topic", " "]);
+        let said = crate::cmd::support::testing::warnings(|| {
+            let (result, _) = crate::cmd::support::testing::run_captured(
+                &blank,
+                fake.clone(),
+                crate::cmd::support::testing::checkout,
+            );
+            let e = result.unwrap_err();
+            assert!(e.to_string().contains("topic cannot be empty"), "{e}");
+        });
+        assert!(!said.iter().any(|w| w.contains("carry only")), "{said:?}");
     }
 
     /// The note names a command that pastes, as the caller who opened the pull request.
