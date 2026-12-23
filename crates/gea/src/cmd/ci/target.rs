@@ -329,17 +329,23 @@ async fn resolve_branch(
     Ok(Found { slug: slug.clone(), label, sha, selector, note })
 }
 
-/// Whether `pr`'s head is the branch `name`, exactly, of a repository `owner` owns, `owner`
-/// compared ignoring case: what `OWNER:BRANCH` names.
+/// Whether `pr`'s head is what `OWNER:BRANCH` names, in either form a server may give it: a
+/// head labelled `owner:name` (the GitHub-style label; Gitea and Forgejo label a head with the
+/// branch alone), or the branch `name` of a repository `owner` owns. `owner` is compared
+/// ignoring case, `name` exactly.
 fn fork_head(pr: &PullRequest, owner: &str, name: &str) -> bool {
     let Some(head) = pr.head.as_ref() else { return false };
-    let repo = head.repo.as_ref();
-    let owned = repo.is_some_and(|r| {
+    if resolve::is_agit(pr) {
+        return false;
+    }
+    let labelled =
+        head.label.split_once(':').is_some_and(|(o, b)| o.eq_ignore_ascii_case(owner) && b == name);
+    let owned = head.repo.as_ref().is_some_and(|r| {
         let by_name = r.full_name.split_once('/').map(|(o, _)| o);
         let by_login = r.owner.as_ref().map(|u| u.login.as_str()).filter(|l| !l.is_empty());
         by_login.or(by_name).is_some_and(|o| o.eq_ignore_ascii_case(owner))
     });
-    owned && !resolve::is_agit(pr) && head.label == name
+    labelled || owned && (head.label == name || head.r#ref == name)
 }
 
 /// The refusal of `OWNER:BRANCH` with no open pull request from that fork's branch: a fork's
@@ -835,6 +841,29 @@ mod tests {
             let said = gitea_core::error::render::error_line(&e);
             assert!(said.contains("fork") && said.contains(typed), "{said}");
         }
+    }
+
+    /// Bug this prevents: a head labelled `owner:branch`, the GitHub-style label some servers
+    /// and older fixtures give a fork's head, not found by `gea ci OWNER:BRANCH` when the head
+    /// repository does not say who owns it. Either form names the fork's branch: the label
+    /// `OWNER:BRANCH` (OWNER ignoring case), or the head repository's owner and its branch.
+    #[tokio::test]
+    async fn an_owner_colon_branch_label_is_the_forks_head_too() {
+        let fork = format!(
+            r#"{{"number":9,"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"feature","label":"alice:feature","sha":"{OTHER}","repo_id":2}}}}"#
+        );
+        let list = format!("[{fork}]");
+        let fake = Arc::new(on_fn(
+            with_settings(testing::transport()),
+            "GET",
+            "/api/v1/repos/o/r/pulls",
+            move |c| paged(c, &list),
+        ));
+        let api = testing::api(fake);
+        let r = resolve_branch(&api, &slug(), "Alice:feature", Some("Alice:feature".into()))
+            .await
+            .unwrap();
+        assert_eq!(r.sha.as_str(), OTHER);
     }
 
     #[tokio::test]

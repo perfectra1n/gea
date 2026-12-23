@@ -1451,12 +1451,14 @@ pub async fn scan_for_branch_where(
     Ok(BranchScan { pr: newest_open_first(candidates), capped })
 }
 
-/// Whether a pull request's head is `branch`, in either of the two forms Gitea reports.
+/// Whether a pull request's head is `branch`, by its `ref` or its `label`. Gitea and Forgejo
+/// label a head, a fork's too, with the branch alone (`services/convert/pull.go` sets it to
+/// `pr.HeadBranch`); a label of the GitHub-style `owner:branch` form is read too.
 pub fn head_matches(pr: &PullRequest, branch: &str) -> bool {
     let Some(head) = &pr.head else { return false };
     head.r#ref == branch
         || head.label == branch
-        // `owner:branch`, which is how a fork's head is labelled.
+        // `owner:branch`, the GitHub-style label of a fork's head.
         || head.label.rsplit_once(':').is_some_and(|(_, b)| b == branch)
 }
 
