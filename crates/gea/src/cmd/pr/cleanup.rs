@@ -712,7 +712,7 @@ async fn in_use_by(
     let walk = || async move {
         match known {
             // The parents again: a pull request may have been opened there meanwhile.
-            Some(found) => (super::state::refresh_parents(api, slug, branch, found).await, false),
+            Some(found) => (super::state::refresh_parents(api, branch, found).await, false),
             None => (super::state::pulls_from(api, slug, branch).await, true),
         }
     };
@@ -1096,6 +1096,44 @@ mod tests {
             r#"[{"number":7,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#,
         )
         .await;
+        assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [7]);
+    }
+
+    /// Bug this prevents: the fork asked for by a name it had before a rename (`me/old`, which
+    /// Gitea redirects to `me/fork`). The parent's pull request from its branch names it
+    /// `me/fork`, so matched by name it went unseen and the branch could be deleted under it.
+    /// Matched by the repository's id: kept.
+    #[tokio::test]
+    async fn a_parent_pull_request_from_a_renamed_forks_branch_keeps_it() {
+        use crate::cmd::support::testing;
+        use gitea_core::http::transport::Canned;
+        let fork =
+            r#"{"id":9,"full_name":"me/fork","fork":true,"parent":{"id":1,"full_name":"up/proj"}}"#;
+        let f = testing::on(
+            testing::transport(),
+            "GET",
+            "/api/v1/repos/me/old",
+            Canned::json(200, fork),
+        );
+        let f = testing::on(
+            f,
+            "GET",
+            "/api/v1/repos/up/proj",
+            Canned::json(200, r#"{"id":1,"full_name":"up/proj"}"#),
+        );
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/me/old/pulls", |c| testing::paged(c, "[]"));
+        let f = testing::on_fn(f, "GET", "/api/v1/repos/up/proj/pulls", |c| {
+            testing::paged(
+                c,
+                r#"[{"number":7,"state":"open","head":{"ref":"topic","label":"me:topic","sha":"abc","repo_id":9,"repo":{"id":9,"full_name":"me/fork"}},"base":{"ref":"main","sha":"def","repo_id":1,"repo":{"id":1,"full_name":"up/proj"}}}]"#,
+            )
+        });
+        let api = testing::api(std::sync::Arc::new(f));
+        let pr = PullRequest { number: IssueIndex::new(3), ..PullRequest::default() };
+        let used =
+            in_use_by(&api, &RepoSlug::new("me", "old"), &pr, "topic", &mut Network::new(false))
+                .await
+                .unwrap();
         assert_eq!(used.iter().map(|u| u.number.get()).collect::<Vec<_>>(), [7]);
     }
 

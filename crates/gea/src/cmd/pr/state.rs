@@ -489,6 +489,9 @@ pub(super) struct Elsewhere {
     /// from it into another repository can be, and rarely is: said under `--debug` only, as it
     /// would be on every delete in a popular repository.
     pub debug_note: Option<String>,
+    /// The repository whose branch it is, as its own read named it (by id, so a pull request
+    /// from it is found under a name it was renamed to); named by `slug` alone when unread.
+    this: gitea_model::Repository,
 }
 
 impl Elsewhere {
@@ -508,7 +511,7 @@ impl Elsewhere {
 /// number. A `404` (pull requests switched off, the repository out of sight) is none.
 async fn from_branch(
     api: &Api,
-    slug: &RepoSlug,
+    this: &gitea_model::Repository,
     branch: &str,
     place: &RepoSlug,
 ) -> Result<Vec<(RepoSlug, gitea_core::types::ids::IssueIndex)>> {
@@ -538,10 +541,8 @@ async fn from_branch(
     Ok(open
         .iter()
         .filter(|pr| {
-            pr.head.as_ref().is_some_and(|h| {
-                h.r#ref == branch
-                    && h.repo.as_ref().is_some_and(|r| slug.is_full_name(&r.full_name))
-            })
+            pr.head.as_ref().is_some_and(|h| h.r#ref == branch)
+                && super::common::head_repo_is(pr, this)
         })
         .map(|pr| (place.clone(), pr.number))
         .collect())
@@ -550,17 +551,13 @@ async fn from_branch(
 /// `known`, what [`pulls_from`] found a while ago, with the parents' open pull requests read
 /// again: where a pull request from the branch is likely to have been opened meanwhile. The
 /// siblings are taken as they were.
-pub(super) async fn refresh_parents(
-    api: &Api,
-    slug: &RepoSlug,
-    branch: &str,
-    mut known: Elsewhere,
-) -> Elsewhere {
+pub(super) async fn refresh_parents(api: &Api, branch: &str, mut known: Elsewhere) -> Elsewhere {
     let parents = known.parents.clone();
     known.from.retain(|(repo, _)| parents.iter().all(|p| !p.same_repo(repo)));
     use futures::StreamExt;
+    let this = &known.this;
     let read: Vec<(&RepoSlug, Result<_>)> = futures::stream::iter(&parents)
-        .map(|parent| async move { (parent, from_branch(api, slug, branch, parent).await) })
+        .map(|parent| async move { (parent, from_branch(api, this, branch, parent).await) })
         .buffered(PARALLEL_READS)
         .collect()
         .await;
@@ -607,7 +604,10 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
         use gitea_core::error::NotFound;
         matches!(e.not_found(), Some(NotFound::Object | NotFound::Unprobed | NotFound::Repository))
     };
-    let mut out = Elsewhere::default();
+    let mut out = Elsewhere {
+        this: gitea_model::Repository { full_name: slug.to_string(), ..Default::default() },
+        ..Elsewhere::default()
+    };
     let mut unread: Vec<String> = Vec::new();
     // What could not be looked into in a repository that is no fork: its forks are the only
     // place a pull request from it into another can be, and rarely is, so said under `--debug`.
@@ -626,6 +626,7 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
             Ok(read) => {
                 if lineage.is_empty() {
                     is_fork = read.fork || read.parent.is_some();
+                    out.this = read.clone();
                 }
                 next = match read.parent {
                     Some(parent) => match parent.full_name.parse::<RepoSlug>() {
@@ -680,17 +681,19 @@ pub(super) async fn pulls_from(api: &Api, slug: &RepoSlug, branch: &str) -> Else
             continue;
         }
         for fork in forks {
+            let itself = fork.id.get() > 0 && fork.id == out.this.id;
             let Ok(fork) = fork.full_name.parse::<RepoSlug>() else { continue };
-            if !fork.same_repo(slug) && places.iter().all(|p| !p.same_repo(&fork)) {
+            if !itself && !fork.same_repo(slug) && places.iter().all(|p| !p.same_repo(&fork)) {
                 places.push(fork);
             }
         }
     }
     // Read a few at a time, each answer kept beside its place, and taken in the order asked.
+    let this = &out.this.clone();
     let mut read: Vec<(usize, RepoSlug, Result<_>)> =
         futures::stream::iter(places.into_iter().enumerate())
             .map(|(i, place)| async move {
-                let found = from_branch(api, slug, branch, &place).await;
+                let found = from_branch(api, this, branch, &place).await;
                 (i, place, found)
             })
             .buffer_unordered(PARALLEL_READS)
