@@ -961,6 +961,27 @@ fn after_a_double_dash_a_dashed_word_is_a_value() {
     assert!(found.iter().any(|f| f == "-wip"), "{found:?}");
 }
 
+/// Bug this prevents: a label named `~root` inserted bare once the user typed `~r`, so the
+/// shell read it as root's home directory. Only a path's own `~` (`~/…`) is the user's.
+#[test]
+fn a_server_value_starting_with_a_tilde_is_not_offered_bare() {
+    let body = r#"[{"name":"~root","description":"x"},{"name":"bug","description":"y"}]"#;
+    let fake =
+        Arc::new(t::on(t::transport(), "GET", "/api/v1/repos/o/r/labels", Canned::json(200, body)));
+    let line = ["gea", "--", "gea", "issue", "edit", "7", "--add-label", "~r"];
+    for shell in [Shell::Fish, Shell::Bash, Shell::Elvish] {
+        seam::install(seam::Seam { transport: fake.clone(), git: t::checkout });
+        let protocol =
+            Protocol { index: Some(6), ifs: Some("\n".into()), bash: None, powershell: None };
+        let mut out = Vec::new();
+        respond(shell, &words(&line), &protocol, None, &mut out).unwrap();
+        seam::clear();
+        crate::session::begin(&crate::global::GlobalOpts::default());
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.lines().any(|l| l.starts_with("~root")), "{shell:?}: {text}");
+    }
+}
+
 /// Bug this prevents: fish inserting a candidate that starts with `~` (a branch or a label named
 /// `~wip`) as it is, so the shell read it as a home directory and the command got another word.
 /// fish escapes what it inserts, but not a leading `~`, so such a candidate is not offered to
@@ -974,6 +995,13 @@ fn fish_is_not_offered_a_leading_tilde() {
     assert_eq!(for_shell(Shell::Fish, "~/Documents/", true).as_deref(), Some("~/Documents/"));
     assert_eq!(for_shell(Shell::Bash, "~/Documents/", true).as_deref(), Some("~/Documents/"));
     assert_eq!(for_shell(Shell::Bash, "~/My Docs/", true), None);
+    // Only a `~` the path starts with (`~`, `~/…`) is the user's: `~root` from a server would be
+    // read as root's home, whatever the user typed.
+    assert_eq!(for_shell(Shell::Fish, "~root", true), None);
+    assert_eq!(for_shell(Shell::Bash, "~root", true), None);
+    assert_eq!(for_shell(Shell::Elvish, "~root", true), None);
+    assert_eq!(for_shell(Shell::PowerShell, "~root", true).as_deref(), Some("'~root'"));
+    assert_eq!(for_shell(Shell::Fish, "~/", true).as_deref(), Some("~/"));
     // PowerShell expands a bare `~/…` for a native command, never a quoted one: the `~` and
     // what follows are left bare, and a path it could only quote is not offered.
     assert_eq!(for_shell(Shell::PowerShell, "~/Documents/", true).as_deref(), Some("~/Documents/"));

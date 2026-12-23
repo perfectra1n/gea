@@ -320,7 +320,8 @@ fn aliases() -> Vec<CompletionCandidate> {
 /// asked for. A `~` gea would add (a server's label `~wip`) is still not.
 fn for_shell(shell: Shell, value: &str, typed_tilde: bool) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
-    let theirs = typed_tilde && value.starts_with('~');
+    // Only a path's own `~` (`~`, `~/…`): `~root` from a server is root's home, typed or not.
+    let theirs = typed_tilde && (value == "~" || value.starts_with("~/"));
     match shell {
         // fish escapes what it inserts, but not a leading `~`, which it would then read as a
         // home directory: such a candidate is not offered, unless the user typed that `~`.
