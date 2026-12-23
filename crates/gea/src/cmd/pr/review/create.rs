@@ -1139,10 +1139,9 @@ async fn comments_on_diff(
 ) -> Result<Edited> {
     let (owner, name) = (&found.slug.owner, &found.slug.name);
     let reported = found.pr.head.as_ref().map(|h| h.sha.clone()).filter(|sha| !sha.is_empty());
-    // Pinned to the pull ref; with the ref not there, to the head the pull request reports;
-    // with the ref refused, to nothing (Gitea takes its own). Checked for a move against what it
-    // is pinned to, or, refused, against `head.sha` where that follows the ref; not at all where
-    // nothing does, which the note says.
+    // Pinned to the pull ref; with the ref not there or refused, to nothing (Gitea takes its
+    // own). Checked for a move against what it is pinned to, or, without a readable ref, against
+    // `head.sha` where that follows the ref; not at all where nothing does, which the note says.
     let (commit, was, at_ref, ref_state) = match pull_ref(api, found).await? {
         PullRef::At(sha) => (Some(sha.clone()), sha, true, RefState::Read),
         // A ref not there is treated as one that may not be read.
