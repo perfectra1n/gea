@@ -288,9 +288,14 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 
     support::in_runtime(globals, emit, async |rt, emit| {
         let ctx = rt.repo(globals)?.clone();
-        let cwd = working_dir(rt, &ctx, args.target.as_ref()).await?;
+        // Whether this is a checkout of the repository, decided once for the directory and the
+        // branch alike; offline when the server cannot say.
+        // Asked only where something rests on it: a ref, or a path.
+        let asks = needs_ref(args) || matches!(args.target, Some(Target::Path { .. }));
+        let here = asks && support::resolve::checkout_is_of_or_offline(rt, &ctx).await;
+        let cwd = working_dir(rt, here, args.target.as_ref())?;
         let root = WebUrl::root(rt).repo(&ctx.slug)?;
-        let url = build_url(root, args, &resolve_ref(rt, args, &ctx).await?, &cwd)?;
+        let url = build_url(root, args, &resolve_ref(rt, args, &ctx, here).await?, &cwd)?;
         if args.no_browser {
             // On stdout, with a newline: this is the command's *result*, meant for `$(…)`.
             return emit.line(url.as_str());
@@ -304,7 +309,7 @@ pub fn run(globals: &GlobalOpts, args: &Args) -> Result<()> {
 /// Order: `--commit`, `--branch`, the checked-out branch when the browsed repository has it, the
 /// repository's default branch. The flags cost nothing; the rest asks the server, because only
 /// it knows whether a local branch exists there (unpushed, deleted since, a fork's).
-async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref> {
+async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext, here: bool) -> Result<Ref> {
     if let Some(sha) = &args.commit {
         return Ok(Ref::Commit(sha.clone()));
     }
@@ -327,7 +332,7 @@ async fn resolve_ref(rt: &Runtime, args: &Args, ctx: &RepoContext) -> Result<Ref
             // checkout's own repository: one named by -R or the environment need not have it.
             // Asked no more: the server that cannot say this is the one a fork would be
             // checked against.
-            Err(_) if support::resolve::checkout_is_of_offline(rt, ctx) => {
+            Err(_) if here => {
                 return Ok(Ref::Branch(candidate.clone()));
             }
             Err(e) => return Err(e),
@@ -380,9 +385,9 @@ fn needs_ref(args: &Args) -> bool {
 /// — the repository root — for any other target, outside a checkout, and when the repository
 /// was named by `-R` or the environment rather than found from the checkout, where the working
 /// directory is no place in it.
-async fn working_dir(rt: &Runtime, ctx: &RepoContext, target: Option<&Target>) -> Result<String> {
+fn working_dir(rt: &Runtime, here: bool, target: Option<&Target>) -> Result<String> {
     let dotted = matches!(target, Some(Target::Path { path, .. }) if starts_at_a_dot(path));
-    if !dotted || !support::resolve::checkout_is_of(rt, ctx).await {
+    if !dotted || !here {
         return Ok(String::new());
     }
     Ok(rt.git().show_prefix()?.unwrap_or_default())
@@ -1015,8 +1020,30 @@ mod output_contract {
         let (result, printed) = t::run_captured(&["browse", "-n", "x.md"], fake.clone(), fork);
         result.expect("the checked-out branch");
         assert_eq!(printed, "https://forge.test/o/r/src/branch/feature/x.md\n");
+        // Asked once at most, for the one verdict; never again once the server could not say.
         let asked: Vec<String> = fake.calls().iter().map(|c| c.path.clone()).collect();
-        assert!(!asked.iter().any(|p| p.contains("/repos/me/r")), "{asked:?}");
+        assert!(asked.iter().filter(|p| p.contains("/repos/me/r")).count() <= 1, "{asked:?}");
+    }
+
+    /// Bug this prevents: browse deciding twice whether a fork pinned to its upstream is a
+    /// checkout of it, the second time offline because the server could not say: the branch
+    /// taken from the checkout, the working directory not, so `./x.md` in `docs/` pointed at the
+    /// root's `x.md`. One verdict serves both, and the server is asked once at most.
+    #[test]
+    fn one_verdict_on_the_checkout_serves_the_branch_and_the_directory() {
+        let fork = || {
+            gitea_core::context::git::FakeGit::repo()
+                .with_branch("feature")
+                .with_prefix("docs/")
+                .with_remote("origin", "https://forge.test/me/r.git")
+                .with_config("remote.origin.gea-resolved", "o/r")
+        };
+        let fake = Arc::new(t::transport());
+        let (result, printed) = t::run_captured(&["browse", "-n", "./x.md"], fake.clone(), fork);
+        result.expect("browsed");
+        assert_eq!(printed, "https://forge.test/o/r/src/branch/feature/docs/x.md\n");
+        let asked = fake.calls().iter().filter(|c| c.path.contains("/repos/me/r")).count();
+        assert!(asked <= 1, "{asked}");
     }
 
     /// The address every `--web` prints in a pipe, pinned before their URLs were built from parts.

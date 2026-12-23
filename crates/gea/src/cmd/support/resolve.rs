@@ -1080,31 +1080,32 @@ pub async fn checkout_is_of(
     let targets = rt.remote_targets();
     let tied = crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
         .unwrap_or(false);
-    tied || pinned_on_a_fork_of(rt, repo).await
+    tied || fork_of_pinned(rt, repo).await.unwrap_or(false)
 }
 
-/// [`checkout_is_of`] with no request: a `set-default` pin is taken for the checkout's, since
-/// only the server can say whether it is on a fork of the pinned repository. For a path that
-/// runs because the server cannot be asked.
-pub fn checkout_is_of_offline(
+/// [`checkout_is_of`], taking a `set-default` pin for the checkout's when the server cannot say
+/// whether it is on a fork of the pinned repository (it is down, or refused): for one verdict a
+/// command uses throughout, where the server failing is no reason to change its mind.
+pub async fn checkout_is_of_or_offline(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
 ) -> bool {
     let targets = rt.remote_targets();
-    matches!(repo.source, RepoSource::GitConfig { .. })
-        || crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
-            .unwrap_or(false)
+    let tied = crate::cmd::repo::is_checkout_of(rt.git(), rt.remote_target(), &targets, repo)
+        .unwrap_or(false);
+    tied || fork_of_pinned(rt, repo).await.unwrap_or(true)
 }
 
 /// Whether `repo` is pinned on a remote whose repository, on `rt`'s instance, the server says
 /// is a fork of `repo`. A remote gea cannot place, or a server that cannot say, ties nothing.
-async fn pinned_on_a_fork_of(
+/// `None` when the server cannot say (down, or refused), for a pin on a remote gea can place.
+async fn fork_of_pinned(
     rt: &crate::runtime::Runtime,
     repo: &gitea_core::context::RepoContext,
-) -> bool {
+) -> Option<bool> {
     use gitea_core::context::{RepoSource, remote_url};
-    let RepoSource::GitConfig { remote, .. } = &repo.source else { return false };
-    let Ok(remotes) = rt.git().remotes() else { return false };
+    let RepoSource::GitConfig { remote, .. } = &repo.source else { return Some(false) };
+    let Ok(remotes) = rt.git().remotes() else { return Some(false) };
     let keys = [rt.remote_target()];
     let own = remotes.iter().filter(|r| &r.name == remote).flat_map(|r| r.urls()).find_map(|url| {
         match remote_url::resolve(url, &keys) {
@@ -1112,16 +1113,16 @@ async fn pinned_on_a_fork_of(
             _ => None,
         }
     });
-    let Some(own) = own else { return false };
+    let Some(own) = own else { return Some(false) };
     if own.same_repo(&repo.slug) {
-        return true;
+        return Some(true);
     }
     let api = super::api(rt);
-    let Ok(there) = api.repo().get(&own.owner, &own.name).await else { return false };
-    there.parent.as_deref().is_some_and(|parent| {
+    let there = api.repo().get(&own.owner, &own.name).await.ok()?;
+    Some(there.parent.as_deref().is_some_and(|parent| {
         let owner = parent.owner.as_ref().map(|o| o.login.as_str()).unwrap_or_default();
         RepoSlug::new(owner, parent.name.as_str()).same_repo(&repo.slug)
-    })
+    }))
 }
 
 /// Whether `slug` has `branch`: asked of the server, which alone knows whether a local branch
