@@ -297,9 +297,18 @@ async fn resolve_branch(
         base_repo_only: fork.is_none(),
         scan: OPEN_PR_SCAN,
     };
+    // A pull request with the branch whose head repository is gone (a deleted fork) cannot be
+    // matched by owner; the refusal says so.
+    let ownerless = std::cell::Cell::new(false);
     let scan = match fork {
         Some((owner, name)) => {
-            let from_owner = |pr: &PullRequest| fork_head(pr, owner, name);
+            let from_owner = |pr: &PullRequest| {
+                let gone = pr.head.as_ref().is_some_and(|h| h.repo.is_none() && h.repo_id <= 0);
+                if gone && !resolve::is_agit(pr) {
+                    ownerless.set(true);
+                }
+                fork_head(pr, owner, name)
+            };
             support::resolve::scan_for_branch_where(api, slug, name, how, from_owner).await?
         }
         None => support::resolve::scan_for_branch(api, slug, branch, how).await?,
@@ -313,7 +322,7 @@ async fn resolve_branch(
         // name up and finds none); a 400 or 422, or a 500 saying the name is invalid, says as
         // much. Any other failure (a 403, a 503, a 500 from a broken database) is itself.
         Err(e) if fork.is_some() && no_such_branch(&e) => {
-            return Err(no_fork_pull_request(slug, branch, scan.capped));
+            return Err(no_fork_pull_request(slug, branch, scan.capped, ownerless.get()));
         }
         tip => tip?,
     };
@@ -365,8 +374,13 @@ fn fork_head(pr: &PullRequest, owner: &str, name: &str) -> bool {
 
 /// The refusal of `OWNER:BRANCH` with no open pull request from that fork's branch: a fork's
 /// branch is reached only through its pull request into `slug`. The hint claims only what was
-/// checked.
-fn no_fork_pull_request(slug: &RepoSlug, branch: &str, capped: bool) -> gitea_core::Error {
+/// checked, and that a pull request from a deleted fork (`ownerless`) could not be matched.
+fn no_fork_pull_request(
+    slug: &RepoSlug,
+    branch: &str,
+    capped: bool,
+    ownerless: bool,
+) -> gitea_core::Error {
     let shown = gitea_core::types::shown(branch, gitea_core::types::echoed);
     let scanned = if capped {
         format!("none of the {OPEN_PR_SCAN} most recent open pull requests in {slug} has")
@@ -383,7 +397,12 @@ fn no_fork_pull_request(slug: &RepoSlug, branch: &str, capped: bool) -> gitea_co
     })
     .with_hint(format!(
         "{scanned} the fork's branch {shown} as its head, and OWNER:BRANCH names a fork's branch \
-         only through its open pull request; pass the pull request's number, or the commit SHA"
+         only through its open pull request; pass the pull request's number, or the commit SHA{}",
+        if ownerless {
+            ". A pull request from a deleted fork can't be matched by owner; pass its number"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -856,6 +875,34 @@ mod tests {
             let said = gitea_core::error::render::error_line(&e);
             assert!(said.contains("fork") && said.contains(typed), "{said}");
         }
+    }
+
+    /// Bug this prevents: `gea ci OWNER:BRANCH` for a fork since deleted refused as though no
+    /// pull request had the branch, though one does: its head repository is gone (`repo_id`
+    /// -1, no `repo`), so who owned it cannot be told. The refusal says so, and how to name it.
+    #[tokio::test]
+    async fn a_pull_request_from_a_deleted_fork_is_named_in_the_refusal() {
+        let gone = format!(
+            r#"[{{"number":9,"state":"open","base":{{"ref":"main","repo_id":1}},"head":{{"ref":"feature","label":"feature","sha":"{OTHER}","repo_id":-1}}}}]"#
+        );
+        let fake = on(
+            on_fn(
+                with_settings(testing::transport()),
+                "GET",
+                "/api/v1/repos/o/r/pulls",
+                move |c| paged(c, &gone),
+            ),
+            "GET",
+            "/api/v1/repos/o/r/branches/alice%3Afeature",
+            Canned::json(
+                404,
+                r#"{"message":"not found","url":"https://git.example.org/api/swagger"}"#,
+            ),
+        );
+        let api = testing::api(Arc::new(fake));
+        let e = resolve_branch(&api, &slug(), "alice:feature", None).await.unwrap_err();
+        let said = gitea_core::error::render::error_line(&e);
+        assert!(said.contains("deleted fork") && said.contains("number"), "{said}");
     }
 
     /// Bug this prevents: every failure of the branch lookup for `OWNER:BRANCH` (a 403, a 503,
