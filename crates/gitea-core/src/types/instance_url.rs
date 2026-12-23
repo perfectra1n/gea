@@ -318,7 +318,8 @@ fn spanning_userinfo_masked(text: &str) -> String {
             |at: usize| span[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
         // Not a port's `:`: digits, then a `/`, the end, or whitespace and prose
         // (`gitea:3000 is down`). Digits then whitespace begin a password instead when the next
-        // word runs to this `@`, completing a userinfo (`ada:12 34@host`).
+        // word runs to this `@`, completing a userinfo (`ada:12 34@host`), after a name that may
+        // be a user's: one that is surely a host (dotted, an address, `localhost`) has a port.
         let user_colon = |at: usize| {
             span[..at].find(':').is_some_and(|colon| {
                 let before = &span[..colon];
@@ -326,7 +327,9 @@ fn spanning_userinfo_masked(text: &str) -> String {
                 let digits =
                     after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
                 let rest = &after[digits..];
-                let userinfo = rest.starts_with(char::is_whitespace)
+                let user = !before.contains('.') && !before.eq_ignore_ascii_case("localhost");
+                let userinfo = user
+                    && rest.starts_with(char::is_whitespace)
                     && !rest.trim_start().contains(char::is_whitespace);
                 let port = digits > 0
                     && !userinfo
@@ -914,16 +917,19 @@ mod tests {
 
     /// Bug this prevents: a password starting with digits then a space (`ada:12 34@host`) read
     /// as a port, so it was shown. Digits then a space are a port unless the next word ends in
-    /// the `@` before a host, completing a userinfo; a port before a `/`, the end or prose is
-    /// one whatever names the host, a one-word host included. Best-effort beyond that, as every
-    /// masking is: a password whose second word is digits too (`ada:12 34 56@host`) still reads
-    /// as a port and prose, which is why no refusal relies on masking ([`holds_unreadable_url`]).
+    /// the `@` before a host, completing a userinfo, and what comes before the `:` may be a
+    /// user's name; a name that is surely a host (dotted, an address, `localhost`) has a port
+    /// there, so `proxy https://forge.test:3000 admin@corp.org` is prose. A one-word host
+    /// cannot be told from a user's name, so `http://gitea:3000 admin@corp.org` is masked:
+    /// over-masking, the safe direction. Best-effort beyond that, as every masking is: a dotted
+    /// user name (`ada.lovelace:12 34@host`) or a second word of digits (`ada:12 34 56@host`)
+    /// still reads as a port, which is why no refusal relies on masking
+    /// ([`holds_unreadable_url`]).
     #[test]
     fn a_password_starting_with_digits_then_a_space_is_no_port() {
         for typed in [
             "see https://ada:12 34@forge.test/o/r please",
             "see https://ada:1 s3cret@forge.test/o/r please",
-            "see https://ada.lovelace:12 34@forge.test/o/r please",
         ] {
             assert_eq!(masked_text(typed), "see https://<redacted>@forge.test/o/r please");
         }
@@ -932,12 +938,23 @@ mod tests {
             "http://gitea:3000 is down; ping ops@corp.org",
             "https://localhost:3000 is down; ping ops@corp.org",
             "https://10.0.0.1:3000 is down; ping ops@corp.org",
+            "proxy https://forge.test:3000 admin@corp.org",
+            "proxy http://localhost:3000 admin@corp.org",
+            "proxy http://10.0.0.1:3000 admin@corp.org",
         ] {
             assert_eq!(masked_text(port), port);
         }
-        let digits = "see https://ada:12 34 56@forge.test/o/r";
-        assert!(masked_text(digits).contains("12"), "best-effort: read as a port and prose");
-        assert!(holds_unreadable_url(digits));
+        assert_eq!(
+            masked_text("proxy http://gitea:3000 admin@corp.org"),
+            "proxy http://<redacted>@corp.org"
+        );
+        for best_effort in [
+            "see https://ada.lovelace:12 34@forge.test/o/r",
+            "see https://ada:12 34 56@forge.test/o/r",
+        ] {
+            assert!(masked_text(best_effort).contains("12"), "{best_effort}: read as a port");
+            assert!(holds_unreadable_url(best_effort));
+        }
     }
 
     /// What a message shows of a typed value: the value as `show` makes it, or nothing of one
