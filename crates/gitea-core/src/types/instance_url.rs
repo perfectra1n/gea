@@ -989,7 +989,7 @@ mod tests {
         // One with no space before its `@` is the word maskers' as before.
         assert_eq!(
             masked_text("see https://forge.test/o/r/@x and a@b"),
-            masked_text("see https://forge.test/o/r/@x and a@b")
+            "see https://<redacted>@x and a@b"
         );
     }
 
