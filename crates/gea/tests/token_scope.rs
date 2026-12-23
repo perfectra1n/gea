@@ -1773,6 +1773,18 @@ fn a_pin_with_its_host_settles_a_tied_checkout_for_either_instance() {
         let (ok, said) = gea(&["api", "repos/{owner}/{repo}", "--no-retry"]);
         assert!(ok, "{pinned}: {said}");
         assert_eq!(asked(seen), before + 1, "{pinned}: {said}");
+        // Bug this prevents: `set-default o/r` in the settled checkout pinning `base` on the
+        // remote that is on either instance, undoing what settled it. The pin keeps its host.
+        let (ok, said) = gea(&["repo", "set-default", "o/r"]);
+        assert!(ok, "{pinned}: {said}");
+        let pin = gea_testenv::git()
+            .args(["config", "--get", "remote.origin.gea-resolved"])
+            .current_dir(&clone)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git runs");
+        assert_eq!(String::from_utf8_lossy(&pin.stdout).trim(), format!("{pinned}/o/r"));
     }
 }
 

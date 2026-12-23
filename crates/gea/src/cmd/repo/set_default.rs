@@ -236,8 +236,22 @@ fn record_on(
 /// working after `git remote set-url`. The literal `owner/name` only when no remote's URL parses,
 /// which is the SSH-alias case; then it goes on the best-scoring remote, because the resolver walks
 /// remotes in score order and would otherwise never reach it.
+///
+/// A remote whose URL is on a hostname several saved instances share names the repository on
+/// either: `base` there would settle nothing (and would undo a pin that settled it), so the
+/// choice is recorded with this runtime's host, as [`record_on`] records it.
 pub(crate) fn record(rt: &Runtime, candidates: &[Candidate], slug: &RepoSlug) -> Result<()> {
+    let targets = rt.remote_targets();
+    let on_several = |c: &Candidate| {
+        matches!(
+            gitea_core::context::remote_url::resolve(&c.url, &targets),
+            gitea_core::context::remote_url::Resolution::Ambiguous { .. }
+        )
+    };
     if let Some(c) = candidates.iter().find(|c| c.slug.as_ref() == Some(slug)) {
+        if on_several(c) {
+            return record_on(rt, candidates, rt.host(), slug);
+        }
         pin(rt, &c.remote, RESOLVED_BASE)?;
         support::note(
             rt.term(),
