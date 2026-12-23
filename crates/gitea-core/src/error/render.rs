@@ -2619,8 +2619,6 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
             }
         }
 
-        // Gitea answers a refused operation with 405 as readily as with 409, so the status is
-        // not the signal here — the message is, and it is the whole point of the variant.
         // Found by gea itself, with no request behind it (an autostash's conflicts, a branch
         // that moved): its own words, which say what to do, and the work tree to look at. No
         // server read, no scope note, and no "run it again" for a command that may be done.
@@ -2633,6 +2631,8 @@ fn advise(kind: &ErrorKind, ctx: &RequestCtx) -> Advice {
                 .todo(Line::text("what it found is said above, with what to do about it."))
                 .todo(Line::step(1, "git status").and_text("  (in the work tree: what is there now)"))
         }
+        // Gitea answers a refused operation with 405 as readily as with 409, so the status is
+        // not the signal here — the message is, and it is the whole point of the variant.
         StateConflict { resource, state, server_message } => a
             .fact("resource", resource.as_deref().unwrap_or_default())
             .fact("state", state.as_deref().unwrap_or_default())
