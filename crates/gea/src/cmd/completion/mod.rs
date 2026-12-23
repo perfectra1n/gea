@@ -338,12 +338,13 @@ Register-ArgumentCompleter -Native -CommandName gea -ScriptBlock {
                 # one quote of the value.
                 $opened = $text.Length -gt 0 -and $quotes -contains $text[0]
                 if ($opened) { $text = $text.Substring(1) }
-                # `--repo='o`: in a flag, the quote that follows the first `=` a quote follows
-                # opens its value and is not part of it (`--add-label='x=y` has another `=` in
-                # it, `--add-label=x='y` is the value `x=y`). Only in a flag: in a word that
-                # opened with a quote (`"x='y`), the quote is the value's.
+                # `--repo='o`: in a word that did not open with a quote, the quote that follows
+                # the first `=` a quote follows opens the rest and is not part of it
+                # (`--add-label='x=y` has another `=` in it; `--add-label=x='y` and a bare
+                # `x='y` are `x=y`). In a word that opened with a quote (`"x='y`), it is the
+                # value's.
                 $eq = -1
-                if (-not $opened -and $text.StartsWith('-')) {
+                if (-not $opened) {
                     for ($i = 0; $i + 1 -lt $text.Length; $i++) {
                         if ($text[$i] -eq '=' -and $quotes -contains $text[$i + 1]) { $eq = $i; break }
                     }

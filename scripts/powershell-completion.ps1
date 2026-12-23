@@ -335,6 +335,17 @@ $at = "gea issue edit 1 $on -R o/r --add-label=""x='"
 $got = Complete ($at + 'y" --web') $at.Length
 $vals = @($got | ForEach-Object { $_.Replace("''", "'").Trim("'", '"') })
 Check 'a quote inside a value opened after = is part of it' (($vals -match "x='y").Count -gt 0 -and -not ($vals -contains '--add-label=x=y')) "$got"
+# Not only in a flag: in any word that did not open with a quote, the quote after the first `=` a
+# quote follows opens the rest, so `x='y` is the value `x=y` wherever it stands.
+foreach ($case in @(
+    @("gea label delete $on -R o/r x='y", 'x=y'),
+    @("gea issue edit 1 $on -R o/r --add-label x='y", 'x=y')
+)) {
+    $at, $want = $case
+    $got = Complete ($at + "' --web") $at.Length
+    $vals = @($got | ForEach-Object { $_.Replace("''", "'").Trim("'", '"') })
+    Check "a quote after = in a bare word opens its value: $at" (($vals -contains $want) -and -not ($vals -match "x='y")) "$got"
+}
 # A label with curly quotes in it is inserted as one literal word: PowerShell would end a
 # single-quoted string at either, and run what follows.
 $evil = "x$([char]0x2019);Remove-Item -r ~;$([char]0x2019)"
