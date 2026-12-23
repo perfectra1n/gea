@@ -231,8 +231,7 @@ fn without_credentials(url: &str) -> String {
 /// Has `merged`'s `active` name a host it saves: this run's choice of a host another gea removed
 /// meanwhile (`auth switch b` racing `auth logout --host b`) would leave a file naming a host it
 /// does not have. The host the other gea left active (`theirs`) is kept when it is saved, else
-/// the first host left, and the note saying so returned, for the caller to say once the file is
-/// written.
+/// none is, and the note saying so returned, for the caller to say once the file is written.
 fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) -> Option<String> {
     let names: Vec<String> = merged
         .get("hosts")
@@ -251,7 +250,8 @@ fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) -> Option<S
     if saved(&active) {
         return None;
     }
-    let instead = theirs.filter(|t| saved(t)).map(str::to_owned).or_else(|| names.first().cloned());
+    // Never one nobody chose: where the other gea left none it saves, none is active.
+    let instead = theirs.filter(|t| saved(t)).map(str::to_owned);
     let now = match &instead {
         Some(name) => {
             merged.insert("active".to_owned(), toml::Value::String(name.clone()));
@@ -3650,6 +3650,22 @@ kind = "pat"
         assert_eq!(saved.active().unwrap(), Some(&a));
         let said = SAID.lock().unwrap().join("\n");
         assert!(said.contains("b.example") && said.contains("a.example"), "{said}");
+        // Bug this prevents: where the other gea left no active host it saves, the first host
+        // in the file made active, one nobody chose. None is, and it is said.
+        SAID.lock().unwrap().clear();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let c = HostKey::parse("c.example").unwrap();
+        h.add_host("https://c.example").unwrap();
+        h.save().unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        std::fs::write(&path, "[[hosts]]\nname = \"a.example\"\nurl = \"https://a.example\"\n")
+            .unwrap();
+        h.set_active(&c).unwrap();
+        h.save().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        assert_eq!(saved.active().unwrap(), None, "{:?}", std::fs::read_to_string(&path));
+        let said = SAID.lock().unwrap().join("\n");
+        assert!(said.contains("no host is active"), "{said}");
     }
 
     /// Bug this prevents: `auth switch --login bob` racing `auth logout --login bob` in another
