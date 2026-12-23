@@ -53,6 +53,9 @@ const PATHS: &[&[&str]] = &[
     &["api", "-X", "DELETE", "packages/acme/generic/tool/1.0"],
     // A package registry's route names its owner, whose packages a guessed instance may not be.
     &["web", "DELETE", "api/packages/acme/generic/tool/1.0"],
+    // The admin pages of repositories, as `admin repo` and `admin adopt` refuse them.
+    &["web", "POST", "admin/repos/unadopted", "-f", "id=o/r", "-f", "action=adopt"],
+    &["web", "/-/admin/repos"],
     // An owner's packages, named with `--owner` and no host.
     &["package", "delete", "tool", "--owner", "acme", "--type", "generic", "--all", "--yes"],
     &["package", "list", "acme"],

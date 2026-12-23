@@ -175,7 +175,10 @@ async fn execute(
     let path = substitute(&raw_path, rt, globals)?;
     // A page of a repository or its owner, on a host that is only a guess, is asked nowhere; nor
     // is an API route about a repository, reached through here as `gea api` reaches it.
-    if names_an_owner(&path) || api_route_names_a_repository(&method, &path) {
+    if names_an_owner(&path)
+        || api_route_names_a_repository(&method, &path)
+        || admin_route_names_repositories(&path)
+    {
         rt.refuse_a_guessed_host(globals)?;
     }
     // Every output flag is checked before anything is sent — a bare `--csv`, a `--jq` that does
@@ -584,6 +587,17 @@ fn classify(
         Some(m) => format!("{} {path}: {m}", resp.status.as_u16()),
         None => format!("{} {path}", resp.status),
     }))
+}
+
+/// Whether `path` is a site administrator's page of repositories (`admin/repos…`, also under
+/// `-/admin/`): adopting, deleting or listing an instance's repositories, which a guessed
+/// instance is no place for, as `admin repo` and `admin adopt` refuse it.
+fn admin_route_names_repositories(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix("-/").unwrap_or(path);
+    let mut segments = path.split(['/', '?', '#']);
+    segments.next().is_some_and(|s| s.eq_ignore_ascii_case("admin"))
+        && segments.next().is_some_and(|s| s.eq_ignore_ascii_case("repos"))
 }
 
 /// Whether `path` is an API route about one repository (`api/v1/…`, as
