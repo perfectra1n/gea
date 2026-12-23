@@ -19,11 +19,12 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE="mcr.microsoft.com/powershell:7.5-ubuntu-24.04@sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81"
 
 if [ -z "${GEA_BIN:-}" ]; then
-    (cd "$ROOT" && cargo build --locked -p gea)
-    # Where cargo put it: CARGO_TARGET_DIR when set (relative to the workspace, where cargo ran).
-    target="${CARGO_TARGET_DIR:-target}"
-    case "$target" in /*) ;; *) target="$ROOT/$target" ;; esac
-    GEA_BIN="$target/debug/gea"
+    # Where cargo put it, as cargo says: CARGO_TARGET_DIR, build.target-dir in a config, a build
+    # target's own directory all move it, so the path is not guessed.
+    GEA_BIN=$(cd "$ROOT" && cargo build --locked -p gea --message-format=json \
+        | grep '"reason":"compiler-artifact"' | grep '"kind":\["bin"\]' | grep '"name":"gea"' \
+        | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+    [ -n "$GEA_BIN" ] || { echo "error: cargo named no gea binary" >&2; exit 1; }
 fi
 [ -x "$GEA_BIN" ] || { echo "error: $GEA_BIN is not an executable gea" >&2; exit 1; }
 # docker takes a relative mount source for a volume's name, so the path is made absolute.
