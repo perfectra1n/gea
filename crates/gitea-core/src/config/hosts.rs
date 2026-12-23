@@ -268,6 +268,66 @@ fn keep_active_saved(merged: &mut toml::Table, theirs: Option<&str>) -> Option<S
     ))
 }
 
+/// Each host's `active_login` in `table`, by the host's name.
+fn active_logins(table: &toml::Table) -> Vec<(String, String)> {
+    hosts_in(table)
+        .filter_map(|h| {
+            let name = h.get("name").and_then(toml::Value::as_str)?;
+            let active = h.get("active_login").and_then(toml::Value::as_str)?;
+            Some((name.to_owned(), active.to_owned()))
+        })
+        .collect()
+}
+
+/// Has each host's `active_login` in `merged` name one of its logins: this run's choice of a
+/// login another gea logged out meanwhile (`auth switch --login bob` racing `auth logout --login
+/// bob`) would leave a host whose active login is nobody. The one the other gea left active
+/// (`theirs`) is kept where it is a login there, else none is; the notes saying so returned,
+/// for the caller to say once the file is written.
+fn keep_active_logins_saved(merged: &mut toml::Table, theirs: &[(String, String)]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Some(toml::Value::Array(hosts)) = merged.get_mut("hosts") else { return notes };
+    for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+        let users: Vec<String> = host
+            .get("logins")
+            .and_then(toml::Value::as_array)
+            .map(|ls| {
+                ls.iter()
+                    .filter_map(|l| l.get("user").and_then(toml::Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(active) = host.get("active_login").and_then(toml::Value::as_str) else { continue };
+        if users.iter().any(|u| u == active) {
+            continue;
+        }
+        let active = active.to_owned();
+        let name = host.get("name").and_then(toml::Value::as_str).unwrap_or_default().to_owned();
+        let theirs = theirs.iter().find(|(n, _)| *n == name).map(|(_, a)| a.clone());
+        // As the file already had it: not the merge's doing, and no business of this save.
+        if theirs.as_deref() == Some(active.as_str()) {
+            continue;
+        }
+        let instead = theirs.filter(|a| users.contains(a));
+        let now = match &instead {
+            Some(login) => {
+                host.insert("active_login".to_owned(), toml::Value::String(login.clone()));
+                format!("{login} stays the active login there")
+            }
+            None => {
+                host.remove("active_login");
+                "no login is active there".to_owned()
+            }
+        };
+        // raw on purpose: the names hosts.toml saves, which the user gave
+        notes.push(format!(
+            "warning: {active} was not made the active login on {name}: another gea logged it \
+             out meanwhile; {now}"
+        ));
+    }
+    notes
+}
+
 /// Two entries of `hosts.toml` breaking a rule every change keeps alone, for
 /// [`Hosts::keeps_its_rules`].
 enum Clash {
@@ -1031,11 +1091,13 @@ impl Hosts {
                 self.forget_logged_in(&mut base, &theirs);
                 let theirs_active = theirs.get("active").and_then(toml::Value::as_str);
                 let theirs_active = theirs_active.map(str::to_owned);
+                let theirs_logins = active_logins(&theirs);
                 let (mut merged, gone) = super::save::merged(&base, &ours, theirs);
                 self.bring_back_logged_in(&mut merged, &ours);
                 // Said once the file is written, never for a save refused before it is.
                 let mut notes: Vec<String> =
                     keep_active_saved(&mut merged, theirs_active.as_deref()).into_iter().collect();
+                notes.extend(keep_active_logins_saved(&mut merged, &theirs_logins));
                 // A change to what another gea removed meanwhile stays out with it, and is said.
                 notes.extend(gone.iter().filter(|g| !self.brought_back(g)).map(|what| {
                     format!(
@@ -3577,6 +3639,32 @@ kind = "pat"
         assert_eq!(saved.active().unwrap(), Some(&a));
         let said = SAID.lock().unwrap().join("\n");
         assert!(said.contains("b.example") && said.contains("a.example"), "{said}");
+    }
+
+    /// Bug this prevents: `auth switch --login bob` racing `auth logout --login bob` in another
+    /// gea, the merge keeping this run's `active_login = "bob"` with bob gone, so the host named
+    /// a login it does not have. The login the other gea left active stays, and it is said.
+    #[test]
+    fn a_merge_never_leaves_active_login_naming_a_login_that_is_gone() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        super::super::on_save_note(|line| SAID.lock().unwrap().push(line.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HOSTS_FILE);
+        let start = "[[hosts]]\nname = \"h.example\"\nurl = \"https://h.example\"\n\
+                     active_login = \"me\"\n\n[[hosts.logins]]\nuser = \"me\"\n\n\
+                     [[hosts.logins]]\nuser = \"bob\"\n";
+        std::fs::write(&path, start).unwrap();
+        let key = HostKey::parse("h.example").unwrap();
+        let mut h = Hosts::load_at(&path).unwrap();
+        let mut other = Hosts::load_at(&path).unwrap();
+        other.remove_login(&key, "bob").unwrap();
+        other.save().unwrap();
+        h.select_login(&key, "bob").unwrap();
+        h.save().unwrap();
+        let saved = Hosts::load_at(&path).unwrap();
+        assert_eq!(saved.get(&key).unwrap().active_login.as_deref(), Some("me"));
+        let said = SAID.lock().unwrap().join("\n");
+        assert!(said.contains("bob") && said.contains("me"), "{said}");
     }
 
     /// Bug this prevents: a file that already broke a rule (one alias on two instances, two
