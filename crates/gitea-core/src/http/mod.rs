@@ -1476,7 +1476,14 @@ impl Client {
             return false;
         }
         let body = std::mem::replace(&mut resp.body, transport::empty_stream());
-        let bytes = collect(body).await.unwrap_or_default();
+        let bytes = match collect(body).await {
+            Ok(bytes) => bytes,
+            // A body that broke off: the 404 stands, its body that failure, not an empty one.
+            Err(e) => {
+                resp.body = Box::pin(futures::stream::once(async move { Err(e) }));
+                return false;
+            }
+        };
         // Gitea's own 404, by what only Gitea puts in one: a gateway's JSON 404 is not.
         let gitea = crate::error::classify::is_giteas_own_404("DELETE", &bytes, "");
         if gitea {
@@ -3125,6 +3132,28 @@ mod tests {
             let _ = c.once().empty(Request::delete("/repos/o/r/milestones/7")).await;
             assert_eq!(t.calls.load(Ordering::SeqCst), calls);
         }
+    }
+
+    /// Under [`Client::deleting`], a `404` whose body breaks off is left the `404` it is, its
+    /// body that failure: never read as empty and put back so.
+    #[tokio::test]
+    async fn a_404_whose_body_breaks_off_is_left_with_its_failure() {
+        use futures::StreamExt;
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let mut resp = transport::Response::new(
+            http::StatusCode::NOT_FOUND,
+            headers,
+            Box::pin(futures::stream::once(async {
+                Err(Error::new(ErrorKind::Io(std::io::Error::other("cut off"))))
+            })),
+        );
+        let c = Client::new("https://git.example.org", Auth::token("t")).unwrap().deleting();
+        assert!(!c.already_deleted(&Method::DELETE, &mut resp).await);
+        assert_eq!(resp.status, http::StatusCode::NOT_FOUND);
+        let first = resp.body.next().await.expect("the body says why it broke off");
+        assert!(first.is_err(), "{first:?}");
     }
 
     /// A client over `t` that retries with no wait between tries.
